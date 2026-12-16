@@ -231,15 +231,19 @@ the queue.
 
 ## Drive Redirection
 
-A page cannot open local files, so redirected drives are served by the page
-itself. Announce them with `drives([{ deviceId, name }])` (device IDs unique among
-drives and printers) and register `driveRequestCallback(request => ...)`. Each
-filesystem request of the host arrives there as a `DriveRequest`; answer every one
-with a nonzero `id` through `session.invokeExtension(driveReply({ id, status, ... }))`,
-in any order. `status` is an NTSTATUS (0 is success).
+A page cannot open local files, so redirected drives are served by the page itself.
+Register `driveRequestCallback(request => ...)`, which turns drive redirection on.
+Announce drives at connect with `drives([{ deviceId, name }])` (device IDs unique among drives and printers), or during the session with `session.invokeExtension(addDrive({ deviceId, name }))`, and withdraw one with `session.invokeExtension(removeDrive(deviceId))`.
+Each filesystem request of the host arrives at the callback as a `DriveRequest`; answer every one with a nonzero `id` through `session.invokeExtension(driveReply({ id, status, ... }))`, in any order.
+`status` is an NTSTATUS (0 is success).
 
 The requests are `create` (path relative to the drive root, with the raw MS-SMB2 access, disposition and options; reply with `fileId` and `information`), `close`, `flush` (save what the handle wrote and reply with whether it was saved), `read`, `write`, `stat`, `list` (a `\dir\pattern` query; reply with every matching entry at once, which WASM then enumerates), `volume` (`total` and `free` bytes), `setBasic`, `setSize`, `setDelete` and `rename`.
-`announced` reports the host's answer to each drive's announcement and `reset` means every handle is gone; neither takes a reply.
+`announced` reports the host's answer to each drive's announcement, an added drive's included, and `reset` means every handle is gone; neither takes a reply.
+A drive that could not be announced, such as one whose device ID is taken, is reported as `announced` with STATUS_UNSUCCESSFUL.
+A removed or rejected drive's pending requests are cancelled, and replies to them are ignored.
+A removal goes to the host once the drive's cancellations have, and once the host has answered the drive's announcement; until then its device ID cannot be added again.
+A rejected drive's device ID can be added again at once.
+Removing a device ID that is not a drive the page added does nothing.
 Times are Unix milliseconds.
 The `close` of a handle that changed nothing has `id` 0 and takes no reply, and its flushes are answered in WASM; a `create` that superseded or overwrote its file counts as a change.
 Byte-range locks and device controls are answered in WASM.

@@ -22,6 +22,7 @@ vi.mock('../../../crates/ironrdp-web/pkg/ironrdp_web', () => ({
 }));
 
 import {
+    addDrive,
     cameraH264,
     cameraSample,
     cameraWanted,
@@ -32,6 +33,7 @@ import {
     railWindowCommand,
     railWindowsCallback,
     remoteApp,
+    removeDrive,
 } from './main';
 
 describe('monitor layout extensions', () => {
@@ -135,5 +137,23 @@ describe('RemoteApp extensions', () => {
         app.program = '||calc';
 
         expect(captured.extensions[0].value).toEqual({ program: '||notepad' });
+    });
+});
+
+describe('drive extensions', () => {
+    beforeEach(() => {
+        captured.extensions.length = 0;
+    });
+
+    it('send the names and shapes the session parses', () => {
+        // oracle: mutant the extension names or payloads drifting from what crates/ironrdp-web/src/session.rs parses
+        // (`add_drive` with `{ deviceId, name }`, `remove_drive` with `{ deviceId }`).
+        addDrive({ deviceId: 1000, name: 'Thesis' });
+        removeDrive(1000);
+
+        expect(captured.extensions).toEqual([
+            { name: 'add_drive', value: { deviceId: 1000, name: 'Thesis' } },
+            { name: 'remove_drive', value: { deviceId: 1000 } },
+        ]);
     });
 });

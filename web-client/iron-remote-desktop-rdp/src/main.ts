@@ -388,6 +388,8 @@ export {
     drives,
     driveRequestCallback,
     driveReply,
+    addDrive,
+    removeDrive,
 } from './extensions';
 export type { RedirectedDrive, DriveRequest, DriveReply, DriveFileInfo } from './extensions';
 export type { PrintJobStreamCallbacks, RedirectedPrinter } from './extensions';
