@@ -135,9 +135,10 @@ struct LatestSlots {
 
 /// Teams call video waiting for the front end.
 ///
-/// Element changes and removals wait in order and are never dropped, as a lost removal would leave the element's last
-/// picture on screen. Each element keeps only its latest picture, which the receiver takes as fairly as the desktop
-/// image, so a busy call never holds back desktop or pointer updates.
+/// Removals are never dropped, as a lost removal would leave the element's last picture on screen. A change waiting for
+/// the front end takes the state of a later change of the same element, so each element has at most a removal and a
+/// change waiting, however fast the session changes it. Each element keeps only its latest picture, which the receiver
+/// takes as fairly as the desktop image, so a busy call never holds back desktop or pointer updates.
 #[cfg(feature = "teams-webrtc")]
 #[derive(Default)]
 struct TeamsVideoQueue {
@@ -150,6 +151,7 @@ struct TeamsVideoQueue {
 struct TeamsVideoState {
     /// Raised for each connection and when one ends, so that a renderer of an earlier connection queues nothing.
     connection: u64,
+    /// INVARIANT: per element, at most a removal followed by a change.
     changes: VecDeque<crate::teams::TeamsVideoEvent>,
     /// INVARIANT: at most one picture per element, each for an element in `elements`.
     pictures: VecDeque<(u64, crate::teams::VideoFrame)>,
@@ -192,12 +194,28 @@ impl TeamsVideoState {
                 {
                     self.pictures.retain(|(queued, _)| *queued != element_id);
                 }
-                self.changes.push_back(event);
+                let last = self
+                    .changes
+                    .iter_mut()
+                    .rev()
+                    .find(|queued| queued.element_id() == element_id);
+                match last {
+                    // The front end applies the latest state alone, so the waiting change takes it in its place.
+                    Some(queued @ TeamsVideoEvent::ElementChanged { .. }) => *queued = event,
+                    _ => self.changes.push_back(event),
+                }
             }
             TeamsVideoEvent::ElementRemoved { element_id } => {
                 self.elements.remove(&element_id);
                 self.pictures.retain(|(queued, _)| *queued != element_id);
-                self.changes.push_back(event);
+                // A waiting change shows nothing the removal leaves on screen, and one waiting removal suffices.
+                self.changes.retain(|queued| {
+                    !matches!(queued, TeamsVideoEvent::ElementChanged { element_id: queued, .. } if *queued == element_id)
+                });
+                let removal_waits = self.changes.iter().any(|queued| queued.element_id() == element_id);
+                if !removal_waits {
+                    self.changes.push_back(event);
+                }
             }
         }
     }

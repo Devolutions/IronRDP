@@ -224,7 +224,7 @@ fn elements_take_tiles_in_creation_order() {
     // A later change keeps the element's place.
     overlay.apply(changed(9, state(true, true, ObjectFit::Fill)));
 
-    let layout = overlay.layout(SESSION);
+    let layout = overlay.__test_layout(SESSION);
 
     let placed: Vec<_> = layout
         .iter()
@@ -245,11 +245,11 @@ fn elements_take_tiles_in_creation_order() {
 fn only_visible_elements_with_a_picture_are_drawn() {
     let mut overlay = TeamsVideoOverlay::default();
     overlay.apply(changed(1, state(true, false, ObjectFit::Fill)));
-    assert!(overlay.layout(SESSION).is_empty());
+    assert!(overlay.__test_layout(SESSION).is_empty());
 
     overlay.apply(picture(1, frame(1, 1, &[RED])));
     overlay.apply(changed(1, state(false, false, ObjectFit::Fill)));
-    assert!(overlay.layout(SESSION).is_empty());
+    assert!(overlay.__test_layout(SESSION).is_empty());
     assert_eq!(pixel(&composite(&overlay), FIRST_TILE.x, FIRST_TILE.y), SESSION_PIXEL);
 
     // The last picture shows again when the element does.
@@ -294,7 +294,7 @@ fn malformed_picture_is_ignored() {
 
     assert!(!overlay.apply(picture(1, frame(2, 2, &[RED]))));
 
-    assert!(overlay.layout(SESSION).is_empty());
+    assert!(overlay.__test_layout(SESSION).is_empty());
 }
 
 // oracle: mutant elements of a previous connection kept over the session of the next one
@@ -386,7 +386,7 @@ fn placed_element_shows_only_its_visible_region() {
 fn placed_element_without_visible_parts_is_not_drawn() {
     let overlay = placed_overlay(placed((100, 50, 300, 150), &[]));
 
-    assert!(overlay.layout(SESSION).is_empty());
+    assert!(overlay.__test_layout(SESSION).is_empty());
     assert!(composite(&overlay).iter().all(|&pixel| pixel == SESSION_PIXEL));
 }
 
@@ -400,7 +400,7 @@ fn elements_without_geometry_keep_the_corner_tiles() {
         overlay.apply(picture(element_id, frame(1, 1, &[RED])));
     }
 
-    let layout = overlay.layout(SESSION);
+    let layout = overlay.__test_layout(SESSION);
 
     let tiles_by_element: Vec<_> = layout
         .iter()

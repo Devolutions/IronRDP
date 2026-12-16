@@ -260,3 +260,29 @@ fn a_new_stream_drops_the_picture_of_the_previous_one() {
     assert_eq!(shown(&overlay_after(late)), shown(&blank));
     assert_eq!(shown(&overlay_after(events)), shown(&blank));
 }
+
+// oracle: mutant every element change appended while the front end is behind, so a session that keeps changing an
+// element grows the queue without bound
+#[test]
+fn an_element_changing_faster_than_the_front_end_reads_leaves_its_latest_state() {
+    let mut events = Vec::new();
+    for round in 0..1000u64 {
+        events.push(TeamsVideoEvent::ElementChanged {
+            element_id: 1,
+            state: showing(Some(round % 2), true, ObjectFit::Fill),
+        });
+        events.push(TeamsVideoEvent::ElementRemoved { element_id: 2 });
+        events.push(TeamsVideoEvent::ElementChanged {
+            element_id: 2,
+            state: showing(None, round % 2 == 0, ObjectFit::Fill),
+        });
+    }
+
+    let late = deliver_to_a_late_front_end(&events);
+
+    assert!(
+        late.len() <= 3,
+        "at most a change of 1, and a removal and a change of 2: {late:?}"
+    );
+    assert_eq!(shown(&overlay_after(late)), shown(&overlay_after(events)));
+}

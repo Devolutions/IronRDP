@@ -174,7 +174,9 @@ impl TeamsVideoOverlay {
 
     /// Where the elements with a picture to show are drawn on a desktop session image of `session_size`, in stacking
     /// order.
-    pub fn layout(&self, session_size: (u16, u16)) -> Vec<Placement> {
+    #[cfg(feature = "__test")]
+    #[doc(hidden)]
+    pub fn __test_layout(&self, session_size: (u16, u16)) -> Vec<Placement> {
         self.placements(Some(session_size))
             .into_iter()
             .map(|(placement, _)| placement)
@@ -293,12 +295,15 @@ impl<'a> Canvas<'a> {
         else {
             return;
         };
-        let areas: Vec<Rect> = match &placement.visible {
-            None => vec![tile],
-            Some(visible) => visible.iter().filter_map(|area| area.intersection(tile)).collect(),
-        };
+        // The whole tile without a visible region, else its visible parts.
+        let whole = placement.visible.is_none().then_some(tile);
+        let parts = placement
+            .visible
+            .iter()
+            .flatten()
+            .filter_map(|area| area.intersection(tile));
         let width = i64::from(self.area.width);
-        for area in areas {
+        for area in whole.into_iter().chain(parts) {
             for y in area.y..area.y + i64::from(area.height) {
                 for x in area.x..area.x + i64::from(area.width) {
                     let pixel = if placement.picture.contains(x, y) {

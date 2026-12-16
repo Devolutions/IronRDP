@@ -333,7 +333,7 @@ impl Encode for RpcResponse {
     }
 
     fn size(&self) -> usize {
-        self.to_json().len() + 1
+        self.to_json().len() + 1 /* NUL terminator */
     }
 }
 
@@ -419,7 +419,7 @@ impl Encode for RpcEvent {
     }
 
     fn size(&self) -> usize {
-        self.to_json().len() + 1
+        self.to_json().len() + 1 /* NUL terminator */
     }
 }
 

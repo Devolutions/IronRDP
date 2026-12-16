@@ -179,7 +179,7 @@ impl ClientMessage {
             Self::Init(init) => {
                 let mut control = ObjectWriter::new();
                 control
-                    .boolean("initSuccessful", init.status >= 0)
+                    .boolean("initSuccessful", 0 <= init.status)
                     .signed("initStatus", i64::from(init.status));
                 if let Some(activity_id) = &init.rdp_activity_id {
                     control.string("rdpActivityId", activity_id);
@@ -204,7 +204,7 @@ impl Encode for ClientMessage {
     }
 
     fn size(&self) -> usize {
-        self.to_text().len() + 1
+        self.to_text().len() + 1 /* NUL terminator */
     }
 }
 

@@ -89,6 +89,11 @@ The client sends no response; it answers with the `sessioninfo` event on `RDWebR
 | `features.appshareClientSupport`, `givecontrol`, `microphone`, `hid`, `datachannel`, `unifiedplan`, `e911info`, `sharesystemaudio`, `secondaryringer`, `mirrormyselfvideo`, `backgroundeffects` | `enabled` or `disabled` |
 | `features.maxSimulcastLayers`, `maxOutgoingResolution` | Numbers from the registry settings |
 
+IronRDP reports only what its backends serve, so it differs from Windows App here.
+It reports `screenshare`, `multimonitorscreenshare`, `appshare`, `appshareClientSupport`, `givecontrol`, `givecontrolv2`, `hid`, `e911info`, `sharesystemaudio`, `secondaryringer` and `backgroundeffects` as `disabled`, as its backends capture no screen, window or system audio and take no remote control.
+It reports `microphone` as `enabled` only when the media platform lists a microphone, and `mirrormyselfvideo` only when a video renderer is set.
+It reports `maxSimulcastLayers` as 1 and `maxOutgoingResolution` as the integrator's value, 720 by default; the defaults of Windows App's registry settings were not recovered.
+
 ### Object types and methods
 
 | Object type | Methods |
@@ -273,6 +278,8 @@ A `Ping` whose `messageName` is not exactly `Ping` or whose `timestamp` is not a
 | `dsEngaged` | boolean | Only as `true` |
 
 The `*_errc` members pack an error code as `(code << 3) | category`, with categories 0 to 4 and 7 for any other; which error category each index stands for (one of them is named `PluginError`) was not recovered.
+
+IronRDP never loads SlimCore, a path Windows App does not have, so it chose the `load_errc` it reports for the declined load: code 1 in category 7, the category for errors outside the named ones, which packs as 15.
 
 `ClientDownloadingSlimCore`: `{"contentType":"scpie","messageName":"ClientDownloadingSlimCore","requestId":<n>}` while the packages download.
 

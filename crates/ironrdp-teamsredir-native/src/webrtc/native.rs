@@ -111,7 +111,7 @@ impl MediaPlatform for NativeMedia {
         let mut capture = RdpeaiCaptureBackend::with_config(CaptureConfig {
             device: selector(device_id),
         });
-        let packet_size = FRAMES_PER_PACKET * 2;
+        let packet_size = FRAMES_PER_PACKET * 2 /* bytes per 16-bit mono frame */;
         let hr = capture.open(&format, &format, packet_size, packet_sink);
         if hr != 0 {
             warn!(hr, "Unable to open the microphone");
@@ -140,7 +140,7 @@ impl MediaPlatform for NativeMedia {
                 format: WaveFormat::OPUS,
                 n_channels: 2,
                 n_samples_per_sec: SAMPLE_RATE,
-                n_avg_bytes_per_sec: SAMPLE_RATE * 4,
+                n_avg_bytes_per_sec: SAMPLE_RATE * 4, /* bytes per 16-bit stereo frame */
                 n_block_align: 4,
                 bits_per_sample: 16,
                 data: None,

@@ -77,7 +77,7 @@ impl Endpoint {
                 assert_eq!(response.name, name);
                 assert_eq!(response.target.object_type, object_type);
                 assert!(
-                    response.hr >= 0,
+                    0 <= response.hr,
                     "{name} failed with {:#x}: {:?}",
                     response.hr,
                     response.error_details
@@ -339,7 +339,7 @@ fn data_channel_message_crosses_two_loopback_peers() {
     answerer.call(object_type::RTC_PEER_CONNECTION, answer_peer, method::CLOSE, vec![]);
 }
 
-// oracle: mutant a feature reported enabled that the backend cannot serve without a media platform
+// oracle: intent crates/ironrdp-teamsredir/PROTOCOL.md §Handshake (what IronRDP reports, where it differs from Windows App)
 #[test]
 fn session_info_reports_what_the_backend_supports() {
     let mut endpoint = Endpoint::new();

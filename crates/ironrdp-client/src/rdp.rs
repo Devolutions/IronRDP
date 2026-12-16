@@ -951,11 +951,14 @@ pub struct RdpInputSender {
             feature = "clipboard",
             feature = "usb",
             feature = "pnp",
-            feature = "remote-assistance"
+            feature = "remote-assistance",
+            feature = "teams-webrtc",
+            feature = "teams-slimcore",
+            all(windows, feature = "teams-webview")
         )),
         expect(
             dead_code,
-            reason = "ordered events are unavailable without the clipboard, usb, pnp or remote-assistance feature"
+            reason = "ordered events are unavailable without the clipboard, usb, pnp, remote-assistance or a Teams feature"
         )
     )]
     clipboard_sender: mpsc::UnboundedSender<RdpInputEvent>,
@@ -1106,6 +1109,24 @@ impl RdpInputSender {
         event: ironrdp_rdpeusb_native::UrbdrcEvent,
     ) -> Result<(), mpsc::error::SendError<RdpInputEvent>> {
         self.clipboard_sender.send(RdpInputEvent::Urbdrc(event))
+    }
+
+    /// Enqueues the messages a Teams redirection backend sends outside of its channel's `process` call, independently
+    /// of ordinary bounded input.
+    ///
+    /// Dropping one would break the call's signaling. The backends send them in answer to channel messages this
+    /// session loop already read, and as the media events of the calls the session set up.
+    #[cfg(any(
+        feature = "teams-webrtc",
+        feature = "teams-slimcore",
+        all(windows, feature = "teams-webview")
+    ))]
+    pub(crate) fn send_dvc_instance_messages(
+        &self,
+        messages: DvcInstanceMessages,
+    ) -> Result<(), mpsc::error::SendError<RdpInputEvent>> {
+        self.clipboard_sender
+            .send(RdpInputEvent::SendDvcInstanceMessages(messages))
     }
 
     /// Enqueues a PnP I/O reply or channel close independently of ordinary bounded input.
@@ -5264,6 +5285,26 @@ fn urbdrc_iteration(
     })
 }
 
+/// Sends the messages of a dynamic channel instance, or drops them when the instance closed while they waited.
+#[cfg(any(
+    feature = "twain",
+    feature = "teams-webrtc",
+    feature = "teams-slimcore",
+    all(windows, feature = "teams-webview")
+))]
+fn dvc_instance_iteration(messages: DvcInstanceMessages) -> SessionResult<ActiveSessionIteration> {
+    Ok(match messages.into_open() {
+        Some((channel_id, messages)) => {
+            trace!(channel_id, ?messages, "Send DVC messages");
+            ActiveSessionIteration::dvc(DvcMessageBatch::try_new(channel_id, messages).map_err(SessionError::pdu)?)
+        }
+        None => {
+            trace!("Dropping messages of a closed dynamic channel instance");
+            ActiveSessionIteration::outputs(Vec::new())
+        }
+    })
+}
+
 #[cfg(feature = "pnp")]
 fn pnp_iteration(
     active_stage: &mut ActiveStage,
@@ -5535,7 +5576,10 @@ async fn active_session(
         feature = "clipboard",
         feature = "usb",
         feature = "pnp",
-        feature = "remote-assistance"
+        feature = "remote-assistance",
+        feature = "teams-webrtc",
+        feature = "teams-slimcore",
+        all(windows, feature = "teams-webview")
     )))]
     let _ = clipboard_event_receiver;
 
@@ -5564,7 +5608,10 @@ async fn active_session(
                 feature = "clipboard",
                 feature = "usb",
                 feature = "pnp",
-                feature = "remote-assistance"
+                feature = "remote-assistance",
+                feature = "teams-webrtc",
+                feature = "teams-slimcore",
+                all(windows, feature = "teams-webview")
             ))]
             {
                 clipboard_event_receiver.recv().await
@@ -5573,7 +5620,10 @@ async fn active_session(
                 feature = "clipboard",
                 feature = "usb",
                 feature = "pnp",
-                feature = "remote-assistance"
+                feature = "remote-assistance",
+                feature = "teams-webrtc",
+                feature = "teams-slimcore",
+                all(windows, feature = "teams-webview")
             )))]
             {
                 core::future::pending::<Option<RdpInputEvent>>().await
@@ -5768,7 +5818,7 @@ async fn active_session(
                     }
                 }
                 clipboard_event = clipboard_event => {
-                    #[cfg(any(feature = "clipboard", feature = "usb", feature = "pnp", feature = "remote-assistance"))]
+                    #[cfg(any(feature = "clipboard", feature = "usb", feature = "pnp", feature = "remote-assistance", feature = "teams-webrtc", feature = "teams-slimcore", all(windows, feature = "teams-webview")))]
                     {
                         match clipboard_event {
                             #[cfg(feature = "clipboard")]
@@ -5783,12 +5833,18 @@ async fn active_session(
                             Some(RdpInputEvent::RemoteAssistanceControl { interact }) => {
                                 remote_assistance_control_iteration(&mut active_stage, interact)?
                             }
-                            // Only clipboard, USB, PnP and Remote Assistance events are queued on this channel.
+                            #[cfg(any(
+                                feature = "teams-webrtc",
+                                feature = "teams-slimcore",
+                                all(windows, feature = "teams-webview")
+                            ))]
+                            Some(RdpInputEvent::SendDvcInstanceMessages(messages)) => dvc_instance_iteration(messages)?,
+                            // Only clipboard, USB, PnP, Remote Assistance and Teams events are queued on this channel.
                             Some(_) => ActiveSessionIteration::outputs(Vec::new()),
                             None => return Err(ironrdp_session::general_err!("clipboard event channel closed")),
                         }
                     }
-                    #[cfg(not(any(feature = "clipboard", feature = "usb", feature = "pnp", feature = "remote-assistance")))]
+                    #[cfg(not(any(feature = "clipboard", feature = "usb", feature = "pnp", feature = "remote-assistance", feature = "teams-webrtc", feature = "teams-slimcore", all(windows, feature = "teams-webview"))))]
                     {
                         let _ = clipboard_event;
                         unreachable!("clipboard receive is pending without the clipboard feature")
@@ -5950,18 +6006,7 @@ async fn active_session(
                         feature = "teams-slimcore",
                         all(windows, feature = "teams-webview")
                     ))]
-                    RdpInputEvent::SendDvcInstanceMessages(messages) => match messages.into_open() {
-                        Some((channel_id, messages)) => {
-                            trace!(channel_id, ?messages, "Send DVC messages");
-                            ActiveSessionIteration::dvc(
-                                DvcMessageBatch::try_new(channel_id, messages).map_err(SessionError::pdu)?,
-                            )
-                        }
-                        None => {
-                            trace!("Dropping messages of a closed dynamic channel instance");
-                            ActiveSessionIteration::outputs(Vec::new())
-                        }
-                    },
+                    RdpInputEvent::SendDvcInstanceMessages(messages) => dvc_instance_iteration(messages)?,
                     #[cfg(feature = "pnp")]
                     RdpInputEvent::Pnp(request) => pnp_iteration(&mut active_stage, request)?,
                     #[cfg(feature = "remote-assistance")]

@@ -65,6 +65,15 @@ fn allowed_urls(#[case] url: &str) {
     assert!(is_allowed_url(url));
 }
 
+// oracle: mutant a host accepted only with a single label before an allowed domain, which would refuse pages such as
+// statics.teams.cdn.office.net
+#[rstest]
+#[case::two_labels("https://statics.teams.cdn.office.net/")]
+#[case::three_labels("https://a.b.c.teams.microsoft.com/v2")]
+fn subdomains_of_any_depth_are_allowed(#[case] url: &str) {
+    assert!(is_allowed_url(url));
+}
+
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Server messages
 #[rstest]
 #[case::http("http://teams.microsoft.com/")]

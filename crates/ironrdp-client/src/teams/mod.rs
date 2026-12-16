@@ -44,10 +44,10 @@ pub struct TeamsConfig {
 
 /// What the front end shows of one video element of a Teams call.
 ///
-/// Every element is announced by a [`TeamsVideoEvent::ElementChanged`] before its first picture, and element changes
-/// and removals arrive in order and are never dropped. While the front end is behind, it gets only the latest picture
-/// of each element, after the changes queued with it; no picture of an element follows its removal, or a change to
-/// the stream it shows.
+/// Every element is announced by a [`TeamsVideoEvent::ElementChanged`] before its first picture, and removals are never
+/// dropped. While the front end is behind, it gets each element's latest state, after a removal of it if one waits,
+/// and only the latest picture of each element, after the changes queued with it; no picture of an element follows
+/// its removal, or a change to the stream it shows.
 #[cfg(feature = "teams-webrtc")]
 #[derive(Debug)]
 pub enum TeamsVideoEvent {
@@ -57,6 +57,18 @@ pub enum TeamsVideoEvent {
     ElementChanged { element_id: u64, state: ElementState },
     /// The element is gone.
     ElementRemoved { element_id: u64 },
+}
+
+#[cfg(feature = "teams-webrtc")]
+impl TeamsVideoEvent {
+    /// The element the event is about.
+    pub fn element_id(&self) -> u64 {
+        match self {
+            Self::Frame { element_id, .. }
+            | Self::ElementChanged { element_id, .. }
+            | Self::ElementRemoved { element_id } => *element_id,
+        }
+    }
 }
 
 /// Registers the enabled SlimCore and WebView channels; [`attach_webrtc`] registers WebRTC redirection.
@@ -170,67 +182,25 @@ fn element_geometry(geometry: &ironrdp_rdpegt::MappedGeometry) -> ElementGeometr
 ///
 /// The session loop drops the messages of a channel instance that closed while they waited, even when the server
 /// reused its channel ID.
+///
+/// UNTESTED: the messages travel on the session's ordered protocol event queue, as clipboard and USB events do, so a
+/// full input queue neither delays nor drops them.
 #[cfg(any(
     feature = "teams-webrtc",
     feature = "teams-slimcore",
     all(windows, feature = "teams-webview")
 ))]
 fn channel_sender(input_sender: &RdpInputSender) -> ironrdp_teamsredir_native::ChannelSender {
-    use crate::rdp::RdpInputEvent;
-
-    let (queue, mut pending) = tokio::sync::mpsc::unbounded_channel::<RdpInputEvent>();
     let sender = input_sender.clone();
-    match tokio::runtime::Handle::try_current() {
-        Ok(runtime) => {
-            runtime.spawn(async move {
-                while let Some(mut event) = pending.recv().await {
-                    // The bounded input queue holds ordinary input too; wait for room instead of dropping.
-                    loop {
-                        match sender.try_send(event) {
-                            Ok(()) => break,
-                            Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
-                                event = returned;
-                                tokio::time::sleep(core::time::Duration::from_millis(2)).await;
-                            }
-                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
-                        }
-                    }
-                }
-                debug!("Teams channel forwarding ended");
-            });
-            Arc::new(move |channel_id, open, messages| {
-                queue
-                    .send(instance_messages(channel_id, open, messages))
-                    .map_err(|_| ironrdp_pdu::pdu_other_err!("send Teams DVC messages to the event loop"))
-            })
-        }
-        Err(_) => {
-            // Without a runtime to forward from, messages go straight to the bounded queue.
-            let sender = input_sender.clone();
-            Arc::new(move |channel_id, open, messages| {
-                sender
-                    .try_send(instance_messages(channel_id, open, messages))
-                    .map_err(|_| ironrdp_pdu::pdu_other_err!("send Teams DVC messages to the event loop"))
-            })
-        }
-    }
-}
-
-#[cfg(any(
-    feature = "teams-webrtc",
-    feature = "teams-slimcore",
-    all(windows, feature = "teams-webview")
-))]
-fn instance_messages(
-    channel_id: u32,
-    open: &Arc<core::sync::atomic::AtomicBool>,
-    messages: Vec<ironrdp_svc::SvcMessage>,
-) -> crate::rdp::RdpInputEvent {
-    crate::rdp::RdpInputEvent::SendDvcInstanceMessages(crate::rdp::DvcInstanceMessages::new(
-        channel_id,
-        messages,
-        Arc::clone(open),
-    ))
+    Arc::new(move |channel_id, open, messages| {
+        sender
+            .send_dvc_instance_messages(crate::rdp::DvcInstanceMessages::new(
+                channel_id,
+                messages,
+                Arc::clone(open),
+            ))
+            .map_err(|_| ironrdp_pdu::pdu_other_err!("send Teams DVC messages to the event loop"))
+    })
 }
 
 /// Decodes remote Teams video with one of the client's H.264 decoders.
