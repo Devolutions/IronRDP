@@ -72,6 +72,14 @@ impl MediaClock {
         self.anchor = None;
     }
 
+    /// Moves the clock to `position` at `now` without changing whether it runs.
+    pub fn seek(&mut self, position: MediaTime, now: Instant) {
+        self.position = position;
+        if self.anchor.is_some() {
+            self.anchor = Some(now);
+        }
+    }
+
     /// Changes the playback rate from `now` on; a rate that is not positive pauses the clock.
     pub fn set_rate(&mut self, rate: f64, now: Instant) {
         if rate.is_nan() || rate <= 0.0 {

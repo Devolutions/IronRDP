@@ -9,6 +9,8 @@ pub mod clock;
 pub mod engine;
 #[cfg(windows)]
 mod media_foundation;
+#[cfg(feature = "mmr")]
+pub mod mmr;
 pub mod picture;
 pub mod tsmf;
 

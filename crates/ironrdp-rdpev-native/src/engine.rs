@@ -1,4 +1,4 @@
-//! Media engine behind the TSMF handler.
+//! Media engine shared by the TSMF and multimedia redirection handlers.
 //!
 //! The engine keeps one renderer per presentation, with one stream per audio or video track.
 //! Each stream decodes on a worker thread of its own, through a [`DecoderBackend`]: video pictures wait for their
@@ -78,6 +78,92 @@ pub fn track_kind(media_type: &TsAmMediaType) -> Option<TrackKind> {
     }
 }
 
+/// Video codecs of the browser media pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VideoCodec {
+    H264,
+    Hevc,
+    Vp8,
+    Vp9,
+    Av1,
+    Mpeg2,
+    Mpeg4,
+    Vc1,
+}
+
+/// Audio codecs of the browser media pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AudioCodec {
+    Aac,
+    Mp3,
+    Opus,
+    Flac,
+    Vorbis,
+    Ac3,
+    Eac3,
+    Alac,
+    /// Interleaved signed 16-bit little-endian samples, which the engine plays without a decoder.
+    PcmS16,
+}
+
+/// A video track's format, as a browser describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoFormat {
+    pub codec: VideoCodec,
+    pub width: u32,
+    pub height: u32,
+    /// Codec configuration, such as the `avcC` record of H.264.
+    pub extra_data: Vec<u8>,
+}
+
+/// An audio track's format, as a browser describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioFormat {
+    pub codec: AudioCodec,
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// Codec configuration, such as the `AudioSpecificConfig` of AAC.
+    pub extra_data: Vec<u8>,
+}
+
+/// The format of a track.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrackFormat {
+    /// A DirectShow media type, as TSMF carries it.
+    DirectShow(TsAmMediaType),
+    /// A browser video configuration, as multimedia redirection carries it.
+    Video(VideoFormat),
+    /// A browser audio configuration, as multimedia redirection carries it.
+    Audio(AudioFormat),
+}
+
+impl TrackFormat {
+    /// Returns whether the track carries audio or video, or `None` for another DirectShow major type.
+    pub fn kind(&self) -> Option<TrackKind> {
+        match self {
+            Self::DirectShow(media_type) => track_kind(media_type),
+            Self::Video(_) => Some(TrackKind::Video),
+            Self::Audio(_) => Some(TrackKind::Audio),
+        }
+    }
+
+    /// Returns the format the engine plays without a decoder from the backend: 16-bit PCM with a sample rate and at
+    /// least one channel.
+    fn builtin_pcm(&self) -> Option<&AudioFormat> {
+        match self {
+            Self::Audio(
+                format @ AudioFormat {
+                    codec: AudioCodec::PcmS16,
+                    sample_rate: 1..,
+                    channels: 1..,
+                    ..
+                },
+            ) => Some(format),
+            _ => None,
+        }
+    }
+}
+
 /// A compressed sample.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Packet {
@@ -125,10 +211,17 @@ pub trait Decoder: Send {
 /// Creates decoders.
 pub trait DecoderBackend: Send + Sync {
     /// Returns whether a decoder for `format` can be created.
-    fn supports(&self, format: &TsAmMediaType) -> bool;
+    fn supports(&self, format: &TrackFormat) -> bool;
+
+    /// Returns whether a decoder can be created for each of `formats`, in order.
+    ///
+    /// A backend whose checks share costly setup checks them all at once.
+    fn supports_all(&self, formats: &[TrackFormat]) -> Vec<bool> {
+        formats.iter().map(|format| self.supports(format)).collect()
+    }
 
     /// Creates a decoder for `format`, on the thread that will use it.
-    fn create(&self, format: &TsAmMediaType) -> Option<Box<dyn Decoder>>;
+    fn create(&self, format: &TrackFormat) -> Option<Box<dyn Decoder>>;
 }
 
 /// Plays decoded audio.
@@ -157,37 +250,37 @@ pub struct SampleAck {
 
 /// Something the engine reports from [`MediaEngine::poll`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EngineEvent {
+pub enum EngineEvent<K> {
     /// A sample is due or was flushed, and can be acknowledged.
-    Ack {
-        key: Guid,
-        stream: StreamId,
-        ack: SampleAck,
-    },
+    Ack { key: K, stream: StreamId, ack: SampleAck },
     /// Every sample of a stream that ended was played.
-    StreamEnded { key: Guid, stream: StreamId },
+    StreamEnded { key: K, stream: StreamId },
+    /// The size of the pictures shown changed, or became known.
+    NaturalSize { key: K, width: u32, height: u32 },
+    /// A stream's decoder could not be created, so the stream plays nothing.
+    DecoderFailed { key: K, stream: StreamId },
 }
 
 /// What [`MediaEngine::poll`] returns.
 #[derive(Debug)]
-pub struct EnginePoll {
+pub struct EnginePoll<K> {
     /// Desktop regions to repaint, with their tightly packed RGBA rows.
     pub updates: Vec<(ExclusiveRectangle, Vec<u8>)>,
-    pub events: Vec<EngineEvent>,
+    pub events: Vec<EngineEvent<K>>,
 }
 
 /// The media engine.
 ///
-/// Renderers are identified by their TSMF presentation ID.
-pub struct MediaEngine {
+/// `K` identifies renderers, such as a TSMF presentation ID.
+pub struct MediaEngine<K> {
     backend: Arc<dyn DecoderBackend>,
     /// Creates the output of each audio stream, or `None` when audio streams are refused.
     audio_output: Option<AudioOutputFactory>,
     threaded: bool,
-    renderers: BTreeMap<Guid, Renderer>,
+    renderers: BTreeMap<K, Renderer>,
 }
 
-impl core::fmt::Debug for MediaEngine {
+impl<K> core::fmt::Debug for MediaEngine<K> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("MediaEngine")
             .field("renderers", &self.renderers.len())
@@ -195,7 +288,7 @@ impl core::fmt::Debug for MediaEngine {
     }
 }
 
-impl MediaEngine {
+impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
     /// Creates an engine that decodes on a worker thread per stream and refuses audio streams.
     pub fn new(backend: Arc<dyn DecoderBackend>) -> Self {
         Self {
@@ -221,31 +314,58 @@ impl MediaEngine {
     }
 
     /// Returns whether a stream of `format` can be played.
-    pub fn supports(&self, format: &TsAmMediaType) -> bool {
-        match track_kind(format) {
-            None => false,
-            Some(TrackKind::Audio) if self.audio_output.is_none() => false,
-            Some(_) => self.backend.supports(format),
+    pub fn supports(&self, format: &TrackFormat) -> bool {
+        self.decide(format).unwrap_or_else(|| self.backend.supports(format))
+    }
+
+    /// Returns whether a stream of each of `formats` can be played, in order, checking them with the backend at once.
+    pub fn supports_all(&self, formats: &[TrackFormat]) -> Vec<bool> {
+        let decided = formats.iter().map(|format| self.decide(format)).collect::<Vec<_>>();
+        let undecided = formats
+            .iter()
+            .zip(&decided)
+            .filter(|(_, decided)| decided.is_none())
+            .map(|(format, _)| format.clone())
+            .collect::<Vec<_>>();
+        let mut checked = self.backend.supports_all(&undecided).into_iter();
+        decided
+            .into_iter()
+            .map(|decided| decided.unwrap_or_else(|| checked.next().unwrap_or(false)))
+            .collect()
+    }
+
+    /// Returns whether a stream of `format` can be played when the engine decides it without the backend: a format
+    /// of no known kind, audio without an output, or PCM the engine plays itself.
+    fn decide(&self, format: &TrackFormat) -> Option<bool> {
+        match format.kind() {
+            None => Some(false),
+            Some(TrackKind::Audio) if self.audio_output.is_none() => Some(false),
+            Some(_) => format.builtin_pcm().map(|_| true),
         }
     }
 
     /// Opens a renderer; an open one is left as it is.
-    pub fn open(&mut self, key: Guid) {
+    pub fn open(&mut self, key: K) {
         self.renderers.entry(key).or_insert_with(Renderer::new);
     }
 
     /// Closes a renderer and stops its streams.
-    pub fn close(&mut self, key: Guid) {
+    pub fn close(&mut self, key: K) {
         if self.renderers.remove(&key).is_some() {
             debug!(?key, "Closed a media renderer");
         }
     }
 
+    /// Closes every renderer.
+    pub fn clear(&mut self) {
+        self.renderers.clear();
+    }
+
     /// Adds a stream and starts its decoder, returning whether its format can be played.
     ///
     /// A stream with the same ID is replaced.
-    pub fn add_stream(&mut self, key: Guid, stream: StreamId, format: TsAmMediaType) -> bool {
-        let Some(kind) = track_kind(&format) else {
+    pub fn add_stream(&mut self, key: K, stream: StreamId, format: TrackFormat) -> bool {
+        let Some(kind) = format.kind() else {
             return false;
         };
         if !self.supports(&format) {
@@ -261,13 +381,13 @@ impl MediaEngine {
             format,
             backend: Arc::clone(&self.backend),
             decoder: None,
+            decoder_failed: false,
             audio_factory: self.audio_output.clone(),
             audio: None,
             pending_audio: VecDeque::new(),
             pictures: Arc::clone(&renderer.pictures),
             flush_generation: Arc::clone(&renderer.flush_generation),
             clock: Arc::clone(&renderer.clock),
-            failed: false,
             progress: Arc::clone(&progress),
             ends_pending: 0,
             volume: renderer.effective_volume(),
@@ -293,14 +413,52 @@ impl MediaEngine {
                 end_time: None,
                 end_of_stream: false,
                 ended_reported: false,
+                failures_reported: 0,
             },
         );
         true
     }
 
-    pub fn remove_stream(&mut self, key: Guid, stream: StreamId) {
-        if let Some(renderer) = self.renderers.get_mut(&key) {
-            renderer.streams.remove(&stream);
+    /// Switches a stream to another format under the same ID, and returns whether the new format can be played.
+    ///
+    /// The samples queued before the switch are still decoded in the old format, and play before the ones after it.
+    /// A stream whose new format cannot be played is removed, and one whose new format is of another kind is replaced.
+    pub fn reconfigure_stream(&mut self, key: K, stream: StreamId, format: TrackFormat) -> bool {
+        let supported = self.supports(&format);
+        let Some(renderer) = self.renderers.get_mut(&key) else {
+            return false;
+        };
+        if let Some(existing) = renderer.streams.get_mut(&stream)
+            && supported
+            && format.kind() == Some(existing.kind)
+        {
+            // The worker switches decoders in order, so the pictures of the old format all come before the new ones.
+            existing.worker.send(Command::Reconfigure(format));
+            return true;
+        }
+        self.remove_stream(key, stream);
+        supported && self.add_stream(key, stream, format)
+    }
+
+    /// Removes a stream and stops its worker.
+    ///
+    /// The pictures of a removed video stream are dropped, including any its worker is still decoding.
+    pub fn remove_stream(&mut self, key: K, stream: StreamId) {
+        let Some(renderer) = self.renderers.get_mut(&key) else {
+            return;
+        };
+        if renderer
+            .streams
+            .remove(&stream)
+            .is_some_and(|removed| removed.kind == TrackKind::Video)
+        {
+            // The worker keeps handling the commands it already received, so its pictures are invalidated as a flush
+            // invalidates the pictures from before a seek.
+            // UNTESTED: no test removes a video stream while its worker is decoding; without this, a picture it
+            // publishes afterwards would show behind the pictures of a stream added in its place.
+            let mut pictures = lock(&renderer.pictures);
+            renderer.flush_generation.fetch_add(1, Ordering::AcqRel);
+            pictures.clear();
         }
     }
 
@@ -308,7 +466,7 @@ impl MediaEngine {
     ///
     /// A sample that would take the stream past [`MAX_QUEUED_PACKET_BYTES`] is dropped and acknowledged by the next
     /// poll, and a video stream then drops samples until its next key frame.
-    pub fn push(&mut self, key: Guid, stream: StreamId, packet: Packet, ack: Option<SampleAck>) {
+    pub fn push(&mut self, key: K, stream: StreamId, packet: Packet, ack: Option<SampleAck>) {
         let Some(renderer) = self.renderers.get_mut(&key) else {
             return;
         };
@@ -358,7 +516,7 @@ impl MediaEngine {
     }
 
     /// Marks the end of a stream's samples until it is flushed or receives more.
-    pub fn end_of_stream(&mut self, key: Guid, stream: StreamId) {
+    pub fn end_of_stream(&mut self, key: K, stream: StreamId) {
         if let Some(stream) = self
             .renderers
             .get_mut(&key)
@@ -373,7 +531,7 @@ impl MediaEngine {
     /// Drops the queued samples of one stream, or of every stream of the renderer.
     ///
     /// Pending acknowledgments are reported by the next poll, so that the server does not wait for them.
-    pub fn flush(&mut self, key: Guid, stream: Option<StreamId>) {
+    pub fn flush(&mut self, key: K, stream: Option<StreamId>) {
         let Some(renderer) = self.renderers.get_mut(&key) else {
             return;
         };
@@ -405,7 +563,7 @@ impl MediaEngine {
     }
 
     /// Starts or resumes playback, from `position` when given.
-    pub fn start(&mut self, key: Guid, position: Option<MediaTime>, now: Instant) {
+    pub fn start(&mut self, key: K, position: Option<MediaTime>, now: Instant) {
         if let Some(renderer) = self.renderers.get_mut(&key) {
             lock(&renderer.clock).start(position, now);
             if position.is_some() {
@@ -414,23 +572,48 @@ impl MediaEngine {
         }
     }
 
-    pub fn pause(&mut self, key: Guid, now: Instant) {
+    pub fn pause(&mut self, key: K, now: Instant) {
         if let Some(renderer) = self.renderers.get(&key) {
             lock(&renderer.clock).pause(now);
         }
     }
 
+    /// Moves the clock to `position` without changing whether it runs.
+    pub fn seek(&mut self, key: K, position: MediaTime, now: Instant) {
+        if let Some(renderer) = self.renderers.get_mut(&key) {
+            lock(&renderer.clock).seek(position, now);
+            renderer.current = None;
+        }
+    }
+
+    /// Returns the renderer's media time at `now`.
+    pub fn position(&self, key: K, now: Instant) -> Option<MediaTime> {
+        Some(lock(&self.renderers.get(&key)?.clock).time(now))
+    }
+
+    /// Returns whether the renderer's clock runs.
+    pub fn is_running(&self, key: K) -> bool {
+        self.renderers
+            .get(&key)
+            .is_some_and(|renderer| lock(&renderer.clock).is_running())
+    }
+
+    /// Returns the end time of the latest sample queued on a stream since it was last flushed.
+    pub fn buffered_until(&self, key: K, stream: StreamId) -> Option<MediaTime> {
+        self.renderers.get(&key)?.streams.get(&stream)?.end_time
+    }
+
     /// Changes the playback rate; a rate that is not positive pauses.
     ///
     /// Audio is not played at a rate other than 1, as the engine does not stretch it.
-    pub fn set_rate(&mut self, key: Guid, rate: f64, now: Instant) {
+    pub fn set_rate(&mut self, key: K, rate: f64, now: Instant) {
         if let Some(renderer) = self.renderers.get(&key) {
             lock(&renderer.clock).set_rate(rate, now);
         }
     }
 
     /// Sets the volume, from 0 to 1, and whether the audio is muted.
-    pub fn set_volume(&mut self, key: Guid, volume: f32, muted: bool) {
+    pub fn set_volume(&mut self, key: K, volume: f32, muted: bool) {
         if let Some(renderer) = self.renderers.get_mut(&key) {
             renderer.volume = if volume.is_finite() {
                 volume.clamp(0.0, 1.0)
@@ -450,7 +633,7 @@ impl MediaEngine {
     }
 
     /// Places the video, or hides it with `None`.
-    pub fn set_placement(&mut self, key: Guid, placement: Option<Placement>) {
+    pub fn set_placement(&mut self, key: K, placement: Option<Placement>) {
         if let Some(renderer) = self.renderers.get_mut(&key) {
             if renderer.placement != placement {
                 renderer.placement = placement;
@@ -460,7 +643,7 @@ impl MediaEngine {
     }
 
     /// Shows only part of the picture.
-    pub fn set_source_rect(&mut self, key: Guid, source: NormalizedRect) {
+    pub fn set_source_rect(&mut self, key: K, source: NormalizedRect) {
         if let Some(renderer) = self.renderers.get_mut(&key) {
             renderer.source = source;
             renderer.recompose = true;
@@ -468,7 +651,7 @@ impl MediaEngine {
     }
 
     /// Shows the pictures that are due, releases due audio and acknowledgments, and reports what changed.
-    pub fn poll(&mut self, now: Instant, desktop_width: u16, desktop_height: u16) -> EnginePoll {
+    pub fn poll(&mut self, now: Instant, desktop_width: u16, desktop_height: u16) -> EnginePoll<K> {
         let mut poll = EnginePoll {
             updates: Vec::new(),
             events: Vec::new(),
@@ -502,12 +685,14 @@ struct Renderer {
     streams: BTreeMap<StreamId, Stream>,
     /// Decoded pictures in presentation order, filled by the video workers.
     pictures: Arc<Mutex<VecDeque<Picture>>>,
-    /// Raised by each flush of a video stream.
+    /// Raised by each flush or removal of a video stream.
     ///
-    /// INVARIANT: raised only under the `pictures` lock, so a picture decoded from a sample pushed before a flush is
-    /// never published after it.
+    /// INVARIANT: raised only under the `pictures` lock, so a picture decoded from a sample pushed before a flush or
+    /// removal is never published after it.
     flush_generation: Arc<AtomicU64>,
     current: Option<Picture>,
+    /// Size of the latest picture shown, as last reported.
+    natural_size: Option<(u32, u32)>,
     recompose: bool,
     placement: Option<Placement>,
     source: NormalizedRect,
@@ -525,6 +710,7 @@ impl Renderer {
             pictures: Arc::new(Mutex::new(VecDeque::new())),
             flush_generation: Arc::new(AtomicU64::new(0)),
             current: None,
+            natural_size: None,
             recompose: false,
             placement: None,
             source: NormalizedRect::FULL,
@@ -538,7 +724,14 @@ impl Renderer {
         if self.muted { 0.0 } else { self.volume }
     }
 
-    fn poll(&mut self, key: Guid, now: Instant, desktop_width: u16, desktop_height: u16, poll: &mut EnginePoll) {
+    fn poll<K: Copy>(
+        &mut self,
+        key: K,
+        now: Instant,
+        desktop_width: u16,
+        desktop_height: u16,
+        poll: &mut EnginePoll<K>,
+    ) {
         let (media_now, running) = {
             let clock = lock(&self.clock);
             (clock.time(now), clock.is_running())
@@ -562,6 +755,14 @@ impl Renderer {
                 }
             }
             if let Some(due) = due {
+                if self.natural_size != Some((due.width, due.height)) {
+                    self.natural_size = Some((due.width, due.height));
+                    poll.events.push(EngineEvent::NaturalSize {
+                        key,
+                        width: due.width,
+                        height: due.height,
+                    });
+                }
                 self.current = Some(due);
                 self.recompose = true;
             }
@@ -600,6 +801,11 @@ impl Renderer {
                 stream.ended_reported = true;
                 poll.events.push(EngineEvent::StreamEnded { key, stream: *id });
             }
+            let failures = stream.progress.failures.load(Ordering::Acquire);
+            if stream.failures_reported < failures {
+                stream.failures_reported = failures;
+                poll.events.push(EngineEvent::DecoderFailed { key, stream: *id });
+            }
         }
     }
 }
@@ -619,6 +825,8 @@ struct Stream {
     end_time: Option<MediaTime>,
     end_of_stream: bool,
     ended_reported: bool,
+    /// Decoder creation failures already reported.
+    failures_reported: u64,
 }
 
 /// How far a stream's worker got, as the engine reads it.
@@ -630,6 +838,8 @@ struct StreamProgress {
     processed: AtomicU64,
     /// End-of-stream markers whose output the worker drained and handed out.
     ends_done: AtomicU64,
+    /// Times creating a decoder failed; each failure drops the stream's samples until its format changes.
+    failures: AtomicU64,
 }
 
 enum Command {
@@ -641,6 +851,8 @@ enum Command {
     EndOfStream,
     Flush,
     Volume(f32),
+    /// Decodes the samples that follow in another format of the same kind.
+    Reconfigure(TrackFormat),
 }
 
 enum Worker {
@@ -700,10 +912,12 @@ impl Worker {
 /// Decoding and audio output of one stream.
 struct WorkerCore {
     kind: TrackKind,
-    format: TsAmMediaType,
+    format: TrackFormat,
     backend: Arc<dyn DecoderBackend>,
     /// Created on the first sample, on the thread that uses it.
     decoder: Option<Box<dyn Decoder>>,
+    /// Creating a decoder for `format` failed, so its samples are dropped.
+    decoder_failed: bool,
     /// INVARIANT: `Some` for an audio stream, as the engine refuses audio streams without it.
     audio_factory: Option<AudioOutputFactory>,
     audio: Option<Box<dyn AudioOutput>>,
@@ -711,8 +925,6 @@ struct WorkerCore {
     pictures: Arc<Mutex<VecDeque<Picture>>>,
     flush_generation: Arc<AtomicU64>,
     clock: Arc<Mutex<MediaClock>>,
-    /// Whether creating the decoder failed, after which the stream's samples are dropped.
-    failed: bool,
     progress: Arc<StreamProgress>,
     /// End-of-stream markers drained whose audio is still pending.
     ends_pending: u64,
@@ -721,12 +933,20 @@ struct WorkerCore {
 
 impl WorkerCore {
     fn decoder(&mut self) -> Option<&mut Box<dyn Decoder>> {
-        if self.decoder.is_none() && !self.failed {
-            match self.backend.create(&self.format) {
+        if self.decoder.is_none() && !self.decoder_failed {
+            let decoder: Option<Box<dyn Decoder>> = match self.format.builtin_pcm() {
+                Some(format) => Some(Box::new(PcmDecoder {
+                    sample_rate: format.sample_rate,
+                    channels: format.channels,
+                })),
+                None => self.backend.create(&self.format),
+            };
+            match decoder {
                 Some(decoder) => self.decoder = Some(decoder),
                 None => {
                     warn!(format = ?self.format, "Failed to create a media decoder");
-                    self.failed = true;
+                    self.decoder_failed = true;
+                    self.progress.failures.fetch_add(1, Ordering::AcqRel);
                 }
             }
         }
@@ -744,6 +964,12 @@ impl WorkerCore {
                         self.progress.ends_done.fetch_add(1, Ordering::AcqRel);
                     }
                     Command::Volume(volume) => self.handle(Command::Volume(volume)),
+                    Command::Reconfigure(format) => {
+                        // The flush drops what the old decoder holds, so it is not drained.
+                        self.decoder = None;
+                        self.decoder_failed = false;
+                        self.format = format;
+                    }
                     Command::Flush => {}
                 }
             }
@@ -751,7 +977,11 @@ impl WorkerCore {
         while let Some(command) = backlog.front() {
             // A video stream waits while the pictures waiting to be shown fill the queue.
             let full = self.kind == TrackKind::Video && MAX_QUEUED_PICTURES <= lock(&self.pictures).len();
-            if matches!(command, Command::Packet { .. } | Command::EndOfStream) && full {
+            if matches!(
+                command,
+                Command::Packet { .. } | Command::EndOfStream | Command::Reconfigure(_)
+            ) && full
+            {
                 break;
             }
             if let Some(command) = backlog.pop_front() {
@@ -810,6 +1040,15 @@ impl WorkerCore {
                 if let Some(audio) = self.audio.as_mut() {
                     audio.set_volume(volume);
                 }
+            }
+            Command::Reconfigure(format) => {
+                // The output the old decoder still holds plays before that of the new format.
+                if let Some(decoder) = self.decoder.as_mut() {
+                    decoder.drain(&mut decoded);
+                }
+                self.decoder = None;
+                self.decoder_failed = false;
+                self.format = format;
             }
         }
         for output in decoded {
@@ -877,4 +1116,27 @@ impl WorkerCore {
         }
         self.settle_ends();
     }
+}
+
+/// Plays interleaved signed 16-bit little-endian samples as they are.
+struct PcmDecoder {
+    sample_rate: u32,
+    channels: u16,
+}
+
+impl Decoder for PcmDecoder {
+    fn decode(&mut self, packet: &Packet, out: &mut Vec<Decoded>) {
+        out.push(Decoded::Audio(PcmBlock {
+            time: packet.time,
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+            samples: packet
+                .data
+                .chunks_exact(2)
+                .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                .collect(),
+        }));
+    }
+
+    fn flush(&mut self) {}
 }

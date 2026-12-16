@@ -3075,6 +3075,7 @@ dependencies = [
  "ironrdp-egfx-native",
  "ironrdp-gfxredir",
  "ironrdp-graphics",
+ "ironrdp-mmr",
  "ironrdp-mstsgu",
  "ironrdp-pdu",
  "ironrdp-propertyset",
@@ -3370,6 +3371,7 @@ dependencies = [
  "ironrdp-egfx",
  "ironrdp-gfxredir",
  "ironrdp-graphics",
+ "ironrdp-mmr",
  "ironrdp-pdu",
  "ironrdp-rail",
  "ironrdp-rdpadrv",
@@ -3446,6 +3448,17 @@ dependencies = [
  "bitvec",
  "ironrdp-pdu",
  "smallvec",
+]
+
+[[package]]
+name = "ironrdp-mmr"
+version = "0.1.0"
+dependencies = [
+ "ironrdp-core 0.3.1",
+ "ironrdp-dvc",
+ "ironrdp-pdu",
+ "ironrdp-svc",
+ "tracing",
 ]
 
 [[package]]
@@ -3817,6 +3830,7 @@ dependencies = [
 name = "ironrdp-rdpev-native"
 version = "0.1.0"
 dependencies = [
+ "ironrdp-mmr",
  "ironrdp-pdu",
  "ironrdp-rdpev",
  "ironrdp-rdpsnd",
@@ -4191,6 +4205,7 @@ dependencies = [
  "ironrdp-gfxredir",
  "ironrdp-graphics",
  "ironrdp-input",
+ "ironrdp-mmr",
  "ironrdp-pdu",
  "ironrdp-propertyset",
  "ironrdp-rail",
@@ -4270,6 +4285,7 @@ dependencies = [
  "ironrdp-gfxredir",
  "ironrdp-graphics",
  "ironrdp-input",
+ "ironrdp-mmr",
  "ironrdp-mstsgu",
  "ironrdp-pdu",
  "ironrdp-propertyset",

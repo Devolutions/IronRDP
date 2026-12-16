@@ -1,13 +1,15 @@
-//! Media redirection: TSMF video redirection ([MS-RDPEV]).
+//! Media redirection: TSMF video redirection ([MS-RDPEV]) and Azure Virtual Desktop multimedia redirection
+//! (`com.microsoft.rdc.dvc.mmr.1`).
 //!
 //! The media is decoded on this computer with the platform's decoders (Media Foundation on Windows), and the video is
-//! painted into the desktop image at the place the server gives, as video optimized remoting does. Where no decoder
-//! backend exists, the client does not offer the TSMF channel, and the server renders the media itself as it does for
-//! any client without it.
+//! painted into the desktop image at the place the server gives, as video optimized remoting does.
+//! Where no decoder backend exists, the client offers neither channel, and the server renders the media itself as it
+//! does for any client without them.
 //!
 //! [MS-RDPEV]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpev/
 
 use core::time::Duration;
+#[cfg(feature = "tsmf")]
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -16,23 +18,29 @@ use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageOutput, SessionResult};
 
 /// `.rdp` property enabling TSMF video redirection (IronRDP extension).
+#[cfg(feature = "tsmf")]
 pub const TSMF_PROPERTY: &str = "ironrdp_tsmf";
+
+/// `.rdp` property enabling Azure Virtual Desktop multimedia redirection (IronRDP extension).
+#[cfg(feature = "mmr")]
+pub const MMR_PROPERTY: &str = "ironrdp_multimediaredirection";
 
 /// How often the loop comes back while messages wait for a free dynamic channel batch.
 const RETRY_INTERVAL: Duration = Duration::from_millis(1);
 
+#[cfg(feature = "tsmf")]
 mod tsmf {
     use std::sync::{Arc, Mutex};
 
     use ironrdp_core::impl_as_any;
     use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DvcMessage, DvcProcessor};
     use ironrdp_pdu::PduResult;
+    use ironrdp_rdpev::pdu::Guid;
     use ironrdp_rdpev::pdu::{AudioSupport, ClientEventId, PlatformCapability};
     use ironrdp_rdpev::{ClientCapabilities, PendingMessages, TsmfClient, TsmfSession};
     #[cfg(feature = "sound")]
     use ironrdp_rdpev_native::NativeAudioOutput;
-    use ironrdp_rdpev_native::engine::EngineEvent;
-    use ironrdp_rdpev_native::engine::MediaEngine;
+    use ironrdp_rdpev_native::engine::{EngineEvent, MediaEngine};
     use ironrdp_rdpev_native::tsmf::{TsmfPlayer, tsmf_handler};
     use tracing::debug;
 
@@ -110,7 +118,7 @@ mod tsmf {
     }
 
     /// Queues the acknowledgments and notifications of a poll.
-    pub(super) fn queue(shared: &mut Shared, events: Vec<EngineEvent>) {
+    pub(super) fn queue(shared: &mut Shared, events: Vec<EngineEvent<Guid>>) {
         for event in events {
             let session = &shared.session;
             let encoded = match event {
@@ -120,6 +128,9 @@ mod tsmf {
                 EngineEvent::StreamEnded { key, stream } => {
                     session.client_event(key, stream, ClientEventId::END_OF_STREAM, Vec::new())
                 }
+                // TSMF has no message for these: the server learns the video size from the stream it sends, and a
+                // stream without a decoder never acknowledges its samples.
+                EngineEvent::NaturalSize { .. } | EngineEvent::DecoderFailed { .. } => continue,
             };
             match encoded {
                 Ok(encoded) => shared.outgoing.push(encoded),
@@ -130,7 +141,80 @@ mod tsmf {
     }
 }
 
+#[cfg(feature = "mmr")]
+mod mmr {
+    use ironrdp_core::impl_as_any;
+    use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DvcMessage, DvcProcessor};
+    use ironrdp_mmr::client::MmrClient;
+    use ironrdp_pdu::PduResult;
+    use ironrdp_rdpev::PendingMessages;
+    #[cfg(feature = "sound")]
+    use ironrdp_rdpev_native::NativeAudioOutput;
+    use ironrdp_rdpev_native::engine::MediaEngine;
+    use ironrdp_rdpev_native::mmr::{MmrPlayer, mmr_handler};
+    use tracing::debug;
+
+    /// The multimedia redirection channel processor, with the renderers' player.
+    pub(super) struct MmrChannel {
+        pub(super) client: MmrClient,
+        pub(super) player: MmrPlayer,
+        /// Requests the player made, waiting for a dynamic channel batch of their own.
+        pub(super) outgoing: PendingMessages,
+    }
+
+    impl_as_any!(MmrChannel);
+
+    impl DvcProcessor for MmrChannel {
+        fn channel_name(&self) -> &str {
+            self.client.channel_name()
+        }
+
+        fn max_message_size(&self) -> Option<usize> {
+            self.client.max_message_size()
+        }
+
+        fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
+            self.outgoing = PendingMessages::default();
+            self.client.start(channel_id)
+        }
+
+        fn process(&mut self, channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+            self.client.process(channel_id, payload)
+        }
+
+        fn close(&mut self, channel_id: u32) {
+            self.outgoing = PendingMessages::default();
+            self.client.close(channel_id);
+        }
+    }
+
+    impl DvcClientProcessor for MmrChannel {}
+
+    pub(super) fn attach(drdynvc: DrdynvcClient, sound: bool) -> DrdynvcClient {
+        // Without decoders the client could play nothing, so it does not offer the channel at all.
+        let Some(backend) = ironrdp_rdpev_native::platform_backend() else {
+            debug!("No media decoder backend on this platform; multimedia redirection stays off");
+            return drdynvc;
+        };
+        let engine = MediaEngine::new(backend);
+        // Without sound redirection redirected media is silent too: the engine, given no audio output, refuses audio
+        // streams, so no audio codec is advertised.
+        let engine = match sound {
+            #[cfg(feature = "sound")]
+            true => engine.with_audio(NativeAudioOutput::factory()),
+            _ => engine,
+        };
+        let (handler, player) = mmr_handler(engine, ("IronRDP".to_owned(), env!("CARGO_PKG_VERSION").to_owned()));
+        drdynvc.with_dynamic_channel_factory(ironrdp_mmr::CHANNEL_NAME, move || MmrChannel {
+            client: MmrClient::new(Box::new(handler.clone())),
+            player: player.clone(),
+            outgoing: PendingMessages::default(),
+        })
+    }
+}
+
 /// Registers the TSMF video redirection channel; `sound` tells whether the session plays the remote computer's sound.
+#[cfg(feature = "tsmf")]
 pub(crate) fn attach_tsmf(drdynvc: DrdynvcClient, enabled: bool, sound: bool) -> DrdynvcClient {
     if !enabled {
         return drdynvc;
@@ -138,15 +222,28 @@ pub(crate) fn attach_tsmf(drdynvc: DrdynvcClient, enabled: bool, sound: bool) ->
     tsmf::attach(drdynvc, sound)
 }
 
+/// Registers the multimedia redirection channel when the platform has media decoders; `sound` tells whether the
+/// session plays the remote computer's sound.
+#[cfg(feature = "mmr")]
+pub(crate) fn attach_mmr(drdynvc: DrdynvcClient, enabled: bool, sound: bool) -> DrdynvcClient {
+    if !enabled {
+        return drdynvc;
+    }
+    mmr::attach(drdynvc, sound)
+}
+
 /// The media redirection state the session loop keeps.
 ///
 /// Every TSMF channel shares one state, which outlives the channels: once a channel was seen, the loop keeps
 /// presenting and acknowledging even while the server has no channel open, or after the latest one closed.
+/// The multimedia redirection channel is looked up on each iteration instead, as its renderers close with it.
 #[derive(Default)]
 pub(crate) struct MediaRedirection {
+    #[cfg(feature = "tsmf")]
     shared: Option<Arc<Mutex<tsmf::Shared>>>,
 }
 
+#[cfg(feature = "tsmf")]
 impl MediaRedirection {
     fn shared(&mut self, active_stage: &ActiveStage) -> Option<Arc<Mutex<tsmf::Shared>>> {
         if self.shared.is_none() {
@@ -162,13 +259,37 @@ impl MediaRedirection {
 ///
 /// UNTESTED: the retry while messages wait. No client test drives the session loop; check it when changing how the
 /// loop schedules media.
-pub(crate) fn deadline(media: &mut MediaRedirection, active_stage: &ActiveStage) -> Option<tokio::time::Instant> {
+pub(crate) fn deadline(
+    #[cfg_attr(
+        not(feature = "tsmf"),
+        expect(unused_variables, reason = "only TSMF keeps state in `media`")
+    )]
+    media: &mut MediaRedirection,
+    active_stage: &ActiveStage,
+) -> Option<tokio::time::Instant> {
     let now = Instant::now();
-    let shared = media.shared(active_stage)?;
-    let shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
-    let retry = (!shared.outgoing.is_empty()).then(|| now + RETRY_INTERVAL);
-    let next = retry.into_iter().chain(shared.player.next_deadline(now)).min()?;
-    Some(tokio::time::Instant::from_std(next))
+    let mut next: Option<Instant> = None;
+    #[cfg(feature = "tsmf")]
+    if let Some(shared) = media.shared(active_stage) {
+        let shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let retry = (!shared.outgoing.is_empty()).then(|| now + RETRY_INTERVAL);
+        next = next
+            .into_iter()
+            .chain(retry)
+            .chain(shared.player.next_deadline(now))
+            .min();
+    }
+    #[cfg(feature = "mmr")]
+    if let Some(channel) = active_stage.get_dvc::<mmr::MmrChannel>() {
+        let channel = channel.processor();
+        let retry = (!channel.outgoing.is_empty()).then(|| now + RETRY_INTERVAL);
+        next = next
+            .into_iter()
+            .chain(retry)
+            .chain(channel.player.next_deadline(now))
+            .min();
+    }
+    Some(tokio::time::Instant::from_std(next?))
 }
 
 /// Composites the pictures due now into `image` and queues the messages for the server.
@@ -181,21 +302,46 @@ pub(crate) fn deadline(media: &mut MediaRedirection, active_stage: &ActiveStage)
 /// route. The queue's own rules are tested on [`ironrdp_rdpev::PendingMessages`]; no client test drives the session
 /// loop.
 pub(crate) fn present(
+    #[cfg_attr(
+        not(feature = "tsmf"),
+        expect(unused_variables, reason = "only TSMF keeps state in `media`")
+    )]
     media: &mut MediaRedirection,
     active_stage: &mut ActiveStage,
     image: &mut DecodedImage,
     outputs: &mut Vec<ActiveStageOutput>,
     dvc_batch: &mut Option<DvcMessageBatch>,
 ) -> SessionResult<bool> {
-    let Some(shared) = media.shared(active_stage) else {
-        return Ok(false);
-    };
-    let (updates, installed) = {
+    let now = Instant::now();
+    let mut updates = Vec::new();
+    let mut installed = false;
+
+    #[cfg(feature = "tsmf")]
+    if let Some(shared) = media.shared(active_stage) {
         let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
-        let poll = shared.player.poll(Instant::now(), image.width(), image.height());
+        let poll = shared.player.poll(now, image.width(), image.height());
         tsmf::queue(&mut shared, poll.events);
-        (poll.updates, shared.outgoing.install(dvc_batch))
-    };
+        updates.extend(poll.updates);
+        installed |= shared.outgoing.install(dvc_batch);
+    }
+
+    #[cfg(feature = "mmr")]
+    if let Some(mut channel) = active_stage.get_dvc_mut::<mmr::MmrChannel>() {
+        let channel = channel.processor_mut();
+        let poll = channel.player.poll(now, image.width(), image.height());
+        updates.extend(poll.updates);
+        if let Some(channel_id) = channel.client.channel_id()
+            && !poll.requests.is_empty()
+        {
+            match channel.client.send(poll.requests) {
+                Ok(messages) => channel
+                    .outgoing
+                    .push(ironrdp_rdpev::ChannelMessages { channel_id, messages }),
+                Err(error) => tracing::warn!(%error, "Failed to encode multimedia redirection requests"),
+            }
+        }
+        installed |= channel.outgoing.install(dvc_batch);
+    }
 
     if updates.is_empty() {
         return Ok(installed);

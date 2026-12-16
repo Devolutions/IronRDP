@@ -69,6 +69,13 @@ fn check_rdpexps_channel_process() {
     check!(rdpexps_channel_process);
 }
 
+// `seed-renderer-initialization.bin` walks a video renderer's setup: SINK_INIT, the source's init, RPC_ACQUIRE_RENDERER,
+// RPC_R_INITIALIZE for video only, then the H.264 stream's initialize callback split across two writes.
+#[test]
+fn check_mmr_channel_process() {
+    check!(mmr_channel_process);
+}
+
 #[test]
 fn check_egfx_round_trip() {
     check!(egfx_round_trip);

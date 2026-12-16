@@ -3223,15 +3223,22 @@ fn build_connector(
         drdynvc = geometry.attach(drdynvc);
     }
 
-    // MS-RDPEV TSMF video redirection.
-    #[cfg(feature = "tsmf")]
+    // MS-RDPEV TSMF video redirection and Azure Virtual Desktop multimedia redirection.
+    #[cfg(any(feature = "tsmf", feature = "mmr"))]
     {
         // Without the sound channel built in, the remote computer's sound never plays here.
         #[cfg(feature = "sound")]
         let sound = config.channels.sound;
         #[cfg(not(feature = "sound"))]
         let sound = false;
-        drdynvc = crate::media_redirection::attach_tsmf(drdynvc, config.channels.tsmf, sound);
+        #[cfg(feature = "tsmf")]
+        {
+            drdynvc = crate::media_redirection::attach_tsmf(drdynvc, config.channels.tsmf, sound);
+        }
+        #[cfg(feature = "mmr")]
+        {
+            drdynvc = crate::media_redirection::attach_mmr(drdynvc, config.channels.multimedia_redirection, sound);
+        }
     }
 
     // MS-RDPECAM camera redirection.
@@ -5582,7 +5589,7 @@ async fn active_session(
     #[cfg(feature = "telemetry")]
     let mut connection_telemetry = crate::telemetry::ConnectionTelemetry::new(connection_started);
 
-    #[cfg(feature = "tsmf")]
+    #[cfg(any(feature = "tsmf", feature = "mmr"))]
     let mut media_redirection = crate::media_redirection::MediaRedirection::default();
 
     let disconnect_reason = 'outer: loop {
@@ -5593,9 +5600,9 @@ async fn active_session(
         let video_deadline = crate::video::deadline(&active_stage);
         #[cfg(not(feature = "video"))]
         let video_deadline: Option<tokio::time::Instant> = None;
-        #[cfg(feature = "tsmf")]
+        #[cfg(any(feature = "tsmf", feature = "mmr"))]
         let media_deadline = crate::media_redirection::deadline(&mut media_redirection, &active_stage);
-        #[cfg(not(feature = "tsmf"))]
+        #[cfg(not(any(feature = "tsmf", feature = "mmr")))]
         let media_deadline: Option<tokio::time::Instant> = None;
         let mut malformed_bitmap_redraw_queued = false;
         let clipboard_event = async {
@@ -6403,7 +6410,7 @@ async fn active_session(
             iteration.reply_tunnel = None;
         }
 
-        #[cfg(feature = "tsmf")]
+        #[cfg(any(feature = "tsmf", feature = "mmr"))]
         if crate::media_redirection::present(
             &mut media_redirection,
             &mut active_stage,

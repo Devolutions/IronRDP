@@ -102,6 +102,9 @@ rdsext = ["dep:ironrdp-rdsext", "dep:ironrdp-rdsext-native"]
 # MS-RDPEV TSMF video redirection, registered only when enabled in the configuration. Media Foundation decodes on
 # Windows; elsewhere every format is reported as unsupported and the server keeps rendering the media.
 tsmf = ["dep:ironrdp-rdpev", "dep:ironrdp-rdpev-native"]
+# Azure Virtual Desktop multimedia redirection (com.microsoft.rdc.dvc.mmr.1), registered only when enabled in the
+# configuration and when the platform has media decoders (Media Foundation on Windows).
+mmr = ["dep:ironrdp-mmr", "dep:ironrdp-rdpev", "dep:ironrdp-rdpev-native", "ironrdp-rdpev-native/mmr"]
 cloud = [
     "dep:base64",
     "dep:picky",
@@ -193,6 +196,7 @@ all = [
     "teams-webrtc-audio",
     "teams-webview",
     "teams-slimcore",
+    "mmr",
     "cloud",
     "entra-auth",
 ]
@@ -279,6 +283,7 @@ ironrdp-rdsext-native = { path = "../ironrdp-rdsext-native", version = "0.1.0", 
 # TSMF video redirection
 ironrdp-rdpev = { path = "../ironrdp-rdpev", version = "0.1.0", optional = true }
 ironrdp-rdpev-native = { path = "../ironrdp-rdpev-native", version = "0.1.0", optional = true }
+ironrdp-mmr = { path = "../ironrdp-mmr", version = "0.1.0", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # WSLg maps its shared memory sections with Win32 APIs.

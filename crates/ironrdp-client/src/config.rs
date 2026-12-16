@@ -628,6 +628,13 @@ pub struct ChannelConfig {
     #[cfg(feature = "tsmf")]
     pub tsmf: bool,
 
+    /// Azure Virtual Desktop multimedia redirection, which plays the media of web pages the server's browser shows on
+    /// this computer.
+    ///
+    /// Off by default.
+    #[cfg(feature = "mmr")]
+    pub multimedia_redirection: bool,
+
     /// Local USB devices to redirect over MS-RDPEUSB (URBDRC), or `None` to disable the channel.
     #[cfg(feature = "usb")]
     pub usb: Option<ironrdp_rdpeusb_native::UsbRedirectionConfig>,
@@ -765,6 +772,8 @@ impl Default for ChannelConfig {
             audio_endpoints: crate::audio_endpoints::AudioEndpointsConfig::default(),
             #[cfg(feature = "tsmf")]
             tsmf: false,
+            #[cfg(feature = "mmr")]
+            multimedia_redirection: false,
             #[cfg(feature = "usb")]
             usb: None,
             #[cfg(feature = "pnp")]
@@ -2468,6 +2477,16 @@ impl ConfigBuilder {
         self
     }
 
+    /// Enable or disable Azure Virtual Desktop multimedia redirection.
+    #[cfg(feature = "mmr")]
+    #[must_use]
+    pub fn with_multimedia_redirection(mut self, enabled: bool) -> Self {
+        self.properties
+            .insert(crate::media_redirection::MMR_PROPERTY, i64::from(enabled));
+        self.channels.multimedia_redirection = enabled;
+        self
+    }
+
     /// Enable the Windows MultiPoint audio level and drive letter persistence channels with the given settings, or
     /// disable them with `None`.
     #[cfg(feature = "multipoint")]
@@ -3750,6 +3769,10 @@ impl ConfigBuilder {
         #[cfg(feature = "tsmf")]
         if let Some(enabled) = ps.get::<i64>(crate::media_redirection::TSMF_PROPERTY) {
             self.channels.tsmf = enabled != 0;
+        }
+        #[cfg(feature = "mmr")]
+        if let Some(enabled) = ps.get::<i64>(crate::media_redirection::MMR_PROPERTY) {
+            self.channels.multimedia_redirection = enabled != 0;
         }
         #[cfg(feature = "camera")]
         if let Some(cameras) = ps.get::<&str>("camerastoredirect") {

@@ -9,23 +9,30 @@ use ironrdp_rdpev::pdu::{Guid, TsAmMediaType};
 use tracing::{debug, trace, warn};
 use windows::Win32::Media::MediaFoundation::{
     AM_MEDIA_TYPE, FORMAT_MFVideoFormat, IMFActivate, IMFMediaType, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_BITS_PER_SAMPLE,
     MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_VERSION, MFAudioFormat_Float, MFAudioFormat_PCM,
+    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE, MF_MT_USER_DATA, MF_VERSION,
+    MFAudioFormat_AAC, MFAudioFormat_ALAC, MFAudioFormat_Dolby_AC3, MFAudioFormat_Dolby_DDPlus, MFAudioFormat_FLAC,
+    MFAudioFormat_Float, MFAudioFormat_MP3, MFAudioFormat_Opus, MFAudioFormat_PCM, MFAudioFormat_Vorbis,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFInitMediaTypeFromAMMediaType,
-    MFInitMediaTypeFromMFVideoFormat, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
+    MFInitMediaTypeFromMFVideoFormat, MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
     MFT_CATEGORY_AUDIO_DECODER, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER,
     MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVIDEOFORMAT, MFVideoFormat_H264, MFVideoFormat_I420, MFVideoFormat_IYUV,
-    MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoFormat_YUY2, MFVideoFormat_YV12,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVIDEOFORMAT, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MFVideoFormat_I420, MFVideoFormat_IYUV, MFVideoFormat_MP4V, MFVideoFormat_MPEG2, MFVideoFormat_NV12,
+    MFVideoFormat_RGB32, MFVideoFormat_VP80, MFVideoFormat_VP90, MFVideoFormat_WVC1, MFVideoFormat_YUY2,
+    MFVideoFormat_YV12,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 use windows::core::GUID;
 
-use crate::engine::{Decoded, Decoder, DecoderBackend, Packet, PcmBlock, TrackKind, track_kind};
+use crate::engine::{
+    AudioCodec, AudioFormat, Decoded, Decoder, DecoderBackend, Packet, PcmBlock, TrackFormat, TrackKind, VideoCodec,
+    VideoFormat,
+};
 use crate::picture::{Picture, PixelLayout, RawPicture};
-use ironrdp_rdpev::h264::{AvcConfig, parse_mpeg2_video_info, to_annex_b};
+use ironrdp_rdpev::h264::{AvcConfig, parse_avcc, parse_hvcc, parse_mpeg2_video_info, to_annex_b};
 
 /// `FORMAT_MPEG2Video`, the DirectShow format block of `avc1` streams.
 const FORMAT_MPEG2_VIDEO: GUID = GUID::from_u128(0xe06d80e3_db46_11cf_b4d1_00805f6cbbea);
@@ -89,7 +96,8 @@ const DEFAULT_OUTPUT_SIZE: u32 = 1 << 20;
 /// The most format checks remembered; the oldest is forgotten first.
 const MAX_CHECKED_FORMATS: usize = 16;
 
-/// The largest format block remembered, in bytes; a format with a larger one is checked again each time.
+/// The largest format block or codec configuration remembered, in bytes; a format with a larger one is checked again
+/// each time.
 const MAX_CHECKED_FORMAT_SIZE: usize = 4096;
 
 /// Decodes with the Media Foundation decoder transforms.
@@ -98,7 +106,7 @@ pub struct MediaFoundationBackend {
     /// Results of earlier format checks, oldest first.
     ///
     /// The server picks the formats, so the cache is bounded both in entries and in the size of each.
-    checked: Mutex<VecDeque<(TsAmMediaType, bool)>>,
+    checked: Mutex<VecDeque<(TrackFormat, bool)>>,
 }
 
 impl MediaFoundationBackend {
@@ -111,25 +119,73 @@ impl MediaFoundationBackend {
 }
 
 impl DecoderBackend for MediaFoundationBackend {
-    fn supports(&self, format: &TsAmMediaType) -> bool {
-        let mut checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, supported)) = checked.iter().find(|(known, _)| known == format) {
-            return *supported;
-        }
-        let probe = format.clone();
-        let supported = on_media_foundation_thread(move || MfDecoder::open(&probe).is_some()).unwrap_or(false);
-        debug!(?format, supported, "Checked a Media Foundation decoder");
-        // UNTESTED: the cache bounds; no test observes how often a format is checked.
-        if format.format.len() <= MAX_CHECKED_FORMAT_SIZE {
-            if checked.len() == MAX_CHECKED_FORMATS {
-                checked.pop_front();
-            }
-            checked.push_back((format.clone(), supported));
-        }
-        supported
+    fn supports(&self, format: &TrackFormat) -> bool {
+        self.supports_all(core::slice::from_ref(format))
+            .first()
+            .copied()
+            .unwrap_or(false)
     }
 
-    fn create(&self, format: &TsAmMediaType) -> Option<Box<dyn Decoder>> {
+    /// Checks the formats not checked before on one thread, which starts Media Foundation once for all of them.
+    fn supports_all(&self, formats: &[TrackFormat]) -> Vec<bool> {
+        let mut checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = formats
+            .iter()
+            .map(|format| {
+                checked
+                    .iter()
+                    .find(|(known, _)| known == format)
+                    .map(|(_, supported)| *supported)
+            })
+            .collect::<Vec<_>>();
+        let probes = formats
+            .iter()
+            .zip(&known)
+            .filter(|(_, known)| known.is_none())
+            .map(|(format, _)| format.clone())
+            .collect::<Vec<_>>();
+        if probes.is_empty() {
+            return known.into_iter().map(|known| known.unwrap_or(false)).collect();
+        }
+        let results = on_media_foundation_thread(move || {
+            probes
+                .into_iter()
+                .map(|probe| {
+                    let supported = MfDecoder::open(&probe).is_some();
+                    (probe, supported)
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+        let mut results = results.into_iter();
+        known
+            .into_iter()
+            .map(|known| {
+                if let Some(supported) = known {
+                    return supported;
+                }
+                let Some((format, supported)) = results.next() else {
+                    return false;
+                };
+                debug!(?format, supported, "Checked a Media Foundation decoder");
+                // UNTESTED: the cache bounds; no test observes how often a format is checked.
+                let config_len = match &format {
+                    TrackFormat::DirectShow(media_type) => media_type.format.len(),
+                    TrackFormat::Video(VideoFormat { extra_data, .. })
+                    | TrackFormat::Audio(AudioFormat { extra_data, .. }) => extra_data.len(),
+                };
+                if config_len <= MAX_CHECKED_FORMAT_SIZE {
+                    if checked.len() == MAX_CHECKED_FORMATS {
+                        checked.pop_front();
+                    }
+                    checked.push_back((format, supported));
+                }
+                supported
+            })
+            .collect()
+    }
+
+    fn create(&self, format: &TrackFormat) -> Option<Box<dyn Decoder>> {
         if !MediaFoundationThread::ensure() {
             return None;
         }
@@ -242,7 +298,7 @@ struct InputType {
 unsafe impl Send for MfDecoder {}
 
 impl MfDecoder {
-    fn open(format: &TsAmMediaType) -> Option<Self> {
+    fn open(format: &TrackFormat) -> Option<Self> {
         let input = match input_type(format) {
             Ok(Some(input)) => input,
             Ok(None) => return None,
@@ -539,34 +595,105 @@ impl Decoder for MfDecoder {
 }
 
 /// Describes a track to Media Foundation, or returns `None` for a format it has no subtype for.
-fn input_type(format: &TsAmMediaType) -> windows::core::Result<Option<InputType>> {
-    let Some(kind) = track_kind(format) else {
+fn input_type(format: &TrackFormat) -> windows::core::Result<Option<InputType>> {
+    let Some(kind) = format.kind() else {
         return Ok(None);
     };
     // SAFETY: creates an empty media type.
     let media_type = unsafe { MFCreateMediaType() }?;
     let mut avc = None;
-    let am = format;
-    let subtype = guid(am.sub_type);
-    let format_type = guid(am.format_type);
-    if (subtype == SUBTYPE_AVC1 || subtype == SUBTYPE_AVC1_LOWER) && format_type == FORMAT_MPEG2_VIDEO {
-        // The H.264 decoder takes Annex B only.
-        let Some(config) = parse_mpeg2_video_info(&am.format) else {
-            return Ok(None);
-        };
-        set_video(&media_type, MFVideoFormat_H264, bitmap_size(&am.format))?;
-        avc = Some(config);
-    } else if format_type == FORMAT_MFVideoFormat {
-        if am.format.len() < MFVIDEOFORMAT_SIZE {
-            return Ok(None);
+    match format {
+        TrackFormat::DirectShow(am) => {
+            let subtype = guid(am.sub_type);
+            let format_type = guid(am.format_type);
+            if (subtype == SUBTYPE_AVC1 || subtype == SUBTYPE_AVC1_LOWER) && format_type == FORMAT_MPEG2_VIDEO {
+                // The H.264 decoder takes Annex B only.
+                let Some(config) = parse_mpeg2_video_info(&am.format) else {
+                    return Ok(None);
+                };
+                set_video(&media_type, MFVideoFormat_H264, bitmap_size(&am.format))?;
+                avc = Some(config);
+            } else if format_type == FORMAT_MFVideoFormat {
+                if am.format.len() < MFVIDEOFORMAT_SIZE {
+                    return Ok(None);
+                }
+                let mut aligned = aligned_copy(&am.format);
+                let size = u32::try_from(am.format.len()).map_err(|_| windows::core::Error::empty())?;
+                // SAFETY: `aligned` holds `size` bytes of an MFVIDEOFORMAT, at least the structure's size, aligned
+                // for it.
+                unsafe {
+                    MFInitMediaTypeFromMFVideoFormat(&media_type, aligned.as_mut_ptr().cast::<MFVIDEOFORMAT>(), size)
+                }?;
+            } else {
+                init_from_am_media_type(&media_type, am)?;
+            }
         }
-        let mut aligned = aligned_copy(&am.format);
-        let size = u32::try_from(am.format.len()).map_err(|_| windows::core::Error::empty())?;
-        // SAFETY: `aligned` holds `size` bytes of an MFVIDEOFORMAT, at least the structure's size, aligned
-        // for it.
-        unsafe { MFInitMediaTypeFromMFVideoFormat(&media_type, aligned.as_mut_ptr().cast::<MFVIDEOFORMAT>(), size) }?;
-    } else {
-        init_from_am_media_type(&media_type, am)?;
+        // UNTESTED: the media types built from browser formats; no test runs Media Foundation, so check them against
+        // the decoder transforms' documented input types when changing them.
+        TrackFormat::Video(video) => {
+            let subtype = match video.codec {
+                VideoCodec::H264 => MFVideoFormat_H264,
+                VideoCodec::Hevc => MFVideoFormat_HEVC,
+                VideoCodec::Vp8 => MFVideoFormat_VP80,
+                VideoCodec::Vp9 => MFVideoFormat_VP90,
+                VideoCodec::Av1 => MFVideoFormat_AV1,
+                VideoCodec::Mpeg2 => MFVideoFormat_MPEG2,
+                VideoCodec::Mpeg4 => MFVideoFormat_MP4V,
+                VideoCodec::Vc1 => MFVideoFormat_WVC1,
+            };
+            set_video(&media_type, subtype, Some((video.width, video.height)))?;
+            // The H.264 and H.265 decoders take Annex B only, with the parameter sets in band.
+            let length_prefixed = match video.codec {
+                _ if video.extra_data.is_empty() => None,
+                VideoCodec::H264 => Some(parse_avcc(&video.extra_data)),
+                VideoCodec::Hevc => Some(parse_hvcc(&video.extra_data)),
+                _ => None,
+            };
+            if let Some(config) = length_prefixed {
+                let Some(config) = config else {
+                    return Ok(None);
+                };
+                avc = Some(config);
+            } else if !video.extra_data.is_empty() {
+                // SAFETY: valid media type and static key.
+                unsafe { media_type.SetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &video.extra_data) }?;
+            }
+        }
+        TrackFormat::Audio(audio) => {
+            let subtype = match audio.codec {
+                AudioCodec::Aac => MFAudioFormat_AAC,
+                AudioCodec::Mp3 => MFAudioFormat_MP3,
+                AudioCodec::Opus => MFAudioFormat_Opus,
+                AudioCodec::Flac => MFAudioFormat_FLAC,
+                AudioCodec::Vorbis => MFAudioFormat_Vorbis,
+                AudioCodec::Ac3 => MFAudioFormat_Dolby_AC3,
+                AudioCodec::Eac3 => MFAudioFormat_Dolby_DDPlus,
+                AudioCodec::Alac => MFAudioFormat_ALAC,
+                // The engine plays PCM itself.
+                AudioCodec::PcmS16 => return Ok(None),
+            };
+            set_guid(&media_type, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            set_guid(&media_type, &MF_MT_SUBTYPE, &subtype)?;
+            set_u32(&media_type, &MF_MT_AUDIO_SAMPLES_PER_SECOND, audio.sample_rate)?;
+            set_u32(&media_type, &MF_MT_AUDIO_NUM_CHANNELS, u32::from(audio.channels))?;
+            if audio.codec == AudioCodec::Aac {
+                // The AAC decoder takes the `HEAACWAVEINFO` fields that follow `WAVEFORMATEX`, then the
+                // `AudioSpecificConfig`.
+                let mut user_data = Vec::with_capacity(12 + audio.extra_data.len());
+                user_data.extend_from_slice(&0u16.to_le_bytes()); // wPayloadType: raw AAC
+                user_data.extend_from_slice(&0xFEu16.to_le_bytes()); // wAudioProfileLevelIndication: unknown
+                user_data.extend_from_slice(&0u16.to_le_bytes()); // wStructType
+                user_data.extend_from_slice(&0u16.to_le_bytes()); // wReserved1
+                user_data.extend_from_slice(&0u32.to_le_bytes()); // dwReserved2
+                user_data.extend_from_slice(&audio.extra_data);
+                set_u32(&media_type, &MF_MT_AAC_PAYLOAD_TYPE, 0)?;
+                // SAFETY: valid media type and static key.
+                unsafe { media_type.SetBlob(&MF_MT_USER_DATA, &user_data) }?;
+            } else if !audio.extra_data.is_empty() {
+                // SAFETY: valid media type and static key.
+                unsafe { media_type.SetBlob(&MF_MT_USER_DATA, &audio.extra_data) }?;
+            }
+        }
     }
     // SAFETY: valid media type and static keys.
     let major = unsafe { media_type.GetGUID(&MF_MT_MAJOR_TYPE) }?;
@@ -594,6 +721,11 @@ fn set_video(media_type: &IMFMediaType, subtype: GUID, size: Option<(u32, u32)>)
 fn set_guid(media_type: &IMFMediaType, key: &GUID, value: &GUID) -> windows::core::Result<()> {
     // SAFETY: valid media type, key and value.
     unsafe { media_type.SetGUID(key, value) }
+}
+
+fn set_u32(media_type: &IMFMediaType, key: &GUID, value: u32) -> windows::core::Result<()> {
+    // SAFETY: valid media type and key.
+    unsafe { media_type.SetUINT32(key, value) }
 }
 
 /// Reads the picture size from the `BITMAPINFOHEADER` of a `VIDEOINFOHEADER2` format block.

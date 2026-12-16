@@ -277,6 +277,8 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<ironrdp_rdpaudio::input::SetCaptureDevicePdu>(data);
     let _ = decode::<ironrdp_rdpaudio::output::SetPlaybackDevicePdu>(data);
     let _ = decode::<ironrdp_rdpev::pdu::ServerPdu>(data);
+    let _ = decode::<ironrdp_mmr::msg::MmrMessage>(data);
+    let _ = decode::<ironrdp_mmr::remoting::MediaFrame>(data);
     let _ = decode::<ironrdp_rdptwain::pdu::TwainChannelPdu>(data);
     let _ = decode::<ironrdp_rdptwain::twain::TwainRequest>(data);
     let _ = decode::<ironrdp_rdptwain::twain::TwainResponse>(data);
@@ -557,6 +559,9 @@ pub fn pdu_round_trip(data: &[u8]) {
     pdu_round_trip_one!(data, ironrdp_rdsext::shell_execute::ShellExecutePdu);
     // TSMF video redirection
     pdu_round_trip_one!(data, ironrdp_rdpev::pdu::ServerPdu);
+    // Azure Virtual Desktop multimedia redirection
+    pdu_round_trip_one!(data, ironrdp_mmr::msg::MmrMessage);
+    pdu_round_trip_one!(data, ironrdp_mmr::remoting::MediaFrame);
 
     // RAIL over dynamic channels
     pdu_round_trip_one!(data, ironrdp_rail::dvc::CapsAdvertisePdu);
@@ -696,13 +701,22 @@ pub fn egfx_avc420_decode(data: &[u8]) {
     }
 }
 
-/// Reads arbitrary bytes as the `avc1` format block of a TSMF media type and as a length-prefixed sample, as the
-/// TSMF player does with server data before decoding it.
+/// Reads arbitrary bytes as the `avc1` format block of a TSMF media type, as the `avcC` or `hvcC` record of a
+/// multimedia redirection video configuration, and as a length-prefixed sample, as the players do with server data
+/// before decoding it.
 pub fn rdpev_h264(data: &[u8]) {
-    use ironrdp_rdpev::h264::{parse_mpeg2_video_info, to_annex_b};
+    use ironrdp_rdpev::h264::{parse_avcc, parse_hvcc, parse_mpeg2_video_info, to_annex_b};
 
     if let Some(config) = parse_mpeg2_video_info(data) {
         assert!(matches!(config.nal_length_size, 1 | 2 | 4));
+    }
+    if let Some(config) = parse_avcc(data) {
+        assert!(matches!(config.nal_length_size, 1 | 2 | 4));
+    }
+    if let Some(config) = parse_hvcc(data) {
+        assert!(matches!(config.nal_length_size, 1 | 2 | 4));
+        // Each unit trades its 2-byte length for a 4-byte start code, so the units take at most twice the record.
+        assert!(config.parameter_sets.len() <= 2 * data.len());
     }
     for nal_length_size in [1, 2, 4] {
         let mut out = Vec::new();
@@ -945,6 +959,66 @@ fn dvc_server_process(input: &[u8]) {
     }
 
     impl DvcServerProcessor for NoopServerDvc {}
+}
+
+/// Drives the Azure Virtual Desktop multimedia redirection processor, whose framing and message decoding parse what
+/// the server sends, with the writes `input` carries.
+///
+/// The input is a sequence of writes, each a 16-bit little-endian length then that many bytes, so messages split
+/// across writes reach the framing decoder.
+/// The handler accepts every renderer and answers each frame with a request, so the replies are encoded too.
+pub fn mmr_channel_process(input: &[u8]) {
+    use ironrdp_dvc::DvcProcessor as _;
+    use ironrdp_mmr::client::{ClientRequest, MmrClient, MmrHandler, Outbox, RendererId, StreamKind};
+    use ironrdp_mmr::msg::{Capabilities, SinkInitParams};
+    use ironrdp_mmr::remoting::{AudioDecoderConfig, MediaFrame, VideoDecoderConfig};
+    use ironrdp_mmr::webrtc::WebRtcControl;
+
+    const CHANNEL_ID: u32 = 1;
+
+    /// Accepts every renderer and asks for more after each frame.
+    struct AcceptingHandler;
+
+    impl MmrHandler for AcceptingHandler {
+        fn sink_init(&mut self, _host_version: Option<i64>, _params: Option<&SinkInitParams>) -> Capabilities {
+            Capabilities::default()
+        }
+
+        fn initialize_renderer(
+            &mut self,
+            _renderer: RendererId,
+            _audio: Option<&AudioDecoderConfig>,
+            _video: Option<&VideoDecoderConfig>,
+            _out: &mut Outbox,
+        ) -> bool {
+            true
+        }
+
+        fn media_frame(&mut self, renderer: RendererId, stream: StreamKind, _frame: MediaFrame, out: &mut Outbox) {
+            out.push(ClientRequest::ReadUntil {
+                renderer,
+                stream,
+                count: 1,
+            });
+        }
+
+        fn webrtc(&mut self, object_id: Option<u32>, control: WebRtcControl, out: &mut Outbox) {
+            if let Some(object_id) = object_id {
+                out.push(ClientRequest::WebRtc { object_id, control });
+            }
+        }
+    }
+
+    let mut client = MmrClient::new(Box::new(AcceptingHandler));
+    let _ = client.start(CHANNEL_ID);
+    let mut rest = input;
+    while let [low, high, tail @ ..] = rest {
+        let len = usize::from(u16::from_le_bytes([*low, *high])).min(tail.len());
+        let (write, after) = tail.split_at(len);
+        let _ = client.process(CHANNEL_ID, write);
+        rest = after;
+    }
+    client.close(CHANNEL_ID);
 }
 
 /// Drives the Easy Print ([MS-RDPEXPS]) processors, whose interface and dialog bookkeeping parses what the server
