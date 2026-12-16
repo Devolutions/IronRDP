@@ -213,6 +213,10 @@ The local backends live in [`crates/ironrdp-rdptwain-native`](./crates/ironrdp-r
 
 Named pipe redirection, UI Automation notify, monitor configuration, ShellExecute redirection, and RemoteApp auxiliary redirection dynamic channel clients and PDU codecs, following the Windows clients because no Microsoft Open Specification documents the channels.
 The crate takes monitor descriptions and pipe data from its caller, reports pipe events and server notifications through handlers, asks handlers whether to open a URI and to change the desktop composition priority, and performs no I/O.
+#### [`crates/ironrdp-teamsredir`](./crates/ironrdp-teamsredir)
+
+Microsoft Teams media optimization dynamic channel clients and JSON message codecs (WebRTC redirection, SlimCore loading, and WebView call remoting), following the Windows App client because no Microsoft Open Specification documents the channels.
+The crate hands method calls, SlimCore requests, and page traffic to handlers that own the WebRTC stack, the media engine, and the browser view, and performs no I/O.
 
 #### [`crates/ironrdp-rdpewa`](./crates/ironrdp-rdpewa)
 
@@ -400,6 +404,12 @@ Owns native input devices and contact timing without coupling injection to a ser
 The local TWAIN backend for the `ironrdp-rdptwain` client: the 64-bit TWAIN 2 data source manager, loaded in process.
 Requests run on a worker thread, so a request that waits for the user does not hold the session loop.
 [`crates/ironrdp-client`](./crates/ironrdp-client) integrates it through its optional `twain` feature.
+
+#### [`crates/ironrdp-teamsredir-native`](./crates/ironrdp-teamsredir-native)
+
+Endpoint backends for the Microsoft Teams channels of [`crates/ironrdp-teamsredir`](./crates/ironrdp-teamsredir): WebRTC redirection on the pure Rust webrtc-rs stack with audio through `ironrdp-rdpsnd-native`, the call remoting page in a hidden WebView2 on Windows, and a SlimCore endpoint that declines to load the proprietary media engine.
+Media and ICE traffic leave the endpoint directly; only signaling crosses the session.
+[`crates/ironrdp-client`](./crates/ironrdp-client) integrates it through its optional `teams-webrtc`, `teams-webview`, and `teams-slimcore` features.
 
 #### [`crates/ironrdp-rdpeusb-native`](./crates/ironrdp-rdpeusb-native)
 

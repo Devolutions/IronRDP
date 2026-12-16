@@ -536,6 +536,13 @@ struct Live {
     /// RemoteApp windows composed into `frame` when the server presents them as graphics pipeline
     /// surfaces instead of sending a desktop image.
     rail_desktop: crate::rail_desktop::RailDesktop,
+    /// Teams call video drawn into `frame`.
+    ///
+    /// UNTESTED: every new session frame goes through `present`, and `consume_output` hands `TeamsVideo` events and
+    /// the events ending a connection to it, bumping `frame_number` when it redraws `frame`. Keep them wired together,
+    /// or RPC consumers see video over a stale frame, or a removed element frozen in place.
+    #[cfg(feature = "teams")]
+    teams_video: crate::teams_video::TeamsFrames,
     /// Set by the certificate callback when strict validation rejects an untrusted certificate, so
     /// the connection failure can tell the caller which fingerprint to trust.
     certificate_rejection: Arc<Mutex<Option<CertificateRejection>>>,
@@ -751,6 +758,17 @@ pub enum PointerState {
 }
 
 impl Live {
+    /// Presents `frame`, a new session frame, with the Teams call video drawn over it.
+    fn present(&mut self, frame: Frame) {
+        #[cfg(feature = "teams")]
+        let frame = {
+            let windows = self.rail_desktop.teams_video_windows();
+            self.teams_video.present(frame, windows.as_deref())
+        };
+        self.frame = Some(frame);
+        self.frame_number = self.frame_number.saturating_add(1);
+    }
+
     fn set_cursor(&mut self, cursor: PointerState) -> bool {
         if self.cursor == cursor {
             return false;
@@ -1152,6 +1170,22 @@ impl Daemon {
             builder.with_smartcard(false)
         };
 
+        #[cfg(feature = "teams")]
+        let builder = match properties.get::<&str>(crate::teams_video::TEAMS_PROPERTY) {
+            Some(value) => {
+                let (teams, unrecognized) = crate::teams_video::teams_config(value);
+                for entry in unrecognized {
+                    warn!(entry, "Ignoring an unsupported ironrdp_teams entry");
+                }
+                builder.with_teams(teams)
+            }
+            None => builder,
+        };
+        #[cfg(not(feature = "teams"))]
+        if properties.get::<&str>("ironrdp_teams").is_some() {
+            warn!("Ignoring ironrdp_teams; this build has no Teams media optimization");
+        }
+
         let missing = builder.missing();
         if !missing.is_empty() {
             return Err(Response::typed_error(
@@ -1238,6 +1272,13 @@ impl Daemon {
 
         let (output_tx, output_rx) = output_channel(16);
         let desktop_size = config.connector().desktop_size;
+        // The client desktop's top-left corner, which a monitor left of or above the primary moves.
+        #[cfg(feature = "teams")]
+        let desktop_origin = config.connector().monitor_layout.as_ref().map_or((0, 0), |layout| {
+            let left = layout.monitors.iter().map(|monitor| monitor.left).min().unwrap_or(0);
+            let top = layout.monitors.iter().map(|monitor| monitor.top).min().unwrap_or(0);
+            (left.min(0), top.min(0))
+        });
         let client = RdpClient::new(config, output_tx);
         #[cfg(windows)]
         let client = match rdpdr_factory {
@@ -1306,6 +1347,8 @@ impl Daemon {
                 initial_rail_execute,
             ),
             rail_desktop: crate::rail_desktop::RailDesktop::new(desktop_size.width, desktop_size.height),
+            #[cfg(feature = "teams")]
+            teams_video: crate::teams_video::TeamsFrames::new(desktop_origin),
             certificate_rejection,
             session_info: SessionInfo::default(),
             since_reconnecting: None,
@@ -2556,6 +2599,17 @@ async fn consume_output(
     while let Some(event) = output_rx.recv().await {
         let mut guard = live.lock().expect("session live state poisoned");
         let previous = guard.state;
+        #[cfg(feature = "teams")]
+        if ironrdp_client::teams::overlay::ends_elements(&event) {
+            let live = &mut *guard;
+            let windows = live.rail_desktop.teams_video_windows();
+            if live
+                .teams_video
+                .end_elements(&event, &mut live.frame, windows.as_deref())
+            {
+                live.frame_number = live.frame_number.saturating_add(1);
+            }
+        }
         let rail_changed = match event {
             RdpOutputEvent::Authentication { .. } => false,
             RdpOutputEvent::Connected => {
@@ -2583,8 +2637,7 @@ async fn consume_output(
                 // the desktop changed size.
                 guard.rail_desktop.resize(size.width, size.height);
                 if let Some(frame) = guard.rail_desktop.compose() {
-                    guard.frame = Some(frame);
-                    guard.frame_number = guard.frame_number.saturating_add(1);
+                    guard.present(frame);
                 }
                 false
             }
@@ -2649,8 +2702,7 @@ async fn consume_output(
                 guard.rail_desktop.apply_orders(&orders);
                 // Moving, hiding or closing a window changes the composed desktop too.
                 if let Some(frame) = guard.rail_desktop.compose() {
-                    guard.frame = Some(frame);
-                    guard.frame_number = guard.frame_number.saturating_add(1);
+                    guard.present(frame);
                 }
                 guard.rail.record(RailEventKind::WindowingOrders {
                     byte_count: u32::try_from(ironrdp_pdu::window::slow_path_windowing_orders_update_size(&orders))
@@ -2772,8 +2824,7 @@ async fn consume_output(
                     height,
                     pixels: buffer,
                 });
-                guard.frame = Some(frame);
-                guard.frame_number = guard.frame_number.saturating_add(1);
+                guard.present(frame);
                 guard.state = ConnState::Connected;
                 guard.error = None;
                 if previous != ConnState::Connected {
@@ -2859,8 +2910,16 @@ async fn consume_output(
                 if guard.rail_desktop.apply_surface_updates(&updates)
                     && let Some(frame) = guard.rail_desktop.compose()
                 {
-                    guard.frame = Some(frame);
-                    guard.frame_number = guard.frame_number.saturating_add(1);
+                    guard.present(frame);
+                }
+                false
+            }
+            #[cfg(feature = "teams")]
+            RdpOutputEvent::TeamsVideo(event) => {
+                let live = &mut *guard;
+                let windows = live.rail_desktop.teams_video_windows();
+                if live.teams_video.apply(event, &mut live.frame, windows.as_deref()) {
+                    live.frame_number = live.frame_number.saturating_add(1);
                 }
                 false
             }
@@ -3309,6 +3368,8 @@ mod tests {
             rail_initial_execute: None,
             rail: RailLedger::new(1, 1, None),
             rail_desktop: crate::rail_desktop::RailDesktop::new(1024, 768),
+            #[cfg(feature = "teams")]
+            teams_video: crate::teams_video::TeamsFrames::new((0, 0)),
             certificate_rejection: Arc::default(),
             session_info: Default::default(),
             since_reconnecting: None,

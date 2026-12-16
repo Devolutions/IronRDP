@@ -30,6 +30,18 @@ pub enum ClipboardType {
     Stub,
 }
 
+/// A Microsoft Teams media optimization channel the viewer can offer (`--teams`).
+#[cfg(feature = "teams")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
+pub enum TeamsChannel {
+    /// WebRTC redirection: calls run on this endpoint and remote video is drawn over the session.
+    Webrtc,
+    /// The call remoting page in a hidden WebView2 (Windows only).
+    Webview,
+    /// The SlimCore handshake, answered by declining to load SlimCore.
+    Slimcore,
+}
+
 /// A single `--prop KEY:TYPE:VALUE` override, parsed with the same grammar as one `.rdp` file line
 /// (see `ironrdp_rdpfile::load`): `TYPE` is `i` for integer or `s` for string.
 #[derive(Clone, Debug)]
@@ -345,6 +357,14 @@ struct Args {
     /// by `;`. Capture is only available on Windows.
     #[clap(long = "camera", value_name = "CAMERA", allow_hyphen_values = true)]
     cameras: Vec<String>,
+
+    /// Offer Microsoft Teams media optimization channels (comma-separated: webrtc, webview, slimcore)
+    ///
+    /// Off by default; Windows App has no `.rdp` property for these channels. With `webrtc`, call
+    /// video is decoded locally and drawn where the session places each video element.
+    #[cfg(feature = "teams")]
+    #[clap(long, value_name = "CHANNELS", value_delimiter = ',')]
+    teams: Vec<TeamsChannel>,
 
     /// Send raw camera frames instead of encoding them to H.264
     ///
@@ -763,6 +783,10 @@ impl ViewerConfig {
             }
             if args.twain {
                 anyhow::bail!("--rpc cannot be combined with --twain");
+            }
+            #[cfg(feature = "teams")]
+            if !args.teams.is_empty() {
+                anyhow::bail!("--rpc cannot be combined with --teams; pass ironrdp_teams in the connect properties");
             }
             if !args.serial.is_empty() || !args.parallel.is_empty() {
                 anyhow::bail!(
@@ -1214,6 +1238,16 @@ fn apply_cli_to_builder(
     }
     if let Some(latency) = args.audio_latency {
         builder = builder.with_audio_latency(Duration::from_millis(latency));
+    }
+
+    #[cfg(feature = "teams")]
+    if !args.teams.is_empty() {
+        // The `teams` feature enables every Teams channel feature of the client through the daemon's.
+        builder = builder.with_teams(ironrdp::client::teams::TeamsConfig {
+            webrtc: args.teams.contains(&TeamsChannel::Webrtc),
+            webview: args.teams.contains(&TeamsChannel::Webview),
+            slimcore: args.teams.contains(&TeamsChannel::Slimcore),
+        });
     }
 
     if !args.cameras.is_empty() || args.camera_raw {

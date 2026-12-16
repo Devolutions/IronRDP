@@ -13,6 +13,7 @@ mod clipboard_completion;
 mod cliprdr_native;
 #[cfg(windows)]
 mod credssp_backend;
+mod daemon_teams_video;
 mod dvc_pipe_proxy;
 mod dynamic_channel;
 mod e2e;
@@ -29,6 +30,8 @@ mod rdpnano_side_tunnel;
 mod rdptwain_native;
 mod rdsext_native;
 mod static_channel;
+mod teams_slimcore;
+mod teams_webrtc;
 mod vmconnect;
 mod volume;
 mod web_replay;

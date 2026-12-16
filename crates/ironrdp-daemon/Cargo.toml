@@ -14,6 +14,13 @@ categories.workspace = true
 
 [features]
 remote-guard = ["ironrdp-client/remote-guard"]
+# Teams media optimization for sessions whose `ironrdp_teams` property asks for it, with the call video drawn into
+# the frames the daemon serves.
+teams = [
+    "ironrdp-client/teams-webrtc-audio",
+    "ironrdp-client/teams-webview",
+    "ironrdp-client/teams-slimcore",
+]
 
 [dependencies]
 ironrdp-client = { path = "../ironrdp-client", version = "0.2", features = ["rustls", "dvc-pipe-proxy", "rdpdr", "smartcard", "vmconnect", "gateway", "entra-auth", "clipboard", "video"] } # public

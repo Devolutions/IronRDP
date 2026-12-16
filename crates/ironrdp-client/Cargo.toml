@@ -143,6 +143,20 @@ rail-dvc = ["ironrdp-rail/dvc"]
 # WSLg's shared-memory RemoteApp windows (graphics redirection); Windows only.
 wslg = ["dep:ironrdp-gfxredir", "windows/Win32_System_Memory"]
 
+# Microsoft Teams media optimization channels, each registered only when enabled in the configuration:
+# WebRTC redirection on the webrtc-rs stack, with video placed through MS-RDPEGT geometry tracking and no audio devices,
+teams-webrtc = [
+    "dep:ironrdp-teamsredir-native",
+    "ironrdp-teamsredir-native/webrtc",
+    "dep:ironrdp-rdpegt",
+]
+# WebRTC redirection with the microphones and speakers offered to calls, through the sound devices,
+teams-webrtc-audio = ["teams-webrtc", "ironrdp-teamsredir-native/audio"]
+# the call remoting page in WebView2 (Windows only),
+teams-webview = ["dep:ironrdp-teamsredir-native", "ironrdp-teamsredir-native/webview"]
+# and the SlimCore handshake, which declines to load SlimCore.
+teams-slimcore = ["dep:ironrdp-teamsredir-native"]
+
 all = [
     "wslg",
     "rail-dvc",
@@ -176,6 +190,9 @@ all = [
     "rdsredir",
     "rdsext",
     "tsmf",
+    "teams-webrtc-audio",
+    "teams-webview",
+    "teams-slimcore",
     "cloud",
     "entra-auth",
 ]
@@ -232,6 +249,7 @@ ironrdp-rdpnano-tokio = { path = "../ironrdp-rdpnano-tokio", version = "0.1.0", 
 ironrdp-dvc-pipe-proxy = { path = "../ironrdp-dvc-pipe-proxy", version = "0.7", optional = true }
 ironrdp-rdpeusb-native = { path = "../ironrdp-rdpeusb-native", version = "0.1", optional = true } # public
 ironrdp-rdptwain-native = { path = "../ironrdp-rdptwain-native", version = "0.1.0", optional = true } # public
+ironrdp-teamsredir-native = { path = "../ironrdp-teamsredir-native", version = "0.1.0", optional = true } # public
 
 # Logging
 tracing = { version = "0.1", features = ["log"] }

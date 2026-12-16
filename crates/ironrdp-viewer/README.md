@@ -56,6 +56,14 @@ A redirected port is held open locally only while a remote application has it op
 On Windows, pass `--camera <NAME>` (repeatable; `*` for every camera) to redirect local cameras, or set `camerastoredirect` in a `.rdp` file.
 Raw camera frames are encoded to H.264 unless `--camera-raw` is passed.
 
+Build with `--features teams` and pass `--teams <CHANNELS>` (comma-separated `webrtc`, `webview`, `slimcore`) to offer the Microsoft Teams media optimization channels, which are off by default; Windows App has no `.rdp` property for them.
+With `--rpc`, the connect properties select them instead, as `ironrdp_teams:s:<CHANNELS>`, and the call video is drawn into the frames the RPC daemon serves.
+With `webrtc`, calls run on this endpoint and remote video is decoded with the H.264 decoder.
+Each video element is drawn where the session's geometry tracking channel places it, clipped to the parts the session shows, with the element's object fit and mirroring.
+Until the session places it, the desktop window shows the element as a 16:9 tile, a quarter of the session width, stacked up from the bottom-right corner in the order the session created them.
+In RemoteApp windows, an element is drawn only once the session places it, in the window holding most of it and clipped to that window.
+`webview` hosts the call remoting page in a hidden WebView2 (Windows only), and `slimcore` answers the SlimCore handshake by declining to load SlimCore.
+
 Audio plays on the system default output device, followed when it changes; `--audio-output-device` selects another one by ID or name (`--list-audio-devices` shows the choices).
 `--microphone` redirects the default input device, or the one `--audio-input-device` selects.
 `--audio-latency <MS>` sets how much audio is buffered ahead of the speakers (100 ms by default); raise it on networks with high jitter.

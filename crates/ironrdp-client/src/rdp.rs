@@ -344,6 +344,12 @@ pub enum RdpOutputEvent {
     ///
     /// [MS-RDPEI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpei/deb1ca39-344a-467a-b9d4-dfe196b46c9d
     RdpeiInputState(RdpeiInputState),
+    /// Video of a Teams call running on the endpoint through WebRTC redirection.
+    ///
+    /// The Teams client in the session places its video elements over its own window; the front end draws each
+    /// element's pictures there, or in a window of its own.
+    #[cfg(feature = "teams-webrtc")]
+    TeamsVideo(crate::teams::TeamsVideoEvent),
     /// The Cloud PC asked the client to switch the user to the local desktop.
     ///
     /// The client sends the Cloud PC no response; performing the switch is up to the embedder.
@@ -720,7 +726,12 @@ impl LocationRequest {
 ///
 /// The session drops them once that instance has closed, so a server that reuses the channel ID for a new instance
 /// does not receive them.
-#[cfg(feature = "twain")]
+#[cfg(any(
+    feature = "twain",
+    feature = "teams-webrtc",
+    feature = "teams-slimcore",
+    all(windows, feature = "teams-webview")
+))]
 #[derive(Debug)]
 pub struct DvcInstanceMessages {
     channel_id: u32,
@@ -729,7 +740,12 @@ pub struct DvcInstanceMessages {
     open: Arc<AtomicBool>,
 }
 
-#[cfg(feature = "twain")]
+#[cfg(any(
+    feature = "twain",
+    feature = "teams-webrtc",
+    feature = "teams-slimcore",
+    all(windows, feature = "teams-webview")
+))]
 impl DvcInstanceMessages {
     pub(crate) fn new(channel_id: u32, messages: Vec<SvcMessage>, open: Arc<AtomicBool>) -> Self {
         Self {
@@ -789,7 +805,12 @@ pub enum RdpInputEvent {
     },
     /// Sends messages produced off the session loop on the dynamic channel instance they belong to, unless that
     /// instance has closed, even if the server has since reused its channel ID.
-    #[cfg(feature = "twain")]
+    #[cfg(any(
+        feature = "twain",
+        feature = "teams-webrtc",
+        feature = "teams-slimcore",
+        all(windows, feature = "teams-webview")
+    ))]
     SendDvcInstanceMessages(DvcInstanceMessages),
     /// Sends PnP I/O replies completed off the session loop, or closes a PnP I/O channel that violated the protocol.
     #[cfg(feature = "pnp")]
@@ -930,11 +951,14 @@ pub struct RdpInputSender {
             feature = "clipboard",
             feature = "usb",
             feature = "pnp",
-            feature = "remote-assistance"
+            feature = "remote-assistance",
+            feature = "teams-webrtc",
+            feature = "teams-slimcore",
+            all(windows, feature = "teams-webview")
         )),
         expect(
             dead_code,
-            reason = "ordered events are unavailable without the clipboard, usb, pnp or remote-assistance feature"
+            reason = "ordered events are unavailable without the clipboard, usb, pnp, remote-assistance or a Teams feature"
         )
     )]
     clipboard_sender: mpsc::UnboundedSender<RdpInputEvent>,
@@ -1085,6 +1109,24 @@ impl RdpInputSender {
         event: ironrdp_rdpeusb_native::UrbdrcEvent,
     ) -> Result<(), mpsc::error::SendError<RdpInputEvent>> {
         self.clipboard_sender.send(RdpInputEvent::Urbdrc(event))
+    }
+
+    /// Enqueues the messages a Teams redirection backend sends outside of its channel's `process` call, independently
+    /// of ordinary bounded input.
+    ///
+    /// Dropping one would break the call's signaling. The backends send them in answer to channel messages this
+    /// session loop already read, and as the media events of the calls the session set up.
+    #[cfg(any(
+        feature = "teams-webrtc",
+        feature = "teams-slimcore",
+        all(windows, feature = "teams-webview")
+    ))]
+    pub(crate) fn send_dvc_instance_messages(
+        &self,
+        messages: DvcInstanceMessages,
+    ) -> Result<(), mpsc::error::SendError<RdpInputEvent>> {
+        self.clipboard_sender
+            .send(RdpInputEvent::SendDvcInstanceMessages(messages))
     }
 
     /// Enqueues a PnP I/O reply or channel close independently of ordinary bounded input.
@@ -2822,7 +2864,10 @@ fn build_connector(
         all(windows, feature = "easy-print"),
         feature = "remote-assistance",
         feature = "twain",
-        feature = "rdsext"
+        feature = "rdsext",
+        feature = "teams-webrtc",
+        feature = "teams-webview",
+        feature = "teams-slimcore"
     )))]
     let _ = input_sender;
     #[cfg(not(feature = "clipboard"))]
@@ -2834,7 +2879,8 @@ fn build_connector(
         feature = "entra-auth",
         feature = "multipoint",
         feature = "remote-assistance",
-        feature = "rdsredir"
+        feature = "rdsredir",
+        feature = "teams-webrtc"
     )))]
     let _ = output_event_sender;
     #[cfg(not(any(feature = "usb", feature = "pnp")))]
@@ -2901,6 +2947,18 @@ fn build_connector(
     #[cfg(feature = "text-input")]
     if config.channels.text_input {
         drdynvc = crate::text_input::attach(drdynvc);
+    }
+
+    #[cfg(any(feature = "teams-webview", feature = "teams-slimcore"))]
+    {
+        drdynvc = crate::teams::attach(input_sender, drdynvc, config);
+    }
+    // MS-RDPEGT geometry tracking places Teams video and video optimized remoting; it is registered once, after both.
+    #[cfg(any(feature = "video", feature = "teams-webrtc"))]
+    let geometry = crate::geometry::GeometryHub::default();
+    #[cfg(feature = "teams-webrtc")]
+    {
+        drdynvc = crate::teams::attach_webrtc(input_sender, output_event_sender, &geometry, drdynvc, config);
     }
 
     #[cfg(feature = "multipoint")]
@@ -3155,10 +3213,19 @@ fn build_connector(
         attach_dvc(&mut drdynvc, &config.properties);
     }
 
-    // MS-RDPEVOR video optimized remoting and MS-RDPEGT geometry tracking.
+    // MS-RDPEVOR video optimized remoting.
     #[cfg(feature = "video")]
     {
-        drdynvc = crate::video::attach(drdynvc, &config.channels.video, config.channels.h264_decoder.as_ref());
+        drdynvc = crate::video::attach(
+            &geometry,
+            drdynvc,
+            &config.channels.video,
+            config.channels.h264_decoder.as_ref(),
+        );
+    }
+    #[cfg(any(feature = "video", feature = "teams-webrtc"))]
+    {
+        drdynvc = geometry.attach(drdynvc);
     }
 
     // MS-RDPEV TSMF video redirection.
@@ -5218,6 +5285,26 @@ fn urbdrc_iteration(
     })
 }
 
+/// Sends the messages of a dynamic channel instance, or drops them when the instance closed while they waited.
+#[cfg(any(
+    feature = "twain",
+    feature = "teams-webrtc",
+    feature = "teams-slimcore",
+    all(windows, feature = "teams-webview")
+))]
+fn dvc_instance_iteration(messages: DvcInstanceMessages) -> SessionResult<ActiveSessionIteration> {
+    Ok(match messages.into_open() {
+        Some((channel_id, messages)) => {
+            trace!(channel_id, ?messages, "Send DVC messages");
+            ActiveSessionIteration::dvc(DvcMessageBatch::try_new(channel_id, messages).map_err(SessionError::pdu)?)
+        }
+        None => {
+            trace!("Dropping messages of a closed dynamic channel instance");
+            ActiveSessionIteration::outputs(Vec::new())
+        }
+    })
+}
+
 #[cfg(feature = "pnp")]
 fn pnp_iteration(
     active_stage: &mut ActiveStage,
@@ -5489,7 +5576,10 @@ async fn active_session(
         feature = "clipboard",
         feature = "usb",
         feature = "pnp",
-        feature = "remote-assistance"
+        feature = "remote-assistance",
+        feature = "teams-webrtc",
+        feature = "teams-slimcore",
+        all(windows, feature = "teams-webview")
     )))]
     let _ = clipboard_event_receiver;
 
@@ -5518,7 +5608,10 @@ async fn active_session(
                 feature = "clipboard",
                 feature = "usb",
                 feature = "pnp",
-                feature = "remote-assistance"
+                feature = "remote-assistance",
+                feature = "teams-webrtc",
+                feature = "teams-slimcore",
+                all(windows, feature = "teams-webview")
             ))]
             {
                 clipboard_event_receiver.recv().await
@@ -5527,7 +5620,10 @@ async fn active_session(
                 feature = "clipboard",
                 feature = "usb",
                 feature = "pnp",
-                feature = "remote-assistance"
+                feature = "remote-assistance",
+                feature = "teams-webrtc",
+                feature = "teams-slimcore",
+                all(windows, feature = "teams-webview")
             )))]
             {
                 core::future::pending::<Option<RdpInputEvent>>().await
@@ -5722,7 +5818,7 @@ async fn active_session(
                     }
                 }
                 clipboard_event = clipboard_event => {
-                    #[cfg(any(feature = "clipboard", feature = "usb", feature = "pnp", feature = "remote-assistance"))]
+                    #[cfg(any(feature = "clipboard", feature = "usb", feature = "pnp", feature = "remote-assistance", feature = "teams-webrtc", feature = "teams-slimcore", all(windows, feature = "teams-webview")))]
                     {
                         match clipboard_event {
                             #[cfg(feature = "clipboard")]
@@ -5737,12 +5833,18 @@ async fn active_session(
                             Some(RdpInputEvent::RemoteAssistanceControl { interact }) => {
                                 remote_assistance_control_iteration(&mut active_stage, interact)?
                             }
-                            // Only clipboard, USB, PnP and Remote Assistance events are queued on this channel.
+                            #[cfg(any(
+                                feature = "teams-webrtc",
+                                feature = "teams-slimcore",
+                                all(windows, feature = "teams-webview")
+                            ))]
+                            Some(RdpInputEvent::SendDvcInstanceMessages(messages)) => dvc_instance_iteration(messages)?,
+                            // Only clipboard, USB, PnP, Remote Assistance and Teams events are queued on this channel.
                             Some(_) => ActiveSessionIteration::outputs(Vec::new()),
                             None => return Err(ironrdp_session::general_err!("clipboard event channel closed")),
                         }
                     }
-                    #[cfg(not(any(feature = "clipboard", feature = "usb", feature = "pnp", feature = "remote-assistance")))]
+                    #[cfg(not(any(feature = "clipboard", feature = "usb", feature = "pnp", feature = "remote-assistance", feature = "teams-webrtc", feature = "teams-slimcore", all(windows, feature = "teams-webview"))))]
                     {
                         let _ = clipboard_event;
                         unreachable!("clipboard receive is pending without the clipboard feature")
@@ -5898,19 +6000,13 @@ async fn active_session(
                             DvcMessageBatch::try_new(channel_id, messages).map_err(SessionError::pdu)?,
                         )
                     }
-                    #[cfg(feature = "twain")]
-                    RdpInputEvent::SendDvcInstanceMessages(messages) => match messages.into_open() {
-                        Some((channel_id, messages)) => {
-                            trace!(channel_id, ?messages, "Send DVC messages");
-                            ActiveSessionIteration::dvc(
-                                DvcMessageBatch::try_new(channel_id, messages).map_err(SessionError::pdu)?,
-                            )
-                        }
-                        None => {
-                            trace!("Dropping messages of a closed dynamic channel instance");
-                            ActiveSessionIteration::outputs(Vec::new())
-                        }
-                    },
+                    #[cfg(any(
+                        feature = "twain",
+                        feature = "teams-webrtc",
+                        feature = "teams-slimcore",
+                        all(windows, feature = "teams-webview")
+                    ))]
+                    RdpInputEvent::SendDvcInstanceMessages(messages) => dvc_instance_iteration(messages)?,
                     #[cfg(feature = "pnp")]
                     RdpInputEvent::Pnp(request) => pnp_iteration(&mut active_stage, request)?,
                     #[cfg(feature = "remote-assistance")]

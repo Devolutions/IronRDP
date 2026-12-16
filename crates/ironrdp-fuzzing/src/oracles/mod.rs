@@ -289,6 +289,11 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<ironrdp_rail::dvc::CapsConfirmPdu>(data);
     let _ = decode::<ironrdp_rail::dvc::V2CapsAdvertisePdu>(data);
     let _ = decode::<ironrdp_rail::dvc::V2CapsConfirmPdu>(data);
+    let _ = decode::<ironrdp_teamsredir::webrtc::RpcRequest>(data);
+    let _ = decode::<ironrdp_teamsredir::webrtc::RpcResponse>(data);
+    let _ = decode::<ironrdp_teamsredir::webrtc::RpcEvent>(data);
+    let _ = decode::<ironrdp_teamsredir::slimcore::ServerMessage>(data);
+    let _ = decode::<ironrdp_teamsredir::webview::ServerMessage>(data);
     let _ = decode::<ironrdp_rdpexps::pdu::ticket::TicketRequest>(data);
     let _ = decode::<ironrdp_rdpexps::pdu::driver::DriverRequest>(data);
     let _ = decode::<ironrdp_rdpexps::pdu::driver::CallbackResponse>(data);
@@ -558,6 +563,13 @@ pub fn pdu_round_trip(data: &[u8]) {
     pdu_round_trip_one!(data, ironrdp_rail::dvc::CapsConfirmPdu);
     pdu_round_trip_one!(data, ironrdp_rail::dvc::V2CapsAdvertisePdu);
     pdu_round_trip_one!(data, ironrdp_rail::dvc::V2CapsConfirmPdu);
+
+    // Teams media optimization
+    pdu_round_trip_one!(data, ironrdp_teamsredir::webrtc::RpcRequest);
+    pdu_round_trip_one!(data, ironrdp_teamsredir::webrtc::RpcResponse);
+    pdu_round_trip_one!(data, ironrdp_teamsredir::webrtc::RpcEvent);
+    pdu_round_trip_one!(data, ironrdp_teamsredir::slimcore::ServerMessage);
+    pdu_round_trip_one!(data, ironrdp_teamsredir::webview::ServerMessage);
 
     // RDPSND
     pdu_round_trip_one!(data, ironrdp_rdpsnd::pdu::ServerAudioOutputPdu<'_>);

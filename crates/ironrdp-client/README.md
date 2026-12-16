@@ -116,6 +116,11 @@ It works only on Windows, with the printers and RDPDR backend of `WindowsRdpdrBa
 The optional `rdsext` and `rdsredir` features register Windows App's own RDS channels from [`ironrdp-rdsext`](../ironrdp-rdsext), each off until the configuration turns it on.
 With `rdsext`, `ConfigBuilder::with_uia_notify` lets the client tell the session when the user moves to its own controls, `with_named_pipes` shares local pipes with the session, and `with_monitor_configuration` describes the local monitors next to display control; the `.rdp` properties `enablemonitorincrementalupdates`, `enablemonitoredid` and `enablemonitorhdr` set its options.
 With `rdsredir`, `with_uri_redirection` or the `.rdp` properties `uriredirection`, `uriallowliststate` and `uriallowlist` let the session host open URIs on this computer within an allow-list, raising `RdpOutputEvent::UriRedirectionRequested`, and `with_remoteapp_aux_redirection` lets a RemoteApp session raise the priority of desktop composition, raising `RdpOutputEvent::PresentationPriorityChanged`.
+The optional `teams-webrtc`, `teams-webview` and `teams-slimcore` features offer the Microsoft Teams media optimization channels with [`ironrdp-teamsredir-native`](../ironrdp-teamsredir-native), each enabled with `ConfigBuilder::with_teams`; Windows App has no `.rdp` property for them.
+`teams-webrtc` runs the session's Teams calls on this computer with the webrtc-rs stack: media and ICE traffic leave the endpoint directly, and remote video is decoded with the configured H.264 decoder and raised as `RdpOutputEvent::TeamsVideo` events, placed by the MS-RDPEGT geometry tracking channel.
+It offers calls no audio devices; the `teams-webrtc-audio` feature adds the local microphones and speakers, through the sound devices.
+`teams-webview` hosts the call remoting page in a hidden WebView2 (Windows only), and `teams-slimcore` answers the SlimCore handshake by declining to load SlimCore.
+None of the channels has been verified against a live session host.
 
 For the end-user RDP client binary, see [`ironrdp-viewer`](../ironrdp-viewer).
 

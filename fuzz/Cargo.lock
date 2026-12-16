@@ -614,6 +614,7 @@ dependencies = [
  "ironrdp-rdptwain",
  "ironrdp-rdsext",
  "ironrdp-svc",
+ "ironrdp-teamsredir",
  "ironrdp-w365",
  "serde_json",
 ]
@@ -952,6 +953,18 @@ dependencies = [
  "bitflags",
  "ironrdp-core",
  "ironrdp-pdu",
+]
+
+[[package]]
+name = "ironrdp-teamsredir"
+version = "0.1.0"
+dependencies = [
+ "ironrdp-core",
+ "ironrdp-dvc",
+ "ironrdp-pdu",
+ "ironrdp-svc",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]
