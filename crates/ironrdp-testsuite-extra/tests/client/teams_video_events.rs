@@ -117,7 +117,7 @@ fn overlay_after(events: impl IntoIterator<Item = TeamsVideoEvent>) -> TeamsVide
 /// What the front end shows: the known elements, and the session image with their tiles drawn.
 fn shown(overlay: &TeamsVideoOverlay) -> (Vec<u64>, Vec<u32>) {
     let mut image = vec![0x0012_3456; usize::from(SESSION.0) * usize::from(SESSION.1)];
-    overlay.composite(&mut image, SESSION);
+    overlay.composite(&mut image, SESSION, None);
     (overlay.element_ids().collect(), image)
 }
 

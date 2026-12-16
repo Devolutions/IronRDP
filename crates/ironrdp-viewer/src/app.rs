@@ -491,7 +491,7 @@ impl RpcApp {
         };
         let mut sb_buffer = surface.buffer_mut().expect("surface buffer");
         sb_buffer.copy_from_slice(self.buffer.as_slice());
-        self.teams_video.composite(&mut sb_buffer, self.buffer_size);
+        self.teams_video.composite(&mut sb_buffer, self.buffer_size, None);
         sb_buffer.present().expect("buffer present");
     }
     fn on_about_to_wait(&mut self, event_loop: &ActiveEventLoop) {

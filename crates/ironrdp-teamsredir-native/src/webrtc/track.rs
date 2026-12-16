@@ -200,6 +200,27 @@ pub(super) struct LocalTrack {
 }
 
 impl LocalTrack {
+    /// A live, enabled track that sends to no sender and has not started its capture device.
+    fn new(
+        kind: RtpCodecKind,
+        id: String,
+        label: String,
+        device_id: Option<String>,
+        constraints: VideoConstraints,
+    ) -> Self {
+        Self {
+            kind,
+            id,
+            label,
+            device_id,
+            constraints,
+            enabled: AtomicBool::new(true),
+            stopped: AtomicBool::new(false),
+            outputs: Mutex::new(Vec::new()),
+            capture: Mutex::new(None),
+        }
+    }
+
     fn outputs(&self) -> MutexGuard<'_, Vec<Arc<Output>>> {
         self.outputs.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -293,17 +314,13 @@ pub(super) fn create_capture_tracks(shared: &Shared, call_args: &Map<String, Val
         let constraint = constraint.as_object().cloned().unwrap_or_default();
         let mut objects = shared.objects();
         let object_id = objects.allocate();
-        let track = Arc::new(LocalTrack {
-            kind: track_kind,
-            id: format!("{}-{object_id}", kind_name(track_kind)),
-            label: String::new(),
-            device_id: device_id(&constraint),
-            constraints: video_constraints(&constraint),
-            enabled: AtomicBool::new(true),
-            stopped: AtomicBool::new(false),
-            outputs: Mutex::new(Vec::new()),
-            capture: Mutex::new(None),
-        });
+        let track = Arc::new(LocalTrack::new(
+            track_kind,
+            format!("{}-{object_id}", kind_name(track_kind)),
+            String::new(),
+            device_id(&constraint),
+            video_constraints(&constraint),
+        ));
         created.push((object_id, track.description(object_id)));
         objects.tracks.insert(object_id, TrackEntry::Local(track));
     }
@@ -317,18 +334,14 @@ pub(super) fn create_track(
     call_args: &Map<String, Value>,
 ) -> Option<Map<String, Value>> {
     let track_kind = kind(args::member_str(call_args, "kind")?)?;
-    let track = Arc::new(LocalTrack {
-        kind: track_kind,
-        id: args::member_str(call_args, "id")
+    let track = Arc::new(LocalTrack::new(
+        track_kind,
+        args::member_str(call_args, "id")
             .map_or_else(|| format!("{}-{object_id}", kind_name(track_kind)), str::to_owned),
-        label: args::member_str(call_args, "label").unwrap_or_default().to_owned(),
-        device_id: device_id(call_args),
-        constraints: video_constraints(call_args),
-        enabled: AtomicBool::new(true),
-        stopped: AtomicBool::new(false),
-        outputs: Mutex::new(Vec::new()),
-        capture: Mutex::new(None),
-    });
+        args::member_str(call_args, "label").unwrap_or_default().to_owned(),
+        device_id(call_args),
+        video_constraints(call_args),
+    ));
     let description = track.description(object_id).as_object().cloned();
     shared.objects().tracks.insert(object_id, TrackEntry::Local(track));
     description
@@ -387,8 +400,11 @@ fn local_track(shared: &Shared, object_id: u64) -> Result<Arc<LocalTrack>, CallE
     }
 }
 
-/// A new RTP track carrying `track`'s media, with its own SSRC.
-fn sample_track(track: &LocalTrack, stream_names: &[String]) -> Result<(Arc<TrackLocalStaticSample>, u32), CallError> {
+/// A new RTP track carrying `track`'s media, with its own SSRC and the codec it sends.
+fn sample_track(
+    track: &LocalTrack,
+    stream_names: &[String],
+) -> Result<(Arc<TrackLocalStaticSample>, u32, RTCRtpCodec), CallError> {
     let ssrc = new_ssrc();
     let codec = send_codec(track.kind);
     let stream_id = stream_names.first().cloned().unwrap_or_else(|| track.id.clone());
@@ -402,26 +418,32 @@ fn sample_track(track: &LocalTrack, stream_names: &[String]) -> Result<(Arc<Trac
                 ssrc: Some(ssrc),
                 ..RTCRtpCodingParameters::default()
             },
-            codec,
+            codec: codec.clone(),
             ..RTCRtpEncodingParameters::default()
         }],
     );
-    Ok((Arc::new(TrackLocalStaticSample::new(Instant::now(), media)?), ssrc))
+    Ok((
+        Arc::new(TrackLocalStaticSample::new(Instant::now(), media)?),
+        ssrc,
+        codec,
+    ))
 }
 
-/// Starts writing `track`'s frames to `sender`, starting its capture device if needed.
+/// Starts writing `track`'s frames to `sender` with `codec`, the one [`sample_track`] chose, starting its capture device
+/// if needed.
 fn add_output(
     shared: &Arc<Shared>,
     track: &Arc<LocalTrack>,
     sample: Arc<TrackLocalStaticSample>,
     ssrc: u32,
+    codec: RTCRtpCodec,
     sender: Arc<dyn RtpSender>,
 ) {
     track.outputs().push(Arc::new(Output {
         track: sample,
         sender,
         ssrc,
-        mime_type: send_codec(track.kind).mime_type,
+        mime_type: codec.mime_type,
         payload_type: Mutex::new(None),
     }));
     ensure_capture(shared, track);
@@ -435,9 +457,9 @@ pub(super) async fn attach_local_track(
     stream_names: &[String],
 ) -> Result<Arc<dyn RtpSender>, CallError> {
     let track = local_track(shared, track_id)?;
-    let (sample, ssrc) = sample_track(&track, stream_names)?;
+    let (sample, ssrc, codec) = sample_track(&track, stream_names)?;
     let sender = peer.add_track(as_track_local(&sample)).await?;
-    add_output(shared, &track, sample, ssrc, Arc::clone(&sender));
+    add_output(shared, &track, sample, ssrc, codec, Arc::clone(&sender));
     Ok(sender)
 }
 
@@ -466,12 +488,12 @@ pub(super) async fn add_transceiver(
     };
     if let Some(track_id) = track_id {
         let track = local_track(shared, track_id)?;
-        let (sample, ssrc) = sample_track(&track, stream_names)?;
+        let (sample, ssrc, codec) = sample_track(&track, stream_names)?;
         let transceiver = peer
             .add_transceiver_from_track(as_track_local(&sample), Some(init))
             .await?;
         if let Some(sender) = transceiver.sender().await? {
-            add_output(shared, &track, sample, ssrc, sender);
+            add_output(shared, &track, sample, ssrc, codec, sender);
         }
         return Ok(transceiver);
     }
@@ -500,7 +522,7 @@ pub(super) async fn replace_track(
         return Ok(sender);
     };
     let track = local_track(shared, new_track)?;
-    let (sample, ssrc) = sample_track(&track, &[])?;
+    let (sample, ssrc, codec) = sample_track(&track, &[])?;
     let sender = match sender {
         Some(sender) => {
             sender.replace_track(as_track_local(&sample)).await?;
@@ -511,7 +533,7 @@ pub(super) async fn replace_track(
         }
         None => peer.add_track(as_track_local(&sample)).await?,
     };
-    add_output(shared, &track, sample, ssrc, Arc::clone(&sender));
+    add_output(shared, &track, sample, ssrc, codec, Arc::clone(&sender));
     Ok(Some(sender))
 }
 
@@ -656,7 +678,7 @@ fn ensure_capture(shared: &Arc<Shared>, track: &Arc<LocalTrack>) {
     debug!(kind = kind_name(track.kind), device = ?track.device_id, "Started capturing a local track");
 
     let track = Arc::downgrade(track);
-    tokio::spawn(async move {
+    shared.spawn(async move {
         while let Some(frame) = queue.recv().await {
             let Some(track) = track.upgrade() else {
                 return;
@@ -718,7 +740,7 @@ pub(super) async fn remote_track_added(
     };
     debug!(kind = kind_name(track_kind), track_id, stream = %stream_name, "Remote track added");
 
-    tokio::spawn(deliver_remote_media(
+    shared.spawn(deliver_remote_media(
         Arc::downgrade(shared),
         track_id,
         track_kind,

@@ -65,17 +65,10 @@ impl TeamsFrames {
         }
         let mut frame = base.clone();
         let size = (frame.width, frame.height);
-        match windows {
-            Some(windows) => {
-                // RemoteApp frames place windows at their server screen position, as the elements' geometry is.
-                self.overlay.set_desktop_origin((0, 0));
-                self.overlay.composite_remote_app(&mut frame.pixels, size, windows);
-            }
-            None => {
-                self.overlay.set_desktop_origin(self.desktop_origin);
-                self.overlay.composite(&mut frame.pixels, size);
-            }
-        }
+        // RemoteApp frames place windows at their server screen position, as the elements' geometry is.
+        let origin = if windows.is_some() { (0, 0) } else { self.desktop_origin };
+        self.overlay.set_desktop_origin(origin);
+        self.overlay.composite(&mut frame.pixels, size, windows);
         self.base = Some(base);
         frame
     }

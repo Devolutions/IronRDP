@@ -238,10 +238,13 @@ fn send_init(output: &ChannelOutput, options: &WebViewOptions, status: i32) {
         .activity_id
         .as_ref()
         .map(|id| id.trim_matches(|c| c == '{' || c == '}').to_ascii_lowercase());
-    output.send(Box::new(ClientMessage::Init(InitMessage {
-        status,
-        rdp_activity_id,
-    })));
+    output.send(
+        ClientMessage::Init(InitMessage {
+            status,
+            rdp_activity_id,
+        })
+        .into_dvc_message(),
+    );
 }
 
 /// The view and the window that holds it, owned by the view thread.
@@ -522,7 +525,7 @@ fn add_handlers(
         if is_page_log(&text) {
             debug!(message = %text, "WebView page log");
         } else {
-            page_output.send(Box::new(ClientMessage::Page(text)));
+            page_output.send(ClientMessage::Page(text).into_dvc_message());
         }
         Ok(())
     }));

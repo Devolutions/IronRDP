@@ -64,7 +64,8 @@ impl SlimCoreHandler for DecliningSlimCore {
             "Declining to load SlimCore, the Teams media engine"
         );
         let reply = Self::client_hello(&self.identity, &hello);
-        self.output.send(Box::new(ClientMessage::Hello(Box::new(reply))));
+        self.output
+            .send(ClientMessage::Hello(Box::new(reply)).into_dvc_message());
     }
 
     fn load_state(&mut self) -> PongState {

@@ -18,13 +18,13 @@ use ironrdp_core::{
     Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, decode, ensure_size, impl_as_any,
     invalid_field_err,
 };
-use ironrdp_dvc::{DvcClientProcessor, DvcEncode, DvcMessage, DvcProcessor, encode_dvc_messages};
+use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor, encode_dvc_messages};
 use ironrdp_pdu::{PduResult, encode_err, pdu_other_err};
 use ironrdp_svc::{ChannelFlags, SvcMessage};
 use serde_json::{Map, Value};
 use tracing::{debug, warn};
 
-use crate::json::{ObjectWriter, parse_object, read_text, wrong_type};
+use crate::json::{ObjectWriter, dvc_message, parse_object, read_text, wrong_type};
 
 /// Dynamic virtual channel name.
 pub const CHANNEL_NAME: &str = "com.microsoft.rdc.dvc.cpc.1";
@@ -110,6 +110,7 @@ impl Encode for ServerMessage {
         Self::NAME
     }
 
+    /// Serializes the message to measure it.
     fn size(&self) -> usize {
         self.to_bytes().len()
     }
@@ -127,16 +128,17 @@ impl<'de> Decode<'de> for ServerMessage {
                 return Ok(Self::VmHello(hello));
             }
         } else if bytes.starts_with(PING_PREFIX) {
-            let object = parse_object(read_text(src, Self::NAME)?, Self::NAME)?;
+            let text = read_text(src, Self::NAME)?;
+            let object = parse_object(src, text, Self::NAME)?;
             if object.get("messageName").and_then(Value::as_str) != Some("Ping") {
-                return Err(invalid_field_err!(Self::NAME, "messageName", "wrong message name"));
+                return Err(invalid_field_err!(Self::NAME, "messageName", "wrong message name", in: src));
             }
             // Windows App (Boost.JSON) also accepts a double holding an integral value, such as 5.0; this accepts only
             // integer literals, which is what JavaScript senders produce.
             let timestamp = object
                 .get("timestamp")
                 .and_then(Value::as_i64)
-                .ok_or_else(|| wrong_type(Self::NAME, "timestamp"))?;
+                .ok_or_else(|| wrong_type(src, Self::NAME, "timestamp"))?;
             return Ok(Self::Ping { timestamp });
         } else if bytes.starts_with(VM_GOODBYE_PREFIX) {
             src.advance(bytes.len());
@@ -149,7 +151,8 @@ impl<'de> Decode<'de> for ServerMessage {
 
 /// Parses `VMHello`, which needs a matching `messageName`, a 32-bit `requestId`, and a string `version`.
 fn parse_vm_hello(src: &mut ReadCursor<'_>) -> Option<VmHello> {
-    let mut object = parse_object(read_text(src, ServerMessage::NAME).ok()?, ServerMessage::NAME).ok()?;
+    let text = read_text(src, ServerMessage::NAME).ok()?;
+    let mut object = parse_object(src, text, ServerMessage::NAME).ok()?;
     if object.remove("messageName")?.as_str() != Some("VMHello") {
         return None;
     }
@@ -359,6 +362,15 @@ impl ClientMessage {
         };
         writer.finish().into_bytes()
     }
+
+    /// Serializes the message once for sending on the channel, moving SlimCore's own traffic instead of copying it.
+    pub fn into_dvc_message(self) -> DvcMessage {
+        let bytes = match self {
+            Self::SlimCore(message) => message,
+            other => other.to_bytes(),
+        };
+        dvc_message(Self::NAME, bytes)
+    }
 }
 
 impl Encode for ClientMessage {
@@ -374,12 +386,11 @@ impl Encode for ClientMessage {
         Self::NAME
     }
 
+    /// Serializes the message to measure it; [`Self::into_dvc_message`] serializes it once for sending.
     fn size(&self) -> usize {
         self.to_bytes().len()
     }
 }
-
-impl DvcEncode for ClientMessage {}
 
 /// The SlimCore loader and media engine behind the channel.
 ///
@@ -430,7 +441,7 @@ impl SlimCoreClient {
         let Some(channel_id) = self.channel_id else {
             return Err(pdu_other_err!("SlimCoreClient::send", "SlimCore channel is not open"));
         };
-        encode_dvc_messages(channel_id, vec![Box::new(message)], ChannelFlags::empty())
+        encode_dvc_messages(channel_id, vec![message.into_dvc_message()], ChannelFlags::empty())
             .map_err(|error| encode_err!(error))
     }
 }
@@ -466,7 +477,7 @@ impl DvcProcessor for SlimCoreClient {
             }
             ServerMessage::Ping { timestamp } => {
                 let state = self.handler.load_state();
-                Ok(vec![Box::new(ClientMessage::Pong { timestamp, state })])
+                Ok(vec![ClientMessage::Pong { timestamp, state }.into_dvc_message()])
             }
             ServerMessage::VmGoodbye => {
                 debug!("SlimCore released");

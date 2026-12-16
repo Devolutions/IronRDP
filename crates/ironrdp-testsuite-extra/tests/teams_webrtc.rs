@@ -9,22 +9,33 @@
 use core::net::SocketAddr;
 use core::time::Duration;
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use ironrdp_dvc::pdu::{DrdynvcClientPdu, DrdynvcDataPdu};
+use ironrdp_dvc::{DvcChannelListener as _, DvcClientProcessor};
 use ironrdp_teamsredir::serde_json::{Map, Value, json};
 use ironrdp_teamsredir::webrtc::{
     ObjectRef, RpcEvent, RpcOutcome, RpcRequest, RpcResponse, WebRtcHandler as _, event, method, object_type,
     session_info,
 };
 use ironrdp_teamsredir_native::webrtc::{
-    ElementGeometry, ElementState, SessionRect, VideoFrame, VideoGeometry, VideoRenderer, WebRtcBackend, WebRtcOptions,
+    ElementGeometry, ElementState, SessionRect, VideoFrame, VideoGeometry, VideoRenderer, WebRtcBackend,
+    WebRtcListener, WebRtcOptions,
 };
 
 const CHANNEL_ID: u32 = 7;
 const TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The runtime the backends the tests create run on, as the backends of one listener share one.
+static RUNTIME: LazyLock<tokio::runtime::Runtime> =
+    LazyLock::new(|| tokio::runtime::Runtime::new().expect("build the WebRTC runtime"));
+
+/// A backend that answers on [`CHANNEL_ID`] through `sender`.
+fn backend(sender: ironrdp_teamsredir_native::ChannelSender, options: WebRtcOptions) -> WebRtcBackend {
+    WebRtcBackend::new(CHANNEL_ID, sender, Arc::new(options), RUNTIME.handle().clone())
+}
 
 #[derive(Debug)]
 enum Message {
@@ -48,8 +59,7 @@ impl Endpoint {
             bind_addresses: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
             ..WebRtcOptions::default()
         };
-        let backend = WebRtcBackend::new(CHANNEL_ID, channel_sender(messages_tx), Arc::new(options))
-            .expect("start the WebRTC backend");
+        let backend = backend(channel_sender(messages_tx), options);
         Self {
             backend,
             messages,
@@ -134,11 +144,16 @@ impl Endpoint {
     }
 }
 
-/// A channel sender that decodes the DRDYNVC data PDUs the backend sends, reassembling split messages.
+/// A channel sender that decodes the DRDYNVC data PDUs the backend sends on [`CHANNEL_ID`], reassembling split messages.
 fn channel_sender(messages: Sender<Message>) -> ironrdp_teamsredir_native::ChannelSender {
+    channels_sender(&[CHANNEL_ID], messages)
+}
+
+/// A channel sender that decodes the DRDYNVC data PDUs the backends send on `channel_ids`, reassembling split messages.
+fn channels_sender(channel_ids: &'static [u32], messages: Sender<Message>) -> ironrdp_teamsredir_native::ChannelSender {
     let partial = std::sync::Mutex::new(None::<(usize, Vec<u8>)>);
     Arc::new(move |channel_id, _open, svc_messages| {
-        assert_eq!(channel_id, CHANNEL_ID);
+        assert!(channel_ids.contains(&channel_id), "unexpected channel {channel_id}");
         let mut partial = partial.lock().expect("lock");
         for message in svc_messages {
             let unframed = message.encode_unframed_pdu().expect("encode DRDYNVC PDU");
@@ -146,7 +161,7 @@ fn channel_sender(messages: Sender<Message>) -> ironrdp_teamsredir_native::Chann
             let DrdynvcClientPdu::Data(data) = pdu else {
                 panic!("expected DRDYNVC data");
             };
-            assert_eq!(data.channel_id(), CHANNEL_ID);
+            assert_eq!(data.channel_id(), channel_id);
             let complete = match data {
                 DrdynvcDataPdu::DataFirst(first) => {
                     let total = usize::try_from(first.length()).expect("length fits");
@@ -339,7 +354,7 @@ fn data_channel_message_crosses_two_loopback_peers() {
     answerer.call(object_type::RTC_PEER_CONNECTION, answer_peer, method::CLOSE, vec![]);
 }
 
-// oracle: intent crates/ironrdp-teamsredir/PROTOCOL.md §Handshake (what IronRDP reports, where it differs from Windows App)
+// oracle: spec crates/ironrdp-teamsredir/PROTOCOL.md §Handshake (what IronRDP reports, where it differs from Windows App)
 #[test]
 fn session_info_reports_what_the_backend_supports() {
     let mut endpoint = Endpoint::new();
@@ -373,8 +388,13 @@ fn session_info_reports_what_the_backend_supports() {
     assert_eq!(feature(session_info::MAX_OUTGOING_RESOLUTION), Some(json!(720)));
     assert_eq!(info.version.get(session_info::CLIENT_APP_NAME), Some(&json!("IronRDP")));
     assert!(info.version.contains_key(session_info::WEBRTC));
+    assert!(endpoint.drain_events().is_empty());
+}
 
-    // The device list is empty without a media platform.
+// oracle: mutant enumerateDevices listing a device that the media platform does not report
+#[test]
+fn devices_are_empty_without_a_media_platform() {
+    let mut endpoint = Endpoint::new();
     let devices = endpoint.call(object_type::MEDIA_DEVICES, 0, method::ENUMERATE_DEVICES, vec![]);
     assert_eq!(
         devices.values().next().and_then(Value::as_array).map(Vec::len),
@@ -426,9 +446,7 @@ fn placing_backend(geometry: &VideoGeometry, renderer: &Arc<RecordedElements>) -
         geometry: Some(geometry.clone()),
         ..WebRtcOptions::default()
     };
-    let backend = WebRtcBackend::new(CHANNEL_ID, channel_sender(messages_tx), Arc::new(options))
-        .expect("start the WebRTC backend");
-    (backend, messages)
+    (backend(channel_sender(messages_tx), options), messages)
 }
 
 /// Calls a method on the media element that completes at once, failing the test if it fails.
@@ -561,4 +579,60 @@ fn placing_backend_reports_clip_regions_and_accepts_clip_notifications() {
         method::NOTIFY_CLIP_RECT_CHANGED,
         vec![json!({"left": 1, "top": 2, "right": 3, "bottom": 4})],
     );
+}
+
+/// Calls `createPeerConnection` on a channel instance and returns whether the call succeeded.
+fn creates_a_peer_connection(
+    processor: &mut dyn DvcClientProcessor,
+    channel_id: u32,
+    call_id: u64,
+    messages: &Receiver<Message>,
+) -> bool {
+    let request = RpcRequest {
+        call_id,
+        target: ObjectRef::new(object_type::RTC_PEER_CONNECTION, 0),
+        name: method::CREATE_PEER_CONNECTION.to_owned(),
+        args: Vec::new(),
+        other: Map::new(),
+    };
+    let payload = ironrdp_core::encode_vec(&request).expect("encode the request");
+    let replies = processor.process(channel_id, &payload).expect("process the request");
+    if !replies.is_empty() {
+        // The call completed at once, which only a failure does.
+        return false;
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match messages.recv_timeout(remaining) {
+            Ok(Message::Response(response)) if response.call_id == call_id => return 0 <= response.hr,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+// oracle: mutant a listener that stops the runtime of one channel instance when it creates or closes another
+#[test]
+fn closing_one_channel_instance_leaves_the_others_answering() {
+    const FIRST: u32 = 7;
+    const SECOND: u32 = 8;
+    let (messages_tx, messages) = channel();
+    let options = WebRtcOptions {
+        bind_addresses: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
+        ..WebRtcOptions::default()
+    };
+    let mut listener = WebRtcListener::new(channels_sender(&[FIRST, SECOND], messages_tx), options);
+    let mut first = listener.create(FIRST).expect("create the first channel instance");
+    let mut second = listener.create(SECOND).expect("create the second channel instance");
+    first.start(FIRST).expect("start the first channel instance");
+    second.start(SECOND).expect("start the second channel instance");
+
+    assert!(creates_a_peer_connection(first.as_mut(), FIRST, 1, &messages));
+    assert!(creates_a_peer_connection(second.as_mut(), SECOND, 2, &messages));
+
+    first.close(FIRST);
+    drop(first);
+
+    assert!(creates_a_peer_connection(second.as_mut(), SECOND, 3, &messages));
 }

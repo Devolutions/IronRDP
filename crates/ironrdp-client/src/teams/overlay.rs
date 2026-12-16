@@ -183,28 +183,26 @@ impl TeamsVideoOverlay {
             .collect()
     }
 
-    /// Draws the elements over `target`, a desktop session image of `session_size` in `0RGB` pixels.
-    pub fn composite(&self, target: &mut [u32], session_size: (u16, u16)) {
-        let Some(mut canvas) = Canvas::new(target, session_rect(session_size), 0) else {
-            return;
-        };
-        for (placement, frame) in self.placements(Some(session_size)) {
-            canvas.draw(&placement, frame, canvas.area);
-        }
-    }
-
-    /// Draws the placed elements over `target`, a session image of `session_size` in `0RGB` pixels composed from
-    /// RemoteApp `windows`, each element clipped to the window holding it (see [`holding_window`]).
+    /// Draws the elements over `target`, a session image of `session_size` in `0RGB` pixels.
     ///
-    /// `windows` lists each window's ID and rectangle in session image pixels.
-    pub fn composite_remote_app(&self, target: &mut [u32], session_size: (u16, u16), windows: &[(u32, Rect)]) {
+    /// Without `windows`, the image is the desktop, and the elements the session does not place take its corner tiles.
+    /// With `windows`, the image is composed from those RemoteApp windows, each listed with its ID and rectangle in
+    /// session image pixels, and only the placed elements are drawn, each clipped to the window holding it (see
+    /// [`holding_window`]).
+    pub fn composite(&self, target: &mut [u32], session_size: (u16, u16), windows: Option<&[(u32, Rect)]>) {
         let Some(mut canvas) = Canvas::new(target, session_rect(session_size), 0) else {
             return;
         };
-        for (placement, frame) in self.placements(None) {
-            if let Some((_, window)) = holding_window(placement.tile, windows) {
-                canvas.draw(&placement, frame, window);
-            }
+        let corner_tiles = windows.is_none().then_some(session_size);
+        for (placement, frame) in self.placements(corner_tiles) {
+            let clip = match windows {
+                None => canvas.area,
+                Some(windows) => match holding_window(placement.tile, windows) {
+                    Some((_, window)) => window,
+                    None => continue,
+                },
+            };
+            canvas.draw(&placement, frame, clip);
         }
     }
 

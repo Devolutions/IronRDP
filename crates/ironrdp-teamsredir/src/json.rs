@@ -4,34 +4,51 @@
 //! Encoders write members in the order Windows App does, so the output is built by hand rather than through
 //! `serde_json::Value`, whose objects sort their keys.
 
+use alloc::boxed::Box;
 use alloc::string::{String, ToString as _};
+use alloc::vec::Vec;
 
-use ironrdp_core::{DecodeError, DecodeResult, EncodeResult, ReadCursor, WriteCursor, ensure_size, invalid_field_err};
+use ironrdp_core::{
+    DecodeError, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, ensure_size, invalid_field_err,
+};
+use ironrdp_dvc::{DvcEncode, DvcMessage};
 use serde_json::{Map, Value};
 
 /// Reads the rest of a channel message as UTF-8 text, dropping trailing NUL terminators.
+///
+/// Text that is not UTF-8 fails at the start of the message, without consuming it.
 pub(crate) fn read_text<'de>(src: &mut ReadCursor<'de>, context: &'static str) -> DecodeResult<&'de str> {
-    let bytes = src.read_slice(src.len());
+    let bytes = src.remaining();
     let end = bytes.iter().rposition(|&byte| byte != 0).map_or(0, |last| last + 1);
-    core::str::from_utf8(&bytes[..end]).map_err(|_| invalid_field_err!(context, "text", "message is not valid UTF-8"))
+    let text = core::str::from_utf8(&bytes[..end])
+        .map_err(|_| invalid_field_err!(context, "text", "message is not valid UTF-8", in: src))?;
+    src.advance(bytes.len());
+    Ok(text)
 }
 
-/// Parses a JSON text whose top-level value must be an object.
-pub(crate) fn parse_object(text: &str, context: &'static str) -> DecodeResult<Map<String, Value>> {
+/// Parses `text`, which [`read_text`] read from `src`, as a JSON text whose top-level value must be an object.
+///
+/// Errors carry the position of `src`, the end of the message, because JSON values do not keep their byte offsets.
+pub(crate) fn parse_object(
+    src: &ReadCursor<'_>,
+    text: &str,
+    context: &'static str,
+) -> DecodeResult<Map<String, Value>> {
     match serde_json::from_str::<Value>(text) {
         Ok(Value::Object(object)) => Ok(object),
         Ok(_) => Err(invalid_field_err!(
             context,
             "text",
-            "top-level JSON value is not an object"
+            "top-level JSON value is not an object",
+            in: src
         )),
-        Err(_) => Err(invalid_field_err!(context, "text", "message is not valid JSON")),
+        Err(_) => Err(invalid_field_err!(context, "text", "message is not valid JSON", in: src)),
     }
 }
 
-/// Returns an error naming a member whose JSON type is not the one the protocol requires.
-pub(crate) fn wrong_type(context: &'static str, member: &'static str) -> DecodeError {
-    invalid_field_err!(context, member, "member has the wrong JSON type")
+/// Returns an error naming a member whose JSON type is not the one the protocol requires, at the position of `src`.
+pub(crate) fn wrong_type(src: &ReadCursor<'_>, context: &'static str, member: &'static str) -> DecodeError {
+    invalid_field_err!(context, member, "member has the wrong JSON type", in: src)
 }
 
 /// Writes `text`, followed by a NUL terminator when `nul_terminated` is set.
@@ -42,6 +59,45 @@ pub(crate) fn encode_text(dst: &mut WriteCursor<'_>, text: &str, nul_terminated:
         dst.write_u8(0);
     }
     Ok(())
+}
+
+/// A channel message serialized once, so that sending it copies its bytes instead of serializing it again to learn its
+/// size.
+struct Encoded {
+    name: &'static str,
+    bytes: Vec<u8>,
+}
+
+impl Encode for Encoded {
+    fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
+        ensure_size!(in: dst, size: self.bytes.len());
+        dst.write_slice(&self.bytes);
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn size(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+impl DvcEncode for Encoded {}
+
+/// Wraps the serialized bytes of the message type `name` for sending.
+pub(crate) fn dvc_message(name: &'static str, bytes: Vec<u8>) -> DvcMessage {
+    Box::new(Encoded { name, bytes })
+}
+
+/// Wraps a serialized text for sending, followed by a NUL terminator when `nul_terminated` is set.
+pub(crate) fn dvc_text_message(name: &'static str, text: String, nul_terminated: bool) -> DvcMessage {
+    let mut bytes = text.into_bytes();
+    if nul_terminated {
+        bytes.push(0);
+    }
+    dvc_message(name, bytes)
 }
 
 /// Builds a compact JSON object with members in insertion order.

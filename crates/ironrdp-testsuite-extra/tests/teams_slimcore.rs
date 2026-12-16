@@ -68,7 +68,7 @@ fn started() -> (Box<dyn ironrdp_dvc::DvcClientProcessor>, Arc<Mutex<Vec<SvcMess
     (processor, sent)
 }
 
-// oracle: intent crates/ironrdp-teamsredir/PROTOCOL.md §Client messages (ClientHello members and load_errc packing as recorded from Windows App 2.0.1747.0, and IronRDP's code for the declined load)
+// oracle: spec crates/ironrdp-teamsredir/PROTOCOL.md §Client messages (ClientHello members and load_errc packing as recorded from Windows App 2.0.1747.0, and IronRDP's code for the declined load)
 #[test]
 fn vm_hello_is_answered_with_a_failed_load() {
     let (mut processor, sent) = started();

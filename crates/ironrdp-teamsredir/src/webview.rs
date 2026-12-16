@@ -14,13 +14,13 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use ironrdp_core::{Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, decode, impl_as_any};
-use ironrdp_dvc::{DvcClientProcessor, DvcEncode, DvcMessage, DvcProcessor, encode_dvc_messages};
+use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor, encode_dvc_messages};
 use ironrdp_pdu::{PduResult, encode_err, pdu_other_err};
 use ironrdp_svc::{ChannelFlags, SvcMessage};
 use serde_json::Value;
 use tracing::{debug, warn};
 
-use crate::json::{ObjectWriter, encode_text};
+use crate::json::{ObjectWriter, dvc_text_message, encode_text};
 
 /// Dynamic virtual channel name.
 pub const CHANNEL_NAME: &str = "com.microsoft.rdc.dvc.wvr.1";
@@ -191,6 +191,15 @@ impl ClientMessage {
             Self::Page(text) => text.clone(),
         }
     }
+
+    /// Serializes the message once for sending on the channel, moving a page message instead of copying it.
+    pub fn into_dvc_message(self) -> DvcMessage {
+        let text = match self {
+            Self::Page(text) => text,
+            other => other.to_text(),
+        };
+        dvc_text_message(Self::NAME, text, true)
+    }
 }
 
 impl Encode for ClientMessage {
@@ -203,12 +212,11 @@ impl Encode for ClientMessage {
         Self::NAME
     }
 
+    /// Serializes the message to measure it; [`Self::into_dvc_message`] serializes it once for sending.
     fn size(&self) -> usize {
         self.to_text().len() + 1 /* NUL terminator */
     }
 }
-
-impl DvcEncode for ClientMessage {}
 
 /// Returns whether a page message is a log line for the client, which Windows App logs instead of sending.
 pub fn is_page_log(text: &str) -> bool {
@@ -300,7 +308,7 @@ impl WebViewClient {
                 return Ok(Vec::new());
             }
         }
-        encode_dvc_messages(channel_id, vec![Box::new(message)], ChannelFlags::empty())
+        encode_dvc_messages(channel_id, vec![message.into_dvc_message()], ChannelFlags::empty())
             .map_err(|error| encode_err!(error))
     }
 }

@@ -55,7 +55,7 @@ fn picture(element_id: u64, frame: VideoFrame) -> TeamsVideoEvent {
 
 fn composite(overlay: &TeamsVideoOverlay) -> Vec<u32> {
     let mut target = vec![SESSION_PIXEL; usize::from(SESSION.0) * usize::from(SESSION.1)];
-    overlay.composite(&mut target, SESSION);
+    overlay.composite(&mut target, SESSION, None);
     target
 }
 
@@ -317,7 +317,7 @@ fn buffer_of_another_size_is_left_alone() {
     let overlay = red_blue_overlay(false);
     let mut target = vec![SESSION_PIXEL; 16];
 
-    overlay.composite(&mut target, SESSION);
+    overlay.composite(&mut target, SESSION, None);
 
     assert!(target.iter().all(|&pixel| pixel == SESSION_PIXEL));
 }
@@ -577,7 +577,7 @@ fn remote_app_windows_show_no_element_without_geometry() {
         );
     }
     let mut frame = vec![SESSION_PIXEL; usize::from(SESSION.0) * usize::from(SESSION.1)];
-    overlay.composite_remote_app(&mut frame, SESSION, &WINDOWS);
+    overlay.composite(&mut frame, SESSION, Some(&WINDOWS));
     assert!(frame.iter().all(|&pixel| pixel == SESSION_PIXEL));
 }
 
@@ -588,7 +588,7 @@ fn remote_app_frame_clips_each_element_to_its_window() {
     let overlay = placed_overlay(placed((280, 250, 400, 350), &[(280, 250, 400, 350)]));
     let mut frame = vec![SESSION_PIXEL; usize::from(SESSION.0) * usize::from(SESSION.1)];
 
-    overlay.composite_remote_app(&mut frame, SESSION, &WINDOWS);
+    overlay.composite(&mut frame, SESSION, Some(&WINDOWS));
 
     let shown: Vec<(i64, i64)> = (0..i64::from(SESSION.1))
         .flat_map(|y| (0..i64::from(SESSION.0)).map(move |x| (x, y)))

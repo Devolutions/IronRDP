@@ -5,7 +5,8 @@
 //! raises their events.
 //! Signaling crosses the channel, and media and ICE traffic leave the endpoint directly through the sockets the stack
 //! binds.
-//! Calls run in the order they arrive on a runtime the backend owns, and each answers the session when it completes.
+//! Calls run in the order they arrive on a runtime the [`WebRtcListener`] shares between the channel instances it
+//! creates, and each answers the session when it completes.
 //!
 //! [webrtc-rs]: https://webrtc.rs
 
@@ -17,10 +18,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use ironrdp_dvc::{DvcChannelListener, DvcClientProcessor};
 use ironrdp_teamsredir::serde_json::{self, Map, Value, json};
 use ironrdp_teamsredir::webrtc::{
-    E_FAIL, E_INVALIDARG, ObjectRef, RpcEvent, RpcOutcome, RpcRequest, RpcResponse, SessionInfo, VisibilityChange,
-    WebRtcClient, WebRtcHandler, event, media_element, method, object_type, session_info,
+    E_FAIL, E_INVALIDARG, ObjectRef, RpcEvent, RpcOutcome, RpcRequest, SessionInfo, VisibilityChange, WebRtcClient,
+    WebRtcHandler, event, media_element, method, object_type, session_info,
 };
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tracing::{debug, info, trace, warn};
 use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit};
 use webrtc::peer_connection::{
@@ -116,6 +118,13 @@ impl core::fmt::Debug for WebRtcOptions {
 pub struct WebRtcListener {
     sender: ChannelSender,
     options: Arc<WebRtcOptions>,
+    /// Runs the calls of every backend the listener creates; built with the first one, and shut down with the listener.
+    ///
+    /// Shut down without blocking, because the session drops the listener from its own runtime.
+    ///
+    /// UNTESTED: dropping the listener stops the calls and tasks of every backend it created, including the peer
+    /// connections a backend left open.
+    runtime: Option<tokio::runtime::Runtime>,
 }
 
 impl WebRtcListener {
@@ -123,6 +132,30 @@ impl WebRtcListener {
         Self {
             sender,
             options: Arc::new(options),
+            runtime: None,
+        }
+    }
+
+    /// The runtime the backends share, built on first use.
+    fn runtime(&mut self) -> std::io::Result<tokio::runtime::Handle> {
+        if let Some(runtime) = &self.runtime {
+            return Ok(runtime.handle().clone());
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("teams-webrtc")
+            .enable_all()
+            .build()?;
+        let handle = runtime.handle().clone();
+        self.runtime = Some(runtime);
+        Ok(handle)
+    }
+}
+
+impl Drop for WebRtcListener {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
         }
     }
 }
@@ -141,16 +174,16 @@ impl DvcChannelListener for WebRtcListener {
     }
 
     fn create(&mut self, channel_id: u32) -> Option<Box<dyn DvcClientProcessor>> {
-        match WebRtcBackend::new(channel_id, Arc::clone(&self.sender), Arc::clone(&self.options)) {
-            Ok(backend) => {
-                let output = backend.shared.output.clone();
-                Some(output.bind(Box::new(WebRtcClient::new(Box::new(backend)))))
-            }
+        let runtime = match self.runtime() {
+            Ok(runtime) => runtime,
             Err(error) => {
                 warn!(%error, "Unable to start the WebRTC redirection runtime");
-                None
+                return None;
             }
-        }
+        };
+        let backend = WebRtcBackend::new(channel_id, Arc::clone(&self.sender), Arc::clone(&self.options), runtime);
+        let output = backend.shared.output.clone();
+        Some(output.bind(Box::new(WebRtcClient::new(Box::new(backend)))))
     }
 }
 
@@ -257,6 +290,9 @@ struct Shared {
     output: ChannelOutput,
     options: Arc<WebRtcOptions>,
     objects: Mutex<Objects>,
+    runtime: tokio::runtime::Handle,
+    /// The backend's own tasks on the shared runtime, aborted when its channel closes or when this drops.
+    tasks: Mutex<JoinSet<()>>,
 }
 
 impl Shared {
@@ -264,8 +300,20 @@ impl Shared {
         self.objects.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn tasks(&self) -> MutexGuard<'_, JoinSet<()>> {
+        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `task` on the shared runtime until it ends or the backend's channel closes.
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        let mut tasks = self.tasks();
+        // Forgets the tasks that already ended.
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn_on(task, &self.runtime);
+    }
+
     fn event(&self, target: ObjectRef, name: &str, args: Map<String, Value>) {
-        self.output.send(Box::new(RpcEvent::new(target, name, args)));
+        self.output.send(RpcEvent::new(target, name, args).into_dvc_message());
     }
 
     fn peer(&self, id: u64) -> Result<Arc<dyn PeerConnection>, CallError> {
@@ -315,9 +363,8 @@ impl MappingListener for Shared {
 /// [`WebRtcHandler`] running webrtc-rs.
 pub struct WebRtcBackend {
     shared: Arc<Shared>,
+    /// The calls waiting to run, in order; dropping it ends the task that runs them once they have run.
     jobs: mpsc::UnboundedSender<Job>,
-    /// Dropped without blocking, because the session drops the backend from its own runtime.
-    runtime: Option<tokio::runtime::Runtime>,
 }
 
 impl core::fmt::Debug for WebRtcBackend {
@@ -329,33 +376,37 @@ impl core::fmt::Debug for WebRtcBackend {
 }
 
 impl WebRtcBackend {
-    /// Starts a backend whose asynchronous answers go to the dynamic channel `channel_id` through `sender`.
-    pub fn new(channel_id: u32, sender: ChannelSender, options: Arc<WebRtcOptions>) -> std::io::Result<Self> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("teams-webrtc")
-            .enable_all()
-            .build()?;
+    /// Starts a backend whose asynchronous answers go to the dynamic channel `channel_id` through `sender`, and whose
+    /// calls run on `runtime`.
+    ///
+    /// UNTESTED: closing the channel closes the backend's peer connections, which ends the tasks webrtc-rs runs for
+    /// them on `runtime`, and aborts the backend's own tasks; with a runtime that outlives the backend, nothing else
+    /// stops them, so check both when adding a task or an object that owns one.
+    pub fn new(
+        channel_id: u32,
+        sender: ChannelSender,
+        options: Arc<WebRtcOptions>,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
         let shared = Arc::new(Shared {
             output: ChannelOutput::new(channel_id, sender),
             options,
             objects: Mutex::new(Objects::default()),
+            runtime,
+            tasks: Mutex::new(JoinSet::new()),
         });
         if let Some(geometry) = &shared.options.geometry {
             let listener: Arc<dyn MappingListener> = Arc::<Shared>::clone(&shared);
             geometry.register(Arc::downgrade(&listener));
         }
         let (jobs, mut queue) = mpsc::unbounded_channel::<Job>();
-        runtime.spawn(async move {
+        // Not one of the backend's tasks: it outlives the closing of the channel to run the jobs queued before it.
+        shared.runtime.spawn(async move {
             while let Some(job) = queue.recv().await {
                 job.await;
             }
         });
-        Ok(Self {
-            shared,
-            jobs,
-            runtime: Some(runtime),
-        })
+        Self { shared, jobs }
     }
 
     /// Runs `operation` after the calls before it, then answers `request` with its outcome.
@@ -363,15 +414,17 @@ impl WebRtcBackend {
         let request = request.clone();
         let output = self.shared.output.clone();
         let job: Job = Box::pin(async move {
-            let response = match operation.await {
-                Ok(result) => RpcResponse::success(&request, result),
+            let outcome = match operation.await {
+                Ok(result) => RpcOutcome::Success(result),
                 Err(error) => {
                     debug!(name = %request.name, hr = error.hr, details = %error.details, "WebRTC call failed");
-                    RpcResponse::failure(&request, error.hr, Some(truncate(error.details)))
+                    failure(error.hr, truncate(error.details))
                 }
             };
             if request.call_id != 0 {
-                output.send(Box::new(response));
+                if let Some(response) = outcome.into_response(&request) {
+                    output.send(response.into_dvc_message());
+                }
             }
         });
         if self.jobs.send(job).is_err() {
@@ -426,12 +479,7 @@ impl WebRtcBackend {
         let shared = Arc::clone(&self.shared);
         match request.name.as_str() {
             method::CREATE_PEER_CONNECTION => {
-                let config = request
-                    .args
-                    .first()
-                    .and_then(Value::as_object)
-                    .map(json::rtc_configuration)
-                    .unwrap_or_default();
+                let config = requested_configuration(request);
                 let (peer_id, assigned) = self.new_object_id(request, &Map::new());
                 self.defer(request, async move {
                     let peer = Box::pin(build_peer_connection(&shared, peer_id, config)).await?;
@@ -498,12 +546,7 @@ impl WebRtcBackend {
                 })
             }
             "setConfiguration" => {
-                let config = request
-                    .args
-                    .first()
-                    .and_then(Value::as_object)
-                    .map(json::rtc_configuration)
-                    .unwrap_or_default();
+                let config = requested_configuration(request);
                 self.defer(request, async move {
                     shared.peer(peer_id)?.set_configuration(config).await?;
                     Ok(Map::new())
@@ -1094,13 +1137,17 @@ impl WebRtcHandler for WebRtcBackend {
         for track in objects.tracks.values() {
             track.stop();
         }
-        let peers: Vec<_> = objects.peers.into_values().collect();
+        let mut peers: Vec<_> = objects.peers.into_values().collect();
+        let shared = Arc::clone(&self.shared);
+        // Queued after the calls that came before the closing, so that it also closes the peer connections they create.
         let _ = self.jobs.send(Box::pin(async move {
+            peers.extend(core::mem::take(&mut shared.objects().peers).into_values());
             for peer in peers {
                 if let Err(error) = peer.close().await {
                     debug!(%error, "Unable to close a peer connection");
                 }
             }
+            shared.tasks().abort_all();
         }));
     }
 }
@@ -1108,10 +1155,17 @@ impl WebRtcHandler for WebRtcBackend {
 impl Drop for WebRtcBackend {
     fn drop(&mut self) {
         self.channel_closed();
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
-        }
     }
+}
+
+/// The `RTCConfiguration` of `createPeerConnection` and `setConfiguration`, their first argument.
+fn requested_configuration(request: &RpcRequest) -> webrtc::peer_connection::RTCConfiguration {
+    request
+        .args
+        .first()
+        .and_then(Value::as_object)
+        .map(json::rtc_configuration)
+        .unwrap_or_default()
 }
 
 /// Builds a peer connection whose events go to the session as events of the object `peer_id`.
@@ -1217,7 +1271,7 @@ fn track_data_channel(shared: &Arc<Shared>, channel_id: u64, channel: Arc<dyn Da
     );
 
     let sender = Arc::clone(&channel);
-    tokio::spawn(async move {
+    shared.spawn(async move {
         while let Some(payload) = queue.recv().await {
             let result = match payload {
                 Outgoing::Text(text) => sender.send_text(&text).await,
@@ -1229,11 +1283,11 @@ fn track_data_channel(shared: &Arc<Shared>, channel_id: u64, channel: Arc<dyn Da
         }
     });
 
-    let shared = Arc::downgrade(shared);
-    tokio::spawn(async move {
+    let events = Arc::downgrade(shared);
+    shared.spawn(async move {
         let target = ObjectRef::new(object_type::RTC_DATA_CHANNEL, channel_id);
         while let Some(channel_event) = channel.poll().await {
-            let Some(shared) = shared.upgrade() else {
+            let Some(shared) = events.upgrade() else {
                 return;
             };
             // UNTESTED: the arguments of the `message` and `state` events were not recovered; they mirror the

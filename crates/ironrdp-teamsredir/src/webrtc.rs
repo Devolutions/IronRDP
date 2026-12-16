@@ -18,13 +18,13 @@ use alloc::vec::Vec;
 use ironrdp_core::{
     Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, decode, impl_as_any, invalid_field_err,
 };
-use ironrdp_dvc::{DvcClientProcessor, DvcEncode, DvcMessage, DvcProcessor, encode_dvc_messages};
+use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor, encode_dvc_messages};
 use ironrdp_pdu::{PduResult, encode_err, pdu_other_err};
 use ironrdp_svc::{ChannelFlags, SvcMessage};
 use serde_json::{Map, Value};
 use tracing::{debug, warn};
 
-use crate::json::{ObjectWriter, encode_text, parse_object, read_text, wrong_type};
+use crate::json::{ObjectWriter, dvc_text_message, encode_text, parse_object, read_text, wrong_type};
 
 /// Dynamic virtual channel name.
 pub const CHANNEL_NAME: &str = "com.microsoft.rdc.dvc.webrtc.1";
@@ -229,6 +229,7 @@ impl Encode for RpcRequest {
         Self::NAME
     }
 
+    /// Serializes the request to measure it.
     fn size(&self) -> usize {
         self.to_json().len()
     }
@@ -239,15 +240,16 @@ impl<'de> Decode<'de> for RpcRequest {
     ///
     /// UNTESTED: an envelope member of the wrong JSON type fails the decode, where Windows App reads its default.
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
-        let mut object = parse_object(read_text(src, Self::NAME)?, Self::NAME)?;
-        let call_id = take_u64(&mut object, Self::NAME, "rpcCallId")?;
-        let object_type = take_string(&mut object, Self::NAME, "rpcObjectType")?;
-        let object_id = take_u64(&mut object, Self::NAME, "rpcObjectId")?;
-        let name = take_string(&mut object, Self::NAME, "rpcName")?;
+        let text = read_text(src, Self::NAME)?;
+        let mut object = parse_object(src, text, Self::NAME)?;
+        let call_id = take_u64(src, &mut object, Self::NAME, "rpcCallId")?;
+        let object_type = take_string(src, &mut object, Self::NAME, "rpcObjectType")?;
+        let object_id = take_u64(src, &mut object, Self::NAME, "rpcObjectId")?;
+        let name = take_string(src, &mut object, Self::NAME, "rpcName")?;
         let args = match object.remove("rpcArgs") {
             None => Vec::new(),
             Some(Value::Array(args)) => args,
-            Some(_) => return Err(wrong_type(Self::NAME, "rpcArgs")),
+            Some(_) => return Err(wrong_type(src, Self::NAME, "rpcArgs")),
         };
         Ok(Self {
             call_id,
@@ -320,6 +322,11 @@ impl RpcResponse {
         }
         writer.finish()
     }
+
+    /// Serializes the response once for sending on the channel.
+    pub fn into_dvc_message(self) -> DvcMessage {
+        dvc_text_message(Self::NAME, self.to_json(), true)
+    }
 }
 
 impl Encode for RpcResponse {
@@ -332,6 +339,7 @@ impl Encode for RpcResponse {
         Self::NAME
     }
 
+    /// Serializes the response to measure it; [`Self::into_dvc_message`] serializes it once for sending.
     fn size(&self) -> usize {
         self.to_json().len() + 1 /* NUL terminator */
     }
@@ -339,21 +347,22 @@ impl Encode for RpcResponse {
 
 impl<'de> Decode<'de> for RpcResponse {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
-        let mut object = parse_object(read_text(src, Self::NAME)?, Self::NAME)?;
-        let call_id = take_u64(&mut object, Self::NAME, "rpcCallId")?;
-        let object_type = take_string(&mut object, Self::NAME, "rpcObjectType")?;
-        let object_id = take_u64(&mut object, Self::NAME, "rpcObjectId")?;
-        let name = take_string(&mut object, Self::NAME, "rpcName")?;
-        let hr = take_hresult(&mut object, Self::NAME)?;
+        let text = read_text(src, Self::NAME)?;
+        let mut object = parse_object(src, text, Self::NAME)?;
+        let call_id = take_u64(src, &mut object, Self::NAME, "rpcCallId")?;
+        let object_type = take_string(src, &mut object, Self::NAME, "rpcObjectType")?;
+        let object_id = take_u64(src, &mut object, Self::NAME, "rpcObjectId")?;
+        let name = take_string(src, &mut object, Self::NAME, "rpcName")?;
+        let hr = take_hresult(src, &mut object, Self::NAME)?;
         let result = match object.remove("result") {
             None => None,
             Some(Value::Object(result)) => Some(result),
-            Some(_) => return Err(wrong_type(Self::NAME, "result")),
+            Some(_) => return Err(wrong_type(src, Self::NAME, "result")),
         };
         let error_details = match object.remove("errorDetails") {
             None => None,
             Some(Value::String(details)) => Some(details),
-            Some(_) => return Err(wrong_type(Self::NAME, "errorDetails")),
+            Some(_) => return Err(wrong_type(src, Self::NAME, "errorDetails")),
         };
         Ok(Self {
             call_id,
@@ -365,8 +374,6 @@ impl<'de> Decode<'de> for RpcResponse {
         })
     }
 }
-
-impl DvcEncode for RpcResponse {}
 
 /// Client to server: an event raised by a remote object, such as a gathered ICE candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -406,6 +413,11 @@ impl RpcEvent {
             .object("rpcEventArgs", &self.args);
         writer.finish()
     }
+
+    /// Serializes the event once for sending on the channel.
+    pub fn into_dvc_message(self) -> DvcMessage {
+        dvc_text_message(Self::NAME, self.to_json(), true)
+    }
 }
 
 impl Encode for RpcEvent {
@@ -418,6 +430,7 @@ impl Encode for RpcEvent {
         Self::NAME
     }
 
+    /// Serializes the event to measure it; [`Self::into_dvc_message`] serializes it once for sending.
     fn size(&self) -> usize {
         self.to_json().len() + 1 /* NUL terminator */
     }
@@ -425,19 +438,20 @@ impl Encode for RpcEvent {
 
 impl<'de> Decode<'de> for RpcEvent {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
-        let mut object = parse_object(read_text(src, Self::NAME)?, Self::NAME)?;
+        let text = read_text(src, Self::NAME)?;
+        let mut object = parse_object(src, text, Self::NAME)?;
         let mut target = match object.remove("rpcEventTarget") {
             Some(Value::Object(target)) => target,
-            _ => return Err(wrong_type(Self::NAME, "rpcEventTarget")),
+            _ => return Err(wrong_type(src, Self::NAME, "rpcEventTarget")),
         };
-        let object_type = take_string(&mut target, Self::NAME, "rpcObjectType")?;
-        let object_id = take_u64(&mut target, Self::NAME, "rpcObjectId")?;
-        let name = take_string(&mut object, Self::NAME, "rpcEventName")?;
-        let hr = take_hresult(&mut object, Self::NAME)?;
+        let object_type = take_string(src, &mut target, Self::NAME, "rpcObjectType")?;
+        let object_id = take_u64(src, &mut target, Self::NAME, "rpcObjectId")?;
+        let name = take_string(src, &mut object, Self::NAME, "rpcEventName")?;
+        let hr = take_hresult(src, &mut object, Self::NAME)?;
         let args = match object.remove("rpcEventArgs") {
             None => Map::new(),
             Some(Value::Object(args)) => args,
-            Some(_) => return Err(wrong_type(Self::NAME, "rpcEventArgs")),
+            Some(_) => return Err(wrong_type(src, Self::NAME, "rpcEventArgs")),
         };
         Ok(Self {
             target: ObjectRef { object_type, object_id },
@@ -447,8 +461,6 @@ impl<'de> Decode<'de> for RpcEvent {
         })
     }
 }
-
-impl DvcEncode for RpcEvent {}
 
 /// Session information the client reports in its `sessioninfo` event, the answer to `setVersionInfo`.
 ///
@@ -554,6 +566,17 @@ pub enum RpcOutcome {
     Pending,
 }
 
+impl RpcOutcome {
+    /// The response that answers `request` with this outcome, or `None` while the call is still pending.
+    pub fn into_response(self, request: &RpcRequest) -> Option<RpcResponse> {
+        match self {
+            Self::Success(result) => Some(RpcResponse::success(request, result)),
+            Self::Failure { hr, error_details } => Some(RpcResponse::failure(request, hr, error_details)),
+            Self::Pending => None,
+        }
+    }
+}
+
 /// The WebRTC stack and media devices behind the channel.
 ///
 /// The processor calls these methods from the session loop, so they must return promptly; long operations such as
@@ -607,12 +630,12 @@ impl WebRtcClient {
                 "a request with call ID 0 takes no response"
             ));
         }
-        self.send(Box::new(response))
+        self.send(response.into_dvc_message())
     }
 
     /// Encodes an event the WebRTC stack raised outside of a call, such as a gathered ICE candidate.
     pub fn send_event(&self, event: RpcEvent) -> PduResult<Vec<SvcMessage>> {
-        self.send(Box::new(event))
+        self.send(event.into_dvc_message())
     }
 
     fn send(&self, message: DvcMessage) -> PduResult<Vec<SvcMessage>> {
@@ -627,11 +650,7 @@ impl WebRtcClient {
             warn!(object_type = %request.target.object_type, "Rejecting a call on an unknown WebRTC object type");
             return Some(RpcResponse::failure(request, E_NOT_SUPPORTED, None));
         }
-        match self.handler.call(request) {
-            RpcOutcome::Success(result) => Some(RpcResponse::success(request, result)),
-            RpcOutcome::Failure { hr, error_details } => Some(RpcResponse::failure(request, hr, error_details)),
-            RpcOutcome::Pending => None,
-        }
+        self.handler.call(request).into_response(request)
     }
 }
 
@@ -668,16 +687,16 @@ impl DvcProcessor for WebRtcClient {
         let mut replies: Vec<DvcMessage> = Vec::new();
         if request.target.object_type == object_type::RD_WEBRTC_REDIRECTOR && request.name == method::SET_VERSION_INFO {
             // Windows App answers the handshake with the sessioninfo event and no response.
-            replies.push(Box::new(self.handler.session_info(&request).into_event()));
+            replies.push(self.handler.session_info(&request).into_event().into_dvc_message());
         } else if let Some(response) = self.dispatch(&request) {
             if response.call_id == 0 {
                 warn!(name = %request.name, "Dropping the response to a request without a call ID");
             } else {
-                replies.push(Box::new(response));
+                replies.push(response.into_dvc_message());
             }
         }
         for event in self.handler.take_events() {
-            replies.push(Box::new(event));
+            replies.push(event.into_dvc_message());
         }
         Ok(replies)
     }
@@ -692,27 +711,37 @@ impl DvcProcessor for WebRtcClient {
 
 impl DvcClientProcessor for WebRtcClient {}
 
-fn take_u64(object: &mut Map<String, Value>, context: &'static str, member: &'static str) -> DecodeResult<u64> {
+fn take_u64(
+    src: &ReadCursor<'_>,
+    object: &mut Map<String, Value>,
+    context: &'static str,
+    member: &'static str,
+) -> DecodeResult<u64> {
     match object.remove(member) {
         None => Ok(0),
-        Some(value) => value.as_u64().ok_or_else(|| wrong_type(context, member)),
+        Some(value) => value.as_u64().ok_or_else(|| wrong_type(src, context, member)),
     }
 }
 
-fn take_string(object: &mut Map<String, Value>, context: &'static str, member: &'static str) -> DecodeResult<String> {
+fn take_string(
+    src: &ReadCursor<'_>,
+    object: &mut Map<String, Value>,
+    context: &'static str,
+    member: &'static str,
+) -> DecodeResult<String> {
     match object.remove(member) {
         None => Ok(String::new()),
         Some(Value::String(text)) => Ok(text),
-        Some(_) => Err(wrong_type(context, member)),
+        Some(_) => Err(wrong_type(src, context, member)),
     }
 }
 
-fn take_hresult(object: &mut Map<String, Value>, context: &'static str) -> DecodeResult<i32> {
+fn take_hresult(src: &ReadCursor<'_>, object: &mut Map<String, Value>, context: &'static str) -> DecodeResult<i32> {
     match object.remove("hr") {
         None => Ok(S_OK),
         Some(value) => value
             .as_i64()
             .and_then(|hr| i32::try_from(hr).ok())
-            .ok_or_else(|| invalid_field_err!(context, "hr", "HRESULT is not a 32-bit signed integer")),
+            .ok_or_else(|| invalid_field_err!(context, "hr", "HRESULT is not a 32-bit signed integer", in: src)),
     }
 }
