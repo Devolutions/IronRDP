@@ -327,6 +327,12 @@ messages, Unix-domain-socket and Windows named-pipe transports. Used by `ironrdp
 local clients (`ironrdp-agent`, `ironrdp-viewer`, `ironrdp-activex`); both endpoints must use
 compatible protocol versions.
 
+#### [`client/mstsc`](./client/mstsc)
+
+Windows-only Rustolonia client that hosts the `ironrdp-activex` control in-process and drives it through its COM automation interface.
+It is a Cargo workspace of its own, because it needs a static C runtime and a prebuilt Rustolonia host that the main workspace does not use.
+`cargo xtask ci` does not build it.
+
 #### [`crates/ironrdp-web`](./crates/ironrdp-web)
 
 WebAssembly high-level bindings targeting web browsers.

@@ -14470,6 +14470,9 @@ impl Control {
                     format!("unable to initialize Windows clipboard redirection: {error}"),
                 )
             })?;
+        // UNTESTED: Active sessions must announce local clipboard changes for hosted controls.
+        // Verify local-to-remote clipboard updates while the host is focused when changing this.
+        backend.set_announce_while_active(true);
         let factory = backend.backend_factory();
         *self.clipboard_backend.borrow_mut() = Some(backend);
         trace_host_call("ActiveXClipboard::Started");
