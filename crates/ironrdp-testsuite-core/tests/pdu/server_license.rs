@@ -1,10 +1,11 @@
-use ironrdp_core::{Decode as _, ReadCursor, encode_vec};
+use ironrdp_core::{Decode as _, Encode as _, ReadCursor, encode, encode_vec};
 use ironrdp_pdu::rdp::headers::{BasicSecurityHeader, BasicSecurityHeaderFlags};
 use ironrdp_pdu::rdp::server_license::cert::{CertificateType, ProprietaryCertificate, RsaPublicKey};
 use ironrdp_pdu::rdp::server_license::{
-    ClientLicenseInfo, ClientNewLicenseRequest, LicenseHeader, LicensePdu, PreambleFlags, PreambleType,
-    PreambleVersion, ProductInfo, ServerCertificate, ServerLicenseRequest,
+    ClientLicenseInfo, ClientNewLicenseRequest, LicenseHeader, LicenseInformation, LicensePdu, PreambleFlags,
+    PreambleType, PreambleVersion, ProductInfo, ServerCertificate, ServerLicenseRequest,
 };
+use proptest::prelude::*;
 use rstest::rstest;
 
 /// The annotated Client License Information of [MS-RDPELE] 4.3, from its preamble to its MAC.
@@ -108,4 +109,59 @@ fn client_license_info_reencodes_the_annotated_pdu() {
     let license_info = ClientLicenseInfo::decode(header, &mut cursor).unwrap();
 
     assert_eq!(encode_vec(&LicensePdu::from(license_info)).unwrap(), pdu);
+}
+
+// oracle: spec MS-RDPELE §2.2.2.6.1 and §2.2.2.1.1 include the UTF-16LE terminators in both byte counts.
+#[rstest]
+#[case::company("\u{e9}", "A", b"\x04\0\0\0\xe9\0\0\0", b"\x04\0\0\0A\0\0\0")]
+#[case::product("A", "\u{1f600}", b"\x04\0\0\0A\0\0\0", b"\x06\0\0\0\x3d\xd8\0\xde\0\0")]
+#[case::both("\u{e9}", "\u{1f600}", b"\x04\0\0\0\xe9\0\0\0", b"\x06\0\0\0\x3d\xd8\0\xde\0\0")]
+fn license_information_unicode(
+    #[case] company: &str,
+    #[case] product: &str,
+    #[case] company_field: &[u8],
+    #[case] product_field: &[u8],
+) {
+    let info = LicenseInformation {
+        version: 0x0006_0000,
+        scope: "microsoft.com".to_owned(),
+        company_name: company.to_owned(),
+        product_id: product.to_owned(),
+        license_info: vec![0xab, 0xcd],
+    };
+    let expected = [
+        b"\0\0\x06\0\x0e\0\0\0microsoft.com\0".as_slice(),
+        company_field,
+        product_field,
+        b"\x02\0\0\0\xab\xcd",
+    ]
+    .concat();
+
+    let mut buf = vec![0; info.size()];
+    let written = encode(&info, &mut buf).unwrap();
+    assert_eq!(&buf[..written], expected);
+    assert_eq!(info.size(), expected.len());
+}
+
+proptest! {
+    // An embedded NUL would terminate the wire string before the end of the generated value.
+    // oracle: property round-trip
+    #[test]
+    fn license_information_round_trips(
+        company_name in r"[^\x00]{1,32}",
+        product_id in r"[^\x00]{1,32}",
+    ) {
+        let info = LicenseInformation {
+            version: 0x0006_0000,
+            scope: "microsoft.com".to_owned(),
+            company_name,
+            product_id,
+            license_info: vec![0xab, 0xcd],
+        };
+
+        let buf = encode_vec(&info).unwrap();
+        let mut src = ReadCursor::new(&buf);
+        prop_assert_eq!(LicenseInformation::decode(&mut src).unwrap(), info);
+        prop_assert_eq!(src.pos(), buf.len());
+    }
 }
