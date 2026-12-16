@@ -789,8 +789,19 @@ test("runtime rejects final indexed tool calls with an absent or empty ID or non
   }
 });
 
-test("runtime rejects non-string indexed tool identity snapshots as malformed streams", async () => {
+test("runtime rejects invalid tool identities and reasoning deltas as malformed streams", async () => {
+  const validCall = {
+    index: 0, id: "call-1", type: "function",
+    function: { name: "read_file", arguments: '{"path":"a"}' },
+  };
   const cases = [
+    { name: "reasoning", delta: { reasoning: 1 } },
+    { name: "details", delta: { reasoning_details: "x" } },
+    { name: "null block", delta: { reasoning_details: [null] } },
+    { name: "string block", delta: { reasoning_details: ["x"] } },
+    { name: "array block", delta: { reasoning_details: [[]] } },
+    { name: "text", delta: { reasoning_details: [{ type: "reasoning.text", text: 1 }] } },
+    { name: "summary", delta: { reasoning_details: [{ type: "reasoning.summary", summary: 1 }] } },
     {
       name: "ID",
       toolCall: { index: 0, id: 1, type: "function", function: { name: "read_file", arguments: "{}" } },
@@ -814,7 +825,7 @@ test("runtime rejects non-string indexed tool identity snapshots as malformed st
           fragments: [{
             choices: [{
               index: 0,
-              delta: { tool_calls: [streamCase.toolCall] },
+              delta: { ...streamCase.delta, tool_calls: [streamCase.toolCall ?? validCall] },
               finish_reason: "tool_calls",
             }],
           }],
