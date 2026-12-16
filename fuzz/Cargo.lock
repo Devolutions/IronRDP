@@ -600,16 +600,12 @@ dependencies = [
 name = "ironrdp-directstream"
 version = "0.1.0"
 dependencies = [
- "aes 0.8.4",
- "aes-gcm",
  "base64",
- "ctr",
- "hmac",
  "ironrdp-core",
  "ironrdp-dvc",
  "ironrdp-pdu",
+ "ironrdp-srtp",
  "serde_json",
- "sha1 0.10.7",
  "sha2",
  "tracing",
 ]
@@ -706,6 +702,7 @@ dependencies = [
  "ironrdp-rdpsnd",
  "ironrdp-rdptwain",
  "ironrdp-rdsext",
+ "ironrdp-srtp",
  "ironrdp-svc",
  "ironrdp-teamsredir",
  "ironrdp-w365",
@@ -1040,6 +1037,17 @@ dependencies = [
  "ironrdp-rdpei",
  "ironrdp-svc",
  "tracing",
+]
+
+[[package]]
+name = "ironrdp-srtp"
+version = "0.1.0"
+dependencies = [
+ "aes 0.8.4",
+ "aes-gcm",
+ "ctr",
+ "hmac",
+ "sha1 0.10.7",
 ]
 
 [[package]]

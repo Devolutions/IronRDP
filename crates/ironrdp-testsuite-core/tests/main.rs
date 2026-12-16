@@ -64,6 +64,7 @@ mod server;
 mod server_name;
 mod server_session;
 mod session;
+mod srtp;
 mod str_types;
 mod svc;
 mod svc_over_dvc;

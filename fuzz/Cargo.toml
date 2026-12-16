@@ -344,3 +344,10 @@ path = "fuzz_targets/directstream_media.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "srtp"
+path = "fuzz_targets/srtp.rs"
+test = false
+doc = false
+bench = false

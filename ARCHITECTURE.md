@@ -504,6 +504,11 @@ The driver passes in what the protocol needs to know about them, such as when a 
 
 Terminal Services Gateway Server Protocol implementation.
 
+#### [`crates/ironrdp-srtp`](./crates/ironrdp-srtp)
+
+SRTP and SRTCP packet protection (RFC 3711, with the AES-GCM profiles of RFC 7714) shared by the DirectStream and Nano transports: key derivation, the rollover counter and replay window of each source, and the bound on tracked sources.
+The crate performs no I/O, is `no_std` with `alloc`, and is fuzzed.
+
 #### [`crates/ironrdp-rdpnano`](./crates/ironrdp-rdpnano)
 
 Codecs and connection state machine for the Nano transport stack that Azure Virtual Desktop can select during orchestration, following the Windows App client because no Microsoft Open Specification documents it.
@@ -515,7 +520,7 @@ Tokio UDP driver for the `ironrdp-rdpnano` connection state machine.
 
 #### [`crates/ironrdp-directstream`](./crates/ironrdp-directstream)
 
-Azure Virtual Desktop DirectStream transport: orchestration fields and selection rules, DTLS certificate pinning, the calling service login parameters, Trouter and conversation messages, the SDP offer and answer, SRTP and SRTCP, the RTP data mode of the data channel, H.264 depacketization, a connection state machine, media channel bookkeeping, and the DirectStream graphics (`Microsoft::Windows::RDS::DsGfx`) dynamic channel client and PDU codecs, following the Windows App client because no Microsoft Open Specification documents the transport or the channel.
+Azure Virtual Desktop DirectStream transport: orchestration fields and selection rules, DTLS certificate pinning, the calling service login parameters, Trouter and conversation messages, the SDP offer and answer, the RTP data mode of the data channel, H.264 depacketization, a connection state machine, media channel bookkeeping, and the DirectStream graphics (`Microsoft::Windows::RDS::DsGfx`) dynamic channel client and PDU codecs, following the Windows App client because no Microsoft Open Specification documents the transport or the channel.
 The DsGfx channel only signals streams whose video arrives over a DirectStream media channel; the client reports stream presentation requests through a handler.
 The crate performs no I/O.
 

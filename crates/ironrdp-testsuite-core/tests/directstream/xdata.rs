@@ -2,9 +2,6 @@ use core::time::Duration;
 use std::time::Instant;
 
 use ironrdp_directstream::sdp::{DataProtocol, DataProtocols};
-use ironrdp_directstream::srtp::{
-    DtlsSide, SrtcpReceiver, SrtcpSender, SrtpError, SrtpProfile, SrtpReceiver, SrtpSender,
-};
 use ironrdp_directstream::xdata::{
     DataDepacketizer, DataPacketHeader, DataPacketizer, Depacketized, GenericNack, MAX_CHUNK, MAX_CHUNKS,
     ReceiverConfig, RtpDataReceiver, RtpDataSender, SenderConfig, XDataError, is_data_rtp, is_rtcp,
@@ -391,81 +388,4 @@ fn data_protocol_selection_follows_the_media_stack() {
         Some(DataProtocol::Sctp)
     );
     assert_eq!(DataProtocols::SCTP.select(DataProtocols::RTP, DataProtocol::Sctp), None);
-}
-
-/// RFC 7714 section 17.2, "AEAD_AES_256_GCM Decryption" of an SRTCP packet.
-// oracle: spec RFC 7714 §17.2
-#[test]
-fn srtcp_aes_256_gcm_matches_rfc_7714_vector() {
-    let key: [u8; 32] = core::array::from_fn(|index| u8::try_from(index).expect("small"));
-    let salt: [u8; 12] = hex("517569642070726f2071756f").try_into().expect("salt");
-    let protected = hex(
-        "81c8000d 4d617273 d50ae4d1 f5ce5d30 4ba297e4 7d470c28 2c3ece5d bffe0a50 a2eaa5c1 110555be \
-         8415f658 c61de047 6f1b6fad 1d1eb30c 4446839f 57ff6f6c b26ac3be 800005d4",
-    );
-    let plain = hex(
-        "81c8000d 4d617273 4e545031 4e545032 52545020 0000042a 0000e930 4c756e61 deadbeef deadbeef \
-         deadbeef deadbeef deadbeef",
-    );
-    let mut receiver = SrtcpReceiver::with_aes_256_gcm_session_keys(&key, salt);
-    assert_eq!(receiver.unprotect(&protected), Ok(plain));
-    assert_eq!(receiver.unprotect(&protected), Err(SrtpError::Replay));
-
-    let mut tampered = protected.clone();
-    tampered[20] ^= 1;
-    let mut receiver = SrtcpReceiver::with_aes_256_gcm_session_keys(&key, salt);
-    assert_eq!(receiver.unprotect(&tampered), Err(SrtpError::Authentication));
-}
-
-fn keying_material(profile: SrtpProfile) -> Vec<u8> {
-    (0..profile.keying_material_len())
-        .map(|index| u8::try_from(index).expect("small"))
-        .collect()
-}
-
-// oracle: spec RFC 3711 §3.4 for the trailer layout; spec RFC 7714 §9.1 for the AEAD trailer layout; property round-trip
-#[rstest::rstest]
-// RFC 3711: E and index precede the 10-byte authentication tag.
-#[case::aes_128_cm_hmac_sha1_80(SrtpProfile::Aes128CmHmacSha1_80, 10, 16)]
-// RFC 7714 section 9.1: E and index follow the 16-byte tag.
-#[case::aead_aes_256_gcm(SrtpProfile::AeadAes256Gcm, 16, 32)]
-fn srtcp_protects_and_unprotects(#[case] profile: SrtpProfile, #[case] tag_len: usize, #[case] e_index_at: usize) {
-    let rtcp = hex("81cd0003 33333333 11111111 00648001");
-    let material = keying_material(profile);
-    let mut sender = SrtcpSender::with_profile(profile, &material, DtlsSide::Client).expect("sender");
-    let mut receiver = SrtcpReceiver::with_profile(profile, &material, DtlsSide::Server).expect("receiver");
-    for index in 0..2u8 {
-        let protected = sender.protect(&rtcp).expect("protect");
-        assert_eq!(protected.len(), rtcp.len() + 4 + tag_len);
-        assert_eq!(protected[..8], rtcp[..8], "header stays in the clear");
-        assert_ne!(protected[8..rtcp.len()], rtcp[8..], "body is encrypted");
-        assert_eq!(protected[e_index_at..e_index_at + 4], [0x80, 0, 0, index]);
-        assert_eq!(receiver.unprotect(&protected), Ok(rtcp.clone()));
-    }
-    // Keys of the other direction do not open the packet.
-    let mut srtp_keyed = SrtcpReceiver::with_profile(profile, &material, DtlsSide::Client).expect("receiver");
-    let protected = sender.protect(&rtcp).expect("protect");
-    assert_eq!(srtp_keyed.unprotect(&protected), Err(SrtpError::Authentication));
-}
-
-// oracle: mutant SRTP sender sharing one rollover counter across sources
-#[test]
-fn srtp_sender_keeps_a_rollover_counter_per_source() {
-    let profile = SrtpProfile::Aes128CmHmacSha1_80;
-    let material = keying_material(profile);
-    let mut sender = SrtpSender::with_profile(profile, &material, DtlsSide::Client).expect("sender");
-    let mut receiver = SrtpReceiver::with_profile(profile, &material, DtlsSide::Server).expect("receiver");
-    let packet = |sequence: u16, ssrc: u32| {
-        let mut packet = vec![0x80, 127];
-        packet.extend_from_slice(&sequence.to_be_bytes());
-        packet.extend_from_slice(&[0; 4]);
-        packet.extend_from_slice(&ssrc.to_be_bytes());
-        packet.extend_from_slice(b"payload");
-        packet
-    };
-    for (sequence, ssrc) in [(40_000, DATA_SSRC), (5, RTX_SSRC), (40_001, DATA_SSRC), (6, RTX_SSRC)] {
-        let plain = packet(sequence, ssrc);
-        let protected = sender.protect(&plain).expect("protect");
-        assert_eq!(receiver.unprotect(&protected), Ok(plain));
-    }
 }

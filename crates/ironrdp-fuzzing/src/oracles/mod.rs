@@ -2910,3 +2910,87 @@ pub fn directstream_media(data: &[u8]) {
         }
     }
 }
+
+/// Feeds the SRTP and SRTCP receivers of every profile packets a peer supplies, and protects the same bytes as an RTP
+/// or RTCP packet to unprotect them again.
+///
+/// The input is a sequence of records: a selector byte, a big-endian 16-bit length, and that many packet bytes (fewer
+/// when the input ends first).
+/// The selector modulo 6 picks the profile (modulo 3) and SRTP or SRTCP.
+///
+/// Nothing may panic, a fresh receiver must unprotect what a fresh sender protected into the same packet, and what a
+/// receiver keyed for the peer accepts must be what the peer's sender protected.
+pub fn srtp(data: &[u8]) {
+    use ironrdp_srtp::{DtlsSide, SrtcpReceiver, SrtcpSender, SrtpProfile, SrtpReceiver, SrtpSender};
+
+    const PROFILES: [SrtpProfile; 3] = [
+        SrtpProfile::Aes128CmHmacSha1_80,
+        SrtpProfile::AeadAes128Gcm,
+        SrtpProfile::AeadAes256Gcm,
+    ];
+
+    let material: Vec<u8> = (0..=u8::MAX).collect();
+    let material = |profile: SrtpProfile| &material[..profile.keying_material_len()];
+    let media_pair = |profile: SrtpProfile| {
+        (
+            SrtpSender::with_profile(profile, material(profile), DtlsSide::Server).expect("SRTP keys"),
+            SrtpReceiver::with_profile(profile, material(profile), DtlsSide::Client).expect("SRTP keys"),
+        )
+    };
+    let control_pair = |profile: SrtpProfile| {
+        (
+            SrtcpSender::with_profile(profile, material(profile), DtlsSide::Server).expect("SRTCP keys"),
+            SrtcpReceiver::with_profile(profile, material(profile), DtlsSide::Client).expect("SRTCP keys"),
+        )
+    };
+    // Contexts that keep their sources, rollover counters and replay windows across records.
+    let mut media_contexts = PROFILES.map(media_pair);
+    let mut control_contexts = PROFILES.map(control_pair);
+
+    let mut rest = data;
+    while let [selector, high, low, tail @ ..] = rest {
+        let len = usize::from(u16::from_be_bytes([*high, *low])).min(tail.len());
+        let (packet, tail) = tail.split_at(len);
+        rest = tail;
+        let index = usize::from(*selector % 3);
+        let profile = PROFILES[index];
+
+        if *selector % 6 < 3 {
+            let (sender, receiver) = &mut media_contexts[index];
+            let _ = receiver.unprotect(packet);
+            if let Ok(protected) = sender.protect(packet) {
+                if let Ok(unprotected) = receiver.unprotect(&protected) {
+                    assert_eq!(
+                        unprotected, packet,
+                        "an SRTP receiver accepted another packet than was sent"
+                    );
+                }
+            }
+            let (mut sender, mut receiver) = media_pair(profile);
+            if let Ok(protected) = sender.protect(packet) {
+                let unprotected = receiver
+                    .unprotect(&protected)
+                    .expect("an SRTP packet the peer protected unprotects");
+                assert_eq!(unprotected, packet, "an SRTP round trip changed the packet");
+            }
+        } else {
+            let (sender, receiver) = &mut control_contexts[index];
+            let _ = receiver.unprotect(packet);
+            if let Ok(protected) = sender.protect(packet) {
+                if let Ok(unprotected) = receiver.unprotect(&protected) {
+                    assert_eq!(
+                        unprotected, packet,
+                        "an SRTCP receiver accepted another packet than was sent"
+                    );
+                }
+            }
+            let (mut sender, mut receiver) = control_pair(profile);
+            if let Ok(protected) = sender.protect(packet) {
+                let unprotected = receiver
+                    .unprotect(&protected)
+                    .expect("an SRTCP packet the peer protected unprotects");
+                assert_eq!(unprotected, packet, "an SRTCP round trip changed the packet");
+            }
+        }
+    }
+}

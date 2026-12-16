@@ -10,6 +10,7 @@ pub mod pin;
 pub mod rtp;
 pub mod sdp;
 pub mod session;
-pub mod srtp;
 pub mod trouter;
 pub mod xdata;
+
+pub use ironrdp_srtp as srtp;

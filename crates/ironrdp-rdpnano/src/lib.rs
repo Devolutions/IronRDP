@@ -28,10 +28,11 @@ pub mod side_connection;
 pub mod side_stream;
 pub mod signaling;
 pub mod smiles;
-#[cfg(feature = "srtp")]
-pub mod srtp;
 pub mod stream_header;
 pub mod urcp;
+
+#[cfg(feature = "srtp")]
+pub use ironrdp_srtp as srtp;
 
 pub use self::connection::{ChannelId, ConnectionConfig, Event, NanoConnection, NanoError, Role};
 pub use self::rtp::PayloadType;
