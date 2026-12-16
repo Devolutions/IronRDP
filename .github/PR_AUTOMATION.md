@@ -21,10 +21,11 @@ If you lack write access, ask a maintainer for help on the PR and include the co
 `@github-actions review-ready` requests human review after findings and cannot retry automation.
 
 With write access, check for an active run and let it finish before intervening.
-If a bot review already appeared but its successful check or review count is missing, stop and compare the published review, checks and count labels before repairing the inconsistent state manually.
-Another run could duplicate the review.
+If publication failed or its outcome is unclear, compare the run logs with the reviews, checks and count labels on the current commit.
+If any part of the result was published, stop and repair the inconsistent state manually.
+A retry could duplicate a review or leave the count incorrect.
 
-- If a job failed while claiming ownership or writing the result, choose **Re-run failed jobs** on the original run.
+- Use **Re-run failed jobs** on the original run only after confirming that the job failed before publishing any part of the result, for example while claiming ownership.
   The same workflow run can continue its lease.
 - If automation recorded a failure and needs a fresh attempt, address the cause in the run summary first.
   Open **Actions → Pull request automation → Run workflow**, select `master`, enter the PR number and leave `force` off.
@@ -281,7 +282,7 @@ Forced reviews consume the next count when one is available and retain `ai-revie
 Automatic classification and review claim their existing canonical check run before provider work.
 The in-progress check contains only a versioned ownership marker with the kind, exact head SHA, workflow run ID, and run attempt.
 Admission reads all matching check history, accepts only the GitHub Actions app, and blocks while the marked owner is active.
-The owner is the workflow run rather than one attempt, so **Re-run failed jobs** publishes the result the earlier attempt computed, while other runs stay blocked until the rerun completes.
+The workflow run owns the lease across attempts, so a rerun can continue the same lease while other runs stay blocked.
 Canonical success is absorbing for an exact head, so later automatic or forced neutral and failure states do not change its check, labels, comments, or review count.
 Classification admission, review admission, result publication, and lifecycle reconciliation serialize through one per-pull-request mutation boundary.
 Automatic review validates the live PR, exact head, CI generation, policy, authoritative classification, and review count before claiming, then validates those facts with active lease ownership after the claim and before provider work or publication.
