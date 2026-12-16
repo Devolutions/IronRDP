@@ -1,5 +1,6 @@
 use core::fmt;
 use core::net::SocketAddr;
+use core::time::Duration;
 use std::io;
 use std::sync::Arc;
 use std::time::Instant;
@@ -17,6 +18,15 @@ const MAX_DATAGRAM: usize = 2048;
 
 /// Records queued in each direction between the DTLS engine and its users.
 const QUEUE_DEPTH: usize = 256;
+
+/// Times the closing alert is sent, and the pause before each repetition.
+///
+/// DTLS does not retransmit alerts ([RFC 6347] section 4.1.2.7), yet the closing alert is the only end-of-stream
+/// signal of the data channel's RTP mode, so one lost datagram would leave the peer waiting for good.
+/// A peer that already closed ignores the repetitions.
+///
+/// [RFC 6347]: https://www.rfc-editor.org/rfc/rfc6347#section-4.1.2.7
+const CLOSE_NOTIFY_SENDS: [Duration; 3] = [Duration::ZERO, Duration::from_millis(20), Duration::from_millis(100)];
 
 /// A DTLS certificate and its private key.
 #[derive(Clone)]
@@ -414,6 +424,26 @@ impl<T: DatagramTransport> Engine<T> {
         }
     }
 
+    /// Sends the closing alert the engine queued, repeated as [`CLOSE_NOTIFY_SENDS`] says.
+    async fn send_close_notify(&mut self) -> io::Result<()> {
+        let mut alert = Vec::new();
+        loop {
+            match self.dtls.poll_output(&mut self.out) {
+                Output::Packet(packet) => alert.push(packet.to_vec()),
+                Output::BufferTooSmall { needed } => self.out.resize(needed, 0),
+                Output::Timeout(_) => break,
+                _ => {}
+            }
+        }
+        for pause in CLOSE_NOTIFY_SENDS {
+            tokio::time::sleep(pause).await;
+            for packet in &alert {
+                self.transport.send(packet).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Moves records between the transport and the queues until either side closes.
     async fn drive(
         mut self,
@@ -445,8 +475,7 @@ impl<T: DatagramTransport> Engine<T> {
                 }
                 Wake::Local(None) => {
                     self.dtls.close().map_err(dtls_error)?;
-                    self.flush(&mut events).await?;
-                    return Ok(());
+                    return self.send_close_notify().await;
                 }
                 Wake::Local(Some(record)) => {
                     self.dtls.send_application_data(&record).map_err(dtls_error)?;

@@ -200,7 +200,7 @@ async fn silent_peer_times_out() {
 }
 
 /// A UDP socket that drops some of the RTP data mode packets it sends: every seventh data packet and every fourth
-/// retransmission, starting with the first.
+/// retransmission, starting with the first; and the first DTLS alerts, as many as [`Losses::alerts_to_drop`] says.
 struct LossySocket {
     socket: UdpSocket,
     data_sent: AtomicUsize,
@@ -212,6 +212,8 @@ struct LossySocket {
 struct Losses {
     data: AtomicUsize,
     retransmissions: AtomicUsize,
+    /// DTLS alert records still to drop.
+    alerts_to_drop: AtomicUsize,
 }
 
 impl LossySocket {
@@ -225,6 +227,14 @@ impl LossySocket {
     }
 
     fn drops(&self, datagram: &[u8]) -> bool {
+        // Content type 21 is a DTLS alert record.
+        if datagram.first() == Some(&21) {
+            return self
+                .dropped
+                .alerts_to_drop
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1))
+                .is_ok();
+        }
         if !is_data_rtp(datagram) {
             return false;
         }
@@ -376,7 +386,28 @@ async fn rtp_data_channel_recovers_lost_packets_both_ways() {
     assert_eq!(read, 0);
 }
 
-// oracle: contract crates/ironrdp-directstream-tokio/src/rtp_channel.rs open_rtp_data_channel, which fails the channel once its reader leaves more than 4 MiB of received messages unread
+// oracle: mutant DTLS closing alert sent once, which a single lost datagram keeps from the peer
+#[tokio::test]
+async fn rtp_data_channel_ends_although_the_first_closing_alert_is_lost() {
+    let (mut client, host, _, host_losses) = lossy_rtp_pair().await;
+    host_losses.alerts_to_drop.store(1, Ordering::Relaxed);
+
+    drop(host);
+    let mut buf = [0u8; 16];
+    let read = tokio::time::timeout(DEADLINE, client.read(&mut buf))
+        .await
+        .expect("end of stream in time")
+        .expect("read");
+
+    assert_eq!(read, 0);
+    assert_eq!(
+        host_losses.alerts_to_drop.load(Ordering::Relaxed),
+        0,
+        "the first alert was dropped"
+    );
+}
+
+// oracle: mutant RTP data channel queueing received messages for its reader without bound
 #[tokio::test]
 async fn rtp_data_channel_fails_when_its_reader_leaves_too_much_unread() {
     let (mut client, mut host, _, _) = lossy_rtp_pair().await;
