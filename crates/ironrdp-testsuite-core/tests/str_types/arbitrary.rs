@@ -24,12 +24,14 @@ fn check<'a, T: Arbitrary<'a> + ironrdp_core::Encode + DecodeOwned + Eq + core::
 fn generated_strings_fit_short_prefixes() {
     // Each triple requests one more U+0041, enough to overflow both short prefix kinds.
     let bytes = [1, 65, 0].repeat(65_536);
+    assert_eq!(
+        Vec::<u16>::arbitrary(&mut Unstructured::new(&bytes)).unwrap().len(),
+        65_536
+    );
     check::<CbStringNullIncluded>(&bytes);
     check::<CbStringNullExcluded>(&bytes);
     check::<RailString>(&bytes);
     check::<CchString>(&bytes);
-    check::<Cch32String>(&bytes);
-    check::<CbU32StringNullIncluded>(&bytes);
 }
 
 proptest! {
@@ -40,6 +42,10 @@ proptest! {
         check::<MultiSzString>(&bytes);
         check::<CbStringNullIncluded>(&bytes);
         check::<CchString>(&bytes);
+        check::<CbStringNullExcluded>(&bytes);
+        check::<RailString>(&bytes);
+        check::<Cch32String>(&bytes);
+        check::<CbU32StringNullIncluded>(&bytes);
     }
 }
 

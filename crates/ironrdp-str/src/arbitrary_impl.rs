@@ -15,6 +15,7 @@ impl<'a> Arbitrary<'a> for UnframedString {
 impl<'a, const N: usize> Arbitrary<'a> for FixedString<N> {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
         let mut units = u.arbitrary::<Vec<u16>>()?;
+        // INVARIANT: A nonempty fixed field reserves one code unit for the terminator.
         units.truncate(N.saturating_sub(1));
         // A zero-width field cannot hold even the terminator.
         Self::from_wire_units(units).map_err(|_| arbitrary::Error::IncorrectFormat)
@@ -30,6 +31,7 @@ impl<'a, P: LengthPrefix, N: NullTerminatorPolicy> Arbitrary<'a> for PrefixedStr
             usize::try_from(u32::MAX).unwrap_or(usize::MAX)
         };
         let capacity = if P::IS_BYTE_COUNT { max / 2 } else { max };
+        // INVARIANT: The prefix must fit the content and any counted terminator.
         units.truncate(capacity - usize::from(N::NULL_COUNTED_IN_PREFIX));
         Ok(Self::from_wire_units(units))
     }
