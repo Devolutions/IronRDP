@@ -20,7 +20,7 @@ use ironrdp_svc::{ChannelFlags, SvcMessage};
 use tracing::{debug, warn};
 
 use crate::CHANNEL_NAME;
-use crate::frame::{FrameDecoder, FramePrefix};
+use crate::frame::{FrameDecoder, FramePrefix, MAX_MESSAGE_SIZE, MAX_PREFIX_LEN};
 use crate::msg::{
     Capabilities, Control, ControlPayload, ControlType, ExtendedPipelineStatistics, LayerGroupParameters, MessageType,
     MmrMessage, SinkInitParams, SinkTracingParams,
@@ -108,6 +108,11 @@ impl Outbox {
     pub fn push(&mut self, request: ClientRequest) {
         self.requests.push(request);
     }
+
+    /// Returns the requests queued so far, in order.
+    pub fn requests(&self) -> &[ClientRequest] {
+        &self.requests
+    }
 }
 
 /// Local media player, overlay and WebRTC stack.
@@ -194,7 +199,7 @@ struct Demuxer {
     initialized: bool,
     audio_config: Option<AudioDecoderConfig>,
     video_config: Option<VideoDecoderConfig>,
-    /// Frames requested so far.
+    /// Frames requested so far, counting from the total the server last reported sending.
     requested: u32,
 }
 
@@ -578,8 +583,12 @@ impl MmrClient {
                 demuxer.video_config = callback.video_decoder_config;
                 self.check_init_completion(renderer, out, outbox);
             }
-            // UNTESTED: RPC_DS_READUNTIL_CALLBACK dispatch.
             (RpcProc::DS_READUNTIL_CALLBACK, Some(RpcValue::DemuxerStreamReadUntilCallback(callback))) => {
+                // A read can end early, on a configuration change or an abort, so the next one counts from the
+                // frames the server actually sent.
+                if let Some(count) = callback.count {
+                    demuxer.requested = count;
+                }
                 self.handler.read_until_callback(renderer, kind, &callback, outbox);
             }
             (proc, _) => warn!(?renderer, ?proc, "Ignoring a demuxer stream RPC without arguments"),
@@ -661,6 +670,12 @@ impl_as_any!(MmrClient);
 impl DvcProcessor for MmrClient {
     fn channel_name(&self) -> &str {
         CHANNEL_NAME
+    }
+
+    /// Bounds each channel write before DRDYNVC reassembles it: the largest message the decoder accepts, with its
+    /// length prefix.
+    fn max_message_size(&self) -> Option<usize> {
+        Some(MAX_PREFIX_LEN + MAX_MESSAGE_SIZE)
     }
 
     fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {

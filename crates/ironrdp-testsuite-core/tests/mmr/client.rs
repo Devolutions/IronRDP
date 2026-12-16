@@ -358,6 +358,80 @@ fn read_until_count_is_cumulative() {
     );
 }
 
+// oracle: reference Chromium media/remoting/stream_provider.cc (OnReadUntilCallback takes the callback's count as the total of frames received, and the next read asks for a batch beyond it)
+#[test]
+fn a_read_that_ends_early_restarts_the_count_from_the_frames_sent() {
+    let (mut client, events) = client_with_video_renderer();
+
+    let replies = process(
+        &mut client,
+        &[
+            0x08, 0x07, // id: source 7
+            0x10, 0x01, // type: CAST_RPC
+            0x1A, 0x0C, // rpc, 12 bytes
+            0x08, 0x09, //   handle: demuxer 9
+            0x10, 0x9D, 0x18, //   proc: RPC_DS_READUNTIL_CALLBACK (3101)
+            0x8A, 0x19, 0x04, //   demuxerstream_readuntilcb_rpc (401), 4 bytes
+            0x08, 0x02, //     status: kConfigChanged
+            0x10, 0x02, //     count: 2 of the 5 requested on initialization
+        ],
+    );
+    assert!(replies.is_empty());
+    assert_eq!(take(&events), [Event::ReadUntilCallback(RENDERER, StreamKind::Video)]);
+
+    let replies = dvc_payloads(
+        &client
+            .send(vec![ClientRequest::ReadUntil {
+                renderer: RENDERER,
+                stream: StreamKind::Video,
+                count: 5,
+            }])
+            .unwrap(),
+    );
+
+    assert_eq!(
+        replies[1][replies[1].len() - 2..],
+        [0x10, 0x07],
+        "count: the 2 frames sent plus 5"
+    );
+}
+
+/// The decoder accepts a message of at most `MAX_MESSAGE_SIZE` bytes, so a channel write holds at most that message
+/// and its longest prefix.
+// oracle: mutant MmrClient without a max_message_size bound, so DRDYNVC reassembles a write of any declared size
+#[test]
+fn drdynvc_refuses_a_data_first_declaring_more_than_a_message_and_its_prefix() {
+    use ironrdp_core::encode_vec;
+    use ironrdp_dvc::pdu::{CreateRequestPdu, DataFirstPdu, DrdynvcDataPdu, DrdynvcServerPdu};
+    use ironrdp_mmr::frame::{MAX_MESSAGE_SIZE, MAX_PREFIX_LEN};
+    use ironrdp_svc::SvcProcessor as _;
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut drdynvc =
+        ironrdp_dvc::DrdynvcClient::new().with_dynamic_channel(MmrClient::new(Box::new(Recorder(Arc::clone(&events)))));
+    let create = encode_vec(&DrdynvcServerPdu::Create(CreateRequestPdu::new(
+        CHANNEL_ID,
+        ironrdp_mmr::CHANNEL_NAME.to_owned(),
+    )))
+    .expect("Create Request should encode");
+    drdynvc.process(&create).expect("Create Request should be processed");
+    let data_first = |total_size: usize| {
+        encode_vec(&DrdynvcServerPdu::Data(DrdynvcDataPdu::DataFirst(DataFirstPdu::new(
+            CHANNEL_ID,
+            u32::try_from(total_size).unwrap(),
+            framed(&SINK_INIT),
+        ))))
+        .expect("DataFirst should encode")
+    };
+    let bound = MAX_PREFIX_LEN + MAX_MESSAGE_SIZE;
+
+    assert!(drdynvc.process(&data_first(bound + 1)).is_err());
+
+    // A write of exactly the bound is still reassembled.
+    assert!(drdynvc.process(&data_first(bound)).unwrap().is_empty());
+    assert!(take(&events).is_empty());
+}
+
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Reading frames
 #[test]
 fn read_batch_is_one_second_of_frames_between_5_and_50() {

@@ -27,6 +27,7 @@ The client writes the length prefix and the message as two separate channel writ
 The client rejects a length prefix of 8 bytes or more and a zero-length message.
 
 *IronRDP:* the decoder also rejects a message larger than 64 MiB, and after a framing error it drops the rest of the channel's data until the channel reopens.
+DRDYNVC refuses a channel write larger than that message with its longest prefix before reassembling it.
 
 ## Messages
 
@@ -323,6 +324,8 @@ Every message the client sends for a renderer is a `CAST_RPC` message with the s
 The client pulls frames: `RPC_DS_READUNTIL` to the stream's remote handle carries the client's local handle as `callback_handle` and, as `count`, the total number of frames requested on the stream so far.
 Each request adds one second of frames, computed from the last frame's duration and kept between 5 and 50; the first request adds 5.
 The server sends the frames as `MSRDC_DATA` messages and answers the request with `RPC_DS_READUNTIL_CALLBACK`.
+
+*IronRDP:* the callback's `count` replaces the total requested, as Chromium's media remoting receiver does, because a read that ends early with `kConfigChanged` or `kAborted` sent fewer frames than requested.
 
 ### Overlay
 
