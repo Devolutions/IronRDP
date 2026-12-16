@@ -4842,6 +4842,16 @@ fn surface_mapped_to_a_window_is_announced_with_its_window_and_size() {
     );
 }
 
+// oracle: spec MS-RDPEGFX §1.5.1 Client Implementation Requirements and §2.2.3.10 SCALEDMAP_DISABLE
+#[rstest]
+#[case::older_client(CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::empty() })]
+#[case::opted_out(CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::SCALEDMAP_DISABLE })]
+fn scaled_window_mapping_requires_client_support(#[case] caps: CapabilitySet) {
+    let (mut server, surface) = mixed_frame_server(caps);
+    assert!(!server.map_surface_to_scaled_window(surface, 7, 128, 96));
+    assert!(server.drain_output().is_empty());
+}
+
 #[test]
 fn an_unknown_surface_is_not_mapped_to_a_window() {
     let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));

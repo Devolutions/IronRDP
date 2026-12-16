@@ -76,9 +76,9 @@ use crate::pdu::{
     CapabilitiesAdvertisePdu, CapabilitiesConfirmPdu, CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags,
     CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, Codec1Type, Codec2Type, Color,
     CreateSurfacePdu, DeleteEncodingContextPdu, DeleteSurfacePdu, Encoding, EndFramePdu, EvictCacheEntryPdu,
-    FrameAcknowledgePdu, GfxPdu, MapSurfaceToOutputPdu, MapSurfaceToWindowPdu, PixelFormat, Point,
-    QoeFrameAcknowledgePdu, ResetGraphicsPdu, SolidFillPdu, StartFramePdu, SurfaceToCachePdu, SurfaceToSurfacePdu,
-    Timestamp, WireToSurface1Pdu, WireToSurface2Pdu, encode_avc420_bitmap_stream,
+    FrameAcknowledgePdu, GfxPdu, MapSurfaceToOutputPdu, MapSurfaceToScaledWindowPdu, MapSurfaceToWindowPdu,
+    PixelFormat, Point, QoeFrameAcknowledgePdu, ResetGraphicsPdu, SolidFillPdu, StartFramePdu, SurfaceToCachePdu,
+    SurfaceToSurfacePdu, Timestamp, WireToSurface1Pdu, WireToSurface2Pdu, encode_avc420_bitmap_stream,
 };
 
 // ============================================================================
@@ -1807,6 +1807,48 @@ impl GraphicsPipelineServer {
             surface_id,
             window_id, mapped_width, mapped_height, "Mapped surface to window"
         );
+        true
+    }
+
+    /// Scale the whole surface to a RemoteApp window ([MS-RDPEGFX] 2.2.2.23 RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU).
+    ///
+    /// Queues a frame so the client presents the new mapping even if no pixels changed.
+    /// Returns `false` for an unknown surface, empty target, unsupported capability set, or a full frame queue.
+    ///
+    /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
+    pub fn map_surface_to_scaled_window(
+        &mut self,
+        surface_id: u16,
+        window_id: u64,
+        target_width: u32,
+        target_height: u32,
+    ) -> bool {
+        // MS-RDPEGFX 1.5.1 requires scaled mappings in 10.5 and 10.6, with an opt-out in 10.7.
+        let supported = match self.negotiated_capabilities() {
+            Some(CapabilitySet::V10_5 { .. } | CapabilitySet::V10_6 { .. } | CapabilitySet::V10_6Err { .. }) => true,
+            Some(CapabilitySet::V10_7 { flags }) => !flags.contains(CapabilitiesV107Flags::SCALEDMAP_DISABLE),
+            _ => false,
+        };
+        if !supported || target_width == 0 || target_height == 0 || self.should_backpressure() {
+            return false;
+        }
+        let Some(surface) = self.surfaces.get(surface_id) else {
+            return false;
+        };
+        let timestamp = Self::make_timestamp(0);
+        let frame_id = self.frames.begin_frame(timestamp);
+        self.output_queue
+            .push_back(GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id }));
+        self.output_queue
+            .push_back(GfxPdu::MapSurfaceToScaledWindow(MapSurfaceToScaledWindowPdu {
+                surface_id,
+                window_id,
+                mapped_width: u32::from(surface.width),
+                mapped_height: u32::from(surface.height),
+                target_width,
+                target_height,
+            }));
+        self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
         true
     }
 
