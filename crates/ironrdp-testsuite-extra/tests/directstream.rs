@@ -514,6 +514,10 @@ struct LoopbackSignaling {
     start: Option<(String, Option<String>, String)>,
     host_task: Option<JoinHandle<io::Result<DataChannel>>>,
     silent: bool,
+    /// The token never comes.
+    token_stalls: bool,
+    /// The login never completes, as with a calling service that accepts the connection but never describes it.
+    login_stalls: bool,
     host_options: ConnectOptions,
 }
 
@@ -527,6 +531,8 @@ impl LoopbackSignaling {
             start: None,
             host_task: None,
             silent: false,
+            token_stalls: false,
+            login_stalls: false,
             host_options: ConnectOptions::default(),
         }
     }
@@ -535,11 +541,17 @@ impl LoopbackSignaling {
 impl Signaling for LoopbackSignaling {
     async fn acquire_token(&mut self, purpose: TokenPurpose) -> io::Result<String> {
         self.tokens.push(purpose);
+        if self.token_stalls {
+            core::future::pending::<()>().await;
+        }
         Ok("ic3-token".to_owned())
     }
 
     async fn login(&mut self, client_mri: Option<&str>, token: &str, ic3_ring: &str) -> io::Result<()> {
         self.login = Some((client_mri.map(str::to_owned), token.to_owned(), ic3_ring.to_owned()));
+        if self.login_stalls {
+            core::future::pending::<()>().await;
+        }
         Ok(())
     }
 
@@ -697,4 +709,44 @@ async fn connect_session_takes_the_rtp_mode_the_answer_selects() {
     host_channel.write_all(b"pdu").await.expect("write back");
     channel.read_exact(&mut received).await.expect("read back");
     assert_eq!(&received, b"pdu");
+}
+
+// oracle: mutant connect_session awaiting the token and the login without a deadline
+#[tokio::test(start_paused = true)]
+async fn connect_session_gives_up_on_a_token_that_never_comes() {
+    let mut signaling = LoopbackSignaling::new(identity());
+    signaling.token_stalls = true;
+
+    assert_login_times_out(&mut signaling).await;
+}
+
+// oracle: mutant connect_session awaiting the token and the login without a deadline
+#[tokio::test(start_paused = true)]
+async fn connect_session_gives_up_on_a_login_that_never_completes() {
+    let mut signaling = LoopbackSignaling::new(identity());
+    signaling.login_stalls = true;
+
+    assert_login_times_out(&mut signaling).await;
+}
+
+/// Connects with a 20-second login timeout and checks that the connection fails then, without starting a session.
+async fn assert_login_times_out(signaling: &mut LoopbackSignaling) {
+    let options = ConnectOptions {
+        login_timeout: Duration::from_secs(20),
+        ..ConnectOptions::default()
+    };
+    let started = tokio::time::Instant::now();
+
+    // An outer limit turns a connect that never gives up into a failure rather than a hang.
+    let error = tokio::time::timeout(
+        Duration::from_secs(3600),
+        connect_session(signaling, session_config(None), &identity(), options),
+    )
+    .await
+    .expect("the connect gives up")
+    .expect_err("no login");
+
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(started.elapsed(), Duration::from_secs(20));
+    assert!(signaling.start.is_none(), "no session starts without a login");
 }

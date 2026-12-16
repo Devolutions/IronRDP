@@ -21,7 +21,7 @@ use ironrdp_directstream::orchestration::{
 use ironrdp_directstream::session::{SessionConfig, TokenPurpose};
 use ironrdp_directstream_tokio::{
     BoxFuture, ConnectOptions, DirectStreamConnection, DtlsIdentity, Ic3Config, Ic3Signaling, IceServerConfig,
-    StreamConnector, TokenSource, WebSocketStreamIo, connect_session,
+    Signaling, StreamConnector, TokenSource, WebSocketStreamIo, connect_session,
 };
 use picky::hash::HashAlgorithm;
 use picky::key::{EcCurve, PrivateKey};
@@ -73,7 +73,7 @@ impl DirectStreamOffer {
     }
 
     /// Applies the service's selection; `None` when DirectStream is not to be used.
-    pub(crate) fn select(
+    pub fn select(
         self,
         protocol_config_response: Option<&str>,
         client_settings: Option<&serde_json::Value>,
@@ -132,7 +132,7 @@ impl DirectStreamOffer {
 }
 
 /// A DirectStream selection ready to connect.
-pub(crate) struct DirectStreamPlan {
+pub struct DirectStreamPlan {
     parameters: DirectStreamParameters,
     identity: DtlsIdentity,
 }
@@ -141,54 +141,64 @@ pub(crate) struct DirectStreamPlan {
 pub(crate) type Ic3TokenAcquirer = Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<String>> + Send + Sync>;
 
 impl DirectStreamPlan {
-    /// Signals the session and opens its data channel.
+    /// Signals the session through `signaling` and opens its data channel, or returns `None` once that fails, for the
+    /// caller to continue through the gateway.
     // UNTESTED: against the Microsoft calling service and a session host.
-    pub(crate) async fn connect(
+    pub async fn connect_or_fall_back<S: Signaling>(
         self,
-        http: reqwest::Client,
-        acquire_token: Ic3TokenAcquirer,
+        signaling: &mut S,
         ice_servers: &[AvdIceServer],
-        user_agent: &str,
-    ) -> anyhow::Result<DirectStreamConnection> {
-        let tokens: TokenSource = Box::new(move |purpose: TokenPurpose| {
-            let acquire_token = Arc::clone(&acquire_token);
-            Box::pin(async move {
-                debug!(?purpose, "Acquiring the DirectStream calling service token");
-                acquire_token().await.map_err(std::io::Error::other)
-            })
-        });
-        let connector: StreamConnector = Box::new(|host: String, port: u16| {
-            Box::pin(async move {
-                let socket = TcpStream::connect((host.as_str(), port)).await?;
-                let (tls, _) = ironrdp_tls::upgrade_with_certificate_validation(
-                    socket,
-                    &host,
-                    ironrdp_tls::CertificateValidation::Strict,
-                )
-                .await?;
-                let stream: Box<dyn WebSocketStreamIo> = Box::new(tls);
-                Ok(stream)
-            })
-        });
-        let mut signaling = Ic3Signaling::new(Ic3Config::windows_app_defaults(user_agent), http, connector, tokens);
+    ) -> Option<DirectStreamConnection> {
         let options = ConnectOptions {
             ice_servers: ice_server_configs(ice_servers),
             gather_timeout: GATHER_TIMEOUT,
             ..ConnectOptions::default()
         };
-        let connection = connect_session(
-            &mut signaling,
+        match connect_session(
+            signaling,
             SessionConfig::new(&self.parameters, None),
             &self.identity,
             options,
         )
         .await
-        .context("DirectStream connection")?;
-        if let Some(video) = &connection.video {
-            debug!(channel = %video.channel, "DirectStream answer offers a video media channel");
+        {
+            Ok(connection) => {
+                if let Some(video) = &connection.video {
+                    debug!(channel = %video.channel, "DirectStream answer offers a video media channel");
+                }
+                Some(connection)
+            }
+            Err(error) => {
+                warn!(%error, "DirectStream failed; falling back to the gateway");
+                None
+            }
         }
-        Ok(connection)
     }
+}
+
+/// The calling service signalling, over TLS-validated WebSocket connections.
+pub(crate) fn ic3_signaling(http: reqwest::Client, acquire_token: Ic3TokenAcquirer, user_agent: &str) -> Ic3Signaling {
+    let tokens: TokenSource = Box::new(move |purpose: TokenPurpose| {
+        let acquire_token = Arc::clone(&acquire_token);
+        Box::pin(async move {
+            debug!(?purpose, "Acquiring the DirectStream calling service token");
+            acquire_token().await.map_err(std::io::Error::other)
+        })
+    });
+    let connector: StreamConnector = Box::new(|host: String, port: u16| {
+        Box::pin(async move {
+            let socket = TcpStream::connect((host.as_str(), port)).await?;
+            let (tls, _) = ironrdp_tls::upgrade_with_certificate_validation(
+                socket,
+                &host,
+                ironrdp_tls::CertificateValidation::Strict,
+            )
+            .await?;
+            let stream: Box<dyn WebSocketStreamIo> = Box::new(tls);
+            Ok(stream)
+        })
+    });
+    Ic3Signaling::new(Ic3Config::windows_app_defaults(user_agent), http, connector, tokens)
 }
 
 /// Maps the orchestration's ICE servers; servers with neither STUN nor UDP TURN URLs are skipped.

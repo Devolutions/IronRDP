@@ -848,8 +848,6 @@ pub(crate) async fn connect_avd_gateway(
     config.connector.credentials = outcome.avd_config.connector.credentials.clone();
     config.entra_auth.clone_from(&outcome.avd_config.entra_auth);
 
-    // UNTESTED: no test serves a calling service, so neither the DirectStream connection nor the fall back to the
-    // gateway after it fails is exercised.
     #[cfg(feature = "avd-directstream")]
     if let Some((direct_stream, ice_servers)) = outcome.direct_stream {
         let PreparedDirectStream {
@@ -857,31 +855,26 @@ pub(crate) async fn connect_avd_gateway(
             acquire_token,
             http,
         } = direct_stream;
-        match plan.connect(http, acquire_token, &ice_servers, AVD_USER_AGENT).await {
-            Ok(connection) => {
-                info!(target = %outcome.avd_config.destination, "Connected over DirectStream");
-                #[cfg(feature = "dsgfx")]
-                crate::dsgfx::attach(&mut outcome.avd_config, &connection).await;
-                return finish_gateway_connection(
-                    &outcome.avd_config,
-                    connection.channel,
-                    GatewayConnectionInfo {
-                        // The data channel has no socket address of its own.
-                        client_addr: core::net::SocketAddr::from(([0, 0, 0, 0], 0)),
-                        tunnel_policy: GatewayTunnelPolicy::Http(ironrdp_mstsgu::GwTunnelPolicy::default()),
-                        udp_peer: None,
-                    },
-                    (input_sender, output_event_sender),
-                    cliprdr_factory,
-                    rdpdr_factory,
-                    auto_reconnect_cookie,
-                )
-                .await;
-            }
-            Err(error) => tracing::warn!(
-                error = format!("{error:#}"),
-                "DirectStream failed; falling back to the gateway"
-            ),
+        let mut signaling = crate::avd_directstream::ic3_signaling(http, acquire_token, AVD_USER_AGENT);
+        if let Some(connection) = plan.connect_or_fall_back(&mut signaling, &ice_servers).await {
+            info!(target = %outcome.avd_config.destination, "Connected over DirectStream");
+            #[cfg(feature = "dsgfx")]
+            crate::dsgfx::attach(&mut outcome.avd_config, &connection).await;
+            return finish_gateway_connection(
+                &outcome.avd_config,
+                connection.channel,
+                GatewayConnectionInfo {
+                    // The data channel has no socket address of its own.
+                    client_addr: core::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+                    tunnel_policy: GatewayTunnelPolicy::Http(ironrdp_mstsgu::GwTunnelPolicy::default()),
+                    udp_peer: None,
+                },
+                (input_sender, output_event_sender),
+                cliprdr_factory,
+                rdpdr_factory,
+                auto_reconnect_cookie,
+            )
+            .await;
         }
     }
 

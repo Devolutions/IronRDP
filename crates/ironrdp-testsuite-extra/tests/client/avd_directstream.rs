@@ -1,7 +1,12 @@
+use core::time::Duration;
+use std::io;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ironrdp_client::avd::AvdIceServer;
 use ironrdp_client::avd_directstream::{DirectStreamOffer, ice_server_configs};
+use ironrdp_directstream::session::TokenPurpose;
+use ironrdp_directstream_tokio::{SessionAnswer, Signaling, StartSessionRequest};
 use picky::x509::Cert;
 use picky::x509::date::UtcDate;
 use serde_json::Value;
@@ -54,4 +59,57 @@ fn ice_servers_keep_stun_and_udp_turn() {
         ["stun:stun.example:3478", "turn:relay.example:3478?transport=udp"]
     );
     assert_eq!(configs[1].username.as_deref(), Some("user"));
+}
+
+/// A calling service that hands out tokens but never completes a login.
+#[derive(Default)]
+struct UnresponsiveCallingService {
+    logins: usize,
+}
+
+impl Signaling for UnresponsiveCallingService {
+    async fn acquire_token(&mut self, _purpose: TokenPurpose) -> io::Result<String> {
+        Ok("ic3-token".to_owned())
+    }
+
+    async fn login(&mut self, _client_mri: Option<&str>, _token: &str, _ic3_ring: &str) -> io::Result<()> {
+        self.logins += 1;
+        core::future::pending().await
+    }
+
+    async fn start_session(&mut self, _request: StartSessionRequest<'_>) -> io::Result<SessionAnswer> {
+        Err(io::Error::other("no session without a login"))
+    }
+}
+
+// oracle: mutant DirectStream login awaited without a deadline, which leaves the AVD connect waiting instead of
+// continuing through the gateway
+#[tokio::test(start_paused = true)]
+async fn unresponsive_calling_service_falls_back_to_the_gateway() {
+    let response = serde_json::json!({
+        "TransportCapabilities": {
+            "DirectStream": {
+                "ProtocolVersion": 3,
+                "TargetId": "8:acs:host",
+                "serverCertificate": STANDARD.encode(b"server-certificate"),
+            }
+        }
+    })
+    .to_string();
+    let settings = serde_json::json!({ "clientMRI": "8:acs:client", "ic3Ring": "ring3" });
+    let plan = DirectStreamOffer::new()
+        .unwrap()
+        .select(Some(&response), Some(&settings))
+        .expect("DirectStream selected");
+    let mut calling_service = UnresponsiveCallingService::default();
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(3600),
+        plan.connect_or_fall_back(&mut calling_service, &[]),
+    )
+    .await
+    .expect("the connect gives up on the login");
+
+    assert!(outcome.is_none(), "the gateway takes over");
+    assert_eq!(calling_service.logins, 1);
 }

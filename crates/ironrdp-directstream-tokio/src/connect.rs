@@ -73,6 +73,11 @@ pub struct ConnectOptions {
     /// The protocol taken when both sides list both; SCTP by default, as the media stack takes for its pre-setup
     /// (`wb`) calls.
     pub preferred_data_protocol: DataProtocol,
+    /// Longest time the token and the login may take together, before the connect budget starts; 15 seconds by
+    /// default.
+    ///
+    /// Windows App's limit, if any, was not recovered.
+    pub login_timeout: Duration,
 }
 
 impl Default for ConnectOptions {
@@ -82,6 +87,7 @@ impl Default for ConnectOptions {
             gather_timeout: Duration::from_secs(5),
             data_protocols: DataProtocols::BOTH,
             preferred_data_protocol: DataProtocol::Sctp,
+            login_timeout: Duration::from_secs(15),
         }
     }
 }
@@ -102,7 +108,9 @@ pub struct DirectStreamConnection {
 /// client, and the data channel in the protocol the answer selects: `main-channel` over SCTP, or the RTP data mode.
 /// The peer must present the certificate whose fingerprint the answer carries and, when orchestration pinned one, the
 /// pinned certificate.
-/// Everything from the session start to the open channel must fit in the configured connect budget.
+/// The token and the login must complete within [`ConnectOptions::login_timeout`], and everything from the session
+/// start to the open channel must fit in the configured connect budget, so a signalling service that stops answering
+/// fails the connection rather than holding it.
 // UNTESTED: interoperability with a Microsoft session host; see `PROTOCOL.md` for what is not recovered.
 pub async fn connect_session<S: Signaling>(
     signaling: &mut S,
@@ -112,11 +120,12 @@ pub async fn connect_session<S: Signaling>(
 ) -> io::Result<DirectStreamConnection> {
     let mut session = ClientSession::new(config);
     let mut actions = VecDeque::from(session.start().map_err(state_error)?);
+    let login_deadline = tokio::time::Instant::now() + options.login_timeout;
 
     while let Some(action) = actions.pop_front() {
         match action {
             Action::AcquireToken(purpose) => {
-                let token = signaling.acquire_token(purpose).await?;
+                let token = before(login_deadline, signaling.acquire_token(purpose)).await?;
                 actions.extend(session.token_acquired(token).map_err(state_error)?);
             }
             Action::Login {
@@ -124,7 +133,8 @@ pub async fn connect_session<S: Signaling>(
                 token,
                 ic3_ring,
             } => {
-                if let Err(error) = signaling.login(client_mri.as_deref(), &token, &ic3_ring).await {
+                let login = signaling.login(client_mri.as_deref(), &token, &ic3_ring);
+                if let Err(error) = before(login_deadline, login).await {
                     let _ = session.login_failed();
                     return Err(error);
                 }
@@ -230,6 +240,16 @@ pub async fn connect_session<S: Signaling>(
     Err(io::Error::other(
         "DirectStream session ended before its data channel opened",
     ))
+}
+
+/// Runs a step of the login, failing it once the login deadline passes.
+async fn before<T>(deadline: tokio::time::Instant, step: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    tokio::time::timeout_at(deadline, step).await.unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "DirectStream login did not complete in time",
+        ))
+    })
 }
 
 /// How the data channel travels once DTLS is up.
