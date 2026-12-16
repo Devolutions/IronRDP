@@ -447,7 +447,7 @@ This is mostly test case generators, fuzzing oracles, build tools, and so on.
 
 #### [`crates/ironrdp-testsuite-core`](./crates/ironrdp-testsuite-core)
 
-Contains all integration tests for code living in the core tier, in a single binary, organized in modules.
+Single test binary for portable Sans-I/O behavior (see [Testing](#testing)).
 
 **Architectural Invariant**: no dependency from another tier is allowed. It must be the case that
 compiling and running the core test suite does not require building any library from the extra tier.
@@ -455,7 +455,7 @@ This is to keep iteration time short.
 
 #### [`crates/ironrdp-testsuite-extra`](./crates/ironrdp-testsuite-extra)
 
-Contains all integration tests for code living in the extra tier, in a single binary, organized in modules.
+Single test binary for I/O, native backends and integration requiring Extra dependencies (see [Testing](#testing)).
 
 #### [`crates/ironrdp-fuzzing`](./crates/ironrdp-fuzzing)
 
@@ -589,14 +589,84 @@ MSRV bumps must be documented in the release notes and must not occur in patch r
 
 ### Testing
 
-#### Test at the boundaries (test features, not code)
+#### Where to put a test
 
-We should focus on testing the public API of libraries (keyword: **API boundary**).
-That’s why most (if not all) tests should go into the `ironrdp-testsuite-core` and `ironrdp-testsuite-extra` crates.
+Test observable behavior through the public API.
+Use two product test binaries to reduce repeated linking and let more cases run in parallel within each binary.
+Add modules under the appropriate suite’s `tests/main.rs`.
 
-#### Do not depend on external resources
+- [Core](./crates/ironrdp-testsuite-core/AGENTS.md) covers portable Sans-I/O behavior, such as decoding a message or advancing a state machine.
+  Tests can span several crates as long as building and running Core requires no Extra libraries.
+- [Extra](./crates/ironrdp-testsuite-extra/AGENTS.md) covers I/O, native backends and integration that requires Extra dependencies.
+  Repeat a protocol case here only if the integration can fail in a way Core cannot observe.
 
-**Architecture Invariant**: tests do not depend on any kind of external resources, they are perfectly reproducible.
+These rules describe the target layout.
+The `integration_tests_core` target still builds `ironrdp-async` through the [development dependencies of `ironrdp-testsuite-core`](./crates/ironrdp-testsuite-core/Cargo.toml).
+It also runs [UDP loopback tests](./crates/ironrdp-testsuite-core/tests/rdpnano/loopback.rs) and, on Windows, [Media Foundation decoder tests](./crates/ironrdp-testsuite-core/tests/rdpevor/mod.rs) that belong in Extra.
+The [workspace checks](./xtask/src/check.rs) still run other test binaries.
+Before disabling a target, verify that its replacement covers the same behavior on each applicable platform and feature configuration.
+Track compilation and execution separately, including explicitly selected targets and ignored cases.
+
+#### When a separate harness is justified
+
+Keep a strict allowlist of test harnesses across all crates.
+Even during migration, add no new harness without an approved exception.
+Count library and binary unit test harnesses, integration targets, doctests and helpers that act as harnesses, even when the default workspace command skips them.
+For each exception, explain why neither suite suffices and show at least one of the following.
+
+- Only a separate harness can exercise the actual behavior faithfully.
+- Measured performance gains justify maintaining another harness.
+- Moving independent repository infrastructure into a product suite would couple the two.
+
+Private access, existing practice, migration effort and platform specificity alone do not justify exceptions.
+`xtask` qualifies as independent infrastructure.
+Its tests currently run with the workspace tests.
+Give them a separate invocation parallel to product checks and exclude `xtask` from the product test command.
+
+#### Exercising a process
+
+Prefer a public in-process API, then an existing production executable.
+If isolation or feature selection requires a helper, keep it narrowly focused and unpublished.
+Keep scenario selection and assertions in the suite wherever practical.
+Do not add test-only options to a production CLI.
+Consider a [separate harness](#when-a-separate-harness-is-justified) only if these options fall short.
+
+For each incompatible configuration, CI must supply the path to the matching prebuilt executable and fail if the path is missing or invalid.
+Locally, use `escargot` to build on demand.
+Isolate each child’s environment, bound its lifetime, retain diagnostics and clean up processes and temporary files even on failure.
+
+#### Coverage and execution
+
+Choose the smallest set of configurations that exercises each distinct behavior, including feature interactions and behavior with features disabled.
+
+**Architectural Invariant**
+
+Product tests must be reproducible without external resources.
+Limit their network access to loopback.
+Run live interoperability checks separately from the product suites.
+
+Use this target schedule when assigning checks.
+
+| When | Checks |
+| --- | --- |
+| Every pull request | Ordinary deterministic tests |
+| Every update to `master` | Expensive deterministic cases and configurations |
+| Scheduled runs on suitable infrastructure | Endurance tests and live checks, with advisory failures |
+
+When an external corpus reveals a meaningful regression, where feasible extract a minimal redistributable fixture or create a self-contained reproducer and add a permanent regression test to the appropriate centralized suite.
+It should run on every PR without downloading the external corpus.
+
+Provide a local reproducer and individual results for expensive and scheduled checks.
+A reliable selector may add early coverage on a pull request, but model recommendations must never replace a guaranteed run.
+
+#### Measuring test layout changes
+
+Use end-to-end pull request CI wall time as the primary measure.
+Optimize CI and measure the resulting baseline before comparing suite layouts.
+Measure cache changes separately.
+Once migration to two suites is complete, compare the usual schedule with running both suites in parallel under the same workload and cache conditions.
+Compare running three suites in parallel (for example, splitting Viewer and Agent into an Applications suite) against the faster two-suite schedule.
+Use repeated runs to assess variation, runner minutes and local iteration costs before deciding what improvement justifies another harness.
 
 #### Fuzzing
 
