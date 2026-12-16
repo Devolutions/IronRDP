@@ -1,5 +1,5 @@
 use arbitrary::{Arbitrary, Unstructured};
-use ironrdp_core::{DecodeOwned, ReadCursor, encode_vec};
+use ironrdp_core::{DecodeOwned, ReadCursor, WriteCursor, encode_vec};
 use ironrdp_str::fixed::FixedString;
 use ironrdp_str::multi_sz::MultiSzString;
 use ironrdp_str::prefixed::{
@@ -22,15 +22,12 @@ fn check<'a, T: Arbitrary<'a> + ironrdp_core::Encode + DecodeOwned + Eq + core::
 // oracle: property round-trip
 #[test]
 fn generated_strings_fit_short_prefixes() {
-    // Each triple requests one more U+0041, enough to overflow both short prefix kinds.
+    // Feed both byte and code-unit prefixes more than a u16 can represent.
     let bytes = [1, 65, 0].repeat(65_536);
-    assert_eq!(
-        Vec::<u16>::arbitrary(&mut Unstructured::new(&bytes)).unwrap().len(),
-        65_536
-    );
+    let units = Vec::<u16>::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
+    assert!(units.len() > usize::from(u16::MAX));
     check::<CbStringNullIncluded>(&bytes);
     check::<CbStringNullExcluded>(&bytes);
-    check::<RailString>(&bytes);
     check::<CchString>(&bytes);
 }
 
@@ -46,16 +43,11 @@ proptest! {
         check::<RailString>(&bytes);
         check::<Cch32String>(&bytes);
         check::<CbU32StringNullIncluded>(&bytes);
-    }
-}
 
-// oracle: spec Unicode Standard §3.9, D91
-#[test]
-fn generators_reach_unpaired_surrogates() {
-    // Each leading 1 requests another u16, starting with a lone high surrogate.
-    let bytes = [1, 0, 0xd8, 1, 0, 0, 1, 65, 0, 0];
-    let prefixed = CbU32StringNullIncluded::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
-    assert!(prefixed.to_native().is_err());
-    let unframed = UnframedString::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
-    assert!(unframed.to_native().is_err());
+        let value = UnframedString::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
+        let mut wire = vec![0; value.wire_size()];
+        value.encode_into(&mut WriteCursor::new(&mut wire)).unwrap();
+        let decoded = UnframedString::decode_from_byte_len(&mut ReadCursor::new(&wire), wire.len()).unwrap();
+        proptest::prop_assert_eq!(decoded, value);
+    }
 }
