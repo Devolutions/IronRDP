@@ -216,6 +216,11 @@ struct Args {
     /// desktop's bottom bar for every client.
     #[arg(long, env = "IRONRDP_BROWSER_CLIENT_PROMPTS", value_parser = BoolishValueParser::new(), default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set)]
     client_prompts: bool,
+    /// Let clients that draw the tab strip and toolbar themselves, such as Devolutions Browser, do so over the
+    /// NOW-BROWSER channel, leaving the remote desktop to the page. On by default; `--client-chrome=false` keeps the
+    /// chrome in the remote desktop for every client.
+    #[arg(long, env = "IRONRDP_BROWSER_CLIENT_CHROME", value_parser = BoolishValueParser::new(), default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set)]
+    client_chrome: bool,
     /// Feed a synthetic camera, microphone and authenticator in place of the client's devices.
     #[cfg(feature = "device-simulator")]
     #[arg(long, env = "IRONRDP_BROWSER_SIMULATE_DEVICES", value_parser = BoolishValueParser::new())]
@@ -535,7 +540,7 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
     });
     let (cursors, cursor_receiver) = watch::channel(CursorShape::Default);
     let (location, location_receiver) = LocationInput::new(location_policy.is_enabled());
-    let prompt_channel = PromptChannel::new(args.client_prompts, Arc::clone(&pump));
+    let prompt_channel = PromptChannel::new(args.client_prompts, args.client_chrome, Arc::clone(&pump));
     let (session_view_tx, session_view_rx) = watch::channel(SessionViewConfig::default());
     let (sender, commands) = mpsc::sync_channel(256);
     let clipboard = BrowserClipboard {
@@ -1236,9 +1241,10 @@ fn run_browser(
                         dirty = true;
                     }
                 }
-                native::Event::Loading(tab, loading) => {
+                native::Event::Loading(tab, loading, back, forward) => {
                     if model.tabs().iter().any(|entry| entry.id == tab) {
                         model.update_tab(tab, None, None, Some(loading), None)?;
+                        model.set_history(tab, back, forward)?;
                         engine.refresh_tab_zoom(tab);
                         dirty = true;
                     }
@@ -1360,11 +1366,67 @@ fn run_browser(
             .and_then(|browser| webauthn.passkey_offer(browser));
         dirty |= model.set_passkey_offer(offer.map(|offer| (offer.id, passkey_choice(&offer))))?;
         prompts.exchange(engine);
+        let client_chrome = prompts.channel.client_chrome();
+        if model.set_client_chrome(client_chrome)? {
+            if client_chrome {
+                tracing::info!("The client draws the tab strip and toolbar");
+            } else {
+                tracing::info!("The tab strip and toolbar are drawn in the remote desktop");
+            }
+            dirty = true;
+        }
+        for command in prompts.channel.take_tab_commands() {
+            for step in tab_steps(model, &command) {
+                let action = match step {
+                    TabStep::Act(action) => action,
+                    TabStep::Open(url) => {
+                        let before = model.active_id();
+                        perform(
+                            model,
+                            engine,
+                            input,
+                            &mut clipboard,
+                            Client {
+                                webauthn: &webauthn,
+                                choosers: &mut choosers,
+                                printing: &mut printing,
+                                prompts: &mut prompts,
+                            },
+                            Action::NewTab,
+                        )?;
+                        match url {
+                            Some(url) if model.active_id() != before => Action::Navigate {
+                                tab: model.active_id(),
+                                url,
+                            },
+                            _ => continue,
+                        }
+                    }
+                };
+                perform(
+                    model,
+                    engine,
+                    input,
+                    &mut clipboard,
+                    Client {
+                        webauthn: &webauthn,
+                        choosers: &mut choosers,
+                        printing: &mut printing,
+                        prompts: &mut prompts,
+                    },
+                    action,
+                )?;
+            }
+            dirty = true;
+        }
         dirty |= model.set_prompt(prompts.shown(model.active_id()))?;
         dirty |= update_choosers(model, engine, &mut choosers)?;
         if previous_content != model.content_dimensions() {
             resize_content(model, engine)?;
             popup_positions.clear();
+        }
+        if prompts.channel.follows_tabs() {
+            prompts.channel.publish_tabs(&tab_states(model));
         }
         dirty |= model.animate(start.elapsed());
         // The chrome's own timers and animations change it without an event.
@@ -1436,6 +1498,89 @@ fn install_startup_interrupt_handler() -> anyhow::Result<()> {
             0
         }
     }
+}
+
+/// What a tab command from a client that draws the chrome comes to.
+#[derive(Debug, PartialEq, Eq)]
+enum TabStep {
+    Act(Action),
+    /// Open a tab, then go to this address in it.
+    Open(Option<String>),
+}
+
+/// The steps that carry out `command`. Commands the browser does not offer, and commands for tabs it does not have,
+/// come to none.
+fn tab_steps(model: &Model, command: &now_browser_pdu::NowBrowserTabCommandMsg) -> Vec<TabStep> {
+    use now_browser_pdu::{NowBrowserTabCommand as Command, NowBrowserTabCommandMsg as Msg};
+
+    let tab = i32::try_from(command.tab_id)
+        .ok()
+        .filter(|id| model.tabs().iter().any(|tab| tab.id == *id));
+    let text = command.text.trim();
+    let url = (!text.is_empty()).then(|| text.to_owned());
+    let step = match (command.command, tab) {
+        (Command::NAVIGATE, Some(tab)) if command.value == Msg::DISPOSITION_CURRENT => {
+            url.map(|url| TabStep::Act(Action::Navigate { tab, url }))
+        }
+        (Command::NAVIGATE, _) if command.value != Msg::DISPOSITION_CURRENT => url.map(|url| TabStep::Open(Some(url))),
+        (Command::NEW_TAB, _) => Some(TabStep::Open(url)),
+        (Command::BACK, Some(id)) => Some(TabStep::Act(Action::Back { id })),
+        (Command::FORWARD, Some(id)) => Some(TabStep::Act(Action::Forward { id })),
+        (Command::RELOAD, Some(id)) => Some(TabStep::Act(Action::Reload { id })),
+        (Command::STOP, Some(id)) => Some(TabStep::Act(Action::Stop { id })),
+        (Command::ACTIVATE, Some(id)) => Some(TabStep::Act(Action::Activate { id })),
+        (Command::CLOSE, Some(id)) => Some(TabStep::Act(Action::CloseTab { id })),
+        (Command::PRINT, Some(id)) => Some(TabStep::Act(Action::Print { id })),
+        _ => {
+            tracing::debug!(command = command.command.0, tab = command.tab_id, "Ignored tab command");
+            None
+        }
+    };
+    step.into_iter().collect()
+}
+
+/// Every tab's state, in strip order, as the client that follows tabs receives it.
+fn tab_states(model: &Model) -> Vec<now_browser_pdu::NowBrowserTabStateMsg> {
+    use now_browser_pdu::{
+        NowBrowserContext, NowBrowserOrigin, NowBrowserSecurity, NowBrowserTabFlags, NowBrowserTabStateMsg,
+    };
+
+    model
+        .tabs()
+        .iter()
+        .enumerate()
+        .map(|(index, tab)| {
+            let mut state = NowBrowserTabStateMsg::new(NowBrowserContext {
+                tab_id: u32::try_from(tab.id).unwrap_or(0),
+                // UNTESTED: documents are not numbered, so the client cannot tell navigations apart by them.
+                document_id: 0,
+            });
+            state.state.set(NowBrowserTabFlags::ACTIVE, tab.id == model.active_id());
+            state.state.set(NowBrowserTabFlags::LOADING, tab.loading);
+            state.state.set(NowBrowserTabFlags::CAN_GO_BACK, tab.can_go_back);
+            state.state.set(NowBrowserTabFlags::CAN_GO_FORWARD, tab.can_go_forward);
+            state.index = u32::try_from(index).unwrap_or(u32::MAX);
+            state.load_progress = if tab.loading { 0 } else { 1000 };
+            state.security = if tab.url.starts_with("https://") {
+                NowBrowserSecurity::SECURE
+            } else if tab.url.starts_with("about:") {
+                NowBrowserSecurity::INTERNAL
+            } else {
+                NowBrowserSecurity::NONE
+            };
+            tab.title.clone_into(&mut state.title);
+            tab.url.clone_into(&mut state.url);
+            state.origin = match tab.url.split_once("://") {
+                Some((scheme, rest)) => {
+                    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+                    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+                    NowBrowserOrigin::new(format!("{scheme}://{host}"), host)
+                }
+                None => NowBrowserOrigin::new(NowBrowserOrigin::OPAQUE, tab.url.as_str()),
+            };
+            state
+        })
+        .collect()
 }
 
 /// Gives the browsers the model's content area, for a new layout generation.
@@ -1933,6 +2078,76 @@ mod args_tests {
             redirections(&["--clipboard=false", "--audio=0", "--downloads=no", "--webauthn=off"]),
             [false; 4]
         );
+    }
+}
+
+#[cfg(test)]
+mod tab_command_tests {
+    use now_browser_pdu::{NowBrowserTabCommand as Command, NowBrowserTabCommandMsg as Msg};
+
+    use super::{Action, Model, TabStep, tab_states, tab_steps};
+
+    // oracle: NOW_BROWSER_TAB_COMMAND_MSG: Navigate's value is a disposition (current tab, foreground or background
+    // tab, window); NewTab may carry an address; a command for a tab the server does not have does nothing
+    // mutant: a navigation meant for a new tab replacing the current page, or a stale tab id acting on another tab
+    #[test]
+    fn tab_commands_become_browser_actions() {
+        let model = Model::new(320, 240).unwrap();
+        let id = model.active_id();
+        let tab = u32::try_from(id).unwrap();
+        let navigate = Msg::new(tab, Command::NAVIGATE).with_text(" a.test ");
+        assert_eq!(
+            tab_steps(&model, &navigate),
+            [TabStep::Act(Action::Navigate {
+                tab: id,
+                url: "a.test".to_owned()
+            })]
+        );
+        assert_eq!(
+            tab_steps(&model, &navigate.clone().with_value(Msg::DISPOSITION_FOREGROUND_TAB)),
+            [TabStep::Open(Some("a.test".to_owned()))]
+        );
+        assert!(
+            tab_steps(&model, &Msg::new(tab, Command::NAVIGATE)).is_empty(),
+            "no address"
+        );
+        assert_eq!(tab_steps(&model, &Msg::new(0, Command::NEW_TAB)), [TabStep::Open(None)]);
+        assert_eq!(
+            tab_steps(&model, &Msg::new(tab, Command::BACK)),
+            [TabStep::Act(Action::Back { id })]
+        );
+        assert_eq!(
+            tab_steps(&model, &Msg::new(tab, Command::CLOSE)),
+            [TabStep::Act(Action::CloseTab { id })]
+        );
+        assert!(tab_steps(&model, &Msg::new(tab + 100, Command::RELOAD)).is_empty());
+        assert!(tab_steps(&model, &Msg::new(tab, Command(0x7F))).is_empty());
+    }
+
+    // oracle: NOW_BROWSER_TAB_STATE_MSG fields: the active and loading flags, strip index, url and origin
+    // mutant: the active tab not flagged, or the origin keeping the path or user name
+    #[test]
+    fn tab_states_describe_every_tab() {
+        let mut model = Model::new(320, 240).unwrap();
+        let first = model.active_id();
+        model
+            .update_tab(first, Some("A"), Some("https://user@a.test:8443/x?y"), Some(true), None)
+            .unwrap();
+        model.set_history(first, true, false).unwrap();
+        let second = model.new_tab("about:blank").unwrap();
+        let states = tab_states(&model);
+        assert_eq!(states.len(), 2);
+        let a = &states[0];
+        assert_eq!(a.context.tab_id, u32::try_from(first).unwrap());
+        assert!(a.state.contains(now_browser_pdu::NowBrowserTabFlags::LOADING));
+        assert!(a.state.contains(now_browser_pdu::NowBrowserTabFlags::CAN_GO_BACK));
+        assert!(!a.state.contains(now_browser_pdu::NowBrowserTabFlags::ACTIVE));
+        assert_eq!(a.origin.serialized, "https://a.test:8443");
+        assert_eq!(a.security, now_browser_pdu::NowBrowserSecurity::SECURE);
+        let b = &states[1];
+        assert_eq!((b.context.tab_id, b.index), (u32::try_from(second).unwrap(), 1));
+        assert!(b.state.contains(now_browser_pdu::NowBrowserTabFlags::ACTIVE));
+        assert_eq!(b.security, now_browser_pdu::NowBrowserSecurity::INTERNAL);
     }
 }
 

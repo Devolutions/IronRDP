@@ -578,3 +578,47 @@ fn a_tab_opened_blank_waits_for_a_typed_address() {
     // Focusing a tab with a page selects its address rather than clearing it.
     assert_eq!(model.address(), "https://a.test");
 }
+
+#[test]
+fn a_client_that_draws_the_chrome_gives_the_page_the_top_rows() {
+    let mut model = model();
+    let first = model.active_id();
+    let generation = model.generation();
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    };
+
+    assert!(model.set_client_chrome(true).unwrap());
+    assert!(!model.set_client_chrome(true).unwrap(), "no change, no new layout");
+    // oracle: NOW_BROWSER_CAP_TAB_CLIENT_CHROME: the server draws only the page, and the remote desktop is the page
+    // viewport.
+    assert_eq!(model.chrome_height(), 0);
+    assert_eq!(model.content_dimensions(), (320, 240));
+    assert_eq!(model.content_point(23, 0), Some((23, 0)));
+    // mutant: paints sized for the old layout still land.
+    assert!(model.generation() > generation);
+    let page = vec![91; 320 * 240 * 4];
+    model.paint_view(first, model.generation(), 320, 240, &page).unwrap();
+    let frame = model.compose();
+    assert_eq!(
+        pixel(&frame, 23, 10),
+        [91; 4],
+        "the page fills the rows the toolbar had"
+    );
+    // mutant: the toolbar still takes presses, focus or Ctrl+L from a client that has its own.
+    assert_eq!(model.click(23, 64), None);
+    model.await_address();
+    assert!(!model.address_focused());
+    assert_ne!(
+        model.key(Key::Character('l'), ctrl),
+        KeyResult::Consumed,
+        "Ctrl+L goes to the page"
+    );
+    assert!(!model.address_focused());
+
+    // The client left: the server draws the chrome again.
+    assert!(model.set_client_chrome(false).unwrap());
+    assert_eq!(model.chrome_height(), CHROME_HEIGHT);
+    assert_eq!(model.click(23, 64), Some(Action::Back { id: first }));
+}

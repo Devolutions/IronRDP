@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure};
 
-use devolutions_browser_chrome::{AddressKey, Page, TabState, Toolbar, ToolbarCommand};
+use devolutions_browser_chrome::{AddressKey, BLANK_PAGE, Page, TabState, Toolbar, ToolbarCommand, strip_title};
 pub use devolutions_browser_chrome::{Key, Modifiers};
 
 use crate::chrome::{self, Chrome, Command, Hit};
@@ -132,6 +132,8 @@ pub struct Tab {
     pub title: String,
     pub url: String,
     pub loading: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
     pub error: Option<String>,
     pixels: Vec<u8>,
     popup: Option<Popup>,
@@ -171,6 +173,8 @@ pub struct Model {
     chooser: Option<Chooser>,
     /// The tab strip and toolbar with the address field, drawn in memory.
     toolbar: Toolbar,
+    /// Whether the client draws the tab strip and toolbar, leaving the desktop's top rows to the page.
+    client_chrome: bool,
     /// The bottom bar and file panel, drawn in memory.
     chrome: Chrome,
     /// The scale the client asked for; the chrome is drawn at it as far as the desktop has room.
@@ -239,6 +243,7 @@ impl Model {
             prompt: None,
             chooser: None,
             toolbar: Toolbar::new(width, 1.0)?,
+            client_chrome: false,
             chrome: Chrome::new(width, 1.0)?,
             scale: 1.0,
             spinner: 0,
@@ -263,7 +268,35 @@ impl Model {
 
     /// The tab strip and toolbar's height in desktop pixels.
     pub fn chrome_height(&self) -> u32 {
-        self.toolbar.height()
+        if self.client_chrome { 0 } else { self.toolbar.height() }
+    }
+
+    /// Whether the client draws the tab strip and toolbar.
+    pub fn client_chrome(&self) -> bool {
+        self.client_chrome
+    }
+
+    /// Leaves the tab strip and toolbar to the client when `client`, giving the page the desktop's top rows, or draws
+    /// them again.
+    ///
+    /// Returns whether that changed, which resizes the content area and starts a new layout generation.
+    pub fn set_client_chrome(&mut self, client: bool) -> anyhow::Result<bool> {
+        if client == self.client_chrome {
+            return Ok(false);
+        }
+        let generation = self
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("resize generation exhausted"))?;
+        self.blur_address();
+        if self.press == Press::Toolbar {
+            self.press = Press::Released;
+        }
+        self.hover(None);
+        self.client_chrome = client;
+        self.generation = generation;
+        self.clear_surfaces();
+        Ok(true)
     }
 
     /// Whether the bottom bar shows, for downloads, passkeys or printers, or the file panel in its place.
@@ -526,6 +559,8 @@ impl Model {
             title: String::new(),
             url: url.to_owned(),
             loading: false,
+            can_go_back: false,
+            can_go_forward: false,
             error: None,
             pixels: vec![255; byte_len(width, height)],
             popup: None,
@@ -538,6 +573,9 @@ impl Model {
     /// Readies the address field for an address the user is about to type, as Chrome does for a tab the user opens
     /// blank: the field takes typing at once, and starts empty while the active tab shows a blank page.
     pub fn await_address(&mut self) {
+        if self.client_chrome {
+            return;
+        }
         self.pending_surrogate = None;
         self.toolbar.address_mut().await_address(BLANK_PAGE);
     }
@@ -587,6 +625,14 @@ impl Model {
         if id == self.active && !self.address_focused() {
             self.sync_address();
         }
+        Ok(())
+    }
+
+    /// Records whether tab `id` can go back and forward in its history.
+    pub fn set_history(&mut self, id: i32, back: bool, forward: bool) -> anyhow::Result<()> {
+        let index = self.tab_index(id)?;
+        let tab = &mut self.tabs[index];
+        (tab.can_go_back, tab.can_go_forward) = (back, forward);
         Ok(())
     }
 
@@ -981,7 +1027,7 @@ impl Model {
                 .tabs
                 .iter()
                 .map(|tab| TabState {
-                    title: tab_title(tab).to_owned(),
+                    title: strip_title(&tab.title, &tab.url).to_owned(),
                     loading: tab.loading,
                     active: tab.id == self.active,
                 })
@@ -1061,7 +1107,8 @@ impl Model {
         let command = modifiers.ctrl || modifiers.meta;
         if command {
             match key {
-                Key::Character('l' | 'L') => {
+                // A client that draws the chrome has its own address field; the page gets the key.
+                Key::Character('l' | 'L') if !self.client_chrome => {
                     self.focus_address();
                     return KeyResult::Consumed;
                 }
@@ -1172,8 +1219,10 @@ impl Model {
         let (width, height) = self.content_dimensions();
         self.compose_content(&mut frame, Rect::new(0, self.chrome_height(), width, height));
         let stride = self.width as usize * 4;
-        self.toolbar
-            .snapshot(&mut frame[..byte_len(self.width, self.chrome_height())], stride);
+        if !self.client_chrome {
+            self.toolbar
+                .snapshot(&mut frame[..byte_len(self.width, self.chrome_height())], stride);
+        }
         if let Some(top) = self.download_top() {
             self.chrome
                 .snapshot_download(&mut frame[byte_len(self.width, top)..], stride);
@@ -1219,13 +1268,16 @@ impl Model {
     fn render_chrome(&mut self, frame: &mut [u8]) -> Vec<Rect> {
         let stride = self.width as usize * 4;
         let rect = |area: chrome::PixelRect, top: u32| Rect::new(area.x, area.y + top, area.width, area.height);
-        let bar = byte_len(self.width, self.chrome_height());
-        let mut changed: Vec<Rect> = self
-            .toolbar
-            .render(&mut frame[..bar], stride)
-            .into_iter()
-            .map(|area| rect(area, 0))
-            .collect();
+        let mut changed: Vec<Rect> = Vec::new();
+        if !self.client_chrome {
+            let bar = byte_len(self.width, self.chrome_height());
+            changed.extend(
+                self.toolbar
+                    .render(&mut frame[..bar], stride)
+                    .into_iter()
+                    .map(|area| rect(area, 0)),
+            );
+        }
         if let Some(top) = self.download_top() {
             let rows = &mut frame[byte_len(self.width, top)..];
             changed.extend(
@@ -1323,25 +1375,11 @@ impl Model {
     }
 }
 
-/// The page a new tab opens on before the user types an address.
-const BLANK_PAGE: &str = "about:blank";
-
 /// Wheel units in one notch of a mouse wheel.
 const WHEEL_NOTCH: i32 = 120;
 
 /// Rows the file panel scrolls for each notch of the wheel, as Windows lists do by default.
 const FILE_WHEEL_ROWS: i32 = 3;
-
-/// What a tab's strip entry calls it: its title, else its address while that says more than a blank page.
-fn tab_title(tab: &Tab) -> &str {
-    if !tab.title.is_empty() {
-        &tab.title
-    } else if tab.url == BLANK_PAGE {
-        ""
-    } else {
-        &tab.url
-    }
-}
 
 /// The action a file chooser step asks for.
 fn chooser_action(step: Step) -> Action {

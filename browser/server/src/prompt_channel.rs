@@ -1,7 +1,13 @@
-//! The server end of NOW-BROWSER's prompt class: hands the questions pages ask to a client that draws them itself.
+//! The server end of NOW-BROWSER: hands the questions pages ask, and the tab strip and toolbar, to a client that draws
+//! them itself.
 //!
 //! The client opens the conversation with its capability set; prompts go to it only for the classes both sides
 //! support. Everything else, and every prompt still open when the channel closes, is shown in the remote desktop.
+//!
+//! A client that negotiates the tab class follows every tab's state; one that also negotiates
+//! NOW_BROWSER_CAP_TAB_CLIENT_CHROME draws the tab strip and toolbar and acts on tabs with tab commands, and the
+//! remote desktop is then the page alone. A client without the channel, or without that capability, keeps the
+//! server's chrome.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +26,8 @@ use now_browser_pdu::{
     CLIENT_ALLOCATED_ID, NowBrowserCancelReason, NowBrowserCapsetMsg, NowBrowserContext, NowBrowserDecision,
     NowBrowserJsDialog, NowBrowserMessage, NowBrowserOrigin, NowBrowserPermission, NowBrowserPermissionRequest,
     NowBrowserPromptAnswer, NowBrowserPromptCancelMsg, NowBrowserPromptCaps, NowBrowserPromptKind,
-    NowBrowserPromptPayload, NowBrowserPromptReqMsg, NowBrowserPromptRspMsg, NowBrowserScope,
+    NowBrowserPromptPayload, NowBrowserPromptReqMsg, NowBrowserPromptRspMsg, NowBrowserResyncMsg, NowBrowserScope,
+    NowBrowserTabCaps, NowBrowserTabChanged, NowBrowserTabClosedMsg, NowBrowserTabCommandMsg, NowBrowserTabStateMsg,
 };
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Semaphore, oneshot};
@@ -58,6 +65,10 @@ pub(crate) struct PromptChannel {
 struct Shared {
     /// Whether prompts may go to the client at all.
     client_prompts: bool,
+    /// Whether the client may draw the tab strip and toolbar.
+    client_chrome: bool,
+    /// Tab commands from a client that draws the chrome, not yet applied.
+    tab_commands: Vec<NowBrowserTabCommandMsg>,
     sender: Option<UnboundedSender<ServerEvent>>,
     generation: u64,
     open: Option<Open>,
@@ -72,6 +83,12 @@ struct Open {
     caps: NowBrowserPromptCaps,
     /// The prompts the client holds, by request identifier.
     sent: BTreeMap<u32, Sent>,
+    /// The tab classes both sides support, empty until the client sent its capabilities.
+    tab_caps: NowBrowserTabCaps,
+    /// The tab states the client holds, by tab.
+    tabs: BTreeMap<u32, NowBrowserTabStateMsg>,
+    /// The client asked for every tab state again.
+    resync: bool,
     /// Bytes of a message the client has not finished sending.
     buffer: Vec<u8>,
 }
@@ -83,11 +100,13 @@ struct Sent {
 
 impl PromptChannel {
     /// A channel that hands prompts to clients when `client_prompts`, and otherwise tells clients it has none for
-    /// them.
-    pub(crate) fn new(client_prompts: bool, pump: Arc<Pump>) -> Self {
+    /// them, and lets clients draw the tab strip and toolbar when `client_chrome`.
+    pub(crate) fn new(client_prompts: bool, client_chrome: bool, pump: Arc<Pump>) -> Self {
         Self {
             shared: Arc::new(Mutex::new(Shared {
                 client_prompts,
+                client_chrome,
+                tab_commands: Vec::new(),
                 sender: None,
                 generation: 0,
                 open: None,
@@ -172,6 +191,78 @@ impl PromptChannel {
         core::mem::take(&mut self.lock().outcomes)
     }
 
+    /// Whether the client draws the tab strip and toolbar.
+    pub(crate) fn client_chrome(&self) -> bool {
+        self.lock()
+            .open
+            .as_ref()
+            .is_some_and(|open| open.tab_caps.contains(NowBrowserTabCaps::CLIENT_CHROME))
+    }
+
+    /// Whether the client follows tab states.
+    pub(crate) fn follows_tabs(&self) -> bool {
+        self.lock().open.as_ref().is_some_and(|open| !open.tab_caps.is_empty())
+    }
+
+    /// The tab commands the client sent since the last call.
+    pub(crate) fn take_tab_commands(&self) -> Vec<NowBrowserTabCommandMsg> {
+        core::mem::take(&mut self.lock().tab_commands)
+    }
+
+    /// Brings the client's tabs up to `tabs`, the state of every tab: closed tabs go as closed, new ones whole, and
+    /// the others with the fields that changed. What cannot be sent now goes at a later call.
+    pub(crate) fn publish_tabs(&self, tabs: &[NowBrowserTabStateMsg]) {
+        let mut shared = self.lock();
+        let Shared { sender, open, .. } = &mut *shared;
+        let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
+            return;
+        };
+        if open.tab_caps.is_empty() {
+            return;
+        }
+        let send = |open: &Open, message: NowBrowserMessage| match self.send(sender, open, message) {
+            Ok(sent) => sent,
+            Err(error) => {
+                tracing::warn!(%error, "Tab state could not be sent to the client");
+                false
+            }
+        };
+        if open.resync {
+            if !send(open, NowBrowserMessage::Resync(NowBrowserResyncMsg)) {
+                return;
+            }
+            open.resync = false;
+            open.tabs.clear();
+        }
+        let closed: Vec<u32> = open
+            .tabs
+            .keys()
+            .copied()
+            .filter(|id| !tabs.iter().any(|tab| tab.context.tab_id == *id))
+            .collect();
+        for tab_id in closed {
+            if !send(open, NowBrowserMessage::TabClosed(NowBrowserTabClosedMsg { tab_id })) {
+                return;
+            }
+            open.tabs.remove(&tab_id);
+        }
+        for tab in tabs {
+            let changed = match open.tabs.get(&tab.context.tab_id) {
+                Some(previous) => tab.changes_since(previous),
+                None => NowBrowserTabChanged::all(),
+            };
+            if changed.is_empty() {
+                continue;
+            }
+            let mut message = tab.clone();
+            message.changed = changed;
+            if !send(open, NowBrowserMessage::TabState(message)) {
+                return;
+            }
+            open.tabs.insert(tab.context.tab_id, tab.clone());
+        }
+    }
+
     /// Gives every prompt back to the browser, as the client is gone.
     pub(crate) fn disconnected(&self) {
         let mut shared = self.lock();
@@ -249,13 +340,13 @@ impl_as_any!(Processor);
 
 impl Processor {
     /// Applies one message from the client and returns the replies.
-    fn handle(
-        &self,
-        open: &mut Open,
-        outcomes: &mut Vec<(u64, Outcome)>,
-        client_prompts: bool,
-        message: NowBrowserMessage,
-    ) -> Vec<NowBrowserMessage> {
+    fn handle(&self, open: &mut Open, shared: Handling<'_>, message: NowBrowserMessage) -> Vec<NowBrowserMessage> {
+        let Handling {
+            outcomes,
+            tab_commands,
+            client_prompts,
+            client_chrome,
+        } = shared;
         match message {
             NowBrowserMessage::Capset(client) => {
                 let caps = if client_prompts {
@@ -263,8 +354,14 @@ impl Processor {
                 } else {
                     NowBrowserPromptCaps::empty()
                 };
+                let tab_caps = if client_chrome {
+                    NowBrowserTabCaps::CLIENT_CHROME | NowBrowserTabCaps::STATE
+                } else {
+                    NowBrowserTabCaps::STATE
+                };
                 let server = NowBrowserCapsetMsg::new(concat!("ironrdp-browser ", env!("CARGO_PKG_VERSION")))
-                    .with_prompt_caps(caps);
+                    .with_prompt_caps(caps)
+                    .with_tab_caps(tab_caps);
                 let reply = match client.negotiate(&server) {
                     Ok(reply) => reply,
                     Err(error) => {
@@ -276,13 +373,21 @@ impl Processor {
                             "Client speaks an incompatible browser channel version"
                         );
                         open.caps = NowBrowserPromptCaps::empty();
+                        open.tab_caps = NowBrowserTabCaps::empty();
                         return NowChannelCloseMsg::from_error(error)
                             .map(|close| vec![NowBrowserMessage::Close(close)])
                             .unwrap_or_default();
                     }
                 };
                 open.caps = reply.prompt_caps();
-                tracing::info!(client = %client.client_name, prompts = ?open.caps, "Client joined the browser channel");
+                open.tab_caps = reply.tab_caps();
+                open.tabs.clear();
+                tracing::info!(client = %client.client_name, prompts = ?open.caps, tabs = ?open.tab_caps, "Client joined the browser channel");
+                if open.tab_caps.contains(NowBrowserTabCaps::CLIENT_CHROME) {
+                    tracing::info!("Client draws the chrome");
+                } else if client.tab_caps().contains(NowBrowserTabCaps::CLIENT_CHROME) {
+                    tracing::info!("Server draws the chrome: --client-chrome=false");
+                }
                 vec![NowBrowserMessage::Capset(reply)]
             }
             NowBrowserMessage::PromptRsp(response) => {
@@ -293,8 +398,22 @@ impl Processor {
                 }
                 Vec::new()
             }
+            NowBrowserMessage::TabCommand(command) => {
+                // Without client chrome, find and fullscreen exit are the only commands that apply, and the browser
+                // offers neither.
+                if open.tab_caps.contains(NowBrowserTabCaps::CLIENT_CHROME) {
+                    tab_commands.push(command);
+                }
+                Vec::new()
+            }
+            NowBrowserMessage::Resync(_) => {
+                open.resync = true;
+                Vec::new()
+            }
             NowBrowserMessage::Close(_) => {
                 open.caps = NowBrowserPromptCaps::empty();
+                open.tab_caps = NowBrowserTabCaps::empty();
+                open.tabs.clear();
                 for (_, sent) in core::mem::take(&mut open.sent) {
                     outcomes.push((sent.id, Outcome::Returned));
                 }
@@ -306,6 +425,14 @@ impl Processor {
             }
         }
     }
+}
+
+/// What handling a client message may change beyond the open channel.
+struct Handling<'a> {
+    outcomes: &'a mut Vec<(u64, Outcome)>,
+    tab_commands: &'a mut Vec<NowBrowserTabCommandMsg>,
+    client_prompts: bool,
+    client_chrome: bool,
 }
 
 impl DvcProcessor for Processor {
@@ -323,6 +450,9 @@ impl DvcProcessor for Processor {
             channel_id,
             caps: NowBrowserPromptCaps::empty(),
             sent: BTreeMap::new(),
+            tab_caps: NowBrowserTabCaps::empty(),
+            tabs: BTreeMap::new(),
+            resync: false,
             buffer: Vec::new(),
         });
         self.channel.current.store(self.generation, Ordering::Release);
@@ -336,8 +466,10 @@ impl DvcProcessor for Processor {
             let mut shared = self.channel.lock();
             let Shared {
                 client_prompts,
+                client_chrome,
                 open,
                 outcomes,
+                tab_commands,
                 ..
             } = &mut *shared;
             let Some(open) = open
@@ -346,12 +478,18 @@ impl DvcProcessor for Processor {
             else {
                 return Ok(Vec::new());
             };
-            let before = outcomes.len();
+            let before = (outcomes.len(), tab_commands.len(), open.tab_caps, open.resync);
             open.buffer.extend_from_slice(payload);
             loop {
                 match take_message(&mut open.buffer) {
                     Ok(Some(message)) => {
-                        let replies_now = self.handle(open, outcomes, *client_prompts, message);
+                        let handling = Handling {
+                            outcomes: &mut *outcomes,
+                            tab_commands: &mut *tab_commands,
+                            client_prompts: *client_prompts,
+                            client_chrome: *client_chrome,
+                        };
+                        let replies_now = self.handle(open, handling, message);
                         replies.extend(replies_now);
                     }
                     Ok(None) => break,
@@ -360,6 +498,8 @@ impl DvcProcessor for Processor {
                         tracing::warn!(%error, "Malformed browser channel message");
                         open.buffer.clear();
                         open.caps = NowBrowserPromptCaps::empty();
+                        open.tab_caps = NowBrowserTabCaps::empty();
+                        open.tabs.clear();
                         for (_, sent) in core::mem::take(&mut open.sent) {
                             outcomes.push((sent.id, Outcome::Returned));
                         }
@@ -367,7 +507,8 @@ impl DvcProcessor for Processor {
                     }
                 }
             }
-            outcomes.len() != before
+            // The browser applies answers and commands, and switches chrome, at its next turn.
+            (outcomes.len(), tab_commands.len(), open.tab_caps, open.resync) != before
         };
         if answered {
             self.channel.pump.wake();
@@ -537,7 +678,18 @@ mod tests {
         Processor,
         tokio::sync::mpsc::UnboundedReceiver<ServerEvent>,
     ) {
-        let mut channel = PromptChannel::new(client_prompts, Arc::new(Pump::default()));
+        open_channel_with(client_prompts, true)
+    }
+
+    fn open_channel_with(
+        client_prompts: bool,
+        client_chrome: bool,
+    ) -> (
+        PromptChannel,
+        Processor,
+        tokio::sync::mpsc::UnboundedReceiver<ServerEvent>,
+    ) {
+        let mut channel = PromptChannel::new(client_prompts, client_chrome, Arc::new(Pump::default()));
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         channel.set_sender(sender);
         let generation = {
@@ -683,6 +835,161 @@ mod tests {
         assert_eq!(
             outcome(&denied, NowBrowserPromptKind::JS_CONFIRM),
             Outcome::Answered(Answer::Deny)
+        );
+    }
+
+    fn encoded(message: NowBrowserMessage) -> Vec<u8> {
+        now_core::encode_vec(&message).expect("encode")
+    }
+
+    fn chrome_capset() -> Vec<u8> {
+        let capset = NowBrowserCapsetMsg::new("Devolutions Browser")
+            .with_tab_caps(NowBrowserTabCaps::CLIENT_CHROME | NowBrowserTabCaps::STATE);
+        encoded(NowBrowserMessage::Capset(capset))
+    }
+
+    fn decode_reply(replies: &[DvcMessage]) -> NowBrowserCapsetMsg {
+        let [reply] = replies else { panic!("expected one reply") };
+        let mut bytes = vec![0; reply.size()];
+        reply.encode(&mut WriteCursor::new(&mut bytes)).expect("encode");
+        match take_message(&mut bytes).expect("decode").expect("whole") {
+            NowBrowserMessage::Capset(capset) => capset,
+            other => panic!("expected a capset, got {other:?}"),
+        }
+    }
+
+    /// The messages the server queued for the client, decoded.
+    fn written(events: &mut tokio::sync::mpsc::UnboundedReceiver<ServerEvent>) -> Vec<NowBrowserMessage> {
+        let mut messages = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            let ServerEvent::DynamicChannelWithCompletion { batch, .. } = event else {
+                continue;
+            };
+            for message in batch.into_messages() {
+                let bytes = message.encode_unframed_pdu().expect("encode");
+                // Skip the DVC data PDU header in front of the NOW-BROWSER message.
+                let start = bytes.len() - message_len(&bytes);
+                let mut body = bytes[start..].to_vec();
+                messages.push(take_message(&mut body).expect("decode").expect("whole"));
+            }
+        }
+        messages
+    }
+
+    /// The length of the NOW-BROWSER message that ends `bytes`, found by its size field.
+    fn message_len(bytes: &[u8]) -> usize {
+        (0..bytes.len())
+            .find(|&start| {
+                bytes.get(start..start + 4).is_some_and(|size| {
+                    let size = u32::from_le_bytes(size.try_into().expect("four bytes")) as usize;
+                    start + HEADER_SIZE + size == bytes.len()
+                })
+            })
+            .map(|start| bytes.len() - start)
+            .expect("a NOW-BROWSER message")
+    }
+
+    fn tab(id: u32, title: &str) -> NowBrowserTabStateMsg {
+        let mut tab = NowBrowserTabStateMsg::new(NowBrowserContext {
+            tab_id: id,
+            document_id: 0,
+        });
+        title.clone_into(&mut tab.title);
+        tab
+    }
+
+    // oracle: NOW-BROWSER Tab class: NOW_BROWSER_CAP_TAB_CLIENT_CHROME is granted only when both sides set it, and a
+    // client without it keeps the server's chrome
+    // mutant: client chrome granted despite --client-chrome=false, or kept after the channel closed
+    #[test]
+    fn the_client_draws_the_chrome_only_when_both_sides_agree() {
+        let (channel, mut processor, _events) = open_channel_with(true, true);
+        assert!(!channel.client_chrome(), "nothing before the capabilities");
+        let reply = decode_reply(&processor.process(7, &chrome_capset()).expect("process"));
+        assert_eq!(
+            reply.tab_caps(),
+            NowBrowserTabCaps::CLIENT_CHROME | NowBrowserTabCaps::STATE
+        );
+        assert!(channel.client_chrome());
+        processor.close(7);
+        assert!(!channel.client_chrome(), "a closed channel gives the chrome back");
+
+        let (channel, mut processor, _events) = open_channel_with(true, false);
+        let reply = decode_reply(&processor.process(7, &chrome_capset()).expect("process"));
+        assert_eq!(reply.tab_caps(), NowBrowserTabCaps::STATE);
+        assert!(!channel.client_chrome() && channel.follows_tabs());
+
+        // A client that asks for prompts only, as ironrdp-agent does, follows no tabs.
+        let (channel, mut processor, _events) = open_channel_with(true, true);
+        let reply = decode_reply(&processor.process(7, &client_capset()).expect("process"));
+        assert!(reply.tab_caps().is_empty());
+        assert!(!channel.client_chrome() && !channel.follows_tabs());
+    }
+
+    // oracle: NOW-BROWSER Tab class: without NOW_BROWSER_CAP_TAB_CLIENT_CHROME the server ignores tab commands other
+    // than find and fullscreen exit
+    // mutant: commands applied for a client that does not draw the chrome
+    #[test]
+    fn tab_commands_reach_the_browser_only_from_a_client_that_draws_the_chrome() {
+        let command = encoded(NowBrowserMessage::TabCommand(NowBrowserTabCommandMsg::new(
+            3,
+            now_browser_pdu::NowBrowserTabCommand::RELOAD,
+        )));
+
+        let (channel, mut processor, _events) = open_channel_with(true, false);
+        processor.process(7, &chrome_capset()).expect("capset");
+        processor.process(7, &command).expect("command");
+        assert!(channel.take_tab_commands().is_empty());
+
+        let (channel, mut processor, _events) = open_channel_with(true, true);
+        processor.process(7, &chrome_capset()).expect("capset");
+        processor.process(7, &command).expect("command");
+        let commands = channel.take_tab_commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].tab_id, 3);
+        assert_eq!(commands[0].command, now_browser_pdu::NowBrowserTabCommand::RELOAD);
+        assert!(channel.take_tab_commands().is_empty(), "a command is applied once");
+    }
+
+    // oracle: NOW_BROWSER_TAB_STATE_MSG: changedFields names the fields that changed since the last message for the
+    // tab, every field for a tab the client has not seen; NOW_BROWSER_TAB_CLOSED_MSG ends a tab
+    // mutant: every field resent each turn, a closed tab never reported, or a resync ignored
+    #[test]
+    fn tab_states_go_out_as_differences() {
+        let (channel, mut processor, mut events) = open_channel_with(true, true);
+        processor.process(7, &chrome_capset()).expect("capset");
+        let _ = written(&mut events);
+
+        channel.publish_tabs(&[tab(1, "One"), tab(2, "Two")]);
+        let sent = written(&mut events);
+        assert_eq!(sent.len(), 2);
+        for message in &sent {
+            let NowBrowserMessage::TabState(state) = message else {
+                panic!("expected tab states, got {message:?}");
+            };
+            assert_eq!(state.changed, NowBrowserTabChanged::all());
+        }
+
+        channel.publish_tabs(&[tab(1, "One"), tab(2, "Two")]);
+        assert!(written(&mut events).is_empty(), "nothing changed, nothing sent");
+
+        channel.publish_tabs(&[tab(1, "Uno")]);
+        let sent = written(&mut events);
+        assert!(
+            matches!(&sent[..], [NowBrowserMessage::TabClosed(closed), NowBrowserMessage::TabState(state)]
+                if closed.tab_id == 2 && state.changed == NowBrowserTabChanged::TITLE && state.title == "Uno"),
+            "{sent:?}"
+        );
+
+        processor
+            .process(7, &encoded(NowBrowserMessage::Resync(NowBrowserResyncMsg)))
+            .expect("resync");
+        channel.publish_tabs(&[tab(1, "Uno")]);
+        let sent = written(&mut events);
+        assert!(
+            matches!(&sent[..], [NowBrowserMessage::Resync(_), NowBrowserMessage::TabState(state)]
+                if state.changed == NowBrowserTabChanged::all()),
+            "{sent:?}"
         );
     }
 }

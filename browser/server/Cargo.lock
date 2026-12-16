@@ -2945,7 +2945,7 @@ dependencies = [
 [[package]]
 name = "now-browser-pdu"
 version = "0.1.0"
-source = "git+https://github.com/Devolutions/now-libraries?rev=9ce8dc5bb83d40ee9b2c0578cdcfb3ade5da1498#9ce8dc5bb83d40ee9b2c0578cdcfb3ade5da1498"
+source = "git+https://github.com/Devolutions/now-libraries?rev=88d136b2e8bde26fd7ae375fb905acd311036252#88d136b2e8bde26fd7ae375fb905acd311036252"
 dependencies = [
  "bitflags 2.13.2",
  "ironrdp-core 0.2.1",
@@ -2955,7 +2955,7 @@ dependencies = [
 [[package]]
 name = "now-proto-pdu"
 version = "0.5.0"
-source = "git+https://github.com/Devolutions/now-libraries?rev=9ce8dc5bb83d40ee9b2c0578cdcfb3ade5da1498#9ce8dc5bb83d40ee9b2c0578cdcfb3ade5da1498"
+source = "git+https://github.com/Devolutions/now-libraries?rev=88d136b2e8bde26fd7ae375fb905acd311036252#88d136b2e8bde26fd7ae375fb905acd311036252"
 dependencies = [
  "bitflags 2.13.2",
  "ironrdp-core 0.2.1",

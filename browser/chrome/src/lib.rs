@@ -11,7 +11,10 @@ mod toolbar;
 pub use address::{AddressField, AddressKey, Key, Modifiers};
 pub use rustolonia_core::offscreen::PixelRect;
 pub use style::{Hit, device_length, load_font};
-pub use toolbar::{BAR_HEIGHT, Page, SPINNER_STEPS, TAB_SLOTS, TAB_STRIP_HEIGHT, TabState, Toolbar, ToolbarCommand};
+pub use toolbar::{
+    BAR_HEIGHT, BLANK_PAGE, Page, SPINNER_STEPS, TAB_SLOTS, TAB_STRIP_HEIGHT, TabState, Toolbar, ToolbarCommand,
+    strip_title,
+};
 
 /// How long until a chrome surface changes on its own (a timer or an animation), so the next render picks it up;
 /// `None` when nothing is scheduled.

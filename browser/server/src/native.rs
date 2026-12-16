@@ -52,7 +52,8 @@ pub enum Event {
     Cursor(i32, CursorShape),
     Url(i32, String),
     Title(i32, String),
-    Loading(i32, bool),
+    /// A tab started or stopped loading, and whether it can go back and forward.
+    Loading(i32, bool, bool, bool),
     Error(i32, String),
     Open(String),
     Closed(i32),
@@ -445,8 +446,8 @@ wrap_display_handler! {
 wrap_load_handler! {
     struct LoadHandlerImpl { bridge: Bridge }
     impl LoadHandler {
-        fn on_loading_state_change(&self, _browser: Option<&mut Browser>, loading: i32, _back: i32, _forward: i32) {
-            self.bridge.emit(Event::Loading(self.bridge.tab, loading != 0));
+        fn on_loading_state_change(&self, _browser: Option<&mut Browser>, loading: i32, back: i32, forward: i32) {
+            self.bridge.emit(Event::Loading(self.bridge.tab, loading != 0, back != 0, forward != 0));
         }
         fn on_load_error(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>,
                          code: Errorcode, text: Option<&CefString>, _url: Option<&CefString>) {

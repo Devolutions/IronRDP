@@ -37,6 +37,20 @@ const MIN_TAB_WIDTH: f64 = 40.0;
 /// Below this width an inactive tab hides its close button, as the title needs the room.
 const CLOSE_BUTTON_MIN_TAB_WIDTH: f64 = 76.0;
 
+/// The page a new tab opens on before the user types an address.
+pub const BLANK_PAGE: &str = "about:blank";
+
+/// What a tab's strip entry calls it: its title, else its address while that says more than a blank page.
+pub fn strip_title<'a>(title: &'a str, url: &'a str) -> &'a str {
+    if !title.is_empty() {
+        title
+    } else if url == BLANK_PAGE {
+        ""
+    } else {
+        url
+    }
+}
+
 /// What a click on the toolbar asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarCommand {
