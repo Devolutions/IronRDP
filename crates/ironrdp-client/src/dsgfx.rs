@@ -88,22 +88,18 @@ impl core::error::Error for StreamTimeout {}
 
 /// The DsGfx channel of a DirectStream session, with the media channels of its streams.
 ///
-/// It reports the media channels the transport offers to [`DsGfxClient::media_channel_available`] each time the
-/// channel opens, and once more for each further stream that names an offered channel already in use, opens a media
-/// channel with a sink when the server starts the first stream on it, and closes it when the server stops or
-/// destroys the last running stream on it.
+/// It reports a media channel the transport offers to [`DsGfxClient::media_channel_available`] once for each stream
+/// the server announces on it, opens a media channel with a sink when the server starts the first stream on it, and
+/// closes it when the server stops or destroys the last running stream on it.
 pub struct DirectStreamGraphicsChannel {
     client: DsGfxClient,
     shared: Arc<Shared>,
-    /// Media channels the transport offers, reported to the client whenever the channel opens.
-    offered: Vec<String>,
 }
 
 impl fmt::Debug for DirectStreamGraphicsChannel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DirectStreamGraphicsChannel")
             .field("client", &self.client)
-            .field("offered", &self.offered)
             .finish_non_exhaustive()
     }
 }
@@ -115,13 +111,12 @@ impl DirectStreamGraphicsChannel {
         let handler = StreamPresenter {
             media,
             shared: Arc::clone(&shared),
-            offered: offered.clone(),
+            offered,
             open_channels: Vec::new(),
         };
         Self {
             client: DsGfxClient::new(Box::new(handler)),
             shared,
-            offered,
         }
     }
 
@@ -187,25 +182,35 @@ impl DirectStreamGraphicsChannel {
         if at <= now { Err(timeout) } else { Ok(()) }
     }
 
-    /// Takes the latest undisplayed picture of each running stream, fitted to its target rectangle and clipped to an
-    /// image of `image_width` by `image_height` pixels, as RGBA updates with exclusive right and bottom edges.
+    /// Takes the latest picture of each running stream that is not painted yet, fitted to its target rectangle and
+    /// clipped to an image of `image_width` by `image_height` pixels, as RGBA updates with exclusive right and bottom
+    /// edges.
+    ///
+    /// The latest picture is kept, so a stream that moves, an output the server resizes, or an image whose size
+    /// changed since the last call gets its picture painted again without waiting for another one.
     pub fn take_updates(&self, image_width: u16, image_height: u16) -> Vec<(ExclusiveRectangle, Vec<u8>)> {
         let mut state = self.shared.lock();
         let output = state.output;
+        let image_size = (image_width, image_height);
+        let image_resized = state.image_size.replace(image_size) != Some(image_size);
         state
             .streams
             .values_mut()
             .filter_map(|stream| {
+                let unpainted = core::mem::take(&mut stream.unpainted);
+                if !(unpainted || image_resized) {
+                    return None;
+                }
                 let target = stream.target?;
-                let frame = stream.frame.take()?;
-                render(target, output, &frame, image_width, image_height)
+                let frame = stream.frame.as_ref()?;
+                render(target, output, frame, image_width, image_height)
             })
             .collect()
     }
 
-    /// Reports the media channels that streams announced since the last call to the client.
-    fn report_reannounced_channels(&mut self) {
-        let names = core::mem::take(&mut self.shared.lock().reannounce);
+    /// Reports to the client the offered media channels that streams announced since the last call.
+    fn report_available_channels(&mut self) {
+        let names = core::mem::take(&mut self.shared.lock().available);
         for name in names {
             self.client.media_channel_available(name.as_bytes());
         }
@@ -220,23 +225,18 @@ impl DvcProcessor for DirectStreamGraphicsChannel {
     }
 
     fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
-        let messages = self.client.start(channel_id)?;
-        // Closing the channel makes the client forget the media channels it was told about.
-        for name in &self.offered {
-            self.client.media_channel_available(name.as_bytes());
-        }
-        Ok(messages)
+        self.client.start(channel_id)
     }
 
     fn process(&mut self, channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
         let messages = self.client.process(channel_id, payload)?;
-        self.report_reannounced_channels();
+        self.report_available_channels();
         Ok(messages)
     }
 
     fn close(&mut self, channel_id: u32) {
         self.client.close(channel_id);
-        self.shared.lock().reannounce.clear();
+        self.shared.lock().available.clear();
     }
 }
 
@@ -265,12 +265,17 @@ struct State {
     disconnect: Option<(StreamTimeout, Instant)>,
     /// The output size the server last set, in the coordinates of the target rectangles.
     output: Option<Size>,
+    /// The size of the image the session loop last asked updates for.
+    image_size: Option<(u16, u16)>,
     /// For each media channel, the stream each RTP source feeds.
     sources: HashMap<String, HashMap<u32, StreamId>>,
     /// Start order of the next stream that starts.
     next_start: u64,
-    /// Media channels to report available again, for streams that share them.
-    reannounce: Vec<String>,
+    /// Offered media channels to report available, one for each stream announced on them.
+    ///
+    /// The client marks one stream per report, and forgets a report once a stream start used it, so each new stream
+    /// needs its own report, whether or not another stream used the channel before.
+    available: Vec<String>,
 }
 
 impl State {
@@ -321,8 +326,10 @@ struct SharedStream {
     target: Option<TargetRect>,
     /// The stream's start order while it runs.
     running: Option<u64>,
-    /// The latest decoded picture, until the session loop paints it.
+    /// The latest decoded picture while the stream runs, kept to paint it again.
     frame: Option<VideoFrame>,
+    /// Whether the picture or where it goes changed since the session loop last painted it.
+    unpainted: bool,
     /// When the stream's initial timeout expires, until its first picture.
     deadline: Option<Instant>,
 }
@@ -349,6 +356,7 @@ impl StreamPresenter {
             };
             stream.running = None;
             stream.frame = None;
+            stream.unpainted = false;
             stream.deadline = None;
             let channel = stream.media_channel.clone();
             state.forget_sources_of(stream_id);
@@ -390,9 +398,8 @@ impl DsGfxHandler for StreamPresenter {
         let deadline = state
             .timeouts
             .map(|timeouts| Instant::now() + Duration::from_millis(u64::from(timeouts.initial_timeout_ms)));
-        let shared = state.streams.values().any(|known| known.media_channel == media_channel);
-        if shared && self.offered.contains(&media_channel) {
-            state.reannounce.push(media_channel.clone());
+        if self.offered.contains(&media_channel) {
+            state.available.push(media_channel.clone());
         }
         state.streams.insert(
             stream.stream_id,
@@ -401,6 +408,7 @@ impl DsGfxHandler for StreamPresenter {
                 target: None,
                 running: None,
                 frame: None,
+                unpainted: false,
                 deadline,
             },
         );
@@ -409,23 +417,23 @@ impl DsGfxHandler for StreamPresenter {
     fn present_stream(&mut self, stream_id: StreamId, media_channel_name: &[u8], target: TargetRect) {
         let media_channel = String::from_utf8_lossy(media_channel_name).into_owned();
         debug!(?stream_id, %media_channel, ?target, "Presenting a DirectStream stream");
-        self.shared
-            .lock()
-            .streams
-            .entry(stream_id)
-            .or_insert_with(|| SharedStream {
-                media_channel,
-                target: None,
-                running: None,
-                frame: None,
-                deadline: None,
-            })
-            .target = Some(target);
+        let mut state = self.shared.lock();
+        let stream = state.streams.entry(stream_id).or_insert_with(|| SharedStream {
+            media_channel,
+            target: None,
+            running: None,
+            frame: None,
+            unpainted: false,
+            deadline: None,
+        });
+        stream.target = Some(target);
+        stream.unpainted = true;
     }
 
     fn move_stream(&mut self, stream_id: StreamId, target: TargetRect) {
         if let Some(stream) = self.shared.lock().streams.get_mut(&stream_id) {
             stream.target = Some(target);
+            stream.unpainted = true;
         }
     }
 
@@ -488,7 +496,13 @@ impl DsGfxHandler for StreamPresenter {
 
     fn resize_output(&mut self, size: Size) {
         debug!(width = size.cx, height = size.cy, "DirectStream graphics output size");
-        self.shared.lock().output = Some(size);
+        let mut state = self.shared.lock();
+        if state.output != Some(size) {
+            for stream in state.streams.values_mut() {
+                stream.unpainted = true;
+            }
+        }
+        state.output = Some(size);
     }
 }
 
@@ -513,10 +527,11 @@ impl ChannelSink {
             let Some(stream) = state.streams.get_mut(&stream_id) else {
                 return;
             };
-            if stream.frame.is_some() {
+            if stream.unpainted && stream.frame.is_some() {
                 trace!(channel, "Replacing an unpainted DirectStream picture");
             }
             stream.frame = Some(frame);
+            stream.unpainted = true;
             stream.deadline = None;
         }
         self.shared.frame_ready.notify_one();

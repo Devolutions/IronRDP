@@ -735,3 +735,45 @@ fn reopened_channel_restarts_streams_on_the_offered_media_channel() {
     harness.process(&stream_start(STREAM, 0, 0, 2, 2));
     assert!(harness.media_open());
 }
+
+// oracle: mutant painting that consumes a stream's only picture, so a moved stream or a resized image stays unpainted
+// until another picture arrives
+#[test]
+fn moved_stream_and_resized_image_repaint_the_last_picture() {
+    let mut harness = Harness::on_desktop();
+    harness.show(STREAM, 10, 20, 2, 2);
+    let picture = gradient(2, 2);
+    assert!(harness.deliver(picture.clone()));
+    assert_eq!(harness.updates(), [(rect(10, 20, 12, 22), picture.data.clone())]);
+    assert!(
+        harness.updates().is_empty(),
+        "a painted picture is not painted again while nothing changed"
+    );
+
+    harness.process(&stream_start(STREAM, 30, 5, 2, 2));
+    assert_eq!(harness.updates(), [(rect(30, 5, 32, 7), picture.data)]);
+
+    // The output keeps its size, so it is stretched over an image twice as large.
+    let updates = harness.channel.take_updates(2 * IMAGE_WIDTH, 2 * IMAGE_HEIGHT);
+    assert_eq!(updates.len(), 1);
+    let (area, rgba) = &updates[0];
+    assert_eq!(*area, rect(60, 10, 64, 14));
+    assert_eq!(pixel_at(rgba, 4, 0, 0), [0, 0, 0x80, 0xFF]);
+    assert_eq!(pixel_at(rgba, 4, 3, 3), [1, 1, 0x80, 0xFF]);
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §DsGfx channel, Stream start and update rect, which opens the media channel at stream start once DirectStream reported it available, and crates/ironrdp-directstream/src/dsgfx/client.rs DsGfxClient::media_channel_available, which marks one stream per report
+#[test]
+fn stream_created_after_the_last_one_was_destroyed_opens_the_offered_media_channel() {
+    let mut harness = Harness::confirmed(2);
+    harness.process(&stream_create(STREAM));
+    harness.process(&stream_start(STREAM, 0, 0, 2, 2));
+    assert!(harness.media_open());
+    harness.process(&stream_destroy(STREAM));
+    assert!(!harness.media_open());
+
+    harness.process(&stream_create(OTHER_STREAM));
+    harness.process(&stream_start(OTHER_STREAM, 0, 0, 2, 2));
+
+    assert!(harness.media_open());
+}

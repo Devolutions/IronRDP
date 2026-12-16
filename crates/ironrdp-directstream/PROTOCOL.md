@@ -447,7 +447,7 @@ When no known stream names the channel, the client remembers the name for later 
 
 Whether Windows App skips a stream already marked available was not recovered.
 IronRDP marks the first stream on the channel not yet marked, or the first stream on it when all are, so an embedder that reports a shared channel once per stream makes every stream on it available.
-The IronRDP client does so for each stream create that names an offered channel another known stream already uses.
+The IronRDP client does so for each stream create that names an offered channel, including one created after every earlier stream on the channel was destroyed.
 
 ### Stream timeouts
 
