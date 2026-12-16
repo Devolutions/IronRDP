@@ -11,8 +11,8 @@
 //! (`ironrdp_rdpeudp_tokio::stream_tunnel`) are implemented, and `crate::avd_nano_side` (the `nano-side` feature) opens
 //! the tunnel when a session host appends its ICE description to the Initiate Multitransport Request (see
 //! `crates/ironrdp-rdpnano/PROTOCOL.md`).
-//! When the orchestration selects it anyway, the client repeats the orchestration with the default capabilities and
-//! continues over the gateway.
+//! When the orchestration selects it anyway, the client repeats the orchestration without the Nano capability and
+//! continues over the gateway, or fails when the server selects Nano again.
 
 use ironrdp_propertyset::PropertySet;
 use ironrdp_rdpnano::orchestration::{
@@ -52,10 +52,29 @@ impl NanoNegotiation {
         }
     }
 
-    /// Whether the orchestration must be repeated with the default capabilities.
+    /// Whether the orchestration must be repeated with [`fallback_config`].
     pub(crate) fn requires_fallback(self, response: &[u8]) -> bool {
         self.enabled && selected_transport(response) == Some(TransportType::NanoTransport)
     }
+}
+
+/// Protocol configuration of the repeated orchestration: `default` without the Nano capability, which the default
+/// configuration announces too.
+pub(crate) fn fallback_config(default: &str) -> String {
+    withdraw_nano_capability(default).unwrap_or_else(|| default.to_owned())
+}
+
+/// Removes the Nano capability from a protocol configuration, so that the server cannot select the Nano stack.
+///
+/// Returns `None` when the configuration has no `TransportCapabilities` object.
+#[doc(hidden)]
+pub fn withdraw_nano_capability(protocol_config: &str) -> Option<String> {
+    let mut config: Value = serde_json::from_str(protocol_config).ok()?;
+    config
+        .get_mut(TRANSPORT_CAPABILITIES_KEY)?
+        .as_object_mut()?
+        .remove(NANO_CAPABILITY_KEY);
+    serde_json::to_string(&config).ok()
 }
 
 /// Replaces the Nano capability of a protocol configuration with the object the Windows App client sends.

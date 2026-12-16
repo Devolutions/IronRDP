@@ -1,4 +1,6 @@
-use ironrdp_client::avd_nano::{advertise_nano_capability, parse_orchestration_transport, selected_transport};
+use ironrdp_client::avd_nano::{
+    advertise_nano_capability, parse_orchestration_transport, selected_transport, withdraw_nano_capability,
+};
 use ironrdp_rdpnano::orchestration::{NanoServerCapability, TransportType};
 use serde_json::{Value, json};
 
@@ -27,6 +29,21 @@ fn nano_capability_takes_the_client_shape_and_keeps_the_rest() {
 #[test]
 fn nano_capability_needs_transport_capabilities() {
     assert_eq!(advertise_nano_capability(r#"{"ProtocolConfigVersion":1}"#), None);
+}
+
+// oracle: mutant a repeated orchestration that still offers the Nano capability the server just selected
+#[test]
+fn withdrawing_nano_keeps_the_other_capabilities() {
+    let withdrawn: Value = serde_json::from_str(&withdraw_nano_capability(DEFAULT_CONFIG).unwrap()).unwrap();
+
+    assert_eq!(
+        withdrawn["TransportCapabilities"],
+        json!({ "RDPLegacy": { "SmilesVersion": "3" } })
+    );
+    assert_eq!(
+        withdrawn["SecurityCapabilities"],
+        json!({ "AuthOverConnectionControl": true })
+    );
 }
 
 fn response(protocol_config: &Value) -> Vec<u8> {

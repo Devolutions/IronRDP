@@ -1092,11 +1092,14 @@ async fn orchestrate_and_prepare(config: &Config, gw: &GatewayConfig) -> anyhow:
         .bytes()
         .await
         .context("read AVD orchestration response body")?;
-    // UNTESTED: no test serves an orchestration endpoint, so the repeated request is not exercised.
+    // UNTESTED: no test serves an orchestration endpoint, so the repeated request and the check of its response are
+    // not exercised; the configuration it sends is tested on `avd_nano::withdraw_nano_capability`.
     if status.is_success() && nano.requires_fallback(&body_bytes) {
         warn!("AVD orchestration selected the Nano transport stack; repeating it without the Nano capability");
         body_bytes = build_post(Some(&gw_token))
-            .body(orchestration_body(PROTOCOL_CONFIG_JSON)?)
+            .body(orchestration_body(&crate::avd_nano::fallback_config(
+                PROTOCOL_CONFIG_JSON,
+            ))?)
             .send()
             .await
             .context("send fallback AVD orchestration request")?
@@ -1105,6 +1108,11 @@ async fn orchestrate_and_prepare(config: &Config, gw: &GatewayConfig) -> anyhow:
             .bytes()
             .await
             .context("read fallback AVD orchestration response body")?;
+        ensure!(
+            crate::avd_nano::selected_transport(&body_bytes)
+                != Some(ironrdp_rdpnano::orchestration::TransportType::NanoTransport),
+            "AVD orchestration selected the Nano transport stack again, without the client offering it"
+        );
     }
     ensure!(
         status.is_success(),
