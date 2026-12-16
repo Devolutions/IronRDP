@@ -5,6 +5,8 @@ pub mod bridge;
 pub mod ice;
 pub mod side_transport;
 
+mod driver;
+
 use core::net::SocketAddr;
 use std::collections::VecDeque;
 use std::io;
@@ -24,7 +26,8 @@ const MAX_DATAGRAM_SIZE: usize = 65_535;
 /// Events that arrive while another one is awaited are kept for [`NanoUdpTransport::next_event`].
 pub struct NanoUdpTransport {
     socket: UdpSocket,
-    /// INVARIANT: set once the first datagram is sent or received, never changed afterwards.
+    /// INVARIANT: set once the first datagram is sent, or once a received handshake connects a server; never changed
+    /// afterwards.
     peer: Option<SocketAddr>,
     connection: NanoConnection,
     epoch: Instant,
@@ -206,9 +209,12 @@ impl NanoUdpTransport {
                 }
                 let datagram = self.buffer.get(..length).unwrap_or_default();
                 match self.connection.handle_datagram(now, datagram) {
-                    Ok(()) => {
+                    // RTCP and packets before the handshake are accepted and ignored, so only a handshake that connected
+                    // the server names its peer.
+                    Ok(()) if self.connection.is_connected() => {
                         self.peer.get_or_insert(from);
                     }
+                    Ok(()) => {}
                     Err(NanoError::Closed) => {}
                     Err(error) => debug!(%error, "Dropping invalid Nano datagram"),
                 }

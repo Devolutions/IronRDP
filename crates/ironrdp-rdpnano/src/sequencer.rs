@@ -157,7 +157,8 @@ pub struct SequencerReceiver<T> {
     highest: Option<u64>,
     delivered: BTreeSet<u64>,
     waiting: BTreeMap<u64, Vec<(u64, T)>>,
-    waiting_count: usize,
+    /// Sequence numbers of the packets in `waiting`.
+    waiting_sequences: BTreeSet<u64>,
     history: u64,
     max_waiting: usize,
 }
@@ -165,7 +166,7 @@ pub struct SequencerReceiver<T> {
 /// Error of [`SequencerReceiver::receive`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReorderError {
-    /// The packet was already delivered.
+    /// The packet was already delivered, or already waits for its dependency.
     Duplicate,
     /// Too many packets wait for their dependency.
     Overflow,
@@ -178,7 +179,7 @@ impl<T> SequencerReceiver<T> {
             highest: None,
             delivered: BTreeSet::new(),
             waiting: BTreeMap::new(),
-            waiting_count: 0,
+            waiting_sequences: BTreeSet::new(),
             history: history.max(1),
             max_waiting,
         }
@@ -205,18 +206,18 @@ impl<T> SequencerReceiver<T> {
         header: &SequencerHeader,
         payload: T,
     ) -> Result<Vec<(u64, T)>, ReorderError> {
-        if self.is_delivered(sequence) {
+        if self.is_delivered(sequence) || self.waiting_sequences.contains(&sequence) {
             return Err(ReorderError::Duplicate);
         }
         if header.has_dependency() && !self.is_delivered(header.dependency) {
-            if self.waiting_count >= self.max_waiting {
+            if self.max_waiting <= self.waiting_sequences.len() {
                 return Err(ReorderError::Overflow);
             }
             self.waiting
                 .entry(header.dependency)
                 .or_default()
                 .push((sequence, payload));
-            self.waiting_count += 1;
+            self.waiting_sequences.insert(sequence);
             return Ok(Vec::new());
         }
 
@@ -225,7 +226,9 @@ impl<T> SequencerReceiver<T> {
         while let Some((sequence, payload)) = queue.pop_front() {
             self.mark_delivered(sequence);
             if let Some(dependents) = self.waiting.remove(&sequence) {
-                self.waiting_count -= dependents.len();
+                for (dependent, _) in &dependents {
+                    self.waiting_sequences.remove(dependent);
+                }
                 queue.extend(dependents);
             }
             ready.push((sequence, payload));
@@ -235,7 +238,7 @@ impl<T> SequencerReceiver<T> {
 
     /// Number of packets waiting for their dependency.
     pub fn waiting(&self) -> usize {
-        self.waiting_count
+        self.waiting_sequences.len()
     }
 
     fn floor(&self) -> Option<u64> {

@@ -120,6 +120,16 @@ fn rollover_counter_follows_the_sequence_wrap() {
     }
 }
 
+// oracle: mutant a counter-mode context with a zero-length tag, whose unprotect accepts forged packets
+#[test]
+fn counter_mode_needs_an_authentication_tag() {
+    let master = rfc3711_master();
+    assert_eq!(
+        SrtpContext::new(&master, KeystreamMode::CounterMode, 0).unwrap_err(),
+        SrtpError::MissingAuthTag
+    );
+}
+
 // oracle: reference Windows App 2.0.1747.0 client as recorded in crates/ironrdp-rdpnano/PROTOCOL.md §SRTP
 #[test]
 fn salt_size_must_match_the_mode() {

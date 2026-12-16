@@ -114,3 +114,30 @@ async fn udp_loopback_closes_with_the_fin_handshake() {
         }
     );
 }
+
+// oracle: mutant a server that takes the source of a stray RTCP packet as its peer and ignores the real client
+#[tokio::test]
+async fn udp_accept_ignores_a_stray_packet_before_the_handshake() {
+    let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server_socket.local_addr().unwrap();
+    let stray = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    let server = tokio::spawn(NanoUdpTransport::accept(server_socket, config(Role::Server)));
+    // An RTCP receiver report (version 2, packet type 201) from another address arrives first.
+    stray
+        .send_to(&[0x80, 201, 0x00, 0x01, 0, 0, 0, 0], server_addr)
+        .await
+        .unwrap();
+
+    let client = timeout(
+        TEST_TIMEOUT,
+        NanoUdpTransport::connect(client_socket, server_addr, config(Role::Client)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let server = timeout(TEST_TIMEOUT, server).await.unwrap().unwrap().unwrap();
+
+    assert_eq!(server.peer_addr(), Some(client.local_addr().unwrap()));
+}

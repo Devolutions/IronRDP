@@ -85,6 +85,93 @@ async fn bridge_without_dtls_carries_a_stream_both_ways() {
     .expect("test timed out");
 }
 
+// oracle: mutant a server that keeps its configured connection ID and ignores the close packet of a client with another
+#[tokio::test]
+async fn server_closes_on_the_close_packet_of_a_client_with_another_connection_id() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        // The server is configured with connection ID 0 and learns `CONNECTION_ID` from the client.
+        let (client, server) = bridge_pair(BridgeDtls::Disabled, BridgeDtls::Disabled).await;
+        let client = client.expect("client bridge");
+        let mut server = server.await.unwrap().expect("server bridge");
+
+        drop(client);
+        let mut buffer = [0; 1];
+        // Well before the keepalive timeout, which would close the server too.
+        let read = tokio::time::timeout(Duration::from_secs(3), server.read(&mut buffer))
+            .await
+            .expect("the client's close packet closes the server stream")
+            .unwrap();
+        assert_eq!(read, 0);
+    })
+    .await
+    .expect("test timed out");
+}
+
+// oracle: mutant a cancelled open that leaves its driver running on the socket
+#[tokio::test]
+async fn cancelled_bridge_open_releases_its_socket() {
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client_addr = client_socket.local_addr().unwrap();
+
+    let opening = tokio::time::timeout(
+        Duration::from_millis(100),
+        connect_bridge(
+            UdpPeer::connected(client_socket, silent.local_addr().unwrap()),
+            BridgeOptions::new(CONNECTION_ID, BridgeDtls::Disabled),
+        ),
+    )
+    .await;
+    assert!(opening.is_err());
+
+    // The driver owned the socket: once it stops, the port can be bound again.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while UdpSocket::bind(client_addr).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the driver of the cancelled open stops");
+}
+
+// oracle: mutant a driver that waits for the local reader before serving the socket and the local writer
+#[tokio::test]
+async fn bridge_keeps_sending_while_its_reader_is_idle() {
+    // Above the 256 KiB stream buffer, so that the reader holds up the driver, but below what the driver holds before it
+    // stops reading the peer.
+    const BULK: usize = 384 * 1024;
+
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let (client, server) = bridge_pair(BridgeDtls::Disabled, BridgeDtls::Disabled).await;
+        let mut client = client.expect("client bridge");
+        let server = server.await.unwrap().expect("server bridge");
+        let (mut server_reader, mut server_writer) = tokio::io::split(server);
+
+        // The client does not read yet.
+        let bulk: Vec<u8> = (0..BULK)
+            .map(|index| u8::try_from(index % 251).expect("below 251"))
+            .collect();
+        // The server's driver and stream buffer take it all.
+        server_writer.write_all(&bulk).await.unwrap();
+        // Lets the bulk reach the client and fill its stream buffer first.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        client.write_all(b"ping").await.unwrap();
+        let mut request = [0; 4];
+        tokio::time::timeout(Duration::from_secs(5), server_reader.read_exact(&mut request))
+            .await
+            .expect("the client's bytes go out while its reader is idle")
+            .unwrap();
+        assert_eq!(&request, b"ping");
+
+        let mut received = vec![0; BULK];
+        client.read_exact(&mut received).await.unwrap();
+        assert!(received == bulk);
+    })
+    .await
+    .expect("test timed out");
+}
+
 // oracle: property round-trip (the same, through DTLS pinned to the server certificate)
 #[tokio::test]
 async fn bridge_with_dtls_pinned_to_the_server_certificate_carries_a_stream() {

@@ -13,13 +13,14 @@ use std::sync::Arc;
 use ironrdp_rdpnano::side_connection::{
     SideCloseReason, SideTransportConfig, SideTransportConnection, SideTransportEvent,
 };
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf, WriteHalf};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant};
 use tracing::debug;
 
 use crate::bridge::BridgeDatagrams;
+use crate::driver::{AbortOnDrop, PendingOutput};
 
 /// Largest link packet read at once.
 const MAX_LINK_PACKET: usize = 65_536;
@@ -29,6 +30,10 @@ const STREAM_BUFFER: usize = 256 * 1024;
 
 /// Largest amount of stream bytes read from the local side at once.
 const LOCAL_READ: usize = 16 * 1024;
+
+/// Bytes the driver holds in either direction before it stops taking more: written bytes waiting for room in the send
+/// window, and received bytes waiting for the local reader; IronRDP's choice.
+const MAX_HELD: usize = 256 * 1024;
 
 /// How long the driver of a dropped stream may keep sending what is left and the FIN; IronRDP's choice.
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
@@ -131,42 +136,35 @@ async fn open<L: BridgeDatagrams>(
         epoch,
         opened: Some(opened_tx),
     };
-    let task = tokio::spawn(async move {
+    // Aborted on every way out but success, including this future being dropped.
+    let task = AbortOnDrop::new(tokio::spawn(async move {
         if let Err(error) = driver.run(local).await {
             debug!(%error, "Side transport stopped");
         }
-    });
+    }));
 
     match tokio::time::timeout(open_timeout, opened_rx).await {
         Ok(Ok(Ok(mtu))) => Ok(SideTransportStream {
             stream,
             mtu,
-            driver: Some(task),
+            driver: Some(task.into_inner()),
         }),
-        Ok(Ok(Err(error))) => {
-            task.abort();
-            Err(error)
-        }
-        Ok(Err(_)) => {
-            task.abort();
-            Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "side transport stopped while opening",
-            ))
-        }
-        Err(_) => {
-            task.abort();
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "side transport did not open in time",
-            ))
-        }
+        Ok(Ok(Err(error))) => Err(error),
+        Ok(Err(_)) => Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "side transport stopped while opening",
+        )),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "side transport did not open in time",
+        )),
     }
 }
 
 enum Wake {
     Link(usize),
     Local(usize),
+    Delivered(io::Result<usize>),
     Timer,
 }
 
@@ -182,15 +180,17 @@ impl<L: BridgeDatagrams> Driver<L> {
         u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    async fn run(mut self, mut local: DuplexStream) -> io::Result<()> {
+    async fn run(mut self, local: DuplexStream) -> io::Result<()> {
         let mut packet = vec![0; MAX_LINK_PACKET];
         let mut chunk = vec![0; LOCAL_READ];
         let mut local_open = true;
+        let (mut local_reader, mut local_writer) = tokio::io::split(local);
+        let mut received = PendingOutput::default();
         let result = loop {
             if let Err(error) = self.flush().await {
                 break Err(error);
             }
-            match self.handle_events(&mut local).await {
+            match self.handle_events(&mut received, &mut local_writer).await {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
                 Err(error) => break Err(error),
@@ -205,11 +205,15 @@ impl<L: BridgeDatagrams> Driver<L> {
                 .connection
                 .poll_timeout()
                 .map(|at| self.epoch + Duration::from_millis(at));
-            let read_local = local_open && self.connection.is_open();
+            // Each side waits while the other holds too much: a full send window pauses the local writer, and a
+            // local reader that falls behind pauses the link.
+            let read_local = local_open && self.connection.is_open() && self.connection.queued_bytes() < MAX_HELD;
+            let read_link = received.len() < MAX_HELD;
             let link = Arc::clone(&self.link);
             let wake = tokio::select! {
-                received = link.recv(&mut packet) => received.map(Wake::Link),
-                read = local.read(&mut chunk), if read_local => read.map(Wake::Local),
+                read = link.recv(&mut packet), if read_link => read.map(Wake::Link),
+                read = local_reader.read(&mut chunk), if read_local => read.map(Wake::Local),
+                written = local_writer.write(received.front()), if !received.is_empty() => Ok(Wake::Delivered(written)),
                 () = sleep_until_opt(deadline) => Ok(Wake::Timer),
             };
             let now = self.now_ms();
@@ -223,6 +227,7 @@ impl<L: BridgeDatagrams> Driver<L> {
                     Ok(())
                 }
                 Ok(Wake::Local(length)) => self.connection.write(&chunk[..length]).map_err(io::Error::other),
+                Ok(Wake::Delivered(written)) => received.delivered(written),
                 Ok(Wake::Timer) => self.connection.handle_timeout(now).map_err(io::Error::other),
                 Err(error) => Err(error),
             };
@@ -239,9 +244,13 @@ impl<L: BridgeDatagrams> Driver<L> {
     }
 
     /// Returns whether the transport closed.
-    async fn handle_events(&mut self, local: &mut DuplexStream) -> io::Result<bool> {
+    async fn handle_events(
+        &mut self,
+        received: &mut PendingOutput,
+        local: &mut WriteHalf<DuplexStream>,
+    ) -> io::Result<bool> {
         while let Some(data) = self.connection.read() {
-            local.write_all(&data).await?;
+            received.push(data);
         }
         while let Some(event) = self.connection.poll_event() {
             match event {
@@ -255,6 +264,7 @@ impl<L: BridgeDatagrams> Driver<L> {
                     if let Some(opened) = self.opened.take() {
                         let _ = opened.send(Err(close_error(reason)));
                     }
+                    received.write_all_to(local).await?;
                     local.shutdown().await?;
                     return Ok(true);
                 }

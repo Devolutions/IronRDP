@@ -286,6 +286,11 @@ impl SideTransportConnection {
         self.rate.is_idle()
     }
 
+    /// Bytes written and waiting for room in the send window, framing included.
+    pub fn queued_bytes(&self) -> usize {
+        self.rate.queued_bytes()
+    }
+
     /// Sends the client's SYN; a server waits for it.
     pub fn start(&mut self, now_ms: u64) -> Result<(), SideTransportError> {
         if self.state != State::Idle {

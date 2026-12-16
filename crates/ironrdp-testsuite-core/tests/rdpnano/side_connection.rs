@@ -390,3 +390,69 @@ async fn dropped_side_transport_stream_sends_its_fin() {
         .unwrap();
     assert_eq!(read, 0);
 }
+
+// oracle: mutant a cancelled open that leaves its driver running and sending SYNs
+#[tokio::test]
+async fn cancelled_side_transport_open_stops_its_driver() {
+    let (client_link, server_link) = memory_link_pair();
+
+    // The server never answers; the open is cancelled long before its own timeout.
+    let opening = timeout(
+        Duration::from_millis(100),
+        connect_side_transport(client_link, client_config(), TEST_TIMEOUT),
+    )
+    .await;
+    assert!(opening.is_err());
+
+    // The driver owned the client's end of the link: once it stops, the server's end sees the link close.
+    let mut from_client = server_link.rx.into_inner();
+    timeout(Duration::from_secs(2), async {
+        while from_client.recv().await.is_some() {}
+    })
+    .await
+    .expect("the driver of the cancelled open stops");
+}
+
+// oracle: mutant a driver that waits for the local reader before serving the link and the local writer
+#[tokio::test]
+async fn side_transport_keeps_sending_while_its_reader_is_idle() {
+    // Above the 256 KiB stream buffer, so that the reader holds up the driver, but below what the driver holds before it
+    // stops reading the peer.
+    const BULK: usize = 384 * 1024;
+
+    let (client_link, server_link) = memory_link_pair();
+    let server = tokio::spawn(accept_side_transport(server_link, server_config(), TEST_TIMEOUT));
+    let mut client = timeout(
+        TEST_TIMEOUT,
+        connect_side_transport(client_link, client_config(), TEST_TIMEOUT),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let server = server.await.unwrap().unwrap();
+    let (mut server_reader, mut server_writer) = tokio::io::split(server);
+
+    // The client does not read yet.
+    let bulk: Vec<u8> = (0..BULK)
+        .map(|index| u8::try_from(index % 251).expect("below 251"))
+        .collect();
+    // The server's driver and stream buffer take it all.
+    server_writer.write_all(&bulk).await.unwrap();
+    // Lets the bulk reach the client and fill its stream buffer first.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    client.write_all(b"ping").await.unwrap();
+    let mut request = [0; 4];
+    timeout(TEST_TIMEOUT, server_reader.read_exact(&mut request))
+        .await
+        .expect("the client's bytes go out while its reader is idle")
+        .unwrap();
+    assert_eq!(&request, b"ping");
+
+    let mut received = vec![0; BULK];
+    timeout(TEST_TIMEOUT, client.read_exact(&mut received))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(received == bulk);
+}

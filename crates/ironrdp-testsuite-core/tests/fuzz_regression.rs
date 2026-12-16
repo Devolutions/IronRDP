@@ -203,3 +203,32 @@ fn rdpear_ndr_oracle_accepts_all_four_surfaces_and_bounded_mutations() {
         }
     }
 }
+
+// oracle: mutant a Nano round-trip oracle that re-decodes the bare encoding, without the bytes the wire carries around it
+#[test]
+fn rdpnano_oracle_accepts_structures_the_wire_frames() {
+    use ironrdp_fuzzing::oracles::rdpnano_pdu_round_trip;
+    use ironrdp_rdpnano::conctrl::PDU_TYPE_CHANNEL_TRANSFER_REQUEST;
+    use ironrdp_rdpnano::fec::{HEADER_SIZE, SYMBOL_SIZE};
+    use ironrdp_rdpnano::signaling::{PDU_TYPE_ICE_INFO, SIGNALING_VERSION};
+
+    // Selector 3: a channel transfer request without lists, padded to the 16 bytes a client requires.
+    let mut transfer = vec![3];
+    transfer.extend_from_slice(&PDU_TYPE_CHANNEL_TRANSFER_REQUEST.to_le_bytes());
+    transfer.extend_from_slice(&[0, 0, 1, 0, 0, 0]);
+    transfer.resize(1 + 16, 0);
+    rdpnano_pdu_round_trip(&transfer);
+
+    // Selector 9: an FEC symbol header (last symbol size 1, one source symbol) and its symbol.
+    let mut symbol = vec![9, 1, 0, 0, 0, 1, 0, 0, 0];
+    symbol.resize(1 + HEADER_SIZE + SYMBOL_SIZE, 0xA5);
+    rdpnano_pdu_round_trip(&symbol);
+
+    // Selector 18: an ICE info PDU without a message, which the decoder refuses.
+    let mut ice_info = vec![18];
+    ice_info.extend_from_slice(&PDU_TYPE_ICE_INFO.to_le_bytes());
+    ice_info.extend_from_slice(&[0, 0, 1, 0, 0, 0]);
+    ice_info.extend_from_slice(&SIGNALING_VERSION.to_le_bytes());
+    ice_info.extend_from_slice(&[0, 0, 0xFF]);
+    rdpnano_pdu_round_trip(&ice_info);
+}

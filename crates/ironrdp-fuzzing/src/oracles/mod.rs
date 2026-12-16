@@ -2274,17 +2274,26 @@ pub fn remdesk_decode(data: &[u8]) {
 /// Decodes hostile bytes as each Nano transport wire structure, and re-decodes what the encoder writes back.
 ///
 /// A structure the decoder accepts must encode again into bytes it accepts and that read back the same.
+/// The encoder writes the structure alone; where the decoder also checks the bytes around it, they are added back as
+/// the wire carries them before the second decode.
 pub fn rdpnano_pdu_round_trip(data: &[u8]) {
     use ironrdp_rdpnano::{
         bridge, conctrl, fec, fin, handshake, keepalive, mux, prober, rate_init, rtp, sequencer, signaling, smiles,
         stream_header, urcp,
     };
 
+    /// A channel transfer request shorter than this is refused by the client, so a host pads a short one.
+    const CHANNEL_TRANSFER_REQUEST_MIN_SIZE: usize = 16;
+
     macro_rules! round_trip {
-        ($payload:expr, $ty:ty) => {{
+        ($payload:expr, $ty:ty) => {
+            round_trip!($payload, $ty, |_: &mut Vec<u8>| {})
+        };
+        ($payload:expr, $ty:ty, $frame:expr) => {{
             if let Ok(pdu) = ironrdp_core::decode::<$ty>($payload) {
-                let encoded = ironrdp_core::encode_vec(&pdu)
+                let mut encoded = ironrdp_core::encode_vec(&pdu)
                     .unwrap_or_else(|e| panic!("{}: decoded value failed to encode: {e}", stringify!($ty)));
+                ($frame)(&mut encoded);
                 let again = ironrdp_core::decode::<$ty>(&encoded)
                     .unwrap_or_else(|e| panic!("{}: encoded bytes failed to decode: {e}", stringify!($ty)));
                 assert_eq!(pdu, again, "{}: round trip changed the value", stringify!($ty));
@@ -2300,13 +2309,18 @@ pub fn rdpnano_pdu_round_trip(data: &[u8]) {
         0 => round_trip!(payload, bridge::SharedPortClose),
         1 => round_trip!(payload, conctrl::CapsAdvertisePdu),
         2 => round_trip!(payload, conctrl::CapsConfirmPdu),
-        3 => round_trip!(payload, conctrl::ChannelTransferRequestPdu),
+        3 => round_trip!(payload, conctrl::ChannelTransferRequestPdu, |encoded: &mut Vec<u8>| {
+            encoded.resize(encoded.len().max(CHANNEL_TRANSFER_REQUEST_MIN_SIZE), 0);
+        }),
         4 => round_trip!(payload, conctrl::ChannelTransferResponsePdu),
         5 => round_trip!(payload, conctrl::ConnectionControlCaps),
         6 => round_trip!(payload, conctrl::MultitransportInitiate),
         7 => round_trip!(payload, conctrl::MultitransportInitiatePdu),
         8 => round_trip!(payload, conctrl::MultitransportResponsePdu),
-        9 => round_trip!(payload, fec::FecSymbolHeader),
+        // The header is followed by its symbol, which the decoder requires but does not keep.
+        9 => round_trip!(payload, fec::FecSymbolHeader, |encoded: &mut Vec<u8>| {
+            encoded.resize(fec::HEADER_SIZE + fec::SYMBOL_SIZE, 0);
+        }),
         10 => round_trip!(payload, fin::FinPdu),
         11 => round_trip!(payload, handshake::ConnectionHandshakePdu),
         12 => round_trip!(payload, keepalive::KeepAlivePdu),

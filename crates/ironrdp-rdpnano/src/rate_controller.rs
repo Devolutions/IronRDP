@@ -240,6 +240,11 @@ impl RateController {
         self.queue.is_empty() && self.retransmit.is_empty() && self.in_flight.is_empty()
     }
 
+    /// Payload bytes queued and not yet sent.
+    pub fn queued_bytes(&self) -> usize {
+        self.queue.iter().map(|outgoing| outgoing.payload.len()).sum()
+    }
+
     /// Number of reliable packets sent and not yet acknowledged.
     pub fn in_flight(&self) -> usize {
         self.in_flight.len()

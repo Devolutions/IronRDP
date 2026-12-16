@@ -329,6 +329,22 @@ impl BridgeConnection {
         self.rate.is_idle()
     }
 
+    /// Bytes written and waiting for room in the send window, framing included.
+    pub fn queued_bytes(&self) -> usize {
+        self.rate.queued_bytes()
+    }
+
+    /// Connection ID the bridge recognizes and writes in its close packet.
+    pub fn connection_id(&self) -> u16 {
+        self.config.connection_id
+    }
+
+    /// Takes the connection ID of the client's first datagram, which a server learns from the datagram rather than from
+    /// the bridge's TCP connection.
+    pub fn adopt_connection_id(&mut self, connection_id: u16) {
+        self.config.connection_id = connection_id;
+    }
+
     /// Opens the client side by sending its first probe; a server waits for the client.
     pub fn start(&mut self, now_ms: u64) {
         if self.state == State::Probing(ProbeState::ClientIdle) {

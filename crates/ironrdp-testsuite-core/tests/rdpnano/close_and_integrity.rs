@@ -106,6 +106,24 @@ fn receiver_holds_guaranteed_packets_until_their_dependency_arrives() {
     assert_eq!(receiver.receive(second.0, &second.1, 'b'), Err(ReorderError::Duplicate));
 }
 
+// oracle: mutant a duplicate of a packet that waits for its dependency is held a second time and delivered twice
+#[test]
+fn receiver_refuses_a_duplicate_of_a_waiting_packet() {
+    let mut sender = SequencerSender::new();
+    let first = sender.next(DeliveryMode::Guaranteed);
+    let second = sender.next(DeliveryMode::Guaranteed);
+    let mut receiver = SequencerReceiver::new(1024, 16);
+
+    assert!(receiver.receive(second.0, &second.1, 'b').unwrap().is_empty());
+    assert_eq!(receiver.receive(second.0, &second.1, 'b'), Err(ReorderError::Duplicate));
+    assert_eq!(receiver.waiting(), 1);
+
+    let ready = receiver.receive(first.0, &first.1, 'a').unwrap();
+
+    assert_eq!(ready, [(0, 'a'), (1, 'b')]);
+    assert_eq!(receiver.waiting(), 0);
+}
+
 // oracle: mutant a best-effort packet sent without a dependency on the last fence
 #[test]
 fn best_effort_packets_wait_only_for_the_last_fence() {

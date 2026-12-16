@@ -73,6 +73,8 @@ impl fmt::Debug for SrtpMasterKeys {
 pub enum SrtpError {
     /// The master salt does not have the size the keystream mode needs.
     InvalidSaltSize,
+    /// Counter mode was asked for without an authentication tag, which would leave packets unauthenticated.
+    MissingAuthTag,
     /// The packet is too short to hold an RTP header, or the authentication tag.
     PacketTooShort,
     /// The authentication tag does not match.
@@ -85,6 +87,7 @@ impl fmt::Display for SrtpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self {
             Self::InvalidSaltSize => "master salt size does not match the keystream mode",
+            Self::MissingAuthTag => "counter mode needs an authentication tag",
             Self::PacketTooShort => "packet too short",
             Self::AuthenticationFailed => "packet signature mismatch",
             Self::Replayed => "duplicate packet detected",
@@ -199,9 +202,16 @@ impl fmt::Debug for SrtpContext {
 impl SrtpContext {
     /// Creates a context; `auth_tag_len` is the HMAC-SHA1 tag size in counter mode (10 for `HMAC_SHA1_80`) and is
     /// ignored in GCM mode, whose 16-byte tag authenticates the packet.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the salt does not fit the mode, or when counter mode gets a zero `auth_tag_len`.
     pub fn new(master: &SrtpMasterKeys, mode: KeystreamMode, auth_tag_len: usize) -> Result<Self, SrtpError> {
         if master.salt.len() != mode.salt_size() {
             return Err(SrtpError::InvalidSaltSize);
+        }
+        if mode == KeystreamMode::CounterMode && auth_tag_len == 0 {
+            return Err(SrtpError::MissingAuthTag);
         }
         Ok(Self {
             mode,
