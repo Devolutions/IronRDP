@@ -3,17 +3,22 @@
 //! By default the window opens a profile on this machine: it joins the server already using the profile, or starts
 //! one over a named pipe only this user can open. `--connect` reaches a server elsewhere instead.
 
+mod chrome;
+#[cfg(windows)]
+mod clip;
 #[cfg(windows)]
 mod devices;
 mod keymap;
 mod launch;
+mod now;
 mod session;
 mod ui;
 
 use std::path::PathBuf;
 
 use anyhow::Context as _;
-use clap::Parser;
+use clap::builder::BoolishValueParser;
+use clap::{ArgAction, Parser};
 
 #[derive(Parser)]
 #[command(about = "Devolutions Browser: a browser window for pages that run in an IronRDP browser server")]
@@ -52,6 +57,11 @@ struct Args {
     /// The PEM certificate the --connect server presents (its `server.pem`), pinned instead of trusted.
     #[arg(long, value_name = "FILE", requires = "connect")]
     certificate: Option<PathBuf>,
+    /// Draw the tabs and toolbar in this window when the server agrees over the NOW-BROWSER channel, leaving the
+    /// remote desktop to the page. On by default; `--client-chrome=false` leaves them to the server, as any RDP client
+    /// without the channel sees them.
+    #[arg(long, env = "DEVOLUTIONS_BROWSER_CLIENT_CHROME", value_parser = BoolishValueParser::new(), default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set)]
+    client_chrome: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -90,11 +100,14 @@ fn main() -> anyhow::Result<()> {
         }
     };
 
-    let share_location = !args.allow_location.is_empty();
+    let options = ui::Options {
+        share_location: !args.allow_location.is_empty(),
+        client_chrome: args.client_chrome,
+    };
     let icon = window_icon(&layout.root);
     rustolonia::App::load_from_env()?
         .with_application_name("Devolutions Browser")?
-        .run(move |scope| ui::build(scope, &title, icon.as_deref(), share_location, connect))?;
+        .run(move |scope| ui::build(scope, &title, icon.as_deref(), options, connect))?;
     Ok(())
 }
 

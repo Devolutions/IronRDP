@@ -48,6 +48,8 @@ pub struct Devices {
     pub keyboard_layout: Option<u32>,
     /// Share the device's location with the session.
     pub location: bool,
+    /// The NOW-BROWSER channel, and where what the server says on it goes; `None` leaves the chrome to the server.
+    pub chrome: Option<(crate::now::Link, crate::now::Deliver)>,
 }
 
 pub struct Pointer {
@@ -116,6 +118,10 @@ pub fn start(
         } else {
             builder.with_webauthn_parent_hwnd(devices.window)
         }
+    };
+    let builder = match devices.chrome {
+        Some((link, deliver)) => builder.with_dvc(move |_| Some(link.processor(Arc::clone(&deliver)))),
+        None => builder,
     };
     let builder = match devices.keyboard_layout {
         Some(layout) => builder.with_keyboard_layout(layout),

@@ -18,12 +18,18 @@ resolver = "2"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
+# The tabs and toolbar, drawn as the browser server draws them for clients without the NOW-BROWSER channel.
+devolutions-browser-chrome = { path = "../chrome" }
 dirs = "6"
 getrandom = "0.3"
 ironrdp-client = { path = "../../crates/ironrdp-client", features = ["rustls", "sound", "clipboard"] }
 ironrdp-connector = { path = "../../crates/ironrdp-connector" }
+ironrdp-core = { path = "../../crates/ironrdp-core" }
+ironrdp-dvc = { path = "../../crates/ironrdp-dvc" }
 ironrdp-input = { path = "../../crates/ironrdp-input" }
 ironrdp-pdu = { path = "../../crates/ironrdp-pdu" }
+ironrdp-svc = { path = "../../crates/ironrdp-svc" }
+now-browser-pdu = { git = "https://github.com/Devolutions/now-libraries", rev = "88d136b2e8bde26fd7ae375fb905acd311036252", features = ["std"] }
 pem = "3"
 rustolonia = "12.2.4"
 serde_json = "1"
@@ -45,6 +51,9 @@ ironrdp-rdpdr-native = { path = "../../crates/ironrdp-rdpdr-native" }
 windows = { version = "0.62", features = [
     "Devices_Geolocation",
     "Foundation",
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
