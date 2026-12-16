@@ -10,7 +10,7 @@ use ironrdp_core::{
 
 use super::{
     BLOB_LENGTH_SIZE, BLOB_TYPE_SIZE, BlobHeader, BlobType, LicenseEncryptionData, LicenseHeader, MAC_SIZE,
-    PreambleType, ServerLicenseError, UTF8_NULL_TERMINATOR_SIZE, Withheld,
+    PreambleType, ServerLicenseError, Withheld,
 };
 use crate::crypto::rc4::Rc4;
 use crate::utils;
@@ -123,7 +123,9 @@ impl Encode for LicenseInformation {
 
         dst.write_u32(self.version);
 
-        dst.write_u32(cast_length!("scopeLen", self.scope.len() + UTF8_NULL_TERMINATOR_SIZE, in: dst)?);
+        dst.write_u32(
+            cast_length!("scopeLen", utils::encoded_str_len(&self.scope, CharacterSet::Ansi, true), in: dst)?,
+        );
         utils::write_string_to_cursor(dst, &self.scope, CharacterSet::Ansi, true)?;
 
         dst.write_u32(cast_length!(
@@ -148,8 +150,7 @@ impl Encode for LicenseInformation {
 
     fn size(&self) -> usize {
         Self::FIXED_PART_SIZE
-            + self.scope.len()
-            + UTF8_NULL_TERMINATOR_SIZE
+            + utils::encoded_str_len(&self.scope, CharacterSet::Ansi, true)
             + utils::encoded_str_len(&self.company_name, CharacterSet::Unicode, true)
             + utils::encoded_str_len(&self.product_id, CharacterSet::Unicode, true)
             + self.license_info.len()
