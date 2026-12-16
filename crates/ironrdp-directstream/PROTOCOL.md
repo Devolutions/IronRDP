@@ -293,7 +293,7 @@ IronRDP sends the 12.1 and 12.2 sets with this local context only once DirectStr
 
 - The transport reports a media channel the peer offers with `channel_available`; the first report of a name is when the DsGfx client must be told, through `DsGfxClient::media_channel_available` (see [DsGfx channel](#dsgfx-channel)).
 - When `DsGfxHandler::start_stream` asks for the stream, the embedder opens the channel with a `MediaFrameSink`.
-- The transport hands each decoded frame to `deliver`, which routes it to the sink of that channel, or to `deliver_from` with the RTP synchronization source the frame came from, so a sink can tell the sources of a shared channel apart.
+- The transport hands each decoded frame to `deliver`, which routes it to the sink of that channel, or to `deliver_from` with the RTP synchronization source the frame came from; the IronRDP client's sink, like Windows App's, does not tell sources apart.
 
 ## DsGfx channel
 
@@ -525,8 +525,11 @@ Its renderer's `ResizeOutput` sets the desktop size, so the IronRDP client treat
 The client crops a decoded picture to its stream size when the picture only pads that size to whole 16-pixel macroblocks, and otherwise scales the picture to the stream size with nearest-neighbour sampling.
 It converts NV12 pictures with the BT.601 limited-range matrix, the H.264 default without colour description.
 
-When several streams share a media channel, the client tells them apart by RTP synchronization source ([RFC 3550] section 3): a new source goes to the earliest started stream on the channel that has none, or replaces the source of the only stream running on it.
-How DirectStream itself associates a stream with its video was not recovered.
+The client gives a stream its video as [How a stream gets its video](#how-a-stream-gets-its-video) records: the first stream it starts on a media channel opens the channel with a sink of its own, every picture of the channel goes to that stream while it runs, a stop only hides the pictures, and the stream's destroy closes the channel.
+Another stream on the channel does not start while the channel is open.
+`DsGfxHandler::start_stream` reports no failure, so unlike Windows App such a stream start still resizes the output without multi-monitor support, and a virtual desktop update still starts the streams after it.
+The client decodes each RTP synchronization source ([RFC 3550] section 3) of the channel with a decoder of its own, so pictures of several sources do not corrupt each other, and shows the latest picture of any of them.
+It keeps the channel available after closing it, so a stream created later can open it again; Windows App can only once the library reports the label's descriptor again.
 
 [RFC 3550]: https://www.rfc-editor.org/rfc/rfc3550#section-3
 
