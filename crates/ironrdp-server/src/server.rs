@@ -1744,6 +1744,10 @@ impl Drop for WindowingOrders {
     }
 }
 
+/// An event an embedder sends to a running [`RdpServer`] through [`RdpServer::event_sender`] or an [`RdpServerHandle`].
+///
+/// This enum is `#[non_exhaustive]`: A release can add a variant without it being a breaking change, so a `match` on it
+/// outside this crate needs a wildcard arm, which also covers a variant added later.
 #[non_exhaustive]
 pub enum ServerEvent {
     /// Disconnect the active client, or stop serving when no client is connected.
