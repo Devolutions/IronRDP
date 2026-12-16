@@ -3522,6 +3522,30 @@ pub(crate) type UpgradedFramed = ironrdp_tokio::TokioFramed<Box<dyn AsyncReadWri
 // mstsc's input handler reads this threshold from the `EventsAtOnce` property, whose default is 10.
 const INPUT_BATCH_EVENT_LIMIT: usize = 10;
 
+/// Decoding another ready graphics PDU can take longer than a display refresh.
+/// Give queued input a few chances to catch up after a slow decode.
+/// Periodically re-enable both readers even under continuous input.
+#[derive(Default)]
+struct InputPriority {
+    /// INVARIANT: at most eight consecutive turns may gate both reads.
+    deferred_turns: u8,
+}
+
+impl InputPriority {
+    // Catch up after a stall without waiting for more input or a reserved slot.
+    // Control work can also win a turn, so count decisions instead of events.
+    const LIMIT: u8 = 8;
+
+    fn defer_read(&mut self, input: &mpsc::Receiver<RdpInputEvent>) -> bool {
+        if self.deferred_turns == Self::LIMIT || input.is_empty() {
+            self.deferred_turns = 0;
+            return false;
+        }
+        self.deferred_turns += 1;
+        true
+    }
+}
+
 struct FastPathInputBatcher {
     interval: Duration,
     last_send: tokio::time::Instant,
@@ -5356,6 +5380,7 @@ async fn active_session(
     let mut last_input = now;
     let mut last_mouse_pos = (desktop_size.width / 2, desktop_size.height / 2);
     let mut input_batcher = FastPathInputBatcher::new(input_send_interval, now);
+    let mut input_priority = InputPriority::default();
     let mut fake_events_interval =
         fake_events_interval.map(|interval| tokio::time::interval(core::cmp::max(interval, Duration::from_secs(1))));
     let mut resize_queue = ResizeQueue::default();
@@ -5444,6 +5469,12 @@ async fn active_session(
                     "reliable UDP tunnel closed"
                 )));
             }
+            // UNTESTED: close signals, timers and audio stay eligible on a deferred turn.
+            // Blocking them delays shutdown and protocol work.
+            // Check each against pending input as the test does for clipboard channel loss.
+            // Writes can also be canceled directly.
+            // An idle select has already checked its guards when new input arrives.
+            let defer_read = !graceful_shutdown_sent && input_priority.defer_read(input_event_receiver);
             tokio::select! {
                 _ = close_receiver.changed() => {
                     break 'outer GracefulDisconnectReason::UserInitiated;
@@ -5458,7 +5489,7 @@ async fn active_session(
                     };
                     ActiveSessionIteration::outputs(outputs)
                 }
-                frame = reader.read_pdu() => {
+                frame = reader.read_pdu(), if !defer_read => {
                     let (action, payload) = match frame {
                         Ok(frame) => frame,
                         Err(error)
@@ -5554,7 +5585,7 @@ async fn active_session(
                     {
                         core::future::pending::<Option<Vec<u8>>>().await
                     }
-                } => {
+                }, if !defer_read => {
                     match udp_payload {
                     None => {
                         if active_stage.reliable_udp_dvc_tunnel_in_use() {
@@ -7177,6 +7208,51 @@ fn process_clipboard_message(
         Some(svc_messages) => route.encode(active_stage, svc_messages),
         None => Ok(None),
     }
+}
+
+/// Run the active loop on already-connected in-memory transports.
+#[cfg(all(feature = "__test", feature = "udp"))]
+#[doc(hidden)]
+pub async fn __test_active_session(
+    connection: ConnectionResult,
+    tcp: tokio::io::DuplexStream,
+    udp: ironrdp_rdpeudp_tokio::UdpTransport,
+    mut input: mpsc::Receiver<RdpInputEvent>,
+    mut channel: mpsc::UnboundedReceiver<RdpInputEvent>,
+    mut close: watch::Receiver<bool>,
+) -> SessionResult<bool> {
+    let (output, _events) = crate::output_channel::output_channel(8);
+    let (_graceful, mut graceful) = watch::channel(false);
+    let tunnel = UdpTunnel {
+        transport: Some(udp),
+        ..Default::default()
+    };
+    Box::pin(active_session(
+        UpgradedFramed::new(Box::new(tcp)),
+        connection,
+        tunnel,
+        None,
+        &output,
+        false,
+        &mut input,
+        &mut channel,
+        &mut close,
+        &mut graceful,
+        Some(Duration::from_millis(5)),
+        None,
+        &mut None,
+        &mut 0,
+        &SessionStatus::default(),
+        #[cfg(feature = "telemetry")]
+        Instant::now(),
+    ))
+    .await
+    .map(|exit| {
+        matches!(
+            exit,
+            RdpControlFlow::TerminatedGracefully(GracefulDisconnectReason::UserInitiated)
+        )
+    })
 }
 
 #[cfg(feature = "__test")]
