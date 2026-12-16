@@ -160,11 +160,11 @@ jobs:
           key: ${{ runner.os }}-bin-${{ github.job }}-${{ hashFiles('xtask/src/bin_version.rs') }}
 
       - name: All tests
-        if: matrix.os == 'linux' || github.ref == 'refs/heads/master'
+        if: github.ref == 'refs/heads/master'
         run: cargo xtask check tests -v
 
       - name: Base tests
-        if: matrix.os == 'macos' && github.ref != 'refs/heads/master'
+        if: matrix.os != 'windows' && github.ref != 'refs/heads/master'
         run: cargo xtask check tests --group base -v
 
       - name: Build ActiveX host harness
@@ -213,6 +213,9 @@ jobs:
           - os: windows
             runner: windows-latest
             group: testsuite-variants
+          - os: linux
+            runner: ubuntu-latest
+            group: feature-variants
           - os: macos
             runner: macos-latest
             group: feature-variants
