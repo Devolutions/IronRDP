@@ -22,7 +22,9 @@ The session adds a drive after `invokeExtension` has returned, so this report is
 <a id="removal"></a>
 ## Removing a drive
 
-`removeDrive` withdraws only a drive the page added: for any other device ID, a printer's included, it sends nothing to the host.
+`removeDrive` withdraws only a drive the page announced, with `drives` at connect or `addDrive` during the session: for any other device ID, a printer's included, it sends nothing to the host.
 A removed drive's device ID cannot be added again until its removal has gone to the host; once it has, the ID is free.
 Until then the channel still holds the removed drive under that ID, so a drive added under it would be cancelled with the old one or served under the old name.
 A drive the page removed is not announced again when the host restarts the channel, even if its removal had not gone to the host yet.
+A removed drive's open files and unfinished directory listings end with it, so a drive added again under its device ID starts with none.
+Otherwise the host could read the old drive's listings, or act on its handles, through the new drive, which may be another folder.

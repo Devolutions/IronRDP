@@ -2769,7 +2769,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_released_drives_handles_and_listings_do_not_outlive_it() {
-        // oracle: mutant a released drive's handle or unfinished listing served again once its device ID is added back.
+        // oracle: intent crates/ironrdp-web/INTENT.md §removal
         let (mut backend, mut rx) = backend();
         create_at(&mut backend, &mut rx, (1, 5), "\\docs", FILE_OPENED);
         let query = |completion_id, initial_query| {
