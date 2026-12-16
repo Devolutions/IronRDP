@@ -1224,12 +1224,17 @@ impl Acceptor {
                 parts.netbios_domain().map(str::to_owned),
             ),
         };
+        self.store_delegated_credentials(Credentials {
+            username,
+            password: identity.password.expose_secret().to_owned(),
+            domain,
+        });
+    }
+
+    /// Stores CredSSP-delegated credentials as not yet handled, so the credentials handler still runs for them.
+    fn store_delegated_credentials(&mut self, credentials: Credentials) {
         self.received_credentials = Some(ReceivedCredentials {
-            credentials: Credentials {
-                username,
-                password: identity.password.expose_secret().to_owned(),
-                domain,
-            },
+            credentials,
             origin: CredentialOrigin::CredSspDelegated,
         });
         self.credentials_handled = false;
@@ -1245,6 +1250,30 @@ impl Acceptor {
             .expect("transition to next state");
         debug_assert!(!self.should_perform_credssp());
         assert_eq!(res, Written::Nothing);
+    }
+
+    /// Like [`Self::mark_credssp_as_done`], for a CredSSP exchange the embedder ran itself: `credentials` name the
+    /// user it authenticated and become [`Self::received_credentials`], with origin
+    /// [`CredentialOrigin::CredSspDelegated`].
+    ///
+    /// The [2.2.1.11] Client Info PDU of a HYBRID or HYBRID_EX connection leaves them in place, so
+    /// [`ConnectionSetupHandler::handle_credentials`](crate::ConnectionSetupHandler::handle_credentials) receives this
+    /// user after that PDU.
+    /// On an auto-reconnect attempt the acceptor skips the handler, as it does for every origin, and the user stays in
+    /// [`Self::received_credentials`] for the server's cookie check.
+    ///
+    /// [`AcceptorResult::credentials`] holds Client Info credentials only, so it stays `None` for this user. An
+    /// embedder that drives the acceptor without a handler reads [`Self::received_credentials`] before it takes the
+    /// result.
+    ///
+    /// # Panics
+    ///
+    /// Panics if state is not [AcceptorState::Credssp].
+    ///
+    /// [2.2.1.11]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/772d618e-b7d6-4cd0-b735-fa08af558f9d
+    pub fn mark_credssp_as_done_with_credentials(&mut self, credentials: Credentials) {
+        self.mark_credssp_as_done();
+        self.store_delegated_credentials(credentials);
     }
 
     pub fn get_result(&mut self) -> Option<AcceptorResult> {

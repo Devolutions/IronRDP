@@ -3197,6 +3197,71 @@ fn credssp_accepts_the_right_password_by_hand(#[case] wrapping: Wrapping, #[case
     ));
 }
 
+/// An embedder that runs CredSSP itself hands the acceptor the user it authenticated. That user reaches the setup
+/// handler as delegated CredSSP credentials, and the Client Info PDU, which carries other credentials, does not
+/// replace it.
+// oracle: mutant dropping the given credentials, or tagging them with the ClientInfo origin
+#[rstest::rstest]
+#[tokio::test]
+async fn credssp_run_by_the_embedder_hands_its_user_to_the_handler(
+    #[values(SecurityProtocol::HYBRID, SecurityProtocol::HYBRID_EX)] protocol: SecurityProtocol,
+) {
+    let mut acceptor = negotiated_acceptor_expecting(protocol, None);
+    let user = Credentials {
+        username: "alice".to_owned(),
+        password: String::new(),
+        domain: Some("CORP".to_owned()),
+    };
+    acceptor.mark_credssp_as_done_with_credentials(user.clone());
+    // Stop the handshake once the credentials are handled, at the capability exchange.
+    let mut handler = SetupHandler {
+        reject_capabilities: true,
+        ..SetupHandler::default()
+    };
+    let framed = Framed::<HandshakeStream>::new(HandshakeStream {
+        incoming: post_credssp_messages(None),
+        ..HandshakeStream::default()
+    });
+
+    let error = accept_finalize_with(framed, &mut acceptor, &mut handler)
+        .await
+        .err()
+        .expect("the handler stops the handshake at the capability exchange");
+
+    assert!(error.to_string().contains("test capability rejection"), "{error}");
+    assert_eq!(handler.received.len(), 1);
+    let received = &handler.received[0];
+    assert_eq!(received.origin, ironrdp_acceptor::CredentialOrigin::CredSspDelegated);
+    assert_eq!(received.credentials, user);
+}
+
+/// The user an embedder-run CredSSP authenticated stays out of `AcceptorResult::credentials`, which holds Client Info
+/// credentials only, so the result never carries a delegated password.
+// oracle: mutant handing delegated CredSSP credentials out in the acceptor result
+#[rstest::rstest]
+fn delegated_user_stays_out_of_the_acceptor_result(
+    #[values(SecurityProtocol::HYBRID, SecurityProtocol::HYBRID_EX)] protocol: SecurityProtocol,
+) {
+    let mut acceptor = negotiated_acceptor_expecting(protocol, None);
+    acceptor.mark_credssp_as_done_with_credentials(Credentials {
+        username: "alice".to_owned(),
+        password: "secret".to_owned(),
+        domain: Some("CORP".to_owned()),
+    });
+    for message in post_credssp_messages(None) {
+        while acceptor.next_pdu_hint().is_none() {
+            acceptor.step(&[], None, &mut WriteBuf::new()).unwrap();
+        }
+        acceptor.step(&message, None, &mut WriteBuf::new()).unwrap();
+    }
+    acceptor.step(&[], None, &mut WriteBuf::new()).unwrap(); // LicensingExchange
+    acceptor.step(&[], None, &mut WriteBuf::new()).unwrap(); // MultitransportBootstrapping
+
+    let result = result_after_activation(&mut acceptor, 1002, 1003);
+
+    assert_eq!(result.credentials, None);
+}
+
 /// The server Demand Active carries `RDP` as its source descriptor, as the FreeRDP
 /// server does; some clients (Jump Desktop) refuse an empty one.
 #[test]
