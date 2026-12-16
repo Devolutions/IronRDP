@@ -120,27 +120,69 @@ impl MediaFoundationBackend {
 
 impl DecoderBackend for MediaFoundationBackend {
     fn supports(&self, format: &TrackFormat) -> bool {
+        self.supports_all(core::slice::from_ref(format))
+            .first()
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Checks the formats not checked before on one thread, which starts Media Foundation once for all of them.
+    fn supports_all(&self, formats: &[TrackFormat]) -> Vec<bool> {
         let mut checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, supported)) = checked.iter().find(|(known, _)| known == format) {
-            return *supported;
+        let known = formats
+            .iter()
+            .map(|format| {
+                checked
+                    .iter()
+                    .find(|(known, _)| known == format)
+                    .map(|(_, supported)| *supported)
+            })
+            .collect::<Vec<_>>();
+        let probes = formats
+            .iter()
+            .zip(&known)
+            .filter(|(_, known)| known.is_none())
+            .map(|(format, _)| format.clone())
+            .collect::<Vec<_>>();
+        if probes.is_empty() {
+            return known.into_iter().map(|known| known.unwrap_or(false)).collect();
         }
-        let probe = format.clone();
-        let supported = on_media_foundation_thread(move || MfDecoder::open(&probe).is_some()).unwrap_or(false);
-        debug!(?format, supported, "Checked a Media Foundation decoder");
-        // UNTESTED: the cache bounds; no test observes how often a format is checked.
-        let config_len = match format {
-            TrackFormat::DirectShow(media_type) => media_type.format.len(),
-            TrackFormat::Video(VideoFormat { extra_data, .. }) | TrackFormat::Audio(AudioFormat { extra_data, .. }) => {
-                extra_data.len()
-            }
-        };
-        if config_len <= MAX_CHECKED_FORMAT_SIZE {
-            if checked.len() == MAX_CHECKED_FORMATS {
-                checked.pop_front();
-            }
-            checked.push_back((format.clone(), supported));
-        }
-        supported
+        let results = on_media_foundation_thread(move || {
+            probes
+                .into_iter()
+                .map(|probe| {
+                    let supported = MfDecoder::open(&probe).is_some();
+                    (probe, supported)
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+        let mut results = results.into_iter();
+        known
+            .into_iter()
+            .map(|known| {
+                if let Some(supported) = known {
+                    return supported;
+                }
+                let Some((format, supported)) = results.next() else {
+                    return false;
+                };
+                debug!(?format, supported, "Checked a Media Foundation decoder");
+                // UNTESTED: the cache bounds; no test observes how often a format is checked.
+                let config_len = match &format {
+                    TrackFormat::DirectShow(media_type) => media_type.format.len(),
+                    TrackFormat::Video(VideoFormat { extra_data, .. })
+                    | TrackFormat::Audio(AudioFormat { extra_data, .. }) => extra_data.len(),
+                };
+                if config_len <= MAX_CHECKED_FORMAT_SIZE {
+                    if checked.len() == MAX_CHECKED_FORMATS {
+                        checked.pop_front();
+                    }
+                    checked.push_back((format, supported));
+                }
+                supported
+            })
+            .collect()
     }
 
     fn create(&self, format: &TrackFormat) -> Option<Box<dyn Decoder>> {

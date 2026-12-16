@@ -213,6 +213,13 @@ pub trait DecoderBackend: Send + Sync {
     /// Returns whether a decoder for `format` can be created.
     fn supports(&self, format: &TrackFormat) -> bool;
 
+    /// Returns whether a decoder can be created for each of `formats`, in order.
+    ///
+    /// A backend whose checks share costly setup checks them all at once.
+    fn supports_all(&self, formats: &[TrackFormat]) -> Vec<bool> {
+        formats.iter().map(|format| self.supports(format)).collect()
+    }
+
     /// Creates a decoder for `format`, on the thread that will use it.
     fn create(&self, format: &TrackFormat) -> Option<Box<dyn Decoder>>;
 }
@@ -308,10 +315,32 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
 
     /// Returns whether a stream of `format` can be played.
     pub fn supports(&self, format: &TrackFormat) -> bool {
+        self.decide(format).unwrap_or_else(|| self.backend.supports(format))
+    }
+
+    /// Returns whether a stream of each of `formats` can be played, in order, checking them with the backend at once.
+    pub fn supports_all(&self, formats: &[TrackFormat]) -> Vec<bool> {
+        let decided = formats.iter().map(|format| self.decide(format)).collect::<Vec<_>>();
+        let undecided = formats
+            .iter()
+            .zip(&decided)
+            .filter(|(_, decided)| decided.is_none())
+            .map(|(format, _)| format.clone())
+            .collect::<Vec<_>>();
+        let mut checked = self.backend.supports_all(&undecided).into_iter();
+        decided
+            .into_iter()
+            .map(|decided| decided.unwrap_or_else(|| checked.next().unwrap_or(false)))
+            .collect()
+    }
+
+    /// Returns whether a stream of `format` can be played when the engine decides it without the backend: a format
+    /// of no known kind, audio without an output, or PCM the engine plays itself.
+    fn decide(&self, format: &TrackFormat) -> Option<bool> {
         match format.kind() {
-            None => false,
-            Some(TrackKind::Audio) if self.audio_output.is_none() => false,
-            Some(_) => format.builtin_pcm().is_some() || self.backend.supports(format),
+            None => Some(false),
+            Some(TrackKind::Audio) if self.audio_output.is_none() => Some(false),
+            Some(_) => format.builtin_pcm().map(|_| true),
         }
     }
 

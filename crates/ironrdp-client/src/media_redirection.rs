@@ -204,7 +204,7 @@ mod mmr {
             true => engine.with_audio(NativeAudioOutput::factory()),
             _ => engine,
         };
-        let (handler, player) = mmr_handler(engine, ("IronRDP", env!("CARGO_PKG_VERSION")));
+        let (handler, player) = mmr_handler(engine, ("IronRDP".to_owned(), env!("CARGO_PKG_VERSION").to_owned()));
         drdynvc.with_dynamic_channel_factory(ironrdp_mmr::CHANNEL_NAME, move || MmrChannel {
             client: MmrClient::new(Box::new(handler.clone())),
             player: player.clone(),

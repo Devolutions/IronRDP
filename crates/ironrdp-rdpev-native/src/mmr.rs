@@ -74,14 +74,15 @@ pub struct MmrPoll {
 ///
 /// `client` names the client application and its version in the capabilities.
 /// Audio codecs are advertised only when the engine has an audio output.
-pub fn mmr_handler(engine: MediaEngine<RendererId>, client: (&str, &str)) -> (MmrMediaHandler, MmrPlayer) {
+pub fn mmr_handler(engine: MediaEngine<RendererId>, client: (String, String)) -> (MmrMediaHandler, MmrPlayer) {
     let state = Arc::new(Mutex::new(State {
         engine,
-        app: (client.0.to_owned(), client.1.to_owned()),
+        app: client,
         renderers: BTreeMap::new(),
         layer_groups: BTreeMap::new(),
         mappings: BTreeMap::new(),
         unscoped_mappings: BTreeMap::new(),
+        codecs: None,
     }));
     (
         MmrMediaHandler {
@@ -153,6 +154,9 @@ struct State {
     ///
     /// It places the renderers of every source with that handle that have no mapping of their own.
     unscoped_mappings: BTreeMap<i32, i64>,
+    /// The audio and video codecs the engine plays, found at the first `SINK_INIT` and kept for later openings of the
+    /// channel, since checking them can start a decoder for each.
+    codecs: Option<(Vec<MmrAudioCodec>, Vec<MmrVideoCodec>)>,
 }
 
 impl State {
@@ -383,36 +387,52 @@ pub fn webrtc_unsupported_answer(request: &WebRtcControl) -> Option<WebRtcContro
 impl MmrHandler for MmrMediaHandler {
     fn sink_init(&mut self, host_version: Option<i64>, params: Option<&SinkInitParams>) -> Capabilities {
         debug!(?host_version, ?params, "Multimedia redirection started");
-        let state = lock(&self.state);
-        let audio_codecs = (1..=17)
-            .map(MmrAudioCodec)
-            .filter(|codec| {
-                let config = AudioDecoderConfig {
-                    codec: Some(*codec),
-                    sample_format: Some(2),
-                    samples_per_second: Some(44_100),
-                    channel_layout: Some(3),
-                    // AAC-LC, 44.1 kHz, stereo.
-                    extra_data: (*codec == MmrAudioCodec::AAC).then(|| vec![0x12, 0x10]),
-                    ..Default::default()
-                };
-                audio_format(&config).is_some_and(|format| state.engine.supports(&format))
-            })
-            .collect::<Vec<_>>();
-        let video_codecs = (1..=10)
-            .map(MmrVideoCodec)
-            .filter(|codec| {
-                let config = VideoDecoderConfig {
-                    codec: Some(*codec),
-                    coded_size: Some(Size {
-                        width: Some(1280),
-                        height: Some(720),
-                    }),
-                    ..Default::default()
-                };
-                video_format(&config).is_some_and(|format| state.engine.supports(&format))
-            })
-            .collect::<Vec<_>>();
+        let mut state = lock(&self.state);
+        let (audio_codecs, video_codecs) = match &state.codecs {
+            Some(codecs) => codecs.clone(),
+            None => {
+                let audio = (1..=17).map(MmrAudioCodec).filter_map(|codec| {
+                    let config = AudioDecoderConfig {
+                        codec: Some(codec),
+                        sample_format: Some(2),
+                        samples_per_second: Some(44_100),
+                        channel_layout: Some(3),
+                        // AAC-LC, 44.1 kHz, stereo.
+                        extra_data: (codec == MmrAudioCodec::AAC).then(|| vec![0x12, 0x10]),
+                        ..Default::default()
+                    };
+                    Some((codec, audio_format(&config)?))
+                });
+                let video = (1..=10).map(MmrVideoCodec).filter_map(|codec| {
+                    let config = VideoDecoderConfig {
+                        codec: Some(codec),
+                        coded_size: Some(Size {
+                            width: Some(1280),
+                            height: Some(720),
+                        }),
+                        ..Default::default()
+                    };
+                    Some((codec, video_format(&config)?))
+                });
+                let (audio_codecs, audio_formats): (Vec<_>, Vec<_>) = audio.unzip();
+                let (video_codecs, video_formats): (Vec<_>, Vec<_>) = video.unzip();
+                // One check for all the formats, so that a backend can share its setup between them.
+                let formats = [audio_formats, video_formats].concat();
+                let mut supported = state.engine.supports_all(&formats).into_iter();
+                let audio_codecs = audio_codecs
+                    .into_iter()
+                    .zip(supported.by_ref())
+                    .filter_map(|(codec, supported)| supported.then_some(codec))
+                    .collect::<Vec<_>>();
+                let video_codecs = video_codecs
+                    .into_iter()
+                    .zip(supported)
+                    .filter_map(|(codec, supported)| supported.then_some(codec))
+                    .collect::<Vec<_>>();
+                state.codecs = Some((audio_codecs.clone(), video_codecs.clone()));
+                (audio_codecs, video_codecs)
+            }
+        };
         debug!(?audio_codecs, ?video_codecs, "Multimedia redirection codecs");
         Capabilities {
             audio_codecs,
@@ -507,12 +527,15 @@ impl MmrHandler for MmrMediaHandler {
             let Some(format) = format else {
                 continue;
             };
-            let Some(format) = format else {
-                warn!(?renderer, ?kind, "Unsupported media codec");
-                return false;
+            let added = match format {
+                Some(format) => engine.add_stream(renderer, stream_id(kind), format),
+                None => false,
             };
-            if !engine.add_stream(renderer, stream_id(kind), format) {
+            if !added {
+                // The server learns that the renderer failed, so nothing of it is left to play or to read for.
                 warn!(?renderer, ?kind, "No decoder for the media stream");
+                engine.close(renderer);
+                renderers.remove(&renderer);
                 return false;
             }
             renderer_state.streams.push(StreamState {

@@ -11,6 +11,7 @@ use ironrdp_mmr::remoting::{
     AudioCodec as MmrAudioCodec, AudioDecoderConfig, DecoderBuffer, DemuxerStreamReadUntilCallback, MediaFrame,
     ReadUntilStatus, Rect as MmrRect, Size, VideoCodec as MmrVideoCodec, VideoDecoderConfig,
 };
+use ironrdp_mmr::webrtc::{WebRtcControl, WebRtcMethod, WebRtcObjectType};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_rdpev::pdu::{
     GeometryInfo, Guid, NormalizedRect, SampleExtensions, TsAmMediaType, TsMmDataSample, TsRect, WindowFlags,
@@ -883,6 +884,7 @@ fn a_decoder_that_cannot_be_created_is_reported_once() {
         .filter(|event| matches!(event, EngineEvent::DecoderFailed { .. }))
         .count();
 
+    // oracle: mutant a decoder failure reported again by every poll
     assert_eq!(failures, 1);
 }
 
@@ -1024,12 +1026,52 @@ fn capabilities_list_the_codecs_the_engine_plays(#[case] with_audio: bool, #[cas
     } else {
         engine
     };
-    let (mut handler, _player) = ironrdp_rdpev_native::mmr::mmr_handler(engine, ("IronRDP", "1.0"));
+    let (mut handler, _player) =
+        ironrdp_rdpev_native::mmr::mmr_handler(engine, ("IronRDP".to_owned(), "1.0".to_owned()));
 
     let capabilities = handler.sink_init(None, None);
 
     assert_eq!(capabilities.audio_codecs, audio_codecs);
     assert_eq!(capabilities.video_codecs, [MmrVideoCodec::H264]);
+}
+
+/// An [`H264Backend`] that counts the format checks it is asked for.
+struct CountingBackend {
+    checks: Arc<Mutex<usize>>,
+}
+
+impl DecoderBackend for CountingBackend {
+    fn supports(&self, format: &TrackFormat) -> bool {
+        *self.checks.lock().unwrap() += 1;
+        H264Backend.supports(format)
+    }
+
+    fn supports_all(&self, formats: &[TrackFormat]) -> Vec<bool> {
+        *self.checks.lock().unwrap() += 1;
+        formats.iter().map(|format| H264Backend.supports(format)).collect()
+    }
+
+    fn create(&self, format: &TrackFormat) -> Option<Box<dyn Decoder>> {
+        H264Backend.create(format)
+    }
+}
+
+// oracle: mutant codecs checked again at each SINK_INIT, or checked with the backend one format at a time
+#[test]
+fn the_codecs_are_checked_once_for_every_session_start() {
+    let checks = Arc::new(Mutex::new(0));
+    let engine = MediaEngine::new(Arc::new(CountingBackend {
+        checks: Arc::clone(&checks),
+    }));
+    let (mut handler, _player) =
+        ironrdp_rdpev_native::mmr::mmr_handler(engine, ("IronRDP".to_owned(), "1.0".to_owned()));
+
+    let first = handler.sink_init(None, None);
+    let second = handler.sink_init(None, None);
+
+    assert_eq!(*checks.lock().unwrap(), 1);
+    assert_eq!(first.video_codecs, [MmrVideoCodec::H264]);
+    assert_eq!(second.video_codecs, first.video_codecs);
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Playback (RPC_R_STARTPLAYINGFROM carries the start time and RPC_RC_ONTIMEUPDATE the position, both in microseconds)
@@ -1040,7 +1082,8 @@ fn playback_started_from_a_time_reports_positions_from_that_time() {
         handle: 5,
     };
     let engine = MediaEngine::new(Arc::new(H264Backend)).with_inline_decoding();
-    let (mut handler, player) = ironrdp_rdpev_native::mmr::mmr_handler(engine, ("IronRDP", "1.0"));
+    let (mut handler, player) =
+        ironrdp_rdpev_native::mmr::mmr_handler(engine, ("IronRDP".to_owned(), "1.0".to_owned()));
     let mut out = Outbox::default();
     let video = VideoDecoderConfig {
         codec: Some(MmrVideoCodec::H264),
@@ -1054,17 +1097,20 @@ fn playback_started_from_a_time_reports_positions_from_that_time() {
     assert!(handler.initialize_renderer(RENDERER, None, Some(&video), &mut out));
 
     handler.set_playback_rate(RENDERER, 1.0, &mut out);
+    let started = Instant::now();
     handler.start_playing_from(RENDERER, Some(2_000_000), &mut out);
-    let poll = player.poll(Instant::now(), 10, 10);
+    let polled = Instant::now();
+    let poll = player.poll(polled, 10, 10);
 
     let position = poll.requests.iter().find_map(|request| match request {
         ClientRequest::TimeUpdate { time_usec, .. } => Some(*time_usec),
         _ => None,
     });
-    // The clock runs from the start time, so it may have moved on a little by the poll.
+    // The clock starts between `started` and `polled`, so it ran for at most the time between them.
+    let elapsed = i64::try_from((polled - started).as_micros()).unwrap();
     assert!(
-        position.is_some_and(|time_usec| (2_000_000..2_500_000).contains(&time_usec)),
-        "{position:?}"
+        position.is_some_and(|time_usec| 2_000_000 <= time_usec && time_usec <= 2_000_000 + elapsed),
+        "{position:?} after {elapsed} us"
     );
 }
 
@@ -1089,7 +1135,8 @@ fn mmr_video_renderers(
     ironrdp_rdpev_native::mmr::MmrPlayer,
 ) {
     let engine = MediaEngine::new(Arc::new(H264Backend)).with_inline_decoding();
-    let (mut handler, player) = ironrdp_rdpev_native::mmr::mmr_handler(engine, ("IronRDP", "1.0"));
+    let (mut handler, player) =
+        ironrdp_rdpev_native::mmr::mmr_handler(engine, ("IronRDP".to_owned(), "1.0".to_owned()));
     let mut out = Outbox::default();
     for (renderer, color) in renderers {
         handler.renderer_created(*renderer);
@@ -1195,6 +1242,67 @@ fn a_failed_read_is_reported_as_a_playback_error() {
         "{:?}",
         out.requests()
     );
+}
+
+// oracle: mutant a renderer that failed to initialize keeping the streams added before the failure, and asking for their frames
+#[test]
+fn a_renderer_that_fails_to_initialize_keeps_no_stream() {
+    let renderer = RendererId {
+        source_id: 7,
+        handle: 5,
+    };
+    let engine = MediaEngine::new(Arc::new(H264Backend))
+        .with_audio(Arc::new(|| -> Box<dyn AudioOutput> { Box::new(SilentOutput) }))
+        .with_inline_decoding();
+    let (mut handler, player) =
+        ironrdp_rdpev_native::mmr::mmr_handler(engine, ("IronRDP".to_owned(), "1.0".to_owned()));
+    let mut out = Outbox::default();
+    let pcm = AudioDecoderConfig {
+        codec: Some(MmrAudioCodec::PCM),
+        sample_format: Some(2),
+        channel_layout: Some(2),
+        samples_per_second: Some(48_000),
+        ..AudioDecoderConfig::default()
+    };
+    let vp9 = VideoDecoderConfig {
+        codec: Some(MmrVideoCodec::VP9),
+        ..h264_config()
+    };
+    handler.renderer_created(renderer);
+
+    assert!(!handler.initialize_renderer(renderer, Some(&pcm), Some(&vp9), &mut out));
+    let poll = player.poll(Instant::now(), 10, 10);
+
+    assert_eq!(out.requests(), []);
+    assert_eq!(poll.requests, []);
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §WebRTC redirection (CREATE_OFFER is answered by CREATE_OFFER_CB, field 2 is echoed unchanged in the answer, and a negative status is an error)
+#[test]
+fn a_webrtc_request_is_answered_with_an_error_for_its_object() {
+    let engine = MediaEngine::new(Arc::new(H264Backend)).with_inline_decoding();
+    let (mut handler, _player) =
+        ironrdp_rdpev_native::mmr::mmr_handler(engine, ("IronRDP".to_owned(), "1.0".to_owned()));
+    let mut out = Outbox::default();
+    let request = WebRtcControl {
+        object_type: Some(WebRtcObjectType(2)),
+        field_2: Some(9),
+        status: None,
+        method: Some(WebRtcMethod::PeerConnection(4)),
+        payload: None,
+        field_26: None,
+    };
+
+    handler.webrtc(Some(4), request, &mut out);
+
+    let [ClientRequest::WebRtc { object_id, control }] = out.requests() else {
+        panic!("expected one WebRTC answer, got {:?}", out.requests());
+    };
+    assert_eq!(*object_id, 4);
+    assert_eq!(control.object_type, Some(WebRtcObjectType(2)));
+    assert_eq!(control.field_2, Some(9));
+    assert_eq!(control.method, Some(WebRtcMethod::PeerConnection(5)));
+    assert!(control.status.is_some_and(|status| status < 0), "{:?}", control.status);
 }
 
 fn arb_layout() -> impl Strategy<Value = PixelLayout> {
