@@ -9,14 +9,11 @@ pub fn report(sh: &Shell) -> anyhow::Result<()> {
     let report = inventory(&crate::cargo_metadata(sh)?)?;
 
     println!("Workspace test candidates from Cargo metadata (kind package/target)");
-    println!("Actual execution depends on target selection, features and platform.");
+    println!("Explicit selection can override test=false. Execution depends on features and platform.");
     for (label, rows) in [
         ("Test targets (test=true)", report.tests),
         ("Doctest targets (doctest=true)", report.doctests),
-        (
-            "Test targets requiring explicit selection (test=false)",
-            report.explicit,
-        ),
+        ("Targets with default tests disabled (test=false)", report.explicit),
     ] {
         println!("\n{label}: {}", rows.len());
         for row in rows {
@@ -93,7 +90,7 @@ mod tests {
     use super::inventory;
 
     #[test]
-    fn separates_doctests_from_default_and_explicit_targets() -> anyhow::Result<()> {
+    fn reports_doctests_independently_of_the_test_flag() -> anyhow::Result<()> {
         // oracle: spec The Cargo Book, cargo-metadata(1) §JSON format and cargo-test(1) §Target Selection.
         let metadata = r#"{"packages":[
             {"name":"tool","targets":[
@@ -105,6 +102,9 @@ mod tests {
                 {"name":"api","kind":["lib"],"test":false,"doctest":true},
                 {"name":"client","kind":["bin"],"test":true,"doctest":false}
             ]},
+            {"name":"both","targets":[
+                {"name":"both","kind":["lib"],"test":true,"doctest":true}
+            ]},
             {"name":"native","targets":[
                 {"name":"ffi","kind":["staticlib","cdylib"],"test":false,"doctest":false}
             ]}
@@ -115,9 +115,13 @@ mod tests {
 
         assert_eq!(
             report.tests,
-            ["bin api/client", "test tool/io required-features=tls,mock"]
+            [
+                "bin api/client",
+                "lib both/both",
+                "test tool/io required-features=tls,mock"
+            ]
         );
-        assert_eq!(report.doctests, ["lib api/api"]);
+        assert_eq!(report.doctests, ["lib api/api", "lib both/both"]);
         assert_eq!(
             report.explicit,
             ["bin tool/tool", "lib api/api", "staticlib,cdylib native/ffi"]
