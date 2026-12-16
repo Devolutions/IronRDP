@@ -127,6 +127,15 @@ fn check_directstream_media() {
     check!(directstream_media);
 }
 
+// The seed is hand-built: SRTP packets with sequence numbers 0 and 1 and an SRTCP packet for each profile, not a crash
+// reproduction.
+// oracle: property round-trip (a fresh receiver unprotects what a fresh sender protected); spec RFC 3711 §3.3.1 (the
+// first packet received is the reference, so a stream may start at sequence number 0)
+#[test]
+fn check_srtp() {
+    check!(srtp);
+}
+
 // oracle: spec crates/ironrdp-fuzzing/src/oracles/mod.rs §nscodec_decode (no panic, four bytes per pixel on success; hand-built coverage seeds for a raw 2x2 stream and a subsampled 3x3 stream, not crash reproductions)
 #[test]
 fn check_nscodec_decode() {

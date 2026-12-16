@@ -3261,16 +3261,12 @@ dependencies = [
 name = "ironrdp-directstream"
 version = "0.1.0"
 dependencies = [
- "aes 0.8.4",
- "aes-gcm 0.10.3",
  "base64 0.22.1",
- "ctr 0.9.2",
- "hmac 0.12.1",
  "ironrdp-core 0.3.1",
  "ironrdp-dvc",
  "ironrdp-pdu",
+ "ironrdp-srtp",
  "serde_json",
- "sha1 0.10.7",
  "sha2 0.10.9",
  "tracing",
 ]
@@ -3437,6 +3433,7 @@ dependencies = [
  "ironrdp-rdpsnd",
  "ironrdp-rdptwain",
  "ironrdp-rdsext",
+ "ironrdp-srtp",
  "ironrdp-svc",
  "ironrdp-teamsredir",
  "ironrdp-w365",
@@ -3937,14 +3934,10 @@ dependencies = [
 name = "ironrdp-rdpnano"
 version = "0.1.0"
 dependencies = [
- "aes 0.8.4",
- "aes-gcm 0.10.3",
  "base64 0.22.1",
- "ctr 0.9.2",
- "hmac 0.12.1",
  "ironrdp-core 0.3.1",
  "ironrdp-rdpeudp",
- "sha1 0.10.7",
+ "ironrdp-srtp",
  "sha2 0.10.9",
  "tracing",
 ]
@@ -4138,6 +4131,17 @@ name = "ironrdp-session-generators"
 version = "0.0.0"
 
 [[package]]
+name = "ironrdp-srtp"
+version = "0.1.0"
+dependencies = [
+ "aes 0.8.4",
+ "aes-gcm 0.10.3",
+ "ctr 0.9.2",
+ "hmac 0.12.1",
+ "sha1 0.10.7",
+]
+
+[[package]]
 name = "ironrdp-str"
 version = "0.2.1"
 dependencies = [
@@ -4285,6 +4289,7 @@ dependencies = [
  "ironrdp-server",
  "ironrdp-server-session",
  "ironrdp-session",
+ "ironrdp-srtp",
  "ironrdp-str",
  "ironrdp-svc",
  "ironrdp-teamsredir",

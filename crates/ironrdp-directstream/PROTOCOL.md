@@ -482,7 +482,8 @@ How DirectStream itself associates a stream with its video was not recovered.
 
 ## What IronRDP implements
 
-`ironrdp-directstream` implements, without I/O, the orchestration fields, the selection rules, the pin, the IC3 token hint and ring choice, the connection state machine, the DsGfx channel client (`dsgfx`), media channel bookkeeping, Trouter frames and messages (`trouter`), the conversation request (`ngc`), the offer and answer (`sdp`), SRTP and SRTCP for `AES128_CM_HMAC_SHA1_80` and `AEAD_AES_256_GCM` (`srtp`), RTP and H.264 depacketization (`rtp`), and the RTP data mode (`xdata`).
+`ironrdp-directstream` implements, without I/O, the orchestration fields, the selection rules, the pin, the IC3 token hint and ring choice, the connection state machine, the DsGfx channel client (`dsgfx`), media channel bookkeeping, Trouter frames and messages (`trouter`), the conversation request (`ngc`), the offer and answer (`sdp`), RTP and H.264 depacketization (`rtp`), and the RTP data mode (`xdata`).
+SRTP and SRTCP come from `ironrdp-srtp`, re-exported as `srtp`; besides the two profiles above it keys `AEAD_AES_128_GCM`, which `dimpl` also offers during the handshake.
 
 `ironrdp-directstream-tokio` signals through Trouter and the conversation service, connects ICE (with STUN and UDP TURN servers from orchestration), runs DTLS 1.2 through `dimpl` pinned to the orchestration certificate, and opens the data channel in the protocol the answer selects: the `main-channel` SCTP data channel or the RTP data mode.
 It offers both ` rtp sctp` and its RTP SSRCs; a tie goes to SCTP.

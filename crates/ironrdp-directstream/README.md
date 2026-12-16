@@ -16,7 +16,8 @@ The crate provides:
 - `trouter`: the push channel's connect request, Socket.IO frames, connection event, and callback requests and responses.
 - `ngc`: the conversation request that carries the SDP offer, and the search for the SDP answer.
 - `sdp`: the `m=x-data` offer and the parsing of the answer.
-- `srtp` and `rtp`: SRTP and SRTCP with keys from the DTLS-SRTP exporter, and H.264 depacketization of the video media channel.
+- `rtp`: H.264 depacketization of the video media channel.
+- `srtp`: a re-export of [`ironrdp-srtp`](../ironrdp-srtp), the SRTP and SRTCP contexts keyed from the DTLS-SRTP exporter.
 - `xdata`: the RTP data mode of the data channel: the media stack's data packets, generic NACKs and retransmissions.
 - `dsgfx`: the client side of `Microsoft::Windows::RDS::DsGfx`, the dynamic virtual channel that signals the graphics streams whose video arrives over a media channel. `DsGfxClient` is a `DvcProcessor` that advertises the capabilities Windows App advertises and turns the server's capability confirmation, stream create, start, stop, and destroy, and geometry PDUs into calls on a `DsGfxHandler`; the embedder reports available media channels through `DsGfxClient::media_channel_available` and runs the stream timeouts the server negotiates.
 

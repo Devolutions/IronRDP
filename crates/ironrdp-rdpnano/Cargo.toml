@@ -19,19 +19,15 @@ test = false
 [features]
 default = []
 std = ["ironrdp-core/std", "ironrdp-rdpeudp/std"]
-srtp = ["dep:aes", "dep:aes-gcm", "dep:ctr", "dep:hmac", "dep:sha1"]
+srtp = ["dep:ironrdp-srtp"]
 
 [dependencies]
 ironrdp-core = { path = "../ironrdp-core", version = "0.3", features = ["alloc"] } # public
 ironrdp-rdpeudp = { path = "../ironrdp-rdpeudp", version = "0.1" } # public
+ironrdp-srtp = { path = "../ironrdp-srtp", version = "0.1", optional = true } # public
 tracing = { version = "0.1", features = ["log"] }
 sha2 = { version = "0.10", default-features = false }
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }
-aes = { version = "0.8", optional = true }
-aes-gcm = { version = "0.10", default-features = false, features = ["aes"], optional = true }
-ctr = { version = "0.9", optional = true }
-hmac = { version = "0.12", default-features = false, optional = true }
-sha1 = { version = "0.10", default-features = false, optional = true }
 
 [lints]
 workspace = true

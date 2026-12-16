@@ -240,7 +240,9 @@ The library can export TLS keying material (`SECPKG_ATTR_KEYING_MATERIAL_INFO` t
 - `AuthenticationMode` is `HMACSha1`; GCM warns that RFC 7714 recommends no authentication tag.
 - Per-packet overhead is the tag length, plus 16 in GCM mode, plus 2 when a flag the filter always sets is on; what those 2 bytes carry (the filter logs "Resequence SRTP packet from %1% to %2%") was not recovered.
 
-IronRDP's `srtp` module implements the RFC 3711 and RFC 7714 packet protection with this IV construction, HMAC-SHA1 in counter mode and the AES-GCM tag in GCM mode, without the 2 extra bytes; it is not connected to `NanoConnection`, since no session supplies keys.
+These are the IV constructions of RFC 3711 and RFC 7714, so the `srtp` feature re-exports `ironrdp-srtp` rather than implementing them again.
+It keys `AES128_CM_HMAC_SHA1_80`, `AEAD_AES_128_GCM` and `AEAD_AES_256_GCM` from a master key and salt, with the 80-bit HMAC-SHA1 tag of `AES128_CM_HMAC_SHA1_80` in counter mode; which tag length the filter is given was not recovered, and the 2 extra bytes are not implemented.
+It is not connected to `NanoConnection`, since no session supplies keys.
 
 ## Connection state machine
 
