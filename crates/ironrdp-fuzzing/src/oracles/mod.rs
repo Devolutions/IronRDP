@@ -2620,3 +2620,258 @@ pub fn rdpnano_ice_parse(data: &[u8]) {
         }
     }
 }
+
+/// Feeds DirectStream graphics PDUs to the decoder and to the DsGfx client, which must neither panic nor stop
+/// answering.
+///
+/// Each PDU the decoder accepts must encode, and the encoded bytes must decode into the same PDU.
+pub fn directstream_dsgfx(data: &[u8]) {
+    use arbitrary::{Arbitrary as _, Unstructured};
+    use ironrdp_directstream::dsgfx::client::{DsGfxClient, DsGfxHandler, NegotiatedCapabilities, TargetRect};
+    use ironrdp_directstream::dsgfx::pdu::{DsGfxPdu, Size, StreamCreatePdu, StreamId};
+    use ironrdp_dvc::DvcProcessor as _;
+
+    #[derive(Debug, arbitrary::Arbitrary)]
+    enum Step {
+        /// A payload the server sends on the channel.
+        Pdu(Vec<u8>),
+        /// A media channel DirectStream reports available.
+        MediaChannel(Vec<u8>),
+        /// The channel closes, and opens again.
+        Reopen,
+    }
+
+    struct Ignore;
+
+    impl DsGfxHandler for Ignore {
+        fn capabilities_confirmed(&mut self, _: &NegotiatedCapabilities) {}
+        fn stream_announced(&mut self, _: &StreamCreatePdu) {}
+        fn present_stream(&mut self, _: StreamId, _: &[u8], _: TargetRect) {}
+        fn move_stream(&mut self, _: StreamId, _: TargetRect) {}
+        fn start_stream(&mut self, _: StreamId) {}
+        fn stop_stream(&mut self, _: StreamId) {}
+        fn destroy_stream(&mut self, _: StreamId) {}
+        fn resize_output(&mut self, _: Size) {}
+    }
+
+    let mut client = DsGfxClient::new(Box::new(Ignore));
+    let _ = client.start(1);
+    let Ok(steps) = Vec::<Step>::arbitrary(&mut Unstructured::new(data)) else {
+        return;
+    };
+    for step in steps {
+        match step {
+            Step::Pdu(payload) => {
+                if let Ok(pdu) = ironrdp_core::decode::<DsGfxPdu>(&payload) {
+                    let encoded = ironrdp_core::encode_vec(&pdu).expect("a decoded DsGfx PDU encodes");
+                    let again = ironrdp_core::decode::<DsGfxPdu>(&encoded).expect("an encoded DsGfx PDU decodes");
+                    assert_eq!(pdu, again, "a DsGfx PDU round trip changed the value");
+                }
+                client
+                    .process(1, &payload)
+                    .expect("the DsGfx client ignores malformed PDUs");
+            }
+            Step::MediaChannel(name) => client.media_channel_available(&name),
+            Step::Reopen => {
+                client.close(1);
+                let _ = client.start(1);
+            }
+        }
+    }
+}
+
+/// Feeds the DirectStream signalling parsers text the orchestration service, the calling service, or the session host's
+/// SDP answer supplies.
+///
+/// The first byte picks the parser.
+/// What the Trouter frame and SDP fingerprint parsers accept must write out into text they read back as the same value.
+pub fn directstream_signaling_parse(data: &[u8]) {
+    use ironrdp_directstream::ngc;
+    use ironrdp_directstream::orchestration::{self, ClientSettings, ServerCapabilities};
+    use ironrdp_directstream::pin::{CertificatePin, Fingerprint};
+    use ironrdp_directstream::sdp::{DataAnswer, DataProtocol, DataProtocols, IceCandidate, SessionDescription};
+    use ironrdp_directstream::trouter::{ConnectionInfo, Frame, TrouterRequest};
+
+    let Some((&selector, rest)) = data.split_first() else {
+        return;
+    };
+    let Ok(text) = core::str::from_utf8(rest) else {
+        return;
+    };
+    match selector % 6 {
+        0 => {
+            let Ok(Some(server)) = ServerCapabilities::from_protocol_config_response_str(text) else {
+                return;
+            };
+            let _ = server.skip_legacy_protocol_version();
+            for pinning_requested in [false, true] {
+                let _ = orchestration::negotiate(&server, &ClientSettings::default(), pinning_requested);
+            }
+        }
+        1 => {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+                let _ = ClientSettings::from_json(&value);
+                let _ = ConnectionInfo::from_json(&value);
+                if let Some(answer) = ngc::find_sdp_answer(&value) {
+                    let _ = DataAnswer::from_sdp(answer);
+                }
+            }
+            let _ = TrouterRequest::from_json(text);
+            let _ = ngc::callback_name(text, "call");
+        }
+        2 => {
+            let Ok(frame) = Frame::parse(text) else {
+                return;
+            };
+            let _ = frame.as_event();
+            let reread = Frame::parse(&frame.encode()).expect("a written Trouter frame reads back");
+            assert_eq!(reread, frame, "a Trouter frame round trip changed the value");
+        }
+        3 => {
+            let _ = SessionDescription::parse(text);
+            if let Ok(answer) = DataAnswer::from_sdp(text) {
+                for offered in [DataProtocols::SCTP, DataProtocols::RTP, DataProtocols::BOTH] {
+                    let _ = answer.selected_protocol(offered, DataProtocol::Sctp);
+                }
+            }
+        }
+        4 => {
+            let _ = DataProtocols::parse(text);
+            if let Some(candidate) = IceCandidate::parse(text) {
+                let _ = candidate.to_attribute_value();
+            }
+            if let Some(fingerprint) = Fingerprint::from_sdp_value(text) {
+                let reread = Fingerprint::from_sdp_value(&fingerprint.to_sdp_value())
+                    .expect("a written SDP fingerprint reads back");
+                assert_eq!(
+                    reread.as_bytes(),
+                    fingerprint.as_bytes(),
+                    "an SDP fingerprint round trip changed the value"
+                );
+            }
+        }
+        _ => {
+            if let Ok(pin) = CertificatePin::from_base64(text) {
+                let _ = pin.verify(rest);
+                let _ = pin.fingerprint();
+            }
+        }
+    }
+}
+
+/// Feeds the DirectStream media parsers datagrams a peer supplies: SRTP and SRTCP, the video's RTP and H.264
+/// payloads, and the RTP data mode's data packets, NACKs and retransmissions.
+///
+/// They must not panic, and what an SRTP sender protects its receiver must unprotect into the same packet.
+pub fn directstream_media(data: &[u8]) {
+    use arbitrary::{Arbitrary as _, Unstructured};
+    use core::time::Duration;
+    use ironrdp_directstream::rtp::{H264Depacketizer, RtpPacket};
+    use ironrdp_directstream::srtp::{DtlsSide, SrtcpReceiver, SrtpProfile, SrtpReceiver, SrtpSender};
+    use ironrdp_directstream::xdata::{
+        DataDepacketizer, DataPacketHeader, GenericNack, ReceiverConfig, RtpDataReceiver, RtpDataSender, SenderConfig,
+        rtcp_packets,
+    };
+    use std::time::Instant;
+
+    #[derive(Debug, arbitrary::Arbitrary)]
+    enum Step {
+        /// An SRTP packet, and the same bytes as an RTP packet to protect and unprotect again.
+        Srtp(bool, Vec<u8>),
+        /// An SRTCP packet.
+        Srtcp(bool, Vec<u8>),
+        /// An RTP packet of the video media channel.
+        Video(Vec<u8>),
+        /// An RTP packet of the data channel in RTP mode.
+        Data(Vec<u8>),
+        /// An RTCP compound packet for the data channel's sender.
+        Rtcp(Vec<u8>),
+        /// A data packet for the depacketizer alone.
+        DataPacket(Vec<u8>),
+        /// Move the clock forward and let timers fire.
+        Advance(u16),
+    }
+
+    let material: Vec<u8> = (0..=u8::MAX).collect();
+    let profile = |gcm: bool| {
+        if gcm {
+            SrtpProfile::AeadAes256Gcm
+        } else {
+            SrtpProfile::Aes128CmHmacSha1_80
+        }
+    };
+    let mut now = Instant::now();
+    let mut depacketizer = H264Depacketizer::new();
+    let mut data_depacketizer = DataDepacketizer::new();
+    let mut receiver = RtpDataReceiver::new(ReceiverConfig::new(1));
+    let Ok(mut sender) = RtpDataSender::new(SenderConfig {
+        ssrc: 2,
+        rtx_ssrc: 3,
+        data_id: 1,
+        initial_sequence: 0,
+        initial_rtx_sequence: 0,
+        history: 64,
+    }) else {
+        return;
+    };
+    let _ = sender.send(&[0; 4096], 0);
+
+    let Ok(steps) = Vec::<Step>::arbitrary(&mut Unstructured::new(data)) else {
+        return;
+    };
+    for step in steps {
+        match step {
+            Step::Srtp(gcm, packet) => {
+                let profile = profile(gcm);
+                let material = &material[..profile.keying_material_len()];
+                let receiver = || SrtpReceiver::with_profile(profile, material, DtlsSide::Client).expect("SRTP keys");
+                let _ = receiver().unprotect(&packet);
+                let mut sender = SrtpSender::with_profile(profile, material, DtlsSide::Server).expect("SRTP keys");
+                if let Ok(protected) = sender.protect(&packet) {
+                    let unprotected = receiver()
+                        .unprotect(&protected)
+                        .expect("an SRTP packet the peer protected unprotects");
+                    assert_eq!(unprotected, packet, "an SRTP round trip changed the packet");
+                }
+            }
+            Step::Srtcp(gcm, packet) => {
+                let profile = profile(gcm);
+                let material = &material[..profile.keying_material_len()];
+                let mut receiver =
+                    SrtcpReceiver::with_profile(profile, material, DtlsSide::Client).expect("SRTCP keys");
+                let _ = receiver.unprotect(&packet);
+            }
+            Step::Video(packet) => {
+                if let Some(packet) = RtpPacket::parse(&packet) {
+                    let _ = depacketizer.push(&packet);
+                }
+            }
+            Step::Data(packet) => {
+                if let Ok((header, _)) = DataPacketHeader::decode(&packet) {
+                    let _ = header.len();
+                }
+                if receiver.receive(&packet, now).is_err() {
+                    receiver = RtpDataReceiver::new(ReceiverConfig::new(1));
+                }
+            }
+            Step::Rtcp(compound) => {
+                for packet in rtcp_packets(&compound) {
+                    let _ = GenericNack::decode(packet);
+                }
+                let _ = sender.handle_rtcp(&compound);
+                let _ = sender.probe_tail();
+            }
+            Step::DataPacket(packet) => {
+                if data_depacketizer.push(&packet).is_err() {
+                    data_depacketizer = DataDepacketizer::new();
+                }
+            }
+            Step::Advance(ms) => {
+                now += Duration::from_millis(u64::from(ms));
+                if receiver.handle_timeout(now).is_err() {
+                    receiver = RtpDataReceiver::new(ReceiverConfig::new(1));
+                }
+            }
+        }
+    }
+}

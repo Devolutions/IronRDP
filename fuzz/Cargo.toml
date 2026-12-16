@@ -323,3 +323,24 @@ path = "fuzz_targets/rdpnano_ice_parse.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "directstream_dsgfx"
+path = "fuzz_targets/directstream_dsgfx.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "directstream_signaling_parse"
+path = "fuzz_targets/directstream_signaling_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "directstream_media"
+path = "fuzz_targets/directstream_media.rs"
+test = false
+doc = false
+bench = false
