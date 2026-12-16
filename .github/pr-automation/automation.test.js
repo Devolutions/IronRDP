@@ -1174,13 +1174,8 @@ test("automatic review requires exact-head CI and only reruns after a later push
     /ok: classificationCheck && ciGreen && nextReviewEligible && policyEligible/);
   assert.match(reviewPipeline, /review-gate\.outputs\.eligible == 'true'/);
   assert.match(reviewPipeline, /needs\.resolve-pr\.outputs\.force == 'true'/);
-  const resolvePrJob = workflowJob(workflow, "resolve-pr");
-  assert.match(resolvePrJob, /"classifier-lane", result\.prNumber \? \(Number\(result\.prNumber\) % 4\) \+ 1 : ""/);
-  assert.match(resolvePrJob, /"reviewer-pipeline-lane", result\.prNumber \? \(Number\(result\.prNumber\) % 7\) \+ 1 : ""/);
-  assert.match(resolvePrJob, /reviewer-pipeline-lane: \$\{\{ steps\.resolve\.outputs\.reviewer-pipeline-lane \}\}/);
-  assert.match(reviewPipeline, /group: llm-reviewer-pipeline-\$\{\{ needs\.resolve-pr\.outputs\.reviewer-pipeline-lane \}\}/);
-  assert.doesNotMatch(reviewPipeline, /fromJSON\(needs\.resolve-pr\.outputs\.pr-number\) %/);
-  assert.doesNotMatch(reviewPipeline, /group: llm-reviewer-pipeline\n/);
+  assert.doesNotMatch(classifier, /concurrency:/);
+  assert.doesNotMatch(reviewPipeline, /concurrency:/);
   assert.match(reviewGate, /required-reviewers: \$\{\{ steps\.gate\.outputs\.required-reviewers \}\}/);
   assert.match(reviewPipeline, /required-reviewers: \$\{\{ needs\.review-gate\.outputs\.required-reviewers \}\}/);
   assert.match(reviewPipeline, /actions: read/);
@@ -7420,11 +7415,10 @@ test("maximum review payloads traverse workflow-controlled files and artifacts",
   assert.equal((action.match(/^  structured-output-file:/gm) || []).length, 1);
 });
 
-test("specialist concurrency is a provider allocation, not a reviewer cap", () => {
+test("all selected specialists can run in parallel", () => {
   const specialists = workflowJob(readReviewWorkflow(), "specialists");
   assert.match(specialists, /matrix:\n\s+reviewer: \$\{\{ fromJSON\(inputs\.specialist-reviewers\) \}\}/);
-  // Three at a time is what the provider allocation affords, not the number of reviewers allowed.
-  assert.match(specialists, /max-parallel: 3/);
+  assert.doesNotMatch(specialists, /max-parallel:/);
   assert.doesNotMatch(specialists, /reviewer: \[/);
 });
 

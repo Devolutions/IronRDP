@@ -12,43 +12,8 @@ That guard is best-effort under check-run listing lag; a concurrent successful r
 Rare partial publication failures require manual repair rather than recovery automation.
 The admission claims and the final writer retry transient GitHub server errors with bounded backoff only for requests whose repetition cannot duplicate a comment, review, check, or dispatch.
 
-The Helmcode key permits at most 25 parallel requests.
-
-Allocate more capacity to slower review pipelines than to fast classifiers:
-
-- Run at most 4 classifier agents in parallel.
-- Run at most 7 reviewer pipelines, each with at most 3 specialist reviews in parallel; a pipeline selecting more specialists runs them in successive waves within its lane.
-
-That totals at most 25 parallel requests at any time: 4 for classifiers and 21 for review pipelines.
+Classification and review have no provider-specific concurrency limits.
 All model-output schemas are internal and unversioned.
-
-For simplicity, derive static concurrency lanes from the pull request number instead of using an external semaphore service.
-
-```text
-classifier-lane = (pr-number % 4) + 1 // 1 through 4
-review-pipeline-lane = (pr-number % 7) + 1 // 1 through 7
-```
-
-At the classifier job level:
-
-```yaml
-concurrency:
-  group: llm-classifier-${{ classifier-lane }}
-  cancel-in-progress: false
-  queue: max
-```
-
-And for the reviewer pipeline job:
-
-```yaml
-concurrency:
-  group: llm-reviewer-pipeline-${{ review-pipeline-lane }}
-  cancel-in-progress: false
-  queue: max
-```
-
-Each reviewer-pipeline lane must lock the entire review pipeline, not each reviewer job.
-The review pipeline must therefore live in a reusable workflow, with lane concurrency on its caller job.
 
 ## Classification
 

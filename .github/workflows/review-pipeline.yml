@@ -263,8 +263,6 @@ jobs:
     environment: llm-providers
     strategy:
       fail-fast: false
-      # Provider allocation, not a reviewer cap: more selected IDs simply run in further batches.
-      max-parallel: 3
       matrix:
         reviewer: ${{ fromJSON(inputs.specialist-reviewers) }}
     steps:

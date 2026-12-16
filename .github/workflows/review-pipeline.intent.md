@@ -1,7 +1,6 @@
 ## Reviewer pipeline
 
 `review-pipeline.yml` is a reusable GitHub Actions workflow with `workflow_call` as its only trigger.
-The caller limits concurrent pipelines to seven using static lanes, each held for the entire pipeline.
 The caller owns publication.
 
 ```text
@@ -30,7 +29,7 @@ Supported specialists include:
 - code compressor
 - Rust style
 
-Run selected specialists in a multi-job matrix, with at most three running at once per pipeline.
+Run selected specialists in a matrix without a parallelism cap.
 
 ### Failure and repair
 
