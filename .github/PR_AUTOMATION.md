@@ -2,7 +2,7 @@
 
 `.github/workflows/pr-automation.yml` classifies ready, open pull requests and calls `.github/workflows/review-pipeline.yml` for at most three automated reviews.
 Automatic review stops at `ai-reviewed/3` unless a maintainer uses force mode; classification keeps running.
-Manual `workflow_dispatch` requests and forced reviews require a successful GitHub Actions-owned `AI classification` check for the current head with valid machine state.
+Manual review requests, including forced reviews, require a successful GitHub Actions-owned `AI classification` check for the current head with valid machine state.
 They fail visibly before any reviewer starts when that prerequisite is missing, stale, or invalid; automatic CI and classification-complete races instead skip normally.
 The review gate and final writer both read every page of current exact-head `CI` runs and authorize only the latest run ID and attempt.
 The triggering `workflow_run` event is authoritative for its own generation, so a run listing that still lags behind it cannot hide a green run.
@@ -12,6 +12,27 @@ Workflow and per-pull-request mutation groups use non-canceling `queue: max` con
 Model analysis fails closed when the reviewable pull request diff exceeds the applicable evidence limit.
 The trusted `evidence-diff-attributes` policy represents reproducibly verified generated artifacts with binary-change markers.
 The automation posts guidance on the pull request instead of invoking a model with partial evidence.
+
+## Recovering from an automation failure
+
+If a PR has the `automation-failed` label, check the latest commit and the **Pull request automation** run summary.
+If the failure belongs to an older commit, follow the checks on the current head.
+If you lack write access, ask a maintainer for help on the PR and include the commit SHA and a link to the failed check or run.
+`@github-actions review-ready` requests human review after findings and cannot retry automation.
+
+With write access, check for an active run and let it finish before intervening.
+If a bot review already appeared but its successful check or review count is missing, stop and compare the published review, checks and count labels before repairing the inconsistent state manually.
+Another run could duplicate the review.
+
+- If a job failed while claiming ownership or writing the result, choose **Re-run failed jobs** on the original run.
+  The same workflow run can continue its lease.
+- If automation recorded a failure and needs a fresh attempt, address the cause in the run summary first.
+  Open **Actions → Pull request automation → Run workflow**, select `master`, enter the PR number and leave `force` off.
+  - For a failed classification, leave `review` off.
+  - For a failed review, confirm that `AI classification` is valid and the latest `CI` run passed on the current commit, then enable `review`.
+
+Check the resulting classification or review on the current commit.
+A fresh run still respects the [review policy](#classification-and-review-policy) and [fork limits](#size-and-fork-limits).
 
 ## Review pipeline
 
