@@ -32,7 +32,7 @@ use crate::engine::{
     VideoFormat,
 };
 use crate::picture::{Picture, PixelLayout, RawPicture};
-use ironrdp_rdpev::h264::{AvcConfig, parse_avcc, parse_mpeg2_video_info, to_annex_b};
+use ironrdp_rdpev::h264::{AvcConfig, parse_avcc, parse_hvcc, parse_mpeg2_video_info, to_annex_b};
 
 /// `FORMAT_MPEG2Video`, the DirectShow format block of `avc1` streams.
 const FORMAT_MPEG2_VIDEO: GUID = GUID::from_u128(0xe06d80e3_db46_11cf_b4d1_00805f6cbbea);
@@ -600,9 +600,15 @@ fn input_type(format: &TrackFormat) -> windows::core::Result<Option<InputType>> 
                 VideoCodec::Vc1 => MFVideoFormat_WVC1,
             };
             set_video(&media_type, subtype, Some((video.width, video.height)))?;
-            if video.codec == VideoCodec::H264 && !video.extra_data.is_empty() {
-                // The H.264 decoder takes Annex B only.
-                let Some(config) = parse_avcc(&video.extra_data) else {
+            // The H.264 and H.265 decoders take Annex B only, with the parameter sets in band.
+            let length_prefixed = match video.codec {
+                _ if video.extra_data.is_empty() => None,
+                VideoCodec::H264 => Some(parse_avcc(&video.extra_data)),
+                VideoCodec::Hevc => Some(parse_hvcc(&video.extra_data)),
+                _ => None,
+            };
+            if let Some(config) = length_prefixed {
+                let Some(config) = config else {
                     return Ok(None);
                 };
                 avc = Some(config);
