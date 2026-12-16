@@ -196,12 +196,15 @@ When its host application does not handle local actions, Windows App opens `ms-s
 ## Interactive Entra authentication
 
 `Microsoft::Windows::RDS::InteractiveEntraAuth`, through which a session host asks the client for a fresh Microsoft Entra sign-in during the session.
-`crates/ironrdp-client/src/interactive_entra.rs` implements it.
+Windows App 2.0.1747.0 runs the same exchange, with the same scenario IDs, on `Microsoft::Windows::RDS::WebSignInRedirection` and no longer listens on the earlier name.
+`crates/ironrdp-client/src/interactive_entra.rs` implements it and listens on both names.
 
 ### Acceptance
 
 Windows App opens the channel only when interactive Entra authentication is enabled for it, which it is not by default.
-`ironrdp-client` leaves the channel off unless the embedder enables it.
+Windows App 2.0.1747.0 requires both a nonzero `EnableInteractiveRdsAadAuth` value under the `FeatureFlags` key of its registry settings, in `HKEY_LOCAL_MACHINE` or `HKEY_CURRENT_USER`, and the `.rdp` property `redirectwebsignin`.
+Its `msrdc.exe` reads `redirectwebsignin` as an integer that defaults to 0, through the same settings reader it uses for `EnableRdsAadAuth` just before (at 0x140022161), and passes it to the ActiveX control as a `VARIANT_BOOL` property, true when nonzero (at 0x14002c167, failing with `put_Property(TSCSETTING_REDIRECTWEBSIGNIN) failed!`).
+`ironrdp-client` leaves the channel off unless the embedder enables it or the `.rdp` property `redirectwebsignin` is set.
 
 ### Request
 

@@ -187,3 +187,32 @@ fn optional_addins_are_comma_separated_names() {
     properties.insert("ironrdp_optionaladdin", ",First,,Second,");
     assert_eq!(properties.optional_addins().collect::<Vec<_>>(), ["First", "Second"]);
 }
+
+// oracle: reference Windows App 2.0.1747.0 msrdc.exe as recorded in crates/ironrdp-w365/PROTOCOL.md §Interactive Entra authentication, Acceptance, which reads `redirectwebsignin` as an integer and treats nonzero as true
+#[rstest]
+#[case::enabled("redirectwebsignin:i:1\r\n", Some(true))]
+#[case::disabled("redirectwebsignin:i:0\r\n", Some(false))]
+#[case::nonzero("redirectwebsignin:i:2\r\n", Some(true))]
+#[case::absent("", None)]
+fn web_sign_in_redirection_is_read_from_rdp_file(#[case] content: &str, #[case] expected: Option<bool>) {
+    use ironrdp_cfg::PropertySetExt as _;
+
+    let mut properties = ironrdp_propertyset::PropertySet::new();
+    ironrdp_rdpfile::load(&mut properties, content).expect("valid .rdp file");
+
+    assert_eq!(properties.redirect_web_sign_in(), expected);
+}
+
+// oracle: reference Windows App 2.0.1747.0 msrdc.exe as recorded in crates/ironrdp-w365/PROTOCOL.md §Interactive Entra authentication, Acceptance, which reads `redirectwebsignin` as an integer and treats nonzero as true
+#[rstest]
+#[case::enabled(true, "redirectwebsignin:i:1")]
+#[case::disabled(false, "redirectwebsignin:i:0")]
+fn web_sign_in_redirection_is_written_as_an_integer_property(#[case] enabled: bool, #[case] expected: &str) {
+    use ironrdp_cfg::PropertySetExt as _;
+
+    let mut properties = ironrdp_propertyset::PropertySet::new();
+    properties.set_redirect_web_sign_in(enabled);
+
+    let content = ironrdp_rdpfile::write(&properties);
+    assert!(content.contains(expected), "{content}");
+}

@@ -582,11 +582,12 @@ pub struct ChannelConfig {
     #[cfg(feature = "w365")]
     pub screen_capture: bool,
 
-    /// Enable the `Microsoft::Windows::RDS::InteractiveEntraAuth` dynamic virtual channel, through which the session
-    /// host can ask for an interactive Microsoft Entra sign-in during the session.
+    /// Enable the `Microsoft::Windows::RDS::WebSignInRedirection` dynamic virtual channel and its earlier name
+    /// `Microsoft::Windows::RDS::InteractiveEntraAuth`, through which the session host can ask for an interactive
+    /// Microsoft Entra sign-in during the session.
     ///
-    /// Off by default, like in Windows App. Requests arrive as
-    /// [`RdpOutputEvent::InteractiveEntraAuthRequested`](crate::rdp::RdpOutputEvent::InteractiveEntraAuthRequested).
+    /// Off by default, like in Windows App; the `.rdp` property `redirectwebsignin` sets it.
+    /// Requests arrive as [`RdpOutputEvent::InteractiveEntraAuthRequested`](crate::rdp::RdpOutputEvent::InteractiveEntraAuthRequested).
     #[cfg(feature = "entra-auth")]
     pub interactive_entra_auth: bool,
 
@@ -2587,13 +2588,14 @@ impl ConfigBuilder {
         self
     }
 
-    /// Enable the `Microsoft::Windows::RDS::InteractiveEntraAuth` dynamic virtual channel.
+    /// Enable web sign-in redirection, the interactive Microsoft Entra sign-in dynamic virtual channel.
     ///
     /// See [`ChannelConfig::interactive_entra_auth`].
     #[cfg(feature = "entra-auth")]
     #[must_use]
     pub fn with_interactive_entra_auth(mut self, enabled: bool) -> Self {
         self.channels.interactive_entra_auth = enabled;
+        self.properties.set_redirect_web_sign_in(enabled);
         self
     }
 
@@ -3915,6 +3917,10 @@ impl ConfigBuilder {
                 self.channels.webauthn = redirect;
             }
             let _ = redirect;
+        }
+        #[cfg(feature = "entra-auth")]
+        if let Some(redirect) = ps.redirect_web_sign_in() {
+            self.channels.interactive_entra_auth = redirect;
         }
         #[cfg(feature = "location")]
         if let Some(redirect) = ps.get::<bool>("redirectlocation") {

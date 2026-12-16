@@ -2522,3 +2522,38 @@ fn server_redirection_is_rejected_over_hvsocket() {
         .expect_err("redirection must fail over a Hyper-V socket");
     assert!(error.to_string().contains("Hyper-V socket"), "{error}");
 }
+
+// oracle: reference Windows App 2.0.1747.0 msrdc.exe as recorded in crates/ironrdp-w365/PROTOCOL.md §Interactive Entra authentication, Acceptance, where the `.rdp` property `redirectwebsignin` enables web sign-in redirection
+// oracle: mutant a `redirectwebsignin` value that can only turn the channel on
+#[rstest::rstest]
+#[case::enabled(true)]
+#[case::disabled(false)]
+fn redirectwebsignin_sets_web_sign_in_redirection(#[case] enabled: bool) {
+    let mut properties = ironrdp_propertyset::PropertySet::new();
+    properties.set_redirect_web_sign_in(enabled);
+
+    // The property set is applied after the explicit setter, so it overrides the opposite choice.
+    let config = complete_builder()
+        .with_interactive_entra_auth(!enabled)
+        .with_property_set(&properties)
+        .expect("valid web sign-in property")
+        .build()
+        .expect("complete config");
+
+    assert_eq!(config.channels().interactive_entra_auth, enabled);
+}
+
+// oracle: contract crates/ironrdp-client/README.md, where `with_interactive_entra_auth` writes `redirectwebsignin` like the other channel setters
+// oracle: mutant `with_interactive_entra_auth` no longer writing the property
+#[rstest::rstest]
+#[case::enabled(true)]
+#[case::disabled(false)]
+fn web_sign_in_redirection_writes_redirectwebsignin(#[case] enabled: bool) {
+    let config = complete_builder()
+        .with_interactive_entra_auth(!enabled)
+        .with_interactive_entra_auth(enabled)
+        .build()
+        .expect("complete config");
+
+    assert_eq!(config.properties().redirect_web_sign_in(), Some(enabled));
+}

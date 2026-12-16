@@ -387,7 +387,8 @@ pub enum RdpOutputEvent {
     #[cfg(feature = "w365")]
     ScreenCaptureSaved(ironrdp_w365::screen_capture::SaveResult),
     /// The session host asked for an interactive Microsoft Entra sign-in over the
-    /// `Microsoft::Windows::RDS::InteractiveEntraAuth` channel.
+    /// `Microsoft::Windows::RDS::WebSignInRedirection` channel or its earlier name
+    /// `Microsoft::Windows::RDS::InteractiveEntraAuth`.
     ///
     /// Acquire an RDS AAD token for the request's resource and answer with
     /// [`InteractiveEntraAuthRequest::grant`](crate::interactive_entra::InteractiveEntraAuthRequest::grant).
@@ -3011,11 +3012,8 @@ fn build_connector(
 
     #[cfg(feature = "entra-auth")]
     if config.channels.interactive_entra_auth {
-        drdynvc = drdynvc.with_dynamic_channel(crate::interactive_entra::InteractiveEntraAuthChannel::new(
-            config.destination.name().to_owned(),
-            input_sender.clone(),
-            output_event_sender.clone(),
-        ));
+        drdynvc =
+            crate::interactive_entra::register(input_sender, output_event_sender, drdynvc, config.destination.name());
     }
 
     #[cfg(all(windows, feature = "vmconnect"))]

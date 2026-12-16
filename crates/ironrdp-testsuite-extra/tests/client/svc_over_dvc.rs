@@ -185,6 +185,26 @@ fn rdpdr_dvc_option_selects_the_transport(#[case] dvc: bool, #[case] expected: (
     assert_eq!(actual, expected);
 }
 
+// oracle: reference Windows App 2.0.1485.0 and 2.0.1747.0 as recorded in crates/ironrdp-w365/PROTOCOL.md §Interactive Entra authentication, which run the exchange on InteractiveEntraAuth and WebSignInRedirection respectively, only when it is enabled
+// oracle: mutant the connector build no longer registering the processor
+#[rstest]
+#[case::off(false)]
+#[case::on(true)]
+fn interactive_entra_auth_option_selects_both_listeners(#[case] enabled: bool) {
+    let config = config(|builder| builder.with_interactive_entra_auth(enabled));
+    let mut connector = ironrdp_client::__test_build_connector(&config, None).expect("build connector");
+
+    let actual = (
+        listens_for(&mut connector, ironrdp_client::interactive_entra::CHANNEL_NAME),
+        listens_for(
+            &mut connector,
+            ironrdp_client::interactive_entra::WEB_SIGN_IN_REDIRECTION_CHANNEL_NAME,
+        ),
+    );
+
+    assert_eq!(actual, (enabled, enabled));
+}
+
 /// A copy on the local clipboard reaches the server on `CLIPRDR_DVC`, one clipboard PDU per DVC message.
 // oracle: reference crates/ironrdp-cliprdr/PROTOCOL.md § Framing
 // oracle: spec MS-RDPECLIP §1.3.2.1
