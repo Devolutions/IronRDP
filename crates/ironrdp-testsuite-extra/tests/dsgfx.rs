@@ -11,7 +11,7 @@ use std::time::Instant;
 use ironrdp_client::dsgfx::{DirectStreamGraphicsChannel, STREAM_TIMEOUT_DISCONNECT_REASON, SourceDecoders};
 use ironrdp_client::h264::H264DecoderFactory;
 use ironrdp_directstream::media::{MediaChannels, PixelFormat, VideoFrame};
-use ironrdp_directstream::rtp::AccessUnit;
+use ironrdp_directstream::rtp::{AccessUnit, MAX_ACCESS_UNIT};
 use ironrdp_directstream::srtp::{DtlsSide, SrtpProfile, SrtpSender};
 use ironrdp_directstream_tokio::{DatagramTransport as _, VideoStream, spawn_video_receiver};
 
@@ -357,7 +357,7 @@ fn picture_overlapping_the_image_edge_is_clipped_to_it() {
     );
 }
 
-// oracle: reference crates/ironrdp-directstream/src/media.rs PixelFormat::Bgrx32, which stores B, G, R, X, painted as the opaque RGBA the session image takes
+// oracle: mutant Bgrx32 pixels painted without swapping blue and red
 #[test]
 fn bgrx_picture_is_painted_as_rgba() {
     let mut harness = Harness::on_desktop();
@@ -659,6 +659,65 @@ fn each_rtp_source_decodes_with_a_decoder_of_its_own() {
     );
 }
 
+/// A decoder recording the first byte of each access unit it decodes.
+struct RecordingDecoder(Arc<Mutex<Vec<u8>>>);
+
+impl H264Decoder for RecordingDecoder {
+    fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        self.0.lock().unwrap().push(data[0]);
+        Ok(DecodedFrame::new(vec![0, 0, 0, 0xFF], 1, 1))
+    }
+}
+
+// oracle: mutant source decoders bounding the access units kept for a starting decoder by count only
+#[test]
+fn starting_decoder_keeps_a_bounded_number_of_bytes() {
+    let first_bytes = Arc::new(Mutex::new(Vec::new()));
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Arc::new(Mutex::new(released));
+    let factory = {
+        let first_bytes = Arc::clone(&first_bytes);
+        H264DecoderFactory::new(move || {
+            // The decoder of the second source starts only once the test releases it.
+            released.lock().unwrap().recv().expect("release");
+            let decoder: Box<dyn H264Decoder> = Box::new(RecordingDecoder(Arc::clone(&first_bytes)));
+            Some(decoder)
+        })
+    };
+    let mut decoders = SourceDecoders::new(factory, Box::new(NumberedDecoder(0)));
+    let unit = |first_byte: u8, len: usize| AccessUnit {
+        timestamp: 0,
+        data: vec![first_byte; len],
+        is_keyframe: false,
+        ssrc: 9,
+    };
+    assert!(
+        decoders.decode(&access_unit(7)).is_some(),
+        "the first source takes the ready decoder"
+    );
+
+    // Five of the largest access units while the decoder starts: more than the bytes kept, though fewer than the
+    // units kept.
+    for number in 1..=5 {
+        assert!(decoders.decode(&unit(number, MAX_ACCESS_UNIT)).is_none());
+    }
+    release.send(()).expect("release");
+    let started = Instant::now();
+    while decoders.decode(&unit(0xEE, 1)).is_none() {
+        assert!(started.elapsed() < DEADLINE, "decoder in time");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let large: Vec<u8> = first_bytes
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .filter(|byte| *byte != 0xEE)
+        .collect();
+    assert_eq!(large, [5], "the units before the overflow were dropped");
+}
+
 // oracle: spec RFC 6184 §5.6, a single NAL unit packet carrying the access unit, and reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §DsGfx channel, Stream start and update rect for where the picture goes
 #[tokio::test]
 async fn srtp_video_is_painted_through_the_dsgfx_channel() {
@@ -719,7 +778,7 @@ async fn srtp_video_is_painted_through_the_dsgfx_channel() {
     drop(host);
 }
 
-// oracle: reference crates/ironrdp-directstream/src/dsgfx/client.rs DsGfxHandler::destroy_stream, which releases a stream when the channel closes, and DsGfxClient::media_channel_available, which the embedder calls for each offered media channel
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §Media channel availability, where DirectStream's report of an available media channel lets the stream on it start, and §Stream stop and stream destroy, which releases the stream's receiver
 #[test]
 fn reopened_channel_restarts_streams_on_the_offered_media_channel() {
     let mut harness = Harness::confirmed(2);
@@ -762,7 +821,7 @@ fn moved_stream_and_resized_image_repaint_the_last_picture() {
     assert_eq!(pixel_at(rgba, 4, 3, 3), [1, 1, 0x80, 0xFF]);
 }
 
-// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §DsGfx channel, Stream start and update rect, which opens the media channel at stream start once DirectStream reported it available, and crates/ironrdp-directstream/src/dsgfx/client.rs DsGfxClient::media_channel_available, which marks one stream per report
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §Media channel availability, where DirectStream's report of an available media channel marks a stream on it, and §Stream start and update rect, which opens the media channel at stream start once it is available
 #[test]
 fn stream_created_after_the_last_one_was_destroyed_opens_the_offered_media_channel() {
     let mut harness = Harness::confirmed(2);

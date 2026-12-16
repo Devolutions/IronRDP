@@ -33,7 +33,7 @@ use ironrdp_directstream::dsgfx::client::{
 };
 use ironrdp_directstream::dsgfx::pdu::{Size, StreamCreatePdu, StreamId};
 use ironrdp_directstream::media::{MediaChannels, MediaError, MediaFrameSink, PixelFormat, VideoFrame};
-use ironrdp_directstream::rtp::AccessUnit;
+use ironrdp_directstream::rtp::{AccessUnit, MAX_ACCESS_UNIT};
 use ironrdp_directstream_tokio::{DirectStreamConnection, VideoDecoder, spawn_video_receiver};
 use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DvcMessage, DvcProcessor};
 use ironrdp_egfx::decode::H264Decoder;
@@ -334,6 +334,20 @@ struct SharedStream {
     deadline: Option<Instant>,
 }
 
+impl SharedStream {
+    /// A stream on `media_channel` that is neither placed nor running and has no picture yet.
+    fn new(media_channel: String, deadline: Option<Instant>) -> Self {
+        Self {
+            media_channel,
+            target: None,
+            running: None,
+            frame: None,
+            unpainted: false,
+            deadline,
+        }
+    }
+}
+
 /// Opens and closes media channels as the DsGfx client asks, and keeps each stream's target rectangle.
 ///
 /// INVARIANT: `shared`'s lock is never held while `media` is locked here, because a media sink runs with `media`
@@ -401,31 +415,19 @@ impl DsGfxHandler for StreamPresenter {
         if self.offered.contains(&media_channel) {
             state.available.push(media_channel.clone());
         }
-        state.streams.insert(
-            stream.stream_id,
-            SharedStream {
-                media_channel,
-                target: None,
-                running: None,
-                frame: None,
-                unpainted: false,
-                deadline,
-            },
-        );
+        state
+            .streams
+            .insert(stream.stream_id, SharedStream::new(media_channel, deadline));
     }
 
     fn present_stream(&mut self, stream_id: StreamId, media_channel_name: &[u8], target: TargetRect) {
         let media_channel = String::from_utf8_lossy(media_channel_name).into_owned();
         debug!(?stream_id, %media_channel, ?target, "Presenting a DirectStream stream");
         let mut state = self.shared.lock();
-        let stream = state.streams.entry(stream_id).or_insert_with(|| SharedStream {
-            media_channel,
-            target: None,
-            running: None,
-            frame: None,
-            unpainted: false,
-            deadline: None,
-        });
+        let stream = state
+            .streams
+            .entry(stream_id)
+            .or_insert_with(|| SharedStream::new(media_channel, None));
         stream.target = Some(target);
         stream.unpainted = true;
     }
@@ -810,6 +812,10 @@ const MAX_SOURCE_DECODERS: usize = 4;
 /// Most access units kept for a source while its decoder starts; more drop them all until the next keyframe.
 const MAX_PENDING_UNITS: usize = 120;
 
+/// Most bytes of access units kept for a source while its decoder starts, room for four of the largest; more drop them
+/// all until the next keyframe.
+const MAX_PENDING_BYTES: usize = 4 * MAX_ACCESS_UNIT;
+
 /// Decodes the access units of each RTP source of a media channel with a decoder of its own.
 ///
 /// The first source uses the decoder passed in; each further source starts one from the factory on another thread,
@@ -872,7 +878,11 @@ impl SourceDecoders {
                     *source = SourceDecoder::Ready(ready);
                 }
                 Err(TryRecvError::Empty) => {
-                    if unit.is_keyframe || MAX_PENDING_UNITS <= pending.len() {
+                    let pending_bytes: usize = pending.iter().map(|pending| pending.data.len()).sum();
+                    if unit.is_keyframe
+                        || MAX_PENDING_UNITS <= pending.len()
+                        || MAX_PENDING_BYTES < pending_bytes + unit.data.len()
+                    {
                         pending.clear();
                     }
                     pending.push(unit.clone());
