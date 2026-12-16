@@ -2675,6 +2675,7 @@ mod tests {
         let on_kept = next_request(&mut rx);
 
         let out = backend.release(200).unwrap();
+        // oracle: mutant a cancellation answered with a status other than STATUS_CANCELLED.
         assert_eq!(
             out.iter().map(completed).collect::<Vec<_>>(),
             [(1, u32::from(NtStatus::CANCELLED))]
@@ -2724,6 +2725,7 @@ mod tests {
                 ..DriveReply::default()
             })
             .unwrap();
+        // oracle: mutant a cancellation answered with a status other than STATUS_CANCELLED.
         assert_eq!(
             out.iter().map(completed).collect::<Vec<_>>(),
             [(1, 0), (2, u32::from(NtStatus::CANCELLED))]
@@ -2745,6 +2747,7 @@ mod tests {
         assert!(!backend.has_drive(200));
 
         let out = backend.handle(read_on(200, 1)).unwrap();
+        // oracle: mutant a cancellation answered with a status other than STATUS_CANCELLED.
         assert_eq!(
             out.iter().map(completed).collect::<Vec<_>>(),
             [(1, u32::from(NtStatus::CANCELLED))]
@@ -2764,15 +2767,67 @@ mod tests {
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
-    fn releasing_a_drive_drops_its_handles_and_listings() {
-        // oracle: mutant a released drive's handles and listings kept.
+    fn a_released_drives_handles_and_listings_do_not_outlive_it() {
+        // oracle: mutant a released drive's handle or unfinished listing served again once its device ID is added back.
         let (mut backend, mut rx) = backend();
-        open(&mut backend, &mut rx, 1);
+        create_at(&mut backend, &mut rx, (1, 5), "\\docs", FILE_OPENED);
+        let query = |completion_id, initial_query| {
+            ServerDriveIoRequest::ServerDriveQueryDirectoryRequest(ServerDriveQueryDirectoryRequest {
+                device_io_request: io(5, completion_id, MajorFunction::DirectoryControl),
+                file_info_class_lvl: FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION,
+                initial_query,
+                path: "\\docs\\*".to_owned(),
+            })
+        };
+        backend.handle(query(2, 1)).unwrap();
+        let request = next_request(&mut rx);
+        let entry = |name: &str| DriveStat {
+            name: name.to_owned(),
+            ..DriveStat::default()
+        };
         backend
-            .listings
-            .insert((100, 7), VecDeque::from([DriveStat::default()]));
+            .complete(DriveReply {
+                id: request.id,
+                entries: vec![entry("."), entry("..")],
+                ..DriveReply::default()
+            })
+            .unwrap();
+
         backend.release(100).unwrap();
-        assert!(backend.files.is_empty() && backend.listings.is_empty());
+        backend
+            .add(DriveSpec {
+                device_id: 100,
+                name: "Work".to_owned(),
+            })
+            .unwrap();
+
+        assert_eq!(
+            watch(&mut backend, 3, 5, false),
+            [(3, u32::from(NtStatus::UNSUCCESSFUL))]
+        );
+        let out = backend.handle(query(4, 0)).unwrap();
+        assert_eq!(
+            out.iter().map(completed).collect::<Vec<_>>(),
+            [(4, u32::from(NtStatus::NO_MORE_FILES))]
+        );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_rejected_drives_device_id_is_free_at_once() {
+        // The channel releases a drive the server rejected without withdrawing it.
+        let (mut backend, mut rx) = backend();
+        backend.add(thesis()).unwrap();
+        backend.handle(read_on(100, 1)).unwrap();
+        next_request(&mut rx);
+        backend.handle(read_on(200, 2)).unwrap();
+        next_request(&mut rx);
+
+        // oracle: mutant a cancellation sent ahead of an earlier request's completion.
+        assert!(backend.release(200).unwrap().is_empty());
+        // oracle: mutant a rejected drive's device ID held, as a withdrawn drive's is, until its cancellations have gone out.
+        assert!(backend.departing().is_empty());
+        assert!(backend.add(thesis()).is_ok());
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -2784,6 +2839,7 @@ mod tests {
         watch(&mut backend, 2, 5, false);
 
         let out = backend.release(100).unwrap();
+        // oracle: mutant a cancellation answered with a status other than STATUS_CANCELLED.
         assert_eq!(
             out.iter().map(completed).collect::<Vec<_>>(),
             [(2, u32::from(NtStatus::CANCELLED))]

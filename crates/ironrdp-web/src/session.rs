@@ -4266,6 +4266,7 @@ mod tests {
                 ..DriveReply::default()
             },
         );
+        // oracle: mutant a cancellation answered with a status other than STATUS_CANCELLED.
         assert_eq!(
             sent(&answered),
             [
@@ -4516,6 +4517,27 @@ mod tests {
         assert_eq!(rdpdr_device_id(f64::from(u32::MAX), "drive").unwrap(), u32::MAX);
         for invalid in [0.0, -1.0, 2.5, f64::from(u32::MAX) + 1.0, f64::NAN, f64::INFINITY] {
             assert!(rdpdr_device_id(invalid, "printer").is_err(), "{invalid} accepted");
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn the_drive_extensions_read_the_shapes_javascript_sends() {
+        // oracle: mutant the keys read drifting from what web-client/iron-remote-desktop-rdp/src/extensions.ts sends
+        // (`add_drive` with `{ deviceId, name }`, `remove_drive` with `{ deviceId }`), or a mistyped key read as another value.
+        let json = |text: &str| js_sys::JSON::parse(text).expect("valid JSON");
+
+        let spec = parse_drive(json(r#"{"deviceId":1000,"name":"Thesis"}"#)).unwrap();
+        assert_eq!((spec.device_id, spec.name.as_str()), (1000, "Thesis"));
+        let removal = json(r#"{"deviceId":1000}"#).unchecked_into::<js_sys::Object>();
+        assert_eq!(parse_drive_device_id(&removal).unwrap(), 1000);
+
+        for text in [
+            r#"{"deviceId":"1000","name":"Thesis"}"#,
+            r#"{"deviceId":1000,"name":7}"#,
+            r#"{"name":"Thesis"}"#,
+        ] {
+            assert!(parse_drive(json(text)).is_err(), "{text} accepted");
         }
     }
 
