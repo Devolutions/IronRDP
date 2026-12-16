@@ -69,7 +69,11 @@ pub fn parse_mpeg2_video_info(format: &[u8]) -> Option<AvcConfig> {
     })
 }
 
-/// Parses an `AVCDecoderConfigurationRecord` (ISO/IEC 14496-15 5.3.3.1, the `avcC` box), as browsers send it.
+/// Parses an `AVCDecoderConfigurationRecord`, the `avcC` box, as browsers send it.
+///
+/// [ISO/IEC 14496-15] 5.3.3.1 AVC decoder configuration record.
+///
+/// [ISO/IEC 14496-15]: https://www.iso.org/standard/83336.html
 pub fn parse_avcc(record: &[u8]) -> Option<AvcConfig> {
     let [
         version,
@@ -100,9 +104,12 @@ pub fn parse_avcc(record: &[u8]) -> Option<AvcConfig> {
     })
 }
 
-/// Parses an `HEVCDecoderConfigurationRecord` (ISO/IEC 14496-15 8.3.3.1, the `hvcC` box), as browsers send it.
+/// Parses an `HEVCDecoderConfigurationRecord`, the `hvcC` box, as browsers send it.
 ///
+/// [ISO/IEC 14496-15] 8.3.3.1 HEVC decoder configuration record.
 /// Every NAL unit of the record's arrays is kept, in order.
+///
+/// [ISO/IEC 14496-15]: https://www.iso.org/standard/83336.html
 pub fn parse_hvcc(record: &[u8]) -> Option<AvcConfig> {
     /// Offset of the byte whose low two bits are `lengthSizeMinusOne`.
     const LENGTH_SIZE_OFFSET: usize = 1 /* configurationVersion */
