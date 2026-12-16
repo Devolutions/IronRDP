@@ -112,9 +112,9 @@ fn client_license_info_reencodes_the_annotated_pdu() {
 
 // oracle: spec [MS-RDPELE] 2.2.2.6.1 and 2.2.2.1.1 include the UTF-16LE terminators in both byte counts.
 #[rstest]
-#[case::company("é", "A", b"\x04\0\0\0\xe9\0\0\0", b"\x04\0\0\0A\0\0\0")]
-#[case::product("A", "😀", b"\x04\0\0\0A\0\0\0", b"\x06\0\0\0\x3d\xd8\0\xde\0\0")]
-#[case::both("é", "😀", b"\x04\0\0\0\xe9\0\0\0", b"\x06\0\0\0\x3d\xd8\0\xde\0\0")]
+#[case::company("\u{e9}", "A", b"\x04\0\0\0\xe9\0\0\0", b"\x04\0\0\0A\0\0\0")]
+#[case::product("A", "\u{1f600}", b"\x04\0\0\0A\0\0\0", b"\x06\0\0\0\x3d\xd8\0\xde\0\0")]
+#[case::both("\u{e9}", "\u{1f600}", b"\x04\0\0\0\xe9\0\0\0", b"\x06\0\0\0\x3d\xd8\0\xde\0\0")]
 fn license_information_unicode(
     #[case] company: &str,
     #[case] product: &str,
