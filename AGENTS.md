@@ -22,7 +22,8 @@ Crate changelogs (`crates/*/CHANGELOG.md`) are written only in release PRs, foll
 `cargo xtask ci -v` runs the CI checks locally.
 Think before silencing a lint, then use `#[expect(clippy::<lint>, reason = "...")]` so the suppression explains itself and expires when it stops being needed.
 Write Rust with the `rust-style` skill and tests with the `test-writer` skill.
-Most tests belong in `ironrdp-testsuite-core` and `ironrdp-testsuite-extra`, not inline in the crate; see `ARCHITECTURE.md` § Testing.
+Put portable Sans-I/O tests in [Core](crates/ironrdp-testsuite-core/AGENTS.md) and tests that need I/O, native backends or other Extra dependencies in [Extra](crates/ironrdp-testsuite-extra/AGENTS.md).
+Any separate harness, including inline unit tests, needs a [justified exception](ARCHITECTURE.md#when-a-separate-harness-is-justified).
 Preserve the core-tier invariants listed in `ARCHITECTURE.md`; no tool checks them.
 
 ## Untested-property comments
