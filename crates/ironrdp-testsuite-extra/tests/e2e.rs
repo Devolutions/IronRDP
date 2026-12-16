@@ -1870,6 +1870,10 @@ async fn serve_one_pdu(
 
 /// Sends echo requests and serves the client session until the server reports
 /// the round trip for `payload`, or five seconds pass.
+///
+/// The server drops a request sent before the client has opened the ECHO channel, so a request sent then is sent
+/// again as soon as the channel is open, instead of after the next 20 PDUs: with no PDUs to serve, those take three
+/// of the five seconds.
 async fn drive_echo_round_trip(
     stage: &mut ActiveStage,
     framed: &mut Framed<TokioStream<TlsStream<TcpStream>>>,
@@ -1880,6 +1884,7 @@ async fn drive_echo_round_trip(
     let deadline = Instant::now() + Duration::from_secs(5);
 
     while Instant::now() < deadline {
+        let sent_while_open = echo_handle.is_channel_open();
         echo_handle.send_request(payload.to_vec()).expect("send echo request");
 
         for _ in 0..20 {
@@ -1892,6 +1897,9 @@ async fn drive_echo_round_trip(
             }
 
             serve_one_pdu(stage, framed, &mut image).await;
+            if !sent_while_open && echo_handle.is_channel_open() {
+                break;
+            }
         }
     }
 
