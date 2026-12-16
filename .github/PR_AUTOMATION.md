@@ -37,8 +37,8 @@ A fresh run still respects the [review policy](#classification-and-review-policy
 
 ## Review pipeline
 
-Classification and review use [Helmcode's OpenAI-compatible endpoint](https://api.helmcode.com/v1).
-The classifier and all reviewers use `glm5.3`.
+Classification and review use [OpenRouter's OpenAI-compatible endpoint](https://openrouter.ai/api/v1).
+The classifier and all reviewers use `z-ai/glm-5.3`.
 
 The pipeline performs these stages:
 
@@ -327,7 +327,7 @@ The final writer rechecks the current head, current review policy, authoritative
 Model-execution jobs have read-only or empty permissions.
 The run summary links the pull request the run resolved.
 
-Four static classifier lanes allow at most four classifier jobs to invoke Helmcode at once.
+Four static classifier lanes allow at most four classifier jobs to invoke OpenRouter at once.
 Seven static caller-job lanes lock each reusable review pipeline from evidence through its result.
 Each pipeline allows at most three specialist requests at once, for at most 25 model requests across the classifier and reviewer lanes.
 The general reviewer starts only after all specialists finish.
@@ -354,7 +354,7 @@ If GitHub rejects review creation on a closed unmerged pull request, the lease c
 
 ## Configuration and upgrades
 
-Every Helmcode job declares:
+Every OpenRouter job declares:
 
 ```yaml
 environment: llm-providers
@@ -363,19 +363,17 @@ environment: llm-providers
 Every model invocation receives its credential through:
 
 ```yaml
-api-key: ${{ secrets.HELMCODE_GLM_API_KEY }}
+api-key: ${{ secrets.OPENROUTER_API_KEY }}
 ```
 
-The environment must contain the secret named exactly `HELMCODE_GLM_API_KEY`.
+The environment must contain the secret named exactly `OPENROUTER_API_KEY`.
 Do not add a second provider secret or expose this key through prompts, files, outputs, logs, summaries, fixtures, diagnostics, or unrelated child processes.
 
 Agent configuration lives in `.github/pr-automation/agents` on the base branch.
 Configuration fixes model selection, prompts, schemas, methodologies, filesystem capabilities, and execution limits.
-Models cannot alter these values or the Helmcode endpoint.
+Models cannot alter these values or the OpenRouter endpoint.
 
-When Helmcode exposes GLM-5.3-Flash, consider trialing it for classification first.
-If GLM-5.3 reviewer costs become too high and the trial performs well, consider migrating the reviewers too.
-Keep classification in its own job so the static classifier lanes continue to bound Helmcode concurrency.
+Keep classification in its own job so the static classifier lanes continue to bound OpenRouter concurrency.
 
 ## Label setup
 

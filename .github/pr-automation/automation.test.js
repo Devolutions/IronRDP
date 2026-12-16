@@ -1124,10 +1124,14 @@ test("reusable review keeps inherited secrets inside the trusted workflow", () =
 
   assert.match(caller, /uses: \.\/\.github\/workflows\/review-pipeline\.yml/);
   assert.match(caller, /secrets: inherit/);
-  for (const name of ["specialists", "general"]) {
-    const job = workflowJob(reviewWorkflow, name);
+  for (const job of [
+    workflowJob(readWorkflow(), "classifier"),
+    workflowJob(reviewWorkflow, "specialists"),
+    workflowJob(reviewWorkflow, "general"),
+  ]) {
+    assert.match(job, /^\s*base-url: https:\/\/openrouter\.ai\/api\/v1\s*$/m);
     assert.match(job, /environment: llm-providers/);
-    assert.match(job, /api-key: \$\{\{ secrets\.HELMCODE_GLM_API_KEY \}\}/);
+    assert.match(job, /api-key: \$\{\{ secrets\.OPENROUTER_API_KEY \}\}/);
   }
   assert.match(reviewWorkflow, /WORKFLOW_SHA: \$\{\{ github\.workflow_sha \}\}/);
   assert.match(reviewWorkflow,
@@ -1737,7 +1741,7 @@ test("review skills own methodology while stage prompts own pipeline contracts",
 
   for (const agent of ["classifier", ...REVIEWER_ORDER, "general-reviewer"]) {
     const config = JSON.parse(fs.readFileSync(path.join(__dirname, "agents", `${agent}.json`), "utf8"));
-    assert.equal(config.model, "glm5.3");
+    assert.equal(config.model, "z-ai/glm-5.3");
     assert.equal(config.max_tool_calls > 0, true);
     if (REVIEWER_ORDER.includes(agent)) {
       assert.equal(config.id, agent);

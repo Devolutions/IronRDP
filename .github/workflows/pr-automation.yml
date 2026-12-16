@@ -537,8 +537,8 @@ jobs:
         continue-on-error: true
         uses: ./.github/actions/openai-agent
         with:
-          api-key: ${{ secrets.HELMCODE_GLM_API_KEY }}
-          base-url: https://api.helmcode.com/v1
+          api-key: ${{ secrets.OPENROUTER_API_KEY }}
+          base-url: https://openrouter.ai/api/v1
           config-file: .github/pr-automation/agents/classifier.json
           normalizer: .github/pr-automation/output-normalizer.js#normalizeClassifier
 
