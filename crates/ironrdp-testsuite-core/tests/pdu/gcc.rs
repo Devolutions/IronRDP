@@ -1145,6 +1145,14 @@ fn from_buffer_correctly_parses_conference_create_response() {
     assert_eq!(*CONFERENCE_CREATE_RESPONSE, decode(buffer.as_slice()).unwrap());
 }
 
+// oracle: spec MS-RDPBCGR §4.1.4 (ConferenceCreateResponse::nodeID = 0x760a + 1001 = 30218 + 1001 = 31219)
+#[test]
+fn decoded_conference_create_response_reports_its_node_id() {
+    let response: ConferenceCreateResponse = decode(CONFERENCE_CREATE_RESPONSE_BUFFER.as_slice()).unwrap();
+
+    assert_eq!(response.user_id(), 31219);
+}
+
 #[test]
 fn to_buffer_correctly_serializes_conference_create_response() {
     let data = CONFERENCE_CREATE_RESPONSE.clone();

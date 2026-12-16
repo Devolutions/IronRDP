@@ -226,6 +226,14 @@ impl ConferenceCreateResponse {
         Ok(Self { user_id, gcc_blocks })
     }
 
+    /// Returns the T.124 `nodeID` of the GCC Conference Create Response carried in the [2.2.1.4] Server MCS Connect
+    /// Response PDU with GCC Conference Create Response.
+    ///
+    /// [2.2.1.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/927de44c-7fe8-4206-a14f-e5517dc24b1c
+    pub fn user_id(&self) -> u16 {
+        self.user_id
+    }
+
     pub fn gcc_blocks(&self) -> &ServerGccBlocks {
         &self.gcc_blocks
     }
