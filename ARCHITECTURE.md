@@ -625,8 +625,8 @@ For each exception, explain why neither suite suffices and show at least one of 
 
 Private access, existing practice, migration effort and platform specificity alone do not justify exceptions.
 `xtask` qualifies as independent infrastructure.
-Its tests currently run with the workspace tests.
-Give them a separate invocation parallel to product checks and exclude `xtask` from the product test command.
+`cargo test --workspace` skips its harness.
+CI runs `cargo test --locked -p xtask --bin xtask` in parallel with product checks.
 
 #### Exercising a process
 
