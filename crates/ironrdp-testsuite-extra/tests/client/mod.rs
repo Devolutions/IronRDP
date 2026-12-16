@@ -11,6 +11,7 @@ mod config;
 mod core_input;
 mod egfx_cache;
 mod entra;
+mod geometry_tracking;
 mod input;
 mod multipoint;
 mod network_characteristics;
