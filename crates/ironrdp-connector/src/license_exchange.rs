@@ -4,7 +4,7 @@ use core::{fmt, mem};
 use std::str;
 use std::sync::Arc;
 
-use ironrdp_core::WriteBuf;
+use ironrdp_core::{WriteBuf, decode};
 use ironrdp_pdu::rdp::headers::BasicSecurityHeaderFlags;
 use ironrdp_pdu::rdp::server_license::{self, LicenseInformation, LicensePdu, ServerLicenseError};
 use ironrdp_pdu::{PduHint, mcs};
@@ -66,10 +66,6 @@ pub struct LicenseExchangeSequence {
     pub hardware_id: [u32; 4],
     pub license_cache: Arc<dyn LicenseCache>,
     pub rng: Arc<dyn LicenseRng>,
-    /// Shared RC4 state for servers that accept encrypted licensing responses.
-    pub rdp_security: Option<SharedSecurity>,
-    /// Certificate from Server Security Data, used only when the license request omits its own.
-    pub server_certificate: Option<server_license::ServerCertificate>,
 }
 
 // Use RefUnwindSafe so that types that embed LicenseCache remain UnwindSafe
@@ -144,43 +140,26 @@ impl LicenseExchangeSequence {
             hardware_id,
             license_cache,
             rng: Arc::new(DefaultLicenseRng),
-            rdp_security: None,
-            server_certificate: None,
         }
     }
 
-    fn response_security(&self, header: &server_license::LicenseHeader) -> Option<&SharedSecurity> {
-        // Servers advertise their ability to decrypt licensing responses on each licensing PDU.
-        self.rdp_security.as_ref().filter(|_| {
-            header
-                .security_header
-                .flags
-                .contains(BasicSecurityHeaderFlags::LICENSE_ENCRYPT_CS)
-        })
-    }
-}
-
-impl Sequence for LicenseExchangeSequence {
-    fn next_pdu_hint(&self) -> Option<&dyn PduHint> {
-        match self.state {
-            LicenseExchangeState::Consumed => None,
-            LicenseExchangeState::NewLicenseRequest => Some(&ironrdp_pdu::X224_HINT),
-            LicenseExchangeState::PlatformChallenge { .. } => Some(&ironrdp_pdu::X224_HINT),
-            LicenseExchangeState::UpgradeLicense { .. } => Some(&ironrdp_pdu::X224_HINT),
-            LicenseExchangeState::LicenseExchanged => None,
-        }
-    }
-
-    fn state(&self) -> &dyn State {
-        &self.state
-    }
-
-    fn step(
+    pub(crate) fn step_with_security(
         &mut self,
+        rdp_security: Option<&SharedSecurity>,
+        server_certificate: Option<&[u8]>,
         input: &[u8],
-        _received_at: Option<MonotonicInstant>,
         output: &mut WriteBuf,
     ) -> ConnectorResult<Written> {
+        // Servers advertise their ability to decrypt licensing responses on each licensing PDU.
+        let response_security = |header: &server_license::LicenseHeader| {
+            rdp_security.filter(|_| {
+                header
+                    .security_header
+                    .flags
+                    .contains(BasicSecurityHeaderFlags::LICENSE_ENCRYPT_CS)
+            })
+        };
+
         let (written, next_state) = match mem::take(&mut self.state) {
             LicenseExchangeState::Consumed => {
                 return Err(general_err!(
@@ -201,7 +180,10 @@ impl Sequence for LicenseExchangeSequence {
                         debug!(message = ?license_request, "Received");
                         // MS-RDPELE section 2.2.2.1 permits an empty certificate blob on an encrypted connection.
                         if license_request.server_certificate.is_none() {
-                            license_request.server_certificate = self.server_certificate.take();
+                            license_request.server_certificate = server_certificate
+                                .map(decode)
+                                .transpose()
+                                .map_err(ConnectorError::decode)?;
                         }
                         let mut client_random = [0u8; server_license::RANDOM_NUMBER_SIZE];
                         let mut premaster_secret = [0u8; server_license::PREMASTER_SECRET_SIZE];
@@ -238,7 +220,7 @@ impl Sequence for LicenseExchangeSequence {
 
                                     let pdu: LicensePdu = client_license_info.into();
                                     let written = encode_with_security_header(
-                                        self.response_security(&license_request.license_header),
+                                        response_security(&license_request.license_header),
                                         send_data_indication_ctx.initiator_id,
                                         send_data_indication_ctx.channel_id,
                                         &pdu,
@@ -271,7 +253,7 @@ impl Sequence for LicenseExchangeSequence {
 
                                     let pdu: LicensePdu = new_license_request.into();
                                     let written = encode_with_security_header(
-                                        self.response_security(&license_request.license_header),
+                                        response_security(&license_request.license_header),
                                         send_data_indication_ctx.initiator_id,
                                         send_data_indication_ctx.channel_id,
                                         &pdu,
@@ -354,7 +336,7 @@ impl Sequence for LicenseExchangeSequence {
 
                         let pdu: LicensePdu = challenge_response.into();
                         let written = encode_with_security_header(
-                            self.response_security(&challenge.license_header),
+                            response_security(&challenge.license_header),
                             send_data_indication_ctx.initiator_id,
                             send_data_indication_ctx.channel_id,
                             &pdu,
@@ -437,5 +419,30 @@ impl Sequence for LicenseExchangeSequence {
         self.state = next_state;
 
         Ok(written)
+    }
+}
+
+impl Sequence for LicenseExchangeSequence {
+    fn next_pdu_hint(&self) -> Option<&dyn PduHint> {
+        match self.state {
+            LicenseExchangeState::Consumed => None,
+            LicenseExchangeState::NewLicenseRequest => Some(&ironrdp_pdu::X224_HINT),
+            LicenseExchangeState::PlatformChallenge { .. } => Some(&ironrdp_pdu::X224_HINT),
+            LicenseExchangeState::UpgradeLicense { .. } => Some(&ironrdp_pdu::X224_HINT),
+            LicenseExchangeState::LicenseExchanged => None,
+        }
+    }
+
+    fn state(&self) -> &dyn State {
+        &self.state
+    }
+
+    fn step(
+        &mut self,
+        input: &[u8],
+        _received_at: Option<MonotonicInstant>,
+        output: &mut WriteBuf,
+    ) -> ConnectorResult<Written> {
+        self.step_with_security(None, None, input, output)
     }
 }

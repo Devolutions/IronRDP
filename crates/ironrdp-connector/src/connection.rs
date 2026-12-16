@@ -226,12 +226,17 @@ pub struct ConnectionResult {
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/379a020e-9925-4b4f-98f3-7d634e10b411
     pub server_rdp_version: gcc::RdpVersion,
-    /// Pass this state to the active session to continue both RC4 streams in wire order.
-    /// TLS, CredSSP and unencrypted connections have no Standard RDP Security state.
-    pub rdp_security: Option<SharedSecurity>,
 }
 
 impl ConnectionResult {
+    /// Returns the shared RC4 streams, or `None` for enhanced security or unencrypted connections.
+    ///
+    /// After opting in with [`ClientConnector::with_rc4_encryption`], pass this to
+    /// `ActiveStageBuilder::build_with_rdp_security` before sending session traffic.
+    pub fn rdp_security(&self) -> Option<SharedSecurity> {
+        self.activation_factory.rdp_security.clone()
+    }
+
     /// Whether both peers advertised Soft-Sync support for multitransport.
     pub fn multitransport_soft_sync(&self) -> bool {
         self.activation_factory.multitransport_soft_sync()
@@ -515,7 +520,8 @@ pub struct ClientConnector {
     multitransport_request_data: Vec<u8>,
     /// Set via [`ClientConnector::with_license_rng`].
     license_rng: Arc<dyn LicenseRng>,
-    /// Server settings retained from GCC until the Security Exchange.
+    offer_rc4: bool,
+    /// Server settings retained from GCC through the first licensing PDU.
     server_security: Option<gcc::ServerSecurityData>,
     /// The same streams protect licensing, activation and the active session.
     rdp_security: Option<SharedSecurity>,
@@ -553,9 +559,21 @@ impl ClientConnector {
             remote_guard_kerberos: false,
             multitransport_request_data: Vec::new(),
             license_rng: Arc::new(DefaultLicenseRng),
+            offer_rc4: false,
             server_security: None,
             rdp_security: None,
         }
+    }
+
+    /// Offers legacy RC4 encryption only when [`Config::enable_standard_rdp_security`] allows
+    /// Standard RDP Security and the server selects it.
+    ///
+    /// This does not require encryption or authenticate the server.
+    /// Pass [`ConnectionResult::rdp_security`] to `ActiveStageBuilder::build_with_rdp_security`.
+    #[must_use]
+    pub fn with_rc4_encryption(mut self) -> Self {
+        self.offer_rc4 = true;
+        self
     }
 
     /// Require RDS AAD Auth instead of TLS-only logon or CredSSP.
@@ -1641,21 +1659,26 @@ fn multitransport_response(request_id: u32, hr_response: u32) -> rdp::multitrans
 }
 
 fn advance_licensing_exchange(
+    connector: &mut ClientConnector,
     mut license_exchange: LicenseExchangeSequence,
     io_channel_id: u16,
     user_channel_id: u16,
-    message_channel_id: Option<u16>,
     input: &[u8],
-    received_at: Option<MonotonicInstant>,
     output: &mut WriteBuf,
 ) -> ConnectorResult<(Written, ClientConnectorState)> {
-    let written = license_exchange.step(input, received_at, output)?;
+    let server_security = connector.server_security.take();
+    let written = license_exchange.step_with_security(
+        connector.rdp_security.as_ref(),
+        server_security.as_ref().map(|security| security.server_cert.as_slice()),
+        input,
+        output,
+    )?;
 
     let next_state = if license_exchange.state.is_terminal() {
         ClientConnectorState::MultitransportBootstrapping {
             io_channel_id,
             user_channel_id,
-            message_channel_id,
+            message_channel_id: connector.message_channel_id,
             requests_seen: 0,
         }
     } else {
@@ -1970,7 +1993,7 @@ impl Sequence for ClientConnector {
             ClientConnectorState::BasicSettingsExchangeSendInitial { selected_protocol } => {
                 debug!("Basic Settings Exchange");
 
-                let client_gcc_blocks = create_gcc_blocks(
+                let mut client_gcc_blocks = create_gcc_blocks(
                     &self.config,
                     self.cluster_data.as_ref(),
                     selected_protocol,
@@ -1978,6 +2001,11 @@ impl Sequence for ClientConnector {
                         .contains(nego::ResponseFlags::EXTENDED_CLIENT_DATA_SUPPORTED),
                     self.static_channels.values(),
                 )?;
+                if self.offer_rc4 && selected_protocol.is_standard_rdp_security() {
+                    use gcc::EncryptionMethod;
+                    client_gcc_blocks.security.encryption_methods =
+                        EncryptionMethod::BIT_40 | EncryptionMethod::BIT_128 | EncryptionMethod::BIT_56;
+                }
 
                 let connect_initial =
                     mcs::ConnectInitial::with_gcc_blocks(client_gcc_blocks).map_err(ConnectorError::decode)?;
@@ -2022,10 +2050,7 @@ impl Sequence for ClientConnector {
                     ));
                 }
 
-                // Consumed by the Secure Settings Exchange: a non-empty
-                // encryptionMethod turns on the Security Exchange PDU and arms
-                // the cryptor; an empty one keeps the plaintext path.
-                self.server_security = Some(server_gcc_blocks.security);
+                self.server_security = (!security.encryption_method.is_empty()).then_some(server_gcc_blocks.security);
 
                 self.message_channel_id = server_gcc_blocks
                     .message_channel
@@ -2126,11 +2151,7 @@ impl Sequence for ClientConnector {
                     .dynamic_time_zone
                     .as_ref()
                     .filter(|_| self.server_supports_dynamic_dst);
-                let exchange_written = if let Some(server_security) = self
-                    .server_security
-                    .as_ref()
-                    .filter(|s| !s.encryption_method.is_empty())
-                {
+                let exchange_written = if let Some(server_security) = &self.server_security {
                     let method = server_security.encryption_method;
                     let server_random = server_security.server_random.ok_or_else(|| {
                         general_err!("server security data carries no server random although encryption is on")
@@ -2229,13 +2250,6 @@ impl Sequence for ClientConnector {
                 // straight to licensing, as before.
                 let license_exchange = LicenseExchangeSequence {
                     rng: Arc::clone(&self.license_rng),
-                    rdp_security: self.rdp_security.clone(),
-                    server_certificate: self
-                        .server_security
-                        .take()
-                        .filter(|security| !security.encryption_method.is_empty())
-                        .map(|security| decode(&security.server_cert).map_err(ConnectorError::decode))
-                        .transpose()?,
                     ..LicenseExchangeSequence::new(
                         io_channel_id,
                         self.config.credentials.username().unwrap_or("").to_owned(),
@@ -2254,15 +2268,7 @@ impl Sequence for ClientConnector {
                 // nothing was read and the licensing sequence runs from its
                 // first step when the next PDU arrives.
                 if self.message_channel_id.is_some() {
-                    advance_licensing_exchange(
-                        license_exchange,
-                        io_channel_id,
-                        user_channel_id,
-                        self.message_channel_id,
-                        input,
-                        received_at,
-                        output,
-                    )?
+                    advance_licensing_exchange(self, license_exchange, io_channel_id, user_channel_id, input, output)?
                 } else {
                     (
                         Written::Nothing,
@@ -2285,15 +2291,7 @@ impl Sequence for ClientConnector {
             } => {
                 debug!("Licensing Exchange");
 
-                advance_licensing_exchange(
-                    license_exchange,
-                    io_channel_id,
-                    user_channel_id,
-                    self.message_channel_id,
-                    input,
-                    received_at,
-                    output,
-                )?
+                advance_licensing_exchange(self, license_exchange, io_channel_id, user_channel_id, input, output)?
             }
 
             //== Optional Multitransport Bootstrapping ==//
@@ -2527,10 +2525,9 @@ impl Sequence for ClientConnector {
                                         connection_activation.user_channel_id(),
                                     )
                                     .with_multitransport_soft_sync(self.soft_sync_negotiated())
-                                    .with_rdp_security(self.rdp_security.clone()),
+                                    .with_rdp_security(self.rdp_security.take()),
                                     compression_type: self.config.compression_type,
                                     server_rdp_version,
-                                    rdp_security: self.rdp_security.take(),
                                 },
                             }
                         }
@@ -2607,8 +2604,7 @@ fn create_gcc_blocks<'a>(
 ) -> ConnectorResult<gcc::ClientGccBlocks> {
     use ironrdp_pdu::gcc::{
         ClientCoreData, ClientCoreOptionalData, ClientEarlyCapabilityFlags, ClientGccBlocks, ClientNetworkData,
-        ClientSecurityData, ColorDepth, EncryptionMethod, HighColorDepth, MonitorOrientation, SecureAccessSequence,
-        SupportedColorDepths,
+        ClientSecurityData, ColorDepth, HighColorDepth, MonitorOrientation, SecureAccessSequence, SupportedColorDepths,
     };
 
     let max_color_depth = config.bitmap.as_ref().map(|bitmap| bitmap.color_depth).unwrap_or(32);
@@ -2716,14 +2712,7 @@ fn create_gcc_blocks<'a>(
                 },
             },
         },
-        security: ClientSecurityData {
-            encryption_methods: if selected_protocol.is_standard_rdp_security() {
-                EncryptionMethod::BIT_40 | EncryptionMethod::BIT_128 | EncryptionMethod::BIT_56
-            } else {
-                EncryptionMethod::empty()
-            },
-            ext_encryption_methods: 0,
-        },
+        security: ClientSecurityData::no_security(),
         network: if channels.is_empty() {
             None
         } else {

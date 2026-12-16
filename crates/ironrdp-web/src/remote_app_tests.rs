@@ -203,7 +203,6 @@ async fn run_remote_app_session(frames: Vec<Vec<u8>>, launch: Option<ExecutePdu>
             input_flags: InputFlags::empty(),
             enable_server_pointer: false,
             pointer_software_rendering: false,
-            rdp_security: None,
             refresh_rect_support: false,
             suppress_output_support: false,
             window_support_level: Some(WindowSupportLevel::SupportedEx),

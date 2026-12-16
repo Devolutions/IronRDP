@@ -7,7 +7,7 @@ use ironrdp_connector::{
 };
 use ironrdp_core::{Decode as _, ReadCursor, WriteBuf, decode, decode_cursor, encode_vec};
 use ironrdp_pdu::gcc::{ConferenceCreateResponse, EncryptionLevel, EncryptionMethod, ServerSecurityData};
-use ironrdp_pdu::mcs::{ConnectResponse, McsMessage, SendDataIndication, SendDataRequest};
+use ironrdp_pdu::mcs::{ConnectInitial, ConnectResponse, McsMessage, SendDataIndication, SendDataRequest};
 use ironrdp_pdu::nego::{ConnectionConfirm, ResponseFlags, SecurityProtocol};
 use ironrdp_pdu::rdp::capability_sets::{CapabilitySet, GeneralExtraFlags};
 use ironrdp_pdu::rdp::client_info::CompressionType;
@@ -25,6 +25,7 @@ use ironrdp_pdu::rdp::server_license::{
 };
 use ironrdp_pdu::x224::{X224, X224Data};
 use ironrdp_rdpsec::{SecurityError, encrypt_client_random};
+use ironrdp_session::ActiveStageBuilder;
 use ironrdp_str::prefixed::CbU32StringNullIncluded;
 use ironrdp_testsuite_core::capsets::SERVER_DEMAND_ACTIVE;
 use ironrdp_testsuite_core::gcc::SERVER_GCC_WITHOUT_OPTIONAL_FIELDS;
@@ -78,14 +79,51 @@ fn certificate() -> ServerCertificate {
     }
 }
 
-fn standard_connector(method: EncryptionMethod) -> ConnectorResult<ClientConnector> {
-    let config = Config {
+fn standard_config() -> Config {
+    Config {
         enable_standard_rdp_security: true,
         enable_credssp: false,
         enable_tls: false,
         ..super::test_config()
-    };
-    let mut connector = ClientConnector::new(config, "127.0.0.1:12345".parse().unwrap());
+    }
+}
+
+fn offered_methods(mut connector: ClientConnector, selected_protocol: SecurityProtocol) -> EncryptionMethod {
+    connector.state = ClientConnectorState::BasicSettingsExchangeSendInitial { selected_protocol };
+    let mut output = WriteBuf::new();
+    connector.step_no_input(&mut output).unwrap();
+    let X224(payload) = decode::<X224<X224Data<'_>>>(output.filled()).unwrap();
+    let initial = decode::<ConnectInitial>(&payload.data).unwrap();
+    initial
+        .conference_create_request
+        .gcc_blocks()
+        .security
+        .encryption_methods
+}
+
+// oracle: regression #2105 (existing Standard Security clients have no RC4 session handoff)
+#[test]
+fn standard_security_without_rc4_opt_in_offers_no_encryption_methods() {
+    let connector = ClientConnector::new(standard_config(), "127.0.0.1:12345".parse().unwrap());
+    assert!(offered_methods(connector, SecurityProtocol::empty()).is_empty());
+}
+
+// oracle: regression #2105 (the RC4 opt-in must not change the TLS offer)
+#[test]
+fn rc4_opt_in_does_not_change_the_tls_offer() {
+    assert!(offered_methods(connector().with_rc4_encryption(), SecurityProtocol::SSL).is_empty());
+}
+
+// oracle: spec MS-RDPBCGR §2.2.1.3.3 (40-bit, 128-bit and 56-bit RC4 flags)
+#[test]
+fn rc4_opt_in_offers_all_three_key_lengths_without_fips() {
+    let connector = ClientConnector::new(standard_config(), "127.0.0.1:12345".parse().unwrap()).with_rc4_encryption();
+    assert_eq!(offered_methods(connector, SecurityProtocol::empty()).bits(), 0x0b);
+}
+
+fn standard_connector(method: EncryptionMethod) -> ConnectorResult<ClientConnector> {
+    let mut connector =
+        ClientConnector::new(standard_config(), "127.0.0.1:12345".parse().unwrap()).with_rc4_encryption();
     connector.initiate_with_security_protocol(SecurityProtocol::empty(), &mut WriteBuf::new())?;
     let confirm = encode_vec(&X224(ConnectionConfirm::Response {
         protocol: SecurityProtocol::empty(),
@@ -315,6 +353,22 @@ fn reactivation_retains_the_negotiated_checksum_and_security_context() {
     let ClientConnectorState::Connected { result } = connector.state else {
         panic!("expected a finalized connection");
     };
+    let rdp_security = result.rdp_security();
+    let stage = ActiveStageBuilder {
+        static_channels: result.static_channels,
+        user_channel_id: result.user_channel_id,
+        io_channel_id: result.io_channel_id,
+        message_channel_id: result.message_channel_id,
+        share_id: result.share_id,
+        compression_type: result.compression_type,
+        enable_server_pointer: result.enable_server_pointer,
+        pointer_software_rendering: result.pointer_software_rendering,
+    }
+    .build_with_rdp_security(rdp_security);
+    let redraw = stage.request_full_redraw(800, 600, true, false).unwrap();
+    let X224(request) = decode::<X224<SendDataRequest<'_>>>(&redraw[0]).unwrap();
+    assert_eq!(&request.user_data[..4], &[8, 8, 0, 0]);
+
     let mut sequence = result.activation_factory.create();
     let mut output = WriteBuf::new();
     sequence.step(&frame, None, &mut output).unwrap();

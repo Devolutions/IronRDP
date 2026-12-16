@@ -33,7 +33,6 @@ fn stage(color_depth: Option<u32>) -> (ActiveStage, DecodedImage) {
         compression_type: None,
         enable_server_pointer: false,
         pointer_software_rendering: false,
-        rdp_security: None,
     }
     .build();
     stage.set_drawing_orders(color_depth.map(|color_depth| DrawingOrdersConfig { color_depth }));
@@ -785,7 +784,6 @@ fn orders_draw_under_the_software_pointer() {
         compression_type: None,
         enable_server_pointer: true,
         pointer_software_rendering: true,
-        rdp_security: None,
     }
     .build();
     stage.set_drawing_orders(Some(DrawingOrdersConfig { color_depth: 32 }));

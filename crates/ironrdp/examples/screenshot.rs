@@ -54,7 +54,7 @@ OPTIONS:
   --autologon                    default: false
   --tls-enabled                  default: false (legacy TLS security protocol)
   --credssp-enabled              default: true (NLA)
-  --standard-rdp-security        use legacy RDP instead of TLS or NLA; may be unencrypted
+  --standard-rdp-security        offer legacy RC4 instead of TLS or NLA; may be unencrypted
   --compression-enabled          default: true
   --compression-level            default: 3
   --no-graphics-timeout-seconds  wait for first update; default: 3, greater than zero
@@ -429,6 +429,9 @@ fn connect(config: &RunConfig) -> anyhow::Result<(ConnectionResult, AnyFramed)> 
     let mut framed = ironrdp_blocking::Framed::new(tcp_stream);
 
     let mut connector = connector::ClientConnector::new(build_config(config, compression_type), client_addr);
+    if config.standard_rdp_security {
+        connector = connector.with_rc4_encryption();
+    }
 
     let should_upgrade = ironrdp_blocking::connect_begin(&mut framed, &mut connector).context("begin connection")?;
 
@@ -478,6 +481,7 @@ fn active_stage(
     no_graphics_timeout: Duration,
     after_first_graphics: Duration,
 ) -> anyhow::Result<()> {
+    let rdp_security = connection_result.rdp_security();
     let mut active_stage = ActiveStageBuilder {
         static_channels: connection_result.static_channels,
         user_channel_id: connection_result.user_channel_id,
@@ -487,9 +491,8 @@ fn active_stage(
         compression_type: connection_result.compression_type,
         enable_server_pointer: connection_result.enable_server_pointer,
         pointer_software_rendering: connection_result.pointer_software_rendering,
-        rdp_security: connection_result.rdp_security,
     }
-    .build();
+    .build_with_rdp_security(rdp_security);
     capture_frames(
         &mut framed,
         no_graphics_timeout,

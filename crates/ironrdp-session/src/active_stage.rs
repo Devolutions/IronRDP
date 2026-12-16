@@ -81,13 +81,19 @@ pub struct ActiveStageBuilder {
     pub enable_server_pointer: bool,
     /// Use software rendering mode for pointer bitmap generation.
     pub pointer_software_rendering: bool,
-    /// Standard RDP Security cryptor handed over by the connector
-    /// (`ConnectionResult::rdp_security`); `None` when not negotiated.
-    pub rdp_security: Option<SharedSecurity>,
 }
 
 impl ActiveStageBuilder {
+    /// Builds a session for enhanced security or unencrypted Standard RDP Security.
     pub fn build(self) -> ActiveStage {
+        self.build_with_rdp_security(None)
+    }
+
+    /// Continues the cipher streams returned by `ConnectionResult::rdp_security()`.
+    ///
+    /// Use this instead of [`Self::build`] when the connector offered RC4.
+    /// Passing `None` is equivalent to calling [`Self::build`].
+    pub fn build_with_rdp_security(self, rdp_security: Option<SharedSecurity>) -> ActiveStage {
         let Self {
             static_channels,
             user_channel_id,
@@ -97,7 +103,6 @@ impl ActiveStageBuilder {
             compression_type,
             enable_server_pointer,
             pointer_software_rendering,
-            rdp_security,
         } = self;
 
         let x224_processor = x224::Processor::new(
@@ -1576,7 +1581,6 @@ mod tests {
             compression_type: None,
             enable_server_pointer: true,
             pointer_software_rendering: false,
-            rdp_security: None,
         }
         .build();
 
@@ -1599,7 +1603,6 @@ mod tests {
             compression_type: None,
             enable_server_pointer: true,
             pointer_software_rendering: false,
-            rdp_security: None,
         }
         .build();
 
@@ -1644,7 +1647,6 @@ mod tests {
             compression_type: None,
             enable_server_pointer: false,
             pointer_software_rendering: false,
-            rdp_security: None,
         }
         .build();
         let response = MultitransportResponsePdu::success(42);
@@ -1671,7 +1673,6 @@ mod tests {
             compression_type: None,
             enable_server_pointer: false,
             pointer_software_rendering: false,
-            rdp_security: None,
         }
         .build();
         let mut image = DecodedImage::new(PixelFormat::RgbA32, 1, 1);
@@ -1717,7 +1718,6 @@ mod tests {
             compression_type: None,
             enable_server_pointer: true,
             pointer_software_rendering: true,
-            rdp_security: None,
         }
         .build();
         let mut image = DecodedImage::new(PixelFormat::RgbA32, 8, 8);
@@ -2166,7 +2166,6 @@ mod tests {
             compression_type: None,
             enable_server_pointer: false,
             pointer_software_rendering: false,
-            rdp_security: None,
         }
         .build()
     }

@@ -61,7 +61,7 @@ pub struct ConnectionActivationSequence {
 #[derive(Debug, Clone)]
 pub struct ConnectionActivationFactory {
     config: Config,
-    rdp_security: Option<SharedSecurity>,
+    pub(crate) rdp_security: Option<SharedSecurity>,
     io_channel_id: u16,
     user_channel_id: u16,
     multitransport_soft_sync: bool,

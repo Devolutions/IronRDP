@@ -40,7 +40,6 @@ fn server_error_info_is_consumed_separately_from_legacy_termination() {
         compression_type: None,
         enable_server_pointer: false,
         pointer_software_rendering: false,
-        rdp_security: None,
     };
     let mut stage = builder().build();
     assert_eq!(stage.take_server_error_info(), None);
@@ -405,7 +404,6 @@ fn active_stage_widens_after_a_reset_and_records_damage() {
         compression_type: None,
         enable_server_pointer: false,
         pointer_software_rendering: false,
-        rdp_security: None,
     }
     .build();
 
@@ -630,7 +628,6 @@ fn active_stage_acknowledges_an_asynchronously_decoded_frame_when_polled() {
         compression_type: None,
         enable_server_pointer: false,
         pointer_software_rendering: false,
-        rdp_security: None,
     }
     .build();
 
@@ -899,7 +896,6 @@ fn under_declared_vrdp_pointer_reaches_active_stage() {
         compression_type: None,
         enable_server_pointer: true,
         pointer_software_rendering: false,
-        rdp_security: None,
     }
     .build();
     let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
@@ -963,7 +959,6 @@ fn concatenated_pdu_before_under_declared_vrdp_pointer_reaches_active_stage() {
         compression_type: None,
         enable_server_pointer: true,
         pointer_software_rendering: false,
-        rdp_security: None,
     }
     .build();
     let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
@@ -1006,7 +1001,6 @@ fn concatenated_24_byte_cached_pointer_and_deactivate_all_both_reach_active_stag
         compression_type: None,
         enable_server_pointer: true,
         pointer_software_rendering: false,
-        rdp_security: None,
     }
     .build();
     let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
@@ -1197,7 +1191,6 @@ fn compressed_static_channel_chunks_are_decompressed_before_delivery() {
         compression_type: Some(CompressionType::K64),
         enable_server_pointer: false,
         pointer_software_rendering: false,
-        rdp_security: None,
     }
     .build();
     let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
@@ -1324,7 +1317,6 @@ fn a_flush_only_static_channel_chunk_resets_the_decompression_history() {
         compression_type: Some(CompressionType::K64),
         enable_server_pointer: false,
         pointer_software_rendering: false,
-        rdp_security: None,
     }
     .build();
     let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);

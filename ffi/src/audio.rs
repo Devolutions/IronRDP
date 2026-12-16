@@ -717,7 +717,6 @@ mod native {
                 compression_type: None,
                 enable_server_pointer: false,
                 pointer_software_rendering: false,
-                rdp_security: None,
             }
             .build();
             let mut builder = ConfigBuilder::new();
@@ -911,7 +910,6 @@ mod native {
                 compression_type: None,
                 enable_server_pointer: false,
                 pointer_software_rendering: false,
-                rdp_security: None,
             }
             .build()
         }

@@ -83,9 +83,8 @@ fn stage(rdp_security: Option<SharedSecurity>) -> ActiveStage {
         compression_type: None,
         enable_server_pointer: true,
         pointer_software_rendering: false,
-        rdp_security,
     }
-    .build()
+    .build_with_rdp_security(rdp_security)
 }
 
 fn security() -> SharedSecurity {

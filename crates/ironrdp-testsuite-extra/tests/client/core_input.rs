@@ -76,7 +76,6 @@ fn stage(core_input: bool, software_pointer: bool) -> ActiveStage {
         compression_type: None,
         enable_server_pointer: software_pointer,
         pointer_software_rendering: software_pointer,
-        rdp_security: None,
     }
     .build()
 }
