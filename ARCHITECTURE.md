@@ -601,7 +601,8 @@ Add modules under the appropriate suite’s `tests/main.rs`.
   Repeat a protocol case here only if the integration can fail in a way Core cannot observe.
 
 These rules describe the target layout.
-Core still pulls in Extra dependencies such as `ironrdp-async`, and [workspace checks](./xtask/src/check.rs) still run other test binaries.
+The `integration_tests_core` target still builds `ironrdp-async` through the [development dependencies of `ironrdp-testsuite-core`](./crates/ironrdp-testsuite-core/Cargo.toml).
+The [workspace checks](./xtask/src/check.rs) still run other test binaries.
 Before disabling a target, verify that its replacement covers the same behavior on each applicable platform and feature configuration.
 Track compilation and execution separately, including explicitly selected targets and ignored cases.
 
@@ -650,6 +651,9 @@ Use this target schedule when assigning checks.
 | Every pull request | Ordinary deterministic tests |
 | Every update to `master` | Expensive deterministic cases and configurations |
 | Scheduled runs on suitable infrastructure | Endurance tests and live checks, with advisory failures |
+
+When an external corpus reveals a meaningful regression, where feasible extract a minimal redistributable fixture or create a self-contained reproducer and add a permanent regression test to the appropriate centralized suite.
+It should run on every PR without downloading the external corpus.
 
 Provide a local reproducer and individual results for expensive and scheduled checks.
 A reliable selector may add early coverage on a pull request, but model recommendations must never replace a guaranteed run.
