@@ -76,6 +76,16 @@ fn check_mmr_channel_process() {
     check!(mmr_channel_process);
 }
 
+// `seed-playback.bin` plays a renderer's PCM audio and H.264 video, ends the video a second time after another frame,
+// then initializes the renderer again with video only.
+// `seed-replaced-renderer.bin` acquires the handle of an initialized renderer again.
+// `seed-limits.bin` maps, acquires and places past the processor's and the handler's limits, then reopens the channel.
+// oracle: regression crates/ironrdp-testsuite-core/test_data/fuzz_regression/mmr_handler_process, a stream end counted twice, an audio stream kept playing after an initialization without audio, and a replaced renderer's streams kept playing
+#[test]
+fn check_mmr_handler_process() {
+    check!(mmr_handler_process);
+}
+
 #[test]
 fn check_egfx_round_trip() {
     check!(egfx_round_trip);

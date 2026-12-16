@@ -672,6 +672,15 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
             (false, true) => None,
         }
     }
+
+    /// Returns the open renderers, with the IDs of their streams.
+    #[cfg(all(feature = "mmr", feature = "__test"))]
+    pub(crate) fn streams(&self) -> BTreeMap<K, Vec<StreamId>> {
+        self.renderers
+            .iter()
+            .map(|(key, renderer)| (*key, renderer.streams.keys().copied().collect()))
+            .collect()
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

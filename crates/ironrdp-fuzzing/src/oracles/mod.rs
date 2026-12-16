@@ -1040,6 +1040,511 @@ pub fn mmr_channel_process(input: &[u8]) {
     client.close(CHANNEL_ID);
 }
 
+/// Drives the multimedia redirection media handler of `ironrdp-rdpev-native` through the channel processor, with the
+/// server messages and player polls `input` describes, and checks the handler's bookkeeping after each.
+///
+/// The input is a sequence of 13-byte records: an operation, an auxiliary byte, a source id, a 16-bit little-endian
+/// renderer, demuxer or stream handle, and a 64-bit little-endian value.
+/// The operation byte is taken modulo 18: operations 0 to 14 send a server message, 15 polls the player, and 16
+/// closes and reopens the channel.
+/// Operation 17 repeats the next record up to 1021 times, adding the repetition's index to its source, handle and
+/// value, so that one record reaches the processor's and the handler's limits.
+/// The handler plays on an engine that decodes inline, with a backend that takes H.264 video and Opus audio and
+/// decodes each sample to a 2x2 picture or to PCM, and with a silent audio output, so that 16-bit PCM plays too.
+/// After each operation it checks that:
+/// - the handler and its engine keep the same renderers, all of which the processor keeps;
+/// - the engine plays no stream the handler does not read frames for, and the handler counts each ended stream once;
+/// - the layer groups, and the renderer mappings, stay within `MAX_PLACEMENTS`;
+/// - no renderer mapping is left for a renderer the processor released, nor a mapping without a source for its handle
+///   once the processor keeps no renderer with that handle, unless the server mapped it again since;
+/// - the handler asks for nothing about a renderer the processor does not keep.
+///
+/// Once the channel closes, the handler keeps nothing.
+pub fn mmr_handler_process(input: &[u8]) {
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::time::Instant;
+
+    use ironrdp_core::encode_vec;
+    use ironrdp_dvc::DvcProcessor as _;
+    use ironrdp_mmr::client::{ClientRequest, MmrClient, MmrHandler, Outbox, RendererId, StreamKind};
+    use ironrdp_mmr::frame::FramePrefix;
+    use ironrdp_mmr::msg::{
+        Capabilities, Control, ControlPayload, ControlType, LayerGroupParameters, MessageType, MmrMessage,
+        SinkInitParams,
+    };
+    use ironrdp_mmr::remoting::{
+        AudioCodec as MmrAudioCodec, AudioDecoderConfig, DecoderBuffer, DemuxerStreamInitializeCallback,
+        DemuxerStreamReadUntilCallback, MediaFrame, ReadUntilStatus, Rect, RendererFlushUntil, RendererInitialize,
+        RpcMessage, RpcProc, RpcValue, Size, VideoCodec as MmrVideoCodec, VideoDecoderConfig,
+    };
+    use ironrdp_mmr::webrtc::WebRtcControl;
+    use ironrdp_rdpev_native::engine::{
+        AudioCodec, AudioFormat, AudioOutput, Decoded, Decoder, DecoderBackend, MediaEngine, Packet, PcmBlock,
+        TrackFormat, TrackKind, VideoCodec, VideoFormat,
+    };
+    use ironrdp_rdpev_native::mmr::{__test, MAX_PLACEMENTS, MmrMediaHandler, mmr_handler};
+    use ironrdp_rdpev_native::picture::Picture;
+
+    const CHANNEL_ID: u32 = 1;
+    const RECORD_LEN: usize = 13;
+    const OPERATIONS: u8 = 18;
+    const REPEAT: u8 = 17;
+
+    /// Takes H.264 video and Opus audio.
+    struct SolidBackend;
+
+    impl DecoderBackend for SolidBackend {
+        fn supports(&self, format: &TrackFormat) -> bool {
+            matches!(
+                format,
+                TrackFormat::Video(VideoFormat {
+                    codec: VideoCodec::H264,
+                    ..
+                }) | TrackFormat::Audio(AudioFormat {
+                    codec: AudioCodec::Opus,
+                    ..
+                })
+            )
+        }
+
+        fn create(&self, format: &TrackFormat) -> Option<Box<dyn Decoder>> {
+            let decoder: Box<dyn Decoder> = Box::new(SolidDecoder(format.kind()?));
+            self.supports(format).then_some(decoder)
+        }
+    }
+
+    /// Decodes each sample to a 2x2 picture, or to two PCM samples, of its first byte.
+    struct SolidDecoder(TrackKind);
+
+    impl Decoder for SolidDecoder {
+        fn decode(&mut self, packet: &Packet, out: &mut Vec<Decoded>) {
+            let byte = packet.data.first().copied().unwrap_or(0);
+            out.push(match self.0 {
+                TrackKind::Video => Decoded::Picture(Picture {
+                    time: packet.time.unwrap_or(0),
+                    width: 2,
+                    height: 2,
+                    rgba: vec![byte; 16],
+                }),
+                TrackKind::Audio => Decoded::Audio(PcmBlock {
+                    time: packet.time,
+                    sample_rate: 48_000,
+                    channels: 1,
+                    samples: vec![i16::from(byte); 2],
+                }),
+            });
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    struct SilentOutput;
+
+    impl AudioOutput for SilentOutput {
+        fn play(&mut self, _block: &PcmBlock) {}
+
+        fn set_volume(&mut self, _volume: f32) {}
+
+        fn flush(&mut self) {}
+    }
+
+    /// What the processor told the handler.
+    #[derive(Default)]
+    struct Seen {
+        /// The renderers the processor keeps.
+        kept: BTreeSet<RendererId>,
+        /// Renderers the processor released, not mapped again since.
+        released: BTreeSet<RendererId>,
+        /// Handles that no renderer the processor keeps had once one with it was released, not mapped again since.
+        released_handles: BTreeSet<i32>,
+    }
+
+    impl Seen {
+        fn check_requests(&self, requests: &[ClientRequest]) {
+            for request in requests {
+                let renderer = match request {
+                    ClientRequest::ReadUntil { renderer, .. }
+                    | ClientRequest::TimeUpdate { renderer, .. }
+                    | ClientRequest::BufferingState { renderer, .. }
+                    | ClientRequest::Ended { renderer }
+                    | ClientRequest::Error { renderer, .. }
+                    | ClientRequest::NaturalSize { renderer, .. }
+                    | ClientRequest::Seeked { renderer }
+                    | ClientRequest::Statistics { renderer, .. } => renderer,
+                    ClientRequest::WebRtc { .. } => continue,
+                };
+                assert!(
+                    self.kept.contains(renderer),
+                    "{request:?} names a renderer the processor does not keep"
+                );
+            }
+        }
+
+        fn check(&self, handler: &MmrMediaHandler) {
+            let kept = __test::kept(handler);
+            assert!(kept.renderers.keys().eq(kept.engine.keys()), "{kept:?}");
+            assert!(kept.renderers.len() <= MAX_PLACEMENTS);
+            assert!(
+                kept.renderers.keys().all(|renderer| self.kept.contains(renderer)),
+                "{kept:?}"
+            );
+            for (renderer, streams) in &kept.engine {
+                let playing = &kept.renderers[renderer];
+                assert!(
+                    streams.iter().all(|stream| playing.streams.contains(stream)),
+                    "{renderer:?} plays a stream it reads no frames for: {kept:?}"
+                );
+                assert_eq!(
+                    playing.ended.iter().collect::<BTreeSet<_>>().len(),
+                    playing.ended.len(),
+                    "{renderer:?} counts a stream's end twice: {kept:?}"
+                );
+            }
+            assert!(kept.layer_groups.len() <= MAX_PLACEMENTS);
+            assert!(kept.mappings.len() + kept.unscoped_mappings.len() <= MAX_PLACEMENTS);
+            assert!(
+                kept.mappings.iter().all(|renderer| !self.released.contains(renderer)),
+                "a mapping outlived its released renderer: {kept:?}"
+            );
+            assert!(
+                kept.unscoped_mappings
+                    .iter()
+                    .all(|handle| !self.released_handles.contains(handle)),
+                "a mapping without a source outlived the last renderer of its handle: {kept:?}"
+            );
+        }
+    }
+
+    /// Hands every call to the media handler, and records what the processor told it.
+    struct Recording {
+        handler: MmrMediaHandler,
+        seen: Arc<Mutex<Seen>>,
+    }
+
+    impl Recording {
+        fn seen(&self) -> MutexGuard<'_, Seen> {
+            self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
+    impl MmrHandler for Recording {
+        fn sink_init(&mut self, host_version: Option<i64>, params: Option<&SinkInitParams>) -> Capabilities {
+            self.handler.sink_init(host_version, params)
+        }
+
+        fn source_created(&mut self, source_id: u32) {
+            self.handler.source_created(source_id);
+        }
+
+        fn renderer_mapping(&mut self, source_id: Option<u32>, renderer_id: u32, mapping_id: Option<i64>) {
+            if mapping_id.is_some() {
+                let handle = i32::from_ne_bytes(renderer_id.to_ne_bytes());
+                let mut seen = self.seen();
+                match source_id {
+                    Some(source_id) => seen.released.remove(&RendererId { source_id, handle }),
+                    None => seen.released_handles.remove(&handle),
+                };
+            }
+            self.handler.renderer_mapping(source_id, renderer_id, mapping_id);
+        }
+
+        fn configure_layer_group(
+            &mut self,
+            source_id: Option<u32>,
+            mapping_id: Option<i64>,
+            params: &LayerGroupParameters,
+        ) {
+            self.handler.configure_layer_group(source_id, mapping_id, params);
+        }
+
+        fn destroy_layer_group(&mut self, mapping_id: Option<i64>) {
+            self.handler.destroy_layer_group(mapping_id);
+        }
+
+        fn renderer_created(&mut self, renderer: RendererId) {
+            self.seen().kept.insert(renderer);
+            self.handler.renderer_created(renderer);
+        }
+
+        fn renderer_released(&mut self, renderer: RendererId) {
+            {
+                let mut seen = self.seen();
+                assert!(seen.kept.remove(&renderer), "released {renderer:?}, which was not kept");
+                seen.released.insert(renderer);
+                if !seen.kept.iter().any(|kept| kept.handle == renderer.handle) {
+                    seen.released_handles.insert(renderer.handle);
+                }
+            }
+            self.handler.renderer_released(renderer);
+        }
+
+        fn initialize_renderer(
+            &mut self,
+            renderer: RendererId,
+            audio: Option<&AudioDecoderConfig>,
+            video: Option<&VideoDecoderConfig>,
+            out: &mut Outbox,
+        ) -> bool {
+            let ready = self.handler.initialize_renderer(renderer, audio, video, out);
+            self.seen().check_requests(out.requests());
+            ready
+        }
+
+        fn flush(&mut self, renderer: RendererId, audio_count: Option<u32>, video_count: Option<u32>) {
+            self.handler.flush(renderer, audio_count, video_count);
+        }
+
+        fn start_playing_from(&mut self, renderer: RendererId, time_usec: Option<i64>, out: &mut Outbox) {
+            self.handler.start_playing_from(renderer, time_usec, out);
+            self.seen().check_requests(out.requests());
+        }
+
+        fn set_playback_rate(&mut self, renderer: RendererId, rate: f64, out: &mut Outbox) {
+            self.handler.set_playback_rate(renderer, rate, out);
+            self.seen().check_requests(out.requests());
+        }
+
+        fn set_volume(&mut self, renderer: RendererId, volume: f64) {
+            self.handler.set_volume(renderer, volume);
+        }
+
+        fn set_loop(&mut self, renderer: RendererId, enabled: bool) {
+            self.handler.set_loop(renderer, enabled);
+        }
+
+        fn media_frame(&mut self, renderer: RendererId, stream: StreamKind, frame: MediaFrame, out: &mut Outbox) {
+            self.handler.media_frame(renderer, stream, frame, out);
+            self.seen().check_requests(out.requests());
+        }
+
+        fn read_until_callback(
+            &mut self,
+            renderer: RendererId,
+            stream: StreamKind,
+            callback: &DemuxerStreamReadUntilCallback,
+            out: &mut Outbox,
+        ) {
+            self.handler.read_until_callback(renderer, stream, callback, out);
+            self.seen().check_requests(out.requests());
+        }
+
+        fn webrtc(&mut self, object_id: Option<u32>, control: WebRtcControl, out: &mut Outbox) {
+            self.handler.webrtc(object_id, control, out);
+        }
+
+        fn channel_closed(&mut self) {
+            *self.seen() = Seen::default();
+            self.handler.channel_closed();
+        }
+    }
+
+    fn check_closed(handler: &MmrMediaHandler) {
+        let kept = __test::kept(handler);
+        assert!(
+            kept.renderers.is_empty()
+                && kept.engine.is_empty()
+                && kept.layer_groups.is_empty()
+                && kept.mappings.is_empty()
+                && kept.unscoped_mappings.is_empty(),
+            "{kept:?}"
+        );
+    }
+
+    /// An audio configuration of `codec`, its other fields taken from `bytes`.
+    fn audio_config(codec: u8, bytes: [u8; 8]) -> AudioDecoderConfig {
+        AudioDecoderConfig {
+            codec: Some(MmrAudioCodec(i32::from(codec))),
+            sample_format: Some(i32::from(bytes[0] & 3)),
+            channel_layout: Some(i32::from(bytes[1] & 15)),
+            samples_per_second: Some(i32::from(u16::from_le_bytes([bytes[2], bytes[3]]))),
+            extra_data: Some(bytes[4..].to_vec()),
+            ..AudioDecoderConfig::default()
+        }
+    }
+
+    /// A video configuration of `codec`, its other fields taken from `bytes`.
+    fn video_config(codec: u8, bytes: [u8; 8]) -> VideoDecoderConfig {
+        VideoDecoderConfig {
+            codec: Some(MmrVideoCodec(i32::from(codec))),
+            coded_size: Some(Size {
+                width: Some(i32::from(bytes[0])),
+                height: Some(i32::from(bytes[1])),
+            }),
+            natural_size: (bytes[2] & 1 != 0).then_some(Size {
+                width: Some(i32::from(bytes[3])),
+                height: Some(i32::from(bytes[4])),
+            }),
+            extra_data: Some(bytes[5..].to_vec()),
+            ..VideoDecoderConfig::default()
+        }
+    }
+
+    let engine = MediaEngine::new(Arc::new(SolidBackend))
+        .with_audio(Arc::new(|| -> Box<dyn AudioOutput> { Box::new(SilentOutput) }))
+        .with_inline_decoding();
+    let (handler, player) = mmr_handler(engine, ("IronRDP".to_owned(), "1.0".to_owned()));
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let mut client = MmrClient::new(Box::new(Recording {
+        handler: handler.clone(),
+        seen: Arc::clone(&seen),
+    }));
+    let _ = client.start(CHANNEL_ID);
+
+    let mut records = input.chunks_exact(RECORD_LEN);
+    while let Some(record) = records.next() {
+        let (repetitions, record) = if record[0] % OPERATIONS == REPEAT {
+            match records.next() {
+                Some(repeated) => (u16::from(record[1]) * 4 + 1, repeated),
+                None => break,
+            }
+        } else {
+            (1, record)
+        };
+        for step in 0..repetitions {
+            let aux = record[1];
+            let source = u32::from(record[2]) + u32::from(step);
+            let handle = i32::from(u16::from_le_bytes([record[3], record[4]])) + i32::from(step);
+            let value = i64::from_le_bytes(record[5..].try_into().expect("8 bytes")).wrapping_add(i64::from(step));
+            let bytes = value.to_le_bytes();
+            let renderer_rpc = |proc, value| MmrMessage::cast_rpc(source, RpcMessage::new(handle, proc, Some(value)));
+            let message = match record[0] % OPERATIONS {
+                0 => {
+                    let mut control = Control::new(ControlType::SINK_INIT);
+                    control.sink_init = Some(SinkInitParams {
+                        stream_is_demuxer_handle: Some(aux & 1 != 0),
+                        ..SinkInitParams::default()
+                    });
+                    Some(MmrMessage::control(control))
+                }
+                1 => Some(MmrMessage {
+                    id: Some(source),
+                    ..MmrMessage::control(Control::new(ControlType::SOURCE_INIT))
+                }),
+                2 => Some(renderer_rpc(RpcProc::ACQUIRE_RENDERER, RpcValue::Integer(handle))),
+                3 => Some(renderer_rpc(
+                    RpcProc::R_INITIALIZE,
+                    RpcValue::RendererInitialize(RendererInitialize {
+                        client_handle: Some(handle),
+                        audio_demuxer_handle: (aux & 1 != 0).then_some(i32::from(bytes[0])),
+                        video_demuxer_handle: (aux & 2 != 0).then_some(i32::from(bytes[1])),
+                        callback_handle: Some(handle),
+                    }),
+                )),
+                4 => Some(renderer_rpc(
+                    RpcProc::DS_INITIALIZE_CALLBACK,
+                    RpcValue::DemuxerStreamInitializeCallback(DemuxerStreamInitializeCallback {
+                        stream_type: None,
+                        audio_decoder_config: (aux & 1 != 0).then(|| audio_config(aux >> 2, bytes)),
+                        video_decoder_config: (aux & 2 != 0).then(|| video_config(aux >> 2, bytes)),
+                    }),
+                )),
+                5 => Some(renderer_rpc(
+                    RpcProc::DS_READUNTIL_CALLBACK,
+                    RpcValue::DemuxerStreamReadUntilCallback(DemuxerStreamReadUntilCallback {
+                        status: Some(ReadUntilStatus(i32::from(aux & 3))),
+                        count: Some(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])),
+                        audio_decoder_config: Some(audio_config(aux >> 2, bytes)),
+                        video_decoder_config: Some(video_config(aux >> 2, bytes)),
+                    }),
+                )),
+                6 => {
+                    let buffer = DecoderBuffer {
+                        timestamp_usec: Some(value),
+                        duration_usec: Some(i64::from(aux >> 2) * 10_000),
+                        is_key_frame: Some(aux & 1 != 0),
+                        is_eos: Some(aux & 2 != 0),
+                        ..DecoderBuffer::default()
+                    };
+                    encode_vec(&MediaFrame::new(buffer, vec![aux; 4]))
+                        .ok()
+                        .map(|frame| MmrMessage {
+                            id: Some(source),
+                            message_type: Some(MessageType::MSRDC_DATA),
+                            stream: Some(u32::from(u16::from_le_bytes([record[3], record[4]])) + u32::from(step)),
+                            data: Some(frame),
+                            ..MmrMessage::default()
+                        })
+                }
+                7 => Some(renderer_rpc(
+                    RpcProc::R_FLUSHUNTIL,
+                    RpcValue::RendererFlushUntil(RendererFlushUntil {
+                        audio_count: Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+                        video_count: Some(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])),
+                        callback_handle: Some(handle),
+                    }),
+                )),
+                8 => Some(renderer_rpc(RpcProc::R_STARTPLAYINGFROM, RpcValue::Integer64(value))),
+                9 => Some(renderer_rpc(
+                    RpcProc::R_SETPLAYBACKRATE,
+                    RpcValue::Double(f64::from_le_bytes(bytes)),
+                )),
+                10 => Some(renderer_rpc(
+                    RpcProc::R_SETVOLUME,
+                    RpcValue::Double(f64::from_le_bytes(bytes)),
+                )),
+                11 => Some(renderer_rpc(RpcProc::R_SETLOOP, RpcValue::Boolean(aux & 1 != 0))),
+                12 => {
+                    let mut control = Control::new(ControlType::SET_RENDERER_MAPPING);
+                    control.target = Some(i64::from(handle));
+                    control.payload = (aux & 2 != 0).then_some(ControlPayload::Value(value));
+                    Some(MmrMessage {
+                        id: (aux & 1 != 0).then_some(source),
+                        ..MmrMessage::control(control)
+                    })
+                }
+                13 => {
+                    let mut control = Control::new(ControlType::CONFIGURE_LAYER_GROUP);
+                    control.target = (aux & 2 != 0).then_some(value);
+                    control.payload = Some(ControlPayload::LayerGroup(LayerGroupParameters {
+                        rect: Some(Rect {
+                            x: Some(i32::from(i16::from_le_bytes([bytes[0], bytes[1]]))),
+                            y: Some(i32::from(i16::from_le_bytes([bytes[2], bytes[3]]))),
+                            width: Some(i32::from(i16::from_le_bytes([bytes[4], bytes[5]]))),
+                            height: Some(i32::from(i16::from_le_bytes([bytes[6], bytes[7]]))),
+                        }),
+                        ..LayerGroupParameters::default()
+                    }));
+                    Some(MmrMessage {
+                        id: (aux & 1 != 0).then_some(source),
+                        ..MmrMessage::control(control)
+                    })
+                }
+                14 => {
+                    let mut control = Control::new(ControlType::DESTROY_LAYER_GROUP);
+                    control.target = (aux & 1 != 0).then_some(value);
+                    Some(MmrMessage::control(control))
+                }
+                15 => {
+                    let poll = player.poll(Instant::now(), 64, 64);
+                    seen.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .check_requests(&poll.requests);
+                    let _ = client.send(poll.requests);
+                    None
+                }
+                16 => {
+                    client.close(CHANNEL_ID);
+                    check_closed(&handler);
+                    let _ = client.start(CHANNEL_ID);
+                    None
+                }
+                // A repetition of a repetition repeats nothing.
+                _ => None,
+            };
+            if let Some(Ok(encoded)) = message.map(|message| encode_vec(&message)) {
+                let length = u32::try_from(encoded.len()).expect("a message of a few bytes");
+                let mut write = encode_vec(&FramePrefix { length }).expect("a length prefix");
+                write.extend_from_slice(&encoded);
+                let _ = client.process(CHANNEL_ID, &write);
+            }
+            seen.lock().unwrap_or_else(PoisonError::into_inner).check(&handler);
+        }
+    }
+    client.close(CHANNEL_ID);
+    check_closed(&handler);
+}
+
 /// Drives the Easy Print ([MS-RDPEXPS]) processors, whose interface and dialog bookkeeping parses what the server
 /// sends, with the messages `input` carries.
 ///

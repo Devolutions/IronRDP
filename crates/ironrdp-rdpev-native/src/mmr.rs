@@ -748,3 +748,59 @@ impl MmrHandler for MmrMediaHandler {
         state.unscoped_mappings.clear();
     }
 }
+
+/// What a handler keeps, for checking its bookkeeping against the processor's; not a supported API.
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub mod __test {
+    use std::collections::BTreeMap;
+
+    use ironrdp_mmr::client::RendererId;
+
+    use super::{MmrMediaHandler, lock};
+    use crate::engine::StreamId;
+
+    /// A renderer the handler plays.
+    #[derive(Debug)]
+    pub struct KeptRenderer {
+        /// The streams it reads frames for.
+        pub streams: Vec<StreamId>,
+        /// The streams whose end the engine reported since the last flush.
+        pub ended: Vec<StreamId>,
+    }
+
+    /// What a handler keeps.
+    #[derive(Debug)]
+    pub struct Kept {
+        pub renderers: BTreeMap<RendererId, KeptRenderer>,
+        /// The renderers its engine has open, with the IDs of their streams.
+        pub engine: BTreeMap<RendererId, Vec<StreamId>>,
+        /// Mapping IDs of the layer groups.
+        pub layer_groups: Vec<i64>,
+        /// Renderers mapped by a `SET_RENDERER_MAPPING` that names their source.
+        pub mappings: Vec<RendererId>,
+        /// Renderer handles mapped by a `SET_RENDERER_MAPPING` without a source.
+        pub unscoped_mappings: Vec<i32>,
+    }
+
+    pub fn kept(handler: &MmrMediaHandler) -> Kept {
+        let state = lock(&handler.state);
+        Kept {
+            renderers: state
+                .renderers
+                .iter()
+                .map(|(id, renderer)| {
+                    let kept = KeptRenderer {
+                        streams: renderer.streams.iter().map(|stream| stream.id).collect(),
+                        ended: renderer.ended_streams.clone(),
+                    };
+                    (*id, kept)
+                })
+                .collect(),
+            engine: state.engine.streams(),
+            layer_groups: state.layer_groups.keys().copied().collect(),
+            mappings: state.mappings.keys().copied().collect(),
+            unscoped_mappings: state.unscoped_mappings.keys().copied().collect(),
+        }
+    }
+}

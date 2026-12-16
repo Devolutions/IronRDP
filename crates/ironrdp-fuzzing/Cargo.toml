@@ -46,6 +46,7 @@ ironrdp-teamsredir.path = "../ironrdp-teamsredir"
 ironrdp-rdpexps.path = "../ironrdp-rdpexps"
 ironrdp-rdsext.path = "../ironrdp-rdsext"
 ironrdp-rdpev.path = "../ironrdp-rdpev"
+ironrdp-rdpev-native = { path = "../ironrdp-rdpev-native", features = ["mmr", "__test"] }
 ironrdp-rdpnano = { path = "../ironrdp-rdpnano", features = ["srtp"] }
 ironrdp-rdpnano-tokio.path = "../ironrdp-rdpnano-tokio"
 ironrdp-directstream.path = "../ironrdp-directstream"
