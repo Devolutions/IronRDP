@@ -105,6 +105,26 @@ It ignores the PDU when `BodySize` is too small or too large.
 Otherwise it looks `deviceId` up among the listed playback endpoints and switches the instance's playback to that endpoint, or ignores the PDU when the ID is unknown.
 It sends no reply.
 
+### Playback device switch
+
+Addresses below are in `rdclientax.dll` 2.0.1747.0, whose only playback implementing the switch is the `waveOut` one, `CRdpWinAudioWaveoutPlayback`.
+
+The PDU handler (`0x1804FB5B0`) passes `deviceId` to `0x1804FBE40`, which looks up the endpoint ID (`0x1804F7D70`) and calls the controller's `SetAudioPlaybackDevice` (`0x180130380`), which forwards it to the `waveOut` playback (`0x1801EB6C0`).
+That replaces the stored endpoint ID, keeping no copy of the one before, closes the `waveOut` handle (`0x1801EA1A0`) and opens it again (`0x1801E8D80`).
+
+Opening looks for the `waveOut` device whose `DRV_QUERYFUNCTIONINSTANCEID` equals the stored endpoint ID (`0x1801E9740`, `0x1806FDC80`).
+When none does, it opens `WAVE_MAPPER`, which plays on the system default device.
+
+When `waveOutOpen` fails, the instance stays without a handle.
+Each later wave block tries to open it again with the same endpoint ID, and drops its audio when that fails too (`0x1801E92A0`).
+The client never goes back to the device it played on before the switch.
+
+A failed switch is only logged (`0x1804FBE40`); nothing tells the server which device plays.
+
+While an endpoint ID is stored, a change of the system default device does not reopen the stream (`0x1801E9640`).
+
+`ironrdp-rdpsnd-native` differs: when the selected device does not open, it plays on the device it played on before the switch.
+
 ## Input data channel
 
 `RDPAUDIO_INPUT_DATA`.
