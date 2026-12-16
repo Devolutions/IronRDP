@@ -160,8 +160,6 @@ pub(crate) fn register(
     drdynvc: ironrdp_dvc::DrdynvcClient,
     server_name: &str,
 ) -> ironrdp_dvc::DrdynvcClient {
-    // UNTESTED: both names must stay registered, because a session host opens only the name its version knows and
-    // the other request would be declined; check that `channel_name` reports the name each processor was built with.
     [CHANNEL_NAME, WEB_SIGN_IN_REDIRECTION_CHANNEL_NAME]
         .into_iter()
         .fold(drdynvc, |drdynvc, channel_name| {
@@ -558,6 +556,7 @@ fn verify_server_certificate(certificate: &[u8], p2p_roots: &[Vec<u8>], now: &Ut
 
 #[cfg(test)]
 mod tests {
+    use ironrdp_dvc::DrdynvcClient;
     use picky::key::PrivateKey;
     use picky::x509::certificate::CertificateBuilder;
     use picky::x509::name::DirectoryName;
@@ -614,6 +613,25 @@ mod tests {
             other_root: other_root.to_der().expect("other root DER"),
             leaf: leaf.to_der().expect("leaf DER"),
         }
+    }
+
+    // oracle: reference Windows App 2.0.1485.0 and 2.0.1747.0 as recorded in crates/ironrdp-w365/PROTOCOL.md §Interactive Entra authentication, which run the exchange on InteractiveEntraAuth and WebSignInRedirection respectively
+    // oracle: mutant registering only one of the two names; building every processor with the same name
+    #[rstest]
+    #[case::earlier_name(CHANNEL_NAME)]
+    #[case::web_sign_in_redirection(WEB_SIGN_IN_REDIRECTION_CHANNEL_NAME)]
+    fn the_exchange_is_registered_under_each_name_windows_app_has_used(#[case] channel_name: &str) {
+        let (input_sender, _input_receiver) = RdpInputSender::channel(1);
+        let (output_event_sender, _output_event_receiver) = crate::output_channel::output_channel(1);
+
+        let drdynvc = register(
+            &input_sender,
+            &output_event_sender,
+            DrdynvcClient::new(),
+            "host.contoso.com",
+        );
+
+        assert!(drdynvc.has_channel_name_of_type::<InteractiveEntraAuthChannel>(channel_name));
     }
 
     // oracle: reference Windows App 2.0.1485.0 as recorded in crates/ironrdp-w365/PROTOCOL.md §Interactive Entra authentication, Request, which reads version, scenario_id, and username_hint

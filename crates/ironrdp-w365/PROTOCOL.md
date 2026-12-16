@@ -203,6 +203,7 @@ Windows App 2.0.1747.0 runs the same exchange, with the same scenario IDs, on `M
 
 Windows App opens the channel only when interactive Entra authentication is enabled for it, which it is not by default.
 Windows App 2.0.1747.0 requires both a nonzero `EnableInteractiveRdsAadAuth` value under the `FeatureFlags` key of its registry settings, in `HKEY_LOCAL_MACHINE` or `HKEY_CURRENT_USER`, and the `.rdp` property `redirectwebsignin`.
+Its `msrdc.exe` reads `redirectwebsignin` as an integer that defaults to 0, through the same settings reader it uses for `EnableRdsAadAuth` just before (at 0x140022161), and passes it to the ActiveX control as a `VARIANT_BOOL` property, true when nonzero (at 0x14002c167, failing with `put_Property(TSCSETTING_REDIRECTWEBSIGNIN) failed!`).
 `ironrdp-client` leaves the channel off unless the embedder enables it or the `.rdp` property `redirectwebsignin` is set.
 
 ### Request

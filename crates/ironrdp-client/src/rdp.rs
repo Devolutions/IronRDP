@@ -387,7 +387,8 @@ pub enum RdpOutputEvent {
     #[cfg(feature = "w365")]
     ScreenCaptureSaved(ironrdp_w365::screen_capture::SaveResult),
     /// The session host asked for an interactive Microsoft Entra sign-in over the
-    /// `Microsoft::Windows::RDS::InteractiveEntraAuth` channel.
+    /// `Microsoft::Windows::RDS::WebSignInRedirection` channel or its earlier name
+    /// `Microsoft::Windows::RDS::InteractiveEntraAuth`.
     ///
     /// Acquire an RDS AAD token for the request's resource and answer with
     /// [`InteractiveEntraAuthRequest::grant`](crate::interactive_entra::InteractiveEntraAuthRequest::grant).

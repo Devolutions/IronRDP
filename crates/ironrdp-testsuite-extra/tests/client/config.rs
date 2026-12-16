@@ -2523,7 +2523,7 @@ fn server_redirection_is_rejected_over_hvsocket() {
     assert!(error.to_string().contains("Hyper-V socket"), "{error}");
 }
 
-// oracle: reference Windows App 2.0.1747.0, where the `.rdp` property `redirectwebsignin` enables web sign-in redirection
+// oracle: reference Windows App 2.0.1747.0 msrdc.exe as recorded in crates/ironrdp-w365/PROTOCOL.md §Interactive Entra authentication, Acceptance, where the `.rdp` property `redirectwebsignin` enables web sign-in redirection
 #[rstest::rstest]
 #[case::enabled(true)]
 #[case::disabled(false)]
@@ -2540,13 +2540,16 @@ fn redirectwebsignin_sets_web_sign_in_redirection(#[case] enabled: bool) {
     assert_eq!(config.channels().interactive_entra_auth, enabled);
 }
 
-// oracle: reference Windows App 2.0.1747.0, where the `.rdp` property `redirectwebsignin` enables web sign-in redirection
-#[test]
-fn enabling_web_sign_in_redirection_writes_redirectwebsignin() {
+// oracle: reference Windows App 2.0.1747.0 msrdc.exe as recorded in crates/ironrdp-w365/PROTOCOL.md §Interactive Entra authentication, Acceptance, where the `.rdp` property `redirectwebsignin` enables web sign-in redirection
+#[rstest::rstest]
+#[case::enabled(true)]
+#[case::disabled(false)]
+fn web_sign_in_redirection_writes_redirectwebsignin(#[case] enabled: bool) {
     let config = complete_builder()
-        .with_interactive_entra_auth(true)
+        .with_interactive_entra_auth(!enabled)
+        .with_interactive_entra_auth(enabled)
         .build()
         .expect("complete config");
 
-    assert_eq!(config.properties().redirect_web_sign_in(), Some(true));
+    assert_eq!(config.properties().redirect_web_sign_in(), Some(enabled));
 }

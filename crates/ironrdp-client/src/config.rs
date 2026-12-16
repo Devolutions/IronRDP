@@ -586,8 +586,8 @@ pub struct ChannelConfig {
     /// `Microsoft::Windows::RDS::InteractiveEntraAuth`, through which the session host can ask for an interactive
     /// Microsoft Entra sign-in during the session.
     ///
-    /// Off by default, like in Windows App; the `.rdp` property `redirectwebsignin` sets it. Requests arrive as
-    /// [`RdpOutputEvent::InteractiveEntraAuthRequested`](crate::rdp::RdpOutputEvent::InteractiveEntraAuthRequested).
+    /// Off by default, like in Windows App; the `.rdp` property `redirectwebsignin` sets it.
+    /// Requests arrive as [`RdpOutputEvent::InteractiveEntraAuthRequested`](crate::rdp::RdpOutputEvent::InteractiveEntraAuthRequested).
     #[cfg(feature = "entra-auth")]
     pub interactive_entra_auth: bool,
 
