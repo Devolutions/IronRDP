@@ -529,6 +529,11 @@ impl MmrHandler for MmrMediaHandler {
         state.engine.close(renderer);
         state.renderers.remove(&renderer);
         state.mappings.remove(&renderer);
+        // A mapping without a source places every renderer with the handle, so it stays while another source's renderer
+        // still has that handle.
+        if !state.renderers.keys().any(|id| id.handle == renderer.handle) {
+            state.unscoped_mappings.remove(&renderer.handle);
+        }
     }
 
     fn initialize_renderer(

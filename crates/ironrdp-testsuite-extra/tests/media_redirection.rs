@@ -1449,6 +1449,47 @@ fn a_released_renderer_plays_nothing_and_loses_its_mapping() {
     assert_eq!(placed(&poll.updates), []);
 }
 
+// oracle: mutant the mapping without a source kept after the last renderer with its handle is released, or dropped while another source's renderer still has the handle
+#[test]
+fn a_mapping_without_a_source_ends_with_the_last_renderer_of_its_handle() {
+    let first = RendererId {
+        source_id: 7,
+        handle: 5,
+    };
+    let second = RendererId {
+        source_id: 8,
+        handle: 5,
+    };
+    let (mut handler, player) = mmr_video_renderers(&[(first, RED), (second, GREEN)]);
+    handler.renderer_mapping(None, 5, Some(100));
+    handler.configure_layer_group(None, Some(100), &layer_group(4, 0, 2, 2));
+
+    handler.renderer_released(first);
+    // Moving the layer group places the remaining renderer again through the mapping.
+    handler.configure_layer_group(None, Some(100), &layer_group(6, 0, 2, 2));
+    let poll = player.poll(Instant::now(), 10, 10);
+
+    assert_eq!(placed(&poll.updates), [(6, GREEN.to_vec())]);
+
+    handler.renderer_released(second);
+    handler.renderer_created(second);
+    let mut out = Outbox::default();
+    assert!(handler.initialize_renderer(second, None, Some(&h264_config()), &mut out));
+    let frame = MediaFrame {
+        version: 0,
+        buffer: DecoderBuffer {
+            timestamp_usec: Some(0),
+            is_key_frame: Some(true),
+            ..DecoderBuffer::default()
+        },
+        data: GREEN.to_vec(),
+    };
+    handler.media_frame(second, StreamKind::Video, frame, &mut out);
+    let poll = player.poll(Instant::now(), 10, 10);
+
+    assert_eq!(placed(&poll.updates), []);
+}
+
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Playback (on a failure, the client reports an error)
 #[test]
 fn a_failed_read_is_reported_as_a_playback_error() {
