@@ -22,6 +22,7 @@ TASKS:
   check dependencies      Check dependency-graph invariants between crates
   check captures          Reject tracked packet capture files
   check minimal-versions  Check published crates with dependencies at their minimal versions
+  check test-inventory    List workspace test and doctest candidates without running tests
   check test-settings --base <REV> --head <REV>
                           Prevent removal of protected Cargo test settings
   check tests [--no-run] [--group <GROUP>]
@@ -147,6 +148,7 @@ pub enum Action {
     CheckDependencies,
     CheckCaptures,
     CheckMinimalVersions,
+    CheckTestInventory,
     CheckTestSettings {
         base: String,
         head: String,
@@ -255,6 +257,7 @@ pub fn parse_args() -> anyhow::Result<Args> {
                 Some("dependencies") => Action::CheckDependencies,
                 Some("captures") => Action::CheckCaptures,
                 Some("minimal-versions") => Action::CheckMinimalVersions,
+                Some("test-inventory") => Action::CheckTestInventory,
                 Some("test-settings") => Action::CheckTestSettings {
                     base: args.value_from_str("--base")?,
                     head: args.value_from_str("--head")?,
