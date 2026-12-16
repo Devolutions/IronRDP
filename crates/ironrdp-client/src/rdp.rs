@@ -2907,6 +2907,10 @@ fn build_connector(
         ))
         .with_dynamic_channel({
             let mut egfx = GraphicsPipelineClient::new(Box::new(EgfxHandler), h264_decoder);
+            #[cfg(feature = "dsgfx")]
+            {
+                egfx = egfx.with_extended_capabilities(config.extensions.egfx_extended_capabilities.clone());
+            }
             if let Some(decoders) = h264_decoders.cloned() {
                 egfx = egfx.with_h264_decoder_factory(Box::new(move || decoders.create()));
             }
@@ -5602,6 +5606,10 @@ async fn active_session(
         let media_deadline = crate::media_redirection::deadline(&mut media_redirection, &active_stage);
         #[cfg(not(any(feature = "tsmf", feature = "mmr")))]
         let media_deadline: Option<tokio::time::Instant> = None;
+        #[cfg(feature = "dsgfx")]
+        let direct_stream_frame = crate::dsgfx::frame_ready(&active_stage);
+        #[cfg(not(feature = "dsgfx"))]
+        let direct_stream_frame = core::future::pending::<()>();
         let mut malformed_bitmap_redraw_queued = false;
         let clipboard_event = async {
             #[cfg(any(
@@ -6352,6 +6360,10 @@ async fn active_session(
                     // Due media pictures and notifications are handled below.
                     ActiveSessionIteration::outputs(Vec::new())
                 }
+                _ = direct_stream_frame => {
+                    // Decoded DirectStream pictures are painted below.
+                    ActiveSessionIteration::outputs(Vec::new())
+                }
                 _ = sleep_until_deadline(input_batch_deadline) => {
                     match input_batcher.flush(tokio::time::Instant::now()) {
                         Some(events) => process_input(&mut active_stage, &mut image, &events)?,
@@ -6419,6 +6431,9 @@ async fn active_session(
             // A tunneled request's reply route does not apply to the media notifications.
             iteration.reply_tunnel = None;
         }
+
+        #[cfg(feature = "dsgfx")]
+        crate::dsgfx::present(&mut active_stage, &mut image, &mut iteration.outputs)?;
 
         crate::mouse_cursor::present(&mut active_stage, &mut image, &mut iteration.outputs)?;
 

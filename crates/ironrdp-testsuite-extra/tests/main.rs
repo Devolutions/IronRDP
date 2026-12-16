@@ -14,6 +14,8 @@ mod cliprdr_native;
 #[cfg(windows)]
 mod credssp_backend;
 mod daemon_teams_video;
+mod directstream;
+mod dsgfx;
 mod dvc_pipe_proxy;
 mod dynamic_channel;
 mod e2e;

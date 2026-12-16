@@ -79,6 +79,7 @@ ironrdp-rdpemsc.path = "../ironrdp-rdpemsc"
 ironrdp-rdpeci.path = "../ironrdp-rdpeci"
 ironrdp-rdpepnp.path = "../ironrdp-rdpepnp"
 ironrdp-rdpear.path = "../ironrdp-rdpear"
+ironrdp-directstream.path = "../ironrdp-directstream"
 ironrdp-rdpemt = { path = "../ironrdp-rdpemt", features = ["std"] }
 ironrdp-rdpetxt.path = "../ironrdp-rdpetxt"
 ironrdp-rdpeudp = { path = "../ironrdp-rdpeudp", features = ["std"] }

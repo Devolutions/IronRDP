@@ -18,6 +18,7 @@ mod cfg;
 mod clipboard;
 mod connector;
 mod cursor;
+mod directstream;
 mod displaycontrol;
 mod dvc;
 mod echo;

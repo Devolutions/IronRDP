@@ -46,6 +46,7 @@ ironrdp-rdsext.path = "../ironrdp-rdsext"
 ironrdp-rdpev.path = "../ironrdp-rdpev"
 ironrdp-rdpnano.path = "../ironrdp-rdpnano"
 ironrdp-rdpnano-tokio.path = "../ironrdp-rdpnano-tokio"
+ironrdp-directstream.path = "../ironrdp-directstream"
 serde_json = "1"
 ironrdp-mmr.path = "../ironrdp-mmr"
 

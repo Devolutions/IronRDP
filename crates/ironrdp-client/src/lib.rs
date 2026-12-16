@@ -18,6 +18,12 @@ pub mod audio_endpoints;
 #[cfg(all(feature = "gateway", feature = "entra-auth"))]
 pub mod avd;
 // Its helpers are public only for the shared integration tests.
+#[cfg(all(feature = "avd-directstream", feature = "__test"))]
+#[doc(hidden)]
+pub mod avd_directstream;
+#[cfg(all(feature = "avd-directstream", not(feature = "__test")))]
+mod avd_directstream;
+// Its helpers are public only for the shared integration tests.
 #[cfg(all(feature = "avd-nano", feature = "__test"))]
 #[doc(hidden)]
 pub mod avd_nano;
@@ -32,6 +38,8 @@ pub mod cloud;
 #[cfg(feature = "w365")]
 pub mod cloud_pc_policy;
 pub mod config;
+#[cfg(feature = "dsgfx")]
+pub mod dsgfx;
 #[cfg(all(windows, feature = "easy-print"))]
 mod easy_print;
 pub mod egfx_cache;

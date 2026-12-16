@@ -46,6 +46,12 @@ This flow uses Microsoft's documented public-cloud authority and requires a new 
 When combined with `gateway`, `gatewaybrokeringtype:i:1` enables Azure Virtual Desktop orchestration over WebSocket, acquiring gateway and session-host PoP tokens through Windows Web Account Manager on Windows, `OAuthAvdTokenProvider` (loopback PKCE, device code, and refresh-token cache) across platforms, or a custom `AvdTokenProvider` set with `ConfigBuilder::with_avd_token_provider`.
 Live Entra host interoperability has not been verified.
 
+With the `avd-directstream` feature, `ironrdp_avd_directstream:i:1` advertises DirectStream during Azure Virtual Desktop orchestration, with a fresh DTLS certificate the service pins.
+When the service selects it, the client signals the session through the Microsoft calling service, opens a data channel over ICE and pinned DTLS, and runs RDP over it; any failure falls back to the gateway.
+The optional `dsgfx` feature receives the video of such a session, selected with `ConfigBuilder::with_direct_stream_graphics` or the `.rdp` property `ironrdp_avd_directstream_media:i:1`.
+It registers the `Microsoft::Windows::RDS::DsGfx` channel, decodes the H.264 video with the configured H.264 decoder, and paints each stream's latest picture into the session image at the rectangle the server gives it.
+Both follow a reading of the Windows App client, described in `crates/ironrdp-directstream/PROTOCOL.md`, and have not been verified against the calling service or a live session host.
+
 TLS peer-certificate validation remains disabled by default for compatibility with
 existing deployments. `ConfigBuilder` exposes an explicit
 `CertificateValidation::Strict` policy for callers that require platform-root and

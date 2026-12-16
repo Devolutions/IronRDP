@@ -26,6 +26,11 @@ alikes = "alikes"
 # Retransmission timeout, the RFC 6298 term used by the RDP-UDP state machine.
 rto = "rto"
 RTO = "RTO"
+# RFC 6184 single-time aggregation packets (STAP-A, STAP-B) in H.264 RTP payloads.
+STAP = "STAP"
+stap = "stap"
+# The DirectStream media stack's spelling of its broadcasting call type.
+boradcasting = "boradcasting"
 # Windows PostScript printer driver name.
 Imagesetter = "Imagesetter"
 # Windows App trace strings quoted verbatim in the Nano protocol notes.
