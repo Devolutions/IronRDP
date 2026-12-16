@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 use ironrdp_async::NetworkClient;
 use ironrdp_connector::sspi::credssp::{
     CredSspServer, CredentialsProxy, NStatusCode, ServerError, ServerMode, ServerState, TsRequest,
@@ -79,26 +77,29 @@ fn logon_failure() -> TsRequest {
     }
 }
 
-/// The NTLM AUTHENTICATE message ([MS-NLMP] 2.2.1.3) in a client's negoToken, bare or as the responseToken of an
-/// SPNEGO NegTokenResp ([RFC 4178] 4.2.2).
-fn ntlm_authenticate(nego_token: &[u8]) -> Option<Cow<'_, [u8]>> {
-    let message = if nego_token.starts_with(NTLM_SIGNATURE) {
-        Cow::Borrowed(nego_token)
-    } else {
-        let response: NegTokenTarg1 = picky_asn1_der::from_bytes(nego_token).ok()?;
-        Cow::Owned(response.0.response_token.0?.0.0)
-    };
-    (message.starts_with(NTLM_SIGNATURE) && message.get(8..12) == Some(&[3, 0, 0, 0])).then_some(message)
+/// Whether a client's negoToken is the NTLM AUTHENTICATE message ([\[MS-NLMP\] 2.2.1.3] AUTHENTICATE_MESSAGE), bare
+/// or as the responseToken of an SPNEGO NegTokenResp ([RFC 4178] section 4.2.2, "negTokenResp").
+///
+/// [\[MS-NLMP\] 2.2.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/033d32cc-88f9-4483-9bf2-b273055038ce
+/// [RFC 4178]: https://datatracker.ietf.org/doc/html/rfc4178#section-4.2.2
+fn is_ntlm_authenticate(nego_token: &[u8]) -> bool {
+    let has_authenticate_type = |message: &[u8]| message.get(8..12) == Some(&[3, 0, 0, 0]);
+    if nego_token.starts_with(NTLM_SIGNATURE) {
+        return has_authenticate_type(nego_token);
+    }
+    picky_asn1_der::from_bytes::<NegTokenTarg1>(nego_token)
+        .ok()
+        .and_then(|response| response.0.response_token.0)
+        .is_some_and(|token| token.0.0.starts_with(NTLM_SIGNATURE) && has_authenticate_type(&token.0.0))
 }
 
-/// A generator that ends at once with `error`, for a request refused before sspi reads it.
-fn refused<'a>(error: sspi::Error) -> CredsspProcessGenerator<'a> {
-    Generator::new(move |_| async move {
-        Err(ServerError {
-            ts_request: None,
-            error,
-        })
-    })
+/// Whether `nego_token` counts as the NTLM AUTHENTICATE, as `is_authenticate` recognises it.
+///
+/// Like sspi's own parsing, which runs inside the generator, a panic here must not end the process.
+/// A token that panics the parser counts as the AUTHENTICATE: the failure it leads to then gets the answer that
+/// tells the client the least.
+fn counts_as_authenticate(nego_token: Option<&[u8]>, is_authenticate: fn(&[u8]) -> bool) -> bool {
+    std::panic::catch_unwind(|| nego_token.is_some_and(is_authenticate)).unwrap_or(true)
 }
 
 pub type CredsspProcessGenerator<'a> =
@@ -358,10 +359,7 @@ impl<'a> CredsspSequence<'a> {
             self.server = *bare_ntlm_server;
         }
 
-        // Like sspi's own parsing, which runs inside the generator, a panic here must not end the process.
-        if std::panic::catch_unwind(|| request.nego_tokens.as_deref().and_then(ntlm_authenticate).is_some())
-            .unwrap_or(true)
-        {
+        if counts_as_authenticate(request.nego_tokens.as_deref(), is_ntlm_authenticate) {
             self.authenticate_received = true;
         }
 
@@ -371,10 +369,15 @@ impl<'a> CredsspSequence<'a> {
             .as_ref()
             .is_some_and(|proof| proof.len() < sspi::ntlm::SIGNATURE_SIZE)
         {
-            return refused(sspi::Error::new(
-                sspi::ErrorKind::InvalidToken,
-                "pubKeyAuth is shorter than a message signature",
-            ));
+            return Generator::new(move |_| async move {
+                Err(ServerError {
+                    ts_request: None,
+                    error: sspi::Error::new(
+                        sspi::ErrorKind::InvalidToken,
+                        "pubKeyAuth is shorter than a message signature",
+                    ),
+                })
+            });
         }
 
         self.server.process(request)
@@ -422,4 +425,10 @@ impl<'a> CredsspSequence<'a> {
         };
         Ok((written, credentials))
     }
+}
+
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_counts_as_authenticate(nego_token: Option<&[u8]>, is_authenticate: fn(&[u8]) -> bool) -> bool {
+    counts_as_authenticate(nego_token, is_authenticate)
 }
