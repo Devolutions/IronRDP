@@ -17,6 +17,7 @@ mod pr;
 mod prelude;
 mod release;
 mod section;
+mod test_inventory;
 mod wasm;
 mod web;
 
@@ -75,6 +76,7 @@ fn main() -> anyhow::Result<()> {
         Action::CheckDependencies => check::dependencies(&sh)?,
         Action::CheckCaptures => check::capture_files(&sh)?,
         Action::CheckMinimalVersions => check::minimal_versions(&sh)?,
+        Action::CheckTestInventory => test_inventory::report(&sh)?,
         Action::CheckTestSettings { base, head } => check::test_settings(&sh, &base, &head)?,
         Action::CheckTests { no_run, group } => {
             if no_run {
