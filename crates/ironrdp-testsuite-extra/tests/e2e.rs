@@ -2845,7 +2845,7 @@ async fn a_client_still_sending_on_a_plain_connection_gets_the_reason_and_the_ul
     let ev = server.event_sender().clone();
 
     let local = tokio::task::LocalSet::new();
-    let reasons = Box::pin(local.run_until(async move {
+    let session = Box::pin(local.run_until(async move {
         let server_task = tokio::task::spawn_local(async move {
             let _ = server.run().await;
         });
@@ -2907,8 +2907,10 @@ async fn a_client_still_sending_on_a_plain_connection_gets_the_reason_and_the_ul
         drop(display_tx);
         server_task.abort();
         reasons
-    }))
-    .await;
+    }));
+    let reasons = tokio::time::timeout(SESSION_TIMEOUT, session)
+        .await
+        .expect("the client and server sessions ended");
 
     assert_reason_then_ultimatum(&reasons, DISCONNECT_REASON);
 }
@@ -4226,50 +4228,55 @@ async fn tls_validation_preserves_the_default_and_strict_is_explicit() {
         .expect("bind TLS test listener");
     let address = listener.local_addr().expect("TLS test listener address");
 
-    let server = tokio::spawn(async move {
-        for expected_success in [true, false, true] {
-            let (stream, _) = listener.accept().await.expect("accept TLS test connection");
-            let result = acceptor.accept(stream).await;
-            assert_eq!(result.is_ok(), expected_success);
-        }
-    });
+    // Every connection and handshake here waits on the network, so the test as a whole has a limit.
+    tokio::time::timeout(SESSION_TIMEOUT, async move {
+        let server = tokio::spawn(async move {
+            for expected_success in [true, false, true] {
+                let (stream, _) = listener.accept().await.expect("accept TLS test connection");
+                let result = acceptor.accept(stream).await;
+                assert_eq!(result.is_ok(), expected_success);
+            }
+        });
 
-    let (tls_stream, _) = ironrdp_tls::upgrade(
-        TcpStream::connect(address).await.expect("connect default TLS client"),
-        "localhost",
-    )
+        let (tls_stream, _) = ironrdp_tls::upgrade(
+            TcpStream::connect(address).await.expect("connect default TLS client"),
+            "localhost",
+        )
+        .await
+        .expect("default validation accepts the self-signed test certificate");
+        drop(tls_stream);
+
+        let strict_result = ironrdp_tls::upgrade_with_certificate_validation(
+            TcpStream::connect(address).await.expect("connect strict TLS client"),
+            "localhost",
+            ironrdp_tls::CertificateValidation::Strict,
+        )
+        .await;
+        assert!(
+            strict_result.is_err(),
+            "strict validation must reject the self-signed test certificate"
+        );
+
+        let callback_called = Arc::new(AtomicBool::new(false));
+        let callback_called_for_callback = Arc::clone(&callback_called);
+        let callback: ironrdp_tls::CertificateValidationCallback = Arc::new(move |certificate, server_name, reason| {
+            callback_called_for_callback.store(true, Ordering::Relaxed);
+            !certificate.is_empty() && server_name == "localhost" && !reason.is_empty()
+        });
+        let (tls_stream, _) = ironrdp_tls::upgrade_with_certificate_validation_callback(
+            TcpStream::connect(address).await.expect("connect callback TLS client"),
+            "localhost",
+            callback,
+        )
+        .await
+        .expect("TLS callback accepts the self-signed test certificate");
+        drop(tls_stream);
+
+        assert!(callback_called.load(Ordering::Relaxed));
+        server.await.expect("TLS test server task");
+    })
     .await
-    .expect("default validation accepts the self-signed test certificate");
-    drop(tls_stream);
-
-    let strict_result = ironrdp_tls::upgrade_with_certificate_validation(
-        TcpStream::connect(address).await.expect("connect strict TLS client"),
-        "localhost",
-        ironrdp_tls::CertificateValidation::Strict,
-    )
-    .await;
-    assert!(
-        strict_result.is_err(),
-        "strict validation must reject the self-signed test certificate"
-    );
-
-    let callback_called = Arc::new(AtomicBool::new(false));
-    let callback_called_for_callback = Arc::clone(&callback_called);
-    let callback: ironrdp_tls::CertificateValidationCallback = Arc::new(move |certificate, server_name, reason| {
-        callback_called_for_callback.store(true, Ordering::Relaxed);
-        !certificate.is_empty() && server_name == "localhost" && !reason.is_empty()
-    });
-    let (tls_stream, _) = ironrdp_tls::upgrade_with_certificate_validation_callback(
-        TcpStream::connect(address).await.expect("connect callback TLS client"),
-        "localhost",
-        callback,
-    )
-    .await
-    .expect("TLS callback accepts the self-signed test certificate");
-    drop(tls_stream);
-
-    assert!(callback_called.load(Ordering::Relaxed));
-    server.await.expect("TLS test server task");
+    .expect("the TLS clients and the server finished");
 }
 
 /// The display backend gets the handles the server writes, the same ones again

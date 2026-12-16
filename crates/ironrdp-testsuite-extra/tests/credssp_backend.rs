@@ -54,8 +54,15 @@ async fn windows_backend_reaches_preempting_managed_connections() {
     let (mut server, _display_tx) = native_server();
     let (mut source, addr) = listener_source(false).await;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let stalled_client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
-    let (incumbent_tcp, _) = listener.accept().await.unwrap();
+    // A loopback connection can be dropped on the listener's side while the client's side stays connected, and the
+    // accept would then wait forever.
+    let (stalled_client, incumbent_tcp) = tokio::time::timeout(Duration::from_secs(30), async {
+        let stalled_client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (incumbent_tcp, _) = listener.accept().await.unwrap();
+        (stalled_client, incumbent_tcp)
+    })
+    .await
+    .expect("the incumbent's connection was accepted");
     tokio::time::timeout(Duration::from_secs(10), async {
         let serve = server.serve_connection(
             server::NextConnection::Incoming(server::IncomingConnection::new(
