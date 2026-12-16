@@ -612,7 +612,7 @@ fn creates_a_peer_connection(
     }
 }
 
-// oracle: mutant a listener that stops the runtime of one channel instance when it creates or closes another
+// oracle: mutant a listener that stops the runtime of one channel instance when it creates another
 #[test]
 fn closing_one_channel_instance_leaves_the_others_answering() {
     const FIRST: u32 = 7;
