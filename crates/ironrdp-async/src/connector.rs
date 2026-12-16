@@ -91,6 +91,90 @@ where
 )]
 #[instrument(skip_all)]
 pub async fn connect_finalize_with_multitransport<S, N, H>(
+    upgraded: Upgraded,
+    connector: ClientConnector,
+    framed: &mut Framed<S>,
+    network_client: &mut N,
+    server_name: ServerName,
+    server_public_key: Vec<u8>,
+    kerberos_config: Option<KerberosConfig>,
+    mut multitransport_handler: H,
+) -> ConnectorResult<ConnectionOutcome>
+where
+    S: FramedRead + FramedWrite,
+    N: NetworkClient,
+    H: AsyncFnMut(
+        ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
+        bool,
+    ) -> ConnectorResult<ironrdp_connector::MultitransportResult>,
+{
+    Box::pin(finalize_with_multitransport(
+        upgraded,
+        connector,
+        framed,
+        network_client,
+        server_name,
+        server_public_key,
+        kerberos_config,
+        async |request, _data, soft_sync| multitransport_handler(request, soft_sync).await,
+    ))
+    .await
+}
+
+/// Like [`connect_finalize_with_multitransport`], but also hands the handler the request's body as it arrived, after
+/// its security header: the `reserved` field and any data after the security cookie, which the decoded PDU drops.
+///
+/// # Errors
+///
+/// Besides the errors of [`connect_finalize_with_multitransport`], fails, after attempting to report `E_ABORT`, when
+/// the connector holds a pending request but not the body it was decoded from.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "extends the established connection-finalization API with a multitransport callback"
+)]
+#[instrument(skip_all)]
+pub async fn connect_finalize_with_multitransport_data<S, N, H>(
+    upgraded: Upgraded,
+    connector: ClientConnector,
+    framed: &mut Framed<S>,
+    network_client: &mut N,
+    server_name: ServerName,
+    server_public_key: Vec<u8>,
+    kerberos_config: Option<KerberosConfig>,
+    mut multitransport_handler: H,
+) -> ConnectorResult<ConnectionOutcome>
+where
+    S: FramedRead + FramedWrite,
+    N: NetworkClient,
+    H: AsyncFnMut(
+        ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
+        Vec<u8>,
+        bool,
+    ) -> ConnectorResult<ironrdp_connector::MultitransportResult>,
+{
+    Box::pin(finalize_with_multitransport(
+        upgraded,
+        connector,
+        framed,
+        network_client,
+        server_name,
+        server_public_key,
+        kerberos_config,
+        async |request, data, soft_sync| {
+            let data = data.ok_or_else(|| general_err!("multitransport is pending without its request data"))?;
+            multitransport_handler(request, data, soft_sync).await
+        },
+    ))
+    .await
+}
+
+/// Shared body of the two multitransport finalizations; the handler gets the request body, or `None` when the
+/// connector did not keep it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "extends the established connection-finalization API with a multitransport callback"
+)]
+async fn finalize_with_multitransport<S, N, H>(
     _: Upgraded,
     mut connector: ClientConnector,
     framed: &mut Framed<S>,
@@ -105,6 +189,7 @@ where
     N: NetworkClient,
     H: AsyncFnMut(
         ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
+        Option<Vec<u8>>,
         bool,
     ) -> ConnectorResult<ironrdp_connector::MultitransportResult>,
 {
@@ -129,10 +214,16 @@ where
                 .multitransport_request()
                 .cloned()
                 .ok_or_else(|| general_err!("multitransport is pending without a request"))?;
+            // A decoded request is at least 24 bytes long, so an empty body was never received: the connector
+            // reached the pending state without going through the request.
+            let request_data = connector
+                .multitransport_request_data()
+                .filter(|data| !data.is_empty())
+                .map(<[u8]>::to_vec);
             let soft_sync = connector
                 .multitransport_soft_sync_negotiated()
                 .ok_or_else(|| general_err!("multitransport is pending without Soft-Sync state"))?;
-            let result = match multitransport_handler(request, soft_sync).await {
+            let result = match multitransport_handler(request, request_data, soft_sync).await {
                 Ok(result) => result,
                 Err(error) => {
                     if let Err(response_error) = complete_multitransport(

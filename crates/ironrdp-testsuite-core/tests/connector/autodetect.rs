@@ -818,6 +818,35 @@ fn multitransport_bootstrapping_answers_an_autodetect_request_and_keeps_waiting(
     );
 }
 
+// oracle: spec MS-RDPBCGR 2.2.15.1 (the request body follows the 4-byte basic security header)
+#[test]
+fn multitransport_request_data_keeps_the_body_after_the_security_header() {
+    let mut connector = multitransport_bootstrapping_connector();
+    assert_eq!(connector.multitransport_request_data(), None);
+
+    #[rustfmt::skip]
+    let body = [
+        0x01, 0x00, 0x00, 0x00, // requestId
+        0x01, 0x00, // requestedProtocol: TRANSPORTTYPE_UDPFECR
+        0x34, 0x12, // reserved
+        0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, // securityCookie
+        0x00, 0x00, b'{', b'}', // data a session host appends after the cookie
+    ];
+    // TRANSPORT_REQ with flagsHi zero.
+    let mut user_data = vec![0x02, 0x00, 0x00, 0x00];
+    user_data.extend_from_slice(&body);
+    connector
+        .step(
+            &server_send_data_indication(MESSAGE_CHANNEL_ID, user_data),
+            None,
+            &mut WriteBuf::new(),
+        )
+        .unwrap();
+
+    assert!(connector.should_perform_multitransport());
+    assert_eq!(connector.multitransport_request_data(), Some(body.as_slice()));
+}
+
 #[test]
 fn capabilities_exchange_answers_an_autodetect_request_and_keeps_waiting() {
     let mut connector = capabilities_exchange_connector();

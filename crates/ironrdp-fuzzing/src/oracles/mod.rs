@@ -2270,3 +2270,186 @@ pub fn remdesk_decode(data: &[u8]) {
         }
     }
 }
+
+/// Decodes hostile bytes as each Nano transport wire structure, and re-decodes what the encoder writes back.
+///
+/// A structure the decoder accepts must encode again into bytes it accepts and that read back the same.
+/// The encoder writes the structure alone; where the decoder also checks the bytes around it, they are added back as
+/// the wire carries them before the second decode.
+pub fn rdpnano_pdu_round_trip(data: &[u8]) {
+    use ironrdp_rdpnano::{
+        bridge, conctrl, fec, fin, handshake, keepalive, mux, prober, rate_init, rtp, sequencer, signaling, smiles,
+        stream_header, urcp,
+    };
+
+    /// A channel transfer request shorter than this is refused by the client, so a host pads a short one.
+    const CHANNEL_TRANSFER_REQUEST_MIN_SIZE: usize = 16;
+
+    macro_rules! round_trip {
+        ($payload:expr, $ty:ty) => {
+            round_trip!($payload, $ty, |_: &mut Vec<u8>| {})
+        };
+        ($payload:expr, $ty:ty, $frame:expr) => {{
+            if let Ok(pdu) = ironrdp_core::decode::<$ty>($payload) {
+                let mut encoded = ironrdp_core::encode_vec(&pdu)
+                    .unwrap_or_else(|e| panic!("{}: decoded value failed to encode: {e}", stringify!($ty)));
+                ($frame)(&mut encoded);
+                let again = ironrdp_core::decode::<$ty>(&encoded)
+                    .unwrap_or_else(|e| panic!("{}: encoded bytes failed to decode: {e}", stringify!($ty)));
+                assert_eq!(pdu, again, "{}: round trip changed the value", stringify!($ty));
+            }
+        }};
+    }
+
+    let Some((selector, payload)) = data.split_first() else {
+        return;
+    };
+
+    match selector % 28 {
+        0 => round_trip!(payload, bridge::SharedPortClose),
+        1 => round_trip!(payload, conctrl::CapsAdvertisePdu),
+        2 => round_trip!(payload, conctrl::CapsConfirmPdu),
+        3 => round_trip!(payload, conctrl::ChannelTransferRequestPdu, |encoded: &mut Vec<u8>| {
+            encoded.resize(encoded.len().max(CHANNEL_TRANSFER_REQUEST_MIN_SIZE), 0);
+        }),
+        4 => round_trip!(payload, conctrl::ChannelTransferResponsePdu),
+        5 => round_trip!(payload, conctrl::ConnectionControlCaps),
+        6 => round_trip!(payload, conctrl::MultitransportInitiate),
+        7 => round_trip!(payload, conctrl::MultitransportInitiatePdu),
+        8 => round_trip!(payload, conctrl::MultitransportResponsePdu),
+        // The header is followed by its symbol, which the decoder requires but does not keep.
+        9 => round_trip!(payload, fec::FecSymbolHeader, |encoded: &mut Vec<u8>| {
+            encoded.resize(fec::HEADER_SIZE + fec::SYMBOL_SIZE, 0);
+        }),
+        10 => round_trip!(payload, fin::FinPdu),
+        11 => round_trip!(payload, handshake::ConnectionHandshakePdu),
+        12 => round_trip!(payload, keepalive::KeepAlivePdu),
+        13 => round_trip!(payload, mux::MuxControlPdu),
+        14 => round_trip!(payload, prober::ProberPdu),
+        15 => round_trip!(payload, rate_init::RateControlInitPdu),
+        16 => round_trip!(payload, rtp::RtpPacket<'_>),
+        17 => round_trip!(payload, sequencer::SequencerHeader),
+        18 => round_trip!(payload, signaling::IceInfoPdu),
+        19 => round_trip!(payload, signaling::ListenerOpenRequest),
+        20 => round_trip!(payload, signaling::RendezvousOpen),
+        21 => round_trip!(payload, signaling::SideTransportConfigPdu),
+        22 => round_trip!(payload, smiles::SmilesHeader),
+        23 => round_trip!(payload, stream_header::StreamIntegrityHeader),
+        24 => round_trip!(payload, urcp::FecAck),
+        25 => round_trip!(payload, urcp::UrcpAck),
+        26 => round_trip!(payload, urcp::UrcpPacket),
+        _ => {
+            let mut packet = payload.to_vec();
+            let _ = ironrdp_rdpnano::raw_udp::decode_packet(&mut packet);
+        }
+    }
+}
+
+/// Feeds hostile datagrams to the Nano connection, the side transport connection and the side stream reader, which
+/// must neither panic nor stop answering.
+pub fn rdpnano_connection(data: &[u8]) {
+    use arbitrary::{Arbitrary as _, Unstructured};
+    use ironrdp_rdpnano::connection::{ConnectionConfig, NanoConnection, Role};
+    use ironrdp_rdpnano::side_connection::{SideTransportConfig, SideTransportConnection};
+    use ironrdp_rdpnano::side_stream::SideStreamReader;
+
+    #[derive(Debug, arbitrary::Arbitrary)]
+    enum Step {
+        /// A datagram for the Nano connection.
+        Nano(Vec<u8>),
+        /// A link packet for the side transport.
+        Side(Vec<u8>),
+        /// A payload for the side stream reader.
+        Stream(Vec<u8>),
+        /// Move the clock forward and let timers fire.
+        Advance(u16),
+    }
+
+    let mut unstructured = Unstructured::new(data);
+    let Ok(role) = bool::arbitrary(&mut unstructured) else {
+        return;
+    };
+    let role = if role { Role::Client } else { Role::Server };
+    let mut now_ms = 0u64;
+    let mut nano = NanoConnection::new(ConnectionConfig::new(role, 1));
+    if role == Role::Client {
+        let _ = nano.connect(now_ms);
+    }
+    let mut side = SideTransportConnection::new(SideTransportConfig::client([0; 32], [0; 16], 1), now_ms);
+    let _ = side.start(now_ms);
+    let mut stream = SideStreamReader::new(true);
+
+    let Ok(steps) = Vec::<Step>::arbitrary(&mut unstructured) else {
+        return;
+    };
+    for step in steps {
+        match step {
+            Step::Nano(datagram) => drop(nano.handle_datagram(now_ms, &datagram)),
+            Step::Side(packet) => drop(side.handle_link_packet(now_ms, &packet)),
+            Step::Stream(payload) => {
+                let _ = stream.push(&payload);
+                while stream.read().is_some() {}
+            }
+            Step::Advance(ms) => {
+                now_ms += u64::from(ms);
+                let _ = nano.handle_timeout(now_ms);
+                let _ = side.handle_timeout(now_ms);
+            }
+        }
+        while nano.poll_transmit().is_some() {}
+        while nano.poll_event().is_some() {}
+        while let Ok(Some(_)) = side.poll_transmit(now_ms) {}
+        while side.poll_event().is_some() {}
+        while side.read().is_some() {}
+    }
+}
+
+/// Feeds the ICE parsers of `ironrdp-rdpnano-tokio` text a session host or the orchestration service supplies.
+///
+/// The first byte picks the parser: the JSON session description of an ICE info PDU, an SDP candidate attribute, or
+/// the orchestration's `iceServersConfig`.
+/// What the session description and candidate parsers accept must write out again into text they accept, and whose
+/// second reading writes out the same text: the writers normalize, so the first reading may differ from the second.
+pub fn rdpnano_ice_parse(data: &[u8]) {
+    use ironrdp_rdpnano_tokio::ice::{IceCandidate, IceSessionDescription, parse_ice_servers};
+
+    let Some((&selector, rest)) = data.split_first() else {
+        return;
+    };
+    match selector % 3 {
+        0 => {
+            let Ok(description) = IceSessionDescription::from_json(rest) else {
+                return;
+            };
+            let written = description.to_json();
+            let reread =
+                IceSessionDescription::from_json(&written).expect("the written session description reads back");
+            assert_eq!(reread.to_json(), written, "the written session description is stable");
+            let _ = description.to_sdp_candidates();
+        }
+        1 => {
+            let Ok(attribute) = core::str::from_utf8(rest) else {
+                return;
+            };
+            let Some(candidate) = IceCandidate::from_sdp(attribute) else {
+                return;
+            };
+            let written = candidate.to_sdp().expect("a candidate read from SDP writes SDP");
+            let reread = IceCandidate::from_sdp(&written).expect("the written candidate reads back");
+            assert_eq!(
+                reread.to_sdp().as_deref(),
+                Some(written.as_str()),
+                "the written candidate is stable"
+            );
+        }
+        _ => {
+            let Ok(config) = serde_json::from_slice::<serde_json::Value>(rest) else {
+                return;
+            };
+            for server in parse_ice_servers(&config) {
+                assert!(!server.address.is_empty(), "a kept ICE server has an address");
+                let _ = server.url();
+            }
+        }
+    }
+}

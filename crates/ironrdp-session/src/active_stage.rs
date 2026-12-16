@@ -727,6 +727,32 @@ impl ActiveStage {
         Ok(())
     }
 
+    /// Marks the reliable UDP tunnel as being set up after its Initiate Multitransport Response was sent.
+    ///
+    /// A Soft-Sync request that selects it is held until [`Self::settle_reliable_udp_dvc_tunnel`].
+    pub fn expect_reliable_udp_dvc_tunnel(&mut self) -> SessionResult<()> {
+        self.get_svc_processor_mut::<DrdynvcClient>()
+            .ok_or_else(|| SessionError::general("DRDYNVC static channel is not available"))?
+            .expect_soft_sync_tunnel(SoftSyncTunnelType::RELIABLE_UDP);
+        Ok(())
+    }
+
+    /// Ends the setup of the reliable UDP tunnel: it is ready when `ready` is true, and unavailable otherwise.
+    ///
+    /// Returns the encoded Soft-Sync response of a request held while the tunnel was being set up.
+    pub fn settle_reliable_udp_dvc_tunnel(&mut self, ready: bool) -> SessionResult<Option<Vec<u8>>> {
+        let response = self
+            .get_svc_processor_mut::<DrdynvcClient>()
+            .ok_or_else(|| SessionError::general("DRDYNVC static channel is not available"))?
+            .settle_soft_sync_tunnel(SoftSyncTunnelType::RELIABLE_UDP, ready)
+            .map_err(SessionError::pdu)?;
+        response
+            .map(|response| {
+                self.process_svc_processor_messages(SvcProcessorMessages::<DrdynvcClient>::new(vec![response]))
+            })
+            .transpose()
+    }
+
     /// Returns whether the Soft-Sync response switched DVC traffic to the reliable UDP tunnel.
     pub fn reliable_udp_dvc_tunnel_in_use(&self) -> bool {
         self.x224_processor

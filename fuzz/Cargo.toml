@@ -288,3 +288,24 @@ path = "fuzz_targets/remdesk_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "rdpnano_pdu_round_trip"
+path = "fuzz_targets/rdpnano_pdu_round_trip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rdpnano_connection"
+path = "fuzz_targets/rdpnano_connection.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rdpnano_ice_parse"
+path = "fuzz_targets/rdpnano_ice_parse.rs"
+test = false
+doc = false
+bench = false

@@ -23,8 +23,6 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-#[cfg(windows)]
-use tracing::warn;
 use tracing::{debug, info};
 use url::Url;
 use zeroize::Zeroizing;
@@ -956,12 +954,20 @@ async fn orchestrate_and_prepare(config: &Config, gw: &GatewayConfig) -> anyhow:
         .build()
         .context("create AVD orchestration HTTPS client")?;
 
-    let req_body = serde_json::to_vec(&AvdOrchestrationRequest {
-        application: remote_app,
-        load_balance_info,
-        sso_logon_token,
-        protocol_config: PROTOCOL_CONFIG_JSON,
-    })?;
+    #[cfg(feature = "avd-nano")]
+    let nano = crate::avd_nano::NanoNegotiation::from_properties(ps);
+    let orchestration_body = |protocol_config: &str| {
+        serde_json::to_vec(&AvdOrchestrationRequest {
+            application: remote_app,
+            load_balance_info,
+            sso_logon_token,
+            protocol_config,
+        })
+    };
+    #[cfg(feature = "avd-nano")]
+    let req_body = orchestration_body(&nano.protocol_config(PROTOCOL_CONFIG_JSON))?;
+    #[cfg(not(feature = "avd-nano"))]
+    let req_body = orchestration_body(PROTOCOL_CONFIG_JSON)?;
 
     let build_post = |token: Option<&str>| {
         let mut req = http
@@ -1060,7 +1066,7 @@ async fn orchestrate_and_prepare(config: &Config, gw: &GatewayConfig) -> anyhow:
             {
                 Ok(res) => Some(res),
                 Err(error) => {
-                    warn!(%error, "WAM gateway token acquisition unavailable; falling back to cross-platform OAuth2 provider");
+                    tracing::warn!(%error, "WAM gateway token acquisition unavailable; falling back to cross-platform OAuth2 provider");
                     None
                 }
             }
@@ -1080,16 +1086,46 @@ async fn orchestrate_and_prepare(config: &Config, gw: &GatewayConfig) -> anyhow:
         }
     };
 
+    // Sends an orchestration request with the gateway token; `what` names it in errors.
+    let send_orchestration = |body: Vec<u8>, what: &'static str| {
+        let request = build_post(Some(&gw_token)).body(body);
+        async move {
+            request
+                .send()
+                .await
+                .with_context(|| format!("send {what} AVD orchestration request"))
+        }
+    };
+
     debug!(url = %orchestration_url, user = %wam_username, "Sending authenticated AVD orchestration request");
-    let auth_resp = build_post(Some(&gw_token))
-        .send()
-        .await
-        .context("send authenticated AVD orchestration request")?;
+    let auth_resp = send_orchestration(req_body.clone(), "authenticated").await?;
     let status = auth_resp.status();
     let body_bytes = auth_resp
         .bytes()
         .await
         .context("read AVD orchestration response body")?;
+    // UNTESTED: no test serves an orchestration endpoint, so the repeated request and the check of its response are
+    // not exercised; the configuration it sends is tested on `avd_nano::withdraw_nano_capability`.
+    #[cfg(feature = "avd-nano")]
+    let body_bytes = if status.is_success() && nano.requires_fallback(&body_bytes) {
+        tracing::warn!("AVD orchestration selected the Nano transport stack; repeating it without the Nano capability");
+        let fallback_body = orchestration_body(&crate::avd_nano::fallback_config(PROTOCOL_CONFIG_JSON))?;
+        let body_bytes = send_orchestration(fallback_body, "fallback")
+            .await?
+            .error_for_status()
+            .context("fallback AVD orchestration request")?
+            .bytes()
+            .await
+            .context("read fallback AVD orchestration response body")?;
+        ensure!(
+            crate::avd_nano::selected_transport(&body_bytes)
+                != Some(ironrdp_rdpnano::orchestration::TransportType::NanoTransport),
+            "AVD orchestration selected the Nano transport stack again, without the client offering it"
+        );
+        body_bytes
+    } else {
+        body_bytes
+    };
     ensure!(
         status.is_success(),
         "AVD orchestration returned HTTP {status}: {}",
@@ -1236,7 +1272,7 @@ async fn orchestrate_and_prepare(config: &Config, gw: &GatewayConfig) -> anyhow:
             {
                 Ok(tok) => Some(tok),
                 Err(error) => {
-                    warn!(%error, "WAM host PoP token acquisition unavailable; falling back to cross-platform OAuth2 provider");
+                    tracing::warn!(%error, "WAM host PoP token acquisition unavailable; falling back to cross-platform OAuth2 provider");
                     None
                 }
             };

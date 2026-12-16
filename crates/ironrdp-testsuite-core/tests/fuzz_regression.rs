@@ -203,3 +203,62 @@ fn rdpear_ndr_oracle_accepts_all_four_surfaces_and_bounded_mutations() {
         }
     }
 }
+
+// oracle: mutant a Nano round-trip oracle that re-decodes the bare encoding, without the bytes the wire carries around it
+#[test]
+fn rdpnano_oracle_accepts_structures_the_wire_frames() {
+    use ironrdp_fuzzing::oracles::rdpnano_pdu_round_trip;
+    use ironrdp_rdpnano::conctrl::PDU_TYPE_CHANNEL_TRANSFER_REQUEST;
+    use ironrdp_rdpnano::fec::{HEADER_SIZE, SYMBOL_SIZE};
+    use ironrdp_rdpnano::signaling::{PDU_TYPE_ICE_INFO, SIGNALING_VERSION};
+
+    // Selector 3: a channel transfer request without lists, padded to the 16 bytes a client requires.
+    let mut transfer = vec![3];
+    transfer.extend_from_slice(&PDU_TYPE_CHANNEL_TRANSFER_REQUEST.to_le_bytes());
+    transfer.extend_from_slice(&[0, 0, 1, 0, 0, 0]);
+    transfer.resize(1 + 16, 0);
+    rdpnano_pdu_round_trip(&transfer);
+
+    // Selector 9: an FEC symbol header (last symbol size 1, one source symbol) and its symbol.
+    let mut symbol = vec![9, 1, 0, 0, 0, 1, 0, 0, 0];
+    symbol.resize(1 + HEADER_SIZE + SYMBOL_SIZE, 0xA5);
+    rdpnano_pdu_round_trip(&symbol);
+
+    // Selector 18: an ICE info PDU without a message, which the decoder refuses.
+    let mut ice_info = vec![18];
+    ice_info.extend_from_slice(&PDU_TYPE_ICE_INFO.to_le_bytes());
+    ice_info.extend_from_slice(&[0, 0, 1, 0, 0, 0]);
+    ice_info.extend_from_slice(&SIGNALING_VERSION.to_le_bytes());
+    ice_info.extend_from_slice(&[0, 0, 0xFF]);
+    rdpnano_pdu_round_trip(&ice_info);
+}
+
+// oracle: mutant an ICE oracle that requires the first reading of a session description or candidate to equal the
+// second, which the writers' normalization breaks
+#[test]
+fn rdpnano_ice_oracle_accepts_what_the_writers_normalize() {
+    use ironrdp_fuzzing::oracles::rdpnano_ice_parse;
+
+    // Selector 0: a host candidate whose tunnel transport repeats its transport and that names a relay standard, both of
+    // which the writer leaves out.
+    let mut description = vec![0];
+    description.extend_from_slice(
+        br#"{"Version": 1, "Username": "u", "Password": "p", "Candidates": {"count": 1, "0": {
+            "transportAddress": "192.0.2.1:3390", "baseAddress": "192.0.2.1:3390", "type": 0, "priority": 7,
+            "foundation": 1, "transport": "udp", "tunnelTransport": "udp", "relayStandard": 2}}}"#,
+    );
+    rdpnano_ice_parse(&description);
+
+    // Selector 1: a host candidate with a related address, which the writer leaves out.
+    let mut candidate = vec![1];
+    candidate.extend_from_slice(b"candidate:1 1 udp 7 192.0.2.1 3390 typ host raddr 192.0.2.2 rport 3391");
+    rdpnano_ice_parse(&candidate);
+
+    // Selector 2: a TURN server without credentials, which the parser drops, and a STUN server.
+    let mut servers = vec![2];
+    servers.extend_from_slice(
+        br#"{"turnServers": [{"url": {"host": "turn.example", "port": 3478}}],
+            "stunServers": [{"url": {"host": "2001:db8::1", "port": 3478}}]}"#,
+    );
+    rdpnano_ice_parse(&servers);
+}

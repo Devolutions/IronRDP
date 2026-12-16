@@ -3,6 +3,7 @@ mod addins;
 mod assistance;
 mod audio_playback;
 mod avd;
+mod avd_nano;
 mod cloud;
 mod cloud_pc_policy;
 mod config;

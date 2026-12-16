@@ -17,6 +17,14 @@ pub mod audio;
 pub mod audio_endpoints;
 #[cfg(all(feature = "gateway", feature = "entra-auth"))]
 pub mod avd;
+// Its helpers are public only for the shared integration tests.
+#[cfg(all(feature = "avd-nano", feature = "__test"))]
+#[doc(hidden)]
+pub mod avd_nano;
+#[cfg(all(feature = "avd-nano", not(feature = "__test")))]
+mod avd_nano;
+#[cfg(feature = "nano-side")]
+pub mod avd_nano_side;
 #[cfg(feature = "camera")]
 pub mod camera;
 #[cfg(feature = "cloud")]
@@ -38,6 +46,8 @@ pub mod interactive_entra;
 pub mod media_redirection;
 #[cfg(feature = "multipoint")]
 pub mod multipoint;
+#[cfg(feature = "nano")]
+pub mod nano_bridge;
 
 // Only the interactive Entra tests use rstest.
 #[cfg(all(test, not(feature = "entra-auth")))]

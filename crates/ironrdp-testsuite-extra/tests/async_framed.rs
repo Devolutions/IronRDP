@@ -16,11 +16,12 @@ use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::collections::VecDeque;
 use std::io;
+use std::sync::Mutex;
 
 use ironrdp_async::bytes::BytesMut;
 use ironrdp_async::{Framed, FramedRead, FramedWrite, NetworkClient, StreamWrapper};
-use ironrdp_core::decode;
-use ironrdp_pdu::mcs::McsMessage;
+use ironrdp_core::{decode, encode_vec};
+use ironrdp_pdu::mcs::{McsMessage, SendDataIndication};
 use ironrdp_pdu::rdp::headers::{BasicSecurityHeader, BasicSecurityHeaderFlags};
 use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, MultitransportResponsePdu, RequestedProtocol};
 use ironrdp_pdu::x224::X224;
@@ -260,4 +261,122 @@ fn multitransport_handler_error_reports_abort_and_preserves_the_error() {
     let response: MultitransportResponsePdu = decode(&request.user_data).unwrap();
     assert_eq!(response.request_id, 42);
     assert_eq!(response.hr_response, MultitransportResponsePdu::E_ABORT);
+}
+
+// oracle: mutant a handler handed an empty body for a request whose body the connector did not keep
+#[test]
+fn multitransport_data_handler_is_not_called_without_the_request_body() {
+    let mut connector = ironrdp::connector::ClientConnector::new(
+        crate::e2e::default_client_config(),
+        "127.0.0.1:3389".parse().unwrap(),
+    );
+    connector.state = ironrdp::connector::ClientConnectorState::EnhancedSecurityUpgrade {
+        selected_protocol: ironrdp_pdu::nego::SecurityProtocol::empty(),
+    };
+    let should_upgrade = ironrdp_async::skip_connect_begin(&mut connector);
+    let upgraded = ironrdp_async::mark_as_upgraded(should_upgrade, &mut connector);
+    // Pending without the request having gone through the connector, so it holds no body.
+    connector.state = ironrdp::connector::ClientConnectorState::MultitransportPending {
+        io_channel_id: IO_CHANNEL_ID,
+        user_channel_id: USER_CHANNEL_ID,
+        message_channel_id: Some(MESSAGE_CHANNEL_ID),
+        request: MultitransportRequestPdu {
+            security_header: BasicSecurityHeader {
+                flags: BasicSecurityHeaderFlags::TRANSPORT_REQ,
+            },
+            request_id: 42,
+            requested_protocol: RequestedProtocol::UdpFecR,
+            security_cookie: [0; 16],
+        },
+        requests_seen: 1,
+        soft_sync: true,
+    };
+    let mut framed = Framed::<ChunkedStream>::new(ChunkedStream::new([]));
+    let mut network_client = UnusedNetworkClient;
+
+    let error = block_on(ironrdp_async::connect_finalize_with_multitransport_data(
+        upgraded,
+        connector,
+        &mut framed,
+        &mut network_client,
+        ironrdp::connector::ServerName::new("server"),
+        Vec::new(),
+        None,
+        |_request: MultitransportRequestPdu, _data: Vec<u8>, _soft_sync: bool| -> Ready<_> {
+            panic!("the handler must not run without the request body")
+        },
+    ))
+    .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "[multitransport is pending without its request data] general error"
+    );
+    let (stream, _) = framed.get_inner();
+    let X224(McsMessage::SendDataRequest(request)) = decode(stream.writes.as_slice()).unwrap() else {
+        panic!("the error must send an abort response");
+    };
+    let response: MultitransportResponsePdu = decode(&request.user_data).unwrap();
+    assert_eq!(response.hr_response, MultitransportResponsePdu::E_ABORT);
+}
+
+// oracle: spec MS-RDPBCGR 2.2.15.1 (the request body follows the 4-byte basic security header)
+#[test]
+fn multitransport_handler_receives_the_request_body_as_it_arrived() {
+    let mut connector = ironrdp::connector::ClientConnector::new(
+        crate::e2e::default_client_config(),
+        "127.0.0.1:3389".parse().unwrap(),
+    );
+    connector.state = ironrdp::connector::ClientConnectorState::EnhancedSecurityUpgrade {
+        selected_protocol: ironrdp_pdu::nego::SecurityProtocol::empty(),
+    };
+    let should_upgrade = ironrdp_async::skip_connect_begin(&mut connector);
+    let upgraded = ironrdp_async::mark_as_upgraded(should_upgrade, &mut connector);
+    connector.state = ironrdp::connector::ClientConnectorState::MultitransportBootstrapping {
+        io_channel_id: IO_CHANNEL_ID,
+        user_channel_id: USER_CHANNEL_ID,
+        message_channel_id: Some(MESSAGE_CHANNEL_ID),
+        requests_seen: 0,
+    };
+    connector.message_channel_id = Some(MESSAGE_CHANNEL_ID);
+
+    #[rustfmt::skip]
+    let body = [
+        0x2A, 0x00, 0x00, 0x00, // requestId
+        0x01, 0x00, // requestedProtocol: TRANSPORTTYPE_UDPFECR
+        0x34, 0x12, // reserved
+        0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, // securityCookie
+        0x00, 0x00, b'{', b'}', // data a session host appends after the cookie
+    ];
+    // TRANSPORT_REQ with flagsHi zero.
+    let mut user_data = vec![0x02, 0x00, 0x00, 0x00];
+    user_data.extend_from_slice(&body);
+    let indication = encode_vec(&X224(McsMessage::SendDataIndication(SendDataIndication {
+        initiator_id: USER_CHANNEL_ID,
+        channel_id: MESSAGE_CHANNEL_ID,
+        user_data: user_data.into(),
+    })))
+    .unwrap();
+    let mut framed = Framed::<ChunkedStream>::new(ChunkedStream::new([indication]));
+    let mut network_client = UnusedNetworkClient;
+
+    let handed = Mutex::new(None);
+    let error = block_on(ironrdp_async::connect_finalize_with_multitransport_data(
+        upgraded,
+        connector,
+        &mut framed,
+        &mut network_client,
+        ironrdp::connector::ServerName::new("server"),
+        Vec::new(),
+        None,
+        |request: MultitransportRequestPdu, data: Vec<u8>, _soft_sync: bool| {
+            assert_eq!(request.request_id, 42);
+            *handed.lock().unwrap() = Some(data);
+            ready(Err(ironrdp::connector::general_err!("stop after the handoff")))
+        },
+    ))
+    .unwrap_err();
+
+    assert_eq!(error.to_string(), "[stop after the handoff] general error");
+    assert_eq!(handed.lock().unwrap().as_deref(), Some(body.as_slice()));
 }
