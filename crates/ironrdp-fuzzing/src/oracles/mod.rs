@@ -1063,7 +1063,9 @@ pub fn mmr_channel_process(input: &[u8]) {
 /// - no renderer mapping is left for a renderer the processor released, and a mapping without a source the handler
 ///   took stays until the server removes it, or until the processor releases a renderer with its handle and keeps no
 ///   other one;
-/// - the handler asks for nothing about a renderer its processor does not keep.
+/// - the processor passes a flush, start, rate, volume or loop request only for a renderer whose latest
+///   initialization succeeded, and the handler asks for nothing about a renderer its processor does not keep or whose
+///   latest initialization did not succeed.
 ///
 /// Once a channel closes, its handler keeps nothing.
 pub fn mmr_handler_process(input: &[u8]) {
@@ -1160,6 +1162,8 @@ pub fn mmr_handler_process(input: &[u8]) {
     struct Seen {
         /// The renderers the processor keeps.
         kept: BTreeSet<RendererId>,
+        /// The renderers the processor keeps whose latest initialization succeeded.
+        initialized: BTreeSet<RendererId>,
         /// Renderers the processor released, not mapped again since.
         released: BTreeSet<RendererId>,
         /// Handles of the mappings without a source the handler took and has to keep.
@@ -1181,10 +1185,19 @@ pub fn mmr_handler_process(input: &[u8]) {
                     ClientRequest::WebRtc { .. } => continue,
                 };
                 assert!(
-                    self.kept.contains(renderer),
-                    "{request:?} names a renderer the processor does not keep"
+                    self.initialized.contains(renderer),
+                    "{request:?} names a renderer the processor does not keep, or one not initialized"
                 );
             }
+        }
+
+        /// Checks that the processor passes a playback request only for a renderer whose latest initialization
+        /// succeeded, as Windows App has no local renderer for the others.
+        fn check_playback(&self, renderer: RendererId) {
+            assert!(
+                self.initialized.contains(&renderer),
+                "a playback request for {renderer:?}, which is not initialized"
+            );
         }
 
         fn check(&self, handler: &MmrMediaHandler) {
@@ -1280,7 +1293,11 @@ pub fn mmr_handler_process(input: &[u8]) {
         }
 
         fn renderer_created(&mut self, renderer: RendererId) {
-            self.seen().kept.insert(renderer);
+            {
+                let mut seen = self.seen();
+                seen.kept.insert(renderer);
+                seen.initialized.remove(&renderer);
+            }
             self.handler.renderer_created(renderer);
         }
 
@@ -1288,6 +1305,7 @@ pub fn mmr_handler_process(input: &[u8]) {
             {
                 let mut seen = self.seen();
                 assert!(seen.kept.remove(&renderer), "released {renderer:?}, which was not kept");
+                seen.initialized.remove(&renderer);
                 seen.released.insert(renderer);
                 if !seen.kept.iter().any(|kept| kept.handle == renderer.handle) {
                     seen.unscoped.remove(&renderer.handle);
@@ -1304,7 +1322,15 @@ pub fn mmr_handler_process(input: &[u8]) {
             out: &mut Outbox,
         ) -> bool {
             let ready = self.handler.initialize_renderer(renderer, audio, video, out);
-            self.seen().check_requests(out.requests());
+            {
+                let mut seen = self.seen();
+                if ready {
+                    seen.initialized.insert(renderer);
+                } else {
+                    seen.initialized.remove(&renderer);
+                }
+                seen.check_requests(out.requests());
+            }
             if ready {
                 let kept = __test::kept(&self.handler);
                 #[expect(clippy::float_cmp, reason = "a new renderer's rate is exactly 1")]
@@ -1321,24 +1347,29 @@ pub fn mmr_handler_process(input: &[u8]) {
         }
 
         fn flush(&mut self, renderer: RendererId, audio_count: Option<u32>, video_count: Option<u32>) {
+            self.seen().check_playback(renderer);
             self.handler.flush(renderer, audio_count, video_count);
         }
 
         fn start_playing_from(&mut self, renderer: RendererId, time_usec: Option<i64>, out: &mut Outbox) {
+            self.seen().check_playback(renderer);
             self.handler.start_playing_from(renderer, time_usec, out);
             self.seen().check_requests(out.requests());
         }
 
         fn set_playback_rate(&mut self, renderer: RendererId, rate: f64, out: &mut Outbox) {
+            self.seen().check_playback(renderer);
             self.handler.set_playback_rate(renderer, rate, out);
             self.seen().check_requests(out.requests());
         }
 
         fn set_volume(&mut self, renderer: RendererId, volume: f64) {
+            self.seen().check_playback(renderer);
             self.handler.set_volume(renderer, volume);
         }
 
         fn set_loop(&mut self, renderer: RendererId, enabled: bool) {
+            self.seen().check_playback(renderer);
             self.handler.set_loop(renderer, enabled);
         }
 
