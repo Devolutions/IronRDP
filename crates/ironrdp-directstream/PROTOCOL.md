@@ -98,6 +98,29 @@ IronRDP applies the 180 seconds from the token request on, so a token that never
 `ClientSession` reproduces steps 1 to 6 without I/O.
 It also refuses a data channel that opens before the peer certificate was checked against the pin, so a transport that skips the check cannot carry RDP.
 
+### When the connection fails
+
+The addresses in this section are in `rdclientax.dll`.
+
+When the transport connection timer fires while the stack is still connecting (`0x180877240`), it cancels the timer, closes the transports of the connection slot, and reports the disconnect with reason `0x204` (516) in place of the transport's own reason (`0x180877500`, applied by `OnDisconnected`, `0x1808750B0`); its telemetry records `TcpEventConnectionTimeout` with `E_ABORT`.
+Nothing on this path switches to the gateway.
+The only retry `OnDisconnected` makes, a new `DoStartConnect` through the proxy ("DoStartConnect (proxy) failed"), depends on a flag only the direct TCP path of `Connect` (`0x180872E70`, `0x18087454B`) sets; whether an AVD connection can take that path was not traced.
+
+The AVD transport chooses between DirectStream and the AVD gateway once, in its connect method (`0x1803F5FE0`), from `DirectStreamEnabled`, and no switch from one to the other after a failure was found: `rdclientax.dll` logs no such fallback, and its only fallback string (`0x18052B320`, "falling back to legacy entry point") is about which DirectStream entry point the support check calls.
+
+Earlier failures end the connection with other reasons:
+
+- A login that fails synchronously ("Failed to log in to DirectStream stack", `0x1803F6DE0`) fails the transport's connect, so `DoStartConnect` fails before the timer is armed.
+- A login that never completes ends with the transport connection timer, reason 516: the stack's listener (vtable near `0x180A79A70`) has callbacks for a registered connection (`0x1803FBF30`), a login (`0x1803FBF60`), a token request (`0x1803FC040`) and an incoming session (`0x1803FC010`), and none for a failed login.
+- A session that cannot start after the login (`0x1803FBF60`) maps its `HRESULT` through the table below and reports the disconnect (`WVDTransport::ReportDisconnect`, `0x1803FB460`).
+- When the connect budget fires (`0x1803F5AC0`) before the data channel opened, the client logs "DirectStream connection timed out after %u ms; canceling (hr=0x84530002)", stops the session, turns auto-reconnect off, and reports reason `0x20F` (527), the mapping of `0x84530002`.
+- When the session terminates (`0x1803FC880`, "Session terminated; hr = 0x%08x"), a success `HRESULT` reports reason 1, and a failure is mapped through the table, reports 1 when it is not in it ("Unmapped disconnect reason"), turns auto-reconnect off, and sets the extended error information.
+
+The table (`0x1809CEC00` to `0x1809CECB8`) maps `0x8453000N` to `(N << 8) | 0x0F` for `N` from 1 to `0x18` except 9, so `0x84530001` reads as 271, `0x84530002` as 527 and `0x84530018` as 6159.
+
+Whether `msrdc.exe` or the orchestration retries a failed connection without DirectStream was not checked.
+The IronRDP client falls back to the gateway whenever DirectStream fails to connect, which Windows App was not seen to do.
+
 ## DTLS and pinning
 
 The media transport authenticates with DTLS-SRTP style fingerprints: the SDP carries `a=fingerprint:sha-256` over the certificate each side presents ([RFC 8122] section 5).
@@ -251,7 +274,7 @@ The payload is H.264 packetized per [RFC 6184]; the session description names it
 The `Microsoft::Windows::RDS::DsGfx` dynamic channel carries graphics signalling only.
 Its stream creation PDU names a DirectStream media channel, `applicationsharing-video` by default, and the video travels over that media channel; the DirectStream library decodes it on the client's Direct3D 11 device.
 The DsGfx plugin reaches the media channel through `IDirectStreamMediaControl` (IID `eeae5dee-7c26-457d-854d-17c58903ea01`), whose methods are `RegisterCallback`, `OpenMediaChannelWithSink`, `CloseMediaChannel`, `GetMediaClock`, and `SubmitReport`.
-When the DsGfx receiver starts, it opens the media channel with its sink unless it is already open, in which case it only registers its callbacks.
+When the DsGfx receiver starts, it opens the media channel with its sink unless it still holds the sink of an earlier start, in which case it only registers its callbacks; see [How a stream gets its video](#how-a-stream-gets-its-video).
 The client turns DirectStream media on by advertising extended capabilities with an encoder local context `{1b2ac62b-8902-4341-9f34-c72c0ab8993e}`, unless the `FeatureFlags\DisableDirectStreamMedia` registry value is set.
 
 ### Encoder local context
@@ -458,6 +481,33 @@ Whether Windows App skips a stream already marked available was not recovered.
 IronRDP marks the first stream on the channel not yet marked, or the first stream on it when all are, so an embedder that reports a shared channel once per stream makes every stream on it available.
 The IronRDP client does so for each stream create that names an offered channel, including one created after every earlier stream on the channel was destroyed.
 
+### How a stream gets its video
+
+The addresses in this section are in `rdclientax.dll`.
+
+The first stream start of a stream creates its decoder output, its receiver, and the stream object (`0x1804A6B60`); the receiver (`0x1804B95F0`) keeps the stream's media channel name.
+Starting the receiver (`DsGfxReceiver::Start`, `0x1804B9DB0`) creates a `DsGfxStreamSink` (`0x1804BC390`) and passes it with that name to `OpenMediaChannelWithSink` (vtable `+0x48`).
+Only when the receiver still holds the sink of an earlier start does it skip the call and register its callbacks on that sink again ("DS media channel already open").
+The sink only advertises picture formats, `DXGI_FORMAT_B8G8R8A8_UNORM` (87) and `DXGI_FORMAT_NV12` (103) up to 16384 by 16384 pixels (`0x1804BEC50`, `0x1804C1F80`); nothing in it names an RTP source or a DsGfx stream.
+
+`IDirectStreamMediaControl` is implemented in `rdclientax.dll` itself, by `DirectStreamSession`:
+
+- When the DirectStream library reports stream descriptors (`OnStreamDescriptorsAdded`, `0x180537610`), the session takes each one of direction 1 whose media type is `{7229bf96-58e7-4b24-99d3-3d3f9543cd19}`, creates a receive stream for it, files the stream under the descriptor's label, and reports the label as an available media channel (`RaiseMediaChannelAvailable`, `0x1805395C0`).
+- `OpenMediaChannelWithSink` (`0x180532430`) fails with `0x800700B7` (`HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)`, "Open media channel with sink called on already opened channel") when the name is in its list of open channels, and with `0x80070490` (`HRESULT_FROM_WIN32(ERROR_NOT_FOUND)`) when no receive stream has that label.
+  Otherwise it registers the sink with the label's receive stream, starts that stream, and adds the name to the open list.
+- `CloseMediaChannel` (`0x180532B40`) stops the receive stream, unregisters the sink, and forgets both the name and the label's receive stream.
+
+So a media channel is one receive stream of the DirectStream library, named by its label, and it feeds exactly one sink.
+The client does not tell RTP sources apart: every picture the library decodes for the receive stream reaches the one DsGfx stream whose receiver opened the channel.
+How the library assigns RTP packets to the receive stream happens inside `DirectStream.dll` and was not followed; that the label is the media line's `a=label` is inferred from the answer's `applicationsharing-video` label.
+
+When two streams name the same media channel, the receiver of the second one gets `0x800700B7`, so its stream start fails ("Stream start failed", `0x1804A5014` in the stream start handler and `0x1804A5B0C` at a virtual desktop update) and the stream shows nothing.
+At a virtual desktop update a failing start also ends the loop, so the streams after it in the stream map are not started (`0x1804A5AFF`).
+Nothing on that path cancels the stream's initial timeout, so with stream timeouts negotiated such a stream should end the session with code 527 (inferred from [Stream timeouts](#stream-timeouts), not traced).
+A stream stop (`DsGfxStream::Stop`, `0x1804AE770`, then `DsGfxReceiver::Stop`, `0x1804BA590`) clears the sink's callbacks and keeps the channel open with the stream's sink, so a stopped stream keeps its channel.
+The channel closes when the receiver is released (`DsGfxReceiver::Terminate`, `0x1804BABF0`, then `ReleaseExternalDsResources`, `0x1804BACE0`): a stream destroy (`0x1804A5540`) drops the stream and so its receiver, and the channel's close (`0x1804A2E80`) and the session's termination (`0x1804A38C0`) release the streams' resources.
+After that close the label has no receive stream until the library reports its descriptor again.
+
 ### Stream timeouts
 
 The initial timeout of a stream runs from its stream create PDU until its first decoded frame, a stream stop, or a stream destroy.
@@ -504,4 +554,4 @@ It offers both ` rtp sctp` and its RTP SSRCs; a tie goes to SCTP.
 - The meaning of `EnableDirectStreamCapabilitiesCheck` and `EnableDirectStreamIncrementalMonitorUpdates` beyond their names.
 - Any meaning of the DsGfx `SurfaceId`, the stream create `Size` and `Rect`, and the stream start `Rect.Size` beyond logging.
 - What the server does differently for DsGfx capability versions 1 and 2.
-- How a stream maps to the RTP source of its video when streams share a media channel.
+- How the DirectStream library assigns the RTP packets of a media line to the receive stream of its label, and what it decodes when the line carries several RTP sources.
