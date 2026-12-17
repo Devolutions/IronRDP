@@ -1014,13 +1014,16 @@ fn acquire_renderer(source: u8, handle: u8) -> [u8; 12] {
     ]
 }
 
-/// Whether the processor still knows renderer `handle` of `source`: it answers an `RPC_R_FLUSHUNTIL` only then.
+/// Whether the processor still knows renderer `handle` of `source`: it asks for the stream of an `RPC_R_INITIALIZE`
+/// only then.
 fn knows_renderer(client: &mut MmrClient, source: u8, handle: u8) -> bool {
-    let flush = [
-        0x08, source, 0x10, 0x01, 0x1A, 0x05, // source, CAST_RPC, rpc of 5 bytes
-        0x08, handle, 0x10, 0xE9, 0x07, //   handle, RPC_R_FLUSHUNTIL (1001)
+    let initialize = [
+        0x08, source, 0x10, 0x01, 0x1A, 0x0A, // source, CAST_RPC, rpc of 10 bytes
+        0x08, handle, 0x10, 0xE8, 0x07, //   handle, RPC_R_INITIALIZE (1000)
+        0xA2, 0x06, 0x02, //   renderer_initialize_rpc (100), 2 bytes
+        0x18, 0x09, //     video_demuxer_handle: 9
     ];
-    !process(client, &flush).is_empty()
+    !process(client, &initialize).is_empty()
 }
 
 fn released(events: &Arc<Mutex<Vec<Event>>>) -> Vec<RendererId> {

@@ -12,8 +12,8 @@ use ironrdp_mmr::frame::FramePrefix;
 use ironrdp_mmr::msg::{Control, ControlType, LayerGroupParameters, MmrMessage};
 use ironrdp_mmr::remoting::{
     AudioCodec as MmrAudioCodec, AudioDecoderConfig, DecoderBuffer, DemuxerStreamInitializeCallback,
-    DemuxerStreamReadUntilCallback, MediaFrame, ReadUntilStatus, Rect as MmrRect, RendererInitialize, RpcMessage,
-    RpcProc, RpcValue, Size, VideoCodec as MmrVideoCodec, VideoDecoderConfig,
+    DemuxerStreamReadUntilCallback, MediaFrame, ReadUntilStatus, Rect as MmrRect, RendererFlushUntil,
+    RendererInitialize, RpcMessage, RpcProc, RpcValue, Size, VideoCodec as MmrVideoCodec, VideoDecoderConfig,
 };
 use ironrdp_mmr::webrtc::{WebRtcControl, WebRtcMethod, WebRtcObjectType};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
@@ -1885,6 +1885,85 @@ fn closing_one_multimedia_redirection_channel_leaves_another_playing() {
         "{:?}",
         poll.requests
     );
+}
+
+// oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (without a local renderer, the renderer's message handler drops RPC_R_FLUSHUNTIL, RPC_R_STARTPLAYINGFROM, RPC_R_SETPLAYBACKRATE, RPC_R_SETVOLUME and RPC_R_SETLOOP and sends nothing)
+#[rstest::rstest]
+#[case::never_initialized(None)]
+#[case::failed_to_initialize(Some(VideoDecoderConfig { codec: Some(MmrVideoCodec::VP9), ..h264_config() }))]
+fn a_renderer_without_a_local_renderer_answers_no_playback_request(#[case] initialization: Option<VideoDecoderConfig>) {
+    const SOURCE: u32 = 7;
+    const RENDERER: RendererId = RendererId {
+        source_id: SOURCE,
+        handle: 5,
+    };
+    const DEMUXER: i32 = 9;
+    let renderer_rpc = |proc, value| {
+        mmr_write(&MmrMessage::cast_rpc(
+            SOURCE,
+            RpcMessage::new(RENDERER.handle, proc, Some(value)),
+        ))
+    };
+    let (mut channel, player) = ironrdp_client::__test_mmr_channels(Arc::new(H264Backend))();
+    channel.start(1).unwrap();
+    let mut setup = vec![
+        mmr_write(&MmrMessage::control(Control::new(ControlType::SINK_INIT))),
+        mmr_write(&MmrMessage {
+            id: Some(SOURCE),
+            ..MmrMessage::control(Control::new(ControlType::SOURCE_INIT))
+        }),
+        renderer_rpc(RpcProc::ACQUIRE_RENDERER, RpcValue::Integer(RENDERER.handle)),
+    ];
+    if let Some(video) = initialization {
+        setup.push(renderer_rpc(
+            RpcProc::R_INITIALIZE,
+            RpcValue::RendererInitialize(RendererInitialize {
+                client_handle: Some(1),
+                audio_demuxer_handle: Some(-1),
+                video_demuxer_handle: Some(DEMUXER),
+                callback_handle: Some(2),
+            }),
+        ));
+        setup.push(mmr_write(&MmrMessage::cast_rpc(
+            SOURCE,
+            RpcMessage::new(
+                DEMUXER,
+                RpcProc::DS_INITIALIZE_CALLBACK,
+                Some(RpcValue::DemuxerStreamInitializeCallback(
+                    DemuxerStreamInitializeCallback {
+                        stream_type: Some(2),
+                        audio_decoder_config: None,
+                        video_decoder_config: Some(video),
+                    },
+                )),
+            ),
+        )));
+    }
+    for write in setup {
+        channel.process(1, &write).unwrap();
+    }
+
+    let answers: Vec<usize> = [
+        renderer_rpc(
+            RpcProc::R_FLUSHUNTIL,
+            RpcValue::RendererFlushUntil(RendererFlushUntil {
+                audio_count: Some(0),
+                video_count: Some(0),
+                callback_handle: Some(2),
+            }),
+        ),
+        renderer_rpc(RpcProc::R_SETPLAYBACKRATE, RpcValue::Double(1.0)),
+        renderer_rpc(RpcProc::R_SETVOLUME, RpcValue::Double(0.5)),
+        renderer_rpc(RpcProc::R_SETLOOP, RpcValue::Boolean(true)),
+        renderer_rpc(RpcProc::R_STARTPLAYINGFROM, RpcValue::Integer64(0)),
+    ]
+    .iter()
+    .map(|write| channel.process(1, write).unwrap().len())
+    .collect();
+    let polled = player.poll(Instant::now(), 10, 10).requests;
+
+    assert_eq!(answers, [0; 5]);
+    assert!(polled.is_empty(), "{polled:?}");
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Playback (on a failure, the client reports an error)
