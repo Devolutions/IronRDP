@@ -108,6 +108,7 @@ ironrdp-rdpfile.path = "../ironrdp-rdpfile"
 png = "0.18"
 pretty_assertions = "1.4"
 proptest.workspace = true
+rc4 = "0.2"
 rstest.workspace = true
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt", "io-util", "sync", "test-util"] }

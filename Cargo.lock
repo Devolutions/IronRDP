@@ -4335,6 +4335,7 @@ dependencies = [
  "png",
  "pretty_assertions",
  "proptest",
+ "rc4",
  "rstest",
  "secrecy",
  "serde_json",
