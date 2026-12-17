@@ -7778,3 +7778,5 @@ test("publication stays fail closed on required coverage and independent validat
   assert.match(workflow, /name: review-final-\$\{\{ inputs\.head-sha \}\}/);
   assert.match(report, /\.filter\(\(stage\) => stage\.status === "failed"\)/);
 });
+
+require("./optional-checks.test");
