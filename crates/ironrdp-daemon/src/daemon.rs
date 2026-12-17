@@ -942,6 +942,9 @@ impl Daemon {
 
     /// Returns the latest cursor-composited framebuffer, if one is available.
     ///
+    /// Kept for callers that do not follow sessions; [`Self::current_frame_with_session_id`] also says which session
+    /// produced the frame.
+    ///
     /// # Panics
     ///
     /// Panics if the daemon or session state mutex is poisoned.

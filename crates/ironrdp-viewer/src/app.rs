@@ -474,18 +474,24 @@ impl RpcApp {
         ) else {
             return;
         };
-        // UNTESTED: a new session's first frame queues a resize when the window and the frame sizes differ.
-        if self.rpc_frame_session_id != Some(session_id) {
+        // The session is marked as seen only once a window could be compared with its frame, so a frame that arrives
+        // before the window exists does not use up the comparison.
+        //
+        // UNTESTED: this wiring needs a winit window; `resize_for_new_session` holds the decision and is tested.
+        if self.rpc_frame_session_id != Some(session_id)
+            && let Some((window, _)) = &self.window
+        {
             self.rpc_frame_session_id = Some(session_id);
-            if self.last_size.is_none()
-                && let Some((window, _)) = &self.window
-                && window.inner_size() != PhysicalSize::new(width.get(), height.get())
-            {
-                self.last_size = Some(window.inner_size());
+            if let Some(size) = resize_for_new_session(
+                self.last_size,
+                window.inner_size(),
+                PhysicalSize::new(width.get(), height.get()),
+            ) {
+                self.last_size = Some(size);
             }
         }
         self.update_frame(frame.pixels, width, height);
-        if self.last_size.is_some() && self.resize_timeout.is_none() {
+        if self.resize_timeout.is_none() {
             self.send_resize_event();
         }
     }
@@ -1643,4 +1649,25 @@ mod win32 {
             bottom: clamp(rect.bottom),
         })
     }
+}
+
+/// The size to send when a new session's first frame arrives: the window's, when it differs from the frame and no resize
+/// is already pending.
+fn resize_for_new_session(
+    pending: Option<PhysicalSize<u32>>,
+    window: PhysicalSize<u32>,
+    frame: PhysicalSize<u32>,
+) -> Option<PhysicalSize<u32>> {
+    (pending.is_none() && window != frame).then_some(window)
+}
+
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn test_resize_for_new_session(
+    pending: Option<(u32, u32)>,
+    window: (u32, u32),
+    frame: (u32, u32),
+) -> Option<(u32, u32)> {
+    let size = |(width, height)| PhysicalSize::new(width, height);
+    resize_for_new_session(pending.map(size), size(window), size(frame)).map(|size| (size.width, size.height))
 }
