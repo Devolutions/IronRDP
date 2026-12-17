@@ -197,8 +197,7 @@ fn authentication_preserves_unpaired_surrogates() {
 #[case::redundant(&[6, 0, b'u', 0, 0, 0, 0, 0], &[4, 0, 0, 0, 0, 0])]
 fn authentication_normalizes_terminators(#[case] username: &[u8], #[case] domain: &[u8]) {
     let bytes = authentication_bytes(username, domain);
-    // oracle: regression #2826
-    // Preserve the compatibility policy of accepting missing and redundant terminators.
+    // oracle: mutant a strict decoder rejects previously accepted missing or redundant terminators.
     let request = decode::<RdstlsPasswordAuthenticationRequest>(&bytes).unwrap();
     // oracle: spec MS-RDPBCGR §2.2.17.2
     let expected = authentication_bytes(&[4, 0, b'u', 0, 0, 0], &[2, 0, 0, 0]);
@@ -218,7 +217,7 @@ fn authentication_cannot_encode_a_name_whose_terminator_overflows_the_prefix() {
     let length = u16::MAX - 1;
     let mut name = length.to_le_bytes().to_vec();
     name.extend_from_slice(&[0, 0xd8].repeat(usize::from(length) / 2));
-    // oracle: regression #2826
+    // oracle: mutant a decoder truncates or rejects a complete field to make room for a terminator.
     let bytes = authentication_bytes(&name, &[2, 0, 0, 0]);
     let request = decode::<RdstlsPasswordAuthenticationRequest>(&bytes).unwrap();
     assert_eq!(request.username.utf16_len(), usize::from(length) / 2);
