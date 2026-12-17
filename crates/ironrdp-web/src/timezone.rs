@@ -11,7 +11,7 @@
 
 use ironrdp::pdu::rdp::client_info::{OptionalSystemTime, TimezoneInfo};
 
-/// UTF-16 code units a zone name may take: the field holds 32, with the null that ends it.
+/// Reserve one of the 32 units for peers that read the name as a null-terminated string.
 const MAX_NAME_UNITS: usize = 31;
 
 /// The largest offset from UTC any zone has, in minutes (UTC+14:00; the westmost is UTC-12:00).

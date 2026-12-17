@@ -222,6 +222,21 @@ fn key_name_without_disabled_flag_is_accepted() {
 // oracle: property round-trip
 // oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1 (encode writes exactly the size it reports)
 proptest! {
+    // oracle: property round-trip. A zero unit ends a name, so generate nonzero units including surrogates.
+    #[test]
+    fn time_zone_names_preserve_wire_units(
+        standard in proptest::collection::vec(1..=u16::MAX, 0..=32),
+        daylight in proptest::collection::vec(1..=u16::MAX, 0..=32),
+    ) {
+        let zone = TimezoneInfo {
+            standard_name: ironrdp_str::unframed::UnframedString::from_wire_units(standard),
+            daylight_name: ironrdp_str::unframed::UnframedString::from_wire_units(daylight),
+            ..TimezoneInfo::default()
+        };
+        let bytes = encode_vec(&zone).unwrap();
+        prop_assert_eq!(decode::<TimezoneInfo>(&bytes).unwrap(), zone);
+    }
+
     #[test]
     fn dynamic_time_zone_round_trips(
         // ASCII and non-ASCII characters, one of them a surrogate pair in UTF-16, so at most 252 bytes.
@@ -245,7 +260,7 @@ proptest! {
 // oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1.1 allows all 32 WCHARs in both names.
 #[test]
 fn full_width_time_zone_names_preserve_unpaired_surrogates() {
-    const NAME_BYTES: usize = 32 * 2;
+    const NAME_BYTES: usize = 32 /* WCHARs per name */ * 2 /* bytes per WCHAR */;
     const STANDARD: usize = 4; // Bias
     const DAYLIGHT: usize = STANDARD + NAME_BYTES + 16 /* StandardDate */ + 4 /* StandardBias */;
     const PACKET_SIZE: usize = DAYLIGHT + NAME_BYTES + 16 /* DaylightDate */ + 4 /* DaylightBias */;
