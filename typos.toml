@@ -117,4 +117,7 @@ extend-ignore-re = [
    # Hex dumps in eight-digit uppercase groups, as in the protocol specification examples
    # (MS-RDPEVOR and MS-RDPEGT fixtures in ironrdp-testsuite-core).
    "\\b[0-9A-F]{8}\\b",
+
+   # The format switch of whoami, as in `whoami /user /fo csv`.
+   "\"/fo\"",
 ]
