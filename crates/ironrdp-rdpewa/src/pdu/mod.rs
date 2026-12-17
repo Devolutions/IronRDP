@@ -664,8 +664,11 @@ impl WebAuthnResponsePayload {
 /// the values an authenticator reports when it has nothing to say. Keys this type does not know are ignored, so a
 /// newer version's additions do not fail the list.
 ///
+/// Encoding writes every key but the optional names, as a client reporting its own credentials knows each value; a
+/// decoded credential re-encoded therefore states the defaults its source left out.
+///
 /// [MS-RDPEWA 2.2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpewa/13771d3f-2ee3-4292-bbfe-853021efb6c0
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialMetadata {
     /// Key 0: version of this metadata.
     pub version: u32,

@@ -663,10 +663,18 @@ fn spec_bytes(hex: &str) -> Vec<u8> {
     hex::decode(hex.trim()).expect("spec example is hex")
 }
 
+/// A response message: the S_OK HRESULT, then `payload`.
+fn s_ok_reply(payload: &[u8]) -> Vec<u8> {
+    let mut reply = ironrdp_rdpewa::S_OK.to_le_bytes().to_vec();
+    reply.extend_from_slice(payload);
+    reply
+}
+
 /// The credential described by the example response of [MS-RDPEWA 2.2.2.2], also used in 4.5.2.
 ///
 /// [MS-RDPEWA 2.2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpewa/13771d3f-2ee3-4292-bbfe-853021efb6c0
-// oracle: spec MS-RDPEWA §2.2.2.2 example response (test_data/pdu/rdpewa/get_credentials_response.hex), logo left out
+// oracle: spec MS-RDPEWA §2.2.2.2 example response (test_data/pdu/rdpewa/get_credentials_response.hex, the hex of
+// §4.5.2 Response verbatim), logo left out
 fn spec_example_credential() -> CredentialMetadata {
     CredentialMetadata {
         version: 4,
@@ -738,8 +746,7 @@ fn server_get_credentials_rpc_sends_rp_id_and_decodes_spec_example_response() {
     // §2.2.1: the `request` field SHOULD NOT be present for GET_CREDENTIALS.
     assert!(!request.raw.contains_key(&CborKey::text("request")));
 
-    let mut reply = 0u32.to_le_bytes().to_vec();
-    reply.extend(spec_bytes(include_str!(
+    let reply = s_ok_reply(&spec_bytes(include_str!(
         "../test_data/pdu/rdpewa/get_credentials_response.hex"
     )));
     assert!(server.process(3, &reply).unwrap().is_empty());
@@ -853,8 +860,7 @@ fn server_get_credentials_rpc_fails_on_an_undecodable_payload() {
     let _ = server.start(10).unwrap();
 
     // S_OK, then a CBOR map where the specification requires an array.
-    let mut reply = 0u32.to_le_bytes().to_vec();
-    reply.push(0xA0);
+    let reply = s_ok_reply(&[0xA0]);
     assert!(server.process(10, &reply).is_err());
     assert_eq!(outcome.lock().unwrap().take(), Some(Err(E_FAIL)));
 }
@@ -884,8 +890,7 @@ fn server_get_credentials_rpc_rejects_another_relying_party() {
     let _ = server.start(11).unwrap();
 
     // S_OK, then the specification's example response, whose credential is for ctap.dev.
-    let mut reply = 0u32.to_le_bytes().to_vec();
-    reply.extend(spec_bytes(include_str!(
+    let reply = s_ok_reply(&spec_bytes(include_str!(
         "../test_data/pdu/rdpewa/get_credentials_response.hex"
     )));
     assert!(server.process(11, &reply).unwrap().is_empty());
@@ -904,11 +909,9 @@ fn rdpewa_credentials_fuzz_seeds_are_the_spec_example() {
         std::fs::read(format!("{seeds}/spec_example_payload.bin")).unwrap(),
         example
     );
-    let mut response = 0u32.to_le_bytes().to_vec();
-    response.extend(&example);
     assert_eq!(
         std::fs::read(format!("{seeds}/spec_example_response.bin")).unwrap(),
-        response
+        s_ok_reply(&example)
     );
 }
 
