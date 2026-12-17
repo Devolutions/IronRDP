@@ -74,3 +74,31 @@ test("an unresolved apparent match stays out of definitive recall and show its l
   assert.equal(quality.operationalRecall, null);
   assert.equal(quality.operationalRecallLowerBound, 0);
 });
+
+test("report displays transmitted settings and counts runtime retries and repair spending", () => {
+  // oracle: reference Devolutions/IronRDP@2d883d125854:.github/actions/openai-agent/src/provider.js
+  const { renderBenchmarkReport } = require("./benchmark-report");
+  const manifest = loadProfiles();
+  const requested = { requestedModel: "z-ai/glm-5.3-flash", reasoningEffort: "high",
+    priceCap: manifest.priceCap, durationMs: 10 };
+  const report = buildBenchmarkReport({
+    manifest,
+    cases: [{ id: "a" }],
+    attempts: [{ phase: "primary", caseId: "a", profileId: "R0", stage: "classifier",
+      invocation: 1, outcome: "success", durationMs: 80, waitMs: 0, diagnostics: {
+        requestRetryCount: 1,
+        outputRepairCount: 1,
+        providerAttempts: [
+          { ...requested, logicalCall: 1, attempt: 1, activity: "investigating", usage: { cost: 0 } },
+          { ...requested, logicalCall: 1, attempt: 2, activity: "investigating", usage: { cost: 0.02 } },
+          { ...requested, logicalCall: 2, attempt: 3, activity: "finalizing", usage: { cost: 0.01 } },
+          { ...requested, logicalCall: 3, attempt: 4, activity: "repairing", usage: { cost: 0.03 } },
+        ],
+      } }],
+  });
+  assert.equal(report.rosters[0].additionalWorkCost.totalUsd, 0.05);
+  assert.equal(report.observedPolicy.observedHttpAttempts, 4);
+  assert.equal(report.observedPolicy.missingOnWireSettings, 0);
+  assert.equal(report.observedPolicy.modelEffortMismatches, 0);
+  assert.match(renderBenchmarkReport(report), /Scheduled outer wait 0\.00 s\. Observed outer wait unavailable/);
+});

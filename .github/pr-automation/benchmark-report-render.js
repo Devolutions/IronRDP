@@ -13,6 +13,11 @@ function table(headings, rows) {
 const usd = (value) => Number.isFinite(value) ? `$${value.toFixed(6)}` : null;
 const percent = (value) => Number.isFinite(value) ? `${(100 * value).toFixed(1)}%` : null;
 const seconds = (value) => Number.isFinite(value) ? `${(value / 1_000).toFixed(2)} s` : null;
+function observedSeconds(metric) {
+  const value = seconds(metric.value);
+  return value === null ? "unavailable" : metric.complete ? value : `${value} (partial)`;
+}
+
 const yesNo = (value) => value === true ? "yes" : value === false ? "no" : null;
 
 function renderBenchmarkReport(report) {
@@ -40,12 +45,20 @@ function renderBenchmarkReport(report) {
     "## Accounting by phase",
     "",
     table(["Phase", "Total", "Billed component", "Estimated component", "Unknown charges",
-      "HTTP attempts", "Cost evidence"], Object.entries(report.accounting.byPhase).map(([phase, cost]) =>
+      "Recorded HTTP attempts", "Invocations with missing HTTP diagnostics", "Cost evidence"],
+    Object.entries(report.accounting.byPhase).map(([phase, cost]) =>
       [phase, usd(cost.totalUsd), usd(cost.billedUsd), usd(cost.estimatedUsd), cost.unknownCharges,
-        cost.httpAttempts, cost.kind])),
+        cost.httpAttempts, cost.potentiallyUnrecordedInvocations, cost.kind])),
     "",
-    `Cumulative stage time ${seconds(report.accounting.reliability.cumulativeStageMs.value) ?? "unavailable"}. ` +
-      `Cumulative outer wait ${seconds(report.accounting.reliability.cumulativeWaitMs.value) ?? "unavailable"}.`,
+    `Cumulative stage time ${observedSeconds(report.accounting.reliability.cumulativeStageMs)}. ` +
+      `Cumulative HTTP time ${observedSeconds(report.accounting.total.cumulativeHttpMs)}. ` +
+      `Scheduled outer wait ${observedSeconds(report.accounting.reliability.cumulativeScheduledWaitMs)}. ` +
+      `Observed outer wait ${observedSeconds(report.accounting.reliability.cumulativeObservedWaitMs)}.`,
+    "",
+    `Recorded HTTP attempts with missing request settings ${report.observedPolicy.missingOnWireSettings}. ` +
+      `Primary model or effort mismatches ${report.observedPolicy.modelEffortMismatches}. ` +
+      `Price cap mismatches ${report.observedPolicy.priceCapMismatches}. ` +
+      `Excluded model requests ${report.observedPolicy.excludedModelAttempts}.`,
     "",
     `Distinct finding claims ${report.adjudication.distinctClaims}. ` +
       `Judged ${report.adjudication.judgedClaims}. Unresolved ${report.adjudication.unresolvedClaims}.`,

@@ -7,6 +7,7 @@ const TOKEN_KEYS = [
 
 const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
 const money = (value) => Number.isFinite(value) && value >= 0 ? value : null;
+const FINISHED_OUTCOMES = new Set(["success", "recovered", "terminal", "exhausted", "retry"]);
 const ESTIMATE_KINDS = new Set(["estimated-historical", "repriced-current"]);
 
 function estimateCharge(entry, rates) {
@@ -48,10 +49,16 @@ function invocationIdentity(attempt) {
     stage: attempt.stage ?? null,
     invocation: count(attempt.invocation),
     outcome: attempt.outcome ?? null,
+    invocationStartedMs: count(attempt.started),
+    invocationDurationMs: count(attempt.durationMs ?? attempt.diagnostics?.durationMs),
+    outerDelayScheduledMs: count(attempt.waitMs),
+    outerDelayObservedMs: count(attempt.actualWaitMs),
+    failureCategory: attempt.diagnostics?.failureCategory ?? null,
+    retryable: typeof attempt.diagnostics?.retryable === "boolean" ? attempt.diagnostics.retryable : null,
   };
 }
 
-function ledgerEntry(attempt, providerAttempt, index) {
+function ledgerEntry(attempt, providerAttempt, index, retry = null) {
   const tokenUsage = providerAttempt?.usage;
   return {
     ...invocationIdentity(attempt),
@@ -62,9 +69,18 @@ function ledgerEntry(attempt, providerAttempt, index) {
     resolvedModel: providerAttempt?.resolvedModel ?? null,
     provider: providerAttempt?.provider ?? null,
     priceCap: providerAttempt?.priceCap ?? null,
-    retry: providerAttempt?.retry ?? null,
-    repair: providerAttempt?.repair ?? null,
-    outcome: attempt.outcome ?? null,
+    onWireSettings: typeof providerAttempt?.requestedModel === "string" &&
+      typeof providerAttempt?.reasoningEffort === "string",
+    httpStatus: count(providerAttempt?.status),
+    requestId: providerAttempt?.requestId ?? null,
+    activity: providerAttempt?.activity ?? null,
+    logicalCall: count(providerAttempt?.logicalCall),
+    requestAttempt: count(providerAttempt?.attempt),
+    requestDurationMs: count(providerAttempt?.durationMs),
+    finishReason: providerAttempt?.finishReason ?? null,
+    streamStructuralViolation: providerAttempt?.streamStructuralViolation ?? null,
+    retry,
+    repair: providerAttempt?.activity == null ? null : providerAttempt.activity === "repairing",
     usage: Object.fromEntries(TOKEN_KEYS.map((key) => [key, count(tokenUsage?.[key])])),
     usageComplete: providerAttempt?.usageComplete === true,
     reportedCost: money(tokenUsage?.cost),
@@ -92,12 +108,17 @@ function buildLedger(attempts = [], { rates = [], reconciledCosts = {} } = {}) {
     const providerAttempts = attempt.diagnostics?.providerAttempts;
     if (!Array.isArray(providerAttempts) || providerAttempts.length === 0) {
       // An empty recorded list proves no HTTP request only for a finished invocation.
-      const noRequest = Array.isArray(providerAttempts) && attempt.outcome !== "interrupted";
+      const noRequest = Array.isArray(providerAttempts) && FINISHED_OUTCOMES.has(attempt.outcome);
       ledger.push({ ...ledgerEntry(attempt, null, null), noRequest });
       continue;
     }
+    const logicalCalls = new Set();
     for (const [index, providerAttempt] of providerAttempts.entries()) {
-      const entry = ledgerEntry(attempt, providerAttempt, index + 1);
+      const call = count(providerAttempt?.logicalCall);
+      // The runtime's attempt number is invocation-wide. Repeated logical-call IDs identify retries.
+      const retry = call === null ? null : logicalCalls.has(call);
+      if (call !== null) logicalCalls.add(call);
+      const entry = ledgerEntry(attempt, providerAttempt, index + 1, retry);
       ledger.push(entry);
       if (!entry.generationId) continue;
       if (generations.has(entry.generationId)) {
@@ -106,6 +127,10 @@ function buildLedger(attempts = [], { rates = [], reconciledCosts = {} } = {}) {
       } else {
         generations.set(entry.generationId, entry);
       }
+    }
+    if (attempt.outcome === "interrupted") {
+      // An in-flight snapshot can identify charged requests while leaving the rest unknown.
+      ledger.push(ledgerEntry(attempt, null, null));
     }
   }
   return ledger.map(({ reportedCost, ...entry }) => {
@@ -131,6 +156,10 @@ function sumOptional(values) {
 
 function summarizeCost(ledger = []) {
   const rows = ledger.filter((entry) => !entry.duplicateGeneration && !entry.noRequest);
+  const http = ledger.filter((entry) => entry.httpAttempt !== null);
+  const potentiallyUnrecordedInvocations = rows.filter((entry) => entry.httpAttempt === null).length;
+  const httpAttemptCountComplete = ledger.length > 0 && potentiallyUnrecordedInvocations === 0;
+  const cumulativeHttp = sumOptional(http.map((entry) => entry.requestDurationMs));
   const chargeKinds = new Set(rows.map((entry) => entry.charge.kind));
   const billed = rows.filter((entry) => entry.charge.kind === "billed");
   const estimated = rows.filter((entry) => ESTIMATE_KINDS.has(entry.charge.kind));
@@ -152,8 +181,13 @@ function summarizeCost(ledger = []) {
     kind, totalUsd, knownUsd, billedUsd, estimatedUsd, unknownCharges,
     billedCharges: billed.length,
     estimatedCharges: estimated.length,
-    httpAttempts: ledger.filter((entry) => entry.httpAttempt !== null).length,
-    potentiallyUnrecordedInvocations: rows.filter((entry) => entry.httpAttempt === null).length,
+    httpAttempts: http.length,
+    noHttpInvocations: ledger.filter((entry) => entry.noRequest).length,
+    potentiallyUnrecordedInvocations,
+    httpAttemptCountComplete,
+    cumulativeHttpMs: http.length === 0 && httpAttemptCountComplete
+      ? { value: 0, complete: true }
+      : { value: cumulativeHttp.value, complete: cumulativeHttp.complete && httpAttemptCountComplete },
     deduplicatedGenerations: ledger.filter((entry) => entry.duplicateGeneration).length,
     assumptions: [...new Set(estimated.flatMap((entry) => entry.charge.assumptions))],
     tokens,
@@ -177,7 +211,8 @@ function summarizeInvocations(attempts) {
     semanticFailures: attempts.flatMap((attempt) => attempt.diagnostics?.outputRejections ?? [])
       .filter((rejection) => rejection.layer === "semantic").length,
     cumulativeStageMs: metric((attempt) => attempt.durationMs ?? attempt.diagnostics?.durationMs),
-    cumulativeWaitMs: metric((attempt) => attempt.waitMs),
+    cumulativeScheduledWaitMs: metric((attempt) => attempt.waitMs),
+    cumulativeObservedWaitMs: metric((attempt) => attempt.actualWaitMs),
     httpRetries: metric((attempt) => attempt.diagnostics?.requestRetryCount),
     outputRepairs: metric((attempt) => attempt.diagnostics?.outputRepairCount),
   };
