@@ -3,6 +3,7 @@
 const Ajv = require("ajv");
 const { APIConnectionError, APIConnectionTimeoutError, APIError } = require("openai");
 
+const { requestControls } = require("./config");
 const { ActionError, fail } = require("./errors");
 const {
   DEFAULT_OUTPUT_REPAIRS, DEFAULT_REQUEST_RETRIES, DEFAULT_STAGE_TIMEOUT_MS,
@@ -479,6 +480,7 @@ async function runAgent({
       config.stream_idle_timeout_ms ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS,
     output_format: config.output_format || "json_object",
   };
+  const controls = requestControls(config, client.baseURL);
   const validateOutput = compileOutputValidator(schema, normalizer);
   const state = {
     providerCalls: 0,
@@ -670,7 +672,7 @@ async function runAgent({
     const request = {
       model: config.model,
       messages,
-      reasoning_effort: "high",
+      ...controls,
       stream: true,
       stream_options: { include_usage: true },
     };
@@ -699,7 +701,10 @@ async function runAgent({
           maxRetries: 0,
           signal: stage.controller.signal,
           timeout: stage.remaining(),
-          fetchOptions: responseBodyMonitorFetchOptions(monitor),
+          fetchOptions: {
+            ...responseBodyMonitorFetchOptions(monitor),
+            ...(controls.provider === undefined ? {} : { redirect: "error" }),
+          },
         }), state);
         const response = await consumeCompletionStream(stream, stage, state, metrics);
         if (monitor.failure) throw monitor.failure;
@@ -756,7 +761,6 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
   let contentBytes = 0;
   let modelDataBytes = 0;
   let finishReason = null;
-  let usage;
   let sawChoice = false;
   let sawIndexedToolCall = false;
   let sawIndexlessToolCall = false;
@@ -771,14 +775,12 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
         break;
       }
       const chunk = next.value;
-      if (chunk === null || typeof chunk !== "object" || Array.isArray(chunk) ||
-          !Array.isArray(chunk.choices)) {
+      if (chunk === null || typeof chunk !== "object" || Array.isArray(chunk)) {
         throw malformedStream(state, metrics, "chunk-invalid");
       }
+      metrics?.observeStreamMetadata(chunk);
+      if (!Array.isArray(chunk.choices)) throw malformedStream(state, metrics, "chunk-invalid");
       const hasUsage = chunk.usage !== null && typeof chunk.usage === "object" && !Array.isArray(chunk.usage);
-      if (hasUsage) {
-        usage = chunk.usage;
-      }
       if (finishReason !== null && chunk.choices.length === 0) {
         // OpenAI conventionally appends usage in an otherwise empty final chunk.
         continue;
@@ -930,7 +932,6 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
   };
   return {
     choices: [{ message, finish_reason: finishReason }],
-    ...(usage === undefined ? {} : { usage }),
   };
 
   function append(fragment, target, isContent = false) {

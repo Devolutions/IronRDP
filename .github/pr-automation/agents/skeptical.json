@@ -1,6 +1,15 @@
 {
   "id": "skeptical",
   "model": "deepseek/deepseek-v4.1-flash",
+  "reasoning_effort": "high",
+  "provider": {
+    "max_price": {
+      "prompt": 1.2,
+      "completion": 4,
+      "request": 0
+    },
+    "require_parameters": true
+  },
   "prompt_file": ".github/pr-automation/prompts/skeptical.md",
   "schema_file": ".github/pr-automation/schemas/candidate-review.json",
   "methodology_files": [

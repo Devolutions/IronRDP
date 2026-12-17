@@ -16,6 +16,25 @@ const { WorkspaceSandbox } = require("./sandbox");
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SAFE_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 
+const DEFAULT_REASONING_EFFORT = "high";
+const REASONING_EFFORTS = ["low", DEFAULT_REASONING_EFFORT, "max"];
+const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
+const PRICE_SCHEMA = { type: "number", minimum: 0, maximum: Number.MAX_SAFE_INTEGER };
+const PROVIDER_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["max_price", "require_parameters"],
+  properties: {
+    max_price: {
+      type: "object",
+      additionalProperties: false,
+      required: ["prompt", "completion", "request"],
+      properties: { prompt: PRICE_SCHEMA, completion: PRICE_SCHEMA, request: PRICE_SCHEMA },
+    },
+    require_parameters: { const: true },
+  },
+};
+
 const CONFIG_SCHEMA = {
   type: "object",
   additionalProperties: false,
@@ -26,6 +45,8 @@ const CONFIG_SCHEMA = {
   properties: {
     id: { type: "string", pattern: SAFE_ID.source },
     model: { type: "string", pattern: SAFE_MODEL.source },
+    reasoning_effort: { enum: REASONING_EFFORTS },
+    provider: PROVIDER_SCHEMA,
     prompt_file: { type: "string", minLength: 1 },
     schema_file: { type: "string", minLength: 1 },
     methodology_files: {
@@ -57,6 +78,30 @@ const CONFIG_SCHEMA = {
   },
 };
 
+const ajv = new Ajv({ allErrors: true, strict: true });
+const validateConfig = ajv.compile(CONFIG_SCHEMA);
+const validateProvider = ajv.compile(PROVIDER_SCHEMA);
+
+function requestControls(config, baseURL) {
+  const reasoning_effort = config.reasoning_effort === undefined
+    ? DEFAULT_REASONING_EFFORT
+    : config.reasoning_effort;
+  if (!REASONING_EFFORTS.includes(reasoning_effort)) fail("invalid reasoning effort");
+
+  if (config.provider === undefined) return { reasoning_effort };
+  if (!validateProvider(config.provider)) fail("invalid provider price constraints");
+  // UNTESTED: OpenRouter must enforce the ceilings across permitted fallback routes.
+  // Verify the routing contract and live endpoint prices before allowing another connection.
+  if (baseURL !== OPENROUTER_BASE_URL && baseURL !== OPENROUTER_BASE_URL + "/") {
+    fail("provider connection cannot enforce price constraints");
+  }
+  const { prompt, completion, request } = config.provider.max_price;
+  return {
+    reasoning_effort,
+    provider: { max_price: { prompt, completion, request }, require_parameters: true },
+  };
+}
+
 function parseJson(text, code) {
   try {
     return JSON.parse(text);
@@ -75,10 +120,10 @@ function loadConfiguration(workspace, configFile, promptContext = "") {
   const workspaceReader = new WorkspaceSandbox(workspace);
   const rawConfig = workspaceReader.readWorkflowFile(configFile, MAX_CONFIG_BYTES);
   const parsed = parseJson(rawConfig, "configuration is not valid JSON");
-  const validate = new Ajv({ allErrors: true, strict: true }).compile(CONFIG_SCHEMA);
-  if (!validate(parsed)) fail("configuration does not match its schema");
+  if (!validateConfig(parsed)) fail("configuration does not match its schema");
   const config = {
     ...parsed,
+    reasoning_effort: parsed.reasoning_effort ?? DEFAULT_REASONING_EFFORT,
     stream_idle_timeout_ms: parsed.stream_idle_timeout_ms ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS,
     stage_timeout_ms: parsed.stage_timeout_ms ?? DEFAULT_STAGE_TIMEOUT_MS,
     max_request_retries: parsed.max_request_retries ?? DEFAULT_REQUEST_RETRIES,
@@ -135,4 +180,4 @@ function validateBaseUrl(raw) {
   return url.toString().replace(/\/$/, "");
 }
 
-module.exports = { CONFIG_SCHEMA, loadConfiguration, validateBaseUrl };
+module.exports = { CONFIG_SCHEMA, loadConfiguration, requestControls, validateBaseUrl };

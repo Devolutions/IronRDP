@@ -40,6 +40,8 @@ test("configuration loads workflow artifacts and constructs capabilities", () =>
   try {
     const loaded = loadConfiguration(workspace.directory, "config.json");
     assert.equal(loaded.config.id, "generic-test");
+    // oracle: intent .github/actions/openai-agent/INTENT.md §Streaming and stage limits
+    assert.equal(loaded.config.reasoning_effort, "high");
     assert.equal(loaded.prompt, "configured prompt");
     assert.deepEqual(loaded.methodologies, ["configured method"]);
     assert.equal(loaded.schema.type, "object");
@@ -73,6 +75,14 @@ test("configuration rejects unknown fields, unsafe models, and empty capabilitie
   for (const changes of [
     { unexpected: true },
     { model: "unsafe model\n" },
+    { reasoning_effort: "medium" },
+    { reasoning_effort: false },
+    { reasoning_effort: null },
+    { provider: { max_price: { prompt: 1.2, completion: 4 }, require_parameters: true } },
+    { provider: { max_price: { prompt: 1.2, completion: 4, request: -1 }, require_parameters: true } },
+    { provider: { max_price: { prompt: "1.2", completion: 4, request: 0 }, require_parameters: true } },
+    { provider: { max_price: { prompt: 1.2, completion: 4, request: 0 }, require_parameters: false } },
+    { provider: { max_price: { prompt: 1.2, completion: 4, request: 0 }, allow_fallbacks: false } },
     { allowed_roots: [], allowed_files: [] },
     { max_output_bytes: 32 * 1024 },
     { max_turns: 51 },
@@ -86,6 +96,25 @@ test("configuration rejects unknown fields, unsafe models, and empty capabilitie
     const workspace = configurationFixture(changes);
     try {
       assert.throws(() => loadConfiguration(workspace.directory, "config.json"));
+    } finally {
+      workspace.cleanup();
+    }
+  }
+});
+
+// oracle: intent .github/actions/openai-agent/INTENT.md §Streaming and stage limits
+// oracle: intent .github/actions/openai-agent/INTENT.md §Provider price constraints
+test("configuration accepts explicit efforts and bounded provider controls", () => {
+  const provider = {
+    max_price: { prompt: 1.2, completion: 4, request: 0 },
+    require_parameters: true,
+  };
+  for (const effort of ["low", "high", "max"]) {
+    const workspace = configurationFixture({ reasoning_effort: effort, provider });
+    try {
+      const { config } = loadConfiguration(workspace.directory, "config.json");
+      assert.equal(config.reasoning_effort, effort);
+      assert.deepEqual(config.provider, provider);
     } finally {
       workspace.cleanup();
     }
