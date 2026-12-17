@@ -133,7 +133,8 @@ impl Sequence for ConnectionActivationSequence {
         received_at: Option<MonotonicInstant>,
         output: &mut WriteBuf,
     ) -> ConnectorResult<Written> {
-        // Reactivation runs without the connector's inbound frame dispatcher.
+        // Standalone reactivation receives wire frames, not the connector's decrypted input.
+        // It handles activation traffic only, not licensing or message-channel dispatch.
         let Some(input) = decrypt_inbound_frame(self.rdp_security.as_ref(), input, None, None)? else {
             return Ok(Written::Nothing);
         };
@@ -180,6 +181,9 @@ impl ConnectionActivationSequence {
         self
     }
 
+    /// Accepts plaintext after inbound security processing and protects the resulting wire output.
+    /// Initial activation enters here after the connector handles message-channel traffic.
+    /// Calling `Sequence::step` on that input would decrypt it twice.
     pub(crate) fn step_decrypted(
         &mut self,
         input: &[u8],

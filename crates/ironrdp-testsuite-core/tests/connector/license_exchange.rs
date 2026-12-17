@@ -2,10 +2,10 @@ use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 use ironrdp_connector::{
-    ClientConnector, ClientConnectorState, Config, ConnectorResult, LicenseCache, LicenseExchangeState, LicenseRng,
-    Sequence as _,
+    ClientConnector, ClientConnectorState, Config, ConnectorErrorKind, ConnectorResult, LicenseCache,
+    LicenseExchangeState, LicenseRng, Sequence as _,
 };
-use ironrdp_core::{Decode as _, ReadCursor, WriteBuf, decode, decode_cursor, encode_vec};
+use ironrdp_core::{Decode as _, DecodeErrorKind, ReadCursor, WriteBuf, decode, decode_cursor, encode_vec};
 use ironrdp_pdu::gcc::{ConferenceCreateResponse, EncryptionLevel, EncryptionMethod, ServerSecurityData};
 use ironrdp_pdu::mcs::{ConnectInitial, ConnectResponse, McsMessage, SendDataIndication, SendDataRequest};
 use ironrdp_pdu::nego::{ConnectionConfirm, ResponseFlags, SecurityProtocol};
@@ -101,14 +101,14 @@ fn offered_methods(mut connector: ClientConnector, selected_protocol: SecurityPr
         .encryption_methods
 }
 
-// oracle: regression #2105 (existing Standard Security clients have no RC4 session handoff)
+// oracle: mutant advertising RC4 to existing Standard Security callers without their explicit opt-in.
 #[test]
 fn standard_security_without_rc4_opt_in_offers_no_encryption_methods() {
     let connector = ClientConnector::new(standard_config(), "127.0.0.1:12345".parse().unwrap());
     assert!(offered_methods(connector, SecurityProtocol::empty()).is_empty());
 }
 
-// oracle: regression #2105 (the RC4 opt-in must not change the TLS offer)
+// oracle: mutant advertising RC4 after TLS negotiation when the caller opted in to RC4.
 #[test]
 fn rc4_opt_in_does_not_change_the_tls_offer() {
     assert!(offered_methods(connector().with_rc4_encryption(), SecurityProtocol::SSL).is_empty());
@@ -236,15 +236,33 @@ fn standard_security_exchange_precedes_encrypted_client_info() {
     assert!(src.is_empty());
 }
 
-// oracle: spec MS-RDPBCGR §3.2.1.10 and §3.2.5.3.12
+// oracle: mutant discarding the action bits or reporting the wrong byte offset in the connector.
 #[test]
-fn licensing_encryption_requires_the_server_capability() {
-    for (advertised, expected) in [(0, 0x80), (0x0200, 0x88)] {
-        let mut connector = standard_connector(EncryptionMethod::BIT_128).unwrap();
-        connector.step_no_input(&mut WriteBuf::new()).unwrap();
-        let (response, _) = answer_license_request(connector, advertised, Some(certificate()));
-        assert_eq!(&response[..4], &[expected, 0, 0, 0]);
-    }
+fn invalid_frame_action_reports_the_header_offset() {
+    let mut connector = standard_connector(EncryptionMethod::BIT_128).unwrap();
+    connector.step_no_input(&mut WriteBuf::new()).unwrap();
+    let error = connector.step(&[0x82], None, &mut WriteBuf::new()).unwrap_err();
+    let ConnectorErrorKind::Decode(source) = error.kind() else {
+        panic!("expected a frame decode error, got {error}");
+    };
+    assert!(matches!(
+        source.kind(),
+        DecodeErrorKind::UnexpectedMessageType {
+            got: 2,
+            offset: Some(0)
+        }
+    ));
+}
+
+// oracle: spec MS-RDPBCGR §3.2.1.10 and §3.2.5.3.12
+#[rstest::rstest]
+#[case::plaintext(0, 0x80)]
+#[case::encrypted(0x0200, 0x88)]
+fn licensing_encryption_requires_the_server_capability(#[case] advertised: u16, #[case] expected: u8) {
+    let mut connector = standard_connector(EncryptionMethod::BIT_128).unwrap();
+    connector.step_no_input(&mut WriteBuf::new()).unwrap();
+    let (response, _) = answer_license_request(connector, advertised, Some(certificate()));
+    assert_eq!(&response[..4], &[expected, 0, 0, 0]);
 }
 
 // oracle: spec MS-RDPELE §2.2.2.1 and §5.1.1.1

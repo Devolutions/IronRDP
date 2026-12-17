@@ -158,22 +158,22 @@ fn extended_input_count_can_push_the_frame_past_the_short_length_limit() {
 
 // oracle: spec MS-RDPBCGR §2.2.8.1.2 and §5.3.6.1
 // oracle: reference Python hashlib and independent RC4, signing the count only when extended.
-#[test]
-fn encrypted_fast_path_input_places_the_extended_count_after_the_signature() {
-    for (count, prefix) in [
-        (15, [0xbc, 115, 0xb4, 0x9b, 0xda, 0xde, 0x76, 0x9f, 0xbf, 0x4d, 0x07]),
-        (16, [0x80, 123, 0xd3, 0xe4, 0x35, 0x15, 0xd7, 0x2e, 0xaa, 0x83, 0x37]),
-    ] {
-        let mut image = DecodedImage::new(PixelFormat::RgbA32, 32, 32);
-        let outputs = stage(Some(security()))
-            .process_fastpath_input(&mut image, &vec![mouse_move(10, 20); count])
-            .unwrap();
-        let [ActiveStageOutput::ResponseFrame(frame)] = outputs.as_slice() else {
-            panic!("expected one fast-path input frame");
-        };
-        assert_eq!(frame.len(), usize::from(prefix[1]));
-        assert_eq!(&frame[..prefix.len()], &prefix);
-    }
+#[rstest::rstest]
+#[case::inline(15, [0xbc, 115, 0xb4, 0x9b, 0xda, 0xde, 0x76, 0x9f, 0xbf, 0x4d, 0x07])]
+#[case::extended(16, [0x80, 123, 0xd3, 0xe4, 0x35, 0x15, 0xd7, 0x2e, 0xaa, 0x83, 0x37])]
+fn encrypted_fast_path_input_places_the_extended_count_after_the_signature(
+    #[case] count: usize,
+    #[case] prefix: [u8; 11],
+) {
+    let mut image = DecodedImage::new(PixelFormat::RgbA32, 32, 32);
+    let outputs = stage(Some(security()))
+        .process_fastpath_input(&mut image, &vec![mouse_move(10, 20); count])
+        .unwrap();
+    let [ActiveStageOutput::ResponseFrame(frame)] = outputs.as_slice() else {
+        panic!("expected one fast-path input frame");
+    };
+    assert_eq!(frame.len(), usize::from(prefix[1]));
+    assert_eq!(&frame[..prefix.len()], &prefix);
 }
 
 // oracle: spec MS-RDPBCGR §5.3.8
@@ -193,7 +193,7 @@ fn standard_security_protects_redraw_and_shutdown() {
     }
 }
 
-// oracle: spec MS-RDPBCGR §2.2.8.1.1.1.1 and §5.3.8
+// oracle: mutant accepting double protection, advancing on rejection or reusing a partially consumed batch.
 #[test]
 fn protecting_an_io_frame_twice_does_not_consume_another_packet() {
     let stream = security();

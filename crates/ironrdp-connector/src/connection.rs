@@ -4,7 +4,7 @@ use core::net::SocketAddr;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use ironrdp_core::{Encode, WriteBuf, decode, encode_vec};
+use ironrdp_core::{Encode, WriteBuf, decode, encode_vec, unexpected_message_type_err};
 use ironrdp_pdu::rdp::capability_sets::WindowSupportLevel;
 use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
 use ironrdp_pdu::rdp::session_info::ServerAutoReconnect;
@@ -557,8 +557,11 @@ impl ClientConnector {
         }
     }
 
-    /// Offers legacy RC4 encryption only when [`Config::enable_standard_rdp_security`] allows
-    /// Standard RDP Security and the server selects it.
+    /// Offers legacy RC4 encryption only under Standard RDP Security.
+    ///
+    /// Disable TLS and CredSSP and set [`Config::enable_standard_rdp_security`] to `true`.
+    /// Otherwise, enhanced security takes precedence or, if no protocol is enabled, initiation fails
+    /// with `standard RDP security is not supported` before sending a request.
     ///
     /// This does not require encryption or authenticate the server.
     /// Move [`ConnectionResult::static_channels`] into `ActiveStageBuilder` to preserve the negotiated cipher streams.
@@ -1704,7 +1707,8 @@ pub(crate) fn decrypt_inbound_frame<'a>(
     let (Some(security), Some(&first)) = (security, input.first()) else {
         return Ok(Some(Cow::Borrowed(input)));
     };
-    let action = Action::from_fp_output_header(first).map_err(|_| general_err!("invalid RDP frame type"))?;
+    let action = Action::from_fp_output_header(first)
+        .map_err(|bits| ConnectorError::decode(unexpected_message_type_err!("fpOutputHeader", bits, at: 0)))?;
     let (plain, _) = security
         .decrypt_frame(action, input, message_channel_id, license_channel_id)
         .map_err(|e| custom_err!("decrypt RDP frame", e))?;
@@ -2179,19 +2183,16 @@ impl Sequence for ClientConnector {
                         .map_err(|e| custom_err!("security exchange", e))?;
 
                     // The encrypted client random includes eight zero padding bytes ([MS-RDPBCGR] 5.3.4.1).
-                    let length = u32::try_from(enc_rand.len())
-                        .ok()
-                        .and_then(|len| len.checked_add(8 /* padding */))
-                        .ok_or_else(|| general_err!("encrypted client random is too large"))?;
-                    let mut exchange =
-                        Vec::with_capacity(4 /* header */ + 4 /* length */ + enc_rand.len() + 8 /* padding */);
+                    let padding = [0; 8];
+                    let length = u32::try_from(enc_rand.len() + padding.len())
+                        .map_err(|_| general_err!("encrypted client random is too large"))?;
                     let flags = rdp::headers::BasicSecurityHeaderFlags::EXCHANGE_PKT
                         | rdp::headers::BasicSecurityHeaderFlags::LICENSE_ENCRYPT_SC;
-                    exchange.extend_from_slice(&flags.bits().to_le_bytes());
-                    exchange.extend_from_slice(&0u16.to_le_bytes());
+                    let mut exchange =
+                        encode_vec(&rdp::headers::BasicSecurityHeader { flags }).map_err(ConnectorError::encode)?;
                     exchange.extend_from_slice(&length.to_le_bytes());
                     exchange.extend_from_slice(&enc_rand);
-                    exchange.extend_from_slice(&[0u8; 8]);
+                    exchange.extend_from_slice(&padding);
 
                     let exchange_written =
                         encode_raw_send_data_request(user_channel_id, io_channel_id, exchange, output)?;

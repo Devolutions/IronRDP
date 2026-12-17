@@ -676,6 +676,7 @@ mod tests {
         Ok(())
     }
 
+    // oracle: mutant ignoring the legacy opt-in or accepting it together with TLS or CredSSP.
     #[test]
     fn standard_rdp_security_requires_an_exclusive_opt_in() -> anyhow::Result<()> {
         let args = [
