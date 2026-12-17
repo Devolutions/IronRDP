@@ -14,6 +14,7 @@ use ironrdp_pdu::utils::{CharacterSet, decode_string, encoded_str_len, from_utf1
 use ironrdp_pdu::{PduError, read_padding, write_padding};
 use tracing::error;
 
+use super::epc::PrinterAnnounce;
 use super::esc::rpce;
 use super::{PacketId, SharedHeader};
 
@@ -1582,8 +1583,16 @@ impl DeviceAnnounceHeader {
         &self.preferred_dos_name.0
     }
 
-    /// Device-type-specific announce data, which this crate does not decode.
+    /// Decodes the printer-specific announce data of a [`DeviceType::Print`] device.
     ///
+    /// Returns `None` for any other device type, whose announce data this crate does not decode.
+    pub fn printer_announce(&self) -> Option<DecodeResult<PrinterAnnounce>> {
+        (self.device_type == DeviceType::Print).then(|| PrinterAnnounce::decode_device_data(&self.device_data))
+    }
+
+    /// Device-type-specific announce data, as the client sent it.
+    ///
+    /// For [`DeviceType::Print`], [`Self::printer_announce`] decodes it.
     /// For [`DeviceType::Filesystem`], the full drive name, null-terminated, as 8-bit characters.
     /// [2.2.3.1] Client Device List Announce (DR_DEVICELIST_ANNOUNCE) asks for a null-terminated Unicode string, but
     /// Windows reads the field as 8-bit characters, so a UTF-16 name shows as its first letter.
@@ -2729,6 +2738,45 @@ impl DeviceCreateRequest {
     }
 }
 
+/// [MS-RDPEPC 2.2.2.7] Server Create Request (`DR_PRN_CREATE_REQ`)
+///
+/// A [`DeviceCreateRequest`] cannot carry this request: its encoding always ends the path with a NUL terminator, which
+/// makes PathLength 2 for an empty path, while a printer create has no path and MUST write PathLength 0.
+/// The other fields are unused and ignored by the client (MS-RDPEPC 2.2.2.7); they take the values of the Windows
+/// request in the specification's example (MS-RDPEPC 4.1.7).
+#[derive(Debug, PartialEq, Clone)]
+pub(crate) struct PrinterCreateRequest {
+    /// The MajorFunction field in this header MUST be set to IRP_MJ_CREATE.
+    pub(crate) device_io_request: DeviceIoRequest,
+}
+
+impl PrinterCreateRequest {
+    const FIXED_PART_SIZE: usize = 4  // DesiredAccess
+                                 + 8  // AllocationSize
+                                 + 4  // FileAttributes
+                                 + 4  // SharedAccess
+                                 + 4  // Disposition
+                                 + 4  // CreateOptions
+                                 + 4; // PathLength
+
+    pub(crate) fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
+        ensure_size!(ctx: "PrinterCreateRequest", in: dst, size: self.size());
+        self.device_io_request.encode(dst)?;
+        dst.write_u32(0x0012_019F); // DesiredAccess
+        dst.write_u64(0); // AllocationSize
+        dst.write_u32(0); // FileAttributes
+        dst.write_u32(SharedAccess::FILE_SHARE_READ.bits() | SharedAccess::FILE_SHARE_WRITE.bits()); // SharedAccess
+        dst.write_u32(CreateDisposition::FILE_OPEN.into()); // Disposition
+        dst.write_u32(CreateOptions::FILE_NON_DIRECTORY_FILE.bits()); // CreateOptions
+        dst.write_u32(0); // PathLength
+        Ok(())
+    }
+
+    pub(crate) fn size(&self) -> usize {
+        self.device_io_request.size() + Self::FIXED_PART_SIZE
+    }
+}
+
 bitflags! {
     /// DesiredAccess can be interpreted as either
     /// [2.2.13.1.1] File_Pipe_Printer_Access_Mask \[MS-SMB2\] or [2.2.13.1.2] Directory_Access_Mask \[MS-SMB2\]
@@ -2933,10 +2981,46 @@ impl DeviceCreateResponse {
         Ok(())
     }
 
+    /// Decodes the body of a create response.
+    ///
+    /// [MS-RDPEFS] 2.2.1.5.1 lets a client skip `Information` when `IoStatus` is `STATUS_SUCCESS`, and the server then
+    /// takes it as 0 (`FILE_SUPERSEDED`); all Windows clients do so for a printer (footnote 7).
+    /// A response with any other status still has to carry the field here; a printer's goes through
+    /// [`Self::decode_printer`].
+    ///
+    /// [MS-RDPEFS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/34d9de58-b2b5-40b6-b970-f82d4603bdb5
     pub fn decode(device_io_reply: DeviceIoResponse, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
-        ensure_size!(ctx: Self::NAME, in: src, size: 5);
+        ensure_size!(ctx: Self::NAME, in: src, size: 4 /* FileId */);
         let file_id = src.read_u32();
-        let information = Information::from_bits_retain(src.read_u8());
+        let information = if device_io_reply.io_status == NtStatus::SUCCESS && src.is_empty() {
+            Information::empty()
+        } else {
+            ensure_size!(ctx: Self::NAME, in: src, size: 1 /* Information */);
+            Information::from_bits_retain(src.read_u8())
+        };
+
+        Ok(Self {
+            device_io_reply,
+            file_id,
+            information,
+        })
+    }
+
+    /// Decodes the body of a printer's create response, the [MS-RDPEPC] 2.2.2.10 Client Printer Create Response
+    /// (`DR_PRN_CREATE_RSP`).
+    ///
+    /// That message is the completion header and `FileId` and nothing else, whatever the status.
+    /// So `Information` is read when the response has it, and is 0 when the response ends at `FileId`.
+    ///
+    /// [MS-RDPEPC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/
+    pub fn decode_printer(device_io_reply: DeviceIoResponse, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        ensure_size!(ctx: Self::NAME, in: src, size: 4 /* FileId */);
+        let file_id = src.read_u32();
+        let information = if src.is_empty() {
+            Information::empty()
+        } else {
+            Information::from_bits_retain(src.read_u8())
+        };
 
         Ok(Self {
             device_io_reply,

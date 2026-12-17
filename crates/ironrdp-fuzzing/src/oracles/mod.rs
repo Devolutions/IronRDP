@@ -249,6 +249,7 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<ironrdp_rdpdr::pdu::RdpdrPdu>(data);
     let _ = decode::<ironrdp_rdpdr::pdu::epc::PrinterCacheData>(data);
     let _ = decode::<ironrdp_rdpdr::pdu::epc::PrinterUsingXps>(data);
+    let _ = ironrdp_rdpdr::pdu::epc::PrinterAnnounce::decode_device_data(data);
 
     let _ = decode::<ironrdp_displaycontrol::pdu::DisplayControlPdu>(data);
     let _ = decode::<ironrdp_rdpel::pdu::LocationPdu>(data);
