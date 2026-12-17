@@ -1184,6 +1184,30 @@ fn complete_builder() -> ConfigBuilder {
         .with_client_name("client")
 }
 
+// oracle: Windows Sandbox's named pipe takes standard RDP security; a local server that requires NLA takes TLS and
+// CredSSP only when the caller opts in
+// mutant: the opt-in ignored, so a client never offers CredSSP over a pipe; or the default changed for Sandbox
+#[cfg(windows)]
+#[test]
+fn named_pipes_negotiate_enhanced_security_on_request() {
+    let pipe = || TransportKind::NamedPipe {
+        path: r"\\.\pipe\rdp".to_owned(),
+    };
+    let sandbox = complete_builder().with_transport(pipe()).build().expect("valid");
+    assert!(sandbox.connector().enable_standard_rdp_security);
+    assert!(!sandbox.connector().enable_credssp);
+
+    let nla = complete_builder()
+        .with_transport(pipe())
+        .with_local_transport_enhanced_security(true)
+        .with_credssp(true)
+        .build()
+        .expect("valid");
+    assert!(!nla.connector().enable_standard_rdp_security);
+    assert!(nla.connector().enable_credssp);
+    assert!(nla.connector().enable_tls);
+}
+
 // oracle: regression explicit credentials override username and password inputs regardless of setter order.
 #[test]
 fn explicit_credentials_override_password_inputs() {
