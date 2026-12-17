@@ -215,15 +215,32 @@ impl UpdateEncoder {
     /// ceiling applies to both), 32x32 otherwise. Shapes above this ceiling need the
     /// dedicated Large Pointer Update instead (see `large_pointer_update_supported`).
     fn color_or_new_pointer_size_ok(&self, width: u16, height: u16) -> bool {
-        let max = if self
+        let max = self.color_or_new_pointer_ceiling();
+        width <= max && height <= max
+    }
+
+    fn color_or_new_pointer_ceiling(&self) -> u16 {
+        if self
             .large_pointer_flags
             .contains(LargePointerSupportFlags::UP_TO_96X96_PIXELS)
         {
             96
         } else {
             32
-        };
-        width <= max && height <= max
+        }
+    }
+
+    /// The largest pointer width and height this encoder sends as a [`ColorPointer`]: 384 when the client takes the
+    /// Fast-Path Large Pointer Update (`LARGE_POINTER_FLAG_384x384` and a nonzero `pointerCacheSize`), otherwise the
+    /// Color/New Pointer Update ceiling, 96 with `LARGE_POINTER_FLAG_96x96` and 32 without. An [`RGBAPointer`] gets
+    /// the same limit while `pointerCacheSize` is nonzero, and is dropped at any size while it is 0.
+    #[cfg_attr(any(feature = "__test", feature = "__bench"), visibility::make(pub))]
+    pub(crate) fn max_pointer_size(&self) -> u16 {
+        if self.pointer_cache_size != 0 && self.large_pointer_update_supported() {
+            384
+        } else {
+            self.color_or_new_pointer_ceiling()
+        }
     }
 
     /// Whether `cache_index` is a cache entry the client has (MS-RDPBCGR 2.2.9.1.1.4.4: the number
@@ -262,10 +279,11 @@ impl UpdateEncoder {
     /// [2.2.9.1.1.4.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/09cb545c-6947-4090-a7bd-9a9ab4c2a225
     /// [2.2.9.1.2.1.11]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/f2bfd2bc-cb5f-416a-8c80-acbf14a6f4fd
     fn pointer_needs_large_update(&self, width: u16, height: u16) -> Option<bool> {
+        let max = self.max_pointer_size();
         if self.color_or_new_pointer_size_ok(width, height) {
             Some(false)
-        } else if self.pointer_cache_size != 0 && self.large_pointer_update_supported() && width <= 384 && height <= 384
-        {
+        } else if width <= max && height <= max {
+            // Above the Color/New Pointer Update ceiling, `max` is 384 only when the Large Pointer Update is usable.
             Some(true)
         } else {
             None
