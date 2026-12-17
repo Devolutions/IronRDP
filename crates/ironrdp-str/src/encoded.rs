@@ -11,7 +11,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use zeroize::{Zeroize as _, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// The encoding selected by the enclosing packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +52,7 @@ pub struct EncodedString {
 
 impl EncodedString {
     /// Retains the payload verbatim, excluding protocol framing.
+    /// For Client Info supply exactly the declared bytes without the mandatory terminator.
     #[must_use]
     pub fn from_wire(encoding: Encoding, bytes: Vec<u8>) -> Self {
         Self { encoding, bytes }
@@ -74,6 +75,7 @@ impl EncodedString {
         Self::encode_text(encoding, text, &mut |page, input| encode.take()?(page, input))
     }
 
+    // Keep conversion code shared across callback types.
     fn encode_text(
         encoding: Encoding,
         text: &str,
@@ -126,6 +128,7 @@ impl EncodedString {
         self.decode_text(&mut |page, input| decode.take()?(page, input))
     }
 
+    // Share the conversion loop across all caller-provided code-page mappings.
     fn decode_text(&self, decode: &mut dyn FnMut(u32, &[u8]) -> Option<String>) -> Result<String, ConversionError> {
         let mut text = match self.encoding {
             Encoding::Unicode => {
@@ -133,6 +136,7 @@ impl EncodedString {
                 if !pairs.remainder().is_empty() {
                     return Err(ConversionError::InvalidEncoding);
                 }
+                // INVARIANT: Each BMP unit needs at most three UTF-8 bytes, and a pair needs four.
                 // UNTESTED: Reallocation or early return could leave partial passwords in freed memory.
                 // Preserve the three-byte upper bound per unit and wipe the buffer on every error.
                 let mut out = Zeroizing::new(String::with_capacity(pairs.len().saturating_mul(3)));
@@ -161,11 +165,23 @@ impl EncodedString {
 
 /// An opaque password or cookie.
 /// Only the consumer can decide whether to read it as text.
+///
+/// ```
+/// use ironrdp_str::encoded::{Encoding, SecretString};
+/// use zeroize::{Zeroize, ZeroizeOnDrop};
+///
+/// fn wiped_on_drop<T: ZeroizeOnDrop>() {}
+/// wiped_on_drop::<SecretString>();
+/// let mut secret = SecretString::from_wire(Encoding::Unicode, vec![65, 0]);
+/// secret.zeroize();
+/// assert!(secret.as_bytes().is_empty());
+/// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretString(EncodedString);
 
 impl SecretString {
     /// Preserves a cookie or received payload, even if it happens to be valid text.
+    /// Exclude the protocol terminator but keep any null bytes within the declared cookie.
     #[must_use]
     pub fn from_wire(encoding: Encoding, bytes: Vec<u8>) -> Self {
         Self(EncodedString::from_wire(encoding, bytes))
@@ -217,10 +233,18 @@ impl fmt::Debug for SecretString {
     }
 }
 
+impl Zeroize for SecretString {
+    fn zeroize(&mut self) {
+        self.0.bytes.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SecretString {}
+
 impl Drop for SecretString {
     fn drop(&mut self) {
         // UNTESTED: Freed allocations could retain passwords or cookies.
         // Check that every secret buffer is wiped on drop when changing the representation.
-        self.0.bytes.zeroize();
+        self.zeroize();
     }
 }
