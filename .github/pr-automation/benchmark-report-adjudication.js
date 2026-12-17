@@ -215,8 +215,7 @@ function scoreQuality(evaluation, caseDefects, judgments) {
   const pending = unmatched.filter(({ id }) => unspecifiedMatch || possibleMatches.has(id));
   const pendingIds = new Set(pending.map(({ id }) => id));
   const missed = unmatched.filter(({ id }) => !pendingIds.has(id));
-  const outcomeScored = evaluation.status !== "pending" &&
-    (evaluation.status !== "blocked" || evaluation.classification != null);
+  const outcomeScored = evaluation.status !== "pending";
   const byRole = Object.fromEntries((evaluation.aggregate?.reviewers ?? [])
     .filter((review) => review.status === "valid")
     .map(({ reviewer }) => [reviewer,

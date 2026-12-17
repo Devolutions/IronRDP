@@ -208,3 +208,18 @@ test("a single fully billed profile cannot establish a frontier against unknown 
   });
   assert.equal(report.priceAndQuality[0].paretoCostRecall, null);
 });
+
+
+// oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
+test("a primary evaluation blocked before classification counts as an operational miss", () => {
+  const report = buildBenchmarkReport({
+    manifest: loadProfiles(), cases: [{ id: "a" }],
+    evaluations: [{ caseId: "a", profileId: "R0", status: "blocked", blockedStages: ["classifier"] }],
+    inventory: { version: 1, defects: [{ id: "known", caseId: "a", severity: "high" }] },
+  });
+  const { quality } = report.rosters[0];
+  assert.equal(quality.scoredCases, 1);
+  assert.equal(quality.operationalRecall, 0);
+  assert.equal(quality.severeMisses, 1);
+  assert.equal(quality.completedReviews, 0);
+});

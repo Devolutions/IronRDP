@@ -60,6 +60,8 @@ function invocationIdentity(attempt) {
 
 function ledgerEntry(attempt, providerAttempt, index, retry = null) {
   const tokenUsage = providerAttempt?.usage;
+  const cost = money(tokenUsage?.cost);
+  const usageComplete = providerAttempt?.usageComplete === true;
   return {
     ...invocationIdentity(attempt),
     httpAttempt: index,
@@ -82,8 +84,8 @@ function ledgerEntry(attempt, providerAttempt, index, retry = null) {
     retry,
     repair: providerAttempt?.activity == null ? null : providerAttempt.activity === "repairing",
     usage: Object.fromEntries(TOKEN_KEYS.map((key) => [key, count(tokenUsage?.[key])])),
-    usageComplete: providerAttempt?.usageComplete === true,
-    reportedCost: money(tokenUsage?.cost),
+    usageComplete,
+    reportedCost: cost === null ? null : { usd: cost, complete: usageComplete },
   };
 }
 
@@ -96,7 +98,9 @@ function mergeGeneration(first, repeated) {
     }
   }
   first.usageComplete ||= repeated.usageComplete;
-  first.reportedCost ??= repeated.reportedCost;
+  if (first.reportedCost === null || (repeated.reportedCost?.complete && !first.reportedCost.complete)) {
+    first.reportedCost = repeated.reportedCost;
+  }
   first.resolvedModel ??= repeated.resolvedModel;
   first.provider ??= repeated.provider;
 }
@@ -136,7 +140,7 @@ function buildLedger(attempts = [], { rates = [], reconciledCosts = {} } = {}) {
   return ledger.map(({ reportedCost, ...entry }) => {
     const reconciled = entry.generationId && Object.hasOwn(reconciledCosts, entry.generationId)
       ? money(reconciledCosts[entry.generationId]) : null;
-    const billed = reconciled ?? reportedCost;
+    const billed = reconciled ?? reportedCost?.usd ?? null;
     let charge = { kind: "unavailable", usd: null };
     if (entry.duplicateGeneration) charge = { kind: "already-counted", usd: null };
     else if (entry.noRequest) charge = { kind: "no-request", usd: 0 };

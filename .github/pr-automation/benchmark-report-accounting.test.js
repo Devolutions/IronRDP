@@ -108,3 +108,18 @@ test("a scheduled recovery delay and a measured delay stay separate", () => {
   assert.deepEqual(summary.cumulativeScheduledWaitMs, { value: 17, complete: true });
   assert.deepEqual(summary.cumulativeObservedWaitMs, { value: 5, complete: true });
 });
+
+
+// oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
+test("a complete generation charge supersedes a partial charge in either ledger order", () => {
+  const partial = { generationId: "gen", usage: { cost: 0.10 }, usageComplete: false };
+  const complete = { generationId: "gen", usage: { cost: 0.30 }, usageComplete: true };
+  for (const [name, providerAttempts] of [
+    ["partial first", [partial, complete]],
+    ["complete first", [complete, partial]],
+  ]) {
+    const cost = summarizeCost(buildLedger([{ diagnostics: { providerAttempts } }]));
+    assert.equal(cost.totalUsd, 0.30, name);
+    assert.equal(cost.billedCharges, 1, name);
+  }
+});
