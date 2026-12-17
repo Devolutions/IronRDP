@@ -417,9 +417,9 @@ fn download_sink_never_replaces_existing_files() {
     backend.restore_drive(1).expect("activate download device");
     let file_id = create_download(&mut backend, r"\new.part");
 
-    for (replace_if_exists, expected) in [
-        (Boolean::True, NtStatus::ACCESS_DENIED),
-        (Boolean::False, NtStatus::OBJECT_NAME_COLLISION),
+    for (case, replace_if_exists, expected) in [
+        ("replacement asked", Boolean::True, NtStatus::ACCESS_DENIED),
+        ("replacement not asked", Boolean::False, NtStatus::OBJECT_NAME_COLLISION),
     ] {
         let response = backend
             .handle_drive_io_request(ServerDriveIoRequest::ServerDriveSetInformationRequest(
@@ -432,9 +432,69 @@ fn download_sink_never_replaces_existing_files() {
                 },
             ))
             .expect("complete publication attempt");
-        assert_eq!(response_status(&response), expected);
+        assert_eq!(response_status(&response), expected, "{case}");
     }
     assert_eq!(std::fs::read(existing).expect("read protected fixture"), b"private");
+}
+
+// oracle: mutant refusing a create for its I/O options or allocation size hint, or admitting a directory, a
+// delete-on-close file or an open by file ID; the rules are the shared download policy, the same on POSIX.
+#[test]
+fn download_sink_admits_creates_by_kind_not_by_io_options() {
+    let fixture = Fixture::new();
+    let mut backend = WindowsDownloadSinkFactory::new(&fixture.root)
+        .expect("pin download directory")
+        .build();
+    backend.restore_drive(1).expect("activate download device");
+    for (case, path, create_options, allocation_size, expected) in [
+        (
+            "sequential write-through I/O",
+            r"\io.part",
+            CreateOptions::FILE_NON_DIRECTORY_FILE
+                | CreateOptions::FILE_SEQUENTIAL_ONLY
+                | CreateOptions::FILE_WRITE_THROUGH,
+            0,
+            NtStatus::SUCCESS,
+        ),
+        (
+            "an allocation size hint",
+            r"\sized.part",
+            CreateOptions::FILE_NON_DIRECTORY_FILE,
+            4_096,
+            NtStatus::SUCCESS,
+        ),
+        (
+            "a directory",
+            r"\folder",
+            CreateOptions::FILE_DIRECTORY_FILE,
+            0,
+            NtStatus::ACCESS_DENIED,
+        ),
+        (
+            "delete on close",
+            r"\gone.part",
+            CreateOptions::FILE_DELETE_ON_CLOSE,
+            0,
+            NtStatus::ACCESS_DENIED,
+        ),
+        (
+            "an open by file ID",
+            r"\by-id.part",
+            CreateOptions::FILE_OPEN_BY_FILE_ID,
+            0,
+            NtStatus::ACCESS_DENIED,
+        ),
+    ] {
+        let mut request = create_request(path, CreateDisposition::FILE_CREATE);
+        request.desired_access = DesiredAccess::FILE_WRITE_DATA_OR_FILE_ADD_FILE | DesiredAccess::SYNCHRONIZE;
+        request.create_options = create_options;
+        request.allocation_size = allocation_size;
+        let response = backend
+            .handle_drive_io_request(ServerDriveIoRequest::ServerCreateDriveRequest(request))
+            .expect("complete download create");
+        assert_eq!(response_status(&response), expected, "{case}");
+    }
+    assert!(!fixture.root.join("folder").exists());
 }
 
 // oracle: mutant re-resolving the approved directory path after the factory pins it.
@@ -491,12 +551,32 @@ fn download_sink_enforces_write_boundaries() {
     backend.restore_drive(1).expect("activate download device");
     let file_id = create_download(&mut backend, r"\new.part");
 
-    for (offset, data, expected) in [
-        (0, vec![0x5a; 1_048_576], NtStatus::SUCCESS),
-        (0, vec![0x5a; 1_048_577], NtStatus::INVALID_PARAMETER),
-        (1_073_741_824, Vec::new(), NtStatus::SUCCESS),
-        (1_073_741_824, vec![1], NtStatus::INVALID_PARAMETER),
-        (u64::MAX, vec![1], NtStatus::INVALID_PARAMETER),
+    for (case, offset, data, expected) in [
+        ("a write of exactly 1 MiB", 0, vec![0x5a; 1_048_576], NtStatus::SUCCESS),
+        (
+            "a write over 1 MiB",
+            0,
+            vec![0x5a; 1_048_577],
+            NtStatus::INVALID_PARAMETER,
+        ),
+        (
+            "an empty write at the 1 GiB end",
+            1_073_741_824,
+            Vec::new(),
+            NtStatus::SUCCESS,
+        ),
+        (
+            "a write past the 1 GiB end",
+            1_073_741_824,
+            vec![1],
+            NtStatus::INVALID_PARAMETER,
+        ),
+        (
+            "an offset whose end overflows",
+            u64::MAX,
+            vec![1],
+            NtStatus::INVALID_PARAMETER,
+        ),
     ] {
         let response = backend
             .handle_drive_io_request(ServerDriveIoRequest::DeviceWriteRequest(DeviceWriteRequest {
@@ -505,7 +585,7 @@ fn download_sink_enforces_write_boundaries() {
                 write_data: data,
             }))
             .expect("complete bounded write");
-        assert_eq!(response_status(&response), expected, "offset {offset}");
+        assert_eq!(response_status(&response), expected, "{case}");
     }
     assert_eq!(
         std::fs::metadata(fixture.root.join("new.part"))

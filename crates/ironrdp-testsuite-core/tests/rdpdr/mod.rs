@@ -2892,6 +2892,44 @@ fn drive_create_completion_round_trips_response_data() {
     );
 }
 
+// oracle: spec MS-SMB2 §2.2.13 - ShareAccess defines only FILE_SHARE_READ, FILE_SHARE_WRITE and FILE_SHARE_DELETE
+// (0x1, 0x2 and 0x4).
+// oracle: spec MS-FSA §2.1.5.1 - an open whose ShareAccess is not a valid value MUST fail with
+// STATUS_INVALID_PARAMETER, which a Windows client returned for every open while every bit was sent; so no bit
+// outside 0x7 is set.
+// oracle: spec MS-RDPEFS §2.2.1.1, §2.2.1.4 and §2.2.1.4.1 - SharedAccess follows the 4-byte RDPDR_HEADER (§2.2.1.1),
+// the 20-byte DR_DEVICE_IOREQUEST (§2.2.1.4), then DesiredAccess, AllocationSize and FileAttributes (§2.2.1.4.1).
+// oracle: mutant one of the three sharing modes left out; enabling all three is a server choice no outside source
+// states.
+#[test]
+fn drive_create_sends_only_the_defined_share_access_bits() {
+    let mut server = RdpdrServer::new(Box::new(TrackingServerBackend::default()));
+    handshake_to_active(&mut server);
+
+    let sent = server
+        .drive_create(
+            1,
+            "\\file.txt",
+            DesiredAccess::FILE_READ_DATA_OR_FILE_LIST_DIRECTORY,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .unwrap();
+    let bytes = sent[0].encode_unframed_pdu().unwrap();
+    const SHARED_ACCESS: usize = 4 /* RDPDR_HEADER */
+        + 20 /* DR_DEVICE_IOREQUEST */
+        + 4 /* DesiredAccess */
+        + 8 /* AllocationSize */
+        + 4 /* FileAttributes */;
+    let shared_access = read_u32(&bytes[SHARED_ACCESS..]);
+    assert_eq!(
+        shared_access & !0x7,
+        0,
+        "undefined ShareAccess bits: {shared_access:#x}"
+    );
+    assert_eq!(shared_access, 0x7);
+}
+
 #[test]
 fn drive_close_completion_round_trips() {
     let mut server = RdpdrServer::new(Box::new(TrackingServerBackend::default()));
@@ -3394,7 +3432,10 @@ fn request_on_the_wire(message: &RdpdrServerMessage, completion_id: u32) -> Serv
             desired_access: desired_access.clone(),
             allocation_size: 0,
             file_attributes: FileAttributes::empty(),
-            shared_access: SharedAccess::all(),
+            // oracle: spec MS-SMB2 §2.2.13 - FILE_SHARE_READ, FILE_SHARE_WRITE and FILE_SHARE_DELETE are 0x1, 0x2
+            // and 0x4.
+            // Enabling all three is a server choice, which drive_create_sends_only_the_defined_share_access_bits pins.
+            shared_access: SharedAccess::from_bits_retain(0x0000_0007),
             create_disposition: *create_disposition,
             create_options: create_options.clone(),
             path: path.clone(),

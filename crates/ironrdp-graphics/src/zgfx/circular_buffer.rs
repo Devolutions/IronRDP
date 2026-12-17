@@ -14,50 +14,47 @@ impl FixedCircularBuffer {
         }
     }
 
-    pub(crate) fn read_with_offset(&self, offset: usize, length: usize, output: &mut impl io::Write) -> io::Result<()> {
-        // Defence-in-depth: callers should already have bounded the offset against the
-        // buffer size, but reject out-of-range values here so a stray attacker-controlled
-        // offset surfaces as a typed I/O error rather than an unsigned-underflow panic
-        // in the position calculation below.
-        if offset > self.buffer.len() {
+    pub(crate) fn read_with_offset(&self, offset: usize, length: usize, output: &mut Vec<u8>) -> io::Result<()> {
+        // A zero offset would seed an empty period, so the doubling loop could never advance.
+        // An offset larger than the ring would underflow the wrapped position.
+        if offset == 0 || self.buffer.len() < offset {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!(
-                    "circular buffer offset {offset} exceeds buffer size {}",
-                    self.buffer.len()
-                ),
+                format!("circular buffer offset {offset} outside 1..={}", self.buffer.len()),
             ));
         }
 
-        let position = (self.buffer.len() + self.position - offset) % self.buffer.len();
-
-        // will take the offset if the destination length is greater than the offset,
-        // i.e. greater than the current buffer position.
-        let dst_length = min(offset, length);
-        let mut written = 0;
-
-        if position + dst_length <= self.buffer.len() {
-            while written < length {
-                let to_write = min(length - written, dst_length);
-                output.write_all(&self.buffer[position..position + to_write])?;
-                written += to_write;
-            }
+        let position = if offset <= self.position {
+            self.position - offset
         } else {
-            let to_front = &self.buffer[position..];
-            let to_back = &self.buffer[..dst_length - to_front.len()];
+            self.position + (self.buffer.len() - offset)
+        };
 
-            while written < length {
-                let to_write = min(length - written, dst_length);
-
-                let to_write_to_front = min(to_front.len(), to_write);
-                output.write_all(&to_front[..to_write_to_front])?;
-                output.write_all(&to_back[..to_write - to_write_to_front])?;
-
-                written += to_write;
-            }
+        // Seed the output with up to one complete period, borrowing at
+        // most two spans if it wraps around the history ring.
+        // For an overlapping match, double the copied run on each subsequent step.
+        let start = output.len();
+        let period = min(offset, length);
+        let first = min(self.buffer.len() - position, period);
+        output.reserve(length);
+        output.extend_from_slice(&self.buffer[position..position + first]);
+        output.extend_from_slice(&self.buffer[..period - first]);
+        let mut written = period;
+        while written < length {
+            let chunk = min(written, length - written);
+            output.extend_from_within(start..start + chunk);
+            written += chunk;
         }
-
         Ok(())
+    }
+
+    /// A single literal needs one store and a wrap check, without the slice writer's split-copy logic.
+    pub(crate) fn write_literal(&mut self, byte: u8) {
+        self.buffer[self.position] = byte;
+        self.position += 1;
+        if self.position == self.buffer.len() {
+            self.position = 0;
+        }
     }
 
     /// The byte `distance` positions before the write position.
@@ -109,6 +106,58 @@ mod tests {
     use std::io::Write as _;
 
     use super::*;
+
+    #[test]
+    fn repeated_matches_preserve_prefix_across_history_wraps() {
+        // oracle: spec MS-RDPEGFX §3.1.9.1.2, copy a byte at the given distance
+        // and immediately make that byte available to the next copy.
+        let mut history = FixedCircularBuffer::new(7);
+        let mut stream = Vec::new();
+        for byte in 1..=21 {
+            history.write_literal(byte);
+            stream.push(byte);
+            for distance in 1..=7.min(stream.len()) {
+                for length in [0, 1, 3, 7, 8, 14, 31, 517] {
+                    let mut expected = stream.clone();
+                    for _ in 0..length {
+                        expected.push(expected[expected.len() - distance]);
+                    }
+                    let mut actual = stream.clone();
+                    history.read_with_offset(distance, length, &mut actual).unwrap();
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+
+    // oracle: mutant treating zero as a valid history distance instead of reserving it for raw runs.
+    #[test]
+    fn zero_is_not_a_history_distance() {
+        let history = FixedCircularBuffer::new(7);
+        assert!(history.read_with_offset(0, 1, &mut Vec::new()).is_err());
+    }
+
+    proptest::proptest! {
+        // oracle: reference an unbounded stream growing one byte at a time, including overlapping copies.
+        #[test]
+        fn match_copies_agree_with_a_linear_history(
+            seed in proptest::collection::vec(proptest::num::u8::ANY, 1..=512),
+            capacity in 1usize..=256,
+            offset in 0usize..256,
+            length in 0usize..=4096,
+        ) {
+            let distance = 1 + offset % capacity.min(seed.len());
+            let mut history = FixedCircularBuffer::new(capacity);
+            history.write_all(&seed).unwrap();
+            let mut actual = seed.clone();
+            history.read_with_offset(distance, length, &mut actual).unwrap();
+            let mut expected = seed;
+            for _ in 0..length {
+                expected.push(expected[expected.len() - distance]);
+            }
+            proptest::prop_assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn fixed_circular_buffer_correctly_writes_buffer_less_then_internal_buffer_size() {

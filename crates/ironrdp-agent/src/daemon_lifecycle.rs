@@ -770,6 +770,7 @@ mod tests {
         let decoded = config.into_settings().expect("restore settings");
         assert_eq!(decoded.overlay, settings.overlay);
         assert!(decoded.smartcard);
+        // oracle: mutant a StartupConfig that drops the download directory, so a restarted daemon exposes no `DL`.
         assert_eq!(decoded.rdpdr_download_dir, settings.rdpdr_download_dir);
         assert!(!decoded.is_default());
     }

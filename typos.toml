@@ -18,7 +18,7 @@
 #     3.4. Last resort: add file ignore to `extend-exclude` list.
 
 [files]
-extend-exclude = ["*.bin", "*.bmp", "package-lock.json"]
+extend-exclude = ["*.bin", "*.bmp", "package-lock.json", "crates/ironrdp-keyboard-layout/src/layouts.rs"]
 
 [default.extend-words]
 # "look-alikes" is a legitimate hyphenated word
@@ -76,6 +76,8 @@ ptd = "ptd"
 rto = "rto"
 # Windows TRACKMOUSEEVENT flag.
 TME_LEAVE = "TME_LEAVE"
+# Shift-state column marker from the Windows keyboard layout header kbd.h.
+SHFT_INVALID = "SHFT_INVALID"
 # Misspelled property in Microsoft's published IMsRdpClientAdvancedSettings interface.
 BitmapPeristence = "BitmapPeristence"
 # WebAuthn COSE algorithm parameter identifiers / locals.

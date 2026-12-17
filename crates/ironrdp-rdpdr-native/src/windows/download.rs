@@ -22,20 +22,14 @@ use ironrdp_rdpdr::{RdpdrBackend, RdpdrBackendFactory, RdpdrBackendFactoryResult
 use ironrdp_svc::SvcMessage;
 
 use super::file_table::FileTable;
+use crate::download_policy::{MAX_DOWNLOAD_MESSAGE_SIZE, admit_create, check_write};
+
 use super::handles::{FILE_CREATED_INFORMATION, FileHandle, FileOpenOptions, RootDirectory};
 use super::path::RelativePath;
 use super::status::{from_ntstatus, from_open_file, from_path_policy};
 
 const DEVICE_ID: u32 = 1;
 const MAX_OPEN_FILES: usize = 1_024;
-const MAX_WRITE_LENGTH: usize = 1_024 * 1_024;
-const MAX_FILE_LENGTH: u64 = 1_024 * 1_024 * 1_024;
-const MAX_DOWNLOAD_MESSAGE_SIZE: usize = 4 /* SharedHeader */
-    + 20 /* DeviceIoRequest */
-    + 4 /* Length */
-    + 8 /* Offset */
-    + 20 /* Padding */
-    + MAX_WRITE_LENGTH;
 
 /// A pinned directory for the download-only RDPDR device.
 ///
@@ -231,26 +225,9 @@ impl WindowsDownloadSink {
             return Err(NtStatus::INVALID_PARAMETER);
         }
         let name = flat_name(&request.path)?;
-        let allowed_access = DesiredAccess::GENERIC_WRITE
-            | DesiredAccess::FILE_WRITE_DATA_OR_FILE_ADD_FILE
-            | DesiredAccess::FILE_APPEND_DATA_OR_FILE_ADD_SUBDIRECTORY
-            | DesiredAccess::FILE_WRITE_ATTRIBUTES
-            | DesiredAccess::FILE_WRITE_EA
-            | DesiredAccess::FILE_READ_ATTRIBUTES
-            | DesiredAccess::READ_CONTROL
-            | DesiredAccess::DELETE
-            | DesiredAccess::SYNCHRONIZE;
-        let allowed_options = CreateOptions::FILE_NON_DIRECTORY_FILE | CreateOptions::FILE_SYNCHRONOUS_IO_NONALERT;
-        if request.create_disposition != CreateDisposition::FILE_CREATE
-            || request.desired_access.bits() & !allowed_access.bits() != 0
-            || !request
-                .desired_access
-                .intersects(DesiredAccess::GENERIC_WRITE | DesiredAccess::FILE_WRITE_DATA_OR_FILE_ADD_FILE)
-            || request.create_options.bits() & !allowed_options.bits() != 0
-            || request.allocation_size != 0
-        {
-            return Err(NtStatus::ACCESS_DENIED);
-        }
+        admit_create(request)?;
+        // The sink opens every file the same way, whatever I/O options the server asked for.
+        let open_options = CreateOptions::FILE_NON_DIRECTORY_FILE | CreateOptions::FILE_SYNCHRONOUS_IO_NONALERT;
 
         let reservation = self
             .open_files
@@ -267,7 +244,7 @@ impl WindowsDownloadSink {
             file_attributes: FileAttributes::FILE_ATTRIBUTE_NORMAL.bits(),
             share_access: 0,
             create_disposition: u32::from(CreateDisposition::FILE_CREATE),
-            create_options: allowed_options.bits(),
+            create_options: open_options.bits(),
         };
         let (handle, information) = match self.root.directory.open_child(&name, options) {
             Ok(result) => result,
@@ -292,14 +269,7 @@ impl WindowsDownloadSink {
 
     fn write(&self, request: DeviceWriteRequest) -> PduResult<Vec<SvcMessage>> {
         let result = (|| {
-            if MAX_WRITE_LENGTH < request.write_data.len()
-                || request
-                    .offset
-                    .checked_add(u64::try_from(request.write_data.len()).map_err(|_| NtStatus::INVALID_PARAMETER)?)
-                    .is_none_or(|end| MAX_FILE_LENGTH < end)
-            {
-                return Err(NtStatus::INVALID_PARAMETER);
-            }
+            check_write(request.write_data.len(), request.offset)?;
             let handle = self.writable(request.device_io_request.device_id, request.device_io_request.file_id)?;
             let offset = i64::try_from(request.offset).map_err(|_| NtStatus::INVALID_PARAMETER)?;
             let completion = handle

@@ -63,6 +63,7 @@ ironrdp-svc.path = "../ironrdp-svc"
 ironrdp-gfxredir.path = "../ironrdp-gfxredir"
 ironrdp-input.path = "../ironrdp-input"
 ironrdp-mmr.path = "../ironrdp-mmr"
+ironrdp-keyboard-layout.path = "../ironrdp-keyboard-layout"
 ironrdp-rail = { path = "../ironrdp-rail", features = ["dvc"] }
 ironrdp-rdcleanpath.path = "../ironrdp-rdcleanpath"
 ironrdp-rdpadrv.path = "../ironrdp-rdpadrv"

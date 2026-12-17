@@ -84,6 +84,10 @@ class AgentFailure extends Error {
 function providerFailure(error) {
   const status = Number(error?.status);
   if (status === 401) return failure("provider credential rejected", "provider-credential");
+  // OpenRouter reserves credit for active requests until their costs settle.
+  if (status === 402 && error.error?.metadata?.reason === "in_flight_budget_exhausted") {
+    return failure("provider rate limit reached", "provider-rate-limit", true);
+  }
   if (status === 402) return failure("provider quota exhausted", "provider-quota");
   if (status === 403) return failure("provider access forbidden", "provider-access");
   if (status === 408) return failure("provider request timed out", "provider-timeout", true);
@@ -771,8 +775,8 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
           !Array.isArray(chunk.choices)) {
         throw malformedStream(state, metrics, "chunk-invalid");
       }
-      if (chunk.usage !== null && typeof chunk.usage === "object" &&
-          !Array.isArray(chunk.usage)) {
+      const hasUsage = chunk.usage !== null && typeof chunk.usage === "object" && !Array.isArray(chunk.usage);
+      if (hasUsage) {
         usage = chunk.usage;
       }
       if (finishReason !== null && chunk.choices.length === 0) {
@@ -781,7 +785,8 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
       }
       for (const choice of chunk.choices) {
         if (finishReason !== null) {
-          const postFinishShape = classifyPostFinishChoice(chunk.choices, choice, finishReason);
+          const postFinishShape = classifyPostFinishChoice(chunk.choices, choice, finishReason, hasUsage);
+          if (postFinishShape === "usage") continue;
           if (postFinishShape === undefined) {
             metrics?.recordIgnoredPostFinishEmptyDeltaChoice(
               choice.finish_reason === finishReason,
@@ -999,7 +1004,7 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
   }
 }
 
-function classifyPostFinishChoice(choices, choice, finishReason) {
+function classifyPostFinishChoice(choices, choice, finishReason, hasUsage) {
   if (choices.length !== 1) return "choice-count";
   if (choice === null || typeof choice !== "object" || Array.isArray(choice)) {
     return "choice-object";
@@ -1028,6 +1033,11 @@ function classifyPostFinishChoice(choices, choice, finishReason) {
   if (hasReasoning && !emptyStreamText(delta.reasoning_content)) return "delta-reasoning";
   if (Object.hasOwn(delta, "tool_calls")) return "delta-tool-calls";
   const keys = Reflect.ownKeys(delta);
+  // OpenRouter repeats the finish marker on its final accounting frame.
+  if (hasUsage && choice.finish_reason === finishReason && keys.length === 2 &&
+      hasContent && delta.content === "" && Object.hasOwn(delta, "role") && delta.role === "assistant") {
+    return "usage";
+  }
   if (keys.some((key) => key !== "content" && key !== "reasoning_content")) {
     return "delta-extension";
   }

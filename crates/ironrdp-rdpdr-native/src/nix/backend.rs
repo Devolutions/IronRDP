@@ -36,13 +36,6 @@ const MAX_OPEN_FILES: usize = 1_024;
 /// The largest read the server may request, so a single request cannot make the client allocate gigabytes.
 const MAX_READ_LENGTH: usize = 1_024 * 1_024;
 
-const MAX_DOWNLOAD_MESSAGE_SIZE: usize = 4 /* SharedHeader */
-    + 20 /* DeviceIoRequest */
-    + 4 /* Length */
-    + 8 /* Offset */
-    + 20 /* Padding */
-    + download::MAX_WRITE_LENGTH;
-
 #[derive(Debug)]
 pub struct NixRdpdrBackend {
     file_id: u32,
@@ -67,6 +60,9 @@ pub struct NixRdpdrBackend {
     /// Print-job handling for the virtual printer, when one is announced.
     printer: Option<Printer>,
     download_root: Option<Arc<DownloadRoot>>,
+    /// The devices a download sink creates files for, when a factory listed them; `None` serves every filesystem
+    /// device the channel announces.
+    download_devices: Option<HashSet<u32>>,
 }
 
 impl Default for NixRdpdrBackend {
@@ -335,6 +331,7 @@ impl NixRdpdrBackend {
             locks: ByteRangeLocks::default(),
             printer: None,
             download_root: None,
+            download_devices: None,
         }
     }
 
@@ -469,7 +466,8 @@ impl NixRdpdrBackendFactory {
     /// Restricts filesystem requests to new downloads, pinning the directory for all channels.
     ///
     /// The backends serve requests as [`NixRdpdrBackend::new_download_sink`] does: a [2.2.1.4.1] Device Create
-    /// Request makes only new files.
+    /// Request makes only new files, and only for the drives of this factory: a create for any other device fails
+    /// with `STATUS_INVALID_PARAMETER`.
     ///
     /// [2.2.1.4.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/5f71f6d2-d9ff-40c2-bdb5-a739447d3c3e
     pub fn with_download_sink(mut self) -> std::io::Result<Self> {
@@ -507,6 +505,8 @@ impl RdpdrBackendFactory for NixRdpdrBackendFactory {
         }
         let mut backend = NixRdpdrBackend::new(self.file_base.clone());
         backend.download_root = self.download_root.clone();
+        // Only the factory's own drives write into the pinned directory, whatever else the channel announces.
+        backend.download_devices = self.download_root.is_some().then(|| device_ids.clone());
         let mut printer = None;
         if let Some((name, target)) = &self.printer {
             if !is_valid_device_name(name) {
@@ -583,7 +583,7 @@ impl core::error::Error for NixRdpdrBackendFactoryError {}
 impl RdpdrBackend for NixRdpdrBackend {
     fn max_filesystem_message_size(&self) -> Option<usize> {
         self.download_root.as_ref()?;
-        Some(MAX_DOWNLOAD_MESSAGE_SIZE)
+        Some(crate::download_policy::MAX_DOWNLOAD_MESSAGE_SIZE)
     }
 
     fn reset(&mut self) -> PduResult<()> {

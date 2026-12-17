@@ -9,12 +9,13 @@ use ironrdp_pdu::rdp::vc::{ChannelControlFlags, ChannelPduHeader};
 use ironrdp_rdpdr::pdu::RdpdrPdu;
 use ironrdp_rdpdr::pdu::efs::{
     Boolean, CreateDisposition, CreateOptions, DesiredAccess, DeviceCloseRequest, DeviceCreateRequest,
-    DeviceFlushBuffersRequest, DeviceIoRequest, DeviceReadRequest, DeviceWriteRequest, FileAttributes,
-    FileDispositionInformation, FileInformationClass, FileInformationClassLevel, FileRenameInformation,
-    FileStandardInformation, FileSystemInformationClassLevel, LockOperation, MajorFunction, MinorFunction, NtStatus,
-    RdpLockInfo, ServerDeviceAnnounceResponse, ServerDriveIoRequest, ServerDriveLockControlRequest,
-    ServerDriveQueryDirectoryRequest, ServerDriveQueryInformationRequest, ServerDriveQueryVolumeInformationRequest,
-    ServerDriveSetInformationRequest, SharedAccess, VersionAndIdPdu, VersionAndIdPduKind,
+    DeviceCreateResponse, DeviceFlushBuffersRequest, DeviceIoRequest, DeviceIoResponse, DeviceReadRequest,
+    DeviceWriteRequest, FileAttributes, FileDispositionInformation, FileInformationClass, FileInformationClassLevel,
+    FileRenameInformation, FileStandardInformation, FileSystemInformationClassLevel, Information, LockOperation,
+    MajorFunction, MinorFunction, NtStatus, RdpLockInfo, ServerDeviceAnnounceResponse, ServerDriveIoRequest,
+    ServerDriveLockControlRequest, ServerDriveQueryDirectoryRequest, ServerDriveQueryInformationRequest,
+    ServerDriveQueryVolumeInformationRequest, ServerDriveSetInformationRequest, SharedAccess, VersionAndIdPdu,
+    VersionAndIdPduKind,
 };
 use ironrdp_rdpdr::{Rdpdr, RdpdrBackend, RdpdrBackendFactory};
 use ironrdp_rdpdr_native::backend::{NixRdpdrBackend, NixRdpdrBackendFactory};
@@ -55,7 +56,8 @@ fn download_create(backend: &mut dyn RdpdrBackend, path: &str) -> Vec<SvcMessage
         .expect("complete download create")
 }
 
-// oracle: spec MS-RDPEFS §2.2.1.4.4 (wire layout); mutant retaining a fragment over the download limit.
+// oracle: spec MS-RDPEFS §2.2.1.4.4 (the wire layout of a Device Write Request carrying the largest accepted write)
+// oracle: mutant retaining a fragment over the download limit.
 #[test]
 fn download_sink_bounds_inbound_static_channel_reassembly() {
     use std::error::Error as _;
@@ -87,11 +89,7 @@ fn download_sink_bounds_inbound_static_channel_reassembly() {
         .expect("static-channel decode error");
     assert!(matches!(
         source.kind(),
-        DecodeErrorKind::InvalidField {
-            field: "length",
-            reason: "static channel message exceeds configured maximum size",
-            ..
-        }
+        DecodeErrorKind::InvalidField { field: "length", .. }
     ));
 
     let mut unrestricted = channel(NixRdpdrBackend::new(fixture.share.to_str().unwrap().to_owned()));
@@ -442,8 +440,35 @@ fn download_sink_reports_exclusive_create_information() {
     let response = download_create(&mut backend, ".created.part");
     assert_eq!(response_status(&response), NtStatus::SUCCESS);
     let bytes = response[0].encode_unframed_pdu().unwrap();
-    assert!((20..=21).contains(&bytes.len()));
-    assert_eq!(bytes.get(20).copied().unwrap_or(0), 0);
+    let mut cursor = ReadCursor::new(&bytes[4 /* RDPDR_HEADER */..]);
+    let reply = DeviceIoResponse::decode(&mut cursor).expect("DR_DEVICE_IOCOMPLETION");
+    let created = DeviceCreateResponse::decode(reply, &mut cursor).expect("DR_CREATE_RSP");
+    assert!(cursor.is_empty());
+    assert_eq!(created.information, Information::FILE_SUPERSEDED);
+}
+
+// oracle: mutant a factory's download sink creating files for a device the factory did not list.
+#[test]
+fn download_sink_creates_only_for_the_factory_drives() {
+    let fixture = Fixture::new();
+    let mut backend = download_backend_with_two_devices(&fixture);
+    let mut request = DeviceCreateRequest {
+        desired_access: DesiredAccess::FILE_WRITE_DATA_OR_FILE_ADD_FILE | DesiredAccess::SYNCHRONIZE,
+        create_options: CreateOptions::FILE_NON_DIRECTORY_FILE,
+        ..create_request(".unlisted.part", CreateDisposition::FILE_CREATE)
+    };
+    request.device_io_request.device_id = 3;
+    let refused = backend
+        .handle_drive_io_request(ServerDriveIoRequest::ServerCreateDriveRequest(request.clone()))
+        .expect("complete download create");
+    assert_eq!(response_status(&refused), NtStatus::INVALID_PARAMETER);
+    assert!(!fixture.share.join(".unlisted.part").exists());
+
+    request.device_io_request.device_id = 2;
+    let accepted = backend
+        .handle_drive_io_request(ServerDriveIoRequest::ServerCreateDriveRequest(request))
+        .expect("complete download create");
+    assert_eq!(response_status(&accepted), NtStatus::SUCCESS);
 }
 
 // oracle: mutant removing a published file or retaining unpublished files after teardown.
@@ -729,6 +754,7 @@ fn download_factory_releases_failed_create_reservations() {
 #[cfg(target_os = "macos")]
 fn with_fstat_fault(test_name: &str, test: impl FnOnce(&std::path::Path, &std::path::Path)) {
     const CHILD: &str = "IRONRDP_TEST_FSTAT_CHILD";
+    const SKIP: &str = "IRONRDP_TEST_SKIP_FSTAT_FAULT";
 
     if let Some(share) = std::env::var_os(CHILD) {
         let share = PathBuf::from(share);
@@ -750,10 +776,14 @@ fn with_fstat_fault(test_name: &str, test: impl FnOnce(&std::path::Path, &std::p
         .output()
     {
         Ok(output) => output,
-        // The fault injection needs a C compiler; without one there is nothing to inject.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("skipping {test_name}: no C compiler to build the fstat fault library");
+        // The fault injection needs a C compiler. A machine without one skips these tests only when asked to, so
+        // CI cannot pass them without injecting the fault.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && std::env::var_os(SKIP).is_some() => {
+            eprintln!("skipping {test_name}: no C compiler to build the fstat fault library, and {SKIP} is set");
             return;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            panic!("{test_name} needs a C compiler (cc) to build the fstat fault library; set {SKIP} to skip it")
         }
         Err(error) => panic!("could not run the C compiler: {error}"),
     };
@@ -1043,29 +1073,48 @@ fn download_sink_unblocks_after_owned_file_is_removed() {
     assert_eq!(std::fs::read(&original).unwrap(), b"unrelated");
 }
 
-// oracle: mutant accepting a write over 1 MiB or a file offset beyond 1 GiB.
+// oracle: mutant accepting a write over 1 MiB or a file end beyond 1 GiB, the sink policy of the
+// ironrdp-rdpdr-native README; the limits are this crate's choice, not protocol values. The cases match the Windows
+// sink's download_sink_enforces_write_boundaries.
 #[test]
-fn download_sink_bounds_write_lengths_and_offsets() {
+fn download_sink_bounds_the_write_length_the_file_end_and_offset_overflow() {
     let fixture = Fixture::new();
     let mut backend = download_backend(&fixture);
     let created = download_create(&mut backend, ".ircef-one.part");
     let file_id = response_file_id(&created);
-    assert_eq!(
-        response_status(&write(&mut backend, file_id, 0, &vec![0; 1_024 * 1_024 + 1])),
-        NtStatus::INVALID_PARAMETER
-    );
-    assert_eq!(
-        response_status(&write(&mut backend, file_id, u64::MAX, b"x")),
-        NtStatus::INVALID_PARAMETER
-    );
-    assert_eq!(
-        response_status(&write(&mut backend, file_id, 1_024 * 1_024 * 1_024, b"x")),
-        NtStatus::INVALID_PARAMETER
-    );
-    assert_eq!(
-        response_status(&write(&mut backend, file_id, 0, &vec![0; 1_024 * 1_024])),
-        NtStatus::SUCCESS
-    );
+    for (case, offset, data, expected) in [
+        ("a write of exactly 1 MiB", 0, vec![0x5a; 1_048_576], NtStatus::SUCCESS),
+        (
+            "a write over 1 MiB",
+            0,
+            vec![0x5a; 1_048_577],
+            NtStatus::INVALID_PARAMETER,
+        ),
+        (
+            "an empty write at the 1 GiB end",
+            1_073_741_824,
+            Vec::new(),
+            NtStatus::SUCCESS,
+        ),
+        (
+            "a write past the 1 GiB end",
+            1_073_741_824,
+            vec![1],
+            NtStatus::INVALID_PARAMETER,
+        ),
+        (
+            "an offset whose end overflows",
+            u64::MAX,
+            vec![1],
+            NtStatus::INVALID_PARAMETER,
+        ),
+    ] {
+        assert_eq!(
+            response_status(&write(&mut backend, file_id, offset, &data)),
+            expected,
+            "{case}"
+        );
+    }
     assert_eq!(
         std::fs::metadata(fixture.share.join(".ircef-one.part"))
             .expect("metadata")

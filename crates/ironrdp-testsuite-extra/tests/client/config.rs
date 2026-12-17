@@ -767,39 +767,6 @@ fn rpc_viewer_does_not_redirect_downloads_without_opt_in() {
     assert_eq!(config.rdpdr_download_dir(), None);
 }
 
-// oracle: mutant combining a restricted download directory with unrestricted startup drives.
-#[cfg(windows)]
-#[test]
-fn windows_download_directory_rejects_unrestricted_startup_drives() {
-    use ironrdp_daemon::daemon::{Daemon, DaemonOptions, RdpdrDriveConfig};
-    use ironrdp_propertyset::PropertySet;
-
-    let drive = RdpdrDriveConfig::new(PathBuf::from(r"C:\"), "System".to_owned()).expect("drive configuration");
-    let options = DaemonOptions::default()
-        .with_rdpdr_download_dir(Some(std::env::temp_dir()))
-        .with_rdpdr_drives(vec![drive]);
-    let result = Daemon::with_options(PropertySet::new(), options);
-    assert!(
-        matches!(result, Err(error) if error.to_string() == "rdpdr download directory cannot be combined with drives or smartcard redirection")
-    );
-}
-
-// oracle: mutant combining a restricted download directory with startup smartcard redirection.
-#[cfg(windows)]
-#[test]
-fn windows_download_directory_rejects_startup_smartcard() {
-    use ironrdp_daemon::daemon::{Daemon, DaemonOptions};
-    use ironrdp_propertyset::PropertySet;
-
-    let options = DaemonOptions::default()
-        .with_rdpdr_download_dir(Some(std::env::temp_dir()))
-        .with_smartcard(true);
-    let result = Daemon::with_options(PropertySet::new(), options);
-    assert!(
-        matches!(result, Err(error) if error.to_string() == "rdpdr download directory cannot be combined with drives or smartcard redirection")
-    );
-}
-
 #[test]
 fn rdp_file_selects_drives_to_redirect() {
     let config = parse_config_from_rdp(
@@ -1245,6 +1212,62 @@ fn complete_builder() -> ConfigBuilder {
         .with_client_dir("C:\\")
         .with_platform(MajorPlatformType::WINDOWS)
         .with_client_name("client")
+}
+
+/// A builder for a local transport, with the destination that transport takes.
+#[cfg(windows)]
+fn local_transport_builder(hvsocket: bool) -> ConfigBuilder {
+    if hvsocket {
+        complete_builder()
+            .with_destination(Destination::new(WSL_VM_ID).unwrap())
+            .with_transport(TransportKind::HvSocket {
+                service_id: WSLG_SERVICE_ID.to_owned(),
+            })
+    } else {
+        complete_builder().with_transport(TransportKind::NamedPipe {
+            path: r"\\.\pipe\rdp".to_owned(),
+        })
+    }
+}
+
+// oracle: regression #1580 - Windows Sandbox's named pipe takes standard RDP security
+// oracle: reference microsoft/weston-mirror@7fbf69314f8a:libweston/backend-rdp/rdp.c - over AF_VSOCK the WSLg server
+// has no TLS certificate and turns NLA off
+// oracle: contract with_local_transport_enhanced_security - TLS and CredSSP over a local transport on request
+// oracle: mutant the opt-in ignored, or applied to only one of the two local transports
+#[cfg(windows)]
+#[rstest::rstest]
+#[case::named_pipe(false)]
+#[case::hvsocket(true)]
+fn local_transports_negotiate_enhanced_security_on_request(#[case] hvsocket: bool) {
+    let default = local_transport_builder(hvsocket).build().expect("valid");
+    assert!(default.connector().enable_standard_rdp_security);
+    assert!(!default.connector().enable_credssp);
+
+    let nla = local_transport_builder(hvsocket)
+        .with_local_transport_enhanced_security(true)
+        .with_credssp(true)
+        .build()
+        .expect("valid");
+    assert!(!nla.connector().enable_standard_rdp_security);
+    assert!(nla.connector().enable_credssp);
+    assert!(nla.connector().enable_tls);
+}
+
+// oracle: contract with_local_transport_enhanced_security - build rejects the option with a transport it cannot
+// apply to
+// oracle: mutant the option accepted and ignored over TCP
+#[cfg(windows)]
+#[test]
+fn local_transport_enhanced_security_is_rejected_over_tcp() {
+    let error = complete_builder()
+        .with_local_transport_enhanced_security(true)
+        .build()
+        .expect_err("TCP always negotiates enhanced security");
+    assert!(
+        format!("{error:#}").contains("named pipe or Hyper-V socket"),
+        "{error:#}"
+    );
 }
 
 // oracle: regression explicit credentials override username and password inputs regardless of setter order.

@@ -2827,7 +2827,12 @@ bitflags! {
 bitflags! {
     /// Specified in [2.2.13] SMB2 CREATE Request
     ///
+    /// Undefined bits are kept so a decoded value round-trips, which makes `all()` every bit rather than the
+    /// three sharing modes. A request must not send it: [2.1.5.1] Server Requests an Open of a File fails an open
+    /// with `STATUS_INVALID_PARAMETER` when ShareAccess has any other bit.
+    ///
     /// [2.2.13]: https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/e8fb45c1-a03d-44ca-b7ae-47385cfd7997
+    /// [2.1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/8ada5fbe-db4e-49fd-aef6-20d54b748e40
     #[derive(Debug, PartialEq, Clone)]
     pub struct SharedAccess: u32 {
         const FILE_SHARE_READ = 0x00000001;

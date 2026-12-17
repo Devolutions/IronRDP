@@ -1,8 +1,6 @@
 use super::*;
 
-/// Bounds each write allocation and the largest file offset accepted from the server.
-pub(super) const MAX_WRITE_LENGTH: usize = 1_024 * 1_024;
-const MAX_FILE_LENGTH: u64 = 1_024 * 1_024 * 1_024;
+use crate::download_policy::{admit_create, check_write};
 
 pub(super) fn handle(backend: &mut NixRdpdrBackend, request: ServerDriveIoRequest) -> PduResult<Vec<SvcMessage>> {
     let response = match request {
@@ -13,18 +11,7 @@ pub(super) fn handle(backend: &mut NixRdpdrBackend, request: ServerDriveIoReques
                 request.device_io_request.device_id,
                 request.device_io_request.file_id,
             )
-            .and_then(|_| {
-                if MAX_WRITE_LENGTH < request.write_data.len()
-                    || request
-                        .offset
-                        .checked_add(u64::try_from(request.write_data.len()).unwrap_or(u64::MAX))
-                        .is_none_or(|end| MAX_FILE_LENGTH < end)
-                {
-                    Err(NtStatus::INVALID_PARAMETER)
-                } else {
-                    Ok(())
-                }
-            });
+            .and_then(|_| check_write(request.write_data.len(), request.offset));
             return match status {
                 Ok(()) => write_device(backend, request),
                 Err(status) => Ok(vec![SvcMessage::from(write_response(
@@ -160,27 +147,15 @@ fn is_dos_device_name(name: &str) -> bool {
 fn create(backend: &mut NixRdpdrBackend, request: DeviceCreateRequest) -> PduResult<Vec<SvcMessage>> {
     let file_id = backend.next_file_id();
     let opened = (|| {
-        let path = flat_path(&request.path)?;
-        let allowed_access = DesiredAccess::GENERIC_WRITE
-            | DesiredAccess::FILE_WRITE_DATA_OR_FILE_ADD_FILE
-            | DesiredAccess::FILE_APPEND_DATA_OR_FILE_ADD_SUBDIRECTORY
-            | DesiredAccess::FILE_WRITE_ATTRIBUTES
-            | DesiredAccess::FILE_WRITE_EA
-            | DesiredAccess::FILE_READ_ATTRIBUTES
-            | DesiredAccess::READ_CONTROL
-            | DesiredAccess::DELETE
-            | DesiredAccess::SYNCHRONIZE;
-        if request.create_disposition != CreateDisposition::FILE_CREATE
-            || request.desired_access.bits() & !allowed_access.bits() != 0
-            || !request
-                .desired_access
-                .intersects(DesiredAccess::GENERIC_WRITE | DesiredAccess::FILE_WRITE_DATA_OR_FILE_ADD_FILE)
-            || request
-                .create_options
-                .intersects(CreateOptions::FILE_DIRECTORY_FILE | CreateOptions::FILE_DELETE_ON_CLOSE)
+        if backend
+            .download_devices
+            .as_ref()
+            .is_some_and(|devices| !devices.contains(&request.device_io_request.device_id))
         {
-            return Err(NtStatus::ACCESS_DENIED);
+            return Err(NtStatus::INVALID_PARAMETER);
         }
+        let path = flat_path(&request.path)?;
+        admit_create(&request)?;
         if backend.max_open_files <= backend.open_files.len() {
             return Err(NtStatus::INSUFFICIENT_RESOURCES);
         }
