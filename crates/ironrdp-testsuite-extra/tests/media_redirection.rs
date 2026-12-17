@@ -2097,6 +2097,42 @@ fn a_renderer_initialized_again_reports_nothing_until_its_streams_report() {
     assert!(initializing.is_empty(), "{initializing:?}");
 }
 
+// oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (RPC_R_INITIALIZE detaches the previous local renderer from its callbacks at once, so nothing it reported before reaches the server after it)
+// oracle: mutant reports waiting for a batch kept when their renderer initializes again
+#[test]
+fn reports_waiting_for_a_batch_are_dropped_when_their_renderer_initializes_again() {
+    let (mut channel, _player) = ironrdp_client::__test_mmr_channels(Arc::new(H264Backend))();
+    channel.start(1).unwrap();
+    let [sink_init, source_init, acquire] = acquire_writes();
+    // The client's answer to SINK_INIT stands for another message holding the iteration's batch.
+    let answer = channel.process(1, &sink_init).unwrap();
+    let [initialize, stream_initialized] = initialize_writes();
+    for write in [source_init, acquire, initialize.clone(), stream_initialized] {
+        channel.process(1, &write).unwrap();
+    }
+    for write in [
+        renderer_write(RpcProc::R_SETPLAYBACKRATE, RpcValue::Double(1.0)),
+        renderer_write(RpcProc::R_STARTPLAYINGFROM, RpcValue::Integer64(0)),
+    ] {
+        channel.process(1, &write).unwrap();
+    }
+    let busy = ironrdp_dvc::encode_dvc_messages(1, answer, ironrdp_svc::ChannelFlags::empty()).unwrap();
+    let mut batch = Some(ironrdp_dvc::DvcMessageBatch::try_new(1, busy).unwrap());
+    let now = Instant::now();
+    // The playing renderer's position waits behind the other batch.
+    assert_eq!(
+        ironrdp_client::__test_mmr_present(&mut *channel, now, &mut batch),
+        Some(false)
+    );
+
+    channel.process(1, &initialize).unwrap();
+    let mut free = None;
+    let installed = ironrdp_client::__test_mmr_present(&mut *channel, now, &mut free);
+
+    assert_eq!(installed, Some(false));
+    assert!(free.is_none());
+}
+
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Playback (on a failure, the client reports an error)
 #[test]
 fn a_failed_read_is_reported_as_a_playback_error() {

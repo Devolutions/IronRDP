@@ -107,6 +107,23 @@ pub enum ClientRequest {
     WebRtc { object_id: u32, control: WebRtcControl },
 }
 
+impl ClientRequest {
+    /// The renderer the request is about, if any.
+    pub fn renderer(&self) -> Option<RendererId> {
+        match self {
+            Self::ReadUntil { renderer, .. }
+            | Self::TimeUpdate { renderer, .. }
+            | Self::BufferingState { renderer, .. }
+            | Self::Ended { renderer }
+            | Self::Error { renderer, .. }
+            | Self::NaturalSize { renderer, .. }
+            | Self::Seeked { renderer }
+            | Self::Statistics { renderer, .. } => Some(*renderer),
+            Self::WebRtc { .. } => None,
+        }
+    }
+}
+
 /// Requests a handler queues while it handles a channel callback.
 #[derive(Debug, Default)]
 pub struct Outbox {

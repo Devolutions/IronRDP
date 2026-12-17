@@ -177,6 +177,20 @@ pub fn __test_mmr_channels(
     media_redirection::__test_mmr_channels(backend)
 }
 
+/// Runs the session loop's media step for one multimedia redirection channel on a 10 by 10 desktop: shows what is due
+/// at `now` and moves the requests that wait into `dvc_batch` when it holds no messages.
+///
+/// Returns whether `dvc_batch` now holds them, or `None` when `channel` is not a multimedia redirection channel.
+#[cfg(all(feature = "__test", feature = "mmr"))]
+#[doc(hidden)]
+pub fn __test_mmr_present(
+    channel: &mut dyn ironrdp_dvc::DvcProcessor,
+    now: std::time::Instant,
+    dvc_batch: &mut Option<ironrdp_dvc::DvcMessageBatch>,
+) -> Option<bool> {
+    media_redirection::__test_mmr_present(channel, now, dvc_batch)
+}
+
 #[cfg(feature = "__test")]
 #[doc(hidden)]
 pub fn __test_reconnect_through_broker(config: &mut config::Config) -> bool {

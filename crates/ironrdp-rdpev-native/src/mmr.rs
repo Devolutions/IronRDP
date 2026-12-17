@@ -115,6 +115,7 @@ impl MmrHandlers {
             mappings: BTreeMap::new(),
             unscoped_mappings: BTreeMap::new(),
             codecs: Arc::clone(&self.codecs),
+            replaced: BTreeSet::new(),
         }));
         (
             MmrMediaHandler {
@@ -179,6 +180,14 @@ impl MmrPlayer {
     pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
         lock(&self.state).engine.next_deadline(now)
     }
+
+    /// Returns the renderers the server initialized again or the processor released since the last call.
+    ///
+    /// Windows App detaches such a renderer's previous local renderer from its callbacks at once, so the requests that
+    /// earlier polls returned for it and that have not been sent yet must be dropped.
+    pub fn take_replaced(&self) -> BTreeSet<RendererId> {
+        core::mem::take(&mut lock(&self.state).replaced)
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -203,6 +212,8 @@ struct State {
     unscoped_mappings: BTreeMap<i32, i64>,
     /// The audio and video codecs the engine plays, shared by the handlers of every opening of the channel.
     codecs: Arc<Mutex<Option<Codecs>>>,
+    /// The renderers initialized again or released since [`MmrPlayer::take_replaced`] last ran.
+    replaced: BTreeSet<RendererId>,
 }
 
 impl State {
@@ -585,6 +596,7 @@ impl MmrHandler for MmrMediaHandler {
 
     fn renderer_released(&mut self, renderer: RendererId) {
         let mut state = lock(&self.state);
+        state.replaced.insert(renderer);
         state.engine.close(renderer);
         state.acquired.remove(&renderer);
         state.renderers.remove(&renderer);
@@ -600,6 +612,7 @@ impl MmrHandler for MmrMediaHandler {
         let mut state = lock(&self.state);
         // Windows App detaches the previous local renderer from its callbacks and replaces it with a new one at once, so
         // nothing of what played reaches the server until the new one reports.
+        state.replaced.insert(renderer);
         state.engine.close(renderer);
         state.engine.open(renderer);
         state.renderers.insert(renderer, RendererState::default());

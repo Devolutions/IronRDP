@@ -146,17 +146,18 @@ mod tsmf {
 mod mmr {
     use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Instant;
 
     use ironrdp_core::impl_as_any;
-    use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DvcMessage, DvcProcessor};
-    use ironrdp_mmr::client::MmrClient;
+    use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DvcMessage, DvcMessageBatch, DvcProcessor};
+    use ironrdp_mmr::client::{ClientRequest, MmrClient};
     use ironrdp_pdu::PduResult;
-    use ironrdp_rdpev::PendingMessages;
+    use ironrdp_pdu::geometry::ExclusiveRectangle;
     #[cfg(feature = "sound")]
     use ironrdp_rdpev_native::NativeAudioOutput;
     use ironrdp_rdpev_native::engine::{AudioOutputFactory, DecoderBackend, MediaEngine};
     use ironrdp_rdpev_native::mmr::{MmrHandlers, MmrPlayer};
-    use tracing::debug;
+    use tracing::{debug, warn};
 
     /// The IDs of the open multimedia redirection channels, which their processors keep.
     pub(super) type OpenChannels = Arc<Mutex<BTreeSet<u32>>>;
@@ -169,7 +170,9 @@ mod mmr {
         pub(super) client: MmrClient,
         pub(super) player: MmrPlayer,
         /// Requests the player made, waiting for a dynamic channel batch of their own.
-        pub(super) outgoing: PendingMessages,
+        ///
+        /// They are encoded only when they leave, so that those for a renderer replaced in the meantime can be dropped.
+        pub(super) waiting: Vec<ClientRequest>,
         /// The open channels, this one included while it is open.
         pub(super) open: OpenChannels,
     }
@@ -186,7 +189,7 @@ mod mmr {
         }
 
         fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
-            self.outgoing = PendingMessages::default();
+            self.waiting.clear();
             let messages = self.client.start(channel_id)?;
             self.open
                 .lock()
@@ -196,7 +199,15 @@ mod mmr {
         }
 
         fn process(&mut self, channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
-            self.client.process(channel_id, payload)
+            let messages = self.client.process(channel_id, payload);
+            // Windows App detaches a renderer initialized again or released from its callbacks at once, so what its
+            // previous local renderer reported and the session loop has not sent yet never reaches the server.
+            let replaced = self.player.take_replaced();
+            if !replaced.is_empty() {
+                self.waiting
+                    .retain(|request| request.renderer().is_none_or(|renderer| !replaced.contains(&renderer)));
+            }
+            messages
         }
 
         fn close(&mut self, channel_id: u32) {
@@ -204,8 +215,9 @@ mod mmr {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .remove(&channel_id);
-            self.outgoing = PendingMessages::default();
+            self.waiting.clear();
             self.client.close(channel_id);
+            self.player.take_replaced();
         }
     }
 
@@ -245,10 +257,48 @@ mod mmr {
             MmrChannel {
                 client: MmrClient::new(Box::new(handler)),
                 player,
-                outgoing: PendingMessages::default(),
+                waiting: Vec::new(),
                 open: Arc::clone(&open),
             }
         }
+    }
+
+    /// Shows the channel's pictures due at `now` and returns them, and sends the requests that wait when `dvc_batch`
+    /// holds no messages; returns whether `dvc_batch` now holds them.
+    pub(super) fn present(
+        channel: &mut MmrChannel,
+        now: Instant,
+        desktop_width: u16,
+        desktop_height: u16,
+        dvc_batch: &mut Option<DvcMessageBatch>,
+    ) -> (Vec<(ExclusiveRectangle, Vec<u8>)>, bool) {
+        let poll = channel.player.poll(now, desktop_width, desktop_height);
+        let Some(channel_id) = channel.client.channel_id() else {
+            channel.waiting.clear();
+            return (poll.updates, false);
+        };
+        channel.waiting.extend(poll.requests);
+        if channel.waiting.is_empty() || dvc_batch.as_ref().is_some_and(|batch| !batch.messages().is_empty()) {
+            return (poll.updates, false);
+        }
+        let installed = match channel.client.send(core::mem::take(&mut channel.waiting)) {
+            Ok(messages) if messages.is_empty() => false,
+            Ok(messages) => match DvcMessageBatch::try_new(channel_id, messages) {
+                Ok(batch) => {
+                    *dvc_batch = Some(batch);
+                    true
+                }
+                Err(error) => {
+                    warn!(%error, "Unable to queue multimedia redirection requests");
+                    false
+                }
+            },
+            Err(error) => {
+                warn!(%error, "Failed to encode multimedia redirection requests");
+                false
+            }
+        };
+        (poll.updates, installed)
     }
 }
 
@@ -262,6 +312,16 @@ pub(crate) fn __test_mmr_channels(
         let player = channel.player.clone();
         (Box::new(channel), player)
     }
+}
+
+#[cfg(all(feature = "__test", feature = "mmr"))]
+pub(crate) fn __test_mmr_present(
+    channel: &mut dyn ironrdp_dvc::DvcProcessor,
+    now: Instant,
+    dvc_batch: &mut Option<DvcMessageBatch>,
+) -> Option<bool> {
+    let channel = channel.as_any_mut().downcast_mut::<mmr::MmrChannel>()?;
+    Some(mmr::present(channel, now, 10, 10, dvc_batch).1)
 }
 
 /// Registers the TSMF video redirection channel; `sound` tells whether the session plays the remote computer's sound.
@@ -367,7 +427,7 @@ pub(crate) fn deadline(media: &mut MediaRedirection, active_stage: &ActiveStage)
             continue;
         };
         let channel = channel.processor();
-        let retry = (!channel.outgoing.is_empty()).then(|| now + RETRY_INTERVAL);
+        let retry = (!channel.waiting.is_empty()).then(|| now + RETRY_INTERVAL);
         next = next
             .into_iter()
             .chain(retry)
@@ -414,20 +474,10 @@ pub(crate) fn present(
         else {
             continue;
         };
-        let channel = channel.processor_mut();
-        let poll = channel.player.poll(now, image.width(), image.height());
-        updates.extend(poll.updates);
-        if let Some(channel_id) = channel.client.channel_id()
-            && !poll.requests.is_empty()
-        {
-            match channel.client.send(poll.requests) {
-                Ok(messages) => channel
-                    .outgoing
-                    .push(ironrdp_rdpev::ChannelMessages { channel_id, messages }),
-                Err(error) => tracing::warn!(%error, "Failed to encode multimedia redirection requests"),
-            }
-        }
-        installed |= channel.outgoing.install(dvc_batch);
+        let (channel_updates, channel_installed) =
+            mmr::present(channel.processor_mut(), now, image.width(), image.height(), dvc_batch);
+        updates.extend(channel_updates);
+        installed |= channel_installed;
     }
 
     if updates.is_empty() {
