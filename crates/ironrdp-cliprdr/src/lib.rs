@@ -1677,7 +1677,7 @@ impl<R: Role> Cliprdr<R> {
                 if file.name.is_empty() {
                     warn!(name = %file.name, "Skipping file with empty name");
                     false
-                } else if file.checked_wire_name().is_none() {
+                } else if !file.has_valid_wire_name() {
                     warn!(name = ?file.name, path = ?file.relative_path, "Skipping file with an embedded null or oversized wire name");
                     false
                 } else if file_clip_no_file_paths && wire_is_absolute {

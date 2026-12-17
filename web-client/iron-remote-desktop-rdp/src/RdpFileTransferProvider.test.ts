@@ -1750,13 +1750,9 @@ describe('download flow edge cases', () => {
     });
 });
 
-it('keeps file handles aligned when an invalid upload entry precedes a valid file', async () => {
+it('serves the offered file after a clipboard lock', async () => {
     const { provider, session } = setupProvider();
-    const { completion } = provider.uploadFiles([
-        new File(['wrong'], 'bad\0name'),
-        new File(['large'], '\u{1f600}'.repeat(130)),
-        new File(['right'], 'good.txt'),
-    ]);
+    const { completion } = provider.uploadFiles([new File(['right'], 'good.txt')]);
     expect(session.invokeExtension).toHaveBeenCalledWith({
         ident: 'initiate_file_copy',
         value: [expect.objectContaining({ name: 'good.txt' })],
@@ -1771,3 +1767,14 @@ it('keeps file handles aligned when an invalid upload entry precedes a valid fil
         value: { stream_id: 1, is_error: false, data: new Uint8Array([114, 105, 103, 104, 116]) },
     });
 });
+
+it.each(['bad\0name', '\u{1f600}'.repeat(130), 'C:notes.txt', '/file', '\\\\server\\file'])(
+    'rejects the entire offer before an invalid entry can shift file indices (%s)',
+    (name) => {
+        const { provider, session } = setupProvider();
+        expect(() => provider.uploadFiles([new File(['wrong'], name), new File(['right'], 'good.txt')])).toThrow(
+            'Invalid clipboard file at index 0',
+        );
+        expect(session.invokeExtension).not.toHaveBeenCalled();
+    },
+);

@@ -554,25 +554,30 @@ fn file_descriptor_rejects_embedded_nulls() {
     assert!(ironrdp_core::encode_vec(&file).is_err());
 }
 
-// oracle: mutant read past the first null or drop the last complete unit of an unterminated field
-#[rstest::rstest]
-#[case::unterminated(260)]
-#[case::embedded_null(1)]
-fn clipboard_names_stop_at_the_first_null_or_field_end(#[case] units: usize) {
-    use ironrdp_cliprdr::pdu::{ClientTemporaryDirectory, FileDescriptor};
+// oracle: mutant drops the last complete unit of an unterminated field
+#[test]
+fn clipboard_names_keep_all_unterminated_units() {
+    assert_clipboard_names(&[b'A', 0].repeat(260), &"A".repeat(260));
+}
 
+// oracle: mutant reads past the first null
+#[test]
+fn clipboard_names_stop_at_the_first_null() {
     let mut name = [b'A', 0].repeat(260);
-    if let Some(byte) = name.get_mut(units * 2) {
-        *byte = 0;
-    }
+    name[2] = 0;
+    assert_clipboard_names(&name, "A");
+}
+
+fn assert_clipboard_names(name: &[u8], expected: &str) {
+    use ironrdp_cliprdr::pdu::{ClientTemporaryDirectory, FileDescriptor};
     let mut descriptor = vec![0; 72];
-    descriptor.extend_from_slice(&name);
+    descriptor.extend_from_slice(name);
     let file = ironrdp_core::decode::<FileDescriptor>(&descriptor).unwrap();
-    assert_eq!(file.name, "A".repeat(units));
+    assert_eq!(file.name, expected);
 
     let mut directory = vec![0; 2];
     directory.extend_from_slice(&520u32.to_le_bytes());
-    directory.extend_from_slice(&name);
+    directory.extend_from_slice(name);
     let dir = ironrdp_core::decode::<ClientTemporaryDirectory<'_>>(&directory).unwrap();
-    assert_eq!(dir.temporary_directory_path().unwrap(), "A".repeat(units));
+    assert_eq!(dir.temporary_directory_path().unwrap(), expected);
 }

@@ -1,5 +1,5 @@
 import { Extension } from '../../../crates/ironrdp-web/pkg/ironrdp_web';
-import type { FileInfo, FileContentsRequest, FileContentsResponse } from './FileTransfer';
+import { validateFileOffer, type FileInfo, type FileContentsRequest, type FileContentsResponse } from './FileTransfer';
 import { FileContentsFlags } from './FileContentsFlags';
 import {
     filesAvailableCallback,
@@ -715,6 +715,9 @@ export class RdpFileTransferProvider {
      * ```
      */
     uploadFiles(files: File[] | DroppedFile[]): UploadHandle {
+        const dropped = RdpFileTransferProvider.normalizeToDroppedFiles(files);
+        validateFileOffer(dropped);
+
         // A new paste supersedes the previous offer (MS-RDPECLIP §3.1.1.1), so tear down any
         // existing batch instead of throwing.
         if (this.uploadState !== undefined) {
@@ -723,14 +726,6 @@ export class RdpFileTransferProvider {
 
         // New upload supersedes any retained files from a previous batch
         this.retainedFiles = undefined;
-
-        // Normalize: accept both plain File[] (backward compat) and DroppedFile[]
-        // Filter before building either metadata or handles, so wire indices also identify
-        // the right files on re-paste. The 260-WCHAR slot includes the terminating NUL.
-        const dropped = RdpFileTransferProvider.normalizeToDroppedFiles(files).filter(({ name, path }) => {
-            const wireName = path !== undefined && path.length > 0 ? path + '\\' + name : name;
-            return name.length > 0 && wireName.length < 260 && !wireName.includes('\0');
-        });
 
         // Generate unique transfer IDs for each entry in the batch
         const transferIds = new Map<number, number>();

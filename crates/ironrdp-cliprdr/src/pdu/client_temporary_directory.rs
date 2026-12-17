@@ -29,17 +29,18 @@ impl IntoOwned for ClientTemporaryDirectory<'_> {
 }
 
 impl ClientTemporaryDirectory<'_> {
-    const PATH_BUFFER_SIZE: usize = FixedString::<260>::WIRE_SIZE;
+    const PATH_BUFFER_SIZE: usize = FixedString::<260>::WIRE_SIZE; // wszTempDir
 
     const NAME: &'static str = "CLIPRDR_TEMP_DIRECTORY";
     const INNER_SIZE: usize = Self::PATH_BUFFER_SIZE;
 
     /// Creates new `ClientTemporaryDirectory` and encodes given path to UTF-16 representation.
     pub fn new(path: &str) -> EncodeResult<Self> {
-        if path.contains('\0') {
+        let units: Vec<_> = path.encode_utf16().take(260).collect();
+        if units.contains(&0) {
             return Err(invalid_field_err!("wszTempDir", "embedded null in temporary directory"));
         }
-        let path = FixedString::<260>::new(path)
+        let path = FixedString::<260>::from_wire_units(units)
             .map_err(|_| invalid_field_err!("wszTempDir", "temporary directory is too long"))?;
         let buffer = ironrdp_core::encode_vec(&path)?;
 
