@@ -737,6 +737,36 @@ ClearTextPassword:s:test-pass
 
 const DRIVE_TEST_RDP: &str = "full address:s:rdp.example.com\nusername:s:test-user\nClearTextPassword:s:test-pass\n";
 
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[test]
+fn rpc_viewer_accepts_download_only_directory() {
+    let directory = std::env::current_dir().expect("current directory exists");
+    let input = directory.to_str().expect("current directory is UTF-8");
+
+    // oracle: mutant RPC viewer cannot select the download-only client directory.
+    let config = ViewerConfig::parse_from(["ironrdp-viewer", "--rpc", "--rdpdr-download-dir", input])
+        .expect("parse RPC download directory");
+    assert_eq!(config.rdpdr_download_dir(), Some(directory.as_path()));
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[test]
+fn download_only_directory_requires_rpc_viewer() {
+    let directory = std::env::current_dir().expect("current directory exists");
+    let input = directory.to_str().expect("current directory is UTF-8");
+
+    // oracle: mutant silently ignoring a download directory outside the supported RPC host.
+    assert!(ViewerConfig::parse_from(["ironrdp-viewer", "--rdpdr-download-dir", input]).is_err());
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[test]
+fn rpc_viewer_does_not_redirect_downloads_without_opt_in() {
+    // oracle: mutant exposing a client directory without explicit selection.
+    let config = ViewerConfig::parse_from(["ironrdp-viewer", "--rpc"]).expect("parse RPC viewer");
+    assert_eq!(config.rdpdr_download_dir(), None);
+}
+
 #[test]
 fn rdp_file_selects_drives_to_redirect() {
     let config = parse_config_from_rdp(
