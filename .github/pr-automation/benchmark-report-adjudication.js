@@ -58,6 +58,10 @@ function uniqueIndex(items, key, description) {
   return index;
 }
 
+function issueIds(judgment) {
+  return [judgment.issueId, ...(judgment.additionalIssueIds ?? [])];
+}
+
 function buildJudgments(cases, evaluations, inventory, adjudication) {
   const caseIds = new Set(cases.map(({ id }) => id));
   if (inventory != null && (inventory.version === undefined || !Array.isArray(inventory.defects))) {
@@ -79,9 +83,13 @@ function buildJudgments(cases, evaluations, inventory, adjudication) {
         judgment.source == null) {
       throw new Error("adjudication has an unknown finding, verdict, or missing rationale or source");
     }
+    if (judgment.additionalIssueIds !== undefined &&
+        (judgment.verdict !== "bug" || !Array.isArray(judgment.additionalIssueIds) ||
+          new Set(issueIds(judgment)).size !== issueIds(judgment).length)) {
+      throw new Error("additional defects require distinct confirmed issues");
+    }
     if ((judgment.verdict === "bug" || (judgment.verdict === "unresolved" && judgment.issueId)) &&
-        defects.get(judgment.issueId)?.caseId !==
-        packetCases.get(judgment.id)) {
+        issueIds(judgment).some((id) => defects.get(id)?.caseId !== packetCases.get(judgment.id))) {
       throw new Error("adjudicated issue must belong to the same case's current inventory");
     }
   }
@@ -110,14 +118,16 @@ function deduplicateClaims(items) {
   let duplicates = 0;
   const result = { bug: [], suggestion: [], unsupported: [], unresolved: [] };
   for (const { blind, judgment } of items) {
-    const group = judgment.issueId ?? judgment.groupId ?? blind.id;
-    const key = `${judgment.verdict}:${group}`;
-    if (seen.has(key)) {
-      duplicates += 1;
-      continue;
+    const groups = judgment.verdict === "bug"
+      ? issueIds(judgment) : [judgment.issueId ?? judgment.groupId ?? blind.id];
+    for (const group of groups) {
+      const key = judgment.verdict + ":" + group;
+      if (seen.has(key)) duplicates += 1;
+      else {
+        seen.add(key);
+        result[judgment.verdict].push(group);
+      }
     }
-    seen.add(key);
-    result[judgment.verdict].push(group);
   }
   return {
     bugIds: result.bug,
@@ -139,7 +149,7 @@ function scoreVerification(evaluation, candidates, findings, finalValidated, def
   const explicit = new Map((dispositions ?? []).map((entry) =>
     [key(entry.reviewer, entry.finding_id), entry.disposition]));
   const found = new Set(findings.filter(({ judgment }) => judgment.verdict === "bug")
-    .map(({ judgment }) => judgment.issueId));
+    .flatMap(({ judgment }) => issueIds(judgment)));
   const severeCandidates = new Set();
   const score = {
     candidateCount: candidates.length,
@@ -157,7 +167,7 @@ function scoreVerification(evaluation, candidates, findings, finalValidated, def
   };
 
   for (const { reviewer, finding, judgment } of candidates) {
-    const findingKey = key(reviewer, finding.finding_id);
+    const findingKey = key(reviewer, finding.id);
     const isRetained = accepted.has(findingKey);
     const disposition = explicit.get(findingKey);
     if (Array.isArray(dispositions)) {
@@ -175,8 +185,8 @@ function scoreVerification(evaluation, candidates, findings, finalValidated, def
       score.validRejected += 1;
       if (judgment.verdict === "bug") score.validBugsRejected += 1;
     }
-    if (judgment.verdict === "bug" && isSevere(defects.get(judgment.issueId))) {
-      severeCandidates.add(judgment.issueId);
+    if (judgment.verdict === "bug") {
+      for (const id of issueIds(judgment)) if (isSevere(defects.get(id))) severeCandidates.add(id);
     }
   }
   for (const issueId of severeCandidates) {

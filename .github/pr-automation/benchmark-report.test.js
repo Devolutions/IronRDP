@@ -30,7 +30,7 @@ test("blinding hides origin and deduplicates identical claims across profiles an
   const packet = buildBlindPacket([
     { caseId: "a", profileId: "R0", status: "complete", final: { findings: [finding] } },
     { caseId: "a", profileId: "R4", status: "failed", aggregate: { reviewers: [
-      { reviewer: "protocol", status: "valid", findings: [{ ...finding, finding_id: "candidate", references: [] }] },
+      { reviewer: "protocol", status: "valid", findings: [{ ...finding, id: "candidate", references: [] }] },
     ] } },
   ]);
   assert.equal(packet.findings.length, 1);
@@ -40,7 +40,7 @@ test("blinding hides origin and deduplicates identical claims across profiles an
 test("a valid high-severity candidate rejected by the verifier is counted as a severe loss", () => {
   // oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
   const { buildBlindPacket } = require("./benchmark-report");
-  const candidates = [{ finding_id: "item", title: "Wrong order", rationale: "Order matters", path: "example.rs" }];
+  const candidates = [{ id: "item", title: "Wrong order", rationale: "Order matters", path: "example.rs" }];
   const evaluations = [{ caseId: "a", profileId: "R0", status: "complete", final: { findings: [] },
     aggregate: { reviewers: [{ reviewer: "skeptical", status: "valid", findings: candidates }] } }];
   const id = buildBlindPacket(evaluations).findings[0].id;
@@ -57,6 +57,39 @@ test("a valid high-severity candidate rejected by the verifier is counted as a s
   assert.equal(report.rosters[0].quality.verifier.severeLost, 1);
   assert.equal(report.rosters[0].quality.precision, null);
   assert.equal(report.rosters[0].quality.operationalRecall, 0);
+});
+
+test("the verifier joins source references to specialist IDs within their reviewer", () => {
+  // oracle: reference .github/pr-automation/validate-final-review.js candidateIndexPrompt
+  const { buildBlindPacket } = require("./benchmark-report");
+  const finding = { id: "item", title: "Wrong order", rationale: "Order matters", path: "example.rs" };
+  const source = { reviewer: "skeptical", finding_id: "item" };
+  const evaluations = [{
+    caseId: "a", profileId: "R0", status: "complete",
+    aggregate: { reviewers: [
+      { reviewer: "skeptical", status: "valid", findings: [finding] },
+      { reviewer: "protocol", status: "valid", findings: [{ ...finding, title: "No evidence" }] },
+    ] },
+    candidateDispositions: [
+      { ...source, disposition: "refined" },
+      { reviewer: "protocol", finding_id: "item", disposition: "rejected" },
+    ],
+    final: { findings: [{ ...finding, sources: [source] }] },
+  }];
+  const judgments = buildBlindPacket(evaluations).findings.map(({ id, title }) => ({
+    id, rationale: "Checked order", source: "example.rs:1",
+    ...(title === finding.title ? { verdict: "bug", issueId: "known" } : { verdict: "unsupported" }),
+  }));
+  const report = buildBenchmarkReport({
+    manifest: loadProfiles(), cases: [{ id: "a" }], evaluations,
+    inventory: { version: 1, defects: [{ id: "known", caseId: "a", severity: "high" }] },
+    adjudication: { inventoryVersion: 1, judgments },
+  });
+  const { verifier } = report.rosters[0].cases[0].quality;
+  assert.equal(verifier.validBugsRejected, 0);
+  assert.equal(verifier.unsupportedAccepted, 0);
+  assert.equal(verifier.refined, 1);
+  assert.equal(verifier.dispositionComplete, true);
 });
 
 test("an unresolved apparent match stays out of definitive recall and show its lower bound", () => {
@@ -101,4 +134,45 @@ test("report displays transmitted settings and counts runtime retries and repair
   assert.equal(report.observedPolicy.missingOnWireSettings, 0);
   assert.equal(report.observedPolicy.modelEffortMismatches, 0);
   assert.match(renderBenchmarkReport(report), /Scheduled outer wait 0\.00 s\. Observed outer wait unavailable/);
+});
+
+// oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
+test("prior eligibility failures stay separate from primary model policy", () => {
+  const manifest = loadProfiles();
+  const report = buildBenchmarkReport({
+    manifest,
+    attempts: [{ phase: "preflight", outcome: "terminal", diagnostics: {
+      providerAttempts: [{ requestedModel: manifest.excludedModels.at(-1), status: 404 }],
+    } }],
+  });
+  assert.equal(report.observedPolicy.excludedModelAttempts, 1);
+  assert.equal(report.observedPolicy.excludedPreflights, 1);
+  assert.equal(report.accounting.byPhase.preflight.unknownCharges, 1);
+});
+
+// oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
+test("one compound report may cover two inventory defects with one candidate disposition", () => {
+  const { buildBlindPacket } = require("./benchmark-report");
+  const finding = { id: "both", title: "Nonzero fields", rationale: "Both constructors emit data" };
+  const source = { reviewer: "protocol", finding_id: "both" };
+  const evaluations = [{ caseId: "a", profileId: "R0", status: "complete",
+    aggregate: { reviewers: [{ reviewer: "protocol", status: "valid", findings: [finding] }] },
+    candidateDispositions: [{ ...source, disposition: "accepted" }],
+    final: { findings: [{ ...finding, sources: [source] }] } }];
+  const id = buildBlindPacket(evaluations).findings[0].id;
+  const report = buildBenchmarkReport({
+    manifest: loadProfiles(), cases: [{ id: "a" }], evaluations,
+    inventory: { version: 2, defects: [
+      { id: "handles", caseId: "a", severity: "medium" }, { id: "arrays", caseId: "a", severity: "high" },
+    ] },
+    adjudication: { inventoryVersion: 2, judgments: [
+      { id, verdict: "bug", issueId: "handles", additionalIssueIds: ["arrays"],
+        source: "example.rs:1", rationale: "Checked each output" },
+    ] },
+  });
+  const { quality } = report.rosters[0];
+  assert.equal(quality.operationalRecall, 1);
+  assert.equal(quality.confirmedDiscoveryBugs, 2);
+  assert.equal(quality.verifier.severeRetained, 1);
+  assert.equal(quality.verifier.dispositionCompleteReviews, 1);
 });

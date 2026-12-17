@@ -12,7 +12,11 @@ const { loadCorpus, QUOTAS, sha256, git } = require("./benchmark-corpus");
 function identity() {
   const plan = planProbes();
   const corpus = loadCorpus();
+  const action = ".github/actions/openai-agent/";
   const runtime = [...new Set([...trustedFiles(),
+    action + "package.json", action + "package-lock.json",
+    ...fs.readdirSync(path.join(source, action, "src")).filter((name) => name.endsWith(".js"))
+      .map((name) => action + "src/" + name),
     ...fs.readdirSync(__dirname).filter((file) =>
       /^(?:benchmark-.*|deterministic-analysis|review-pipeline|resolve-state)\.js$/.test(file) &&
       !file.endsWith(".test.js") && !file.startsWith("benchmark-corpus-")).map((name) => ".github/pr-automation/" + name),
@@ -252,4 +256,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { cli, schedule, verify, admitted };
+module.exports = { cli, identity, schedule, verify, admitted };

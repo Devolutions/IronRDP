@@ -272,6 +272,9 @@ function summarizePublicPrices(manifest, catalog) {
 function observedPolicy(ledger, manifest) {
   const entries = ledger.filter((entry) => entry.httpAttempt !== null);
   const profiles = new Map(manifest.profiles.map((profile) => [profile.id, profile]));
+  const excluded = entries.filter((entry) =>
+    manifest.excludedModels.includes(entry.requestedModel) ||
+    manifest.excludedModels.includes(entry.resolvedModel));
   const plannedPrimary = entries.filter((entry) => entry.phase === "primary" && entry.onWireSettings);
   return {
     observedHttpAttempts: entries.length,
@@ -281,9 +284,8 @@ function observedPolicy(ledger, manifest) {
       const expected = profiles.get(entry.profileId)?.roles[entry.stage];
       return expected?.model !== entry.requestedModel || expected?.reasoning_effort !== entry.reasoningEffort;
     }).length,
-    excludedModelAttempts: entries.filter((entry) =>
-      manifest.excludedModels.includes(entry.requestedModel) ||
-      manifest.excludedModels.includes(entry.resolvedModel)).length,
+    excludedModelAttempts: excluded.length,
+    excludedPreflights: excluded.filter((entry) => entry.phase === "preflight").length,
     priceCapMismatches: entries.filter((entry) => entry.priceCap !== null &&
       Object.entries(manifest.priceCap).some(([key, value]) => entry.priceCap[key] !== value)).length,
   };

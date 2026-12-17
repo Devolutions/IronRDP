@@ -211,3 +211,15 @@ test("a later route outage blocks fresh calls without hiding a validated stage o
   assert.equal((await stage(offline, unexpected)).value.risk, "high");
   assert.equal((await stage({ ...offline, caseId: "pr-2" }, unexpected)).outcome, "blocked");
 });
+
+// oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
+test("the frozen input hashes cover the executed action and its dependency lock", () => {
+  const { identity } = require("./benchmark-review");
+  const { createHash } = require("node:crypto");
+  const { inputs } = identity();
+  for (const name of ["src/agent.js", "src/provider.js", "package-lock.json"]) {
+    const file = ".github/actions/openai-agent/" + name;
+    const bytes = fs.readFileSync(path.resolve(__dirname, "../..", file));
+    assert.equal(inputs[file], createHash("sha256").update(bytes).digest("hex"));
+  }
+});

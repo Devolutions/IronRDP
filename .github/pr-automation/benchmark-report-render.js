@@ -58,7 +58,7 @@ function renderBenchmarkReport(report) {
     `Recorded HTTP attempts with missing request settings ${report.observedPolicy.missingOnWireSettings}. ` +
       `Primary model or effort mismatches ${report.observedPolicy.modelEffortMismatches}. ` +
       `Price cap mismatches ${report.observedPolicy.priceCapMismatches}. ` +
-      `Excluded model requests ${report.observedPolicy.excludedModelAttempts}.`,
+      `Requests to models excluded from scoring ${report.observedPolicy.excludedModelAttempts}, including ${report.observedPolicy.excludedPreflights} earlier preflight attempts.`,
     "",
     `Distinct finding claims ${report.adjudication.distinctClaims}. ` +
       `Judged ${report.adjudication.judgedClaims}. Unresolved ${report.adjudication.unresolvedClaims}.`,
@@ -70,7 +70,7 @@ function renderBenchmarkReport(report) {
     "",
     ...report.knownExclusions.map((exclusion) => typeof exclusion === "string"
       ? `- \`${exclusion}\``
-      : `- \`${exclusion.model}\` received a user-reported HTTP ${exclusion.httpStatus}.`),
+      : `- \`${exclusion.model}\` HTTP ${exclusion.httpStatus}. ${exclusion.evidence?.replace(/\.$/, "") ?? "excluded"}.`),
   ];
   if (Array.isArray(report.unitPrices) && report.unitPrices.length > 0) {
     lines.push("", table(["Requested model", "Example ordinary endpoint", "Input USD/M", "Output USD/M",
