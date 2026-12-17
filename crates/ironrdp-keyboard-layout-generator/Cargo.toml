@@ -1,0 +1,21 @@
+[package]
+name = "ironrdp-keyboard-layout-generator"
+version = "0.0.0"
+description = "Generates the `ironrdp-keyboard-layout` tables from the keyboard layout DLLs of a Windows installation"
+publish = false
+edition.workspace = true
+
+[[bin]]
+name = "ironrdp-keyboard-layout-generator"
+doctest = false
+test = false
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Registry",
+] }
+
+[lints]
+workspace = true
