@@ -17,6 +17,9 @@ use alloc::vec::Vec;
 mod repr;
 
 #[cfg(feature = "alloc")]
+pub mod encoded;
+
+#[cfg(feature = "alloc")]
 pub mod fixed;
 
 #[cfg(feature = "alloc")]
