@@ -172,6 +172,13 @@ test("a late prediction cannot explain an earlier merge", async () => {
   const report = analyze([record], [earlier], [failure], "Linux", "default");
   assert.equal(report.missed, 0);
   assert.equal(report.selectionRate, null);
+
+  const otherHead = { ...merge, head: "e".repeat(40) };
+  const direct = { ...failure, revision: record.head };
+  const late = analyze([record], [{ ...otherHead, mergedAt: record.timestamp }], [direct], "Linux", "default");
+  assert.equal(late.missed, 0);
+  assert.equal(late.selectionRate, null);
+  assert.equal(analyze([record], [otherHead], [failure], "Linux", "default").missed, 0);
 });
 
 // oracle: mutant counting a Windows-only recommendation on Linux

@@ -50,7 +50,7 @@ function analyze(records, merges, results, platform, configuration) {
   for (const record of first.values()) {
     const { pr, head, run, attempt, recommendations } = record;
     const finished = Date.parse(record.timestamp) + record.durationMs;
-    const merge = merges.find(m => m.pr === pr && m.head === head);
+    const merge = merges.find(m => m.pr === pr);
     const mergedAt = merge && Date.parse(merge.mergedAt);
     const timely = !merge || finished < mergedAt;
     const checks = record.eligible.filter(c => c.platform === platform || c.platform === "Windows or Unix client"
@@ -68,15 +68,16 @@ function analyze(records, merges, results, platform, configuration) {
         r.configuration === configuration && r.catalogVersion === record.catalogVersion &&
         (!corpus || r.corpusVersion === record.corpusVersion));
       const direct = comparable.filter(r => r.revision === head);
-      const proxy = merge ? comparable.filter(r => r.revision === merge.revision && Date.parse(r.completedAt) > mergedAt) : [];
+      const proxy = merge?.head === head
+        ? comparable.filter(r => r.revision === merge.revision && Date.parse(r.completedAt) > mergedAt) : [];
       const matches = direct.length ? direct : proxy;
       const source = direct.length ? "head" : proxy.length ? "merge" : null;
-      const selected = timely ? recommendations?.some(pick => pick.id === id) ?? null : null;
+      const recommendation = recommendations?.find(pick => pick.id === id) ?? null;
+      const selected = timely && recommendations ? recommendation !== null : null;
       const outcome = outcomeOf(matches, corpus);
       rows.push({
-        pr, head, run, attempt, id, source, selected, outcome, results: matches,
+        pr, head, run, attempt, id, source, selected, recommendation, outcome, results: matches,
         model: record.model, promptVersion: record.promptVersion, catalogVersion: record.catalogVersion,
-        recommendation: recommendations?.find(pick => pick.id === id) ?? null,
       });
     }
   }
