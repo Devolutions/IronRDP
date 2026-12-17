@@ -1885,6 +1885,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "escargot"
+version = "0.5.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11c3aea32bc97b500c9ca6a72b768a26e558264303d101d3409cf6d57a9ed0cf"
+dependencies = [
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "event-listener"
 version = "5.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4316,6 +4327,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "escargot",
  "ironrdp",
  "ironrdp-agent",
  "ironrdp-assistance",

@@ -29,6 +29,7 @@ harness = true
 anyhow = "1.0"
 async-trait = "0.1"
 base64 = "0.22"
+escargot = "0.5"
 secrecy = "0.10"
 ironrdp = { path = "../ironrdp", features = ["server", "pdu", "connector", "session", "svc", "dvc", "echo", "displaycontrol", "rdpsnd", "acceptor", "cliprdr"] }
 ironrdp-cfg.path = "../ironrdp-cfg"

@@ -4,6 +4,8 @@
 //! suite, rather than inside the owning crates themselves, per
 //! the workspace convention of keeping unit tests for protocol codecs in `ironrdp-testsuite-extra`.
 
+mod ipc;
+
 use core::fmt::Debug;
 
 use ironrdp_core::{Decode, DecodeOwned, Encode, decode, decode_owned, encode_vec};
