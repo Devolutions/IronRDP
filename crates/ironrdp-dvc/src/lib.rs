@@ -106,7 +106,8 @@ pub trait DvcProcessor: AsAny + Send {
     /// Returns the maximum complete, reassembled message size accepted by this channel.
     ///
     /// This limit is checked before DVC fragments are retained for reassembly.
-    /// `None` applies [`DEFAULT_MAX_MESSAGE_SIZE`]; return a larger value to accept bigger messages.
+    /// `None` applies [`DrdynvcClient::with_max_message_size`] or [`DrdynvcServer::with_max_message_size`].
+    /// Without either, it applies [`DEFAULT_MAX_MESSAGE_SIZE`]; return a larger value to accept bigger messages.
     fn max_message_size(&self) -> Option<usize> {
         None
     }

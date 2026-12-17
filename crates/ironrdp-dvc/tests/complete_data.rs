@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use ironrdp_bulk as _;
 use ironrdp_core::encode_vec;
-use ironrdp_dvc::pdu::{CreateRequestPdu, DataFirstPdu, DataPdu, DrdynvcDataPdu, DrdynvcServerPdu};
+use ironrdp_dvc::pdu::{ClosePdu, CreateRequestPdu, DataFirstPdu, DataPdu, DrdynvcDataPdu, DrdynvcServerPdu};
 use ironrdp_dvc::{DEFAULT_MAX_MESSAGE_SIZE, DrdynvcClient, DvcClientProcessor, DvcMessage, DvcProcessor};
 use ironrdp_pdu::PduResult;
 use ironrdp_svc::SvcProcessor as _;
@@ -45,17 +45,26 @@ fn client() -> (DrdynvcClient, Arc<Mutex<Vec<Vec<u8>>>>) {
 }
 
 fn client_with_limit(limit: Option<usize>) -> (DrdynvcClient, Arc<Mutex<Vec<Vec<u8>>>>) {
+    open_on(DrdynvcClient::new(), limit)
+}
+
+/// Opens the recording channel, with processor limit `limit`, on `client`.
+fn open_on(client: DrdynvcClient, limit: Option<usize>) -> (DrdynvcClient, Arc<Mutex<Vec<Vec<u8>>>>) {
     let messages = Arc::new(Mutex::new(Vec::new()));
     let processor = RecordingProcessor {
         limit,
         messages: Arc::clone(&messages),
     };
-    let mut client = DrdynvcClient::new().with_dynamic_channel(processor);
+    let mut client = client.with_dynamic_channel(processor);
+    create_channel(&mut client);
+    (client, messages)
+}
+
+fn create_channel(client: &mut DrdynvcClient) {
     let create = DrdynvcServerPdu::Create(CreateRequestPdu::new(CHANNEL_ID, CHANNEL_NAME.to_owned()));
     client
         .process(&encode_vec(&create).expect("encode create request"))
         .expect("create dynamic channel");
-    (client, messages)
 }
 
 fn send(client: &mut DrdynvcClient, pdu: DrdynvcDataPdu) -> PduResult<usize> {
@@ -232,6 +241,44 @@ fn default_limit_rejects_declared_total_one_byte_over() {
 #[test]
 fn processor_limit_raises_the_default() {
     let (mut client, _) = client_with_limit(Some(DEFAULT_MAX_MESSAGE_SIZE + 1));
+
+    assert!(send(&mut client, declared(DEFAULT_MAX_MESSAGE_SIZE + 1)).is_ok());
+}
+
+// oracle: mutant ignoring the client-wide limit for a channel whose processor sets none.
+#[test]
+fn client_limit_raises_the_default() {
+    let (mut client, _) = open_on(
+        DrdynvcClient::new().with_max_message_size(DEFAULT_MAX_MESSAGE_SIZE + 1),
+        None,
+    );
+
+    assert!(send(&mut client, declared(DEFAULT_MAX_MESSAGE_SIZE + 1)).is_ok());
+}
+
+// oracle: mutant preferring the client-wide limit over the processor's own.
+#[test]
+fn processor_limit_overrides_the_client_limit() {
+    let (mut client, _) = open_on(
+        DrdynvcClient::new().with_max_message_size(DEFAULT_MAX_MESSAGE_SIZE),
+        Some(MAX_MESSAGE_SIZE),
+    );
+
+    assert!(send(&mut client, declared(MAX_MESSAGE_SIZE + 1)).is_err());
+}
+
+// oracle: mutant resetting a channel kept for reopening to the default limit instead of the client-wide one.
+#[test]
+fn reopened_channel_keeps_the_client_limit() {
+    let (mut client, _) = open_on(
+        DrdynvcClient::new().with_max_message_size(DEFAULT_MAX_MESSAGE_SIZE + 1),
+        None,
+    );
+    let close = DrdynvcServerPdu::Close(ClosePdu::new(CHANNEL_ID));
+    client
+        .process(&encode_vec(&close).expect("encode close request"))
+        .expect("close dynamic channel");
+    create_channel(&mut client);
 
     assert!(send(&mut client, declared(DEFAULT_MAX_MESSAGE_SIZE + 1)).is_ok());
 }

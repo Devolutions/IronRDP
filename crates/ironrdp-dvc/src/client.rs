@@ -108,8 +108,9 @@ impl Drop for DynamicVirtualChannel {
 }
 
 impl DynamicVirtualChannel {
-    fn from_boxed(processor: Box<dyn DvcClientProcessor + Send>) -> Self {
-        let max_message_size = processor.max_message_size();
+    /// `max_message_size` applies only when the processor sets no limit of its own.
+    fn from_boxed(processor: Box<dyn DvcClientProcessor + Send>, max_message_size: Option<usize>) -> Self {
+        let max_message_size = processor.max_message_size().or(max_message_size);
         Self {
             channel_processor: processor,
             complete_data: CompleteData::new(max_message_size),
@@ -207,6 +208,18 @@ impl DrdynvcClient {
     #[must_use]
     pub fn with_max_transport_message_size(mut self, max_message_size: usize) -> Self {
         self.max_transport_message_size = Some(max_message_size);
+        self
+    }
+
+    /// Bounds the messages of each dynamic channel whose processor sets no limit of its own.
+    ///
+    /// Without this, [`DEFAULT_MAX_MESSAGE_SIZE`](crate::DEFAULT_MAX_MESSAGE_SIZE) applies.
+    /// Pass a larger value to accept bigger messages, including on channels whose processor the caller cannot change.
+    /// A message over the limit, declared or received, fails [`SvcProcessor::process`].
+    /// It applies to channels opened after the call.
+    #[must_use]
+    pub fn with_max_message_size(mut self, max_message_size: usize) -> Self {
+        self.dynamic_channels.max_message_size = Some(max_message_size);
         self
     }
 
@@ -880,6 +893,9 @@ struct DynamicChannelSet {
     listeners: BTreeMap<DynamicChannelName, ListenerEntry>,
     active_channels: BTreeMap<DynamicChannelId, DynamicVirtualChannel>,
     type_id_to_channel_id: BTreeMap<TypeId, DynamicChannelId>,
+    /// Message limit for channels whose processor sets none.
+    /// `None` leaves them at [`DEFAULT_MAX_MESSAGE_SIZE`](crate::DEFAULT_MAX_MESSAGE_SIZE).
+    max_message_size: Option<usize>,
 }
 
 impl DynamicChannelSet {
@@ -889,6 +905,7 @@ impl DynamicChannelSet {
             listeners: BTreeMap::new(),
             active_channels: BTreeMap::new(),
             type_id_to_channel_id: BTreeMap::new(),
+            max_message_size: None,
         }
     }
 
@@ -943,7 +960,7 @@ impl DynamicChannelSet {
             return Err(pdu_other_err!("dynamic channel ID is already attached"));
         }
 
-        let mut channel = DynamicVirtualChannel::from_boxed(channel);
+        let mut channel = DynamicVirtualChannel::from_boxed(channel, self.max_message_size);
         let _messages = channel.start(channel_id)?;
         self.active_channels.insert(channel_id, channel);
         Ok(())
@@ -956,7 +973,7 @@ impl DynamicChannelSet {
     ) -> Option<&mut DynamicVirtualChannel> {
         let entry = self.listeners.get_mut(name)?;
         let dvc = match entry.listener.create(channel_id) {
-            Some(processor) => DynamicVirtualChannel::from_boxed(processor),
+            Some(processor) => DynamicVirtualChannel::from_boxed(processor, self.max_message_size),
             None => entry.closed.take()?,
         };
 
@@ -1022,7 +1039,7 @@ impl DynamicChannelSet {
             if let Some(id) = dvc.channel_id.take() {
                 dvc.channel_processor.close(id);
             }
-            dvc.complete_data = CompleteData::new(dvc.channel_processor.max_message_size());
+            dvc.complete_data = CompleteData::new(dvc.channel_processor.max_message_size().or(self.max_message_size));
             entry.closed = Some(dvc);
         }
         true
@@ -1096,7 +1113,7 @@ mod tests {
         client
             .dynamic_channels
             .active_channels
-            .insert(channel_id, DynamicVirtualChannel::from_boxed(Box::new(TestDvc)));
+            .insert(channel_id, DynamicVirtualChannel::from_boxed(Box::new(TestDvc), None));
     }
 
     #[test]
