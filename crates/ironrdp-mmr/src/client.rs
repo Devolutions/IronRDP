@@ -168,7 +168,9 @@ pub trait MmrHandler: Send {
         out: &mut Outbox,
     ) -> bool;
 
-    /// Drop buffered frames (`RPC_R_FLUSHUNTIL`); the processor answers once this returns.
+    /// `RPC_R_FLUSHUNTIL`: drop the buffered frames when either count is given, or only pause otherwise.
+    ///
+    /// The processor answers once this returns, only when either count is given.
     fn flush(&mut self, _renderer: RendererId, _audio_count: Option<u32>, _video_count: Option<u32>) {}
 
     /// Start playing, from `time_usec` when given (`RPC_R_STARTPLAYINGFROM`).
@@ -600,7 +602,10 @@ impl MmrClient {
                     _ => Default::default(),
                 };
                 self.handler.flush(renderer, flush.audio_count, flush.video_count);
-                out.push(renderer_rpc(renderer, RpcProc::R_FLUSHUNTIL_CALLBACK, None));
+                // Windows App answers only a flush that carries a count.
+                if flush.audio_count.is_some() || flush.video_count.is_some() {
+                    out.push(renderer_rpc(renderer, RpcProc::R_FLUSHUNTIL_CALLBACK, None));
+                }
             }
             RpcProc::R_STARTPLAYINGFROM => {
                 let time = match value {

@@ -325,7 +325,7 @@ The client ignores `RPC_ACQUIRE_CDM` and `RPC_R_SETCDM`.
 
 Renderer procedures from the server:
 
-- `RPC_R_FLUSHUNTIL`: the client flushes, then sends `RPC_R_FLUSHUNTIL_CALLBACK`.
+- `RPC_R_FLUSHUNTIL`: with an audio or a video count, the client pauses its local renderer and drops the frames it holds (`RendererWin::Flush`, `0x18009A890`), passes each count to its stream, then sends `RPC_R_FLUSHUNTIL_CALLBACK`; with neither count, it only pauses the local renderer (`RendererWin::Pause`, `0x18009B080`) and sends nothing (`HandleFlushUntil`, `0x180016360`).
 - `RPC_R_STARTPLAYINGFROM`: `integer64_value` is the start time in microseconds, or -1 to start without a time.
 - `RPC_R_SETPLAYBACKRATE`, `RPC_R_SETVOLUME`: `double_value`.
 - `RPC_R_SETLOOP`: `boolean_value`.
@@ -338,6 +338,7 @@ Every message the client sends for a renderer is a `CAST_RPC` message with the s
 - Statistics go in an `ON_SINK_EXTENDED_STATS` control message with the source id.
 
 *IronRDP:* the `RPC_R_FLUSHUNTIL_CALLBACK` goes out as soon as the handler returns.
+A flush without a count pauses the engine renderer and keeps its frames; playback resumes with the next `RPC_R_STARTPLAYINGFROM`.
 
 ### Reading frames
 

@@ -1966,6 +1966,104 @@ fn a_renderer_without_a_local_renderer_answers_no_playback_request(#[case] initi
     assert!(polled.is_empty(), "{polled:?}");
 }
 
+/// A message to renderer 5 of source 7.
+fn renderer_write(proc: RpcProc, value: RpcValue) -> Vec<u8> {
+    mmr_write(&MmrMessage::cast_rpc(7, RpcMessage::new(5, proc, Some(value))))
+}
+
+/// The messages that open source 7 and acquire its renderer 5.
+fn acquire_writes() -> [Vec<u8>; 3] {
+    [
+        mmr_write(&MmrMessage::control(Control::new(ControlType::SINK_INIT))),
+        mmr_write(&MmrMessage {
+            id: Some(7),
+            ..MmrMessage::control(Control::new(ControlType::SOURCE_INIT))
+        }),
+        renderer_write(RpcProc::ACQUIRE_RENDERER, RpcValue::Integer(5)),
+    ]
+}
+
+/// The `RPC_R_INITIALIZE` of renderer 5 of source 7 with H.264 video from demuxer 9, and the demuxer's answer.
+fn initialize_writes() -> [Vec<u8>; 2] {
+    [
+        renderer_write(
+            RpcProc::R_INITIALIZE,
+            RpcValue::RendererInitialize(RendererInitialize {
+                client_handle: Some(1),
+                audio_demuxer_handle: Some(-1),
+                video_demuxer_handle: Some(9),
+                callback_handle: Some(2),
+            }),
+        ),
+        mmr_write(&MmrMessage::cast_rpc(
+            7,
+            RpcMessage::new(
+                9,
+                RpcProc::DS_INITIALIZE_CALLBACK,
+                Some(RpcValue::DemuxerStreamInitializeCallback(
+                    DemuxerStreamInitializeCallback {
+                        stream_type: Some(2),
+                        audio_decoder_config: None,
+                        video_decoder_config: Some(h264_config()),
+                    },
+                )),
+            ),
+        )),
+    ]
+}
+
+// oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Playback (RPC_R_FLUSHUNTIL is answered with RPC_R_FLUSHUNTIL_CALLBACK only when it carries an audio or a video count)
+#[rstest::rstest]
+#[case::no_count(None, None, 0)]
+#[case::audio_count(Some(0), None, 1)]
+#[case::video_count(None, Some(0), 1)]
+fn a_flush_is_answered_only_when_it_carries_a_count(
+    #[case] audio_count: Option<u32>,
+    #[case] video_count: Option<u32>,
+    #[case] answers: usize,
+) {
+    let (mut channel, _player) = ironrdp_client::__test_mmr_channels(Arc::new(H264Backend))();
+    channel.start(1).unwrap();
+    for write in acquire_writes().into_iter().chain(initialize_writes()) {
+        channel.process(1, &write).unwrap();
+    }
+
+    let flush = renderer_write(
+        RpcProc::R_FLUSHUNTIL,
+        RpcValue::RendererFlushUntil(RendererFlushUntil {
+            audio_count,
+            video_count,
+            callback_handle: Some(2),
+        }),
+    );
+    let written = channel.process(1, &flush).unwrap();
+
+    // Each message goes out as its length prefix, then the message.
+    assert_eq!(written.len(), 2 * answers);
+}
+
+// oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Playback (a flush without a count only pauses the local renderer, while one with a count also drops the frames it holds)
+#[rstest::rstest]
+#[case::no_count(None, vec![(0, RED.to_vec())])]
+#[case::video_count(Some(0), vec![])]
+fn a_flush_drops_the_frames_held_only_when_it_carries_a_count(
+    #[case] video_count: Option<u32>,
+    #[case] shown: Vec<(u16, Vec<u8>)>,
+) {
+    let renderer = RendererId {
+        source_id: 7,
+        handle: 5,
+    };
+    let (mut handler, player) = mmr_video_renderers(&[(renderer, RED)]);
+    handler.renderer_mapping(Some(7), 5, Some(100));
+    handler.configure_layer_group(Some(7), Some(100), &layer_group(0, 0, 2, 2));
+
+    handler.flush(renderer, None, video_count);
+    let poll = player.poll(Instant::now(), 10, 10);
+
+    assert_eq!(placed(&poll.updates), shown);
+}
+
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Playback (on a failure, the client reports an error)
 #[test]
 fn a_failed_read_is_reported_as_a_playback_error() {

@@ -650,11 +650,18 @@ impl MmrHandler for MmrMediaHandler {
         true
     }
 
-    fn flush(&mut self, renderer: RendererId, _audio_count: Option<u32>, _video_count: Option<u32>) {
+    fn flush(&mut self, renderer: RendererId, audio_count: Option<u32>, video_count: Option<u32>) {
         let mut state = lock(&self.state);
         let State { engine, renderers, .. } = &mut *state;
-        engine.flush(renderer, None);
         engine.pause(renderer, Instant::now());
+        if audio_count.is_none() && video_count.is_none() {
+            // Windows App only pauses its local renderer for a flush without a count, so the frames it holds stay.
+            if let Some(renderer_state) = renderers.get_mut(&renderer) {
+                renderer_state.started = false;
+            }
+            return;
+        }
+        engine.flush(renderer, None);
         if let Some(renderer_state) = renderers.get_mut(&renderer) {
             renderer_state.started = false;
             renderer_state.seeking = true;

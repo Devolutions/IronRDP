@@ -540,8 +540,10 @@ fn flush_is_answered_and_playback_calls_reach_the_handler() {
     let replies = process(
         &mut client,
         &[
-            0x08, 0x07, 0x10, 0x01, 0x1A, 0x05, // source 7, CAST_RPC, rpc of 5 bytes
+            0x08, 0x07, 0x10, 0x01, 0x1A, 0x0A, // source 7, CAST_RPC, rpc of 10 bytes
             0x08, 0x05, 0x10, 0xE9, 0x07, //   handle 5, RPC_R_FLUSHUNTIL (1001)
+            0xAA, 0x06, 0x02, //   renderer_flushuntil_rpc (101), 2 bytes
+            0x10, 0x00, //     video_count: 0
         ],
     );
     assert_eq!(
