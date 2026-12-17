@@ -744,10 +744,13 @@ impl DvcClientProcessor for WebRtcClient {}
 /// exactly, so the two can differ beyond 2^53.
 /// How Windows App rounds such an integer to a double was not recovered.
 /// How `swscanf` reads leading white space, a sign or digits beyond 64 bits was not recovered either, and those
-/// strings read as 0.
+/// strings read as 0; see [Not recovered].
+///
+/// [Not recovered]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-teamsredir/PROTOCOL.md#not-recovered
 fn take_u64(object: &mut Map<String, Value>, context: &'static str, member: &'static str) -> u64 {
     const OUT_OF_RANGE: u64 = 0x8000_0000_0000_0000;
-    // 2^63 and 2^64: a zero mantissa with the biased exponents 1023 + 63 and 1023 + 64.
+    // These are 2^63 and 2^64, whose bits are a zero mantissa under the biased exponents 1023 + 63 and 1023 + 64.
+    // Clippy's `lossy_float_literal` refuses their decimal literals, although both are exact.
     const TWO_POW_63: f64 = f64::from_bits(1086 << 52);
     const TWO_POW_64: f64 = f64::from_bits(1087 << 52);
 
@@ -788,8 +791,11 @@ fn take_u64(object: &mut Map<String, Value>, context: &'static str, member: &'st
         }
         Value::Bool(boolean) => return u64::from(*boolean),
         Value::String(text) => {
-            let digits = text.split(|c: char| !c.is_ascii_digit()).next().unwrap_or_default();
-            if let Ok(integer) = digits.parse::<u64>() {
+            if let Some(integer) = text
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .and_then(|digits| digits.parse::<u64>().ok())
+            {
                 return integer;
             }
         }

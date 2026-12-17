@@ -226,9 +226,9 @@ fn requests_decode_with_or_without_a_nul_terminator(#[case] message: &[u8]) {
     assert!(request.args.is_empty());
 }
 
-// oracle: reference MsRdcWebRTCAddIn.dll 3.1.2609.30001 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Framing (a member of another JSON type reads as its default)
+// oracle: reference MsRdcWebRTCAddIn.dll 3.1.2609.30001 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Framing (null, an array or an object reads as the default of a number, and any member that is not a string as an empty string)
 #[test]
-fn envelope_members_of_the_wrong_type_read_as_their_defaults() {
+fn envelope_members_the_reader_does_not_convert_read_as_their_defaults() {
     let request: RpcRequest =
         decode(&br#"{"rpcCallId":null,"rpcObjectType":3,"rpcObjectId":[2],"rpcName":true,"rpcArgs":{"a":1}}"#[..])
             .expect("decode request");
@@ -373,7 +373,7 @@ fn visibility_change(message: &str) -> VisibilityChange {
     VisibilityChange::from_args(&request.args)
 }
 
-// oracle: reference MsRdcWebRTCAddIn.dll 3.1.2609.30001 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Video element placement
+// oracle: reference MsRdcWebRTCAddIn.dll 3.1.2609.30001 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Video element placement (the reader of each argument, and the flag's default of false) and §Framing (GetBoolValue's conversion of strings and numbers, and GetNumberValueAsInteger's of strings)
 #[rstest]
 #[case::shown_with_a_mapping(r#"[true,"4096"]"#, Some(true), Some(4096))]
 #[case::hidden_with_a_mapping(r#"[false,"7"]"#, Some(false), Some(7))]
@@ -434,7 +434,7 @@ fn json_object() -> impl Strategy<Value = Map<String, Value>> {
 // oracle: reference MsRdcWebRTCAddIn.dll 3.1.2609.30001 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Framing (GetNumberValueAsInteger)
 #[test]
 fn ids_in_the_signed_range_truncate_toward_zero_and_wrap() {
-    // 2^63: a zero mantissa with the biased exponent 1023 + 63.
+    // This is 2^63, whose bits are a zero mantissa under the biased exponent 1023 + 63.
     const TWO_POW_63: f64 = f64::from_bits(1086 << 52);
 
     proptest!(|(number in -TWO_POW_63..TWO_POW_63)| {

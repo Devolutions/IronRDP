@@ -38,6 +38,9 @@ A member of another JSON type is converted rather than ignored, by the JSON read
 - `GetStringValueAsUtf8` (`0x180018EFC`) reads any member that is not a string as an empty string.
 
 These conversions handle only fields tagged string (1), number (2) and boolean (3), so a member of any other JSON type, such as null, an object or an array, reads as the default.
+
+IronRDP converts this way only the envelope's `rpcCallId` and `rpcObjectId` and the two arguments of `notifyVisibilityChanged`.
+It reads the members of other arguments only when they have the expected JSON type, so `{"muted":1}` or an argument's `rpcObjectId` written as a string reads as its default there, where Windows App converts it.
 Receivers parse the JSON, so member order carries no meaning; IronRDP writes members in the order listed below.
 
 ### Request (server to client)
@@ -224,6 +227,7 @@ Media and ICE traffic leave the endpoint directly; nothing is tunneled over the 
 - The exact `errorDetails` texts.
 - The arguments of `notifyClipRectChanged`, which no client reads, and what the session does differently when `clipRectMode` is `disabled`.
 - Whether the session opens the MS-RDPEGT channel only for clients that report `clipRegion`.
+- How `swscanf` with `%I64u` reads a string with leading white space, a sign, or more digits than 64 bits hold; IronRDP reads such a string as 0, where a C library that follows the standard reads `"-1"` as `0xFFFFFFFFFFFFFFFF`.
 
 ## SlimCore
 
