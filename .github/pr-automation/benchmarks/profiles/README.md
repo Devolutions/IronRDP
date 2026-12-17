@@ -1,0 +1,61 @@
+# Review benchmark configurations
+
+`rosters-v1.json` fixes five complete assignments across the ten production review roles.
+R0 records the [#2818 roster](https://github.com/Devolutions/IronRDP/pull/2818) with explicit high effort on every role.
+Its skeptical reviewer requests `deepseek/deepseek-v4.1-flash`, whose public catalog snapshot differs from the challengers' `deepseek/deepseek-v4.1-flash-1214`.
+R1 through R4 test their declared model and effort combinations.
+The paired results compare complete configurations with R0 on the frozen IronRDP cases.
+
+## Candidate evidence
+
+`model-evidence-v1.json` records published results with exact model versions, effort, harness, dataset, scores, and limitations.
+The result rows represent separate metrics and different tasks.
+The broader coding scores inform which families to try across roles and the direct-review evidence informs defect-discovery and verification hypotheses.
+No exact published scores validate IronRDP classifier decisions, RDP specification interpretation, applicable intent boundaries, dependency necessity, or Rust test oracles.
+
+The classifier and Rust style assignments test whether lowering effort preserves rule adherence.
+Protocol assignments test DeepSeek and Ember source reasoning at the declared efforts, with semantic specification checks in local adjudication.
+Skeptical discovery and final verification use the CodeReviewBench comparisons as whole-review evidence, with false acceptance and false rejection judged locally.
+Intent drift, intent review, test review, dependency review, and behavior-preserving simplification use coding and comprehension proxies where direct evidence is unavailable.
+DeepSeek precision on CodeReviewBench motivates evaluating it as the challenger verifier family. R0 retains its GLM verifier and the whole-roster comparison cannot isolate the verifier model.
+
+Luna remains outside the executable grid. Its high-effort Chat Completions tool compatibility needs account-specific verification. [OpenAI model documentation](https://developers.openai.com/api/docs/models/gpt-6-luna)
+
+## Public catalog
+
+The six model files record public OpenRouter endpoint metadata retrieved on 2026-12-17.
+The `fields` array names the columns in each `rows` record.
+Each capture includes the catalog source, requested ID, advertised endpoint snapshot, provider, route tag, prices, context limits, relevant supported parameters, and declared tool-choice compatibility.
+The GLM 5.4 record supports the fixed price ceiling and the excluded DeepSeek Pro model has no executable profile.
+The public endpoint prices are per token except `request`, which is per call.
+The ordinary-rate check excludes promotional discounts and opt-in flex, batch, and spot routes and checks advertised pricing overrides.
+The trial applies the ceiling of $1.20 per million input tokens, $4.00 per million output tokens and $0 per request in flat fees using the enforced OpenRouter routing parameters. [OpenRouter routing documentation](https://openrouter.ai/docs/guides/routing/provider-selection)
+
+An endpoint appearing in the capture does not establish account access, a particular effort mapping, or correct structured output after tool calls.
+Refresh and archive metadata and verify the actual model, requested effort, tool continuation, structured output and required price constraints through eligible account routes before primary execution.
+Both user-reported HTTP 404 exclusions remain in force for model requests across the whole experiment.
+Keep uncertainty about resolved endpoint identity explicit when provider metadata is unavailable.
+
+## Adjudication and accounting
+
+Pass the combined specialist and final artifacts to `buildBlindPacket` and share its claim rows with independent adjudicators.
+The packet removes profile, model and reviewer provenance and collapses identical claims for a case.
+Assess each unique claim against the frozen case evidence.
+Use the same `issueId` for distinct descriptions of one confirmed bug and an optional common `groupId` for duplicate non-bug claims.
+Add validated novel bugs to a new shared inventory version before rescoring.
+Keep model output, private provenance, and defect cards outside reviewer access.
+
+Pass adjudication as a JSON object with `inventoryVersion` and a `judgments` array.
+Each judgment contains its packet `id`, `verdict` (`bug`, `suggestion`, `unsupported` or `unresolved`), `rationale`, and frozen `source` location.
+The `bug` verdict requires an `issueId` from the same case in the specified inventory.
+An unresolved claim may reference a tentative `issueId`.
+An optional `routing` array contains independent case judgments with `caseId`, `legitimate`, `requiredReviewers`, `allowedReviewers`, `rationale`, and `source`.
+Adjudication without direct evidence stays unresolved.
+
+The report consumes the append-only invocation ledger with bounded per-HTTP-attempt diagnostics.
+A reconciled provider charge can be supplied by generation ID without another model request.
+A price estimate requires an unambiguous, sourced rate matched to the requested model and reported provider, with explicitly labeled historical estimate or current repricing.
+Supply supported rates in dollars per million tokens for `prompt`, `completion`, and any `cacheRead` or `cacheWrite` components, and dollars per call for `request`.
+Cache counts are interpreted as components already included in input, and reasoning tokens as part of output.
+An estimate with unreported cache counts explicitly assumes no charge through the missing component.
+Unknown charges remain visible alongside observed spending.

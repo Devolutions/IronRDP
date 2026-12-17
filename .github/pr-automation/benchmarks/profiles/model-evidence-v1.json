@@ -1,0 +1,188 @@
+{
+  "observedOn": "2026-12-17",
+  "publishedScores": [
+    {
+      "requestedModel": "z-ai/glm-5.3-flash",
+      "modelVersion": "GLM-5.3-Flash",
+      "source": "https://artificialanalysis.ai/models/glm-5-3-flash",
+      "reasoning": "max",
+      "harness": "Artificial Analysis",
+      "results": [
+        {
+          "dataset": "FrontierCode-AA 2.0",
+          "metric": "score (%)",
+          "value": 17.2,
+          "languageCoverage": "Multi-repository coding tasks. See the benchmark methodology.",
+          "caveat": "Task completion, tests and mergeability are coding proxies."
+        },
+        {
+          "dataset": "Terminal-Bench 4.1",
+          "metric": "score (%)",
+          "value": 32.8,
+          "languageCoverage": "Mixed agentic terminal tasks. See the benchmark methodology.",
+          "caveat": "Terminal access is wider than the IronRDP review tools."
+        }
+      ],
+      "caveat": "These max-effort measures do not establish quality at high or low effort."
+    },
+    {
+      "requestedModel": "deepseek/deepseek-v4.1-flash-1214",
+      "modelVersion": "DeepSeek V4.1 Flash 1214",
+      "source": "https://artificialanalysis.ai/models/deepseek-v4-1-flash",
+      "reasoning": "max",
+      "harness": "Artificial Analysis",
+      "results": [
+        {
+          "dataset": "FrontierCode-AA 2.0",
+          "metric": "score (%)",
+          "value": 28.4,
+          "languageCoverage": "Multi-repository coding tasks. See the benchmark methodology.",
+          "caveat": "Task completion, tests and mergeability are coding proxies."
+        },
+        {
+          "dataset": "Terminal-Bench 4.1",
+          "metric": "score (%)",
+          "value": 53,
+          "languageCoverage": "Mixed agentic terminal tasks. See the benchmark methodology.",
+          "caveat": "Terminal access is wider than the IronRDP review tools."
+        }
+      ],
+      "caveat": "These max-effort measures do not establish quality at high or low effort."
+    },
+    {
+      "requestedModel": "meta/muse-ember-1.1",
+      "modelVersion": "Muse Ember 1.1",
+      "source": "https://artificialanalysis.ai/models/muse-ember-1-1/",
+      "reasoning": "max",
+      "harness": "Artificial Analysis",
+      "results": [
+        {
+          "dataset": "FrontierCode-AA 2.0",
+          "metric": "score (%)",
+          "value": 29.7,
+          "languageCoverage": "Multi-repository coding tasks. See the benchmark methodology.",
+          "caveat": "Task completion, tests and mergeability are coding proxies."
+        },
+        {
+          "dataset": "Terminal-Bench 4.1",
+          "metric": "score (%)",
+          "value": 54,
+          "languageCoverage": "Mixed agentic terminal tasks. See the benchmark methodology.",
+          "caveat": "Terminal access is wider than the IronRDP review tools."
+        }
+      ],
+      "caveat": "These max-effort measures do not establish quality at high or low effort."
+    },
+    {
+      "requestedModel": "deepseek/deepseek-v4.1-flash-1214",
+      "modelVersion": "DeepSeek V4.1 Flash 1214",
+      "source": "https://codereviewbench.com/model/deepseek-v4.1-flash-1214",
+      "reasoning": "explicit medium",
+      "harness": "Kodus Balanced (one generalist), Claude Opus 5.5 judge",
+      "dataset": "gold-v10 (30 PRs, 245 known issues)",
+      "languageCoverage": "No Rust PRs in this configuration.",
+      "results": [
+        {
+          "metric": "recall (%)",
+          "value": 37.5
+        },
+        {
+          "metric": "precision (%)",
+          "value": 66.2
+        },
+        {
+          "metric": "F1",
+          "value": 47.9
+        }
+      ],
+      "caveat": "End-to-end review comparisons do not establish verifier accuracy or effort transfer across providers."
+    },
+    {
+      "requestedModel": "meta/muse-ember-1.1",
+      "modelVersion": "Muse Ember 1.1",
+      "source": "https://codereviewbench.com/model/muse-ember-1.1",
+      "reasoning": "vendor default",
+      "harness": "Kodus Balanced (one generalist), Claude Opus 5.5 judge",
+      "dataset": "gold-v10 (30 PRs, 245 known issues)",
+      "languageCoverage": "No Rust PRs in this configuration.",
+      "results": [
+        {
+          "metric": "recall (%)",
+          "value": 42
+        },
+        {
+          "metric": "precision (%)",
+          "value": 56.3
+        },
+        {
+          "metric": "F1",
+          "value": 48.1
+        }
+      ],
+      "caveat": "End-to-end review comparisons do not establish verifier accuracy or effort transfer across providers."
+    }
+  ],
+  "missingExactEvidence": [
+    {
+      "model": "z-ai/glm-5.3",
+      "scope": "Exact-version role benchmarks were not used for the #2818 reference. Its inclusion preserves the approved roster."
+    },
+    {
+      "model": "deepseek/deepseek-v4.1-flash",
+      "scope": "The 1214 results apply to the separately named challenger snapshot. The #2818 model remains a separate exact ID."
+    }
+  ],
+  "effortMappings": [
+    {
+      "models": [
+        "z-ai/glm-5.3",
+        "z-ai/glm-5.3-flash"
+      ],
+      "source": "https://huggingface.co/zai-org/GLM-5.3-Flash",
+      "values": [
+        "low",
+        "high",
+        "max"
+      ],
+      "default": "max",
+      "caveat": "OpenRouter lists the same explicit options for GLM 5.3. Public defaults do not verify runtime forwarding."
+    },
+    {
+      "models": [
+        "deepseek/deepseek-v4.1-flash",
+        "deepseek/deepseek-v4.1-flash-1214"
+      ],
+      "source": "https://api-docs.deepseek.com/guides/thinking_mode/",
+      "values": [
+        "low",
+        "high",
+        "max"
+      ],
+      "default": "high",
+      "otherMappings": {
+        "minimal": "low",
+        "medium": "high",
+        "xhigh": "high",
+        "ultra": "max"
+      }
+    },
+    {
+      "models": [
+        "meta/muse-ember-1.1"
+      ],
+      "source": "https://dev.meta.ai/docs/reasoning",
+      "values": [
+        "low",
+        "high",
+        "max"
+      ],
+      "default": "max",
+      "caveat": "Vendor documents additional supported levels. This experiment requests only the three listed."
+    }
+  ],
+  "methodology": [
+    "https://artificialanalysis.ai/evaluations/frontiercode-2-0",
+    "https://codereviewbench.com/",
+    "https://openrouter.ai/docs/guides/routing/provider-selection"
+  ]
+}
