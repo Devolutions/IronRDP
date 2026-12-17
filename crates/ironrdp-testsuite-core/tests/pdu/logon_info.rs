@@ -156,7 +156,7 @@ fn logon_names_preserve_unpaired_surrogates() {
     assert_eq!(encode_vec(&decode::<LogonInfoVersion2>(&v2).unwrap()).unwrap(), v2);
 }
 
-// oracle: regression. A partial WCHAR is skipped within its own field, preserving the following name.
+// oracle: mutant. Advancing by complete units alone shifts the next field. A partial WCHAR is skipped within its own field, preserving the following name.
 #[test]
 fn odd_name_lengths_preserve_field_boundaries() {
     let info = logon_info("D", "U");

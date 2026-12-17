@@ -47,10 +47,10 @@ impl Encode for LogonInfoVersion1 {
 
         dst.write_u32(cast_length!("domainNameSize", domain_name_size, in: dst)?);
         self.logon_info.domain_name.encode_into(dst)?;
-        write_padding!(dst, DOMAIN_NAME_SIZE_V1 - self.logon_info.domain_name.wire_size());
+        write_padding!(dst, DOMAIN_NAME_SIZE_V1 - domain_name_size + TERMINATOR_SIZE);
         dst.write_u32(cast_length!("userNameSize", user_name_size, in: dst)?);
         self.logon_info.user_name.encode_into(dst)?;
-        write_padding!(dst, USER_NAME_SIZE_V1 - self.logon_info.user_name.wire_size());
+        write_padding!(dst, USER_NAME_SIZE_V1 - user_name_size + TERMINATOR_SIZE);
         dst.write_u32(self.logon_info.session_id);
 
         Ok(())
@@ -128,9 +128,9 @@ impl Encode for LogonInfoVersion2 {
         write_padding!(dst, LOGON_INFO_V2_PADDING_SIZE);
 
         self.logon_info.domain_name.encode_into(dst)?;
-        dst.write_u16(0);
+        dst.write_u16(0); // UTF-16 null terminator
         self.logon_info.user_name.encode_into(dst)?;
-        dst.write_u16(0);
+        dst.write_u16(0); // UTF-16 null terminator
         Ok(())
     }
 
@@ -176,7 +176,9 @@ impl<'de> Decode<'de> for LogonInfoVersion2 {
         // Otherwise an odd cbDomain would shift the first byte of the username.
         let mut read_name = |len: usize| {
             ensure_size!(in: src, size: len);
-            UnframedString::decode(&mut ReadCursor::new(src.read_slice(len)), len / 2)
+            // Consume the whole field, including any trailing partial WCHAR.
+            let wchar_count = len / 2;
+            UnframedString::decode(&mut ReadCursor::new(src.read_slice(len)), wchar_count)
         };
         let domain_name = read_name(domain_name_size)?;
         let user_name = read_name(user_name_size)?;
