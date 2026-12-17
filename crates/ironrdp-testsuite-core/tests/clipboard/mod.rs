@@ -585,6 +585,6 @@ fn assert_clipboard_names(name: &[u8], expected: &str) {
 // oracle: mutant. Scanning beyond the aligned terminator would include the lone surrogate.
 #[test]
 fn unicode_clipboard_text_ignores_invalid_units_after_the_terminator() {
-    let response = ironrdp_cliprdr::pdu::FormatDataResponse::new_data(vec![65, 0, 0, 0, 0, 0xd8]);
+    let response = FormatDataResponse::new_data(vec![65, 0, 0, 0, 0, 0xd8]);
     assert_eq!(response.to_unicode_string().unwrap(), "A");
 }
