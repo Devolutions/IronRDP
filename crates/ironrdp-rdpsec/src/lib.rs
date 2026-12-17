@@ -19,6 +19,7 @@ mod framing;
 const PAD1: [u8; 40] = [0x36; 40];
 const PAD2: [u8; 48] = [0x5c; 48];
 const SALT_40: [u8; 3] = [0xd1, 0x26, 0x9e];
+const KEY_UPDATE_INTERVAL: u32 = 4096;
 
 fn rc4(key: &[u8]) -> Rc4 {
     Rc4::new_from_slice(key).expect("RDP uses 8-byte or 16-byte RC4 keys")
@@ -36,23 +37,48 @@ fn sha1(data: &[u8]) -> [u8; 20] {
     h.finalize().into()
 }
 
+struct CipherStream {
+    initial_key: Vec<u8>,
+    key: Vec<u8>,
+    cipher: Rc4,
+    // Salted MAC counts persist across key updates.
+    total: u32,
+}
+
+impl CipherStream {
+    fn new(key: Vec<u8>) -> Self {
+        Self {
+            initial_key: key.clone(),
+            cipher: rc4(&key),
+            key,
+            total: 0,
+        }
+    }
+
+    fn advance(&mut self, salt_len: usize) {
+        // UNTESTED: At u32 wrap, zero must also trigger rekeying to keep the peer in sync.
+        // Check that the interval still divides 2^32 if either changes.
+        self.total = self.total.wrapping_add(1);
+        if !self.total.is_multiple_of(KEY_UPDATE_INTERVAL) {
+            return;
+        }
+
+        let initial = self.initial_key.as_slice();
+        let sha = sha1(&[initial, &PAD1, &self.key].concat());
+        let next = md5(&[initial, &PAD2, &sha].concat());
+        self.key.copy_from_slice(&next[..initial.len()]);
+        rc4(&self.key).apply_keystream(&mut self.key);
+        self.key[..salt_len].copy_from_slice(&SALT_40[..salt_len]);
+        self.cipher = rc4(&self.key);
+    }
+}
+
 struct RdpSecurity {
     level: EncryptionLevel,
-    key_len: usize,
     sign_key: Vec<u8>,
-    encrypt_key: Vec<u8>,
-    decrypt_key: Vec<u8>,
-    enc_update_key: Vec<u8>,
-    dec_update_key: Vec<u8>,
     salt_len: usize,
-
-    enc_rc4: Rc4,
-    dec_rc4: Rc4,
-    enc_use: u32,
-    dec_use: u32,
-    // Salted MAC counts persist across key updates in each direction.
-    dec_total: u32,
-    enc_total: u32,
+    outbound: CipherStream,
+    inbound: CipherStream,
     secure_checksum: bool,
     failed: bool,
 }
@@ -61,11 +87,11 @@ impl core::fmt::Debug for RdpSecurity {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("RdpSecurity")
             .field("level", &self.level)
-            .field("key_len", &self.key_len)
-            .field("enc_use", &self.enc_use)
-            .field("dec_use", &self.dec_use)
-            .field("dec_total", &self.dec_total)
-            .field("enc_total", &self.enc_total)
+            .field("key_len", &self.sign_key.len())
+            .field("enc_use", &(self.outbound.total % KEY_UPDATE_INTERVAL))
+            .field("dec_use", &(self.inbound.total % KEY_UPDATE_INTERVAL))
+            .field("dec_total", &self.inbound.total)
+            .field("enc_total", &self.outbound.total)
             .field("secure_checksum", &self.secure_checksum)
             .finish_non_exhaustive()
     }
@@ -105,36 +131,15 @@ impl RdpSecurity {
             key[..key_len].to_vec()
         };
         let final_hash = |tag| md5(&[&salted_hash(&master, tag)[..], client_random, server_random].concat());
-        let sign_key = reduce(salted_hash(&master, b"X"));
-        let decrypt_key = reduce(final_hash(b"YY"));
-        let encrypt_key = reduce(final_hash(b"ZZZ"));
-
         Ok(Self {
             level,
-            key_len,
-            sign_key,
+            sign_key: reduce(salted_hash(&master, b"X")),
             salt_len,
-            enc_update_key: encrypt_key.clone(),
-            enc_rc4: rc4(&encrypt_key),
-            encrypt_key,
-            dec_update_key: decrypt_key.clone(),
-            dec_rc4: rc4(&decrypt_key),
-            decrypt_key,
-            enc_use: 0,
-            dec_use: 0,
-            dec_total: 0,
-            enc_total: 0,
+            inbound: CipherStream::new(reduce(final_hash(b"YY"))),
+            outbound: CipherStream::new(reduce(final_hash(b"ZZZ"))),
             secure_checksum: false,
             failed: false,
         })
-    }
-
-    fn update_key(&self, key: &[u8], update_key: &[u8]) -> Vec<u8> {
-        let sha = sha1(&[update_key, &PAD1, key].concat());
-        let mut out = md5(&[update_key, &PAD2, &sha].concat())[..self.key_len].to_vec();
-        rc4(&out).apply_keystream(&mut out);
-        out[..self.salt_len].copy_from_slice(&SALT_40[..self.salt_len]);
-        out
     }
 
     /// Salted signatures append the cumulative packet count to the SHA-1 input.
@@ -157,32 +162,20 @@ impl RdpSecurity {
     }
 
     fn encrypt(&mut self, data: &mut [u8]) {
-        self.enc_rc4.apply_keystream(data);
-        self.enc_use += 1;
-        self.enc_total = self.enc_total.wrapping_add(1);
-        if self.enc_use == 4096 {
-            self.encrypt_key = self.update_key(&self.encrypt_key, &self.enc_update_key);
-            self.enc_use = 0;
-            self.enc_rc4 = rc4(&self.encrypt_key);
-        }
+        self.outbound.cipher.apply_keystream(data);
+        self.outbound.advance(self.salt_len);
     }
 
     fn decrypt_checked(&mut self, cipher: &[u8], wire_mac: &[u8], salted: bool) -> Result<Vec<u8>, SecurityError> {
         let mut plaintext = cipher.to_vec();
-        self.dec_rc4.apply_keystream(&mut plaintext);
-        let expected = self.mac(&plaintext, salted.then_some(self.dec_total));
+        self.inbound.cipher.apply_keystream(&mut plaintext);
+        let expected = self.mac(&plaintext, salted.then_some(self.inbound.total));
         if !bool::from(expected.ct_eq(wire_mac)) {
             // A failed packet invalidates the stream for every holder, including reactivation.
             self.failed = true;
             return Err(SecurityError::InvalidMac);
         }
-        self.dec_total = self.dec_total.wrapping_add(1);
-        self.dec_use += 1;
-        if self.dec_use == 4096 {
-            self.decrypt_key = self.update_key(&self.decrypt_key, &self.dec_update_key);
-            self.dec_use = 0;
-            self.dec_rc4 = rc4(&self.decrypt_key);
-        }
+        self.inbound.advance(self.salt_len);
         Ok(plaintext)
     }
 }

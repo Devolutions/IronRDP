@@ -109,9 +109,9 @@ impl SharedSecurity {
             return Ok(out);
         }
 
-        let before = state.enc_total;
+        let before = state.outbound.total;
         let batch = encrypt_batch(&mut state, src, io_channel_id, message_channel_id);
-        if batch.is_err() && state.enc_total != before {
+        if batch.is_err() && state.outbound.total != before {
             // The caller cannot send a discarded prefix, and RC4 cannot roll it back.
             state.failed = true;
         }
@@ -259,7 +259,8 @@ fn encrypt_payload(state: &mut RdpSecurity, mut flags: Flags, data: &[u8]) -> Re
 
 fn sign_and_encrypt(state: &mut RdpSecurity, data: &[u8], out: &mut Vec<u8>) {
     out.reserve(MAC_SIZE + data.len());
-    out.extend_from_slice(&state.mac(data, state.secure_checksum.then_some(state.enc_total)));
+    let count = state.secure_checksum.then_some(state.outbound.total);
+    out.extend_from_slice(&state.mac(data, count));
     let start = out.len();
     out.extend_from_slice(data);
     state.encrypt(&mut out[start..]);
