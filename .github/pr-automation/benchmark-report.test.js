@@ -113,7 +113,7 @@ test("report displays transmitted settings and counts runtime retries and repair
   const { renderBenchmarkReport } = require("./benchmark-report");
   const manifest = loadProfiles();
   const requested = { requestedModel: "z-ai/glm-5.3-flash", reasoningEffort: "high",
-    priceCap: manifest.priceCap, durationMs: 10, usageComplete: true };
+    requireParameters: true, durationMs: 10, usageComplete: true };
   const report = buildBenchmarkReport({
     manifest,
     cases: [{ id: "a" }],
@@ -240,4 +240,71 @@ test("the report shows a partial observed amount separately from the total", () 
   assert.match(markdown, /Experiment spend unavailable/);
   assert.match(markdown, /Billed component \| Estimated component \| Partial observed \| Unknown charges/);
   assert.match(markdown, /\| primary \| — \| — \| — \| \$0\.100000 \| 1 \|/);
+});
+
+
+// oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
+test("the selection reference permits ordinary catalog examples above its rates", () => {
+  const { renderBenchmarkReport } = require("./benchmark-report");
+  const manifest = loadProfiles();
+  const model = manifest.profiles[0].roles.classifier.model;
+  const report = buildBenchmarkReport({ manifest, catalog: {
+    [model]: { id: model, source: "fixture", observedOn: "2026-12-17", endpoints: [{
+      tag: "sample", provider_name: "Example", pricing: { prompt: "0.000002", completion: "0.000005", request: "0.01" },
+      supported_parameters: ["reasoning_effort", "tools", "tool_choice", "response_format", "structured_outputs"],
+      supports_tool_choice: { auto: true },
+    }] },
+  } });
+  assert.deepEqual(report.priceReference.rates, { prompt: 1.2, completion: 4, request: 0 });
+  assert.equal(Object.hasOwn(report, "priceCap"), false);
+  assert.equal(Object.hasOwn(report.observedPolicy, "priceCapMismatches"), false);
+  const example = report.unitPrices.find((price) => price.model === model);
+  assert.deepEqual([example.prompt, example.completion, example.request], [2, 5, 0.01]);
+  const markdown = renderBenchmarkReport(report);
+  assert.match(markdown, /Model-selection price reference \(z-ai\/glm-5\.4\) is \$1\.2/);
+  assert.match(markdown, /Ordinary catalog examples/);
+  assert.doesNotMatch(markdown, /price cap|price ceiling|qualifying routes/i);
+});
+
+// oracle: intent .github/actions/openai-agent/INTENT.md §Provider routing
+test("new primary settings require observed parameter routing while legacy preflight remains auditable", () => {
+  const manifest = loadProfiles();
+  const { id, roles } = manifest.profiles[0];
+  const onWire = { requestedModel: roles.classifier.model, reasoningEffort: roles.classifier.reasoning_effort };
+  const capped = { ...onWire, priceCap: manifest.priceReference.rates };
+  const report = buildBenchmarkReport({
+    manifest,
+    attempts: [
+      { phase: "preflight", diagnostics: { providerAttempts: [capped] } },
+      { phase: "primary", profileId: id, stage: "classifier", diagnostics: { providerAttempts: [
+        capped, { ...onWire, requireParameters: true }, { ...onWire, requireParameters: false },
+        { ...onWire, requireParameters: "true" },
+      ] } },
+    ],
+  });
+  assert.equal(report.observedPolicy.missingOnWireSettings, 3);
+  assert.equal(report.observedPolicy.modelEffortMismatches, 0);
+  assert.deepEqual(report.accounting.ledger[0].priceCap, capped.priceCap);
+  assert.equal(report.accounting.ledger[2].requireParameters, true);
+});
+
+// oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
+test("historical reports preserve the configured cap and its observed mismatches", () => {
+  const { renderBenchmarkReport } = require("./benchmark-report");
+  const current = loadProfiles();
+  const { rates: priceCap, ...priceReference } = current.priceReference;
+  const manifest = { ...current, priceReference, priceCap };
+  const { id, roles } = manifest.profiles[0];
+  const report = buildBenchmarkReport({ manifest, attempts: [
+    { phase: "primary", profileId: id, stage: "classifier", diagnostics: { providerAttempts: [{
+      requestedModel: roles.classifier.model, reasoningEffort: roles.classifier.reasoning_effort,
+      priceCap: { ...priceCap, request: 0.01 },
+    }] } },
+  ] });
+  assert.deepEqual(report.priceCap, priceCap);
+  assert.equal(report.observedPolicy.missingOnWireSettings, 0);
+  assert.equal(report.observedPolicy.priceCapMismatches, 1);
+  const markdown = renderBenchmarkReport(report);
+  assert.match(markdown, /Historical runtime price ceiling was \$1\.2/);
+  assert.match(markdown, /Historical price cap mismatches 1/);
 });
