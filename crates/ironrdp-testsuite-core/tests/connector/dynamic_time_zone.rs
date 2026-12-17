@@ -14,7 +14,7 @@ use ironrdp_testsuite_core::security_data::SERVER_SECURITY_DATA_WITHOUT_OPTIONAL
 
 fn eastern() -> DynamicTimeZone {
     DynamicTimeZone {
-        key_name: "Eastern Standard Time".to_owned(),
+        key_name: "Eastern Standard Time".into(),
         daylight_time_disabled: false,
     }
 }

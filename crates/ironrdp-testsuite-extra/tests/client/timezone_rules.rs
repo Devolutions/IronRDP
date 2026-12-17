@@ -41,10 +41,10 @@ fn end_of_day(month: Month, day_of_week: DayOfWeek, day: DayOfWeekOccurrence) ->
 fn without_daylight_time(bias: i32, standard_name: &str, daylight_name: &str) -> TimezoneInfo {
     TimezoneInfo {
         bias,
-        standard_name: standard_name.to_owned(),
+        standard_name: standard_name.into(),
         standard_date: OptionalSystemTime(None),
         standard_bias: 0,
-        daylight_name: daylight_name.to_owned(),
+        daylight_name: daylight_name.into(),
         daylight_date: OptionalSystemTime(None),
         daylight_bias: 0,
     }
@@ -97,7 +97,10 @@ fn windows_time_zones_are_named_as_windows_names_them() {
         let info = timezone_info_from_posix_tz("UTC0", Some(id), JUNE_2026).unwrap();
 
         assert_eq!(
-            (info.standard_name.as_str(), info.daylight_name.as_str()),
+            (
+                info.standard_name.to_native().unwrap().as_ref(),
+                info.daylight_name.to_native().unwrap().as_ref()
+            ),
             (*standard_name, *daylight_name),
             "{id}"
         );
@@ -247,10 +250,10 @@ const EASTERN_TRANSITIONS: &[(i64, u8)] = &[
 fn eastern_info() -> TimezoneInfo {
     TimezoneInfo {
         bias: 300,
-        standard_name: "Eastern Standard Time".to_owned(),
+        standard_name: "Eastern Standard Time".into(),
         standard_date: transition(Month::November, DayOfWeek::Sunday, DayOfWeekOccurrence::First, 2),
         standard_bias: 0,
-        daylight_name: "Eastern Daylight Time".to_owned(),
+        daylight_name: "Eastern Daylight Time".into(),
         daylight_date: transition(Month::March, DayOfWeek::Sunday, DayOfWeekOccurrence::Second, 2),
         daylight_bias: -60,
     }
@@ -296,10 +299,10 @@ fn stored_transitions_decide_a_year_the_footer_does_not_describe() {
         timezone_info_from_tzif(&sydney, Some("AUS Eastern Standard Time"), JUNE_2026),
         Some(TimezoneInfo {
             bias: -600,
-            standard_name: "AUS Eastern Standard Time".to_owned(),
+            standard_name: "AUS Eastern Standard Time".into(),
             standard_date: transition(Month::April, DayOfWeek::Sunday, DayOfWeekOccurrence::First, 3),
             standard_bias: 0,
-            daylight_name: "AUS Eastern Daylight Time".to_owned(),
+            daylight_name: "AUS Eastern Daylight Time".into(),
             daylight_date: transition(Month::October, DayOfWeek::Sunday, DayOfWeekOccurrence::First, 2),
             daylight_bias: -60,
         })
@@ -420,10 +423,10 @@ fn transition_before_new_year_in_standard_time_stays_in_the_year_before() {
         timezone_info_from_tzif(&london, None, JUNE_2025),
         Some(TimezoneInfo {
             bias: 0,
-            standard_name: "Client Local Time".to_owned(),
+            standard_name: "Client Local Time".into(),
             standard_date: transition(Month::October, DayOfWeek::Sunday, DayOfWeekOccurrence::Last, 2),
             standard_bias: 0,
-            daylight_name: String::new(),
+            daylight_name: "".into(),
             daylight_date: transition(Month::March, DayOfWeek::Sunday, DayOfWeekOccurrence::Last, 1),
             daylight_bias: -60,
         })
@@ -440,10 +443,10 @@ fn northern_hemisphere_daylight_saving_time() {
         info,
         Some(TimezoneInfo {
             bias: 300,
-            standard_name: "Eastern Standard Time".to_owned(),
+            standard_name: "Eastern Standard Time".into(),
             standard_date: transition(Month::November, DayOfWeek::Sunday, DayOfWeekOccurrence::First, 2),
             standard_bias: 0,
-            daylight_name: "Eastern Daylight Time".to_owned(),
+            daylight_name: "Eastern Daylight Time".into(),
             daylight_date: transition(Month::March, DayOfWeek::Sunday, DayOfWeekOccurrence::Second, 2),
             daylight_bias: -60,
         })
@@ -463,10 +466,10 @@ fn southern_hemisphere_daylight_saving_time() {
         info,
         Some(TimezoneInfo {
             bias: -600,
-            standard_name: "AUS Eastern Standard Time".to_owned(),
+            standard_name: "AUS Eastern Standard Time".into(),
             standard_date: transition(Month::April, DayOfWeek::Sunday, DayOfWeekOccurrence::First, 3),
             standard_bias: 0,
-            daylight_name: "AUS Eastern Daylight Time".to_owned(),
+            daylight_name: "AUS Eastern Daylight Time".into(),
             daylight_date: transition(Month::October, DayOfWeek::Sunday, DayOfWeekOccurrence::First, 2),
             daylight_bias: -60,
         })
@@ -495,8 +498,8 @@ fn windows_names_that_differ_from_the_key_name() {
     let info = timezone_info_from_posix_tz("IST-2IDT,M3.4.4/26,M10.5.0", Some("Israel Standard Time"), JUNE_2026)
         .expect("a valid TZ string");
 
-    assert_eq!(info.standard_name, "Jerusalem Standard Time");
-    assert_eq!(info.daylight_name, "Jerusalem Daylight Time");
+    assert_eq!(info.standard_name.to_native().unwrap(), "Jerusalem Standard Time");
+    assert_eq!(info.daylight_name.to_native().unwrap(), "Jerusalem Daylight Time");
 }
 
 /// The day after the fourth Thursday of March 2026, March 27, is its last Friday.
@@ -593,10 +596,10 @@ fn daylight_time_without_rules_uses_the_default_rules() {
         timezone_info_from_posix_tz("EST5EDT", None, JUNE_2026),
         Some(TimezoneInfo {
             bias: 300,
-            standard_name: "Client Local Time".to_owned(),
+            standard_name: "Client Local Time".into(),
             standard_date: transition(Month::November, DayOfWeek::Sunday, DayOfWeekOccurrence::First, 2),
             standard_bias: 0,
-            daylight_name: String::new(),
+            daylight_name: "".into(),
             daylight_date: transition(Month::March, DayOfWeek::Sunday, DayOfWeekOccurrence::Second, 2),
             daylight_bias: -60,
         })

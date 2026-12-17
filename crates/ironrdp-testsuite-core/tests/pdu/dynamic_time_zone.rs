@@ -16,7 +16,7 @@ fn reconnect_cookie() -> [u8; 28] {
 
 fn utc_disabled() -> DynamicTimeZone {
     DynamicTimeZone {
-        key_name: "UTC".to_owned(),
+        key_name: "UTC".into(),
         daylight_time_disabled: true,
     }
 }
@@ -110,7 +110,7 @@ fn reserved_fields_alone_carry_no_dynamic_time_zone() {
 fn empty_key_name_carries_no_dynamic_time_zone() {
     let optional_info = base_builder()
         .dynamic_time_zone(DynamicTimeZone {
-            key_name: String::new(),
+            key_name: "".into(),
             daylight_time_disabled: true,
         })
         .build();
@@ -147,7 +147,13 @@ fn terminating_null_is_not_part_of_the_key_name(#[case] key_name: &[u8], #[case]
 
     let decoded: ExtendedClientOptionalInfo = decode(&encoded).unwrap();
 
-    assert_eq!(decoded.dynamic_time_zone().map(|zone| zone.key_name.as_str()), expected);
+    assert_eq!(
+        decoded
+            .dynamic_time_zone()
+            .map(|zone| zone.key_name.to_native().unwrap())
+            .as_deref(),
+        expected
+    );
 }
 
 // oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1 (dynamicDSTTimeZoneKeyName is at most 254 bytes)
@@ -156,7 +162,7 @@ fn key_name_longer_than_254_bytes_is_not_encoded() {
     let encode_key_name = |key_name: String| {
         let optional_info = base_builder()
             .dynamic_time_zone(DynamicTimeZone {
-                key_name,
+                key_name: key_name.into(),
                 daylight_time_disabled: false,
             })
             .build();
@@ -207,7 +213,7 @@ fn key_name_without_disabled_flag_is_accepted() {
     assert_eq!(
         decoded.dynamic_time_zone(),
         Some(&DynamicTimeZone {
-            key_name: "UTC".to_owned(),
+            key_name: "UTC".into(),
             daylight_time_disabled: false,
         })
     );
@@ -223,7 +229,7 @@ proptest! {
         daylight_time_disabled in any::<bool>(),
         with_cookie in any::<bool>(),
     ) {
-        let dynamic_time_zone = DynamicTimeZone { key_name, daylight_time_disabled };
+        let dynamic_time_zone = DynamicTimeZone { key_name: key_name.into(), daylight_time_disabled };
         let optional_info = if with_cookie {
             base_builder().reconnect_cookie(reconnect_cookie()).dynamic_time_zone(dynamic_time_zone).build()
         } else {
@@ -234,4 +240,23 @@ proptest! {
         prop_assert_eq!(encoded.len(), optional_info.size());
         prop_assert_eq!(decode::<ExtendedClientOptionalInfo>(&encoded).unwrap(), optional_info);
     }
+}
+
+// oracle: MS-RDPBCGR 2.2.1.11.1.1.1.1 defines 32 WCHARs without reserving a terminator.
+#[test]
+fn full_width_time_zone_name_preserves_unpaired_surrogate() {
+    let mut packet = [0; 172];
+    packet[66..68].copy_from_slice(&0xd800u16.to_le_bytes());
+    let zone: TimezoneInfo = decode(&packet).unwrap();
+    assert_eq!(encode_vec(&zone).unwrap(), packet);
+}
+
+// oracle: MS-RDPBCGR 2.2.1.11.1.1.1.1 limits each time zone name to 32 WCHARs.
+#[test]
+fn oversized_time_zone_names_are_not_silently_truncated() {
+    let zone = TimezoneInfo {
+        daylight_name: "a".repeat(33).into(),
+        ..TimezoneInfo::default()
+    };
+    assert!(encode_vec(&zone).is_err());
 }

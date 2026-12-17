@@ -1654,7 +1654,7 @@ fn server_core_data_announces_dynamic_dst_to_a_client_that_supports_it() {
 #[test]
 fn dynamic_time_zone_is_kept_as_sent() {
     let sent = DynamicTimeZone {
-        key_name: "Eastern Standard Time".to_owned(),
+        key_name: "Eastern Standard Time".into(),
         daylight_time_disabled: true,
     };
     let mut client_info = CLIENT_INFO_UNICODE.clone();
