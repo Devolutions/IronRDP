@@ -361,6 +361,9 @@ impl DaemonOptions {
     }
 }
 
+/// Why a daemon or connection with a download directory refuses other device redirection.
+const DOWNLOAD_COMBINATION_ERROR: &str = "rdpdr download directory cannot be combined with other device redirection";
+
 /// The factory of the download-only `DL` device on this platform.
 #[cfg(windows)]
 type DownloadFactory = ironrdp_rdpdr_native::WindowsDownloadSinkFactory;
@@ -840,6 +843,13 @@ impl Daemon {
         if rdpdr_download_dir.is_some() {
             anyhow::bail!("rdpdr download directories are only available on Windows, macOS, and Linux");
         }
+        // Overlay may pre-enable smartcard via `ironrdp_smartcard` without a dedicated CLI flag.
+        let smartcard_default = smartcard || overlay.enable_smartcard().unwrap_or(false);
+        // Checked before the directory is opened, so a bad combination is reported whatever the directory is.
+        anyhow::ensure!(
+            rdpdr_download_dir.is_none() || (rdpdr_drives.is_empty() && !smartcard_default),
+            DOWNLOAD_COMBINATION_ERROR
+        );
         #[cfg(windows)]
         let download_backend_factory = rdpdr_download_dir
             .as_ref()
@@ -861,13 +871,6 @@ impl Daemon {
                 )
             })
             .transpose()?;
-        // Overlay may pre-enable smartcard via `ironrdp_smartcard` without a dedicated CLI flag.
-        let smartcard_default = smartcard || overlay.enable_smartcard().unwrap_or(false);
-        #[cfg(windows)]
-        anyhow::ensure!(
-            download_backend_factory.is_none() || (rdpdr_drives.is_empty() && !smartcard_default),
-            "rdpdr download directory cannot be combined with drives or smartcard redirection"
-        );
         #[cfg(windows)]
         let rdpdr_backend_factory = rdpdr_backend_factory(rdpdr_drives, smartcard_default)?;
         #[cfg(not(windows))]
@@ -1180,7 +1183,7 @@ impl Daemon {
         {
             return Err(Response::typed_error(
                 crate::ipc::AgentErrorCategory::InvalidRequest,
-                "rdpdr download directory cannot be combined with other device redirection",
+                DOWNLOAD_COMBINATION_ERROR,
             ));
         }
         #[cfg(windows)]
@@ -3255,10 +3258,11 @@ mod tests {
     use ironrdp_propertyset::PropertySet;
 
     use super::{
-        BoundedLog, ConnState, Daemon, DaemonOptions, Frame, Live, MAX_PENDING_RAIL_LAUNCHES, MAX_RAIL_RETAINED_EVENTS,
-        MAX_UNICODE_TEXT_CHARS, NowEndpoint, OperationManager, PointerBitmap, PointerState, RailLedger,
-        RdpdrDriveConfig, Request, ResizeError, Scancode, Session, consume_output, enqueue_unicode_text,
-        filetime_to_unix_secs, negotiate_until_session_ends, notify, spawn_output_consumer, system_time_to_filetime,
+        BoundedLog, ConnState, DOWNLOAD_COMBINATION_ERROR, Daemon, DaemonOptions, Frame, Live,
+        MAX_PENDING_RAIL_LAUNCHES, MAX_RAIL_RETAINED_EVENTS, MAX_UNICODE_TEXT_CHARS, NowEndpoint, OperationManager,
+        PointerBitmap, PointerState, RailLedger, RdpdrDriveConfig, Request, ResizeError, Scancode, Session,
+        consume_output, enqueue_unicode_text, filetime_to_unix_secs, negotiate_until_session_ends, notify,
+        spawn_output_consumer, system_time_to_filetime,
     };
     use crate::ipc::{AgentErrorCategory, Payload, Response};
     use ironrdp_rpc::ipc::{RailEventKind, RailExecuteRequest, RailLaunchInfo};
@@ -4769,9 +4773,9 @@ mod tests {
         .expect("valid Windows download directory");
     }
 
-    // oracle: mutant (keeping `DL` the only redirected device is this daemon's isolation policy, which MS-RDPEFS
-    // leaves to the client): a guard that lets smartcard, printer, port or drive redirection through, or one
-    // compiled only on Windows, so macOS and Linux log and ignore those requests.
+    // oracle: mutant a guard that lets smartcard, printer, port or drive redirection through, or one compiled only on
+    // Windows, so macOS and Linux log and ignore those requests. Keeping `DL` the only redirected device is this
+    // daemon's isolation policy (README "Download directory"), which MS-RDPEFS leaves to the client.
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     #[test]
     fn download_connections_reject_other_device_redirection() {
@@ -4798,9 +4802,44 @@ mod tests {
         smartcard.set_enable_smartcard(true);
         let mut drives = properties;
         drives.set_drives_to_redirect("*");
-        for requested in [smartcard, printers, ports, drives] {
-            assert!(daemon.prepare_connect(requested).is_err());
+        for (case, requested) in [
+            ("smartcard", smartcard),
+            ("printer", printers),
+            ("port", ports),
+            ("drive", drives),
+        ] {
+            assert!(
+                daemon.prepare_connect(requested).is_err(),
+                "{case} redirection must be refused"
+            );
         }
+    }
+
+    // oracle: mutant combining a download directory with startup drives; checked before the directory is opened.
+    #[cfg(windows)]
+    #[test]
+    fn download_directory_rejects_startup_drives() {
+        let drive = RdpdrDriveConfig::new(system_volume_root(), "System".to_owned()).expect("valid drive");
+        let options = DaemonOptions::default()
+            .with_rdpdr_download_dir(Some(PathBuf::from(r"Z:\not-opened")))
+            .with_rdpdr_drives(vec![drive]);
+        let error = Daemon::with_options(PropertySet::new(), options)
+            .err()
+            .expect("drives refused");
+        assert_eq!(error.to_string(), DOWNLOAD_COMBINATION_ERROR);
+    }
+
+    // oracle: mutant combining a download directory with startup smartcard redirection; checked before the directory
+    // is opened.
+    #[test]
+    fn download_directory_rejects_startup_smartcard() {
+        let options = DaemonOptions::default()
+            .with_rdpdr_download_dir(Some(std::env::current_dir().expect("directory").join("not-opened")))
+            .with_smartcard(true);
+        let error = Daemon::with_options(PropertySet::new(), options)
+            .err()
+            .expect("smartcard refused");
+        assert_eq!(error.to_string(), DOWNLOAD_COMBINATION_ERROR);
     }
 
     #[cfg(windows)]

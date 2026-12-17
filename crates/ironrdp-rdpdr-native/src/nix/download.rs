@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::download_policy::{allowed_access, check_write};
+use crate::download_policy::{admit_create, check_write};
 
 pub(super) fn handle(backend: &mut NixRdpdrBackend, request: ServerDriveIoRequest) -> PduResult<Vec<SvcMessage>> {
     let response = match request {
@@ -155,18 +155,7 @@ fn create(backend: &mut NixRdpdrBackend, request: DeviceCreateRequest) -> PduRes
             return Err(NtStatus::INVALID_PARAMETER);
         }
         let path = flat_path(&request.path)?;
-        let allowed_access = allowed_access();
-        if request.create_disposition != CreateDisposition::FILE_CREATE
-            || request.desired_access.bits() & !allowed_access.bits() != 0
-            || !request
-                .desired_access
-                .intersects(DesiredAccess::GENERIC_WRITE | DesiredAccess::FILE_WRITE_DATA_OR_FILE_ADD_FILE)
-            || request
-                .create_options
-                .intersects(CreateOptions::FILE_DIRECTORY_FILE | CreateOptions::FILE_DELETE_ON_CLOSE)
-        {
-            return Err(NtStatus::ACCESS_DENIED);
-        }
+        admit_create(&request)?;
         if backend.max_open_files <= backend.open_files.len() {
             return Err(NtStatus::INSUFFICIENT_RESOURCES);
         }

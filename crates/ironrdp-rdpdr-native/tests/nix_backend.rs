@@ -1077,22 +1077,42 @@ fn download_sink_unblocks_after_owned_file_is_removed() {
 // ironrdp-rdpdr-native README; the limits are this crate's choice, not protocol values. The cases match the Windows
 // sink's download_sink_enforces_write_boundaries.
 #[test]
-fn download_sink_bounds_write_lengths_and_offsets() {
+fn download_sink_bounds_the_write_length_the_file_end_and_offset_overflow() {
     let fixture = Fixture::new();
     let mut backend = download_backend(&fixture);
     let created = download_create(&mut backend, ".ircef-one.part");
     let file_id = response_file_id(&created);
-    for (offset, data, expected) in [
-        (0, vec![0x5a; 1_048_576], NtStatus::SUCCESS),
-        (0, vec![0x5a; 1_048_577], NtStatus::INVALID_PARAMETER),
-        (1_073_741_824, Vec::new(), NtStatus::SUCCESS),
-        (1_073_741_824, vec![1], NtStatus::INVALID_PARAMETER),
-        (u64::MAX, vec![1], NtStatus::INVALID_PARAMETER),
+    for (case, offset, data, expected) in [
+        ("a write of exactly 1 MiB", 0, vec![0x5a; 1_048_576], NtStatus::SUCCESS),
+        (
+            "a write over 1 MiB",
+            0,
+            vec![0x5a; 1_048_577],
+            NtStatus::INVALID_PARAMETER,
+        ),
+        (
+            "an empty write at the 1 GiB end",
+            1_073_741_824,
+            Vec::new(),
+            NtStatus::SUCCESS,
+        ),
+        (
+            "a write past the 1 GiB end",
+            1_073_741_824,
+            vec![1],
+            NtStatus::INVALID_PARAMETER,
+        ),
+        (
+            "an offset whose end overflows",
+            u64::MAX,
+            vec![1],
+            NtStatus::INVALID_PARAMETER,
+        ),
     ] {
         assert_eq!(
             response_status(&write(&mut backend, file_id, offset, &data)),
             expected,
-            "offset {offset}"
+            "{case}"
         );
     }
     assert_eq!(

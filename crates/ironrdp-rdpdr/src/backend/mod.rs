@@ -23,7 +23,9 @@ pub trait RdpdrBackend: AsAny + fmt::Debug + Send {
     ///
     /// The limit excludes the static-channel header and is ignored when other device types are configured. A message
     /// over it fails the channel, so a backend sizes it for the largest request it serves, such as a
-    /// [2.2.1.4.4] Device Write Request. The default leaves messages unbounded.
+    /// [2.2.1.4.4] Device Write Request. The default leaves messages unbounded, which ordinary drive backends keep:
+    /// a drive serves reads and writes of any size the server asks for, so only a backend with its own write limit,
+    /// such as a download sink, can bound the message before reassembly.
     ///
     /// [3.1.5.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a542bf19-1c86-4c80-ab3e-61449653abf6
     /// [2.2.1.4.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/2e25f0aa-a4ce-4ff3-ad62-ab6098280a3a

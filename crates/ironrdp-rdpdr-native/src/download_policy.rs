@@ -1,7 +1,7 @@
 //! The limits both download sinks enforce, kept in one place so that the POSIX and Windows policies cannot drift
 //! apart.
 
-use ironrdp_rdpdr::pdu::efs::{DesiredAccess, NtStatus};
+use ironrdp_rdpdr::pdu::efs::{CreateDisposition, CreateOptions, DesiredAccess, DeviceCreateRequest, NtStatus};
 
 /// The largest write one [2.2.1.4.4] Device Write Request may carry, which bounds each write allocation.
 ///
@@ -19,8 +19,30 @@ pub(crate) const MAX_DOWNLOAD_MESSAGE_SIZE: usize = 4 /* SharedHeader */
     + 20 /* Padding */
     + MAX_WRITE_LENGTH;
 
+/// Admits a [2.2.1.4.1] Device Create Request, or refuses it with `STATUS_ACCESS_DENIED`.
+///
+/// The request must make a new file (`FILE_CREATE`) for writing, ask for no access beyond [`allowed_access`], and
+/// be neither a directory, a delete-on-close file, nor an open by file ID. Other create options only tune the I/O of
+/// the open, and `AllocationSize` is only a size hint, so both sinks accept and ignore them.
+///
+/// [2.2.1.4.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/5f71f6d2-d9ff-40c2-bdb5-a739447d3c3e
+pub(crate) fn admit_create(request: &DeviceCreateRequest) -> Result<(), NtStatus> {
+    let refused_options =
+        CreateOptions::FILE_DIRECTORY_FILE | CreateOptions::FILE_DELETE_ON_CLOSE | CreateOptions::FILE_OPEN_BY_FILE_ID;
+    if request.create_disposition != CreateDisposition::FILE_CREATE
+        || request.desired_access.bits() & !allowed_access().bits() != 0
+        || !request
+            .desired_access
+            .intersects(DesiredAccess::GENERIC_WRITE | DesiredAccess::FILE_WRITE_DATA_OR_FILE_ADD_FILE)
+        || request.create_options.intersects(refused_options)
+    {
+        return Err(NtStatus::ACCESS_DENIED);
+    }
+    Ok(())
+}
+
 /// The access a download create may ask for: writing the new file and its attributes, and deleting it.
-pub(crate) fn allowed_access() -> DesiredAccess {
+fn allowed_access() -> DesiredAccess {
     DesiredAccess::GENERIC_WRITE
         | DesiredAccess::FILE_WRITE_DATA_OR_FILE_ADD_FILE
         | DesiredAccess::FILE_APPEND_DATA_OR_FILE_ADD_SUBDIRECTORY

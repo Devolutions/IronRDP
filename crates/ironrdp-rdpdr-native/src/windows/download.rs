@@ -22,7 +22,7 @@ use ironrdp_rdpdr::{RdpdrBackend, RdpdrBackendFactory, RdpdrBackendFactoryResult
 use ironrdp_svc::SvcMessage;
 
 use super::file_table::FileTable;
-use crate::download_policy::{MAX_DOWNLOAD_MESSAGE_SIZE, allowed_access, check_write};
+use crate::download_policy::{MAX_DOWNLOAD_MESSAGE_SIZE, admit_create, check_write};
 
 use super::handles::{FILE_CREATED_INFORMATION, FileHandle, FileOpenOptions, RootDirectory};
 use super::path::RelativePath;
@@ -225,18 +225,9 @@ impl WindowsDownloadSink {
             return Err(NtStatus::INVALID_PARAMETER);
         }
         let name = flat_name(&request.path)?;
-        let allowed_access = allowed_access();
-        let allowed_options = CreateOptions::FILE_NON_DIRECTORY_FILE | CreateOptions::FILE_SYNCHRONOUS_IO_NONALERT;
-        if request.create_disposition != CreateDisposition::FILE_CREATE
-            || request.desired_access.bits() & !allowed_access.bits() != 0
-            || !request
-                .desired_access
-                .intersects(DesiredAccess::GENERIC_WRITE | DesiredAccess::FILE_WRITE_DATA_OR_FILE_ADD_FILE)
-            || request.create_options.bits() & !allowed_options.bits() != 0
-            || request.allocation_size != 0
-        {
-            return Err(NtStatus::ACCESS_DENIED);
-        }
+        admit_create(request)?;
+        // The sink opens every file the same way, whatever I/O options the server asked for.
+        let open_options = CreateOptions::FILE_NON_DIRECTORY_FILE | CreateOptions::FILE_SYNCHRONOUS_IO_NONALERT;
 
         let reservation = self
             .open_files
@@ -253,7 +244,7 @@ impl WindowsDownloadSink {
             file_attributes: FileAttributes::FILE_ATTRIBUTE_NORMAL.bits(),
             share_access: 0,
             create_disposition: u32::from(CreateDisposition::FILE_CREATE),
-            create_options: allowed_options.bits(),
+            create_options: open_options.bits(),
         };
         let (handle, information) = match self.root.directory.open_child(&name, options) {
             Ok(result) => result,

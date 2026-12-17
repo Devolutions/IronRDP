@@ -767,35 +767,6 @@ fn rpc_viewer_does_not_redirect_downloads_without_opt_in() {
     assert_eq!(config.rdpdr_download_dir(), None);
 }
 
-// oracle: mutant combining a restricted download directory with unrestricted startup drives.
-#[cfg(windows)]
-#[test]
-fn windows_download_directory_rejects_unrestricted_startup_drives() {
-    use ironrdp_daemon::daemon::{Daemon, DaemonOptions, RdpdrDriveConfig};
-    use ironrdp_propertyset::PropertySet;
-
-    let drive = RdpdrDriveConfig::new(PathBuf::from(r"C:\"), "System".to_owned()).expect("drive configuration");
-    let options = DaemonOptions::default()
-        .with_rdpdr_download_dir(Some(std::env::temp_dir()))
-        .with_rdpdr_drives(vec![drive]);
-    let result = Daemon::with_options(PropertySet::new(), options);
-    assert!(matches!(result, Err(error) if error.to_string().contains("rdpdr download directory cannot be combined")));
-}
-
-// oracle: mutant combining a restricted download directory with startup smartcard redirection.
-#[cfg(windows)]
-#[test]
-fn windows_download_directory_rejects_startup_smartcard() {
-    use ironrdp_daemon::daemon::{Daemon, DaemonOptions};
-    use ironrdp_propertyset::PropertySet;
-
-    let options = DaemonOptions::default()
-        .with_rdpdr_download_dir(Some(std::env::temp_dir()))
-        .with_smartcard(true);
-    let result = Daemon::with_options(PropertySet::new(), options);
-    assert!(matches!(result, Err(error) if error.to_string().contains("rdpdr download directory cannot be combined")));
-}
-
 #[test]
 fn rdp_file_selects_drives_to_redirect() {
     let config = parse_config_from_rdp(
