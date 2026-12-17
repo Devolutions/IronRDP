@@ -206,6 +206,60 @@ async fn color_pointer_exceeding_the_negotiated_ceiling_is_dropped(
     assert!(updates.next().await.is_none());
 }
 
+fn square_color_pointer(side: u16) -> DisplayUpdate {
+    DisplayUpdate::ColorPointer(ColorPointer {
+        cache_index: 0,
+        width: side,
+        height: side,
+        hot_x: 0,
+        hot_y: 0,
+        and_mask: vec![0; usize::from(side).div_ceil(16) * 2 * usize::from(side)],
+        xor_mask: vec![0xAA; (usize::from(side) * 3).next_multiple_of(2) * usize::from(side)],
+    })
+}
+
+fn square_alpha_pointer(side: u16) -> DisplayUpdate {
+    DisplayUpdate::RGBAPointer(RGBAPointer {
+        cache_index: 0,
+        width: side,
+        height: side,
+        hot_x: 0,
+        hot_y: 0,
+        data: [10, 20, 30, 255].repeat(usize::from(side) * usize::from(side)),
+    })
+}
+
+// oracle: spec MS-RDPBCGR §2.2.7.2.7 (LARGE_POINTER_FLAG_96x96 raises the Color/New Pointer Update ceiling from 32x32
+// to 96x96; LARGE_POINTER_FLAG_384x384 enables the Large Pointer Update, up to 384x384) and §2.2.7.1.5 (the Large
+// Pointer Update stores into the pointer cache, so a zero pointerCacheSize rules it out). The bound a display handler
+// sees is the largest pointer the encoder sends, and one pixel more is dropped.
+// mutant: a flag check or branch swapped, or the pointer cache ignored, so the bound disagrees with what is sent
+#[rstest::rstest]
+#[case::no_flags(20, LargePointerSupportFlags::empty(), 32)]
+#[case::flag_96(20, LargePointerSupportFlags::UP_TO_96X96_PIXELS, 96)]
+#[case::flag_384(20, LargePointerSupportFlags::UP_TO_384X384_PIXELS, 384)]
+#[case::both_flags(20, LargePointerSupportFlags::all(), 384)]
+#[case::both_flags_without_pointer_cache(0, LargePointerSupportFlags::all(), 96)]
+#[case::flag_384_without_pointer_cache(0, LargePointerSupportFlags::UP_TO_384X384_PIXELS, 32)]
+#[tokio::test]
+async fn max_pointer_size_is_the_largest_pointer_sent(
+    #[case] pointer_cache_size: u16,
+    #[case] flags: LargePointerSupportFlags,
+    #[case] expected: u16,
+) {
+    let mut encoder = test_encoder(pointer_cache_size, flags);
+    assert_eq!(encoder.max_pointer_size(), expected);
+    for (side, sent) in [(expected, true), (expected + 1, false)] {
+        let color = encoder.update(square_color_pointer(side)).next().await.is_some();
+        assert_eq!(color, sent, "{side}x{side} ColorPointer");
+        // An RGBAPointer needs the pointer cache at any size.
+        if pointer_cache_size != 0 {
+            let alpha = encoder.update(square_alpha_pointer(side)).next().await.is_some();
+            assert_eq!(alpha, sent, "{side}x{side} RGBAPointer");
+        }
+    }
+}
+
 // oracle: spec MS-RDPBCGR §2.2.9.1.1.4.4 (xorMaskData is a bottom-up DIB, whose 32 bpp pixels are B, G, R, A)
 // A colored pointer from a server keeps its colors and orientation on the client: blue stays blue, not orange.
 #[rstest::rstest]
