@@ -61,6 +61,7 @@ pub struct BuilderDone {
     #[cfg(feature = "usb")]
     usb_factory: Option<Box<dyn DeviceFactory>>,
     honor_client_desktop_size: Option<DesktopSize>,
+    honor_client_monitor_layout: bool,
     auto_reconnect_cookie: Option<ServerAutoReconnect>,
     auto_reconnect_on_request: bool,
     logon_notification_on_request: bool,
@@ -182,6 +183,7 @@ impl RdpServerBuilder<WantsDisplay> {
                 #[cfg(feature = "usb")]
                 usb_factory: None,
                 honor_client_desktop_size: None,
+                honor_client_monitor_layout: false,
                 connection_policy,
                 auto_reconnect_cookie: None,
                 auto_reconnect_on_request: false,
@@ -224,6 +226,7 @@ impl RdpServerBuilder<WantsDisplay> {
                 #[cfg(feature = "usb")]
                 usb_factory: None,
                 honor_client_desktop_size: None,
+                honor_client_monitor_layout: false,
                 connection_policy,
                 auto_reconnect_cookie: None,
                 auto_reconnect_on_request: false,
@@ -370,6 +373,22 @@ impl RdpServerBuilder<BuilderDone> {
     /// [`request_initial_size`]: crate::RdpServerDisplay::request_initial_size
     pub fn with_honor_client_desktop_size(mut self, max: Option<DesktopSize>) -> Self {
         self.state.honor_client_desktop_size = max;
+        self
+    }
+
+    /// Announce the client's monitor layout instead of one primary monitor on initial activation.
+    /// Enable this only if the display implements the topology in [`ConnectionInfo::client_monitors`].
+    /// A supplied layout must be valid and match the negotiated desktop size, or the connection fails.
+    /// That size includes any limit set by [`Self::with_honor_client_desktop_size`].
+    /// Without a layout the server still announces one monitor.
+    ///
+    /// On reactivation the server omits the optional Monitor Layout PDU because the initial layout may be stale.
+    /// For graphics pipeline updates, queue a reset with the current monitors before [`DisplayUpdate::GraphicsResize`].
+    ///
+    /// [`ConnectionInfo::client_monitors`]: crate::ConnectionInfo::client_monitors
+    #[must_use]
+    pub fn with_honor_client_monitor_layout(mut self, enabled: bool) -> Self {
+        self.state.honor_client_monitor_layout = enabled;
         self
     }
 
@@ -605,6 +624,7 @@ impl RdpServerBuilder<BuilderDone> {
                 max_request_size: self.state.max_request_size,
                 remote_app: self.state.remote_app,
                 honor_client_desktop_size: self.state.honor_client_desktop_size,
+                honor_client_monitor_layout: self.state.honor_client_monitor_layout,
                 connection_policy: self.state.connection_policy,
                 remotefx_quant: self.state.remotefx_quant,
                 remotefx_entropy_coder: self.state.remotefx_entropy_coder,

@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use ironrdp::connector;
 use ironrdp::core::{Encode as _, encode_vec, impl_as_any};
+use ironrdp::displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp::dvc::DrdynvcClient;
 use ironrdp::echo::client::EchoClient;
 use ironrdp::pdu::bitmap::{BitmapData, BitmapUpdateData, Compression};
@@ -6043,7 +6044,8 @@ impl GfxServerFactory for WindowGfxFactory {
 /// Display that forwards each Display Control layout it receives, without applying it.
 struct LayoutDisplay {
     display: TestDisplay,
-    layouts: UnboundedSender<(u16, u16)>,
+    monitor_count: u32,
+    layouts: UnboundedSender<DisplayControlMonitorLayout>,
 }
 
 #[async_trait::async_trait]
@@ -6056,12 +6058,134 @@ impl RdpServerDisplay for LayoutDisplay {
         self.display.updates(ctx).await
     }
 
-    fn request_layout(&mut self, layout: ironrdp::displaycontrol::pdu::DisplayControlMonitorLayout) {
-        let (width, height) = layout.desktop_size();
-        self.layouts
-            .send((u16::try_from(width).unwrap(), u16::try_from(height).unwrap()))
-            .unwrap();
+    async fn monitor_count(&mut self) -> u32 {
+        self.monitor_count
     }
+
+    fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
+        self.layouts.send(layout).unwrap();
+    }
+}
+
+// oracle: spec MS-RDPBCGR §2.2.12.1 and §2.2.1.3.10 (the session's layout and corresponding monitor attributes).
+// oracle: mutant flattening a live layout or dropping a scale-only change before the display sees it.
+#[tokio::test]
+async fn monitor_layout_survives_activation_and_live_display_changes() {
+    use ironrdp::displaycontrol::client::DisplayControlClient;
+    use ironrdp::displaycontrol::pdu::{DeviceScaleFactor, MonitorLayoutEntry, MonitorOrientation};
+
+    let (layouts, mut requests) = mpsc::unbounded_channel();
+    let (_display_tx, display_rx) = mpsc::unbounded_channel();
+    let seen = Arc::new(StdMutex::new(None));
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_tls(test_tls_identity().make_acceptor().unwrap())
+        .with_no_input()
+        .with_display_handler(LayoutDisplay {
+            display: TestDisplay {
+                rx: Arc::new(Mutex::new(display_rx)),
+                offers_display_control: true,
+            },
+            monitor_count: 2,
+            layouts,
+        })
+        .with_connection_handler(Some(Box::new(ConnectionInfoRecorder(Arc::clone(&seen)))))
+        .with_honor_client_monitor_layout(true)
+        .build();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serve = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        Box::pin(server.run_connection(stream)).await
+    };
+    let client = async {
+        let monitors = vec![
+            gcc::Monitor {
+                left: -512,
+                top: 0,
+                right: -1,
+                bottom: 767,
+                flags: gcc::MonitorFlags::empty(),
+            },
+            gcc::Monitor {
+                left: 0,
+                top: 0,
+                right: 511,
+                bottom: 767,
+                flags: gcc::MonitorFlags::PRIMARY,
+            },
+        ];
+        let attributes = [150, 200].map(|desktop_scale_factor| gcc::ExtendedMonitorInfo {
+            physical_width: 240,
+            physical_height: 360,
+            orientation: gcc::MonitorOrientation::Portrait,
+            desktop_scale_factor,
+            device_scale_factor: 140,
+        });
+        let mut config = default_client_config();
+        config.monitor_layout = Some(gcc::ClientMonitorData {
+            monitors: monitors.clone(),
+        });
+        config.monitor_extended_layout = Some(gcc::ClientMonitorExtendedData {
+            extended_monitors_info: attributes.to_vec(),
+        });
+        let (mut framed, result) = connect_client(addr, |client_addr| {
+            connector::ClientConnector::new(config, client_addr).with_static_channel(
+                DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))),
+            )
+        })
+        .await;
+        assert_eq!(result.monitor_layout.unwrap().monitors, monitors);
+        let mut stage = ActiveStageBuilder {
+            static_channels: result.static_channels,
+            user_channel_id: result.user_channel_id,
+            io_channel_id: result.io_channel_id,
+            message_channel_id: result.message_channel_id,
+            share_id: result.share_id,
+            compression_type: result.compression_type,
+            enable_server_pointer: result.enable_server_pointer,
+            pointer_software_rendering: result.pointer_software_rendering,
+        }
+        .build();
+        let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+        let scaled = |entry: MonitorLayoutEntry, scale| {
+            entry
+                .with_orientation(MonitorOrientation::Portrait)
+                .with_physical_dimensions(240, 360)
+                .unwrap()
+                .with_device_scale_factor(DeviceScaleFactor::Scale140Percent)
+                .with_desktop_scale_factor(scale)
+                .unwrap()
+        };
+        let secondary = MonitorLayoutEntry::new_secondary(512, 768)
+            .unwrap()
+            .with_position(-512, 0)
+            .unwrap();
+        let primary = scaled(MonitorLayoutEntry::new_primary(512, 768).unwrap(), 200);
+        let rescaled = DisplayControlMonitorLayout::new(&[scaled(secondary, 175), primary.clone()]).unwrap();
+        let removed = DisplayControlMonitorLayout::new(&[primary]).unwrap();
+        for layout in [rescaled, removed] {
+            let frame = loop {
+                if let Some(frame) = stage.encode_monitor_layout(&layout) {
+                    break frame.unwrap();
+                }
+                serve_one_pdu(&mut stage, &mut framed, &mut image).await;
+            };
+            framed.write_all(&frame).await.unwrap();
+            assert_eq!(requests.recv().await.unwrap(), layout);
+        }
+        let info = seen.lock().unwrap().take().unwrap();
+        assert_eq!(info.client_monitors, monitors);
+        assert_eq!(info.client_monitors_ex, attributes);
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            result = serve => panic!("server ended before the display updates: {result:?}"),
+            () = client => {}
+        }
+    })
+    .await
+    .expect("monitor changes reached the display");
 }
 
 /// An `ironrdp-client` session with RDPGFX and Display Control against a server whose
@@ -6069,7 +6193,7 @@ impl RdpServerDisplay for LayoutDisplay {
 struct GfxResizeSession {
     pipelines: Arc<StdMutex<Vec<ironrdp_server::GfxServerHandle>>>,
     events: UnboundedSender<ServerEvent>,
-    layouts: UnboundedReceiver<(u16, u16)>,
+    layouts: UnboundedReceiver<DisplayControlMonitorLayout>,
     input: ironrdp_client::rdp::RdpInputSender,
     output: ironrdp_client::output_channel::OutputEventReceiver,
 }
@@ -6120,6 +6244,7 @@ where
                 rx: Arc::new(Mutex::new(display_rx)),
                 offers_display_control: true,
             },
+            monitor_count: 1,
             layouts: layout_tx,
         })
         .with_gfx_factory(Some(Box::new(WindowGfxFactory {
@@ -6183,7 +6308,7 @@ async fn graphics_reset_completes_resize_and_releases_the_next_layout_without_re
     with_gfx_resize_session(Duration::from_secs(15), |mut session| async move {
         session.wait_for_graphics().await;
         session.resize(1200, 800);
-        assert_eq!(session.layouts.recv().await, Some((1200, 800)));
+        assert_eq!(session.layouts.recv().await.unwrap().desktop_size(), (1200, 800));
         session.resize(1600, 900);
         tokio::time::sleep(Duration::from_millis(50)).await;
         // The final reset is server-initiated, with no request outstanding.
@@ -6217,7 +6342,7 @@ async fn graphics_reset_completes_resize_and_releases_the_next_layout_without_re
                 loop {
                     tokio::select! {
                         layout = session.layouts.recv() => {
-                            assert_eq!(layout, Some((1600, 900)));
+                            assert_eq!(layout.unwrap().desktop_size(), (1600, 900));
                             break;
                         }
                         output = session.output.recv() => match output.expect("client remains connected") {
@@ -6262,7 +6387,7 @@ async fn graphics_resize_without_a_reset_falls_back_to_reconnecting() {
     with_gfx_resize_session(Duration::from_secs(15), |mut session| async move {
         session.wait_for_graphics().await;
         session.resize(1200, 800);
-        assert_eq!(session.layouts.recv().await, Some((1200, 800)));
+        assert_eq!(session.layouts.recv().await.unwrap().desktop_size(), (1200, 800));
         loop {
             match session.output.recv().await.expect("client reports the fallback") {
                 RdpOutputEvent::DisplayResizeFallback(reason) => {

@@ -455,16 +455,55 @@ async fn graphics_resize_keeps_the_display_session() {
     // mutant: GraphicsResize handled as Resize, which sends Deactivate All and starts a new display session.
     let (sender, receiver) = mpsc::channel(2);
     let (mut server, pipeline) = graphics_pipeline_server(receiver);
+    let events = server.event_sender().clone();
     let (client, server_stream) = tokio::io::duplex(16 * 1024);
     let client = async move {
         let mut client = TokioFramed::new(client);
-        start_graphics_pipeline(&mut client).await;
+        let (dvc, graphics) = start_graphics_pipeline(&mut client).await;
         let size = DesktopSize {
-            width: 1024,
-            height: 768,
+            width: 1920,
+            height: 1080,
         };
-        resize_pipeline(&pipeline, size);
+        let (surface, messages) = {
+            let handle = pipeline.lock().unwrap().clone().unwrap();
+            let mut gfx = handle.lock().unwrap();
+            gfx.resize_with_monitors(size.width, size.height, super::acceptor::dual_monitors());
+            let surface = gfx.create_surface(640, 480).unwrap();
+            let messages = ironrdp_dvc::encode_dvc_messages(
+                gfx.channel_id().unwrap(),
+                gfx.drain_output(),
+                ironrdp_svc::ChannelFlags::empty(),
+            )
+            .unwrap();
+            (surface, messages)
+        };
+        events
+            .send(ServerEvent::Egfx(ironrdp_server::EgfxServerMessage::SendMessages {
+                messages,
+            }))
+            .unwrap();
         sender.send(DisplayUpdate::GraphicsResize(size)).await.unwrap();
+        // oracle: spec MS-RDPEGFX §2.2.2.14 (the reset describes the session, not the first surface).
+        let mut decoder = ironrdp_graphics::zgfx::Decompressor::new();
+        let mut pdus = Vec::new();
+        for _ in 0..2 {
+            let DrdynvcServerPdu::Data(data) = read_dvc(&mut client, dvc).await else {
+                panic!("expected graphics data");
+            };
+            assert_eq!(data.channel_id(), graphics);
+            let DrdynvcDataPdu::Data(data) = data else {
+                panic!("expected unfragmented graphics data");
+            };
+            let mut bytes = Vec::new();
+            decoder.decompress(data.data(), &mut bytes).unwrap();
+            pdus.push(decode::<GfxPdu>(&bytes).unwrap());
+        }
+        let [GfxPdu::ResetGraphics(reset), GfxPdu::CreateSurface(created)] = pdus.as_slice() else {
+            panic!("expected one graphics reset before the first surface");
+        };
+        assert_eq!((reset.width, reset.height), (1920, 1080));
+        assert_eq!(reset.monitors, super::acceptor::dual_monitors());
+        assert_eq!(created.surface_id, surface);
         // A new display session would not see this update: `Display` hands its receiver to the first one only.
         sender.send(DisplayUpdate::HidePointer).await.unwrap();
         let (action, frame) = tokio::time::timeout(Duration::from_secs(5), client.read_pdu())
@@ -779,7 +818,7 @@ async fn assert_reactivates_at(client: &mut TokioFramed<DuplexStream>, size: Des
 
 /// Connects a client that advertises the graphics pipeline, opens the pipeline's channel and completes its capability
 /// exchange, so the server's pipeline is ready once this returns.
-async fn start_graphics_pipeline(client: &mut TokioFramed<DuplexStream>) {
+async fn start_graphics_pipeline(client: &mut TokioFramed<DuplexStream>) -> (u16, u32) {
     let activation = super::activation::play_client_with_graphics_pipeline(
         client,
         ClientNetworkData {
@@ -830,7 +869,7 @@ async fn start_graphics_pipeline(client: &mut TokioFramed<DuplexStream>) {
         if let DrdynvcServerPdu::Data(data) = read_dvc(client, *dvc).await
             && data.channel_id() == graphics
         {
-            break;
+            return (*dvc, graphics);
         }
     }
 }
