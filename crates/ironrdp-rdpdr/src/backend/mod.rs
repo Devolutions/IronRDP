@@ -18,10 +18,15 @@ use crate::pdu::esp::PortIoRequest;
 
 /// Device redirection backend interface.
 pub trait RdpdrBackend: AsAny + fmt::Debug + Send {
-    /// Bounds inbound RDPDR messages on a filesystem-only channel before reassembly.
+    /// Bounds inbound RDPDR messages on a filesystem-only channel before [3.1.5.2.2.1] Reassembly of Chunked Virtual
+    /// Channel Data.
     ///
-    /// The limit excludes the static-channel header and is ignored when other device types are configured.
-    /// The default leaves messages unbounded.
+    /// The limit excludes the static-channel header and is ignored when other device types are configured. A message
+    /// over it fails the channel, so a backend sizes it for the largest request it serves, such as a
+    /// [2.2.1.4.4] Device Write Request. The default leaves messages unbounded.
+    ///
+    /// [3.1.5.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a542bf19-1c86-4c80-ab3e-61449653abf6
+    /// [2.2.1.4.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/2e25f0aa-a4ce-4ff3-ad62-ab6098280a3a
     fn max_filesystem_message_size(&self) -> Option<usize> {
         None
     }

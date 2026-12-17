@@ -346,6 +346,11 @@ impl NixRdpdrBackend {
     /// Cleanup failures are logged, reported by close, reset, and device removal, and can leave incomplete files.
     /// Publication commits the file and makes its handle immutable to further protocol mutations.
     /// The pre-reassembly message limit applies only when the channel has no other device types.
+    /// A [2.2.1.4.1] Device Create Request makes only new files, and a [2.2.1.4.4] Device Write Request writes at
+    /// most 1 MiB at a time.
+    ///
+    /// [2.2.1.4.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/5f71f6d2-d9ff-40c2-bdb5-a739447d3c3e
+    /// [2.2.1.4.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/2e25f0aa-a4ce-4ff3-ad62-ab6098280a3a
     pub fn new_download_sink(file_base: String) -> std::io::Result<Self> {
         let root = Arc::new(DownloadRoot::open(&file_base)?);
         let mut backend = Self::new(file_base);
@@ -462,6 +467,11 @@ impl NixRdpdrBackendFactory {
     }
 
     /// Restricts filesystem requests to new downloads, pinning the directory for all channels.
+    ///
+    /// The backends serve requests as [`NixRdpdrBackend::new_download_sink`] does: a [2.2.1.4.1] Device Create
+    /// Request makes only new files.
+    ///
+    /// [2.2.1.4.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/5f71f6d2-d9ff-40c2-bdb5-a739447d3c3e
     pub fn with_download_sink(mut self) -> std::io::Result<Self> {
         self.download_root = Some(Arc::new(DownloadRoot::open(&self.file_base)?));
         Ok(self)

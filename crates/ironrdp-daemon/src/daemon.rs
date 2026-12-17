@@ -940,27 +940,10 @@ impl Daemon {
     ///
     /// Panics if the daemon or session state mutex is poisoned.
     pub fn current_frame(&self) -> Option<Frame> {
-        self.current_frame_with_session_id().map(|(frame, _)| frame)
-    }
-
-    /// Returns the latest framebuffer and the ID of the session that produced it.
-    ///
-    /// The ID stays the same for a daemon session and differs from other sessions in the same daemon.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the daemon or session state mutex is poisoned.
-    pub fn current_frame_with_session_id(&self) -> Option<(Frame, u64)> {
         let guard = self.state.lock().expect("daemon state poisoned");
-        guard.as_ref().and_then(|session| {
-            session
-                .live
-                .lock()
-                .expect("session live state poisoned")
-                .frame
-                .clone()
-                .map(|frame| (frame, session.id))
-        })
+        guard
+            .as_ref()
+            .and_then(|session| session.live.lock().expect("session live state poisoned").frame.clone())
     }
 
     /// Returns the latest remote pointer generation and state.

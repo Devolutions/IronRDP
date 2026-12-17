@@ -80,6 +80,33 @@ fn download_sink_creates_only_new_files() {
     assert_eq!(std::fs::read(existing).expect("read protected fixture"), b"private");
 }
 
+// oracle: spec MS-RDPEFS §3.2.5.2.3 - a create whose Path is a DOS device name, compared case-insensitively, MUST
+// complete with STATUS_ACCESS_DENIED
+// oracle: mutant creating a DOS device name in the download directory
+#[test]
+fn download_sink_denies_dos_device_names() {
+    let fixture = Fixture::new();
+    let mut backend = WindowsDownloadSinkFactory::new(&fixture.root)
+        .expect("pin download directory")
+        .build();
+    backend.restore_drive(1).expect("activate download device");
+
+    for path in [r"\nul", r"\COM1", r"\Lpt9", r"\clock$"] {
+        let mut create = create_request(path, CreateDisposition::FILE_CREATE);
+        create.desired_access = DesiredAccess::FILE_WRITE_DATA_OR_FILE_ADD_FILE | DesiredAccess::DELETE;
+        let response = backend
+            .handle_drive_io_request(ServerDriveIoRequest::ServerCreateDriveRequest(create))
+            .expect("complete create");
+        assert_eq!(response_status(&response), NtStatus::ACCESS_DENIED, "{path}");
+    }
+    // The fixture's own subdirectory is all the download directory holds.
+    let names: Vec<_> = std::fs::read_dir(&fixture.root)
+        .expect("list download directory")
+        .map(|entry| entry.expect("read directory entry").file_name())
+        .collect();
+    assert_eq!(names, ["root"]);
+}
+
 // oracle: mutant dropping writes or ignoring the server-specified file offset.
 #[test]
 fn download_sink_writes_at_the_requested_offset() {
@@ -255,7 +282,7 @@ fn download_sink_reset_cleans_and_invalidates_open_files() {
             write_data: b"stale".to_vec(),
         }))
         .expect("complete stale write");
-    assert_eq!(response_status(&response), NtStatus::INVALID_HANDLE);
+    assert_eq!(response_status(&response), NtStatus::UNSUCCESSFUL);
 }
 
 // oracle: mutant allowing an oversized filesystem message to be reassembled.
@@ -589,7 +616,7 @@ fn download_sink_drive_removal_cleans_open_files() {
             write_data: b"stale".to_vec(),
         }))
         .expect("complete stale write");
-    assert_eq!(response_status(&response), NtStatus::INVALID_HANDLE);
+    assert_eq!(response_status(&response), NtStatus::UNSUCCESSFUL);
     backend.add_drive(1).expect("reactivate download device");
 }
 

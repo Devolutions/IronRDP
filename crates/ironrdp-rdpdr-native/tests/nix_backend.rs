@@ -373,7 +373,7 @@ fn download_sink_rejects_renames_with_another_devices_file_id() {
     assert!(!fixture.share.join("finished.txt").exists());
 }
 
-// oracle: spec MS-RDPEFS §3.1.5.2 (an unknown FileId cannot identify an open device).
+// oracle: spec MS-RDPEFS §3.1.5.2 - a FileId that no create returned SHOULD get STATUS_UNSUCCESSFUL.
 #[test]
 fn download_sink_rejects_closes_for_unowned_file_ids() {
     let fixture = Fixture::new();
@@ -381,7 +381,57 @@ fn download_sink_rejects_closes_for_unowned_file_ids() {
 
     let response = close(&mut backend, u32::MAX);
 
-    assert_ne!(response_status(&response), NtStatus::SUCCESS);
+    assert_eq!(response_status(&response), NtStatus::UNSUCCESSFUL);
+}
+
+// oracle: spec MS-RDPEFS §3.2.5.2.3 - a create whose Path is a DOS device name, compared case-insensitively, MUST
+// complete with STATUS_ACCESS_DENIED
+// oracle: mutant creating a DOS device name in the download directory
+#[rstest]
+#[case::nul(r"\nul")]
+#[case::com(r"\COM1")]
+#[case::lpt(r"\Lpt9")]
+#[case::clock(r"\clock$")]
+fn download_sink_denies_dos_device_names(#[case] path: &str) {
+    let fixture = Fixture::new();
+    let mut backend = download_backend(&fixture);
+
+    let response = download_create(&mut backend, path);
+
+    assert_eq!(response_status(&response), NtStatus::ACCESS_DENIED);
+    assert_eq!(
+        std::fs::read_dir(&fixture.share)
+            .expect("list download directory")
+            .count(),
+        0
+    );
+}
+
+// oracle: spec MS-FSA §2.1.5.15.3 - a FALSE DeletePending sets Open.Link.IsDeleted back to FALSE
+// oracle: mutant a cancelled delete keeping the file refused for writes until it closes
+#[test]
+fn download_sink_writes_again_after_a_cancelled_delete() {
+    let fixture = Fixture::new();
+    let mut backend = download_backend(&fixture);
+    let file_id = response_file_id(&download_create(&mut backend, ".file.part"));
+
+    assert_eq!(
+        response_status(&set_information(&mut backend, file_id, delete_pending(true))),
+        NtStatus::SUCCESS
+    );
+    assert_eq!(
+        response_status(&write(&mut backend, file_id, 0, b"refused")),
+        NtStatus::ACCESS_DENIED
+    );
+    assert_eq!(
+        response_status(&set_information(&mut backend, file_id, delete_pending(false))),
+        NtStatus::SUCCESS
+    );
+    assert_eq!(
+        response_status(&write(&mut backend, file_id, 0, b"kept")),
+        NtStatus::SUCCESS
+    );
+    assert_eq!(std::fs::read(fixture.share.join(".file.part")).unwrap(), b"kept");
 }
 
 // oracle: spec MS-RDPEFS §2.2.1.5.1 and §2.2.3.4.1
@@ -692,13 +742,21 @@ fn with_fstat_fault(test_name: &str, test: impl FnOnce(&std::path::Path, &std::p
     let marker = fixture.sandbox.join("fstat-fault");
     let library = fixture.sandbox.join("fstat-fault.dylib");
     std::fs::write(&marker, []).unwrap();
-    let compiler = std::process::Command::new("cc")
+    let compiler = match std::process::Command::new("cc")
         .args(["-std=c11", "-dynamiclib", "-O2"])
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fstat_fault.c"))
         .arg("-o")
         .arg(&library)
         .output()
-        .expect("compile fstat fault library");
+    {
+        Ok(output) => output,
+        // The fault injection needs a C compiler; without one there is nothing to inject.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipping {test_name}: no C compiler to build the fstat fault library");
+            return;
+        }
+        Err(error) => panic!("could not run the C compiler: {error}"),
+    };
     assert!(
         compiler.status.success(),
         "could not compile fstat fault library: {}",
@@ -1036,9 +1094,10 @@ fn download_sink_refuses_existing_links_directories_and_special_files() {
         std::fs::read(fixture.share.join("existing")).expect("existing"),
         b"keep"
     );
+    // oracle: spec MS-RDPEFS §3.1.5.2 - a FileId that no create returned SHOULD get STATUS_UNSUCCESSFUL.
     assert_eq!(
         response_status(&set_information(&mut backend, 999, delete_pending(true))),
-        NtStatus::NO_SUCH_FILE
+        NtStatus::UNSUCCESSFUL
     );
 }
 
