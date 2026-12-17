@@ -335,7 +335,7 @@ mod tests {
         assert_eq!(name.into_wire(), bytes[4..]);
     }
 
-    // oracle: regression #2832
+    // oracle: mutant an odd native length silently truncated to a whole number of units.
     #[test]
     fn native_file_name_rejects_partial_units() {
         let bytes = [1, 0, 0, 0, 65];
@@ -614,7 +614,7 @@ mod tests {
         }
     }
 
-    fn wire_name(information: &FileInformationClass) -> &UnframedString {
+    fn file_name(information: &FileInformationClass) -> String {
         match information {
             FileInformationClass::BothDirectory(information) => &information.file_name,
             FileInformationClass::FullDirectory(information) => &information.file_name,
@@ -622,10 +622,9 @@ mod tests {
             FileInformationClass::Directory(information) => &information.file_name,
             _ => panic!("expected a directory information class"),
         }
-    }
-
-    fn file_name(information: &FileInformationClass) -> String {
-        wire_name(information).to_native().unwrap().into_owned()
+        .to_native()
+        .unwrap()
+        .into_owned()
     }
 
     fn directory_create_request(path: &str) -> DeviceCreateRequest {

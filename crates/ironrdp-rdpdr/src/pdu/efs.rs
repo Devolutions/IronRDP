@@ -2400,7 +2400,7 @@ pub(crate) enum UnsupportedDriveIoRequest {
         length: u32,
     },
     QueryVolumeInformation(DeviceIoRequest),
-    QueryDirectory(DeviceIoRequest),
+    QueryDirectory(DeviceIoRequest, NtStatus),
     /// IRP_MJ_DIRECTORY_CONTROL with a MinorFunction MS-RDPEFS does not describe.
     DirectoryControl(DeviceIoRequest),
 }
@@ -2447,7 +2447,7 @@ impl ServerDriveIoRequest {
             Err(
                 UnsupportedDriveIoRequest::SetInformation { .. }
                 | UnsupportedDriveIoRequest::QueryVolumeInformation(_)
-                | UnsupportedDriveIoRequest::QueryDirectory(_),
+                | UnsupportedDriveIoRequest::QueryDirectory(..),
             ) => Err(invalid_field_err!(
                 "ServerDriveIoRequest::decode",
                 "FsInformationClass",
@@ -2498,10 +2498,10 @@ impl ServerDriveIoRequest {
             },
             MajorFunction::DirectoryControl => match dev_io_req.minor_function {
                 MinorFunction::IRP_MN_QUERY_DIRECTORY => {
-                    match ServerDriveQueryDirectoryRequest::decode_class(dev_io_req, src)? {
-                        ClassDecode::Supported(req) => req.into(),
-                        ClassDecode::Unsupported { device_io_request, .. } => {
-                            return Ok(Err(UnsupportedDriveIoRequest::QueryDirectory(device_io_request)));
+                    match ServerDriveQueryDirectoryRequest::decode_or_reject(dev_io_req, src)? {
+                        Ok(req) => req.into(),
+                        Err((header, status)) => {
+                            return Ok(Err(UnsupportedDriveIoRequest::QueryDirectory(header, status)));
                         }
                     }
                 }
@@ -2676,6 +2676,14 @@ pub struct DeviceCreateRequest {
     pub path: String,
 }
 
+// Replacing an unpaired surrogate or truncating at an embedded NUL could select a different file.
+fn native_path(bytes: &[u8]) -> Option<String> {
+    UnframedString::from_utf16le_bytes(bytes)?
+        .into_native()
+        .ok()
+        .filter(|path| !path.contains('\0'))
+}
+
 impl DeviceCreateRequest {
     const FIXED_PART_SIZE: usize = 4  // DesiredAccess
                                  + 8  // AllocationSize
@@ -2705,11 +2713,7 @@ impl DeviceCreateRequest {
         let path_length: usize = cast_length!("DeviceCreateRequest", "path_length", src.read_u32(), in: src)?;
 
         ensure_size!(ctx: "DeviceCreateRequest", in: src, size: path_length);
-        // Replacing an unpaired surrogate or truncating at an embedded NUL could select a different file.
-        let Some(path) = UnframedString::from_utf16le_bytes(src.read_slice(path_length))
-            .and_then(|name| name.into_native().ok())
-            .filter(|path| !path.contains('\0'))
-        else {
+        let Some(path) = native_path(src.read_slice(path_length)) else {
             return Ok(Err(dev_io_req));
         };
 
@@ -2724,6 +2728,7 @@ impl DeviceCreateRequest {
             path,
         }))
     }
+
     pub fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(ctx: "DeviceCreateRequest", in: dst, size: self.size());
         self.device_io_request.encode(dst)?;
@@ -4434,11 +4439,19 @@ impl ServerDriveQueryDirectoryRequest {
     const FIXED_PART_SIZE: usize = 4 /* FsInformationClass */ + 1 /* InitialQuery */ + 4 /* PathLength */ + 23 /* Padding */;
 
     pub fn decode(device_io_request: DeviceIoRequest, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
-        Self::decode_class(device_io_request, src)?
-            .supported_or_invalid("ServerDriveQueryDirectoryRequest::decode", "file_info_class_lvl")
+        Self::decode_or_reject(device_io_request, src)?.map_err(|(_, status)| {
+            if status == NtStatus::OBJECT_NAME_INVALID {
+                invalid_field_err!("ServerDriveQueryDirectoryRequest", "path", "invalid query path", in: src)
+            } else {
+                invalid_field_err!("ServerDriveQueryDirectoryRequest", "file_info_class_lvl", "received invalid level", in: src)
+            }
+        })
     }
 
-    fn decode_class(device_io_request: DeviceIoRequest, src: &mut ReadCursor<'_>) -> DecodeResult<ClassDecode<Self>> {
+    fn decode_or_reject(
+        device_io_request: DeviceIoRequest,
+        src: &mut ReadCursor<'_>,
+    ) -> DecodeResult<Result<Self, (DeviceIoRequest, NtStatus)>> {
         ensure_fixed_part_size!(in: src);
         let file_info_class_lvl = FileInformationClassLevel::from(src.read_u32());
         let initial_query = src.read_u8();
@@ -4458,10 +4471,7 @@ impl ServerDriveQueryDirectoryRequest {
                 | FileInformationClassLevel::FILE_NAMES_INFORMATION
         ) {
             read_padding!(src, path_length);
-            return Ok(ClassDecode::Unsupported {
-                device_io_request,
-                length: path_length_field,
-            });
+            return Ok(Err((device_io_request, NtStatus::NOT_SUPPORTED)));
         }
 
         let path = if initial_query == 0 {
@@ -4470,10 +4480,13 @@ impl ServerDriveQueryDirectoryRequest {
             read_padding!(src, path_length);
             String::new()
         } else {
-            decode_string(src.read_slice(path_length), CharacterSet::Unicode, true)?
+            let Some(path) = native_path(src.read_slice(path_length)) else {
+                return Ok(Err((device_io_request, NtStatus::OBJECT_NAME_INVALID)));
+            };
+            path
         };
 
-        Ok(ClassDecode::Supported(Self {
+        Ok(Ok(Self {
             device_io_request,
             file_info_class_lvl,
             initial_query,

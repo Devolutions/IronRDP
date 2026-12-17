@@ -666,7 +666,7 @@ fn port_ioctl_codes_are_named() {
     );
 }
 
-// oracle: regression #2832
+// oracle: mutant an invalid port name reaches the backend or fails the channel.
 #[test]
 fn invalid_port_path_completes_create_without_calling_the_backend() {
     let mut channel = acknowledged_ports(Box::new(RecordingPortBackend::default()));

@@ -1892,8 +1892,12 @@ fn malformed_create_path_fails_only_that_request(#[case] path: &[u8]) {
     let mut channel = acknowledged_drive();
     let mut request = encoded_create_request(u32::try_from(path.len()).unwrap());
     request.extend_from_slice(path);
+    // oracle: mutant an invalid name forwarded to the backend or rejected as a channel error.
     let completion = single_drive_completion(&mut channel, &request, NtStatus::OBJECT_NAME_INVALID);
-    assert_eq!(&completion[16..], &[0; 5]);
+    // oracle: spec MS-RDPEFS §2.2.1.5.1
+    assert_eq!(completion.len(), 21);
+    assert_eq!(read_u32(&completion[16..]), 0);
+    // oracle: mutant a bad path leaves the next drive request undispatchable.
 
     let mut close = encoded_drive_device_io_request(MajorFunction::Close, MinorFunction::from(0));
     close.extend_from_slice(&[0; 32]);
@@ -1904,6 +1908,18 @@ fn malformed_create_path_fails_only_that_request(#[case] path: &[u8]) {
             .to_string()
             .contains("noop RDPDR backend")
     );
+}
+
+// oracle: mutant an unpaired surrogate in the search pattern fails the whole channel.
+#[test]
+fn malformed_initial_query_fails_only_that_request() {
+    let mut channel = acknowledged_drive();
+    let mut request = encoded_drive_query_directory_request(3);
+    let path_offset = request.len() - 4;
+    request[path_offset..path_offset + 2].copy_from_slice(&0xd800u16.to_le_bytes());
+    let completion = single_drive_completion(&mut channel, &request, NtStatus::OBJECT_NAME_INVALID);
+    // oracle: spec MS-RDPEFS §2.2.3.4.10
+    assert_eq!(read_u32(&completion[16..]), 0);
 }
 
 #[test]
@@ -3955,7 +3971,7 @@ fn directory_entries_preserve_surrogates(
     assert_eq!(encode_to_vec(wire.len(), |dst| entry.encode(dst)), wire);
 }
 
-// oracle: regression #2832
+// oracle: mutant an odd name length rejected or its final byte left in the cursor.
 #[test]
 fn odd_directory_name_length_consumes_the_partial_unit_without_reading_the_next_field() {
     let mut wire = vec![0; 12];
@@ -3968,6 +3984,7 @@ fn odd_directory_name_length_consumes_the_partial_unit_without_reading_the_next_
         &mut src,
     )
     .unwrap();
+    // oracle: spec MS-FSCC §2.4.33
     assert_eq!(src.remaining(), &[0xaa, 0xbb]);
     let FileInformationClass::Names(names) = entry else {
         panic!("expected names")
