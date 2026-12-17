@@ -12,7 +12,7 @@
 
 use core::fmt;
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ironrdp_core::{AsAny, EncodeResult, ReadCursor, WriteCursor, impl_as_any};
 use ironrdp_pdu::gcc::ChannelName;
@@ -25,7 +25,7 @@ use crate::pdu::efs::{
     ClientDriveNotifyChangeDirectoryResponse, ClientDriveQueryDirectoryResponse, ClientDriveQueryInformationResponse,
     ClientDriveQuerySecurityResponse, ClientDriveQueryVolumeInformationResponse, ClientDriveSetInformationResponse,
     ClientDriveSetSecurityResponse, ClientNameRequest, CoreCapability, CoreCapabilityKind, CreateDisposition,
-    CreateOptions, DesiredAccess, DeviceAnnounceHeader, DeviceCloseRequest, DeviceCloseResponse, DeviceControlRequest,
+    CreateOptions, DesiredAccess, DeviceAnnounceHeader, DeviceType, DeviceCloseRequest, DeviceCloseResponse, DeviceControlRequest,
     DeviceControlResponse, DeviceCreateRequest, DeviceCreateResponse, DeviceFlushBuffersRequest,
     DeviceFlushBuffersResponse, DeviceIoRequest, DeviceIoResponse, DeviceReadRequest, DeviceReadResponse,
     DeviceWriteRequest, DeviceWriteResponse, FileAttributes, FileInformationClass, FileInformationClassLevel,
@@ -543,6 +543,9 @@ pub struct RdpdrServer {
     /// `DeviceEntry`: the header already exposes `device_id()`, `device_type()`, and
     /// `preferred_dos_name()`, which is everything a registry entry needs.
     devices: HashMap<u32, DeviceAnnounceHeader>,
+    /// Printers this server has put in XPS mode with DR_PRN_USING_XPS. MS-RDPEPC 3.2.5.1.2 has the client mark the
+    /// printer, not one job, and no message takes the mark back, so they stay in XPS mode until they go away.
+    xps_printers: HashSet<u32>,
     pending_irps: IrpTracker,
     backend: Box<dyn RdpdrServerBackend>,
 }
@@ -597,6 +600,7 @@ impl RdpdrServer {
             state: RdpdrServerState::Initializing,
             client_id: 0,
             devices: HashMap::new(),
+            xps_printers: HashSet::new(),
             pending_irps: IrpTracker::new(),
             backend,
         }
@@ -671,6 +675,8 @@ impl RdpdrServer {
         for device in announce.device_list {
             let device_id = device.device_id();
             let accepted = decisions.iter().any(|(id, accepted)| *id == device_id && *accepted);
+            // A device announced again under the same id is a new device, in no mode yet.
+            self.xps_printers.remove(&device_id);
             let result_code = if accepted {
                 self.devices.insert(device_id, device);
                 NtStatus::SUCCESS
@@ -689,6 +695,7 @@ impl RdpdrServer {
         self.backend.try_on_device_remove(&remove.device_list)?;
         for device_id in &remove.device_list {
             self.devices.remove(device_id);
+            self.xps_printers.remove(device_id);
         }
         // The server removes the device's file system driver (MS-RDPEFS 3.3.5.2.2), so nothing is left to use a
         // completion of a request outstanding on it, and the client discards the requests it gets for a device it has
@@ -717,15 +724,23 @@ impl RdpdrServer {
         };
 
         let (major_function, minor_function, info_class, volume_info_class) = pending.completion_classifiers();
+        let printer = self
+            .devices
+            .get(&device_io_response.device_id)
+            .is_some_and(|device| device.device_type() == DeviceType::Print);
         // The request is no longer tracked, and the client has sent the only completion it will send for it.
-        let pdu = RdpdrPdu::decode_io_completion(
-            major_function,
-            minor_function,
-            info_class,
-            volume_info_class,
-            device_io_response,
-            src,
-        )
+        let pdu = if printer && matches!(pending, PendingIrp::Create) {
+            DeviceCreateResponse::decode_printer(device_io_response, src).map(RdpdrPdu::DeviceCreateResponse)
+        } else {
+            RdpdrPdu::decode_io_completion(
+                major_function,
+                minor_function,
+                info_class,
+                volume_info_class,
+                device_io_response,
+                src,
+            )
+        }
         .inspect_err(|_| self.report_abandoned(&[completion_id]))
         .map_err(|e| decode_err!(e))?;
 
@@ -953,7 +968,9 @@ impl RdpdrServer {
     ///
     /// With `xps`, a [MS-RDPEPC 2.2.2.2] Server Printer Set XPS Mode (DR_PRN_USING_XPS) message goes first, so the
     /// client takes the job's data as an XPS document rather than as data for its printer driver. A client accepts
-    /// it only for a printer it announced with `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`.
+    /// it only for a printer it announced with `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`. The client then keeps the
+    /// printer in XPS mode (MS-RDPEPC 3.2.5.1.2), so the message goes once per printer, and a later job without
+    /// `xps` is an error until the printer is removed or announced again.
     ///
     /// The job's data then goes in [`Self::drive_write`] requests on the file the create completes with, and
     /// [`Self::drive_close`] ends the job.
@@ -964,8 +981,15 @@ impl RdpdrServer {
         if self.state != RdpdrServerState::Active {
             return Err(pdu_other_err!("RdpdrServer", "printer I/O requires an active session"));
         }
+        let in_xps_mode = self.xps_printers.contains(&device_id);
+        if in_xps_mode && !xps {
+            return Err(pdu_other_err!(
+                "RdpdrServer",
+                "the printer is in XPS mode, so its jobs must be XPS documents"
+            ));
+        }
         let mut messages = Vec::with_capacity(2);
-        if xps {
+        if xps && !in_xps_mode {
             messages.push(SvcMessage::from(PrinterUsingXps {
                 printer_id: device_id,
                 flags: 0,
@@ -982,6 +1006,9 @@ impl RdpdrServer {
                 ),
             })?,
         );
+        if xps {
+            self.xps_printers.insert(device_id);
+        }
         Ok(messages)
     }
 
@@ -1421,6 +1448,7 @@ impl SvcProcessor for RdpdrServer {
                 let devices = self.devices.keys().copied().collect::<Vec<_>>();
                 self.backend.on_reinitialize(&devices)?;
                 self.devices.clear();
+                self.xps_printers.clear();
                 let abandoned = self.pending_irps.abandon_all();
                 self.report_abandoned(&abandoned);
                 self.state = RdpdrServerState::AwaitingAnnounce;

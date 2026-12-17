@@ -3,14 +3,15 @@
 use ironrdp_core::{decode, encode_vec};
 use ironrdp_rdpdr::pdu::RdpdrPdu;
 use ironrdp_rdpdr::pdu::efs::{
-    ClientDeviceListAnnounce, ClientNameRequest, ClientNameRequestUnicodeFlag, DeviceAnnounceHeader, Devices,
+    CreateDisposition, CreateOptions, DesiredAccess,
+    ClientDeviceListAnnounce, ClientDeviceListRemove, ClientNameRequest, ClientNameRequestUnicodeFlag, DeviceAnnounceHeader, Devices,
     RDPDR_PRINTER_ANNOUNCE_FLAG_ASCII, RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER,
     RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT, VERSION_MINOR_RDP51, VersionAndIdPdu, VersionAndIdPduKind,
 };
 use ironrdp_rdpdr::server::{RdpdrServer, RdpdrServerMessage};
 use ironrdp_svc::SvcProcessor as _;
 
-use super::{TrackingServerBackend, completion_id_of, handshake_to_active, read_u32};
+use super::{TrackingServerBackend, announce_drive, completion_id_of, handshake_to_active, read_u32};
 
 /// The capability types of the server's Server Core Capability Request.
 fn advertised_capabilities(redirects_printers: bool) -> Vec<u16> {
@@ -176,6 +177,12 @@ fn printer_server() -> RdpdrServer {
         ..TrackingServerBackend::default()
     }));
     handshake_to_active(&mut server);
+    announce_printer(&mut server);
+    server
+}
+
+/// Announces printer 5, which takes XPS.
+fn announce_printer(server: &mut RdpdrServer) {
     let announce = encode_vec(&RdpdrPdu::ClientDeviceListAnnounce(ClientDeviceListAnnounce {
         device_list: vec![DeviceAnnounceHeader::new_printer_announce(
             5,
@@ -188,7 +195,6 @@ fn printer_server() -> RdpdrServer {
     }))
     .unwrap();
     server.process(&announce).unwrap();
-    server
 }
 
 // oracle: spec MS-RDPEPC 2.2.2.2 (Component RDPDR_CTYP_PRN 0x5052, PacketId PAKID_PRN_USING_XPS 0x5543, PrinterId,
@@ -217,7 +223,7 @@ fn printer_create_switches_to_xps_before_opening_a_pathless_job() {
     assert_eq!(create.len(), 4 + 20 + 32);
     assert_eq!(read_u32(&create[create.len() - 4..]), 0); // PathLength
 
-    let plain = server
+    let plain = printer_server()
         .drive_request(RdpdrServerMessage::PrinterCreate {
             device_id: 5,
             xps: false,
@@ -256,10 +262,21 @@ fn printer_create_completion_reaches_the_backend() {
     );
 }
 
-// oracle: spec MS-RDPEFS 2.2.1.5.1: Information may be skipped only when IoStatus is STATUS_SUCCESS.
-// mutant: accepting a failed create response that ends at its FileId.
+/// A create completion for `device_id` with `io_status` that ends at its FileId.
+fn create_completion_without_information(device_id: u32, completion_id: u32, io_status: u32) -> Vec<u8> {
+    let mut completion = vec![0x72, 0x44, 0x43, 0x49]; // RDPDR_CTYP_CORE, PAKID_CORE_DEVICE_IOCOMPLETION
+    completion.extend_from_slice(&device_id.to_le_bytes());
+    completion.extend_from_slice(&completion_id.to_le_bytes());
+    completion.extend_from_slice(&io_status.to_le_bytes());
+    completion.extend_from_slice(&0u32.to_le_bytes()); // FileId
+    completion
+}
+
+// oracle: spec MS-RDPEPC 2.2.2.10: DR_PRN_CREATE_RSP ends at FileId whatever IoStatus is.
+// oracle: spec MS-RDPEFS 2.2.1.5.1: a drive's DR_CREATE_RSP may skip Information only when IoStatus is STATUS_SUCCESS.
+// oracle: mutant requiring Information of a failed printer create, or no longer requiring it of a failed drive create.
 #[test]
-fn failed_create_completion_still_needs_its_information() {
+fn failed_create_completion_needs_its_information_only_for_a_drive() {
     let mut server = printer_server();
     let request = server
         .drive_request(RdpdrServerMessage::PrinterCreate {
@@ -267,10 +284,50 @@ fn failed_create_completion_still_needs_its_information() {
             xps: true,
         })
         .unwrap();
-    let mut completion = vec![0x72, 0x44, 0x43, 0x49];
-    completion.extend_from_slice(&5u32.to_le_bytes());
-    completion.extend_from_slice(&request.completion_id.to_le_bytes());
-    completion.extend_from_slice(&0xC000_0022u32.to_le_bytes()); // IoStatus: STATUS_ACCESS_DENIED
-    completion.extend_from_slice(&0u32.to_le_bytes());
-    assert!(server.process(&completion).is_err());
+    // IoStatus: STATUS_ACCESS_DENIED
+    let printer = create_completion_without_information(5, request.completion_id, 0xC000_0022);
+    assert!(server.process(&printer).unwrap().is_empty());
+    assert_eq!(
+        server.downcast_backend::<TrackingServerBackend>().unwrap().completions,
+        vec!["create"]
+    );
+
+    announce_drive(&mut server, 7);
+    let request = server
+        .drive_request(RdpdrServerMessage::Create {
+            device_id: 7,
+            path: "\\file.txt".to_owned(),
+            desired_access: DesiredAccess::FILE_READ_DATA_OR_FILE_LIST_DIRECTORY,
+            create_disposition: CreateDisposition::FILE_OPEN,
+            create_options: CreateOptions::empty(),
+        })
+        .unwrap();
+    let drive = create_completion_without_information(7, request.completion_id, 0xC000_0022);
+    assert!(server.process(&drive).is_err());
+}
+
+// oracle: spec MS-RDPEPC 3.2.5.1.2: DR_PRN_USING_XPS marks the printer, not one job, as being in XPS mode, and no
+// message clears the mark; 3.3.5.1.2: the server sends it when it chooses XPS for the printer.
+// oracle: mutant forgetting the mode between jobs, sending the switch for every XPS job, or keeping the mode for a
+// printer announced again.
+#[test]
+fn a_printer_stays_in_xps_mode_until_it_is_announced_again() {
+    let mut server = printer_server();
+    let create = |server: &mut RdpdrServer, xps: bool| {
+        server
+            .drive_request(RdpdrServerMessage::PrinterCreate { device_id: 5, xps })
+            .map(|request| request.messages.len())
+    };
+    assert_eq!(create(&mut server, true).unwrap(), 2);
+    assert!(create(&mut server, false).is_err());
+    assert_eq!(create(&mut server, true).unwrap(), 1);
+
+    let remove = encode_vec(&RdpdrPdu::ClientDeviceListRemove(ClientDeviceListRemove {
+        device_list: vec![5],
+    }))
+    .unwrap();
+    server.process(&remove).unwrap();
+    announce_printer(&mut server);
+    assert_eq!(create(&mut server, false).unwrap(), 1);
+    assert_eq!(create(&mut server, true).unwrap(), 2);
 }
