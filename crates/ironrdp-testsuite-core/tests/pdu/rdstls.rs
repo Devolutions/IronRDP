@@ -180,25 +180,27 @@ fn authentication_bytes(username: &[u8], domain: &[u8]) -> Vec<u8> {
     .concat()
 }
 
-// oracle: property round-trip
 #[test]
 fn authentication_preserves_unpaired_surrogates() {
     // The user name contains a lone high surrogate and the domain contains a lone low surrogate.
     let bytes = authentication_bytes(&[4, 0, 0, 0xd8, 0, 0], &[4, 0, 0, 0xdc, 0, 0]);
     let request = decode::<RdstlsPasswordAuthenticationRequest>(&bytes).unwrap();
+    // oracle: reference std::char::decode_utf16
     assert!(request.username.to_native().is_err());
     assert!(request.domain.to_native().is_err());
+    // oracle: property round-trip
     assert_eq!(encode_vec(&request).unwrap(), bytes);
 }
 
-// oracle: spec MS-RDPBCGR §2.2.17.2
 #[rstest::rstest]
 #[case::missing(&[2, 0, b'u', 0], &[0, 0])]
 #[case::redundant(&[6, 0, b'u', 0, 0, 0, 0, 0], &[4, 0, 0, 0, 0, 0])]
 fn authentication_normalizes_terminators(#[case] username: &[u8], #[case] domain: &[u8]) {
-    // Accept noncanonical inputs for compatibility, then emit one counted terminator per field.
     let bytes = authentication_bytes(username, domain);
+    // oracle: regression #2826
+    // Preserve the compatibility policy of accepting missing and redundant terminators.
     let request = decode::<RdstlsPasswordAuthenticationRequest>(&bytes).unwrap();
+    // oracle: spec MS-RDPBCGR §2.2.17.2
     let expected = authentication_bytes(&[4, 0, b'u', 0, 0, 0], &[2, 0, 0, 0]);
     assert_eq!(encode_vec(&request).unwrap(), expected);
 }
@@ -210,15 +212,16 @@ fn authentication_rejects_incomplete_code_units() {
     assert!(decode::<RdstlsPasswordAuthenticationRequest>(&bytes).is_err());
 }
 
-// oracle: spec MS-RDPBCGR §2.2.17.2
 #[test]
 fn authentication_cannot_encode_a_name_whose_terminator_overflows_the_prefix() {
     // The largest even byte count fits on input but leaves no room for a counted terminator.
     let length = u16::MAX - 1;
     let mut name = length.to_le_bytes().to_vec();
     name.extend_from_slice(&[0, 0xd8].repeat(usize::from(length) / 2));
+    // oracle: regression #2826
     let bytes = authentication_bytes(&name, &[2, 0, 0, 0]);
     let request = decode::<RdstlsPasswordAuthenticationRequest>(&bytes).unwrap();
     assert_eq!(request.username.utf16_len(), usize::from(length) / 2);
+    // oracle: spec MS-RDPBCGR §2.2.17.2
     assert!(encode_vec(&request).is_err());
 }
