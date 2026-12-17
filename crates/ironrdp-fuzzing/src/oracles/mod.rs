@@ -1190,6 +1190,7 @@ pub fn mmr_handler_process(input: &[u8]) {
                     | ClientRequest::Statistics { renderer, .. } => renderer,
                     ClientRequest::WebRtc { .. } => continue,
                 };
+                // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (RPC_R_INITIALIZE detaches the previous local renderer from its callbacks, and a renderer without a local renderer has nothing to report)
                 assert!(
                     self.initialized.contains(renderer),
                     "{request:?} names a renderer the processor does not keep, or one not initialized"
@@ -1200,6 +1201,7 @@ pub fn mmr_handler_process(input: &[u8]) {
         /// Checks that the processor passes a playback request only for a renderer whose latest initialization
         /// succeeded, as Windows App has no local renderer for the others.
         fn check_playback(&self, renderer: RendererId) {
+            // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (the renderer's message handler drops the five playback requests while the renderer has no local renderer)
             assert!(
                 self.initialized.contains(&renderer),
                 "a playback request for {renderer:?}, which is not initialized"
@@ -1208,6 +1210,7 @@ pub fn mmr_handler_process(input: &[u8]) {
 
         fn check(&self, handler: &MmrMediaHandler) {
             let kept = __test::kept(handler);
+            // oracle: mutant renderer kept by the handler after the processor released it; engine renderer left open after its release
             assert!(
                 kept.acquired.iter().eq(self.kept.iter()),
                 "the handler's renderers are not the processor's: {kept:?}"
@@ -1220,22 +1223,28 @@ pub fn mmr_handler_process(input: &[u8]) {
             );
             for (renderer, streams) in &kept.engine {
                 let playing = &kept.renderers[renderer];
+                // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (each RPC_R_INITIALIZE drops the renderer's demuxer streams and hands the new local renderer only the new ones)
                 assert!(
                     streams.iter().all(|stream| playing.streams.contains(stream)),
                     "{renderer:?} plays a stream it reads no frames for: {kept:?}"
                 );
+                // oracle: mutant stream end counted twice
                 assert_eq!(
                     playing.ended.iter().collect::<BTreeSet<_>>().len(),
                     playing.ended.len(),
                     "{renderer:?} counts a stream's end twice: {kept:?}"
                 );
             }
+            // oracle: mutant renderer mapping limit not enforced; layer group limit not enforced
             assert!(kept.layer_groups.len() <= MAX_PLACEMENTS);
             assert!(kept.mappings.len() + kept.unscoped_mappings.len() <= MAX_PLACEMENTS);
+            // oracle: mutant mapping kept after its renderer is released
             assert!(
                 kept.mappings.iter().all(|renderer| !self.released.contains(renderer)),
                 "a mapping outlived its released renderer: {kept:?}"
             );
+            // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Overlay (mapping creation does not look at the renderer's initialization)
+            // oracle: mutant mapping without a source dropped while a renderer whose initialization failed has its handle; mapping without a source kept after the last renderer with its handle is released
             assert!(
                 kept.unscoped_mappings.iter().eq(self.unscoped.iter()),
                 "the mappings without a source are not those of {:?}: {kept:?}",
@@ -1352,6 +1361,7 @@ pub fn mmr_handler_process(input: &[u8]) {
                         && initialized.clock == Some((0, false))
                         && initialized.volume == Some((1.0, false))
                 });
+                // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (each RPC_R_INITIALIZE plays on a new local renderer, paused at time 0 with the default rate and volume, unmuted, which keeps nothing of the previous one's ended streams)
                 assert!(new, "{renderer:?} is not a new renderer once initialized: {kept:?}");
             }
             ready
@@ -1412,6 +1422,7 @@ pub fn mmr_handler_process(input: &[u8]) {
 
     fn check_closed(handler: &MmrMediaHandler) {
         let kept = __test::kept(handler);
+        // oracle: mutant handler mappings kept after its channel closes
         assert!(
             kept.acquired.is_empty()
                 && kept.renderers.is_empty()
@@ -1460,13 +1471,14 @@ pub fn mmr_handler_process(input: &[u8]) {
         seen: Arc<Mutex<Seen>>,
     }
 
-    let handlers = MmrHandlers::new(("IronRDP".to_owned(), "1.0".to_owned()));
+    let handlers = MmrHandlers::new(("IronRDP".to_owned(), "1.0".to_owned()), || {
+        MediaEngine::new(Arc::new(SolidBackend))
+            .with_audio(Arc::new(|| -> Box<dyn AudioOutput> { Box::new(SilentOutput) }))
+            .with_inline_decoding()
+    });
     let mut openings: Vec<_> = (1..=u32::from(CHANNELS))
         .map(|channel_id| {
-            let engine = MediaEngine::new(Arc::new(SolidBackend))
-                .with_audio(Arc::new(|| -> Box<dyn AudioOutput> { Box::new(SilentOutput) }))
-                .with_inline_decoding();
-            let (handler, player) = handlers.handler(engine);
+            let (handler, player) = handlers.handler();
             let seen = Arc::new(Mutex::new(Seen::default()));
             let mut client = MmrClient::new(Box::new(Recording {
                 handler: handler.clone(),
@@ -1634,6 +1646,7 @@ pub fn mmr_handler_process(input: &[u8]) {
                 _ => None,
             };
             // Windows App answers a flush only with a local renderer, and only when the flush carries a count.
+            // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams and §Playback (no answer without a local renderer; RPC_R_FLUSHUNTIL_CALLBACK only for a flush with a count)
             let flush_answered = (record[0] % OPERATIONS == 7).then(|| {
                 let renderer = RendererId {
                     source_id: source,

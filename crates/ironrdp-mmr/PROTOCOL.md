@@ -295,6 +295,9 @@ The audio element's `SET_ATTRIBUTE` names the attribute in an `AttributeNameValu
 
 1. The server sends `RPC_ACQUIRE_RENDERER` with the renderer's handle in `integer_value`.
    The client answers `RPC_ACQUIRE_RENDERER_DONE` with `handle` and `integer_value` both set to that handle: it uses the server's handle as its own.
+   For a handle the source already has, the client logs "Renderer already exists", reports a failed check (`E_FAIL`) to the plugin's check handler, and carries on: it creates a new renderer message handler from the factory and stores it under the handle in place of the previous one (`SourceMessageHandler::HandleRendererAcquisition`, `0x18001BD20`).
+   Whether that check handler returns was not traced.
+   The new renderer message handler has no local renderer until its `RPC_R_INITIALIZE`.
 2. The server sends `RPC_R_INITIALIZE` to the renderer handle.
    The client uses `audio_demuxer_handle` and `video_demuxer_handle`; it does not use `client_handle` or `callback_handle`.
    For each stream it sends `RPC_DS_INITIALIZE` with `handle` set to the stream's remote handle and `integer_value` set to its local handle.
@@ -352,6 +355,10 @@ The server sends the frames as `MSRDC_DATA` messages and answers the request wit
 ### Overlay
 
 The server binds a renderer to a layer group with `SET_RENDERER_MAPPING` (renderer id in field 6, mapping id in field 3), places the group with `CONFIGURE_LAYER_GROUP` (mapping id in field 6, `LayerGroupParameters` in field 5), and removes it with `DESTROY_LAYER_GROUP` (mapping id in field 6).
+The composition handler binds the mapping to a late-binding frame sink it gets for the source and renderer ids, without looking at the renderer's initialization (`CompositionMessageHandler::HandleMappingCreation`, `0x18001E4E0`), so a mapping does not depend on whether that renderer's latest initialization succeeded.
+
+*IronRDP:* a mapping that names no source applies to every renderer with its handle.
+It stays until the server removes it, or until the processor releases a renderer with that handle and keeps no other one with it; a kept renderer whose initialization failed still holds it.
 
 ### Tracing
 
