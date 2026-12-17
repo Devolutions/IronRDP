@@ -605,7 +605,15 @@ fn visibility_change_without_a_readable_flag_hides_the_element() {
     assert!(renderer.last(ELEMENT_ID).visible);
 
     call_element(&mut backend, method::NOTIFY_VISIBILITY_CHANGED, vec![json!(null)]);
+    assert!(!renderer.last(ELEMENT_ID).visible);
 
+    // An object reads as no flag, even one with a `visible` member.
+    call_element(&mut backend, method::NOTIFY_VISIBILITY_CHANGED, vec![json!(true)]);
+    call_element(
+        &mut backend,
+        method::NOTIFY_VISIBILITY_CHANGED,
+        vec![json!({"visible": true})],
+    );
     assert!(!renderer.last(ELEMENT_ID).visible);
 }
 
