@@ -3,9 +3,11 @@
 //! When the server agrees over the NOW-BROWSER channel, the window draws the tab strip and toolbar itself, as a layer
 //! above the remote desktop, which is then the page alone. Otherwise the server draws them into the remote desktop,
 //! and the window only shows the session. A status line floats over it while it is not connected, and the questions
-//! pages ask float over the page in a card when the server hands them over.
+//! pages ask float over the page in a card when the server hands them over, as do the status text, the find bar, the
+//! downloads and the history menus.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +18,7 @@ use std::time::Duration;
 use ironrdp_client::rdp::{RdpInputEvent, RdpInputSender};
 use ironrdp_input::{Database, MouseButton as RdpButton, MousePosition, Operation, WheelRotations};
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
+use now_browser_pdu::{NowBrowserTabCommand as Command, NowBrowserTabCommandMsg};
 use rustolonia::pixel_surface::{
     Cursor, Interpolation, MouseButton, PixelFormat, Placement, PointerInput, PointerKind, SurfaceMetrics,
 };
@@ -28,6 +31,7 @@ use crate::chrome::{Chrome, KeyOutcome, Mode, chrome_key};
 use crate::keymap;
 use crate::launch::Host;
 use crate::now;
+use crate::panels::{Corner, DownloadsPanel, FindBar, FindEvent, HistoryMenu, StatusBubble, history_entries};
 use crate::prompts::{self, Card, Pick, Prompts};
 use crate::session::{self, Event, Pointer};
 
@@ -71,13 +75,27 @@ thread_local! {
     static WINDOW_CHROME: RefCell<Option<WindowChrome>> = const { RefCell::new(None) };
 }
 
-/// The chrome, the window whose title follows it, and the questions the window shows.
+/// The chrome, the window whose title follows it, and what the window shows over the page.
 struct WindowChrome {
     chrome: Chrome,
     window: Option<Window>,
     title: String,
     prompts: Prompts,
     card: Option<Card>,
+    /// What the server leaves to the window.
+    granted: now::Granted,
+    /// Each tab's status text.
+    status: BTreeMap<u32, String>,
+    bubble: StatusBubble,
+    find: FindBar,
+    downloads: crate::panels::Downloads,
+    downloads_panel: DownloadsPanel,
+    /// Holds the find bar and the downloads.
+    corner: Corner,
+    history: HistoryMenu,
+    /// The history request awaiting its answer, and the button whose menu it fills.
+    history_request: Option<(u32, devolutions_browser_chrome::HistoryButton)>,
+    last_request: u32,
 }
 
 fn with_chrome<R>(action: impl FnOnce(&mut WindowChrome) -> R) -> Option<R> {
@@ -272,6 +290,97 @@ impl State {
         }
     }
 
+    /// The top of the page, in device-independent pixels.
+    fn page_top(&self) -> f64 {
+        f64::from(self.chrome_height) / self.metrics.scaling.max(0.1)
+    }
+
+    /// Shows the active tab's status text, and keeps the find bar on its tab: another tab becoming active ends it.
+    fn refresh_overlays(&self, window: &mut WindowChrome) -> rustolonia::Result<()> {
+        let active = window.chrome.active_tab();
+        let text = active
+            .filter(|_| window.granted.status_text)
+            .and_then(|tab| window.status.get(&tab))
+            .map_or("", String::as_str);
+        window.bubble.show(text)?;
+        if let Some(tab) = window.find.tab()
+            && Some(tab) != active
+        {
+            self.send_commands(vec![NowBrowserTabCommandMsg::new(tab, Command::STOP_FINDING)]);
+            window.find.close()?;
+        }
+        window.corner.place(self.page_top())
+    }
+
+    /// Opens the find bar on the active tab, finding what it holds again.
+    fn open_find(&mut self, window: &mut WindowChrome) -> rustolonia::Result<()> {
+        let (true, Some(tab)) = (window.granted.find, window.chrome.active_tab()) else {
+            return Ok(());
+        };
+        // Keys held for the page come up there before the find bar takes the keyboard.
+        let events = self.keyboard.release_all();
+        self.send(events);
+        window.find.open(tab)?;
+        let query = window.find.query()?;
+        if !query.is_empty() {
+            self.send_commands(vec![
+                NowBrowserTabCommandMsg::new(tab, Command::FIND)
+                    .with_value(NowBrowserTabCommandMsg::FIND_FORWARD)
+                    .with_text(query),
+            ]);
+        }
+        Ok(())
+    }
+
+    /// Does what the user asked of the find bar.
+    fn find_event(&self, window: &mut WindowChrome, event: FindEvent) -> rustolonia::Result<()> {
+        let Some(tab) = window.find.tab() else {
+            return Ok(());
+        };
+        tracing::debug!(tab, ?event, "Find in page");
+        let find = |query: String, value: u32| {
+            NowBrowserTabCommandMsg::new(tab, Command::FIND)
+                .with_value(value)
+                .with_text(query)
+        };
+        match event {
+            FindEvent::Search(query) if query.is_empty() => {
+                self.send_commands(vec![NowBrowserTabCommandMsg::new(tab, Command::STOP_FINDING)]);
+                window.find.found(0, 0)?;
+            }
+            FindEvent::Search(query) => self.send_commands(vec![find(query, NowBrowserTabCommandMsg::FIND_FORWARD)]),
+            FindEvent::Next { forward } => {
+                let query = window.find.query()?;
+                if !query.is_empty() {
+                    let way = if forward {
+                        NowBrowserTabCommandMsg::FIND_FORWARD
+                    } else {
+                        0
+                    };
+                    self.send_commands(vec![find(query, NowBrowserTabCommandMsg::FIND_NEXT | way)]);
+                }
+            }
+            FindEvent::Close => {
+                self.send_commands(vec![NowBrowserTabCommandMsg::new(tab, Command::STOP_FINDING)]);
+                window.find.close()?;
+                if let Some(surface) = &self.surface {
+                    surface.focus()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Asks for the active tab's history behind `button`, whose menu opens once it arrives.
+    fn request_history(&self, window: &mut WindowChrome, tab: u32, button: devolutions_browser_chrome::HistoryButton) {
+        let Some(input) = &self.input else {
+            return;
+        };
+        window.last_request = window.last_request.wrapping_add(1).max(1);
+        window.history_request = Some((window.last_request, button));
+        self.link.history(input, window.last_request, tab);
+    }
+
     /// Shows the active tab's first question below the chrome, or hides the card, giving the keyboard back to the page
     /// once no question is left.
     fn refresh_prompt(&self, window: &mut WindowChrome) -> rustolonia::Result<()> {
@@ -374,6 +483,11 @@ pub fn build(
             } else {
                 now_browser_pdu::NowBrowserPromptCaps::empty()
             },
+            if options.client_chrome {
+                now::DOWNLOAD_CAPS
+            } else {
+                now_browser_pdu::NowBrowserDownloadCaps::empty()
+            },
         ),
         ..State::default()
     }));
@@ -395,12 +509,62 @@ pub fn build(
         Card::new(scope, picked)?
     };
     let card_root = card.root().clone();
+    let find = {
+        let state = Arc::clone(&state);
+        let events: Rc<dyn Fn(FindEvent)> = Rc::new(move |event| {
+            let state = state.lock().expect("window state lock poisoned");
+            if let Some(Err(error)) = with_chrome(|window| state.find_event(window, event)) {
+                tracing::warn!(%error, "Find in page failed");
+            }
+        });
+        FindBar::new(scope, events)?
+    };
+    let downloads_panel = {
+        let state = Arc::clone(&state);
+        let act: Rc<dyn Fn(u32, now_browser_pdu::NowBrowserDownloadAction)> = Rc::new(move |id, action| {
+            let state = state.lock().expect("window state lock poisoned");
+            tracing::info!(id, action = action.0, "Asked the server to act on a download");
+            if let Some(input) = &state.input {
+                state.link.download(input, id, action);
+            }
+        });
+        DownloadsPanel::new(scope, act)?
+    };
+    let history = {
+        let state = Arc::clone(&state);
+        let picked: Rc<dyn Fn(i32)> = Rc::new(move |offset| {
+            let state = state.lock().expect("window state lock poisoned");
+            with_chrome(|window| {
+                if let Some(tab) = window.chrome.active_tab() {
+                    tracing::info!(tab, offset, "Going through the tab's history");
+                    state.send_commands(vec![
+                        NowBrowserTabCommandMsg::new(tab, Command::GO_TO_HISTORY_ENTRY)
+                            .with_value(offset.cast_unsigned()),
+                    ]);
+                }
+            });
+        });
+        HistoryMenu::new(scope, picked)?
+    };
+    let bubble = StatusBubble::new()?;
+    let corner = Corner::new(&find, &downloads_panel)?;
+    let (bubble_root, corner_root) = (bubble.root().clone(), corner.root().clone());
     WINDOW_CHROME.set(Some(WindowChrome {
         chrome,
         window: None,
         title: title.to_owned(),
         prompts: Prompts::default(),
         card: Some(card),
+        granted: now::Granted::default(),
+        status: BTreeMap::new(),
+        bubble,
+        find,
+        downloads: crate::panels::Downloads::default(),
+        downloads_panel,
+        corner,
+        history,
+        history_request: None,
+        last_request: 0,
     }));
     let status = TextBlock::new()?;
     status.set_text("Starting the browser…")?;
@@ -453,17 +617,61 @@ pub fn build(
                 Message::Browser(update) => {
                     with_chrome(|window| -> rustolonia::Result<()> {
                         match update {
-                            now::Update::Chrome(granted) => {
-                                let mode = if granted { Mode::Client } else { Mode::Server };
+                            now::Update::Joined(granted) => {
+                                window.granted = granted;
+                                let mode = if granted.chrome { Mode::Client } else { Mode::Server };
                                 state.set_mode(&surface, window, mode)?;
                             }
                             now::Update::Gone => {
-                                // The server takes back the questions it handed over.
+                                // The server takes back the questions it handed over, and the rest.
                                 window.prompts.clear();
+                                window.granted = now::Granted::default();
+                                window.status.clear();
+                                window.find.close()?;
+                                window.downloads.clear();
+                                window.downloads_panel.show(&window.downloads)?;
+                                window.history_request = None;
                                 state.set_mode(&surface, window, Mode::Server)?;
                             }
+                            now::Update::StatusText { tab, text } => {
+                                if text.is_empty() {
+                                    window.status.remove(&tab);
+                                } else {
+                                    window.status.insert(tab, text);
+                                }
+                            }
+                            now::Update::Found(found) => {
+                                if window.find.tab() == Some(found.tab_id) {
+                                    window.find.found(found.matches, found.active_ordinal)?;
+                                }
+                            }
+                            now::Update::History(response) => {
+                                tracing::debug!(request = response.request_id(), awaited = ?window.history_request, "History");
+                                if let Some((id, button)) = window.history_request
+                                    && id == response.request_id()
+                                {
+                                    window.history_request = None;
+                                    match response.to_result() {
+                                        Ok(()) => window
+                                            .history
+                                            .open(surface.control(), &history_entries(&response, button))?,
+                                        Err(error) => tracing::debug!(%error, "The tab has no history to show"),
+                                    }
+                                }
+                            }
+                            now::Update::Download(download) => {
+                                window.downloads.update(*download);
+                                window.downloads_panel.show(&window.downloads)?;
+                            }
+                            now::Update::DownloadGone(id) => {
+                                window.downloads.remove(id);
+                                window.downloads_panel.show(&window.downloads)?;
+                            }
                             now::Update::Tab(tab) => window.chrome.tab(tab),
-                            now::Update::Closed(id) => window.chrome.closed(id),
+                            now::Update::Closed(id) => {
+                                window.status.remove(&id);
+                                window.chrome.closed(id);
+                            }
                             now::Update::Resync => window.chrome.forget_tabs(),
                             now::Update::Prompt(request) => {
                                 tracing::info!(
@@ -478,6 +686,7 @@ pub fn build(
                             }
                         }
                         state.refresh_prompt(window)?;
+                        state.refresh_overlays(window)?;
                         state.draw(&surface, window)
                     })
                     .transpose()?;
@@ -668,6 +877,14 @@ pub fn build(
                     if *physical_key == Some(rustolonia::PhysicalKey::F4) && modifiers.alt() {
                         return Ok(false);
                     }
+                    if *down {
+                        let found = with_chrome(|window| find_key(&mut state, window, *key, *modifiers))
+                            .transpose()?
+                            .unwrap_or(false);
+                        if found {
+                            return Ok(true);
+                        }
+                    }
                     let taken = with_chrome(|window| {
                         chrome_key_input(&mut state, &surface, window, *down, *key, *physical_key, *modifiers)
                     })
@@ -710,6 +927,8 @@ pub fn build(
     let layers = Panel::new()?;
     layers.children()?.add(surface.control().clone())?;
     layers.children()?.add(banner)?;
+    layers.children()?.add(bubble_root)?;
+    layers.children()?.add(corner_root)?;
     layers.children()?.add(card_root)?;
     let window = Window::new()?;
     window.set_title(title)?;
@@ -768,6 +987,13 @@ fn chrome_pointer(
         state.draw(surface, window)?;
         return Ok(false);
     }
+    if pointer.kind == PointerKind::Pressed && pointer.button == MouseButton::Right {
+        // A secondary press on back or forward lists the history that way.
+        if let Some((tab, button)) = chrome.history_button(x, y).filter(|_| window.granted.history) {
+            state.request_history(window, tab, button);
+        }
+        return Ok(true);
+    }
     let typing = chrome.takes_keys();
     let commands = match (pointer.kind, pointer.button) {
         (PointerKind::Pressed, MouseButton::Left) => chrome.pointer_button(x, y, true),
@@ -796,6 +1022,36 @@ fn chrome_pointer(
     }
     state.send_commands(commands);
     state.draw(surface, window)?;
+    Ok(true)
+}
+
+/// Takes the keys of find in page: Ctrl+F opens the find bar, and F3 or Ctrl+G go to the next match, with Shift the
+/// previous one. Returns whether it took the key, keeping it from the page.
+fn find_key(
+    state: &mut State,
+    window: &mut WindowChrome,
+    key: Option<rustolonia::Key>,
+    modifiers: rustolonia::pixel_surface::Modifiers,
+) -> rustolonia::Result<bool> {
+    if !window.granted.find || modifiers.alt() {
+        return Ok(false);
+    }
+    match key {
+        Some(rustolonia::Key::F) if modifiers.control() => state.open_find(window)?,
+        Some(rustolonia::Key::F3) if window.find.tab().is_some() => state.find_event(
+            window,
+            FindEvent::Next {
+                forward: !modifiers.shift(),
+            },
+        )?,
+        Some(rustolonia::Key::G) if modifiers.control() && window.find.tab().is_some() => state.find_event(
+            window,
+            FindEvent::Next {
+                forward: !modifiers.shift(),
+            },
+        )?,
+        _ => return Ok(false),
+    }
     Ok(true)
 }
 

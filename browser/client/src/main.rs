@@ -11,6 +11,7 @@ mod devices;
 mod keymap;
 mod launch;
 mod now;
+mod panels;
 mod prompts;
 mod session;
 mod ui;

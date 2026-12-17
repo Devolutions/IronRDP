@@ -63,6 +63,13 @@ pub enum ToolbarCommand {
     Stop,
 }
 
+/// The toolbar buttons that move through the active tab's history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryButton {
+    Back,
+    Forward,
+}
+
 /// A tab as the strip shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TabState {
@@ -368,6 +375,29 @@ impl Toolbar {
         classify(&self.view, x, y, Some(self.nodes.address_box))
     }
 
+    /// The enabled back or forward button at (`x`, `y`) device pixels, whose history a secondary press shows.
+    pub fn history_button(&self, x: f64, y: f64) -> Option<HistoryButton> {
+        let hit = self.view.hit_test(x, y)?;
+        let (back, forward) = (self.nodes.back, self.nodes.forward);
+        with_ui(|ui| {
+            let mut node = Some(hit);
+            while let Some(current) = node {
+                let button = if current == back {
+                    Some(HistoryButton::Back)
+                } else if current == forward {
+                    Some(HistoryButton::Forward)
+                } else {
+                    None
+                };
+                if let Some(button) = button {
+                    return ui.get_bool(current, p::IS_ENABLED).then_some(button);
+                }
+                node = ui.parent(current).or_else(|| ui.node(current).inheritance_parent);
+            }
+            None
+        })
+    }
+
     fn inside(&self, x: f64, y: f64) -> bool {
         let (width, height) = self.view.pixel_size();
         0.0 <= x && x < f64::from(width) && 0.0 <= y && y < f64::from(height)
@@ -597,6 +627,21 @@ mod tests {
         // oracle: Back is the first 36-pixel button after the 5-pixel margin.
         assert!(toolbar.pointer_button(23.0, 60.0, true).is_empty());
         assert_eq!(toolbar.pointer_button(23.0, 60.0, false), [ToolbarCommand::Back]);
+    }
+
+    #[test]
+    fn history_buttons_are_found_only_while_enabled() {
+        let mut toolbar = Toolbar::new(640, 1.0).unwrap();
+        let mut state = page(1);
+        toolbar.show(&state);
+        // oracle: Back is the first 36-pixel button after the 5-pixel margin, Forward the next.
+        assert_eq!(toolbar.history_button(23.0, 60.0), Some(HistoryButton::Back));
+        assert_eq!(toolbar.history_button(59.0, 60.0), Some(HistoryButton::Forward));
+        assert_eq!(toolbar.history_button(300.0, 60.0), None, "the address field");
+        // mutant: buttons without a tab to move offering a history.
+        state.navigable = false;
+        toolbar.show(&state);
+        assert_eq!(toolbar.history_button(23.0, 60.0), None);
     }
 
     #[test]

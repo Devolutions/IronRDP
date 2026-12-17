@@ -4,7 +4,8 @@
 //! The client opens the channel with its capability set. A server that grants NOW_BROWSER_CAP_TAB_CLIENT_CHROME
 //! draws only the page; one that does not, or that never opens the channel, keeps drawing its own chrome, and the
 //! window then shows the remote desktop alone. A server that grants prompt capabilities hands this window the
-//! questions of those kinds, which it answers; the others stay in the server's bottom bar.
+//! questions of those kinds, which it answers; the others stay in the server's bottom bar. Status text, find in page,
+//! tabs' history and the downloads each come with their own capability.
 
 use std::sync::{Arc, Mutex};
 
@@ -15,18 +16,47 @@ use ironrdp_pdu::PduResult;
 use ironrdp_svc::ChannelFlags;
 use now_browser_pdu::now_proto_pdu::ironrdp_core as now_core;
 use now_browser_pdu::{
-    NowBrowserCapsetMsg, NowBrowserDecision, NowBrowserMessage, NowBrowserPromptAnswer, NowBrowserPromptCaps,
-    NowBrowserPromptReqMsg, NowBrowserPromptRspMsg, NowBrowserTabCaps, NowBrowserTabCommandMsg, NowBrowserTabStateMsg,
+    NowBrowserCapsetMsg, NowBrowserDecision, NowBrowserDownloadAction, NowBrowserDownloadActionMsg,
+    NowBrowserDownloadCaps, NowBrowserDownloadStateMsg, NowBrowserMessage, NowBrowserPromptAnswer,
+    NowBrowserPromptCaps, NowBrowserPromptReqMsg, NowBrowserPromptRspMsg, NowBrowserTabCaps, NowBrowserTabCommandMsg,
+    NowBrowserTabFindResultMsg, NowBrowserTabHistoryReqMsg, NowBrowserTabHistoryRspMsg, NowBrowserTabStateMsg,
 };
 
 /// The four-byte size and the class, type and flags in front of every NOW-BROWSER message body.
 const HEADER_SIZE: usize = 8;
 
+/// What the server leaves to the window, as it answered the capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Granted {
+    /// The window draws the tab strip and toolbar.
+    pub chrome: bool,
+    /// The window shows each tab's status text.
+    pub status_text: bool,
+    /// The window finds in pages.
+    pub find: bool,
+    /// The window shows tabs' history.
+    pub history: bool,
+    /// The window lists the downloads.
+    pub downloads: bool,
+}
+
+impl Granted {
+    fn new(tabs: NowBrowserTabCaps, downloads: NowBrowserDownloadCaps) -> Self {
+        Self {
+            chrome: tabs.contains(NowBrowserTabCaps::CLIENT_CHROME),
+            status_text: tabs.contains(NowBrowserTabCaps::STATUS_TEXT),
+            find: tabs.contains(NowBrowserTabCaps::FIND),
+            history: tabs.contains(NowBrowserTabCaps::HISTORY),
+            downloads: downloads.contains(NowBrowserDownloadCaps::STATE),
+        }
+    }
+}
+
 /// What the window learns from the channel.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Update {
-    /// The server answered the capabilities: whether this window draws the chrome.
-    Chrome(bool),
+    /// The server answered the capabilities with what it leaves to this window.
+    Joined(Granted),
     /// A tab's state, with the fields that changed since its last state.
     Tab(NowBrowserTabStateMsg),
     /// A tab went away.
@@ -37,6 +67,16 @@ pub enum Update {
     Prompt(Box<NowBrowserPromptReqMsg>),
     /// The question with this request identifier is no longer asked.
     PromptGone(u32),
+    /// A tab's status text, such as a hovered link's target; empty hides it.
+    StatusText { tab: u32, text: String },
+    /// How find in page goes in a tab.
+    Found(NowBrowserTabFindResultMsg),
+    /// The answer to [`Link::history`].
+    History(NowBrowserTabHistoryRspMsg),
+    /// A download's state, whole.
+    Download(Box<NowBrowserDownloadStateMsg>),
+    /// A download left the list.
+    DownloadGone(u32),
     /// The channel closed: the server draws the chrome again, and takes back the questions it handed over.
     Gone,
 }
@@ -44,8 +84,15 @@ pub enum Update {
 /// Where the processor hands what the server says.
 pub type Deliver = Arc<dyn Fn(Update) + Send + Sync>;
 
-/// The tab capabilities a window that draws the chrome asks for.
-pub const CHROME_CAPS: NowBrowserTabCaps = NowBrowserTabCaps::CLIENT_CHROME.union(NowBrowserTabCaps::STATE);
+/// The tab capabilities a window that draws the chrome asks for: with it the status text, find in page and history.
+pub const CHROME_CAPS: NowBrowserTabCaps = NowBrowserTabCaps::CLIENT_CHROME
+    .union(NowBrowserTabCaps::STATE)
+    .union(NowBrowserTabCaps::STATUS_TEXT)
+    .union(NowBrowserTabCaps::FIND)
+    .union(NowBrowserTabCaps::HISTORY);
+
+/// The download capabilities a window that lists downloads asks for.
+pub const DOWNLOAD_CAPS: NowBrowserDownloadCaps = NowBrowserDownloadCaps::STATE;
 
 /// The prompt capabilities a window that answers questions asks for: the kinds the server hands over.
 pub const PROMPT_CAPS: NowBrowserPromptCaps = NowBrowserPromptCaps::PERMISSION.union(NowBrowserPromptCaps::JS_DIALOG);
@@ -56,21 +103,27 @@ pub struct Link {
     channel: Arc<Mutex<Option<u32>>>,
     tab_caps: NowBrowserTabCaps,
     prompt_caps: NowBrowserPromptCaps,
+    download_caps: NowBrowserDownloadCaps,
 }
 
 impl Default for Link {
     fn default() -> Self {
-        Self::new(CHROME_CAPS, PROMPT_CAPS)
+        Self::new(CHROME_CAPS, PROMPT_CAPS, DOWNLOAD_CAPS)
     }
 }
 
 impl Link {
     /// A link that asks the server for these capabilities.
-    pub fn new(tab_caps: NowBrowserTabCaps, prompt_caps: NowBrowserPromptCaps) -> Self {
+    pub fn new(
+        tab_caps: NowBrowserTabCaps,
+        prompt_caps: NowBrowserPromptCaps,
+        download_caps: NowBrowserDownloadCaps,
+    ) -> Self {
         Self {
             channel: Arc::default(),
             tab_caps,
             prompt_caps,
+            download_caps,
         }
     }
 
@@ -80,6 +133,7 @@ impl Link {
             channel: Arc::clone(&self.channel),
             tab_caps: self.tab_caps,
             prompt_caps: self.prompt_caps,
+            download_caps: self.download_caps,
             deliver,
             buffer: Vec::new(),
             asked: None,
@@ -103,6 +157,22 @@ impl Link {
             Ok(response) => self.send_message(input, NowBrowserMessage::PromptRsp(response)),
             Err(error) => tracing::warn!(%error, request_id, "Prompt answer could not be encoded"),
         }
+    }
+
+    /// Asks for tab `tab_id`'s history, which comes back as [`Update::History`] with `request_id`.
+    pub fn history(&self, input: &RdpInputSender, request_id: u32, tab_id: u32) {
+        self.send_message(
+            input,
+            NowBrowserMessage::TabHistoryReq(NowBrowserTabHistoryReqMsg::new(request_id, tab_id)),
+        );
+    }
+
+    /// Asks the server to act on download `download_id`.
+    pub fn download(&self, input: &RdpInputSender, download_id: u32, action: NowBrowserDownloadAction) {
+        self.send_message(
+            input,
+            NowBrowserMessage::DownloadAction(NowBrowserDownloadActionMsg::new(download_id, action)),
+        );
     }
 
     fn send_message(&self, input: &RdpInputSender, message: NowBrowserMessage) {
@@ -131,6 +201,7 @@ pub struct Processor {
     channel: Arc<Mutex<Option<u32>>>,
     tab_caps: NowBrowserTabCaps,
     prompt_caps: NowBrowserPromptCaps,
+    download_caps: NowBrowserDownloadCaps,
     deliver: Deliver,
     /// Bytes of a message split across DVC messages.
     buffer: Vec<u8>,
@@ -150,19 +221,20 @@ impl Processor {
                     return Vec::new();
                 };
                 let granted = match asked.check_reply(&reply) {
-                    Ok(()) => reply.tab_caps().contains(NowBrowserTabCaps::CLIENT_CHROME),
+                    Ok(()) => Granted::new(reply.tab_caps(), reply.download_caps()),
                     Err(error) => {
                         tracing::warn!(%error, "Browser channel reply is not one this client can use");
-                        false
+                        Granted::default()
                     }
                 };
                 tracing::info!(
                     server = %reply.client_name,
                     tabs = ?reply.tab_caps(),
                     prompts = ?reply.prompt_caps(),
+                    downloads = ?reply.download_caps(),
                     "Browser channel negotiated"
                 );
-                (self.deliver)(Update::Chrome(granted));
+                (self.deliver)(Update::Joined(granted));
                 Vec::new()
             }
             NowBrowserMessage::TabState(state) => {
@@ -179,6 +251,29 @@ impl Processor {
             }
             NowBrowserMessage::PromptCancel(cancel) => {
                 (self.deliver)(Update::PromptGone(cancel.request_id));
+                Vec::new()
+            }
+            NowBrowserMessage::TabStatusText(status) => {
+                (self.deliver)(Update::StatusText {
+                    tab: status.tab_id,
+                    text: status.text,
+                });
+                Vec::new()
+            }
+            NowBrowserMessage::TabFindResult(found) => {
+                (self.deliver)(Update::Found(found));
+                Vec::new()
+            }
+            NowBrowserMessage::TabHistoryRsp(history) => {
+                (self.deliver)(Update::History(history));
+                Vec::new()
+            }
+            NowBrowserMessage::DownloadState(download) => {
+                (self.deliver)(Update::Download(Box::new(download)));
+                Vec::new()
+            }
+            NowBrowserMessage::DownloadRemoved(removed) => {
+                (self.deliver)(Update::DownloadGone(removed.download_id));
                 Vec::new()
             }
             NowBrowserMessage::Resync(_) => {
@@ -216,7 +311,8 @@ impl DvcProcessor for Processor {
         self.buffer.clear();
         let capset = NowBrowserCapsetMsg::new(concat!("Devolutions Browser ", env!("CARGO_PKG_VERSION")))
             .with_tab_caps(self.tab_caps)
-            .with_prompt_caps(self.prompt_caps);
+            .with_prompt_caps(self.prompt_caps)
+            .with_download_caps(self.download_caps);
         self.asked = Some(capset.clone());
         tracing::debug!(channel_id, "Browser channel opened");
         encode(&NowBrowserMessage::Capset(capset))
@@ -327,10 +423,12 @@ mod tests {
     fn server_reply(caps: NowBrowserTabCaps) -> Vec<u8> {
         let server = NowBrowserCapsetMsg::new("ironrdp-browser")
             .with_tab_caps(caps)
-            .with_prompt_caps(PROMPT_CAPS);
+            .with_prompt_caps(PROMPT_CAPS)
+            .with_download_caps(DOWNLOAD_CAPS);
         let client = NowBrowserCapsetMsg::new("Devolutions Browser")
             .with_tab_caps(CHROME_CAPS)
-            .with_prompt_caps(PROMPT_CAPS);
+            .with_prompt_caps(PROMPT_CAPS)
+            .with_download_caps(DOWNLOAD_CAPS);
         let reply = client.negotiate(&server).expect("negotiate");
         now_core::encode_vec(&NowBrowserMessage::Capset(reply)).expect("encode")
     }
@@ -348,17 +446,34 @@ mod tests {
         };
         assert_eq!(capset.tab_caps(), CHROME_CAPS);
         assert_eq!(capset.prompt_caps(), PROMPT_CAPS);
+        assert_eq!(capset.download_caps(), DOWNLOAD_CAPS);
         assert_eq!(*link.channel.lock().unwrap(), Some(9));
 
         processor
-            .process(9, &server_reply(NowBrowserTabCaps::STATE))
+            .process(9, &server_reply(NowBrowserTabCaps::STATE | NowBrowserTabCaps::FIND))
             .expect("reply");
-        assert_eq!(updates.lock().unwrap().as_slice(), [Update::Chrome(false)]);
+        assert_eq!(
+            updates.lock().unwrap().as_slice(),
+            [Update::Joined(Granted {
+                chrome: false,
+                find: true,
+                downloads: true,
+                ..Granted::default()
+            })]
+        );
 
         let (_link, mut processor, updates) = processor_with_grant();
         processor.close(9);
-        assert_eq!(updates.lock().unwrap().as_slice(), [Update::Chrome(true), Update::Gone]);
+        assert_eq!(updates.lock().unwrap().as_slice(), [Update::Joined(ALL), Update::Gone]);
     }
+
+    const ALL: Granted = Granted {
+        chrome: true,
+        status_text: true,
+        find: true,
+        history: true,
+        downloads: true,
+    };
 
     fn processor_with_grant() -> (Link, Processor, Arc<Mutex<Vec<Update>>>) {
         let (link, mut processor, updates) = processor();
@@ -385,7 +500,7 @@ mod tests {
         processor.process(9, &resync).expect("resync");
         assert_eq!(
             updates.lock().unwrap().as_slice(),
-            [Update::Chrome(true), Update::Tab(state), Update::Resync]
+            [Update::Joined(ALL), Update::Tab(state), Update::Resync]
         );
     }
 
@@ -394,7 +509,11 @@ mod tests {
     // mutant: a window that leaves prompts to the server still asking for them, or a withdrawn question kept
     #[test]
     fn questions_reach_the_window_that_asked_for_them() {
-        let link = Link::new(NowBrowserTabCaps::STATE, NowBrowserPromptCaps::empty());
+        let link = Link::new(
+            NowBrowserTabCaps::STATE,
+            NowBrowserPromptCaps::empty(),
+            NowBrowserDownloadCaps::empty(),
+        );
         let mut processor = link.processor(Arc::new(|_| {}));
         let mut sent = bytes(&processor.start(3).expect("start")[0]);
         let NowBrowserMessage::Capset(capset) = take_message(&mut sent).expect("decode").expect("whole") else {
@@ -428,9 +547,59 @@ mod tests {
         assert_eq!(
             updates.lock().unwrap().as_slice(),
             [
-                Update::Chrome(true),
+                Update::Joined(ALL),
                 Update::Prompt(Box::new(request)),
                 Update::PromptGone(12)
+            ]
+        );
+    }
+
+    // oracle: NOW_BROWSER_TAB_STATUS_TEXT_MSG, NOW_BROWSER_TAB_FIND_RESULT_MSG, NOW_BROWSER_TAB_HISTORY_RSP_MSG,
+    // NOW_BROWSER_DOWNLOAD_STATE_MSG and NOW_BROWSER_DOWNLOAD_REMOVED_MSG reach the window; history requests and
+    // download actions go out as NOW_BROWSER_TAB_HISTORY_REQ_MSG and NOW_BROWSER_DOWNLOAD_ACTION_MSG
+    // mutant: one of the messages dropped, or a removal reported for another download
+    #[test]
+    fn status_find_history_and_downloads_reach_the_window() {
+        let (_link, mut processor, updates) = processor_with_grant();
+        let found = NowBrowserTabFindResultMsg::new(4, 3, 1, now_browser_pdu::NowBrowserRect::new(1, 2, 3, 4));
+        let history = NowBrowserTabHistoryRspMsg::new(
+            7,
+            0,
+            vec![now_browser_pdu::NowBrowserHistoryEntry::new(
+                0,
+                "One",
+                "https://one.test/",
+            )],
+        )
+        .expect("history");
+        let download = NowBrowserDownloadStateMsg::new(
+            5,
+            "file.zip",
+            now_browser_pdu::NowBrowserOrigin::new(now_browser_pdu::NowBrowserOrigin::OPAQUE, ""),
+        );
+        let mut bytes = Vec::new();
+        for message in [
+            NowBrowserMessage::TabStatusText(now_browser_pdu::NowBrowserTabStatusTextMsg::new(4, "https://a.test/")),
+            NowBrowserMessage::TabFindResult(found),
+            NowBrowserMessage::TabHistoryRsp(history.clone()),
+            NowBrowserMessage::DownloadState(download.clone()),
+            NowBrowserMessage::DownloadRemoved(now_browser_pdu::NowBrowserDownloadRemovedMsg { download_id: 5 }),
+        ] {
+            bytes.extend(now_core::encode_vec(&message).expect("encode"));
+        }
+        processor.process(9, &bytes).expect("process");
+        assert_eq!(
+            updates.lock().unwrap().as_slice(),
+            [
+                Update::Joined(ALL),
+                Update::StatusText {
+                    tab: 4,
+                    text: "https://a.test/".to_owned()
+                },
+                Update::Found(found),
+                Update::History(history),
+                Update::Download(Box::new(download)),
+                Update::DownloadGone(5),
             ]
         );
     }

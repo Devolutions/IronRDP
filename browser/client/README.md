@@ -9,8 +9,21 @@ The window draws the tab strip, toolbar and address field itself when the server
 channel, with the server's own chrome (`browser/chrome`), and the remote desktop below it is the page alone. Ctrl+L,
 Alt+D, Ctrl+T, Ctrl+W, Ctrl+Tab, Ctrl+R, F5 and Alt+Left/Right stay with the window's chrome. A server that does not
 agree within five seconds of connecting, or `--client-chrome=false`, leaves the chrome to the server, which draws it
-inside the remote desktop as for any RDP client. The server's bottom bar (downloads, saves, printing, prompts) stays in
-the remote desktop.
+inside the remote desktop as for any RDP client.
+
+With the chrome, the window also draws over the page:
+
+- the questions pages ask (JavaScript dialogs, leave-page confirmations and permission requests), in a card below the
+  chrome; `--client-prompts=false` leaves them to the server;
+- the status text, such as a hovered link's target, at the bottom left;
+- find in page (Ctrl+F, then Enter or F3 for the next match, Shift for the previous one, Escape to close), at the top
+  right;
+- the downloads, below the find bar: progress, Cancel while one runs or waits for a location, Remove and Clear once
+  they end;
+- the history of the back and forward buttons, in a menu on a right click.
+
+The server's file panel, where a download is saved and a page's files are chosen, and its printing and passkey offers
+stay in the remote desktop.
 
 ## Profiles
 

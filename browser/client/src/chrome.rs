@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use devolutions_browser_chrome::{
-    AddressKey, BLANK_PAGE, Hit, Key, Modifiers, Page, PixelRect, SPINNER_STEPS, TAB_SLOTS, TabState, Toolbar,
-    ToolbarCommand, strip_title,
+    AddressKey, BLANK_PAGE, HistoryButton, Hit, Key, Modifiers, Page, PixelRect, SPINNER_STEPS, TAB_SLOTS, TabState,
+    Toolbar, ToolbarCommand, strip_title,
 };
 use now_browser_pdu::{
     NowBrowserTabChanged, NowBrowserTabCommand as Command, NowBrowserTabCommandMsg, NowBrowserTabFlags,
@@ -288,6 +288,17 @@ impl Chrome {
     /// What is at (`x`, `y`) device pixels of the chrome.
     pub fn hit(&self, x: f64, y: f64) -> Hit {
         self.toolbar.hit(x, y)
+    }
+
+    /// The active tab and the back or forward button at (`x`, `y`) device pixels, when the tab has history that way.
+    pub fn history_button(&self, x: f64, y: f64) -> Option<(u32, HistoryButton)> {
+        let tab = self.active().filter(|_| self.shown())?;
+        let button = self.toolbar.history_button(x, y)?;
+        let way = match button {
+            HistoryButton::Back => NowBrowserTabFlags::CAN_GO_BACK,
+            HistoryButton::Forward => NowBrowserTabFlags::CAN_GO_FORWARD,
+        };
+        tab.state.contains(way).then_some((tab.context.tab_id, button))
     }
 
     /// Whether the address field has the keyboard.

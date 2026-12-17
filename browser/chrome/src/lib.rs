@@ -12,7 +12,7 @@ pub use address::{AddressField, AddressKey, Key, Modifiers};
 pub use rustolonia_core::offscreen::PixelRect;
 pub use style::{Hit, device_length, load_font};
 pub use toolbar::{
-    BAR_HEIGHT, BLANK_PAGE, Page, SPINNER_STEPS, TAB_SLOTS, TAB_STRIP_HEIGHT, TabState, Toolbar, ToolbarCommand,
+    BAR_HEIGHT, BLANK_PAGE, HistoryButton, Page, SPINNER_STEPS, TAB_SLOTS, TAB_STRIP_HEIGHT, TabState, Toolbar, ToolbarCommand,
     strip_title,
 };
 
