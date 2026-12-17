@@ -30,6 +30,7 @@ Original file statistics come from the complete Git name-status and numstat of e
 The two lists reconcile one-to-one and preserve both sides of each rename before the production size calculator sees them.
 Candidate base provenance records the cutoff-safe first-parent fallback and the exception for PR #1198.
 
+Fresh discovery compares timestamps as instants and yields [444 leads with the same 16 accepted cases](CHANGELOG.md#discovery-timestamps).
 The discovery command accepts the saved GitHub GraphQL response pages and the corresponding first-parent log.
 For the log, use git log --first-parent with the recorded date window and source commit and the format %x1e%H%x1f%cI%x1f%s%x1f%b.
 Supply corroborated outside-window leads as a JSON array.
