@@ -283,6 +283,7 @@ jobs:
           path: .
 
       - name: Download protocol corpus
+        id: download-corpus
         if: >-
           matrix.reviewer == 'protocol' ||
           (matrix.reviewer == 'test' && needs.evidence.outputs.openspecs-sha != '')
@@ -292,9 +293,19 @@ jobs:
           name: review-corpus-${{ inputs.head-sha }}
           path: review-sources
 
-      - name: Ensure the test specialist's corpus directory exists
+      - name: Record protocol corpus coverage for test review
         if: matrix.reviewer == 'test'
-        run: mkdir -p review-sources/windows-protocols
+        shell: bash
+        env:
+          CORPUS_SHA: ${{ steps.download-corpus.outcome == 'success' && needs.evidence.outputs.openspecs-sha || '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p review-sources/windows-protocols
+          if [[ -n "$CORPUS_SHA" ]]; then
+            printf 'Test specialist protocol corpus: awakecoding/openspecs@%s\n' "$CORPUS_SHA" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Test specialist has reduced coverage: the protocol corpus is unavailable for verifying specification requirements.' >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - id: plan
         name: Build the validator metadata
