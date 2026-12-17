@@ -1,14 +1,15 @@
 use core::mem;
 
 use ironrdp_core::WriteBuf;
+use ironrdp_pdu::rdp;
 use ironrdp_pdu::rdp::capability_sets::{
     BitmapCodecs, CapabilitySet, GeneralExtraFlags, InputFlags, Rail, RailSupportLevel, WindowList, WindowSupportLevel,
 };
 use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
-use ironrdp_pdu::{Action, rdp};
 use ironrdp_rdpsec::SharedSecurity;
 use tracing::{debug, info, warn};
 
+use crate::connection::{decrypt_inbound_frame, security_pdu_hint};
 use crate::{
     Config, ConnectionFinalizationSequence, ConnectorError, ConnectorErrorExt as _, ConnectorResult, DesktopSize,
     MonotonicInstant, Sequence, State, Written, general_err, reason_err,
@@ -119,12 +120,7 @@ impl Sequence for ConnectionActivationSequence {
                 ..
             } => connection_finalization.next_pdu_hint(),
         };
-        // Skipping a fast-path packet without decrypting it would desynchronize the RC4 stream.
-        if self.rdp_security.is_some() && hint.is_some() {
-            Some(&ironrdp_pdu::RDP_HINT)
-        } else {
-            hint
-        }
+        security_pdu_hint(self.rdp_security.as_ref(), hint)
     }
 
     fn state(&self) -> &dyn State {
@@ -138,17 +134,10 @@ impl Sequence for ConnectionActivationSequence {
         output: &mut WriteBuf,
     ) -> ConnectorResult<Written> {
         // Reactivation runs without the connector's inbound frame dispatcher.
-        if let (Some(security), Some(&first)) = (&self.rdp_security, input.first()) {
-            let action = Action::from_fp_output_header(first).map_err(|_| general_err!("invalid RDP frame type"))?;
-            let (plain, _) = security
-                .decrypt_frame(action, input, None, None)
-                .map_err(|e| ConnectorError::custom("decrypt activation frame", e))?;
-            if action == Action::FastPath {
-                return Ok(Written::Nothing);
-            }
-            return self.step_decrypted(&plain, received_at, output);
-        }
-        self.step_decrypted(input, received_at, output)
+        let Some(input) = decrypt_inbound_frame(self.rdp_security.as_ref(), input, None, None)? else {
+            return Ok(Written::Nothing);
+        };
+        self.step_decrypted(&input, received_at, output)
     }
 }
 

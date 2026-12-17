@@ -1684,6 +1684,33 @@ fn advance_licensing_exchange(
     Ok((written, next_state))
 }
 
+pub(crate) fn security_pdu_hint<'a>(
+    security: Option<&SharedSecurity>,
+    hint: Option<&'a dyn PduHint>,
+) -> Option<&'a dyn PduHint> {
+    // Skipping an early fast-path packet without decrypting it would desynchronize the RC4 stream.
+    match (security, hint) {
+        (Some(_), Some(_)) => Some(&ironrdp_pdu::RDP_HINT),
+        _ => hint,
+    }
+}
+
+pub(crate) fn decrypt_inbound_frame<'a>(
+    security: Option<&SharedSecurity>,
+    input: &'a [u8],
+    message_channel_id: Option<u16>,
+    license_channel_id: Option<u16>,
+) -> ConnectorResult<Option<Cow<'a, [u8]>>> {
+    let (Some(security), Some(&first)) = (security, input.first()) else {
+        return Ok(Some(Cow::Borrowed(input)));
+    };
+    let action = Action::from_fp_output_header(first).map_err(|_| general_err!("invalid RDP frame type"))?;
+    let (plain, _) = security
+        .decrypt_frame(action, input, message_channel_id, license_channel_id)
+        .map_err(|e| custom_err!("decrypt RDP frame", e))?;
+    Ok((action != Action::FastPath).then_some(plain))
+}
+
 impl Sequence for ClientConnector {
     fn next_pdu_hint(&self) -> Option<&dyn PduHint> {
         let hint: Option<&dyn PduHint> = match &self.state {
@@ -1730,11 +1757,7 @@ impl Sequence for ClientConnector {
             } => connection_activation.next_pdu_hint(),
             ClientConnectorState::Connected { .. } | ClientConnectorState::Redirected { .. } => None,
         };
-        if self.rdp_security.is_some() && hint.is_some() {
-            Some(&ironrdp_pdu::RDP_HINT)
-        } else {
-            hint
-        }
+        security_pdu_hint(self.rdp_security.as_ref(), hint)
     }
 
     fn state(&self) -> &dyn State {
@@ -1748,22 +1771,19 @@ impl Sequence for ClientConnector {
         output: &mut WriteBuf,
     ) -> ConnectorResult<Written> {
         // Decrypt once before message-channel dispatch, including during initial activation.
-        let input = if let (Some(security), Some(&first)) = (&self.rdp_security, input.first()) {
-            let action = Action::from_fp_output_header(first).map_err(|_| general_err!("invalid RDP frame type"))?;
-            let license_channel_id = match self.state {
-                ClientConnectorState::ConnectTimeAutoDetection { io_channel_id, .. }
-                | ClientConnectorState::LicensingExchange { io_channel_id, .. } => Some(io_channel_id),
-                _ => None,
-            };
-            let (plain, _) = security
-                .decrypt_frame(action, input, self.message_channel_id, license_channel_id)
-                .map_err(|e| custom_err!("decrypt RDP frame", e))?;
-            if action == Action::FastPath {
-                return Ok(Written::Nothing);
-            }
-            plain
-        } else {
-            Cow::Borrowed(input)
+        let license_channel_id = match self.state {
+            ClientConnectorState::ConnectTimeAutoDetection { io_channel_id, .. }
+            | ClientConnectorState::LicensingExchange { io_channel_id, .. } => Some(io_channel_id),
+            _ => None,
+        };
+        let Some(input) = decrypt_inbound_frame(
+            self.rdp_security.as_ref(),
+            input,
+            self.message_channel_id,
+            license_channel_id,
+        )?
+        else {
+            return Ok(Written::Nothing);
         };
         let input = input.as_ref();
 
