@@ -109,6 +109,9 @@ mod tests {
     fn a_long_name_leaves_room_for_the_null() {
         // oracle: mutant a name cut past 31 UTF-16 code units, leaving no null in the 32-unit field.
         let info = timezone_info(180.0, Some("America/Argentina/ComodRivadavia"));
-        assert_eq!(info.standard_name.to_native().unwrap(), "America/Argentina/ComodRivadavi");
+        assert_eq!(
+            info.standard_name.to_native().unwrap(),
+            "America/Argentina/ComodRivadavi"
+        );
     }
 }
