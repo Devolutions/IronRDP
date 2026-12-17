@@ -225,11 +225,7 @@ impl ServerCertificate {
             CertificateType::Proprietary(certificate) => {
                 // RDP pads the little-endian modulus with eight zeros; DER integers are big-endian.
                 let key = &certificate.public_key;
-                let modulus = key
-                    .modulus
-                    .strip_suffix(&[0; 8])
-                    .ok_or(ServerLicenseError::InvalidRsaPublicKeyLength)?;
-                let modulus: Vec<_> = modulus.iter().rev().copied().collect();
+                let modulus: Vec<_> = key.unpadded_modulus()?.iter().rev().copied().collect();
                 let public_exponent = key.public_exponent.to_be_bytes();
 
                 let rsa_public_key = pkcs1::RsaPublicKey {

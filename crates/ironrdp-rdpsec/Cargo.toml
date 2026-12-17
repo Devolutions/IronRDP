@@ -12,7 +12,6 @@ categories.workspace = true
 description = "Standard RDP Security (PROTOCOL_RDP) crypto engine: key schedule, MAC, RC4 stream"
 
 [dependencies]
-num-bigint = "0.4"
 md-5 = "0.10"
 rc4 = "0.2"
 sha1 = "0.11"

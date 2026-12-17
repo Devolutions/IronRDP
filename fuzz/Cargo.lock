@@ -1026,7 +1026,6 @@ dependencies = [
  "ironrdp-core",
  "ironrdp-pdu",
  "md-5",
- "num-bigint",
  "rc4",
  "sha1 0.11.0",
  "subtle",

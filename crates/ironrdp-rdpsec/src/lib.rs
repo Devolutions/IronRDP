@@ -10,7 +10,6 @@ use ironrdp_pdu::gcc::{EncryptionLevel, EncryptionMethod};
 use ironrdp_pdu::rdp::server_license::ServerCertificate;
 use ironrdp_pdu::rdp::server_license::cert::CertificateType;
 use md5::{Digest as _, Md5};
-use num_bigint::BigUint;
 use rc4::{KeyInit as _, Rc4, StreamCipher as _};
 use sha1::{Digest as _, Sha1};
 use subtle::ConstantTimeEq as _;
@@ -205,23 +204,12 @@ pub fn encrypt_client_random(server_cert: &[u8], client_random: &[u8; 32]) -> Re
     let CertificateType::Proprietary(cert) = certificate.certificate else {
         return Err(SecurityError::UnsupportedCertificate);
     };
-    let key = cert.public_key;
-    let Some(modulus) = key.modulus.strip_suffix(&[0; 8]) else {
-        return Err(SecurityError::InvalidCertificate);
-    };
-    let n = BigUint::from_bytes_le(modulus);
-    if !src.is_empty()
-        || n.bits() < 512
-        || !n.bit(0)
-        || key.public_exponent < 3
-        || key.public_exponent.is_multiple_of(2)
-    {
+    if !src.is_empty() {
         return Err(SecurityError::InvalidCertificate);
     }
-    let random = BigUint::from_bytes_le(client_random);
-    let mut encrypted = random.modpow(&BigUint::from(key.public_exponent), &n).to_bytes_le();
-    encrypted.resize(modulus.len(), 0);
-    Ok(encrypted)
+    cert.public_key
+        .encrypt_client_random(client_random)
+        .map_err(|_| SecurityError::InvalidCertificate)
 }
 
 /// Errors that stop a Standard RDP Security exchange or session.

@@ -1,11 +1,14 @@
 use core::fmt;
+use std::io;
 
 use ironrdp_core::{
     Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size,
     ensure_size, invalid_field_err, read_padding, write_padding,
 };
+use num_bigint::BigUint;
 
-use super::{BlobHeader, BlobType, KEY_EXCHANGE_ALGORITHM_RSA};
+use super::{BlobHeader, BlobType, KEY_EXCHANGE_ALGORITHM_RSA, ServerLicenseError};
+use crate::crypto::rsa;
 use crate::rdp::server_license::Withheld;
 
 pub const SIGNATURE_ALGORITHM_RSA: u32 = 1;
@@ -193,6 +196,30 @@ impl RsaPublicKey {
     const NAME: &'static str = "RsaPublicKey";
 
     const FIXED_PART_SIZE: usize = RSA_KEY_SIZE_WITHOUT_MODULUS;
+
+    pub(super) fn unpadded_modulus(&self) -> Result<&[u8], ServerLicenseError> {
+        self.modulus
+            .strip_suffix(&[0; 8])
+            .ok_or(ServerLicenseError::InvalidRsaPublicKeyLength)
+    }
+
+    /// Returns the modulus-width ciphertext before the Security Exchange PDU's eight padding bytes.
+    /// See [MS-RDPBCGR] section 5.3.4.1, "Encrypting Client Random".
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    pub fn encrypt_client_random(&self, random: &[u8; 32]) -> Result<Vec<u8>, ServerLicenseError> {
+        let modulus = self.unpadded_modulus()?;
+        let n = BigUint::from_bytes_le(modulus);
+        if !n.bit(0) || self.public_exponent < 3 || self.public_exponent.is_multiple_of(2) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid RSA modulus or exponent").into());
+        }
+        Ok(rsa::encrypt_le(
+            random,
+            &n,
+            &BigUint::from(self.public_exponent),
+            modulus.len(),
+        )?)
+    }
 }
 
 impl Encode for RsaPublicKey {
