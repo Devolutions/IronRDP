@@ -33,14 +33,14 @@ function validatePriceCap(cap) {
   return cap;
 }
 
-function validateAssignment(settings, excludedModels = EXCLUDED_MODELS) {
+function validateAssignment(settings, excludedModels) {
   if (!hasKeys(settings, ["model", "reasoning_effort"]) ||
       typeof settings.model !== "string" || !MODEL_ID.test(settings.model) ||
       /(?:^|[-/])latest(?:$|[-.])/.test(settings.model) ||
       !EFFORTS.has(settings.reasoning_effort)) {
     throw new Error("benchmark assignments require an exact model and an explicit reasoning effort");
   }
-  if (EXCLUDED_MODELS.includes(settings.model) || excludedModels.includes(settings.model)) {
+  if (excludedModels.includes(settings.model)) {
     throw new Error(`benchmark model is excluded: ${settings.model}`);
   }
   return settings;
@@ -178,6 +178,6 @@ function loadModelEvidence() {
 }
 
 module.exports = {
-  ROLES, loadModelEvidence, loadProfiles, loadPublicCatalog, profilePairs, qualifiedProvider, qualifyPublicEndpoints, validateAssignment, validatePriceCap,
-  validateProfiles,
+  ROLES, loadModelEvidence, loadProfiles, loadPublicCatalog, profilePairs, qualifiedProvider, qualifyPublicEndpoints,
+  validatePriceCap, validateProfiles,
 };

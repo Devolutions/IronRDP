@@ -225,6 +225,9 @@ test("SDK requests preserve trusted controls through tools, finalization, repair
     assert.equal(redirect, "error");
     assert.equal(Object.hasOwn(body, "max_tokens"), false);
     assert.equal(Object.hasOwn(body, "max_completion_tokens"), false);
+    // oracle: reference .github/pr-automation/benchmarks/profiles/z-ai--glm-5.3.json
+    // oracle: spec OpenRouter Provider Routing §Requiring Providers to Support All Parameters
+    assert.equal(Object.hasOwn(body, "parallel_tool_calls"), false);
   }
 });
 

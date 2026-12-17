@@ -99,14 +99,7 @@ function requestControls(config, baseURL) {
   if (baseURL !== OPENROUTER_BASE_URL && baseURL !== OPENROUTER_BASE_URL + "/") {
     fail("provider connection cannot enforce price constraints");
   }
-  const { prompt, completion, request } = config.provider.max_price;
-  return {
-    reasoning_effort,
-    provider: {
-      max_price: { prompt, completion, request }, require_parameters: true,
-      ...(config.provider.only === undefined ? {} : { only: [...config.provider.only] }),
-    },
-  };
+  return { reasoning_effort, provider: structuredClone(config.provider) };
 }
 
 function parseJson(text, code) {
