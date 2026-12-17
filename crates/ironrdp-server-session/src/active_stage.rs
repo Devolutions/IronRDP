@@ -226,7 +226,8 @@ impl ServerActiveStage {
     ///
     /// Call it when the driver's loop for the connection starts.
     /// A second call restarts the heartbeat, whose write counter belongs to the loop.
-    /// It keeps the deadline of a cookie rotation that is already running with the same period, and a redraw that waits.
+    /// It keeps the deadline of a cookie rotation that is already running with the same period, and a redraw that waits
+    /// with its deadline, unless `config` has no redraw interval, which drops it.
     pub fn start_timers(&mut self, now: MonotonicInstant, link: LinkState, config: TimerConfig) {
         let heartbeat_supported = self.client_supports_heartbeat();
         self.schedule.start(now, link, config, heartbeat_supported);

@@ -306,7 +306,8 @@ fn refresh_rects_inside_the_redraw_interval_are_joined_and_redrawn_at_its_end() 
     assert_eq!(stage.poll_timeout(), None);
 }
 
-// oracle: mutant timing the interval from the first request, or from the request that was held back
+// oracle: mutant timing the interval from the first request, or from the request that was held back, or redrawing at
+// 700 ms without the area held back at 500 ms
 #[test]
 fn the_redraw_interval_runs_from_the_last_redraw() {
     let mut stage = paced_stage();
@@ -321,7 +322,8 @@ fn the_redraw_interval_runs_from_the_last_redraw() {
     assert_eq!(stage.poll_timeout(), None);
 }
 
-// oracle: mutant holding back a request that comes exactly at the end of the interval
+// oracle: mutant holding back a request that comes exactly at the end of the interval, or redrawing it without the
+// waiting area
 #[test]
 fn a_refresh_rect_at_the_end_of_the_interval_is_redrawn_at_once_with_the_waiting_area() {
     let mut stage = paced_stage();
@@ -383,7 +385,8 @@ fn a_waiting_redraw_is_tried_again_when_the_queue_is_not_reported_drained() {
     assert_eq!(redraws(&outputs), [area(20, 20, 29, 29)]);
 }
 
-// oracle: mutant redrawing for a client that stopped display updates
+// oracle: mutant redrawing for a client that stopped display updates, or joining the dropped area to the redraw of
+// the resume
 #[test]
 fn suppress_output_drops_a_waiting_redraw() {
     let mut stage = paced_stage();

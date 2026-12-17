@@ -131,7 +131,7 @@ struct CookieTimer {
 }
 
 /// Spaces the redraws the client asks for.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct RedrawPacer {
     interval: Duration,
     /// When the last redraw was reported.
@@ -156,6 +156,8 @@ impl Schedule {
     /// Starting them again, as a driver does when its loop begins anew after a Deactivation-Reactivation Sequence,
     /// restarts the heartbeat, whose write counter belongs to the loop, and keeps the cookie rotation's deadline and the
     /// redraw pacing, which belong to the connection.
+    /// A redraw that waits keeps its deadline, so a new interval applies from the next request on, and a `config`
+    /// without a redraw interval drops it.
     ///
     /// `heartbeat_supported` is whether the client advertised heartbeat support.
     pub(crate) fn start(
@@ -192,14 +194,9 @@ impl Schedule {
             }
         });
         let running = self.redraw.take();
-        self.redraw = config.redraw_interval.map(|interval| match running {
-            Some(pacer) => RedrawPacer { interval, ..pacer },
-            None => RedrawPacer {
-                interval,
-                last: None,
-                pending: None,
-                stalled: false,
-            },
+        self.redraw = config.redraw_interval.map(|interval| RedrawPacer {
+            interval,
+            ..running.unwrap_or_default()
         });
     }
 
@@ -217,8 +214,8 @@ impl Schedule {
 
     /// Runs every timer that is due at `now` and moves each one past `now`.
     ///
-    /// INVARIANT: The next [`poll_timeout`](Self::poll_timeout) is `None` or later than `now`.
-    /// Only [`note_queue_idle`](Self::note_queue_idle) sets a deadline at its own `now`.
+    /// INVARIANT: The next [`poll_timeout`](Self::poll_timeout) is `None` or later than `now`, until a
+    /// [`note_queue_idle`](Self::note_queue_idle) sets a waiting redraw due at its own `now`.
     pub(crate) fn expire(&mut self, now: MonotonicInstant, link: LinkState) -> Due {
         let mut due = Due::default();
 

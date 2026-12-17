@@ -28,7 +28,7 @@ const DRDYNVC_CHANNEL_ID: u16 = 1004;
 const MESSAGE_CHANNEL_ID: u16 = 1008;
 
 fn now() -> MonotonicInstant {
-    MonotonicInstant::from_millis(0)
+    at(0)
 }
 
 fn at(milliseconds: u64) -> MonotonicInstant {
