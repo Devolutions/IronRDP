@@ -5923,7 +5923,7 @@ test("final review diagnostics report the whole disposition map in one rejection
   assert.match(mixed.reason, /3\/4 candidates lack a valid disposition/);
   assert.match(mixed.reason, /1 unknown/);
   assert.match(mixed.reason, /1 duplicate/);
-  assert.match(mixed.reason, /1 with an invalid rationale or more than 800 characters/);
+  assert.match(mixed.reason, /1 with a blank, placeholder, forbidden-control, or over 800 character rationale/);
   assert.match(mixed.reason, /1 malformed/);
   assertReasonSurvivesRuntime(mixed.reason);
 
@@ -5938,7 +5938,7 @@ test("final review diagnostics report the whole disposition map in one rejection
   assert.match(saturated.reason, /3\/4 candidates lack a valid disposition/);
   assert.match(saturated.reason, /15 unknown/);
   assert.match(saturated.reason, /28 duplicate/);
-  assert.match(saturated.reason, /15 with an invalid rationale or more than 800 characters/);
+  assert.match(saturated.reason, /15 with a blank, placeholder, forbidden-control, or over 800 character rationale/);
   assert.match(saturated.reason, /15 malformed/);
   assertReasonSurvivesRuntime(saturated.reason);
 

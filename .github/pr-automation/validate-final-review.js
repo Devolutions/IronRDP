@@ -287,7 +287,7 @@ function diagnoseDispositions(entries, candidates) {
     [duplicated, "repeating a candidate an earlier entry already covered", "duplicate"],
     [unusableRationale,
       `with a rationale that must be ${NORMALIZED_TEXT_RULE}, within ${MAXIMUM_DISPOSITION_RATIONALE_LENGTH} characters`,
-      `with an invalid rationale or more than ${MAXIMUM_DISPOSITION_RATIONALE_LENGTH} characters`],
+      `with a blank, placeholder, forbidden-control, or over ${MAXIMUM_DISPOSITION_RATIONALE_LENGTH} character rationale`],
     [malformed, "not well formed for a known reviewer", "malformed"],
   ]) {
     if (indexes.length === 0) continue;
