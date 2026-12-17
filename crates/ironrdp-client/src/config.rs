@@ -1133,7 +1133,9 @@ const RDP_DEFAULT_PORT: u16 = 3389;
 const DEFAULT_WIDTH: u16 = 1280;
 const DEFAULT_HEIGHT: u16 = 720;
 /// The overall connection timeout of the Windows App client, which reads it from its `ConnectionTimeout` core property.
-/// See "Overall connection timeout" in `PROTOCOL.md`.
+/// See [Overall connection timeout] in `PROTOCOL.md`.
+///
+/// [Overall connection timeout]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-client/PROTOCOL.md#overall-connection-timeout
 const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// A configuration value that the consumer must supply before [`ConfigBuilder::build`] can succeed.

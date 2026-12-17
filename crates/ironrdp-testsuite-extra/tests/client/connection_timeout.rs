@@ -1,9 +1,11 @@
 use core::time::Duration;
 use std::sync::Arc;
 
-use ironrdp_client::config::{ClipboardType, ConfigBuilder, Destination};
+use ironrdp_client::config::{ClipboardType, ConfigBuilder, Destination, TransportKind};
+use ironrdp_client::output_channel::OutputEventReceiver;
 use ironrdp_client::output_channel::output_channel;
 use ironrdp_client::rdp::{ConnectionTimeout, RdpClient, RdpOutputEvent};
+use ironrdp_connector::ConnectorError;
 use ironrdp_core::{decode, encode_vec};
 use ironrdp_pdu::nego::{ConnectionConfirm, ConnectionRequest, ResponseFlags, SecurityProtocol};
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
@@ -30,15 +32,9 @@ fn complete_builder() -> ConfigBuilder {
 fn connection_timeout_defaults_to_windows_app_overall_timeout() {
     let config = complete_builder().build().expect("valid configuration");
     assert_eq!(config.connection_timeout(), Duration::from_secs(900));
-
-    let config = complete_builder()
-        .with_connection_timeout(Duration::from_secs(30))
-        .build()
-        .expect("valid configuration");
-    assert_eq!(config.connection_timeout(), Duration::from_secs(30));
 }
 
-// oracle: contract ConfigBuilder::with_connection_timeout rejects a zero timeout at build
+// oracle: mutant zero timeout accepted at build
 #[test]
 fn zero_connection_timeout_is_rejected() {
     assert!(
@@ -71,12 +67,9 @@ async fn confirm(stream: &mut TcpStream, protocol: SecurityProtocol) {
 
 /// Checks that a connection to a server that stops answering at `stall` fails exactly at the connection timeout after
 /// its transport connected, naming `step`.
-#[expect(
-    clippy::panic,
-    reason = "an output event that is not the connection failure fails the test"
-)]
 async fn assert_fails_at_timeout(stall: Stall, step: &str) {
-    let timeout = Duration::from_secs(900);
+    // Not the default, so that the configured timeout is what elapses.
+    let timeout = Duration::from_secs(37);
     // A blocking task keeps the paused clock from advancing while the client and the server exchange data, so the
     // connection reaches the stall at the instant it started.
     let (release, released) = std::sync::mpsc::channel::<()>();
@@ -158,21 +151,7 @@ async fn assert_fails_at_timeout(stall: Stall, step: &str) {
             drop(release);
             clock_hold.await.expect("the hold ends");
 
-            // Without a connection timeout, the paused clock would jump to this bound instead.
-            let failure = tokio::time::timeout(timeout * 2, async {
-                loop {
-                    match output.recv().await.expect("client output event") {
-                        RdpOutputEvent::ConnectionFailure(error) => return error,
-                        RdpOutputEvent::Connected => panic!("the client connected to a silent server"),
-                        RdpOutputEvent::Terminated(result) => {
-                            panic!("the session terminated without a connection failure: {result:?}")
-                        }
-                        _ => {}
-                    }
-                }
-            })
-            .await
-            .expect("the connection fails within twice its timeout");
+            let failure = connection_failure(&mut output, timeout * 2).await;
             let elapsed = started.elapsed();
             client_task.await.expect("the client task ends");
             (elapsed, failure)
@@ -180,13 +159,42 @@ async fn assert_fails_at_timeout(stall: Stall, step: &str) {
         .await;
     server.abort();
     let (elapsed, error) = outcome;
+    assert_eq!(elapsed, timeout, "{error}");
+    assert_timed_out(&error, timeout, step);
+}
+
+/// Waits for the connection failure, which must come within `bound`: without a connection timeout, the paused clock
+/// would jump to that bound instead.
+#[expect(
+    clippy::panic,
+    reason = "an output event that is not the connection failure fails the test"
+)]
+async fn connection_failure(output: &mut OutputEventReceiver, bound: Duration) -> ConnectorError {
+    tokio::time::timeout(bound, async {
+        loop {
+            match output.recv().await.expect("client output event") {
+                RdpOutputEvent::ConnectionFailure(error) => return error,
+                RdpOutputEvent::Connected => panic!("the client connected to a silent server"),
+                RdpOutputEvent::Terminated(result) => {
+                    panic!("the session terminated without a connection failure: {result:?}")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the connection fails within its bound")
+}
+
+/// Checks that `error` is the connection timeout of `timeout`, naming `step`.
+#[expect(clippy::panic, reason = "an error without the timeout as its source fails the test")]
+fn assert_timed_out(error: &ConnectorError, timeout: Duration, step: &str) {
     let failure = error.to_string();
-    assert_eq!(elapsed, timeout, "{failure}");
     assert!(failure.contains("connection timeout"), "{failure}");
     assert!(failure.contains(&format!("{step} was still running")), "{failure}");
     // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-client/PROTOCOL.md §Overall connection timeout, Expiry
     // oracle: mutant connection timeout error without its typed source
-    let timed_out = core::error::Error::source(&error)
+    let timed_out = core::error::Error::source(error)
         .and_then(|source| source.downcast_ref::<ConnectionTimeout>())
         .unwrap_or_else(|| panic!("the error's source names the timeout: {failure}"));
     assert_eq!(timed_out.disconnect_reason(), 264);
@@ -212,4 +220,83 @@ async fn server_silent_during_the_tls_handshake_fails_at_the_timeout() {
 #[tokio::test(start_paused = true)]
 async fn server_silent_during_credssp_fails_at_the_timeout() {
     assert_fails_at_timeout(Stall::Credssp, "CredSSP or the connection finalization").await;
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-client/PROTOCOL.md §Overall connection timeout, Span (the timer starts once the transport connected, so the time to set it up is not counted)
+// oracle: mutant connection timeout started before the RDCleanPath WebSocket connected
+#[tokio::test(start_paused = true)]
+async fn the_timeout_starts_once_the_rdcleanpath_websocket_connected() {
+    let timeout = Duration::from_secs(37);
+    let websocket_delay = Duration::from_secs(25);
+    // A blocking task keeps the paused clock from advancing while the client and the server exchange data; the server
+    // lets it advance only while it delays the WebSocket handshake.
+    let hold = || {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        (
+            release,
+            tokio::task::spawn_blocking(move || {
+                let _ = released.recv();
+            }),
+        )
+    };
+    let (release_connect, connect_hold) = hold();
+    let started = Instant::now();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind loopback listener");
+    let port = listener.local_addr().expect("listener address").port();
+    let (stalled_sender, stalled) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept client connection");
+        drop(release_connect);
+        connect_hold.await.expect("the hold ends");
+        tokio::time::sleep(websocket_delay).await;
+        let (release_handshake, handshake_hold) = hold();
+        let mut websocket = tokio_tungstenite::accept_async(stream)
+            .await
+            .expect("WebSocket handshake");
+        let request = futures_util::StreamExt::next(&mut websocket).await;
+        assert!(
+            matches!(request, Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(_)))),
+            "the client sends its RDCleanPath request: {request:?}"
+        );
+        stalled_sender
+            .send(release_handshake)
+            .expect("the test waits for the stall");
+        let _ = handshake_hold.await;
+        core::future::pending::<()>().await;
+    });
+
+    let url = url::Url::parse(&format!("ws://127.0.0.1:{port}/")).expect("valid URL");
+    let config = complete_builder()
+        .with_transport(TransportKind::RDCleanPath { url })
+        .with_rdcleanpath_token("token")
+        .with_connection_timeout(timeout)
+        .build()
+        .expect("valid configuration");
+    let (output_sender, mut output) = output_channel(16);
+    let client = RdpClient::new(config, output_sender);
+
+    let local = tokio::task::LocalSet::new();
+    let (elapsed, error) = local
+        .run_until(async move {
+            let client_task = tokio::task::spawn_local(client.run());
+            let release_handshake = stalled.await.expect("the server reaches the stall");
+            assert_eq!(
+                started.elapsed(),
+                websocket_delay,
+                "the clock advances only while the WebSocket handshake waits"
+            );
+            drop(release_handshake);
+
+            let failure = connection_failure(&mut output, timeout * 2).await;
+            let elapsed = started.elapsed();
+            client_task.await.expect("the client task ends");
+            (elapsed, failure)
+        })
+        .await;
+    server.abort();
+    assert_eq!(elapsed, websocket_delay + timeout, "{error}");
+    assert_timed_out(&error, timeout, "the RDCleanPath handshake");
 }
