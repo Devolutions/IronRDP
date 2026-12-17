@@ -4,26 +4,24 @@ mod api;
 mod circular_buffer;
 mod compressor;
 mod control_messages;
-mod reader;
 mod wrapper;
 
-use std::io::{self, Write as _};
+use std::io;
 use std::sync::LazyLock;
 
 pub use api::{CompressionMode, compress_and_wrap_egfx, wrap_uncompressed_recorded};
 use bitvec::bits;
-use bitvec::field::BitField as _;
 use bitvec::order::Msb0;
 use bitvec::slice::BitSlice;
 pub use compressor::Compressor;
+use ironrdp_bulk::rdp8::{RDP8_HISTORY_SIZE, Rdp8Decompressor, Rdp8Error};
 pub use wrapper::{wrap_compressed, wrap_uncompressed};
 
 use self::circular_buffer::FixedCircularBuffer;
 use self::control_messages::{BulkEncodedData, CompressionFlags, SegmentedDataPdu};
-use self::reader::Reader;
 
 /// Sliding window size shared by compressor and decompressor.
-pub(crate) const HISTORY_SIZE: usize = 2_500_000;
+pub(crate) const HISTORY_SIZE: usize = RDP8_HISTORY_SIZE;
 
 /// Ceiling on the decompressed output of a single ZGFX segment.
 ///
@@ -67,13 +65,13 @@ pub(crate) const MAX_DECOMPRESSED_PER_SEGMENT: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_DECOMPRESSED_TOTAL: usize = 256 * 1024 * 1024;
 
 pub struct Decompressor {
-    history: FixedCircularBuffer,
+    decoder: Rdp8Decompressor,
 }
 
 impl Decompressor {
     pub fn new() -> Self {
         Self {
-            history: FixedCircularBuffer::new(HISTORY_SIZE),
+            decoder: Rdp8Decompressor::new(),
         }
     }
 
@@ -127,104 +125,37 @@ impl Decompressor {
     }
 
     fn handle_segment(&mut self, segment: &BulkEncodedData<'_>, output: &mut Vec<u8>) -> Result<usize, ZgfxError> {
-        if !segment.data.is_empty() {
-            if segment.compression_flags.contains(CompressionFlags::COMPRESSED) {
-                self.decompress_segment(segment.data, output)
-            } else {
-                self.history.write_all(segment.data)?;
-                output.extend_from_slice(segment.data);
-
-                Ok(segment.data.len())
-            }
+        if segment.compression_flags.contains(CompressionFlags::COMPRESSED) {
+            self.decompress_segment(segment.data, output)
         } else {
-            Ok(0)
+            self.decoder
+                .decompress_payload(segment.data, false, output)
+                .map_err(segment_error)
         }
     }
 
-    fn decompress_segment(&mut self, encoded_data: &[u8], output: &mut Vec<u8>) -> Result<usize, ZgfxError> {
-        if encoded_data.is_empty() {
-            return Ok(0);
-        }
+    fn decompress_segment(&mut self, data: &[u8], output: &mut Vec<u8>) -> Result<usize, ZgfxError> {
+        self.decoder
+            .decompress_payload(data, true, output)
+            .map_err(segment_error)
+    }
+}
 
-        // The low 3 bits of the last byte indicate the number of unused bits in the final
-        // byte (0-7); MS-RDPEGFX 3.1.9.1.2.4 reserves the five high-order bits. Mask them
-        // off rather than reading the whole byte, or a sender that leaves them non-zero
-        // (nothing in the spec requires zeroing a reserved field) makes this look like a
-        // huge trailing-bit count and silently truncates real token data instead of
-        // decoding it.
-        // Use checked arithmetic so attacker-controlled trailing-bit counts that exceed the
-        // available bit budget surface as a typed error rather than an unsigned underflow panic.
-        let trailing_unused = usize::from(*encoded_data.last().expect("encoded_data is not empty") & 0x07);
-        let bit_count = 8usize
-            .checked_mul(encoded_data.len() - 1)
-            .and_then(|n| n.checked_sub(trailing_unused))
-            .ok_or(ZgfxError::InvalidTrailingBitCount(trailing_unused))?;
-        let mut bits = Reader::new(&encoded_data[..encoded_data.len() - 1], bit_count);
-        let mut bytes_written = 0;
-        let lookup = &*TOKEN_LOOKUP;
-
-        while 0 < bits.remaining() {
-            let prefix = bits.peek();
-            if prefix < 256 {
-                // The common zero-prefixed byte fits in the lookahead.
-                if bits.remaining() < 9 {
-                    return Err(ZgfxError::IncompleteBitStream {
-                        needed: 8,
-                        // The loop guard guarantees the prefix bit and peek has not consumed it.
-                        remaining: bits.remaining() - 1,
-                    });
-                }
-                bits.skip(9)?;
-                let value = u8::try_from(prefix).expect("zero-prefixed literal");
-                self.history.write_literal(value);
-                output.push(value);
-                bytes_written += 1;
-            } else {
-                let token = lookup[prefix].ok_or(ZgfxError::TokenBitsNotFound)?;
-                bits.skip(token.prefix.len())
-                    .map_err(|_| ZgfxError::TokenBitsNotFound)?;
-                match token.ty {
-                    TokenType::NullLiteral => unreachable!("zero-prefixed literal handled above"),
-                    TokenType::Literal { literal_value } => {
-                        self.history.write_literal(literal_value);
-                        output.push(literal_value);
-                        bytes_written += 1;
-                    }
-                    TokenType::Match {
-                        distance_value_size,
-                        distance_base,
-                    } => {
-                        let remaining = MAX_DECOMPRESSED_PER_SEGMENT.checked_sub(bytes_written).ok_or(
-                            ZgfxError::SegmentDecompressedSizeExceedsLimit {
-                                decompressed: bytes_written,
-                                limit: MAX_DECOMPRESSED_PER_SEGMENT,
-                            },
-                        )?;
-                        bytes_written += handle_match(
-                            &mut bits,
-                            distance_value_size,
-                            distance_base,
-                            &mut self.history,
-                            output,
-                            remaining,
-                        )?;
-                    }
-                }
-            }
-
-            // The per-token check above bounds a single match copy; this bounds their
-            // sum, which is what a hostile stream actually exploits. Catches the
-            // cumulative NullLiteral / Literal / Match contribution that could
-            // otherwise inflate a small input into a multi-gigabyte allocation.
-            if bytes_written > MAX_DECOMPRESSED_PER_SEGMENT {
-                return Err(ZgfxError::SegmentDecompressedSizeExceedsLimit {
-                    decompressed: bytes_written,
-                    limit: MAX_DECOMPRESSED_PER_SEGMENT,
-                });
-            }
-        }
-
-        Ok(bytes_written)
+fn segment_error(error: Rdp8Error) -> ZgfxError {
+    match error {
+        Rdp8Error::InvalidTrailingBitCount(count) => ZgfxError::InvalidTrailingBitCount(count),
+        Rdp8Error::TokenNotFound => ZgfxError::TokenBitsNotFound,
+        Rdp8Error::IncompleteBitStream { needed, remaining } => ZgfxError::IncompleteBitStream { needed, remaining },
+        Rdp8Error::MatchDistanceOutOfRange(distance) => ZgfxError::MatchDistanceOutOfRange {
+            distance,
+            history_size: HISTORY_SIZE,
+        },
+        Rdp8Error::ReservedMatchPrefix(bits) => ZgfxError::LengthTokenSizeTooLarge(bits),
+        Rdp8Error::SegmentSizeExceeded(decompressed) => ZgfxError::SegmentDecompressedSizeExceedsLimit {
+            decompressed,
+            limit: MAX_DECOMPRESSED_PER_SEGMENT,
+        },
+        other => ZgfxError::IOError(io::Error::new(io::ErrorKind::InvalidData, other)),
     }
 }
 
@@ -232,130 +163,6 @@ impl Default for Decompressor {
     fn default() -> Self {
         Self::new()
     }
-}
-
-fn handle_match(
-    bits: &mut Reader<'_>,
-    distance_value_size: usize,
-    distance_base: u32,
-    history: &mut FixedCircularBuffer,
-    output: &mut Vec<u8>,
-    max_remaining: usize,
-) -> Result<usize, ZgfxError> {
-    // Each token has been assigned a different base distance
-    // and number of additional value bits to be added to compute the full distance.
-
-    let distance_value = u32::try_from(bits.read(distance_value_size)?)
-        .map_err(|_| ZgfxError::InvalidIntegralConversion("match distance"))?;
-    let full_distance = distance_base
-        .checked_add(distance_value)
-        .ok_or(ZgfxError::InvalidIntegralConversion("token's full distance"))?;
-    let distance =
-        usize::try_from(full_distance).map_err(|_| ZgfxError::InvalidIntegralConversion("token's full distance"))?;
-
-    if distance == 0 {
-        read_unencoded_bytes(bits, history, output, max_remaining)
-    } else {
-        // Bound the match distance against the history size to prevent the
-        // circular buffer's position arithmetic from underflowing on an
-        // attacker-controlled distance. This is defense-in-depth alongside
-        // the bound check inside FixedCircularBuffer::read_with_offset.
-        if distance > HISTORY_SIZE {
-            return Err(ZgfxError::MatchDistanceOutOfRange {
-                distance,
-                history_size: HISTORY_SIZE,
-            });
-        }
-        read_encoded_bytes(bits, distance, history, output, max_remaining)
-    }
-}
-
-fn read_unencoded_bytes(
-    bits: &mut Reader<'_>,
-    history: &mut FixedCircularBuffer,
-    output: &mut Vec<u8>,
-    max_remaining: usize,
-) -> Result<usize, ZgfxError> {
-    // A match distance of zero is a special case,
-    // which indicates that an unencoded run of bytes follows.
-    // The count of bytes is encoded as a 15-bit value.
-    let length = bits.read(15)?;
-
-    // Enforce the per-segment cap before any allocation. length is a 15-bit
-    // value (max 32,767) so it can never exceed MAX_DECOMPRESSED_PER_SEGMENT,
-    // but it may exceed max_remaining if the prior tokens already filled most
-    // of the budget.
-    if length > max_remaining {
-        return Err(ZgfxError::SegmentDecompressedSizeExceedsLimit {
-            decompressed: MAX_DECOMPRESSED_PER_SEGMENT
-                .saturating_sub(max_remaining)
-                .saturating_add(length),
-            limit: MAX_DECOMPRESSED_PER_SEGMENT,
-        });
-    }
-
-    let unencoded_bytes = bits.unencoded(length)?;
-    history.write_all(unencoded_bytes)?;
-    output.extend_from_slice(unencoded_bytes);
-
-    Ok(unencoded_bytes.len())
-}
-
-fn read_encoded_bytes(
-    bits: &mut Reader<'_>,
-    distance: usize,
-    history: &mut FixedCircularBuffer,
-    output: &mut Vec<u8>,
-    max_remaining: usize,
-) -> Result<usize, ZgfxError> {
-    // A match length prefix follows the token and indicates
-    // how many additional bits will be needed to get the full length
-    // (the number of bytes to be copied).
-
-    let length_token_size = bits.match_prefix()?;
-    let length = if length_token_size == 0 {
-        // special case
-        3
-    } else {
-        // The leading power of two must still fit in usize after the shift.
-        let value_bits = length_token_size
-            .checked_add(1)
-            .ok_or(ZgfxError::LengthTokenSizeTooLarge(length_token_size))?;
-        let usize_bits =
-            usize::try_from(usize::BITS).map_err(|_| ZgfxError::LengthTokenSizeTooLarge(length_token_size))?;
-        if value_bits >= usize_bits {
-            return Err(ZgfxError::LengthTokenSizeTooLarge(length_token_size));
-        }
-        let value = bits.read(value_bits)?;
-
-        let exponent = u32::try_from(value_bits).map_err(|_| ZgfxError::LengthTokenSizeTooLarge(length_token_size))?;
-        let base = 1usize
-            .checked_shl(exponent)
-            .ok_or(ZgfxError::LengthTokenSizeTooLarge(length_token_size))?;
-        base.checked_add(value)
-            .ok_or(ZgfxError::LengthTokenSizeTooLarge(length_token_size))?
-    };
-
-    // Enforce the per-segment cap before allocating. A match-copy of length N
-    // grows the output by N bytes; rejecting before the circular buffer read
-    // prevents an attacker-controlled match length from inflating the output
-    // beyond the spec-defined bound.
-    if length > max_remaining {
-        return Err(ZgfxError::SegmentDecompressedSizeExceedsLimit {
-            decompressed: MAX_DECOMPRESSED_PER_SEGMENT
-                .saturating_sub(max_remaining)
-                .saturating_add(length),
-            limit: MAX_DECOMPRESSED_PER_SEGMENT,
-        });
-    }
-
-    let output_length = output.len();
-    history.read_with_offset(distance, length, output)?;
-    history
-        .write_all(&output[output_length..])
-        .expect("circular buffer does not fail");
-
-    Ok(length)
 }
 
 struct Token {
@@ -373,27 +180,6 @@ enum TokenType {
         distance_base: u32,
     },
 }
-
-// Derive the prefix index from the same Huffman codes used by the compressor.
-// A short code owns every nine-bit word that begins with it.
-static TOKEN_LOOKUP: LazyLock<[Option<&'static Token>; 512]> = LazyLock::new(|| {
-    let mut table = [None; 512];
-    for token in TOKEN_TABLE.iter() {
-        // INVARIANT: codes are prefix-free, fit in the lookahead and
-        // reserve the single zero bit for the inline literal path.
-        debug_assert!((1..=9).contains(&token.prefix.len()));
-        debug_assert!(match token.ty {
-            TokenType::NullLiteral => token.prefix.len() == 1 && !token.prefix[0],
-            _ => token.prefix[0],
-        });
-        let width = 9 - token.prefix.len();
-        let first = token.prefix.load_be::<usize>() << width;
-        let slots = &mut table[first..first + (1 << width)];
-        debug_assert!(slots.iter().all(Option::is_none));
-        slots.fill(Some(token));
-    }
-    table
-});
 
 static TOKEN_TABLE: LazyLock<[Token; 40]> = LazyLock::new(|| {
     [
@@ -779,17 +565,6 @@ mod tests {
             Err(ZgfxError::TokenBitsNotFound)
         ));
         assert!(out.is_empty());
-    }
-
-    // oracle: reference linear search of the MS-RDPEGFX §3.1.9.1.2 token table with bitvec starts_with.
-    #[test]
-    fn every_lookahead_selects_the_same_prefix_as_a_linear_search() {
-        for (index, actual) in TOKEN_LOOKUP.iter().enumerate() {
-            let word = (u16::try_from(index).unwrap() << 7).to_be_bytes();
-            let bits = BitSlice::<u8, Msb0>::from_slice(&word);
-            let expected = TOKEN_TABLE.iter().find(|token| bits.starts_with(token.prefix));
-            assert_eq!(actual.map(|token| token.prefix), expected.map(|token| token.prefix));
-        }
     }
 
     // oracle: reference crates/ironrdp-graphics/src/zgfx/test_assets/decoded.{0..4}.bin

@@ -73,6 +73,10 @@ pub enum Rdp8Error {
     MatchDistanceOutOfRange(usize),
     /// A match-length prefix is longer than 14 one bits, which MS-RDPEGFX reserves.
     MatchLengthTooLarge,
+    /// Number of leading ones in a reserved match prefix returned by [`Rdp8Decompressor::decompress_payload`].
+    ReservedMatchPrefix(usize),
+    /// Attempted output size returned by [`Rdp8Decompressor::decompress_payload`].
+    SegmentSizeExceeded(usize),
     /// A segment decompresses past the per-segment limit: 8,192 bytes in RDP 8.0 Lite,
     /// 64 MiB otherwise.
     SegmentTooLarge,
@@ -110,6 +114,8 @@ impl fmt::Display for Rdp8Error {
             Self::MatchDistanceOutOfRange(distance) => {
                 write!(f, "match distance {distance} exceeds the history size")
             }
+            Self::ReservedMatchPrefix(bits) => write!(f, "reserved match prefix with {bits} leading ones"),
+            Self::SegmentSizeExceeded(size) => write!(f, "segment output of {size} bytes exceeds the limit"),
             Self::MatchLengthTooLarge => write!(f, "match length prefix is too long"),
             Self::SegmentTooLarge => write!(f, "segment decompresses past the per-segment limit"),
             Self::MessageTooLarge => write!(f, "message decompresses past the {MAX_DECOMPRESSED_TOTAL} byte ceiling"),
@@ -218,9 +224,25 @@ impl Rdp8Decompressor {
             return Err(Rdp8Error::UnsupportedCompressionType(compression_type));
         }
 
-        if header & PACKET_COMPRESSED == 0 {
+        self.decompress_payload(data, header & PACKET_COMPRESSED != 0, output)
+            .map_err(|error| match error {
+                Rdp8Error::ReservedMatchPrefix(_) => Rdp8Error::MatchLengthTooLarge,
+                Rdp8Error::SegmentSizeExceeded(_) => Rdp8Error::SegmentTooLarge,
+                other => other,
+            })
+    }
+
+    /// Appends a segment payload after the caller has parsed its compression header.
+    /// Both raw and compressed segments update the same history.
+    pub fn decompress_payload(
+        &mut self,
+        data: &[u8],
+        compressed: bool,
+        output: &mut Vec<u8>,
+    ) -> Result<usize, Rdp8Error> {
+        if !compressed {
             if data.len() > self.max_segment_size {
-                return Err(Rdp8Error::SegmentTooLarge);
+                return Err(Rdp8Error::SegmentSizeExceeded(data.len()));
             }
             self.write_history(data);
             output.extend_from_slice(data);
@@ -244,18 +266,28 @@ impl Rdp8Decompressor {
         let mut written: usize = 0;
 
         while bits.remaining() > 0 {
-            let token = TOKENS
-                .iter()
-                .find(|token| bits.peek(token.prefix_len) == Some(u32::from(token.prefix)))
+            // Two bytes cover nine bits at every alignment.
+            // Padding may select a slot, but cannot complete a truncated token.
+            let byte = bits.position / 8;
+            let word = u16::from_be_bytes([encoded[byte], encoded.get(byte + 1).copied().unwrap_or(0)]);
+            let prefix = usize::from((word << (bits.position % 8)) >> 7);
+            let token = TOKEN_LOOKUP[prefix]
+                .filter(|token| token.prefix_len <= bits.remaining())
                 .ok_or(Rdp8Error::TokenNotFound)?;
             bits.skip(token.prefix_len);
 
             let remaining_budget = self.max_segment_size - written;
             written += match token.kind {
                 TokenKind::NullLiteral => {
-                    let value = bits.read(8)?;
-                    let value = u8::try_from(value).expect("8 bits fit in a byte");
-                    self.push_literal(value, output);
+                    // The zero prefix and the whole literal fit in the lookahead.
+                    if bits.remaining() < 8 {
+                        return Err(Rdp8Error::IncompleteBitStream {
+                            needed: 8,
+                            remaining: bits.remaining(),
+                        });
+                    }
+                    bits.skip(8);
+                    self.push_literal(u8::try_from(prefix).expect("the high bit is zero"), output);
                     1
                 }
                 TokenKind::Literal(value) => {
@@ -279,7 +311,7 @@ impl Rdp8Decompressor {
             };
 
             if written > self.max_segment_size {
-                return Err(Rdp8Error::SegmentTooLarge);
+                return Err(Rdp8Error::SegmentSizeExceeded(written));
             }
         }
 
@@ -288,7 +320,10 @@ impl Rdp8Decompressor {
 
     fn push_literal(&mut self, value: u8, output: &mut Vec<u8>) {
         self.history[self.position] = value;
-        self.advance(1);
+        self.position += 1;
+        if self.position == self.history.len() {
+            self.position = 0;
+        }
         output.push(value);
     }
 
@@ -302,7 +337,9 @@ impl Rdp8Decompressor {
     ) -> Result<usize, Rdp8Error> {
         let length = usize::try_from(bits.read(15)?).expect("15 bits fit in usize");
         if length > remaining_budget {
-            return Err(Rdp8Error::SegmentTooLarge);
+            return Err(Rdp8Error::SegmentSizeExceeded(
+                self.max_segment_size - remaining_budget + length,
+            ));
         }
 
         bits.align_to_byte()?;
@@ -329,11 +366,8 @@ impl Rdp8Decompressor {
         // The length is a run of N one bits and a zero bit, then N + 1 value bits:
         // length = 2^(N + 1) + value, or 3 when N is 0. MS-RDPEGFX 3.1.9.1.2.4 defines N up
         // to 14 (lengths up to 65,535) and reserves longer prefixes.
-        let prefix = bits.leading_ones();
-        if prefix > 14 {
-            return Err(Rdp8Error::MatchLengthTooLarge);
-        }
-        bits.read(prefix + 1)?;
+        let prefix = bits.match_prefix()?;
+
         let length = if prefix == 0 {
             3
         } else {
@@ -343,24 +377,32 @@ impl Rdp8Decompressor {
         };
 
         if length > remaining_budget {
-            return Err(Rdp8Error::SegmentTooLarge);
+            return Err(Rdp8Error::SegmentSizeExceeded(
+                self.max_segment_size - remaining_budget + length,
+            ));
         }
 
+        let position = if distance <= self.position {
+            self.position - distance
+        } else {
+            self.history.len() - (distance - self.position)
+        };
+        // Seed the output with up to one complete period, borrowing at
+        // most two spans if it wraps around the history ring.
+        // For an overlapping match, double the copied run on each subsequent step.
+        let start = output.len();
+        let period = core::cmp::min(distance, length);
+        let first = core::cmp::min(self.history.len() - position, period);
         output.reserve(length);
-        let history_size = self.history.len();
-        let mut source = (self.position + history_size - distance) % history_size;
-        for _ in 0..length {
-            let value = self.history[source];
-            self.history[self.position] = value;
-            self.advance(1);
-            output.push(value);
-
-            source += 1;
-            if source == history_size {
-                source = 0;
-            }
+        output.extend_from_slice(&self.history[position..position + first]);
+        output.extend_from_slice(&self.history[..period - first]);
+        let mut written = period;
+        while written < length {
+            let chunk = core::cmp::min(written, length - written);
+            output.extend_from_within(start..start + chunk);
+            written += chunk;
         }
-
+        self.write_history(&output[start..]);
         Ok(length)
     }
 
@@ -384,7 +426,11 @@ impl Rdp8Decompressor {
     }
 
     fn advance(&mut self, count: usize) {
-        self.position = (self.position + count) % self.history.len();
+        debug_assert!(count <= self.history.len());
+        self.position += count;
+        if self.position >= self.history.len() {
+            self.position -= self.history.len();
+        }
     }
 }
 
@@ -429,48 +475,57 @@ impl<'a> BitReader<'a> {
         self.end - self.position
     }
 
-    /// Returns the next `count` bits (at most 32) without consuming them, or `None` if
-    /// fewer remain.
-    fn peek(&self, count: usize) -> Option<u32> {
-        debug_assert!(count <= 32);
-        if count > self.remaining() {
-            return None;
-        }
-        if count == 0 {
-            return Some(0);
-        }
-
-        // Five bytes cover any 32-bit read starting at an arbitrary bit offset.
-        let first = self.position / 8;
-        let window = (0..5).fold(0u64, |window, i| {
-            (window << 8) | u64::from(self.data.get(first + i).copied().unwrap_or(0))
-        });
-        let shift = 40 - self.position % 8 - count;
-        let value = (window >> shift) & ((1u64 << count) - 1);
-
-        Some(u32::try_from(value).expect("at most 32 bits"))
-    }
-
     fn skip(&mut self, count: usize) {
         debug_assert!(count <= self.remaining());
         self.position += count;
     }
 
+    // The widest distance field is 24 bits, so four bytes cover every alignment.
+    fn window(&self) -> u32 {
+        let tail = &self.data[self.position / 8..];
+        let word = if let Some(bytes) = tail.first_chunk::<4>() {
+            *bytes
+        } else {
+            let mut bytes = [0; 4];
+            bytes[..tail.len()].copy_from_slice(tail);
+            bytes
+        };
+        u32::from_be_bytes(word) << (self.position % 8)
+    }
+
     fn read(&mut self, count: usize) -> Result<u32, Rdp8Error> {
-        let value = self.peek(count).ok_or_else(|| Rdp8Error::IncompleteBitStream {
-            needed: count,
-            remaining: self.remaining(),
-        })?;
+        debug_assert!(count <= 24);
+        if count > self.remaining() {
+            return Err(Rdp8Error::IncompleteBitStream {
+                needed: count,
+                remaining: self.remaining(),
+            });
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        let value = self.window() >> (32 - count);
         self.skip(count);
         Ok(value)
     }
 
-    fn leading_ones(&self) -> usize {
-        (self.position..self.end)
-            .take_while(|&bit| self.data[bit / 8] & (0x80 >> (bit % 8)) != 0)
-            .count()
+    fn match_prefix(&mut self) -> Result<usize, Rdp8Error> {
+        // All legal prefixes, including their terminating zero, fit in one window.
+        let ones = usize::try_from(self.window().leading_ones())
+            .expect("at most 32 bits")
+            .min(self.remaining());
+        if ones > 14 {
+            return Err(Rdp8Error::ReservedMatchPrefix(ones));
+        }
+        if ones == self.remaining() {
+            return Err(Rdp8Error::IncompleteBitStream {
+                needed: ones + 1,
+                remaining: ones,
+            });
+        }
+        self.skip(ones + 1);
+        Ok(ones)
     }
-
     fn align_to_byte(&mut self) -> Result<(), Rdp8Error> {
         let padding = (8 - self.position % 8) % 8;
         self.read(padding).map(|_| ())
@@ -577,9 +632,77 @@ const TOKENS: [Token; 40] = [
     distance(0b101111110, 9, 24, 17_094_304),
 ];
 
+// Each short prefix owns all nine-bit words starting with that prefix.
+static TOKEN_LOOKUP: [Option<&Token>; 512] = {
+    let mut table = [None; 512];
+    let mut i = 0;
+    while i < TOKENS.len() {
+        let token = &TOKENS[i];
+        let width = 9 - token.prefix_len;
+        let first = (token.prefix as usize) << width;
+        let mut slot = first;
+        while slot < first + (1 << width) {
+            assert!(table[slot].is_none());
+            table[slot] = Some(token);
+            slot += 1;
+        }
+        i += 1;
+    }
+    table
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // oracle: reference MSB-first decoding one bit at a time, without a lookahead window.
+    #[test]
+    fn fields_match_at_every_alignment_and_at_the_segment_boundary() {
+        let data = [0xce, 0xfb, 0xff, 0xaf, 0xd1, 0x80, 0x42];
+        for start in 0..data.len() * 8 {
+            for count in 1..=24.min(data.len() * 8 - start) {
+                let end = start + count;
+                let expected = (start..end).fold(0u32, |value, bit| {
+                    (value << 1) | u32::from((data[bit / 8] >> (7 - bit % 8)) & 1)
+                });
+                let mut reader = BitReader::new(&data[..end.div_ceil(8)], end);
+                reader.skip(start);
+                assert_eq!(reader.read(count), Ok(expected));
+                assert!(reader.read(1).is_err());
+            }
+        }
+    }
+
+    // oracle: reference linear search of the prefix-free token table.
+    #[test]
+    fn every_lookahead_selects_the_same_prefix_as_a_linear_search() {
+        for (index, actual) in TOKEN_LOOKUP.iter().enumerate() {
+            let expected = TOKENS
+                .iter()
+                .find(|token| index >> (9 - token.prefix_len) == usize::from(token.prefix));
+            assert_eq!(actual.map(|t| t.prefix), expected.map(|t| t.prefix));
+        }
+    }
+
+    // oracle: reference a linear history growing one byte at a time across the Lite ring boundary.
+    #[test]
+    fn overlapping_matches_wrap_with_existing_output() {
+        let seed: Vec<_> = (0..=255u8).cycle().take(RDP8_LITE_HISTORY_SIZE + 2).collect();
+        for distance in 1..=31 {
+            let mut decoder = Rdp8Decompressor::new_lite();
+            let mut output = Vec::new();
+            for chunk in seed.chunks(RDP8_LITE_HISTORY_SIZE) {
+                decoder.decompress_payload(chunk, false, &mut output).unwrap();
+            }
+            let mut expected = seed.clone();
+            for _ in 0..63 {
+                expected.push(expected[expected.len() - distance]);
+            }
+            let data = pack(&format!("10001{distance:05b}1111011111"));
+            decoder.decompress_payload(&data, true, &mut output).unwrap();
+            assert_eq!(output, expected);
+        }
+    }
 
     /// Wraps an encoded bitstream as a single compressed RDP 8.0 segment.
     fn single_compressed(compression_type: u8, bitstream: &[u8]) -> Vec<u8> {
