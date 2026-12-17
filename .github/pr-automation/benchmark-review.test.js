@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { stage } = require("./benchmark-ledger");
+const { attempts, stage } = require("./benchmark-ledger");
 
 function experiment(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-trial-"));
@@ -15,13 +15,14 @@ function experiment(t) {
     pause: async () => {} };
 }
 
-test("a rejected route is terminal even when the step returns the string false", async (t) => {
+// oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
+test("a rejected route is terminal when the step returns false despite retryable diagnostics", async (t) => {
   const input = experiment(t);
   let count = 0;
   const rejected = () => {
     count++;
     return { ok: false, retryable: "false", diagnostics: {
-      failureCategory: "provider-request", providerAttempts: [{ status: 404 }],
+      retryable: true, failureCategory: "provider-request", providerAttempts: [{ status: 404 }],
     } };
   };
   assert.equal((await stage(input, rejected)).outcome, "terminal");
@@ -29,14 +30,23 @@ test("a rejected route is terminal even when the step returns the string false",
   assert.equal(count, 1);
 });
 
+// oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
 test("transient recovery resumes the first validated result with its original charges", async (t) => {
   const input = experiment(t);
   let count = 0;
+  const failed = { status: 503, generationId: "gen-failed", usage: { cost: 0.125 } };
+  const recovered = { status: 200, generationId: "gen-recovered", usage: { cost: 0.25 } };
   const invoke = () => ++count === 1
-    ? { ok: false, retryable: "true", diagnostics: { providerAttempts: [{ status: 503 }] } }
-    : { ok: true, value: { findings: [] }, diagnostics: { providerAttempts: [{ status: 200 }] } };
+    ? { ok: false, retryable: "true", diagnostics: { providerAttempts: [failed] } }
+    : { ok: true, value: { findings: [] }, diagnostics: { providerAttempts: [recovered] } };
   assert.equal((await stage(input, invoke)).outcome, "recovered");
   assert.deepEqual((await stage(input, invoke)).value, { findings: [] });
+  assert.deepEqual(attempts(input.directory).map(({ outcome, diagnostics }) => ({
+    outcome, providerAttempts: diagnostics?.providerAttempts,
+  })), [
+    { outcome: "retry", providerAttempts: [failed] },
+    { outcome: "recovered", providerAttempts: [recovered] },
+  ]);
   assert.equal(count, 2);
   await assert.rejects(stage({ ...input, hash: "changed aggregate" }, invoke), /inputs/);
   await assert.rejects(stage({ ...input, reasoning_effort: "max" }, invoke), /inputs/);
