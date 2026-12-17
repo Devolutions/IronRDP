@@ -251,6 +251,37 @@ fn modifiers_report_sides_repeats_and_altgr() {
     assert!(french.locks().caps_lock);
 }
 
+// oracle: Windows key messages (WM_KEYDOWN lParam bit 30, the previous key state, is per virtual key; Control+Num Lock
+// is VK_PAUSE)
+// oracle: mutant an autorepeat remapping a held key, or a release clearing a virtual key another key still holds
+#[test]
+fn held_keys_keep_their_virtual_key_until_they_come_up() {
+    let mut us = keyboard(US);
+    let num_lock = Scancode::new(0x45, false);
+
+    assert!(!us.press(num_lock).expect("Num Lock").repeat);
+    assert!(us.locks().num_lock);
+    us.press(CONTROL);
+    let repeat = us.press(num_lock).expect("Num Lock repeat");
+    assert_eq!((repeat.virtual_key, repeat.repeat), (0x90, true));
+    us.release(num_lock);
+    us.release(CONTROL);
+    assert!(!us.press(num_lock).expect("Num Lock").repeat);
+    assert!(!us.locks().num_lock);
+    us.release(num_lock);
+
+    let enter = Scancode::new(0x1C, false);
+    let keypad_enter = Scancode::new(0x1C, true);
+    us.press(enter);
+    assert!(us.press(keypad_enter).expect("keypad Enter").repeat);
+    us.release(enter);
+    // Keypad Enter still holds VK_RETURN.
+    assert!(us.press(enter).expect("Enter").repeat);
+    us.release(enter);
+    us.release(keypad_enter);
+    assert!(!us.press(enter).expect("Enter").repeat);
+}
+
 // oracle: USB HID Usage Tables 1.12 §10 (Keyboard/Keypad page 0x07)
 #[test]
 fn scancodes_map_to_usb_usages() {
@@ -295,4 +326,44 @@ fn key_values_set_control_and_alt_aside_but_keep_altgr() {
     assert_eq!(key_value(&mut french, CONTROL, 0x1A), "Dead ^");
     // mutant: keeping Control in the key value reports "\u{1}" for Control+A
     assert_eq!(key_value(&mut french, SHIFT, 0x48), "");
+}
+
+/// What a key types and its `key` value while `modifiers` are held.
+fn text_and_key(keyboard: &mut Keyboard, modifiers: &[Scancode], code: u8) -> (String, String) {
+    for &modifier in modifiers {
+        keyboard.press(modifier);
+    }
+    let scancode = Scancode::new(code, false);
+    let down = keyboard.press(scancode).expect("a key of the layout");
+    keyboard.release(scancode);
+    for &modifier in modifiers {
+        keyboard.release(modifier);
+    }
+    let key = match down.key {
+        KeyValue::Text(text) => text.chars().collect(),
+        KeyValue::None | KeyValue::Dead(_) => String::new(),
+    };
+    (down.text.chars().collect(), key)
+}
+
+// oracle: Microsoft keyboard layout reference, "US" (kbdus.dll): no AltGr, so Control+Alt is no character shift;
+// UI Events KeyboardEvent key Values §2 for `key`
+// oracle: mutant Control+Alt taken as AltGr on US, or Alt keeping Caps Lock from shifting the letters
+#[test]
+fn alt_leaves_letters_to_shift_and_caps_lock_on_a_layout_without_altgr() {
+    let mut us = keyboard(US);
+    assert_eq!(
+        text_and_key(&mut us, &[CONTROL, ALT], 0x1E),
+        (String::new(), "a".to_owned())
+    );
+
+    us.synchronize(LockKeys {
+        caps_lock: true,
+        ..LockKeys::default()
+    });
+    assert_eq!(text_and_key(&mut us, &[ALT], 0x1E), ("A".to_owned(), "A".to_owned()));
+    assert_eq!(
+        text_and_key(&mut us, &[ALT, SHIFT], 0x1E),
+        ("a".to_owned(), "a".to_owned())
+    );
 }

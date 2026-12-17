@@ -2410,12 +2410,13 @@ pub fn keyboard_layout_events(data: &[u8]) {
             extended: flags & 0x01 != 0,
             extended1: flags & 0x02 != 0,
         };
+        // Both prefix flags name the E1 key, as they do for the keyboard.
         if flags & 0x04 != 0 {
             let released = keyboard.release(scancode).is_some();
-            assert_eq!(released, held.remove(&scancode));
+            assert_eq!(released, held.remove(&scancode.prefixed()));
         } else if let Some(down) = keyboard.press(scancode) {
             assert!(down.dead.is_none() || down.text.is_empty());
-            held.insert(scancode);
+            held.insert(scancode.prefixed());
         }
     }
 }

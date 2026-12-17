@@ -229,21 +229,31 @@ impl Keyboard {
 
     /// A key goes down. `None` for a scancode the layout has no key for.
     pub fn press(&mut self, scancode: Scancode) -> Option<KeyDown> {
-        let (mut vk, flags) = self.layout.virtual_key(scancode)?;
-        if flags & KBDNUMPAD != 0 && self.locks.num_lock && !self.shift_down() {
-            vk = numpad_key(vk);
-        }
-        if flags & KBDMULTIVK != 0 && self.control_down() {
-            vk = match vk {
-                VK_NUMLOCK => VK_PAUSE,
-                VK_SCROLL => VK_CANCEL,
-                other => other,
-            };
-        }
+        let index = held_index(scancode);
+        let held = self.held.get(index).copied().unwrap_or(0);
+        // An autorepeat keeps the virtual key the key went down as, whatever the modifiers do meanwhile.
+        let vk = if held != 0 {
+            held
+        } else {
+            let (mut vk, flags) = self.layout.virtual_key(scancode)?;
+            if flags & KBDNUMPAD != 0 && self.locks.num_lock && !self.shift_down() {
+                vk = numpad_key(vk);
+            }
+            if flags & KBDMULTIVK != 0 && self.control_down() {
+                vk = match vk {
+                    VK_NUMLOCK => VK_PAUSE,
+                    VK_SCROLL => VK_CANCEL,
+                    other => other,
+                };
+            }
+            vk
+        };
 
-        let repeat = self.is_down(vk);
+        // As with the previous key state of a Windows key message, a press repeats when its virtual key is already
+        // down, which includes another key of the same virtual key.
+        let repeat = held != 0 || self.is_down(vk);
         self.set_down(vk, true);
-        if let Some(slot) = self.held.get_mut(held_index(scancode)) {
+        if let Some(slot) = self.held.get_mut(index) {
             *slot = vk;
         }
         if !repeat {
@@ -273,7 +283,10 @@ impl Keyboard {
         if vk == 0 {
             return None;
         }
-        self.set_down(vk, false);
+        // Main and keypad Enter share VK_RETURN: the virtual key stays down while another key holds it.
+        if !self.held.contains(&vk) {
+            self.set_down(vk, false);
+        }
         Some(KeyUp {
             virtual_key: generic(vk),
             location: location(vk, scancode),
@@ -384,9 +397,13 @@ impl Keyboard {
                 bits |= modifier_bits;
             }
         }
-        let altgr = bits & (KBDCTRL | KBDALT) == KBDCTRL | KBDALT;
+        let altgr = self.layout.has_altgr() && bits & (KBDCTRL | KBDALT) == KBDCTRL | KBDALT;
         if plain && !altgr {
             bits &= !(KBDCTRL | KBDALT);
+        }
+        // Alt alone does not change the characters, Caps Lock included; it makes the key a system key instead.
+        if bits & (KBDCTRL | KBDALT) == KBDALT {
+            bits &= !KBDALT;
         }
         let control_only = bits & (KBDCTRL | KBDALT) == KBDCTRL;
 
@@ -404,10 +421,6 @@ impl Keyboard {
                 || (row.attributes & CAPLOKALTGR != 0 && altgr))
         {
             bits ^= KBDSHIFT;
-        }
-        // Alt alone does not change the characters; it makes the key a system key instead.
-        if bits & (KBDCTRL | KBDALT) == KBDALT {
-            bits &= !KBDALT;
         }
 
         let Some(&column) = tables.columns.get(usize::from(bits)) else {
