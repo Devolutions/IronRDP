@@ -1,5 +1,6 @@
 // Scancode to USB HID usage map, from the Windows column of Chromium's `dom_code_data.inc`
-// (BSD-3-Clause, Copyright 2013 The Chromium Authors), with the RDP forms of Num Lock and Pause.
+// (BSD-3-Clause, Copyright 2013 The Chromium Authors; see THIRD_PARTY_NOTICES), with the RDP forms of Num Lock and
+// Pause.
 
 /// `(scancode, usage)` pairs sorted by scancode, where a scancode is `0xE0xx` or `0xE1xx` with its prefix.
 pub(crate) static USAGES: [(u16, u32); 157] = [

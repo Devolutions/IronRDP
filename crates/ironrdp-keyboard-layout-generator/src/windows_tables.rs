@@ -281,7 +281,7 @@ fn read_layout(module: HMODULE, id: u32, file: &str, name: &str) -> Result<Optio
     // SAFETY: the tables, when not null, are static data of the loaded DLL.
     let tables = unsafe { tables.as_ref() }.ok_or("KbdLayerDescriptor returned no tables")?;
     // The keyboard's text holds a pending dead key and one ligature in 8 UTF-16 units.
-    if tables.lg_max > 7 {
+    if 7 < tables.lg_max {
         return Err(format!(
             "ligatures of {} characters do not fit the keyboard's text",
             tables.lg_max
@@ -314,7 +314,11 @@ fn read_layout(module: HMODULE, id: u32, file: &str, name: &str) -> Result<Optio
     })?;
     let mut keys = Vec::new();
     for table in character_tables {
-        let width = usize::from(table.cb_size.saturating_sub(2) / 2);
+        // A row is a virtual key, its attributes, then whole characters.
+        if table.cb_size < 2 || table.cb_size % 2 != 0 {
+            return Err(format!("a character table has rows of {} bytes", table.cb_size).into());
+        }
+        let width = usize::from((table.cb_size - 2) / 2);
         keys.extend(read_until_sentinel("character row", |row| {
             let base = table.vk_to_wchars.wrapping_add(row * usize::from(table.cb_size));
             // SAFETY: each table ends with a row whose virtual key is zero, which read_until_sentinel stops at.
@@ -351,6 +355,17 @@ fn read_layout(module: HMODULE, id: u32, file: &str, name: &str) -> Result<Optio
         })?
     };
 
+    // A ligature entry is a virtual key, a shift state, then nLgMax characters.
+    if !tables.ligature.is_null()
+        && tables.cb_lg_entry != 0
+        && usize::from(tables.cb_lg_entry) < 4 + 2 * usize::from(tables.lg_max)
+    {
+        return Err(format!(
+            "ligature entries of {} bytes cannot hold {} characters",
+            tables.cb_lg_entry, tables.lg_max
+        )
+        .into());
+    }
     let ligatures = if tables.ligature.is_null() || tables.cb_lg_entry == 0 {
         Vec::new()
     } else {

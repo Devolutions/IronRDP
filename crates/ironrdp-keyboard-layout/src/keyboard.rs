@@ -43,12 +43,16 @@ pub(crate) const VK_CONTINUATION: u8 = 0xFF;
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct Text {
     units: [u16; 8],
+    /// The number of live units at the start of `units`.
+    ///
+    /// INVARIANT: at most 8, since a pending dead key and a ligature of at most 7 units, which the generator checks,
+    /// always fit.
     len: u8,
 }
 
 impl Text {
     pub fn as_slice(&self) -> &[u16] {
-        self.units.get(..usize::from(self.len)).unwrap_or_default()
+        &self.units[..usize::from(self.len)]
     }
 
     pub fn is_empty(&self) -> bool {
@@ -60,16 +64,10 @@ impl Text {
         char::decode_utf16(self.as_slice().iter().copied()).map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
     }
 
+    /// Appends a unit; a ninth panics, which the `len` invariant rules out.
     fn push(&mut self, unit: u16) {
-        // A pending dead key and a ligature of at most 7 units, which the generator checks, always fit.
-        debug_assert!(
-            usize::from(self.len) < self.units.len(),
-            "Text overflows its 8 UTF-16 units"
-        );
-        if let Some(slot) = self.units.get_mut(usize::from(self.len)) {
-            *slot = unit;
-            self.len += 1;
-        }
+        self.units[usize::from(self.len)] = unit;
+        self.len += 1;
     }
 
     fn from_units(units: &[u16]) -> Self {
@@ -245,11 +243,11 @@ impl Keyboard {
     pub fn press(&mut self, scancode: Scancode) -> Option<KeyDown> {
         // MS-RDPBCGR 2.2.8.1.1.3.1.1.1 sends the Pause key as E1 0x1D down, 0x45 down, E1 0x1D up, 0x45 up. The 0x45
         // events belong to Pause, so they must not toggle Num Lock; their release then finds nothing held.
-        if scancode == PAUSE_NUM_LOCK && self.held.get(held_index(PAUSE)).is_some_and(|&vk| vk != 0) {
+        if scancode == PAUSE_NUM_LOCK && self.held[held_index(PAUSE)] != 0 {
             return None;
         }
         let index = held_index(scancode);
-        let held = self.held.get(index).copied().unwrap_or(0);
+        let held = self.held[index];
         // An autorepeat keeps the virtual key the key went down as, whatever the modifiers do meanwhile.
         let vk = if held != 0 {
             held
@@ -272,9 +270,7 @@ impl Keyboard {
         // down, which includes another key of the same virtual key.
         let repeat = held != 0 || self.is_down(vk);
         self.set_down(vk, true);
-        if let Some(slot) = self.held.get_mut(index) {
-            *slot = vk;
-        }
+        self.held[index] = vk;
         if !repeat {
             self.toggle(vk);
         }
@@ -297,8 +293,7 @@ impl Keyboard {
 
     /// A key comes up. `None` for a key that is not down.
     pub fn release(&mut self, scancode: Scancode) -> Option<KeyUp> {
-        let slot = self.held.get_mut(held_index(scancode))?;
-        let vk = core::mem::take(slot);
+        let vk = core::mem::take(&mut self.held[held_index(scancode)]);
         if vk == 0 {
             return None;
         }
@@ -314,17 +309,15 @@ impl Keyboard {
 
     fn is_down(&self, vk: u8) -> bool {
         let (word, bit) = (usize::from(vk / 64), vk % 64);
-        self.down.get(word).is_some_and(|word| word & (1 << bit) != 0)
+        self.down[word] & (1 << bit) != 0
     }
 
     fn set_down(&mut self, vk: u8, down: bool) {
         let (word, bit) = (usize::from(vk / 64), vk % 64);
-        if let Some(word) = self.down.get_mut(word) {
-            if down {
-                *word |= 1 << bit;
-            } else {
-                *word &= !(1 << bit);
-            }
+        if down {
+            self.down[word] |= 1 << bit;
+        } else {
+            self.down[word] &= !(1 << bit);
         }
     }
 

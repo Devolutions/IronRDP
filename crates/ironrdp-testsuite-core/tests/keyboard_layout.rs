@@ -6,6 +6,7 @@ const FRENCH: u32 = 0x0000_040C;
 const GERMAN: u32 = 0x0000_0407;
 const SWISS_GERMAN: u32 = 0x0000_0807;
 const JAPANESE: u32 = 0x0000_0411;
+const ARABIC: u32 = 0x0000_0401;
 
 const SHIFT: Scancode = Scancode::new(0x2A, false);
 const RIGHT_SHIFT: Scancode = Scancode::new(0x36, false);
@@ -29,10 +30,7 @@ fn tap(keyboard: &mut Keyboard, code: u8) -> String {
 
 /// Holds a modifier while tapping a key.
 fn with(keyboard: &mut Keyboard, modifier: Scancode, code: u8) -> String {
-    keyboard.press(modifier);
-    let text = tap(keyboard, code);
-    keyboard.release(modifier);
-    text
+    text_and_key(keyboard, &[modifier], code).0
 }
 
 // oracle: reference Microsoft keyboard layout reference, "US" (kbdus.dll): letters, Shift, and Control characters
@@ -175,12 +173,13 @@ fn find_falls_back_to_the_language_and_then_to_us() {
     assert_eq!(Layout::find(0x1234_040C, 4, 0).id(), FRENCH);
     assert_eq!(Layout::find(0xFFFF_FFFF, 4, 0).id(), US);
     assert_eq!(Layout::get(0xFFFF_FFFF), None);
-    assert!(Layout::all().count() > 200);
+    assert!(200 < Layout::all().count());
 }
 
 // oracle: reference Windows virtual-key codes (VK_NUMPAD7 0x67, VK_HOME 0x24, VK_SHIFT 0x10, VK_MENU 0x12)
-// oracle: mutant a key coming up as Num Lock now translates it rather than as it went down, which is this crate's
-// choice: Windows translates the key-up with the new Num Lock state and leaves VK_NUMPAD7 down
+// oracle: mutant a key coming up as Num Lock now translates it rather than as it went down; no outside source decides
+// this, and the crate's README documents it as a deliberate difference from Windows, which translates the key-up with
+// the new Num Lock state
 #[test]
 fn keypad_follows_num_lock_and_shift() {
     let mut us = keyboard(US);
@@ -313,6 +312,16 @@ fn pause_does_not_toggle_num_lock() {
     assert!(us.locks().num_lock);
 }
 
+// oracle: reference Microsoft keyboard layout reference, "Arabic (101)" (kbda1.dll): the B key types the lam-alef
+// ligature, and with Shift lam with alef madda
+// oracle: mutant the ligature table not consulted, so the key types nothing or one character
+#[test]
+fn arabic_b_types_the_lam_alef_ligature() {
+    let mut arabic = keyboard(ARABIC);
+    assert_eq!(tap(&mut arabic, 0x30), "\u{644}\u{627}");
+    assert_eq!(with(&mut arabic, SHIFT, 0x30), "\u{644}\u{622}");
+}
+
 // oracle: spec USB HID Usage Tables 1.12 §10 (Keyboard/Keypad page 0x07)
 #[test]
 fn scancodes_map_to_usb_usages() {
@@ -330,36 +339,23 @@ fn scancodes_map_to_usb_usages() {
     assert_eq!(Scancode::new(0x00, false).usb_usage(), None);
 }
 
-/// The DOM `key` value a press reports while `modifier` is held: its text, or "Dead" and the spacing character.
-fn key_value(keyboard: &mut Keyboard, modifier: Scancode, code: u8) -> String {
-    keyboard.press(modifier);
-    let scancode = Scancode::new(code, false);
-    let down = keyboard.press(scancode).expect("a key of the layout");
-    keyboard.release(scancode);
-    keyboard.release(modifier);
-    match down.key {
-        KeyValue::None => String::new(),
-        KeyValue::Text(text) => text.chars().collect(),
-        KeyValue::Dead(spacing) => format!("Dead {}", char::from_u32(u32::from(spacing)).unwrap_or('?')),
-    }
-}
-
 // oracle: spec UI Events KeyboardEvent key Values §2 and Chromium's Windows PlatformKeyMap: `key` is the character with
 // Control and Alt set aside but AltGr kept, and a dead key's value is its spacing character
 #[test]
 fn key_values_set_control_and_alt_aside_but_keep_altgr() {
     let mut french = keyboard(FRENCH);
     // The AZERTY A key, with Control, types U+0001 yet stands for "a".
-    assert_eq!(key_value(&mut french, CONTROL, 0x10), "a");
-    assert_eq!(key_value(&mut french, ALT, 0x10), "a");
-    assert_eq!(key_value(&mut french, SHIFT, 0x10), "A");
-    assert_eq!(key_value(&mut french, ALT_GR, 0x0B), "@");
-    assert_eq!(key_value(&mut french, CONTROL, 0x1A), "Dead ^");
+    assert_eq!(text_and_key(&mut french, &[CONTROL], 0x10).1, "a");
+    assert_eq!(text_and_key(&mut french, &[ALT], 0x10).1, "a");
+    assert_eq!(text_and_key(&mut french, &[SHIFT], 0x10).1, "A");
+    assert_eq!(text_and_key(&mut french, &[ALT_GR], 0x0B).1, "@");
+    assert_eq!(text_and_key(&mut french, &[CONTROL], 0x1A).1, "Dead ^");
     // mutant: keeping Control in the key value reports "\u{1}" for Control+A
-    assert_eq!(key_value(&mut french, SHIFT, 0x48), "");
+    assert_eq!(text_and_key(&mut french, &[SHIFT], 0x48).1, "");
 }
 
-/// What a key types and its `key` value while `modifiers` are held.
+/// What a key types and its DOM `key` value while `modifiers` are held: the value's text, or "Dead" and the spacing
+/// character.
 fn text_and_key(keyboard: &mut Keyboard, modifiers: &[Scancode], code: u8) -> (String, String) {
     for &modifier in modifiers {
         keyboard.press(modifier);
@@ -371,8 +367,9 @@ fn text_and_key(keyboard: &mut Keyboard, modifiers: &[Scancode], code: u8) -> (S
         keyboard.release(modifier);
     }
     let key = match down.key {
+        KeyValue::None => String::new(),
         KeyValue::Text(text) => text.chars().collect(),
-        KeyValue::None | KeyValue::Dead(_) => String::new(),
+        KeyValue::Dead(spacing) => format!("Dead {}", char::from_u32(u32::from(spacing)).unwrap_or('?')),
     };
     (down.text.chars().collect(), key)
 }

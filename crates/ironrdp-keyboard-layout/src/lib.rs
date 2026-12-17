@@ -153,8 +153,7 @@ impl Layout {
     fn pick(id: u32, keyboard: Option<(u32, u32)>) -> Option<Self> {
         let start = layouts::LAYOUTS.partition_point(|tables| tables.id < id);
         let end = layouts::LAYOUTS.partition_point(|tables| tables.id <= id);
-        let candidates = layouts::LAYOUTS.get(start..end)?;
-        let standard = |tables: &&&LayoutTables| matches!(tables.keyboard_type, 0 | 4);
+        let candidates = &layouts::LAYOUTS[start..end];
         let chosen = keyboard
             .and_then(|(keyboard_type, subtype)| {
                 candidates
@@ -162,7 +161,7 @@ impl Layout {
                     .find(|tables| tables.keyboard_type == keyboard_type && tables.keyboard_subtype == subtype)
                     .or_else(|| candidates.iter().find(|tables| tables.keyboard_type == keyboard_type))
             })
-            .or_else(|| candidates.iter().find(standard))
+            .or_else(|| candidates.iter().find(|tables| matches!(tables.keyboard_type, 0 | 4)))
             .or_else(|| candidates.first())?;
         Some(Self { tables: chosen })
     }
