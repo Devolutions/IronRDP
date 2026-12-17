@@ -20,3 +20,9 @@ fn a_new_session_with_the_window_size_gets_no_resize() {
 fn a_pending_resize_is_kept_for_a_new_session() {
     assert_eq!(resize_for_new_session(Some((800, 600)), (1280, 720), (1024, 768)), None);
 }
+
+// oracle: mutant a minimized window, which has no client area, queueing a 0x0 size that is never sent
+#[test]
+fn a_minimized_window_gets_no_resize() {
+    assert_eq!(resize_for_new_session(None, (0, 0), (1024, 768)), None);
+}

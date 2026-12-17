@@ -16,7 +16,7 @@ use ironrdp::client::rdp::{
 use ironrdp::client::teams::overlay::TeamsVideoOverlay;
 use ironrdp::rdpei::RdpeiInputState;
 use ironrdp::rdpei::contact::{TouchFrameBuilder, TouchPhase};
-use ironrdp_daemon::daemon::{Daemon, ResizeError};
+use ironrdp_daemon::daemon::{Daemon, FrameOrigin, ResizeError};
 use ironrdp_rail::pdu::{ActivatePdu, LocalMoveSizePdu, SystemCommand, SystemCommandPdu};
 #[cfg(windows)]
 use ironrdp_rail::pdu::{LanguageImeInfoPdu, LanguageProfileType, RailGuid};
@@ -72,7 +72,8 @@ pub struct RpcApp {
     input_database: ironrdp::input::Database,
     last_size: Option<PhysicalSize<u32>>,
     resize_timeout: Option<Instant>,
-    rpc_frame_session_id: Option<u64>,
+    /// Where the last frame compared with the window came from; a new origin may bring another desktop size.
+    rpc_frame_origin: Option<FrameOrigin>,
     /// What the server's RDPEI channel accepts; touch is emulated as mouse input otherwise.
     rdpei_input_state: RdpeiInputState,
     touch_frames: TouchFrameBuilder,
@@ -230,7 +231,7 @@ impl RpcApp {
             input_database,
             last_size: None,
             resize_timeout: None,
-            rpc_frame_session_id: None,
+            rpc_frame_origin: None,
             rdpei_input_state: RdpeiInputState::default(),
             touch_frames: TouchFrameBuilder::new(RDPEI_MAX_TOUCH_CONTACTS),
             mouse_touch: None,
@@ -451,7 +452,7 @@ impl RpcApp {
                 Ok(()) => self.last_size = None,
                 Err(ResizeError::Full) => self.resize_timeout = Some(Instant::now() + Duration::from_millis(10)),
                 Err(ResizeError::NoSession) => {
-                    debug!(width, height, "Deferring resize until a session is available");
+                    trace!(width, height, "Deferring resize until a session is available");
                 }
                 Err(error) => {
                     self.last_size = None;
@@ -465,7 +466,7 @@ impl RpcApp {
         let InputTarget::Rpc(daemon) = &self.input_target else {
             return;
         };
-        let Some((frame, session_id)) = daemon.current_frame_with_session_id() else {
+        let Some((frame, origin)) = daemon.current_frame_with_origin() else {
             return;
         };
         let (Some(width), Some(height)) = (
@@ -474,14 +475,15 @@ impl RpcApp {
         ) else {
             return;
         };
-        // The session is marked as seen only once a window could be compared with its frame, so a frame that arrives
-        // before the window exists does not use up the comparison.
+        // A new session, or a fresh logon in one, is compared with the window once a window exists, so a frame that
+        // arrives before the window does not use up the comparison. A resize that then fails needs no new comparison:
+        // `Full` retries, and `Closed` or `NoSession` end this origin, so the next one is compared.
         //
         // UNTESTED: this wiring needs a winit window; `resize_for_new_session` holds the decision and is tested.
-        if self.rpc_frame_session_id != Some(session_id)
+        if self.rpc_frame_origin != Some(origin)
             && let Some((window, _)) = &self.window
         {
-            self.rpc_frame_session_id = Some(session_id);
+            self.rpc_frame_origin = Some(origin);
             if let Some(size) = resize_for_new_session(
                 self.last_size,
                 window.inner_size(),
@@ -1653,12 +1655,15 @@ mod win32 {
 
 /// The size to send when a new session's first frame arrives: the window's, when it differs from the frame and no resize
 /// is already pending.
+///
+/// A minimized window has no client area and gets none; the restored window's `Resized` event sends its size.
 fn resize_for_new_session(
     pending: Option<PhysicalSize<u32>>,
     window: PhysicalSize<u32>,
     frame: PhysicalSize<u32>,
 ) -> Option<PhysicalSize<u32>> {
-    (pending.is_none() && window != frame).then_some(window)
+    let has_area = window.width != 0 && window.height != 0;
+    (pending.is_none() && has_area && window != frame).then_some(window)
 }
 
 #[cfg(feature = "__test")]

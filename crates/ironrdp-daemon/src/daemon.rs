@@ -546,6 +546,9 @@ struct Live {
     ///
     /// INVARIANT: `frame` is `Some` exactly when `0 < frame_number`.
     frame_number: u64,
+    /// Number of `Connected` events in this session: the first logon, then each fresh logon after an automatic
+    /// reconnect whose cookie the server rejected, which can bring another desktop size.
+    logons: u64,
     /// Monotonically incremented each time `cursor` changes in this session.
     cursor_generation: u64,
     /// Most recent remote pointer appearance for frontends that render the cursor independently.
@@ -727,6 +730,18 @@ impl RailLedger {
         }
         recorded_failure
     }
+}
+
+/// Where a frame comes from: the daemon session and the logon within it.
+///
+/// Two frames with the same origin belong to one desktop. A new session, or a fresh logon after a rejected automatic
+/// reconnect, gives a new origin, whose desktop may have another size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameOrigin {
+    /// Number of the session, unique within the daemon; see [`StatusInfo::session_id`].
+    pub session_id: u64,
+    /// Number of the logon within the session, from 1.
+    pub logon: u64,
 }
 
 /// A decoded frame retained for screenshots. `pixels` are `0x00RRGGBB` (`to_be_bytes()` yields
@@ -942,33 +957,28 @@ impl Daemon {
 
     /// Returns the latest cursor-composited framebuffer, if one is available.
     ///
-    /// Kept for callers that do not follow sessions; [`Self::current_frame_with_session_id`] also says which session
-    /// produced the frame.
-    ///
     /// # Panics
     ///
     /// Panics if the daemon or session state mutex is poisoned.
+    #[deprecated(note = "use `current_frame_with_origin`, which also tells a new desktop from a new frame")]
     pub fn current_frame(&self) -> Option<Frame> {
-        self.current_frame_with_session_id().map(|(frame, _)| frame)
+        self.current_frame_with_origin().map(|(frame, _)| frame)
     }
 
-    /// Returns the latest framebuffer and the ID of the session that produced it.
-    ///
-    /// The ID stays the same for a daemon session and differs from other sessions in the same daemon.
+    /// Returns the latest framebuffer and where it comes from.
     ///
     /// # Panics
     ///
     /// Panics if the daemon or session state mutex is poisoned.
-    pub fn current_frame_with_session_id(&self) -> Option<(Frame, u64)> {
+    pub fn current_frame_with_origin(&self) -> Option<(Frame, FrameOrigin)> {
         let guard = self.state.lock().expect("daemon state poisoned");
         guard.as_ref().and_then(|session| {
-            session
-                .live
-                .lock()
-                .expect("session live state poisoned")
-                .frame
-                .clone()
-                .map(|frame| (frame, session.id))
+            let live = session.live.lock().expect("session live state poisoned");
+            let origin = FrameOrigin {
+                session_id: session.id,
+                logon: live.logons,
+            };
+            live.frame.clone().map(|frame| (frame, origin))
         })
     }
 
@@ -1451,6 +1461,7 @@ impl Daemon {
             error: None,
             frame: None,
             frame_number: 0,
+            logons: 0,
             cursor_generation: 0,
             cursor: PointerState::Default,
             cursor_closed: false,
@@ -2728,6 +2739,7 @@ async fn consume_output(
         let rail_changed = match event {
             RdpOutputEvent::Authentication { .. } => false,
             RdpOutputEvent::Connected => {
+                guard.logons = guard.logons.saturating_add(1);
                 // A `Connected` that ends an automatic reconnect means the server rejected the cookie and logged on
                 // afresh, so the facts from before belong to a session this connection didn't return to.
                 if let Some(reported_since) = guard.since_reconnecting.take() {
@@ -3477,6 +3489,7 @@ mod tests {
             error: None,
             frame: None,
             frame_number: 0,
+            logons: 0,
             cursor_generation: 0,
             cursor: PointerState::Default,
             cursor_closed: false,
@@ -3524,18 +3537,64 @@ mod tests {
         assert_eq!(status.session_id, Some(7));
     }
 
-    // oracle: mutant a framebuffer reported without the session number that produced it, or with another one
+    // oracle: mutant a frame origin that ignores the session number, or changes with each frame of one session
     #[test]
-    fn current_frame_reports_the_session_that_produced_it() {
+    fn frame_origin_follows_the_session() {
         assert!(
             Daemon::with_overlay(PropertySet::new())
-                .current_frame_with_session_id()
+                .current_frame_with_origin()
                 .is_none()
         );
 
-        let (daemon, _live) = session_at_frame(1);
-        let (frame, session_id) = daemon.current_frame_with_session_id().expect("a frame");
-        assert_eq!((frame.width, frame.height, session_id), (2, 2, 7));
+        let (daemon, live) = session_at_frame(1);
+        let (frame, first) = daemon.current_frame_with_origin().expect("a frame");
+        assert_eq!((frame.width, frame.height, first.session_id), (2, 2, 7));
+
+        live.lock().expect("session live state poisoned").frame_number = 2;
+        assert_eq!(daemon.current_frame_with_origin().expect("a frame").1, first);
+
+        daemon
+            .state
+            .lock()
+            .expect("daemon state poisoned")
+            .as_mut()
+            .expect("a session")
+            .id = 8;
+        assert_eq!(daemon.current_frame_with_origin().expect("a frame").1.session_id, 8);
+    }
+
+    // oracle: mutant a fresh logon after a rejected automatic reconnect keeping the frame origin of the logon before
+    // it, or an accepted reconnect, which returns to the same desktop, giving a new one
+    #[tokio::test]
+    async fn frame_origin_changes_with_a_fresh_logon_only() {
+        use ironrdp_client::rdp::RdpOutputEvent;
+
+        let (daemon, live) = session_at_frame(1);
+        let origin = |events: Vec<RdpOutputEvent>| {
+            let (daemon, live) = (&daemon, &live);
+            async move {
+                let _ = session_info_after(daemon, live, events).await;
+                daemon.current_frame_with_origin().expect("a frame").1.logon
+            }
+        };
+        assert_eq!(origin(vec![RdpOutputEvent::Connected]).await, 1);
+        let (response, _decision) = tokio::sync::oneshot::channel();
+        let reconnecting = RdpOutputEvent::AutoReconnecting {
+            disconnect_reason: 0,
+            attempt: 1,
+            maximum_attempts: 3,
+            response,
+        };
+        assert_eq!(origin(vec![reconnecting, RdpOutputEvent::AutoReconnected]).await, 1);
+        let (response, _decision) = tokio::sync::oneshot::channel();
+        let reconnecting = RdpOutputEvent::AutoReconnecting {
+            disconnect_reason: 0,
+            attempt: 1,
+            maximum_attempts: 3,
+            response,
+        };
+        // The client sends `Connected` instead of `AutoReconnected` when the server rejected the cookie.
+        assert_eq!(origin(vec![reconnecting, RdpOutputEvent::Connected]).await, 2);
     }
 
     #[test]
