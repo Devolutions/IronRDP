@@ -41,12 +41,12 @@ impl Agent {
             std::env::temp_dir().join(format!("ir-{id}")),
             format!(r"\\.\pipe\ironrdp-agent-{id}"),
         );
-        // Leave room for the daemon's bootstrap socket even on systems with a long TMPDIR.
+        // Keep the daemon's bootstrap and NOW socket paths short even on systems with a long TMPDIR.
         #[cfg(unix)]
         let (state, endpoint) = {
             use std::os::unix::fs::DirBuilderExt as _;
 
-            let state = PathBuf::from(format!("/tmp/ir-{id}"));
+            let state = PathBuf::from(format!("/tmp/{id}"));
             fs::DirBuilder::new()
                 .mode(0o700)
                 .create(&state)
@@ -65,6 +65,7 @@ impl Agent {
         command
             .env_clear()
             .env("XDG_CONFIG_HOME", &self.state)
+            .env("XDG_RUNTIME_DIR", &self.state)
             .env("XDG_STATE_HOME", &self.state)
             .env("APPDATA", &self.state)
             .env("LOCALAPPDATA", &self.state)
