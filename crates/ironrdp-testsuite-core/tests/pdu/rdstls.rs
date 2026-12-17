@@ -184,6 +184,7 @@ fn authentication_bytes(username: &[u8], domain: &[u8]) -> Vec<u8> {
 fn authentication_preserves_unpaired_surrogates() {
     // The user name contains a lone high surrogate and the domain contains a lone low surrogate.
     let bytes = authentication_bytes(&[4, 0, 0, 0xd8, 0, 0], &[4, 0, 0, 0xdc, 0, 0]);
+    // oracle: mutant eagerly converting the names to text rejects complete UTF-16 units before use.
     let request = decode::<RdstlsPasswordAuthenticationRequest>(&bytes).unwrap();
     // oracle: reference std::char::decode_utf16
     assert!(request.username.to_native().is_err());
@@ -197,7 +198,8 @@ fn authentication_preserves_unpaired_surrogates() {
 #[case::redundant(&[6, 0, b'u', 0, 0, 0, 0, 0], &[4, 0, 0, 0, 0, 0])]
 fn authentication_normalizes_terminators(#[case] username: &[u8], #[case] domain: &[u8]) {
     let bytes = authentication_bytes(username, domain);
-    // oracle: mutant a strict decoder rejects previously accepted missing or redundant terminators.
+    // oracle: reference IronRDP 8dd528207 read_unicode_field accepts complete length-delimited units
+    // regardless of the number of trailing terminators.
     let request = decode::<RdstlsPasswordAuthenticationRequest>(&bytes).unwrap();
     // oracle: spec MS-RDPBCGR §2.2.17.2
     let expected = authentication_bytes(&[4, 0, b'u', 0, 0, 0], &[2, 0, 0, 0]);
@@ -220,6 +222,7 @@ fn authentication_cannot_encode_a_name_whose_terminator_overflows_the_prefix() {
     // oracle: mutant a decoder truncates or rejects a complete field to make room for a terminator.
     let bytes = authentication_bytes(&name, &[2, 0, 0, 0]);
     let request = decode::<RdstlsPasswordAuthenticationRequest>(&bytes).unwrap();
+    // oracle: mutant silently dropping the last unit to fit a counted terminator.
     assert_eq!(request.username.utf16_len(), usize::from(length) / 2);
     // oracle: spec MS-RDPBCGR §2.2.17.2
     assert!(encode_vec(&request).is_err());
