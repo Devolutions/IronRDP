@@ -17,8 +17,8 @@ use rustolonia_core::value::Transform;
 
 use crate::address::AddressField;
 use crate::style::{
-    BACK, CLOSE, FORWARD, GLOBE, Hit, INFO, LOCK, PLUS, RELOAD, SPINNER, STOP, STYLES, classify, device_length,
-    install_theme, set, set_class,
+    BACK, CLOSE, FORWARD, GLOBE, Hit, INFO, LOCK, PLUS, RELOAD, SPEAKER, SPEAKER_MUTED, SPINNER, STOP, STYLES,
+    classify, device_length, install_theme, set, set_class,
 };
 
 /// The tab strip and toolbar's height, in device-independent pixels.
@@ -61,6 +61,38 @@ pub enum ToolbarCommand {
     Forward,
     Reload,
     Stop,
+    /// The sound button of the tab at this index, which mutes or unmutes it.
+    ToggleMute(usize),
+    /// The zoom badge, which puts the page back to 100%.
+    ResetZoom,
+    /// The lock or information icon in the address field, which shows how the page is connected.
+    SiteInfo,
+}
+
+/// Whether a tab makes sound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TabAudio {
+    #[default]
+    Silent,
+    Playing,
+    /// The user muted it; it may still play.
+    Muted,
+}
+
+/// How the active tab's page is connected, as the address field shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Security {
+    /// Not reported: the address field goes by its scheme.
+    #[default]
+    Unknown,
+    Secure,
+    NotSecure,
+    /// Secure, but parts of the page are not.
+    Warning,
+    /// The certificate is not valid.
+    Dangerous,
+    /// A page of the browser itself.
+    Internal,
 }
 
 /// The toolbar buttons that move through the active tab's history.
@@ -77,6 +109,7 @@ pub struct TabState {
     pub title: String,
     pub loading: bool,
     pub active: bool,
+    pub audio: TabAudio,
 }
 
 /// What the browser reports for the tab strip and toolbar.
@@ -94,6 +127,11 @@ pub struct Page {
     pub error: bool,
     /// The loading indicators' step, `0..SPINNER_STEPS`.
     pub spinner: u32,
+    pub security: Security,
+    /// The active tab's zoom in percent; 0 and 100 show no badge.
+    pub zoom_percent: u32,
+    /// How far the active tab loaded, in thousandths, while it loads and reports it.
+    pub progress: Option<u32>,
 }
 
 /// What the tab strip and toolbar show: the page and the address field.
@@ -112,6 +150,9 @@ struct TabNodes {
     title: NodeId,
     icon: NodeId,
     spinner: NodeId,
+    audio: NodeId,
+    speaker: NodeId,
+    muted: NodeId,
     close: NodeId,
     separator: NodeId,
 }
@@ -128,6 +169,9 @@ struct BarNodes {
     address: NodeId,
     lock: NodeId,
     info: NodeId,
+    zoom: NodeId,
+    zoom_text: NodeId,
+    progress: NodeId,
 }
 
 /// Where a press of the primary button went.
@@ -173,6 +217,9 @@ impl Toolbar {
                     title: find(&format!("TabTitle{index}"))?,
                     icon: find(&format!("TabIcon{index}"))?,
                     spinner: find(&format!("TabSpinner{index}"))?,
+                    audio: find(&format!("TabAudio{index}"))?,
+                    speaker: find(&format!("TabSpeaker{index}"))?,
+                    muted: find(&format!("TabMuted{index}"))?,
                     close: find(&format!("TabClose{index}"))?,
                     separator: find(&format!("TabSeparator{index}"))?,
                 })
@@ -190,6 +237,9 @@ impl Toolbar {
             address: find("Address")?,
             lock: find("Lock")?,
             info: find("Info")?,
+            zoom: find("Zoom")?,
+            zoom_text: find("ZoomText")?,
+            progress: find("Progress")?,
         };
         let commands = Rc::new(RefCell::new(Vec::new()));
         let on = |node: NodeId, command: ToolbarCommand| {
@@ -199,7 +249,10 @@ impl Toolbar {
         for (index, tab) in nodes.tabs.iter().enumerate() {
             on(tab.button, ToolbarCommand::Activate(index));
             on(tab.close, ToolbarCommand::Close(index));
+            on(tab.audio, ToolbarCommand::ToggleMute(index));
         }
+        on(nodes.zoom, ToolbarCommand::ResetZoom);
+        on(find("SiteInfo")?, ToolbarCommand::SiteInfo);
         on(nodes.new_tab, ToolbarCommand::NewTab);
         on(nodes.back, ToolbarCommand::Back);
         on(nodes.forward, ToolbarCommand::Forward);
@@ -289,7 +342,10 @@ impl Toolbar {
             address: self.address.text().to_owned(),
             focused: self.address.focused(),
             selection: self.address.selection(),
-            secure: self.address.text().starts_with("https://"),
+            secure: match self.page.security {
+                Security::Unknown => self.address.text().starts_with("https://"),
+                security => security == Security::Secure,
+            },
         };
         if self.shown.as_ref() == Some(&state) {
             return;
@@ -328,6 +384,24 @@ impl Toolbar {
                 }
                 let close = tab.active || CLOSE_BUTTON_MIN_TAB_WIDTH <= tab_width;
                 set(ui, nodes.close, p::IS_VISIBLE, Value::Bool(close));
+                set(
+                    ui,
+                    nodes.audio,
+                    p::IS_VISIBLE,
+                    Value::Bool(tab.audio != TabAudio::Silent),
+                );
+                set(
+                    ui,
+                    nodes.speaker,
+                    p::IS_VISIBLE,
+                    Value::Bool(tab.audio == TabAudio::Playing),
+                );
+                set(
+                    ui,
+                    nodes.muted,
+                    p::IS_VISIBLE,
+                    Value::Bool(tab.audio == TabAudio::Muted),
+                );
                 // Separators part inactive tabs from their right neighbour, the new tab button included, as the
                 // active tab stands out on its own.
                 let next_active = page.tabs.get(index + 1).is_some_and(|next| next.active);
@@ -352,7 +426,37 @@ impl Toolbar {
                 p::IS_VISIBLE,
                 Value::Bool(!state.secure && !state.focused),
             );
-            set_class(ui, self.nodes.address_box, "error", page.error);
+            let dangerous = page.security == Security::Dangerous;
+            set_class(ui, self.nodes.info, "danger", dangerous);
+            set_class(ui, self.nodes.address_box, "error", page.error || dangerous);
+            let zoomed = page.zoom_percent != 0 && page.zoom_percent != 100;
+            set(
+                ui,
+                self.nodes.zoom,
+                p::IS_VISIBLE,
+                Value::Bool(zoomed && !state.focused),
+            );
+            set(
+                ui,
+                self.nodes.zoom_text,
+                p::TEXT,
+                Value::from(format!("{}%", page.zoom_percent).as_str()),
+            );
+            let progress = page
+                .progress
+                .filter(|_| page.loading)
+                .map(|progress| progress.min(1000));
+            set(ui, self.nodes.progress, p::IS_VISIBLE, Value::Bool(progress.is_some()));
+            if let Some(progress) = progress {
+                // Chrome shows some progress as soon as a load starts.
+                let fraction = f64::from(progress.max(80)) / 1000.0;
+                set(
+                    ui,
+                    self.nodes.progress,
+                    p::WIDTH,
+                    Value::Double((logical_width * fraction).floor()),
+                );
+            }
             set(ui, address, p::TEXT, Value::from(state.address.as_str()));
         });
         if state.focused != focused_before || previous.is_none() {
@@ -391,6 +495,21 @@ impl Toolbar {
                 };
                 if let Some(button) = button {
                     return ui.get_bool(current, p::IS_ENABLED).then_some(button);
+                }
+                node = ui.parent(current).or_else(|| ui.node(current).inheritance_parent);
+            }
+            None
+        })
+    }
+
+    /// The index of the tab at (`x`, `y`) device pixels, whose menu a secondary press shows.
+    pub fn tab_at(&self, x: f64, y: f64) -> Option<usize> {
+        let hit = self.view.hit_test(x, y)?;
+        with_ui(|ui| {
+            let mut node = Some(hit);
+            while let Some(current) = node {
+                if let Some(index) = self.nodes.tabs.iter().position(|tab| tab.button == current) {
+                    return (index < self.page.tabs.len()).then_some(index);
                 }
                 node = ui.parent(current).or_else(|| ui.node(current).inheritance_parent);
             }
@@ -511,17 +630,24 @@ fn tab_xaml(index: usize) -> String {
     format!(
         r##"
       <Button Name="Tab{index}" Classes="chrome tab" IsVisible="False">
-        <Grid ColumnDefinitions="Auto,*,Auto" Margin="9,0,7,3">
+        <Grid ColumnDefinitions="Auto,*,Auto,Auto" Margin="9,0,7,3">
           <Grid Width="16" Height="16" VerticalAlignment="Center">
             <Path Name="TabIcon{index}" Classes="icon tiny" Data="{GLOBE}"/>
             <Path Name="TabSpinner{index}" Classes="icon spinner" Data="{SPINNER}" IsVisible="False"/>
           </Grid>
           <TextBlock Name="TabTitle{index}" Grid.Column="1" Margin="8,0,4,0" VerticalAlignment="Center"
                      FontSize="12" Foreground="#242424" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
-          <Button Name="TabClose{index}" Grid.Column="2" Classes="chrome small">
+          <Button Name="TabAudio{index}" Grid.Column="2" Classes="chrome small" Margin="0,0,2,0" IsVisible="False">
+            <Grid>
+              <Path Name="TabSpeaker{index}" Classes="icon tiny" Data="{SPEAKER}" StrokeThickness="1"/>
+              <Path Name="TabMuted{index}" Classes="icon tiny" Data="{SPEAKER_MUTED}" StrokeThickness="1"
+                    IsVisible="False"/>
+            </Grid>
+          </Button>
+          <Button Name="TabClose{index}" Grid.Column="3" Classes="chrome small">
             <Path Classes="icon tiny" Data="{CLOSE}" StrokeThickness="1"/>
           </Button>
-          <Border Name="TabSeparator{index}" Grid.Column="2" Width="1" Height="20" Margin="0,0,-8,0"
+          <Border Name="TabSeparator{index}" Grid.Column="3" Width="1" Height="20" Margin="0,0,-8,0"
                   HorizontalAlignment="Right" VerticalAlignment="Center" Background="#9A9A9A" IsVisible="False"/>
         </Grid>
       </Button>"##
@@ -544,6 +670,9 @@ fn bar_xaml() -> String {
       </Button>
     </StackPanel>
     <Border Grid.Row="1" Background="#FFFFFF" BorderBrush="#E0E0E0" BorderThickness="0,0,0,1">
+      <Grid>
+      <Border Name="Progress" Height="2" HorizontalAlignment="Left" VerticalAlignment="Bottom" Background="#0F6CBD"
+              IsVisible="False"/>
       <DockPanel Margin="5,0,8,0">
         <Button Name="Back" Classes="chrome tool" DockPanel.Dock="Left">
           <Path Classes="icon" Data="{BACK}"/>
@@ -560,14 +689,20 @@ fn bar_xaml() -> String {
         <Border Name="AddressBox" Classes="address" Height="32" CornerRadius="16"
                 Margin="6,0,0,0" VerticalAlignment="Center" Cursor="Ibeam">
           <DockPanel Margin="10,0,14,0">
-            <Grid DockPanel.Dock="Left" Width="16" Margin="0,0,8,0" VerticalAlignment="Center">
-              <Path Name="Lock" Classes="icon faint" Data="{LOCK}" StrokeThickness="1.1"/>
-              <Path Name="Info" Classes="icon faint" Data="{INFO}" StrokeThickness="1.1" IsVisible="False"/>
-            </Grid>
+            <Button Name="SiteInfo" Classes="chrome small" DockPanel.Dock="Left" Margin="-2,0,6,0" Cursor="Arrow">
+              <Grid Width="16">
+                <Path Name="Lock" Classes="icon faint" Data="{LOCK}" StrokeThickness="1.1"/>
+                <Path Name="Info" Classes="icon faint" Data="{INFO}" StrokeThickness="1.1" IsVisible="False"/>
+              </Grid>
+            </Button>
+            <Button Name="Zoom" Classes="chrome badge" DockPanel.Dock="Right" Cursor="Arrow" IsVisible="False">
+              <TextBlock Name="ZoomText" FontSize="12" Foreground="#424242" VerticalAlignment="Center"/>
+            </Button>
             <TextBox Name="Address" Classes="address"/>
           </DockPanel>
         </Border>
       </DockPanel>
+      </Grid>
     </Border>
   </Grid>
 </Window>"##
@@ -585,6 +720,7 @@ mod tests {
                     title: format!("Tab {index}"),
                     loading: false,
                     active: index == 0,
+                    ..TabState::default()
                 })
                 .collect(),
             can_add_tab: true,
@@ -642,6 +778,37 @@ mod tests {
         state.navigable = false;
         toolbar.show(&state);
         assert_eq!(toolbar.history_button(23.0, 60.0), None);
+    }
+
+    // oracle: Edge's address field shows the zoom as a badge at its right end while the page is not at 100%, and a
+    // speaker on a tab that plays sound, crossed out when muted; both are buttons
+    // mutant: the badge at 100%, or the sound button without a click
+    #[test]
+    fn zoom_badge_and_tab_sound_buttons_report_their_clicks() {
+        let mut toolbar = Toolbar::new(1280, 1.0).unwrap();
+        let mut state = page(2);
+        toolbar.show(&state);
+        assert_eq!(toolbar.hit(1260.0, 60.0), Hit::Address, "no badge at 100%");
+        state.zoom_percent = 125;
+        state.tabs[0].audio = TabAudio::Playing;
+        toolbar.show(&state);
+        assert_eq!(toolbar.hit(1250.0, 60.0), Hit::Button);
+        assert!(toolbar.pointer_button(1250.0, 60.0, true).is_empty());
+        assert_eq!(toolbar.pointer_button(1250.0, 60.0, false), [ToolbarCommand::ResetZoom]);
+        assert!(!toolbar.address().focused(), "the badge is not the address field");
+        // The server's answer takes the badge away; the address field stays as it was.
+        state.zoom_percent = 100;
+        toolbar.show(&state);
+        assert!(!toolbar.address().focused());
+        // The first tab is 240 wide from 8: close at its right end, the sound button left of it.
+        let x = (8..248).rev().map(f64::from).find(|&x| {
+            let mut commands = toolbar.pointer_button(x, 20.0, true);
+            commands.extend(toolbar.pointer_button(x, 20.0, false));
+            commands.contains(&ToolbarCommand::ToggleMute(0))
+        });
+        assert!(x.is_some(), "a sound button on the first tab");
+        assert_eq!(toolbar.tab_at(300.0, 20.0), Some(1));
+        assert_eq!(toolbar.tab_at(640.0, 60.0), None);
     }
 
     #[test]

@@ -12,8 +12,8 @@ pub use address::{AddressField, AddressKey, Key, Modifiers};
 pub use rustolonia_core::offscreen::PixelRect;
 pub use style::{Hit, device_length, load_font};
 pub use toolbar::{
-    BAR_HEIGHT, BLANK_PAGE, HistoryButton, Page, SPINNER_STEPS, TAB_SLOTS, TAB_STRIP_HEIGHT, TabState, Toolbar, ToolbarCommand,
-    strip_title,
+    BAR_HEIGHT, BLANK_PAGE, HistoryButton, Page, SPINNER_STEPS, Security, TAB_SLOTS, TAB_STRIP_HEIGHT, TabAudio,
+    TabState, Toolbar, ToolbarCommand, strip_title,
 };
 
 /// How long until a chrome surface changes on its own (a timer or an animation), so the next render picks it up;

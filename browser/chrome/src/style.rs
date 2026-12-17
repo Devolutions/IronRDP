@@ -118,6 +118,9 @@ pub const FOLDER: &str = "M1.75,4.25 A1,1 0 0 1 2.75,3.25 H6.25 L7.75,4.75 H13.2
                       13.25,13 H2.75 A1,1 0 0 1 1.75,12 Z";
 pub const DOCUMENT: &str = "M3.75,1.75 H9.5 L12.25,4.5 V14.25 H3.75 Z M9.25,1.75 V4.75 H12.25";
 pub const DRIVE: &str = "M1.75,6.25 H14.25 V12.25 H1.75 Z M1.75,6.25 L3.5,2.75 H12.5 L14.25,6.25 M11.25,9.25 V9.35";
+pub const SPEAKER: &str = "M2,6 H4.5 L8,3 V13 L4.5,10 H2 Z M10.5,5.75 A3.25,3.25 0 0 1 10.5,10.25 \
+                       M12.25,3.75 A6,6 0 0 1 12.25,12.25";
+pub const SPEAKER_MUTED: &str = "M2,6 H4.5 L8,3 V13 L4.5,10 H2 Z M10.5,6 L14,10 M14,6 L10.5,10";
 pub const KEY: &str = "M10.75,1.75 A3.5,3.5 0 1 1 10.75,8.75 A3.5,3.5 0 1 1 10.75,1.75 M8.3,7.7 L2,14 M3.75,12.25 L5.5,14 \
                    M5.5,10.5 L7,12 M11.5,4.25 V4.35";
 
@@ -210,6 +213,17 @@ pub const STYLES: &str = r##"
     </Style>
     <Style Selector="Path.faint">
       <Setter Property="Stroke" Value="#616161"/>
+    </Style>
+    <Style Selector="Path.danger">
+      <Setter Property="Stroke" Value="#C50F1F"/>
+    </Style>
+    <Style Selector="Button.badge">
+      <Setter Property="Height" Value="24"/>
+      <Setter Property="Padding" Value="8,0"/>
+      <Setter Property="CornerRadius" Value="12"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="Margin" Value="4,0,-8,0"/>
     </Style>
     <Style Selector="Path.spinner">
       <Setter Property="Stroke" Value="#0F6CBD"/>
