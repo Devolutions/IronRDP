@@ -229,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn long_volume_labels_are_truncated_to_the_protocol_limit() {
+    fn volume_label_counts_a_surrogate_pair_as_one_character() {
         // Two unmatched units, then 29 ASCII characters and a pair at character 32.
         let mut label = vec![0xdc00u16, 0xd800];
         label.extend([u16::from(b'a'); 29]);
@@ -245,6 +245,8 @@ mod tests {
 
         let information = volume_information(&buffer).expect("valid native volume information");
 
+        // oracle: reference IronRDP 786a33389 volume_information counts chars().take(32) after
+        // lossy conversion. Preserve the same boundary while keeping unmatched units intact.
         assert_eq!(information.volume_label.to_wire_units().as_ref(), &label[..33]);
     }
 

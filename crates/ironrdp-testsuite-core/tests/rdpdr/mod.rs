@@ -1765,6 +1765,44 @@ fn client_drive_query_directory_response_round_trips_empty_buffer() {
     assert!(decoded.buffer.is_none());
 }
 
+proptest::proptest! {
+    // oracle: property round-trip
+    #[test]
+    fn volume_fields_preserve_units(units in proptest::collection::vec(0..=u16::MAX, 0..100)) {
+        // UnframedString normalizes trailing terminators. Interior NULs remain data.
+        proptest::prop_assume!(units.last() != Some(&0));
+        let bytes: Vec<_> = units.iter().copied().flat_map(u16::to_le_bytes).collect();
+        let mut request = vec![0; 36];
+        request[0] = 2; // FileFsLabelInformation
+        request[4] = u8::try_from(4 + bytes.len()).unwrap();
+        request[32] = u8::try_from(bytes.len()).unwrap();
+        request.extend_from_slice(&bytes);
+        let decoded = ServerDriveSetVolumeInformationRequest::decode(
+            some_device_io_request(MajorFunction::SetVolumeInformation, MinorFunction::from(0)),
+            &mut ReadCursor::new(&request),
+        ).unwrap();
+        proptest::prop_assert_eq!(decoded.volume_label.into_wire_units(), units);
+
+        for (class, header, offset, terminator) in [
+            (FileSystemInformationClassLevel::FILE_FS_VOLUME_INFORMATION, 21, 16, 2),
+            (FileSystemInformationClassLevel::FILE_FS_ATTRIBUTE_INFORMATION, 16, 12, 0),
+        ] {
+            let mut wire = vec![0; header];
+            wire.extend_from_slice(&bytes);
+            wire.resize(wire.len() + terminator, 0);
+            wire[0] = u8::try_from(wire.len() - 4).unwrap();
+            wire[offset] = u8::try_from(bytes.len() + terminator).unwrap();
+            let response = ClientDriveQueryVolumeInformationResponse::decode_for_class(
+                class,
+                some_device_io_response(),
+                &mut ReadCursor::new(&wire),
+            ).unwrap();
+            let encoded = encode_to_vec(response.size(), |dst| response.encode(dst));
+            proptest::prop_assert_eq!(&encoded[12..], wire);
+        }
+    }
+}
+
 #[test]
 fn set_volume_label_preserves_a_lone_surrogate() {
     let mut wire = [0; 38];

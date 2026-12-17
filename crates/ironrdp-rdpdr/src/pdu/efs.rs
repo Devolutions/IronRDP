@@ -4717,22 +4717,7 @@ impl ServerDriveSetVolumeInformationRequest {
             "volume_label_length",
             u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]])
         )?;
-        let label_end = 4usize.checked_add(label_length).ok_or_else(|| {
-            invalid_field_err!(
-                "ServerDriveSetVolumeInformationRequest::decode",
-                "volume_label_length",
-                "too large"
-            )
-        })?;
-        if label_end > buffer.len() || label_length % 2 != 0 {
-            return Err(invalid_field_err!(
-                "ServerDriveSetVolumeInformationRequest::decode",
-                "volume_label_length",
-                "invalid label length"
-            ));
-        }
-        let volume_label =
-            UnframedString::decode_from_byte_len(&mut ReadCursor::new(&buffer[4..label_end]), label_end - 4)?;
+        let volume_label = UnframedString::decode_from_byte_len(&mut ReadCursor::new(&buffer[4..]), label_length)?;
 
         Ok(Self {
             device_io_request,
