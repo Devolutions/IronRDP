@@ -41,7 +41,7 @@ pub struct TimerConfig {
     /// wait up to one interval too.
     /// A request inside the interval waits for its end, joined with any others into the rectangle that bounds them,
     /// and comes from [`ServerActiveStage::handle_timeout`](crate::ServerActiveStage::handle_timeout) once the queue
-    /// is idle.
+    /// is idle, or one more interval later whatever the queue holds.
     /// A request after it is reported at once, even while a write is queued: The interval bounds how often the stage
     /// redraws, and only a request it holds back waits for the queue.
     /// A Suppress Output PDU that stops display updates drops a waiting request.
@@ -138,7 +138,8 @@ struct RedrawPacer {
     last: Option<MonotonicInstant>,
     /// The area that waits, and when it is next due.
     pending: Option<(InclusiveRectangle, MonotonicInstant)>,
-    /// Whether the waiting area came due while a write was queued.
+    /// Whether the waiting area came due while a write was queued, so its next deadline delivers it whatever the queue
+    /// holds.
     stalled: bool,
 }
 
@@ -249,12 +250,13 @@ impl Schedule {
             && let Some((_, at)) = pacer.pending.as_mut()
             && *at <= now
         {
-            if link.queue_idle {
+            if link.queue_idle || pacer.stalled {
                 pacer.stalled = false;
                 pacer.last = Some(now);
                 due.redraw = pacer.pending.take().map(|(area, _)| area);
             } else {
-                // Wait for the queue to drain, which `note_queue_idle` reports, or try again one interval later.
+                // Wait for the queue to drain, which `note_queue_idle` reports, but no longer than one interval: A
+                // queue that is rarely idle would otherwise put the redraw off for good.
                 *at = now.saturating_add(pacer.interval);
                 pacer.stalled = true;
             }
@@ -313,7 +315,6 @@ impl Schedule {
             && let Some((_, due)) = pacer.pending.as_mut()
         {
             *due = now;
-            pacer.stalled = false;
         }
     }
 }

@@ -286,7 +286,8 @@ fn without_a_redraw_interval_each_refresh_rect_is_redrawn_at_once() {
     assert_eq!(stage.poll_timeout(), None);
 }
 
-// oracle: mutant redrawing each request inside the interval, dropping one of them, or redrawing before the interval ends
+// oracle: mutant redrawing each request inside the interval, dropping one of them, or redrawing before the interval
+// ends
 #[test]
 fn refresh_rects_inside_the_redraw_interval_are_joined_and_redrawn_at_its_end() {
     let mut stage = paced_stage();
@@ -372,15 +373,33 @@ fn a_waiting_redraw_waits_for_the_queue_to_drain() {
     assert_eq!(stage.poll_timeout(), None);
 }
 
-// oracle: mutant losing the waiting redraw when the driver never reports the queue drained
+// oracle: spec MS-RDPBCGR §3.3.5.11.1 (the server MUST send updated graphics data for the region specified by the PDU)
+// oracle: mutant putting the redraw off again while the queue stays busy, which a queue that is never idle at a
+// deadline turns into no redraw at all
 #[test]
-fn a_waiting_redraw_is_tried_again_when_the_queue_is_not_reported_drained() {
+fn a_waiting_redraw_waits_at_most_one_more_interval_for_a_busy_queue() {
     let mut stage = paced_stage();
     send_share_data_at(&mut stage, refresh_rect(vec![area(0, 0, 9, 9)]), at(0));
     send_share_data_at(&mut stage, refresh_rect(vec![area(20, 20, 29, 29)]), at(100));
     stage.handle_timeout(at(300), LinkState::new(1, false)).expect("handle");
 
-    let outputs = stage.handle_timeout(at(600), LinkState::new(2, true)).expect("handle");
+    let outputs = stage.handle_timeout(at(600), LinkState::new(2, false)).expect("handle");
+
+    assert_eq!(redraws(&outputs), [area(20, 20, 29, 29)]);
+    assert_eq!(stage.poll_timeout(), None);
+}
+
+// oracle: mutant putting the redraw off again when a write is queued between `note_queue_idle` and the next
+// `handle_timeout`, which a driver that races its writes against the timer can repeat without end
+#[test]
+fn a_redraw_the_drained_queue_made_due_comes_even_if_a_write_was_queued_since() {
+    let mut stage = paced_stage();
+    send_share_data_at(&mut stage, refresh_rect(vec![area(0, 0, 9, 9)]), at(0));
+    send_share_data_at(&mut stage, refresh_rect(vec![area(20, 20, 29, 29)]), at(100));
+    stage.handle_timeout(at(300), LinkState::new(1, false)).expect("handle");
+    stage.note_queue_idle(at(350), 2);
+
+    let outputs = stage.handle_timeout(at(350), LinkState::new(3, false)).expect("handle");
 
     assert_eq!(redraws(&outputs), [area(20, 20, 29, 29)]);
 }

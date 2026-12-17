@@ -246,7 +246,8 @@ impl ServerActiveStage {
     ///
     /// INVARIANT: Every timer it ran is due again after `now`, so the next `poll_timeout` is later than `now`.
     /// A heartbeat whose tick fell while a write was queued is skipped, and is due again one period later.
-    /// A redraw that comes due while a write is queued waits for the queue to drain.
+    /// A redraw that comes due while a write is queued waits for the queue to drain, and at most one more redraw
+    /// interval.
     /// Fails when a Heartbeat PDU cannot be encoded.
     pub fn handle_timeout(
         &mut self,
@@ -272,7 +273,7 @@ impl ServerActiveStage {
     /// is then `now` itself, and the next `handle_timeout` delivers the redraw.
     ///
     /// A driver that doesn't call it still gets the heartbeat, from the first tick that finds the queue idle, and the
-    /// redraw, from the first try one redraw interval later that finds it idle.
+    /// redraw, one redraw interval later.
     pub fn note_queue_idle(&mut self, now: MonotonicInstant, writes: u64) {
         self.schedule.note_queue_idle(now, writes);
     }
