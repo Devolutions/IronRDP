@@ -115,7 +115,7 @@ fn redirect_frame(flags: u8) -> Vec<u8> {
 fn redirection_without_sec_encrypt_and_fast_path_share_the_receive_stream() {
     let frame = redirect_frame(0x0c); // SEC_REDIRECTION_PKT | SEC_SECURE_CHECKSUM
     let security = security();
-    let plain = security.decrypt_frame(Action::X224, &frame, None, None).unwrap();
+    let (plain, _) = security.decrypt_frame(Action::X224, &frame, None, None).unwrap();
     let X224(data) = decode::<X224<SendDataIndication<'_>>>(&plain).unwrap();
     assert_eq!(&data.user_data[..4], &[0, 4, 0, 0]);
     let redirect = decode::<StandardSecurityServerRedirection>(&data.user_data).unwrap();
@@ -124,7 +124,7 @@ fn redirection_without_sec_encrypt_and_fast_path_share_the_receive_stream() {
     let update = [
         0xc0, 13, 0x7e, 0x31, 0x90, 0x73, 0xf4, 0x32, 0x38, 0x2d, 0xfd, 0xba, 0x31,
     ];
-    let plain = security.decrypt_frame(Action::FastPath, &update, None, None).unwrap();
+    let (plain, _) = security.decrypt_frame(Action::FastPath, &update, None, None).unwrap();
     assert_eq!(plain.as_ref(), &[0, 5, 3, 0, 0]);
 }
 

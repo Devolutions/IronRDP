@@ -266,15 +266,15 @@ impl ActiveStage {
         received_at: Option<MonotonicInstant>,
     ) -> SessionResult<Vec<ActiveStageOutput>> {
         self.damage_regions.clear();
-        let frame = match &self.rdp_security {
+        let (frame, bandwidth_bytes) = match &self.rdp_security {
             Some(security) => security
                 .decrypt_frame(action, frame, self.message_channel_id, None)
                 .map_err(|e| SessionError::custom("decrypt RDP frame", e))?,
-            None => Cow::Borrowed(frame),
+            None => (Cow::Borrowed(frame), frame.len()),
         };
         let (mut stage_outputs, processor_updates) = match action {
             Action::FastPath => {
-                self.x224_processor.record_bandwidth_bytes(frame.len());
+                self.x224_processor.record_bandwidth_bytes(bandwidth_bytes);
                 let mut output = WriteBuf::new();
                 let processor_updates =
                     self.fast_path_processor
@@ -285,9 +285,12 @@ impl ActiveStage {
                 )
             }
             Action::X224 => {
-                let x224_outputs = self
-                    .x224_processor
-                    .process(&frame, &mut self.bulk_decompressor, received_at)?;
+                let x224_outputs = self.x224_processor.process_frame(
+                    &frame,
+                    bandwidth_bytes,
+                    &mut self.bulk_decompressor,
+                    received_at,
+                )?;
                 let mut stage_outputs = Vec::new();
                 let mut processor_updates = Vec::new();
 

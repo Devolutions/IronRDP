@@ -1755,7 +1755,7 @@ impl Sequence for ClientConnector {
                 | ClientConnectorState::LicensingExchange { io_channel_id, .. } => Some(io_channel_id),
                 _ => None,
             };
-            let plain = security
+            let (plain, _) = security
                 .decrypt_frame(action, input, self.message_channel_id, license_channel_id)
                 .map_err(|e| custom_err!("decrypt RDP frame", e))?;
             if action == Action::FastPath {

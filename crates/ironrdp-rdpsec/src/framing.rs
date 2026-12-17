@@ -104,15 +104,19 @@ impl SharedSecurity {
     }
 
     /// Authenticates a received frame and removes its encryption envelope before dispatch.
+    /// Returns the reconstructed frame and the byte count for [3.2.5.14] Network Characteristics Detection.
+    /// Count only data after the security header, or the entire frame when no header was present.
     /// Only pass the I/O channel as `license_channel_id` while expecting a licensing PDU.
     /// A MAC mismatch invalidates the connection, including all clones of this handle.
+    ///
+    /// [3.2.5.14]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/16ffa852-8aa7-481c-99a0-36c1a9a198f6
     pub fn decrypt_frame<'a>(
         &self,
         action: Action,
         frame: &'a [u8],
         message_channel_id: Option<u16>,
         license_channel_id: Option<u16>,
-    ) -> Result<Cow<'a, [u8]>, SecurityError> {
+    ) -> Result<(Cow<'a, [u8]>, usize), SecurityError> {
         let mut state = self.lock()?;
         let mut src = ReadCursor::new(frame);
         if action == Action::FastPath {
@@ -122,7 +126,7 @@ impl SharedSecurity {
             }
             if !header.flags.contains(EncryptionFlags::ENCRYPTED) {
                 if state.level == EncryptionLevel::Low && header.flags.is_empty() {
-                    return Ok(Cow::Borrowed(frame));
+                    return Ok((Cow::Borrowed(frame), frame.len()));
                 }
                 return Err(SecurityError::MissingEncryption);
             }
@@ -131,12 +135,12 @@ impl SharedSecurity {
             let mut out = encode_vec(&FastPathHeader::new(EncryptionFlags::empty(), body.len()))
                 .map_err(|_| SecurityError::InvalidFrame)?;
             out.extend_from_slice(&body);
-            return Ok(Cow::Owned(out));
+            return Ok((Cow::Owned(out), body.len()));
         }
 
         let pdu = decode_cursor::<X224<mcs::McsMessage<'_>>>(&mut src).map_err(|_| SecurityError::InvalidFrame)?;
         let mcs::McsMessage::SendDataIndication(data) = pdu.0 else {
-            return Ok(Cow::Borrowed(frame));
+            return Ok((Cow::Borrowed(frame), frame.len()));
         };
         let mut body = ReadCursor::new(&data.user_data);
         let header = decode_cursor::<BasicSecurityHeader>(&mut body).map_err(|_| SecurityError::InvalidFrame)?;
@@ -154,10 +158,11 @@ impl SharedSecurity {
                 return Err(SecurityError::MissingEncryption);
             }
             if keep_header {
-                return Ok(Cow::Borrowed(frame));
+                return Ok((Cow::Borrowed(frame), body.len()));
             }
             body.remaining().to_vec()
         };
+        let payload_len = plain.len();
         if keep_header {
             let header = BasicSecurityHeader {
                 flags: flags - (Flags::ENCRYPT | Flags::SECURE_CHECKSUM),
@@ -172,7 +177,7 @@ impl SharedSecurity {
             user_data: Cow::Owned(plain),
         };
         let out = encode_vec(&X224(indication)).map_err(|_| SecurityError::InvalidFrame)?;
-        Ok(Cow::Owned(out))
+        Ok((Cow::Owned(out), payload_len))
     }
 }
 

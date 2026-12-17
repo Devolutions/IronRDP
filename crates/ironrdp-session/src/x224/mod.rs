@@ -1,5 +1,4 @@
-use ironrdp_bulk::BulkCompressor;
-use ironrdp_bulk::flags as bulk_flags;
+use ironrdp_bulk::{BulkCompressor, flags as bulk_flags};
 use ironrdp_core::{Decode as _, MonotonicInstant, ReadCursor, WriteBuf, decode};
 use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DynamicChannelMut, DynamicChannelRef};
 use ironrdp_pdu::gcc::{ChannelName, ChannelOptions, Monitor};
@@ -292,6 +291,16 @@ impl Processor {
         bulk_decompressor: &mut Option<BulkCompressor>,
         received_at: Option<MonotonicInstant>,
     ) -> SessionResult<Vec<ProcessorOutput>> {
+        self.process_frame(frame, frame.len(), bulk_decompressor, received_at)
+    }
+
+    pub(crate) fn process_frame(
+        &mut self,
+        frame: &[u8],
+        bandwidth_bytes: usize,
+        bulk_decompressor: &mut Option<BulkCompressor>,
+        received_at: Option<MonotonicInstant>,
+    ) -> SessionResult<Vec<ProcessorOutput>> {
         let data_ctx: SendDataIndicationCtx<'_> = match ironrdp_pdu::mcs::decode_send_data_indication(frame) {
             Ok(data_ctx) => data_ctx,
             Err(error) => {
@@ -312,13 +321,11 @@ impl Processor {
         let channel_id = data_ctx.channel_id;
 
         if channel_id == self.io_channel_id {
-            self.process_io_channel_data_indication(data_ctx, frame.len(), bulk_decompressor)
+            self.process_io_channel_data_indication(data_ctx, bandwidth_bytes, bulk_decompressor)
         } else if self.message_channel_id == Some(channel_id) {
             self.process_message_channel(data_ctx, received_at)
         } else {
-            // SVC data has no RDP Security Header (Enhanced RDP Security, or Standard RDP
-            // Security at ENCRYPTION_LEVEL_NONE): include TPKT/X224/MCS.
-            self.record_bandwidth_bytes(frame.len());
+            self.record_bandwidth_bytes(bandwidth_bytes);
             let maximum_chunk_size = self.static_channels.maximum_chunk_size();
             if let Some(svc) = self.static_channels.get_by_channel_id_mut(channel_id) {
                 let response_pdus = svc
@@ -343,7 +350,7 @@ impl Processor {
     fn process_io_channel_data_indication(
         &mut self,
         data_ctx: SendDataIndicationCtx<'_>,
-        frame_len: usize,
+        bandwidth_bytes: usize,
         bulk_decompressor: &mut Option<BulkCompressor>,
     ) -> SessionResult<Vec<ProcessorOutput>> {
         debug_assert_eq!(data_ctx.channel_id, self.io_channel_id);
@@ -361,11 +368,8 @@ impl Processor {
             return self.process_io_channel(data_ctx, bulk_decompressor);
         }
 
-        // Ordinary IO data has no RDP Security Header (Enhanced RDP Security, or Standard RDP
-        // Security at ENCRYPTION_LEVEL_NONE), and the Share Control decode below relies on
-        // that. Count the entire frame once, including framing and any concatenated
-        // Share Control PDUs.
-        self.record_bandwidth_bytes(frame_len);
+        // Count concatenated Share Control PDUs once, excluding any framing removed during decryption.
+        self.record_bandwidth_bytes(bandwidth_bytes);
         let mut outputs = Vec::new();
         let mut offset = 0usize;
         let data = data_ctx.user_data;

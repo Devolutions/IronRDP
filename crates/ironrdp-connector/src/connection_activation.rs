@@ -140,7 +140,7 @@ impl Sequence for ConnectionActivationSequence {
         // Reactivation runs without the connector's inbound frame dispatcher.
         if let (Some(security), Some(&first)) = (&self.rdp_security, input.first()) {
             let action = Action::from_fp_output_header(first).map_err(|_| general_err!("invalid RDP frame type"))?;
-            let plain = security
+            let (plain, _) = security
                 .decrypt_frame(action, input, None, None)
                 .map_err(|e| ConnectorError::custom("decrypt activation frame", e))?;
             if action == Action::FastPath {
