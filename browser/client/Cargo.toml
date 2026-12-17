@@ -29,7 +29,7 @@ ironrdp-dvc = { path = "../../crates/ironrdp-dvc" }
 ironrdp-input = { path = "../../crates/ironrdp-input" }
 ironrdp-pdu = { path = "../../crates/ironrdp-pdu" }
 ironrdp-svc = { path = "../../crates/ironrdp-svc" }
-now-browser-pdu = { git = "https://github.com/Devolutions/now-libraries", rev = "88d136b2e8bde26fd7ae375fb905acd311036252", features = ["std"] }
+now-browser-pdu = { git = "https://github.com/Devolutions/now-libraries", rev = "a903a7c1d9208bdfbacaff1a99bbd95fc360a55d", features = ["std"] }
 pem = "3"
 rustolonia = "12.2.4"
 serde_json = "1"

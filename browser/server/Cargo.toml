@@ -64,7 +64,7 @@ ironrdp-rdpewa = { path = "../../crates/ironrdp-rdpewa", optional = true }
 ironrdp-dvc = { path = "../../crates/ironrdp-dvc", optional = true }
 ironrdp-svc = { path = "../../crates/ironrdp-svc", optional = true }
 ironrdp-rdpsnd = { path = "../../crates/ironrdp-rdpsnd", optional = true }
-now-browser-pdu = { git = "https://github.com/Devolutions/now-libraries", rev = "88d136b2e8bde26fd7ae375fb905acd311036252", features = ["std"], optional = true }
+now-browser-pdu = { git = "https://github.com/Devolutions/now-libraries", rev = "a903a7c1d9208bdfbacaff1a99bbd95fc360a55d", features = ["std"], optional = true }
 tokio = { version = "1", features = ["rt", "sync", "time", "signal", "net", "macros"], optional = true } # public (JoinHandle)
 tokio-rustls = { version = "0.26", optional = true }
 openh264 = { version = "0.9", default-features = false, features = ["source"], optional = true }
