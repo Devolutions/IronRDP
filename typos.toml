@@ -76,6 +76,8 @@ ptd = "ptd"
 rto = "rto"
 # Windows TRACKMOUSEEVENT flag.
 TME_LEAVE = "TME_LEAVE"
+# Shift-state column marker from the Windows keyboard layout header kbd.h.
+SHFT_INVALID = "SHFT_INVALID"
 # Misspelled property in Microsoft's published IMsRdpClientAdvancedSettings interface.
 BitmapPeristence = "BitmapPeristence"
 # WebAuthn COSE algorithm parameter identifiers / locals.
