@@ -2198,6 +2198,44 @@ async fn cancelable_operation<T>(
     }
 }
 
+/// Disconnect reason Windows App reports when its overall connection timer fires.
+pub const CONNECTION_TIMEOUT_DISCONNECT_REASON: u32 = 264;
+
+/// A connection did not complete within the connection timeout of its transport connecting.
+///
+/// Windows App disconnects with [`CONNECTION_TIMEOUT_DISCONNECT_REASON`]; the client fails the connection with a
+/// `connection timeout` error whose source is this error.
+/// See "Overall connection timeout" in `PROTOCOL.md`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectionTimeout {
+    timeout: Duration,
+    step: ConnectStep,
+}
+
+impl ConnectionTimeout {
+    /// The disconnect reason Windows App reports, [`CONNECTION_TIMEOUT_DISCONNECT_REASON`].
+    pub fn disconnect_reason(&self) -> u32 {
+        CONNECTION_TIMEOUT_DISCONNECT_REASON
+    }
+
+    /// The timeout that elapsed.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+}
+
+impl core::fmt::Display for ConnectionTimeout {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "connection timeout of {:?} elapsed during {} (disconnect reason {})",
+            self.timeout, self.step, CONNECTION_TIMEOUT_DISCONNECT_REASON
+        )
+    }
+}
+
+impl core::error::Error for ConnectionTimeout {}
+
 /// A step of the connection sequence that runs after the transport is connected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConnectStep {
@@ -2301,7 +2339,8 @@ async fn with_connection_timeout<T>(
                 Poll::Ready(Some(Err(ironrdp_connector::reason_err!(
                     "connection timeout",
                     "the connection did not complete within {timeout:?} of its transport connecting; {step} was still running"
-                ))))
+                )
+                .with_source(ConnectionTimeout { timeout, step }))))
             })
             .await
         })

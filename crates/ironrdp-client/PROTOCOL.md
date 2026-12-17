@@ -49,3 +49,4 @@ If the timer cannot be armed, the arming function disconnects with reason 1544 (
 - It ends when the connection sequence completes, which in IronRDP is after the server's Font Map PDU, slightly later than Windows App's cancellation.
 - A connection that fails on one transport and falls back to another, such as the Nano bridge falling back to TCP or a direct attempt falling back to the gateway, gets the full timeout again once the next transport connects.
 - When it elapses, the connection fails with a `connection timeout` error that names the step still running: the X.224 negotiation, the TLS upgrade, Microsoft Entra authentication, the RDCleanPath handshake, or CredSSP and the connection finalization, which IronRDP runs as one step.
+  Its source is an `rdp::ConnectionTimeout` whose `disconnect_reason` is 264, the reason Windows App reports.

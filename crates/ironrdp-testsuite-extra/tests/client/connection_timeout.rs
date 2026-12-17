@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use ironrdp_client::config::{ClipboardType, ConfigBuilder, Destination};
 use ironrdp_client::output_channel::output_channel;
-use ironrdp_client::rdp::{RdpClient, RdpOutputEvent};
+use ironrdp_client::rdp::{ConnectionTimeout, RdpClient, RdpOutputEvent};
 use ironrdp_core::{decode, encode_vec};
 use ironrdp_pdu::nego::{ConnectionConfirm, ConnectionRequest, ResponseFlags, SecurityProtocol};
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
@@ -162,7 +162,7 @@ async fn assert_fails_at_timeout(stall: Stall, step: &str) {
             let failure = tokio::time::timeout(timeout * 2, async {
                 loop {
                     match output.recv().await.expect("client output event") {
-                        RdpOutputEvent::ConnectionFailure(error) => return error.to_string(),
+                        RdpOutputEvent::ConnectionFailure(error) => return error,
                         RdpOutputEvent::Connected => panic!("the client connected to a silent server"),
                         RdpOutputEvent::Terminated(result) => {
                             panic!("the session terminated without a connection failure: {result:?}")
@@ -179,10 +179,18 @@ async fn assert_fails_at_timeout(stall: Stall, step: &str) {
         })
         .await;
     server.abort();
-    let (elapsed, failure) = outcome;
+    let (elapsed, error) = outcome;
+    let failure = error.to_string();
     assert_eq!(elapsed, timeout, "{failure}");
     assert!(failure.contains("connection timeout"), "{failure}");
     assert!(failure.contains(&format!("{step} was still running")), "{failure}");
+    // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-client/PROTOCOL.md §Overall connection timeout, Expiry
+    // oracle: mutant connection timeout error without its typed source
+    let timed_out = core::error::Error::source(&error)
+        .and_then(|source| source.downcast_ref::<ConnectionTimeout>())
+        .unwrap_or_else(|| panic!("the error's source names the timeout: {failure}"));
+    assert_eq!(timed_out.disconnect_reason(), 264);
+    assert_eq!(timed_out.timeout(), timeout);
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-client/PROTOCOL.md §Overall connection timeout

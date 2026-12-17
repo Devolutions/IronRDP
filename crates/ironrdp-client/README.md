@@ -8,6 +8,7 @@ consumed by `ironrdp-viewer` (the portable GUI client binary) and by any other e
 (for example, a headless agent).
 
 Like Windows App, the client gives each connection 900 seconds from the moment its transport connects to complete the connection sequence, and fails it with an error naming the step still running when they elapse.
+The error's source is an `rdp::ConnectionTimeout` carrying 264, the disconnect reason Windows App reports.
 `ConfigBuilder::with_connection_timeout` changes the timeout, and `PROTOCOL.md`, next to this README in the repository, records the Windows App behavior it follows.
 
 The optional `udp` feature enables reliable RDP-UDP2 multitransport for direct enhanced-security connections.
