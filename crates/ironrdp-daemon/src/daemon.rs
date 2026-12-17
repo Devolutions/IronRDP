@@ -1227,7 +1227,7 @@ impl Daemon {
             .download_backend_factory
             .as_ref()
             .filter(|_| properties.enable_rdpdr() != Some(false));
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         if download_factory.is_some()
             && (smartcard
                 || redirect_printers
@@ -4886,6 +4886,38 @@ mod tests {
             DaemonOptions::default().with_rdpdr_download_dir(Some(directory)),
         )
         .expect("valid Windows download directory");
+    }
+
+    // oracle: the daemon and agent READMEs, connections exposing `DL` reject other drive, printer, or port
+    // redirection on every platform with a download backend.
+    // mutant: the guard compiled only on Windows, so macOS and Linux log and ignore those requests.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn download_connections_reject_other_device_redirection() {
+        #[cfg(windows)]
+        let directory = std::env::temp_dir();
+        #[cfg(not(windows))]
+        let directory = std::env::current_dir().expect("directory");
+        let daemon = Daemon::with_options(
+            PropertySet::new(),
+            DaemonOptions::default().with_rdpdr_download_dir(Some(directory)),
+        )
+        .expect("valid download directory");
+        let mut properties = PropertySet::new();
+        properties.insert("full address", "127.0.0.1:3389");
+        properties.insert("username", "alice");
+        properties.set_clear_text_password("secret");
+        assert!(daemon.prepare_connect(properties.clone()).is_ok());
+
+        let mut printers = properties.clone();
+        printers.set_redirect_printers(true);
+        let mut ports = properties.clone();
+        ports.set_redirect_com_ports(true);
+        let mut drives = properties;
+        drives.set_drives_to_redirect("*");
+        for requested in [printers, ports, drives] {
+            assert!(daemon.prepare_connect(requested).is_err());
+        }
     }
 
     #[cfg(windows)]
