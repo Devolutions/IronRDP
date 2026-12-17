@@ -372,7 +372,7 @@ enum ConnectAttemptError {
 }
 
 #[cfg(unix)]
-fn private_runtime_directory() -> std::io::Result<std::path::PathBuf> {
+pub(crate) fn private_runtime_directory() -> std::io::Result<std::path::PathBuf> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     let root = match std::env::var_os("XDG_RUNTIME_DIR") {

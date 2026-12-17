@@ -574,6 +574,18 @@ pub enum Request {
     /// Fetch one file's full contents from the remote by its position in the last file list
     /// [`Request::ClipboardListFiles`] returned, bounded at [`MAX_CLIPBOARD_FILE_BYTES`].
     ClipboardGetFile { index: i32 },
+    /// List the questions the remote browser asks through the NOW-BROWSER channel.
+    BrowserPrompts,
+    /// Answer browser prompt `id`.
+    ///
+    /// `scope` applies to permission prompts, `text` to JavaScript prompts and is the text the
+    /// user entered.
+    BrowserAnswer {
+        id: u32,
+        decision: BrowserDecision,
+        scope: Option<BrowserScope>,
+        text: Option<String>,
+    },
 }
 
 // Manual `Debug` so the `Connect` payload's property *values* (which may include a password before
@@ -594,6 +606,20 @@ impl fmt::Debug for Request {
                 f.debug_struct("DisconnectMatching").field("server", server).finish()
             }
             Self::Logoff => f.write_str("Logoff"),
+            Self::BrowserPrompts => f.write_str("BrowserPrompts"),
+            // The entered text may be private.
+            Self::BrowserAnswer {
+                id,
+                decision,
+                scope,
+                text,
+            } => f
+                .debug_struct("BrowserAnswer")
+                .field("id", id)
+                .field("decision", decision)
+                .field("scope", scope)
+                .field("text_len", &text.as_ref().map(String::len))
+                .finish(),
             Self::DaemonStop => f.write_str("DaemonStop"),
             Self::Status => f.write_str("Status"),
             Self::SessionInfo => f.write_str("SessionInfo"),
@@ -814,6 +840,8 @@ pub enum Payload {
     ClipboardFileList(Option<Vec<ClipboardFileEntry>>),
     /// The full contents of one file fetched via [`Request::ClipboardGetFile`].
     ClipboardFile(Vec<u8>),
+    /// The remote browser's open prompts.
+    BrowserPrompts(BrowserPrompts),
 }
 
 impl fmt::Debug for Payload {
@@ -858,6 +886,7 @@ impl fmt::Debug for Payload {
                 .field(&files.as_ref().map(Vec::len))
                 .finish(),
             Self::ClipboardFile(data) => f.debug_tuple("ClipboardFile").field(&data.len()).finish(),
+            Self::BrowserPrompts(prompts) => f.debug_tuple("BrowserPrompts").field(prompts).finish(),
         }
     }
 }
@@ -2433,6 +2462,10 @@ impl Encode for Payload {
                 dst.write_u8(17);
                 write_bytes(dst, data)?;
             }
+            Self::BrowserPrompts(prompts) => {
+                dst.write_u8(19);
+                prompts.encode(dst)?;
+            }
         }
         Ok(())
     }
@@ -2468,6 +2501,7 @@ impl Encode for Payload {
                         })
                 }
                 Self::ClipboardFile(data) => bytes_size(data),
+                Self::BrowserPrompts(prompts) => prompts.size(),
             }
     }
 }
@@ -2553,6 +2587,7 @@ impl Decode<'_> for Payload {
                 }
                 Ok(Self::ClipboardFile(data))
             }
+            19 => Ok(Self::BrowserPrompts(BrowserPrompts::decode(src)?)),
             _ => Err(ironrdp_core::invalid_field_err!("payload", "unknown tag", in: src)),
         }
     }
@@ -2834,6 +2869,19 @@ impl Encode for Request {
                 dst.write_u8(37);
                 dst.write_i32(*index);
             }
+            Self::BrowserPrompts => dst.write_u8(44),
+            Self::BrowserAnswer {
+                id,
+                decision,
+                scope,
+                text,
+            } => {
+                dst.write_u8(45);
+                dst.write_u32(*id);
+                dst.write_u8(decision.to_u8());
+                dst.write_u8(scope.map_or(0, BrowserScope::to_u8));
+                write_opt_string(dst, text.as_deref())?;
+            }
         }
         Ok(())
     }
@@ -2916,6 +2964,10 @@ impl Encode for Request {
                 }
                 Self::ClipboardListFiles => 0,
                 Self::ClipboardGetFile { .. } => 4 /* index */,
+                Self::BrowserPrompts => 0,
+                Self::BrowserAnswer { text, .. } => {
+                    4 /* id */ + 1 /* decision */ + 1 /* scope */ + opt_string_size(text.as_deref())
+                }
             }
     }
 }
@@ -3186,12 +3238,254 @@ impl Decode<'_> for Request {
                 ensure_size!(in: src, size: 4);
                 Ok(Self::ClipboardGetFile { index: src.read_i32() })
             }
+            44 => Ok(Self::BrowserPrompts),
+            45 => {
+                ensure_size!(in: src, size: 6);
+                let id = src.read_u32();
+                let decision = BrowserDecision::from_u8(src.read_u8())?;
+                let scope = match src.read_u8() {
+                    0 => None,
+                    value => Some(BrowserScope::from_u8(value)?),
+                };
+                Ok(Self::BrowserAnswer {
+                    id,
+                    decision,
+                    scope,
+                    text: read_opt_string(src)?,
+                })
+            }
             _ => Err(ironrdp_core::invalid_field_err!("request", "unknown tag", in: src)),
         }
     }
 }
 
 impl_pdu_pod!(Request);
+
+// ── Browser prompts ────────────────────────────────────────────────────────
+
+/// An answer to a browser prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserDecision {
+    Allow,
+    Deny,
+    /// Close the prompt without answering it.
+    Dismiss,
+}
+
+impl BrowserDecision {
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::Dismiss => 0,
+            Self::Allow => 1,
+            Self::Deny => 2,
+        }
+    }
+
+    fn from_u8(value: u8) -> DecodeResult<Self> {
+        match value {
+            0 => Ok(Self::Dismiss),
+            1 => Ok(Self::Allow),
+            2 => Ok(Self::Deny),
+            _ => Err(ironrdp_core::invalid_field_err!("decision", "unknown decision")),
+        }
+    }
+}
+
+/// How long a permission answer lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserScope {
+    /// This request only.
+    Once,
+    /// Until the browser session ends.
+    Session,
+    /// Remembered by the browser.
+    Persistent,
+}
+
+impl BrowserScope {
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::Once => 1,
+            Self::Session => 2,
+            Self::Persistent => 3,
+        }
+    }
+
+    fn from_u8(value: u8) -> DecodeResult<Self> {
+        match value {
+            1 => Ok(Self::Once),
+            2 => Ok(Self::Session),
+            3 => Ok(Self::Persistent),
+            _ => Err(ironrdp_core::invalid_field_err!("scope", "unknown scope")),
+        }
+    }
+
+    /// The scope's name as the CLI spells it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Once => "once",
+            Self::Session => "session",
+            Self::Persistent => "persistent",
+        }
+    }
+}
+
+/// A question the remote browser asks the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserPrompt {
+    /// Identifies the prompt to answer.
+    pub id: u32,
+    /// The browser tab asking.
+    pub tab: u32,
+    /// `permission`, `alert`, `confirm`, `prompt`, `leave-page`, `http-auth`, `confirmation` or
+    /// `other`.
+    pub kind: String,
+    /// The origin asking, as the browser shows it.
+    pub origin: String,
+    /// The browser's title for the prompt.
+    pub title: String,
+    /// The question: a dialog's message, a confirmation's text or a sign-in realm. Page-controlled
+    /// for JavaScript dialogs.
+    pub message: String,
+    /// The default text of a JavaScript prompt.
+    pub default_value: String,
+    /// The permissions a permission prompt asks for, as the browser names them.
+    pub permissions: Vec<String>,
+    /// The scopes a permission answer may choose.
+    pub scopes: Vec<BrowserScope>,
+}
+
+impl BrowserPrompt {
+    fn size(&self) -> usize {
+        4 + 4
+            + string_size(&self.kind)
+            + string_size(&self.origin)
+            + string_size(&self.title)
+            + string_size(&self.message)
+            + string_size(&self.default_value)
+            + 2
+            + self
+                .permissions
+                .iter()
+                .map(|permission| string_size(permission))
+                .sum::<usize>()
+            + 1
+            + self.scopes.len()
+    }
+
+    fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
+        ensure_size!(in: dst, size: 8);
+        dst.write_u32(self.id);
+        dst.write_u32(self.tab);
+        for text in [
+            &self.kind,
+            &self.origin,
+            &self.title,
+            &self.message,
+            &self.default_value,
+        ] {
+            write_string(dst, text)?;
+        }
+        let count: u16 = cast_length!("browser permission count", self.permissions.len())?;
+        ensure_size!(in: dst, size: 2);
+        dst.write_u16(count);
+        for permission in &self.permissions {
+            write_string(dst, permission)?;
+        }
+        let count: u8 = cast_length!("browser scope count", self.scopes.len())?;
+        ensure_size!(in: dst, size: 1 + self.scopes.len());
+        dst.write_u8(count);
+        for scope in &self.scopes {
+            dst.write_u8(scope.to_u8());
+        }
+        Ok(())
+    }
+
+    fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        ensure_size!(in: src, size: 8);
+        let id = src.read_u32();
+        let tab = src.read_u32();
+        let kind = read_string(src)?;
+        let origin = read_string(src)?;
+        let title = read_string(src)?;
+        let message = read_string(src)?;
+        let default_value = read_string(src)?;
+        ensure_size!(in: src, size: 2);
+        let count = src.read_u16();
+        let mut permissions = Vec::new();
+        for _ in 0..count {
+            permissions.push(read_string(src)?);
+        }
+        ensure_size!(in: src, size: 1);
+        let count = usize::from(src.read_u8());
+        ensure_size!(in: src, size: count);
+        let mut scopes = Vec::with_capacity(count);
+        for _ in 0..count {
+            scopes.push(BrowserScope::from_u8(src.read_u8())?);
+        }
+        Ok(Self {
+            id,
+            tab,
+            kind,
+            origin,
+            title,
+            message,
+            default_value,
+            permissions,
+            scopes,
+        })
+    }
+}
+
+/// The remote browser's open prompts.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BrowserPrompts {
+    /// Whether the browser opened the NOW-BROWSER channel.
+    pub connected: bool,
+    /// Whether the browser routes prompts to this client, as the capability exchange decided.
+    pub client_ui: bool,
+    pub prompts: Vec<BrowserPrompt>,
+}
+
+impl Encode for BrowserPrompts {
+    fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
+        ensure_size!(in: dst, size: 6);
+        write_bool(dst, self.connected)?;
+        write_bool(dst, self.client_ui)?;
+        let count: u32 = cast_length!("browser prompt count", self.prompts.len())?;
+        dst.write_u32(count);
+        for prompt in &self.prompts {
+            prompt.encode(dst)?;
+        }
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        "ironrdp_rpc::ipc::BrowserPrompts"
+    }
+
+    fn size(&self) -> usize {
+        1 + 1 + 4 + self.prompts.iter().map(BrowserPrompt::size).sum::<usize>()
+    }
+}
+
+impl Decode<'_> for BrowserPrompts {
+    fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        let connected = read_bool(src)?;
+        let client_ui = read_bool(src)?;
+        ensure_size!(in: src, size: 4);
+        let count = src.read_u32();
+        let mut prompts = Vec::new();
+        for _ in 0..count {
+            prompts.push(BrowserPrompt::decode(src)?);
+        }
+        Ok(Self {
+            connected,
+            client_ui,
+            prompts,
+        })
+    }
+}
 
 // ── NOW IPC codec ──────────────────────────────────────────────────────────
 
@@ -3561,9 +3855,43 @@ mod tests {
     use ironrdp_core::{decode, encode_vec};
 
     use super::{
-        KeyInput, MAX_KEY_BATCH_EVENTS, MAX_RAIL_EVENT_DUMP_EVENTS, RailEvent, RailEventDump, RailEventKind,
-        RailExecuteRequest, Request,
+        BrowserDecision, BrowserPrompt, BrowserPrompts, BrowserScope, KeyInput, MAX_KEY_BATCH_EVENTS,
+        MAX_RAIL_EVENT_DUMP_EVENTS, Payload, RailEvent, RailEventDump, RailEventKind, RailExecuteRequest, Request,
+        Response,
     };
+
+    // oracle: mutant a browser request or payload encoding that reuses a tag or drops a field
+    #[test]
+    fn browser_prompt_requests_and_payload_round_trip() {
+        assert_eq!(encode_vec(&Request::BrowserPrompts).expect("encode"), [44]);
+        let answer = Request::BrowserAnswer {
+            id: 3,
+            decision: BrowserDecision::Allow,
+            scope: Some(BrowserScope::Session),
+            text: Some("Ada".to_owned()),
+        };
+        let encoded = encode_vec(&answer).expect("encode");
+        assert_eq!(encoded[..7], [45, 3, 0, 0, 0, 1, 2]);
+        assert_eq!(decode::<Request>(&encoded).expect("decode"), answer);
+
+        let response = Response::Ok(Payload::BrowserPrompts(BrowserPrompts {
+            connected: true,
+            client_ui: true,
+            prompts: vec![BrowserPrompt {
+                id: 3,
+                tab: 1,
+                kind: "permission".to_owned(),
+                origin: "localhost:8000".to_owned(),
+                title: "t".to_owned(),
+                message: String::new(),
+                default_value: String::new(),
+                permissions: vec!["Read your clipboard".to_owned()],
+                scopes: vec![BrowserScope::Once, BrowserScope::Persistent],
+            }],
+        }));
+        let encoded = encode_vec(&response).expect("encode");
+        assert_eq!(decode::<Response>(&encoded).expect("decode"), response);
+    }
 
     #[test]
     fn daemon_stop_has_a_distinct_request_tag() {

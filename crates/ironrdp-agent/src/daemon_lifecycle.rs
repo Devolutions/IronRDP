@@ -31,6 +31,7 @@ pub(crate) struct Settings {
     pub(crate) rdpdr_drives: Vec<RdpdrDriveConfig>,
     pub(crate) rdpdr_download_dir: Option<PathBuf>,
     pub(crate) smartcard: bool,
+    pub(crate) no_browser_channel: bool,
 }
 
 impl Settings {
@@ -39,7 +40,8 @@ impl Settings {
             .with_certificate_check_skipped(self.skip_certificate_check)
             .with_rdpdr_drives(self.rdpdr_drives)
             .with_rdpdr_download_dir(self.rdpdr_download_dir)
-            .with_smartcard(self.smartcard);
+            .with_smartcard(self.smartcard)
+            .with_browser_channel(!self.no_browser_channel);
         (self.overlay, options)
     }
 
@@ -54,6 +56,7 @@ impl Settings {
             && self.rdpdr_drives.is_empty()
             && self.rdpdr_download_dir.is_none()
             && !self.smartcard
+            && !self.no_browser_channel
     }
 
     pub(crate) async fn run_child(endpoint: Endpoint, bootstrap: String) -> anyhow::Result<()> {
@@ -117,6 +120,8 @@ struct StartupConfig {
     #[serde(default)]
     rdpdr_download_dir: Option<PathBuf>,
     smartcard: bool,
+    #[serde(default)]
+    no_browser_channel: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -148,6 +153,7 @@ impl From<&Settings> for StartupConfig {
                 .collect(),
             smartcard: settings.smartcard,
             rdpdr_download_dir: settings.rdpdr_download_dir.clone(),
+            no_browser_channel: settings.no_browser_channel,
         }
     }
 }
@@ -175,6 +181,7 @@ impl StartupConfig {
             rdpdr_drives,
             rdpdr_download_dir: self.rdpdr_download_dir,
             smartcard: self.smartcard,
+            no_browser_channel: self.no_browser_channel,
         })
     }
 }

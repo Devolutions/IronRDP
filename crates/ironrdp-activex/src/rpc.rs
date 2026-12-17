@@ -471,6 +471,10 @@ async fn handle_request(shared: &Arc<Shared>, dispatcher: isize, request: Reques
             AgentErrorCategory::InvalidRequest,
             "key batch requires the daemon backend",
         ),
+        Request::BrowserPrompts | Request::BrowserAnswer { .. } => Response::typed_error(
+            AgentErrorCategory::InvalidRequest,
+            "browser prompts require the daemon backend",
+        ),
         Request::DaemonStop => Response::typed_error(
             AgentErrorCategory::InvalidRequest,
             "daemon stop is not supported by ActiveX",

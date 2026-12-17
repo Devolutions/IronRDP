@@ -111,6 +111,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -3246,8 +3247,9 @@ dependencies = [
  "ironrdp-session",
  "ironrdp-tls",
  "libc",
+ "now-browser-pdu",
  "now-client",
- "now-proto-pdu",
+ "now-proto-pdu 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "png",
  "sha2 0.10.9",
  "tokio",
@@ -5071,12 +5073,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "now-browser-pdu"
+version = "0.1.0"
+source = "git+https://github.com/Devolutions/now-libraries?rev=a903a7c1d9208bdfbacaff1a99bbd95fc360a55d#a903a7c1d9208bdfbacaff1a99bbd95fc360a55d"
+dependencies = [
+ "bitflags 2.13.2",
+ "ironrdp-core 0.2.1",
+ "now-proto-pdu 0.5.0 (git+https://github.com/Devolutions/now-libraries?rev=a903a7c1d9208bdfbacaff1a99bbd95fc360a55d)",
+]
+
+[[package]]
 name = "now-client"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e67b64b01ffb0a753e513d21e9c7d7a3b75b460d4b9583bb498edf5fc24f2d7"
 dependencies = [
- "now-proto-pdu",
+ "now-proto-pdu 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -5086,6 +5098,17 @@ name = "now-proto-pdu"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa69fc8f70d8c88ca5e4d3cc30fe32a4a0477cbc529e1d9c35fb6f320e515e9e"
+dependencies = [
+ "bitflags 2.13.2",
+ "ironrdp-core 0.2.1",
+ "ironrdp-error 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "uuid",
+]
+
+[[package]]
+name = "now-proto-pdu"
+version = "0.5.0"
+source = "git+https://github.com/Devolutions/now-libraries?rev=a903a7c1d9208bdfbacaff1a99bbd95fc360a55d#a903a7c1d9208bdfbacaff1a99bbd95fc360a55d"
 dependencies = [
  "bitflags 2.13.2",
  "ironrdp-core 0.2.1",
@@ -7961,7 +7984,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
