@@ -1073,6 +1073,7 @@ pub fn mmr_channel_process(input: &[u8]) {
 ///   carries a count.
 ///
 /// Once a channel closes, its handler keeps nothing.
+#[cfg(feature = "rdpev-native")]
 pub fn mmr_handler_process(input: &[u8]) {
     use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
