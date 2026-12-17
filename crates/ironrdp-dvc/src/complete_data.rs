@@ -10,8 +10,8 @@ use crate::pdu::DrdynvcDataPdu;
 /// Largest reassembled DVC message accepted when nothing sets a limit for the channel.
 ///
 /// Keeps a peer from holding memory by declaring a huge total in a `DataFirst` PDU and never completing it.
-/// 64 MiB is a local resource policy, not a protocol value: the PDU length field is 32-bit and the spec
-/// sets no smaller bound.
+/// 64 MiB is a local resource policy, not a protocol value: MS-RDPEDYC 2.2.3.1 lets the `Length` field of a
+/// `DataFirst` PDU be up to 32 bits wide, and the spec sets no smaller bound.
 /// Raise it for one channel with [`DvcProcessor::max_message_size`](crate::DvcProcessor::max_message_size).
 /// Raise it for every channel whose processor sets none with
 /// [`DrdynvcClient::with_max_message_size`](crate::DrdynvcClient::with_max_message_size) or

@@ -226,7 +226,7 @@ fn default_limit_accepts_declared_total_at_the_limit() {
     assert!(send(&mut client, declared(DEFAULT_MAX_MESSAGE_SIZE)).is_ok());
 }
 
-// oracle: mutant keeping the default limit unenforced, or retaining the rejected sequence's fragment.
+// oracle: regression #2092, a declared total with no limit set was kept until it arrived.
 #[test]
 fn default_limit_rejects_declared_total_one_byte_over() {
     let (mut client, messages) = client_with_limit(None);
@@ -267,6 +267,21 @@ fn processor_limit_overrides_the_client_limit() {
     assert!(send(&mut client, declared(MAX_MESSAGE_SIZE + 1)).is_err());
 }
 
+// oracle: mutant attaching an established channel without the client-wide limit.
+#[test]
+fn established_channel_keeps_the_client_limit() {
+    let processor = RecordingProcessor {
+        limit: None,
+        messages: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mut client = DrdynvcClient::new().with_max_message_size(DEFAULT_MAX_MESSAGE_SIZE + 1);
+    client
+        .attach_established_dynamic_channel(CHANNEL_ID, processor)
+        .expect("attach established channel");
+
+    assert!(send(&mut client, declared(DEFAULT_MAX_MESSAGE_SIZE + 1)).is_ok());
+}
+
 // oracle: mutant resetting a channel kept for reopening to the default limit instead of the client-wide one.
 #[test]
 fn reopened_channel_keeps_the_client_limit() {
@@ -283,7 +298,7 @@ fn reopened_channel_keeps_the_client_limit() {
     assert!(send(&mut client, declared(DEFAULT_MAX_MESSAGE_SIZE + 1)).is_ok());
 }
 
-// oracle: mutant keeping the earlier partial message after a rejected DataFirst.
+// oracle: regression #2092, an incomplete message stayed retained after its sequence was rejected.
 #[test]
 fn rejected_total_clears_an_unterminated_sequence() {
     let (mut client, messages) = client();

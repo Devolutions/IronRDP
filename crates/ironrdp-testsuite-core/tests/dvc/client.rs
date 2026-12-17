@@ -1298,3 +1298,40 @@ fn soft_sync_checks_every_listed_channel_before_it_fills_the_close_history() {
         .expect("late tunneled data for the first declined channel is dropped");
     assert!(batch.messages().is_empty());
 }
+
+/// The client-wide message limit of [`client_reassembly_never_delivers_past_its_limit`].
+const REASSEMBLY_LIMIT: usize = 16;
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(256))]
+    // oracle: property every message a client channel delivers is at most its limit, whatever fragments arrive.
+    #[test]
+    fn client_reassembly_never_delivers_past_its_limit(
+        pdus in proptest::collection::vec(
+            (proptest::bool::ANY, 0..=3 * REASSEMBLY_LIMIT, 0..=2 * REASSEMBLY_LIMIT),
+            1..24usize,
+        )
+    ) {
+        let mut client = DrdynvcClient::new()
+            .with_max_message_size(REASSEMBLY_LIMIT)
+            .with_dynamic_channel(RecordedDvc::default());
+        let create = encode_vec(&DrdynvcServerPdu::Create(CreateRequestPdu::new(7, "recorded".to_owned()))).unwrap();
+        client.process(&create).unwrap();
+        for (first, total, len) in pdus {
+            let pdu = if first {
+                DrdynvcDataPdu::DataFirst(DataFirstPdu::new(7, u32::try_from(total).unwrap(), vec![1; len]))
+            } else {
+                DrdynvcDataPdu::Data(DataPdu::new(7, vec![1; len]))
+            };
+            let Ok(wire) = encode_vec(&DrdynvcServerPdu::Data(pdu)) else {
+                continue;
+            };
+            // A refused or malformed sequence fails processing, and the channel stays open for the next PDU.
+            let _ = client.process(&wire);
+        }
+        let channel = client.get_dvc_by_channel_id::<RecordedDvc>(7).unwrap();
+        for message in &channel.processor().received {
+            proptest::prop_assert!(message.len() <= REASSEMBLY_LIMIT);
+        }
+    }
+}

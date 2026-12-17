@@ -301,7 +301,7 @@ fn data_sent_before_the_create_response_is_delivered_once_the_channel_opens() {
     assert_eq!(*log.lock().unwrap(), ["start", "first", "second", "third"]);
 }
 
-// oracle: mutant replaying data kept before the Create Response past the message limit, or leaving the channel open.
+// oracle: regression #2092, a declared total kept before the Create Response was reassembled once the channel opened.
 #[test]
 fn data_kept_before_the_create_response_is_bounded_like_any_other() {
     let (mut server, channel_id, log) = requested_logged_server();
@@ -371,7 +371,7 @@ fn data_before_the_create_response_is_bounded_in_bytes() {
 #[case::processor_limit(DrdynvcServer::new(), Some(8))]
 // oracle: mutant ignoring the server-wide message limit for a channel whose processor sets none.
 #[case::server_limit(DrdynvcServer::new().with_max_message_size(8), None)]
-// oracle: mutant leaving a channel without any configured limit unbounded.
+// oracle: regression #2092, a channel without any configured limit kept a declared total until it arrived.
 #[case::default_limit(DrdynvcServer::new(), None)]
 fn server_rejects_oversized_fragmented_messages_before_reassembly(
     #[case] server: DrdynvcServer,
