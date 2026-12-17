@@ -223,3 +223,73 @@ test("the frozen input hashes cover the executed action and its dependency lock"
     assert.equal(inputs[file], createHash("sha256").update(bytes).digest("hex"));
   }
 });
+
+// oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
+test("a resumed evaluation that reuses classification has no measured wall time", async (t) => {
+  const { directory } = experiment(t);
+  const { digest, read, save } = require("./benchmark-ledger");
+  const { treeHash } = require("./benchmark-evidence");
+  const { planProbes } = require("./benchmark-preflight");
+  const corpus = require("./benchmark-corpus");
+  const reviewPath = require.resolve("./benchmark-review");
+  const cachedReview = require.cache[reviewPath];
+  delete require.cache[reviewPath];
+  t.after(() => {
+    delete require.cache[reviewPath];
+    if (cachedReview) require.cache[reviewPath] = cachedReview;
+  });
+
+  const item = { id: "pr-1", number: 1, head: "a".repeat(40), semverStatus: "not-suspected" };
+  t.mock.method(corpus, "loadCorpus", () => ({
+    cases: [item], selection: { version: 1 }, sha256: "fixture",
+  }));
+  const { cli, identity } = require(reviewPath);
+  const workspace = path.join(directory, item.id);
+  const protocol = path.join(workspace, "review-sources/windows-protocols");
+  for (const file of ["pr-head", "pr-evidence"]) fs.mkdirSync(path.join(workspace, file), { recursive: true });
+  fs.mkdirSync(protocol, { recursive: true });
+  save(path.join(workspace, "pr-evidence/validation-context.json"), { changed_paths: [], changed_lines: {} });
+  const contextFile = path.join(workspace, "pr-automation-context.json");
+  save(contextFile, {});
+  prepareTrusted(workspace);
+
+  const fixed = identity();
+  const manifest = { fixed, seed: "fixture", protocolHash: treeHash(protocol), cases: { [item.id]: {
+    head: treeHash(path.join(workspace, "pr-head")), evidence: treeHash(path.join(workspace, "pr-evidence")),
+    context: corpus.sha256(fs.readFileSync(contextFile)), deterministic: { reviewers: [] },
+  } } };
+  const fingerprint = digest(manifest);
+  save(path.join(directory, "experiment.json"), manifest);
+  save(path.join(directory, "experiment.sha256"), fingerprint);
+  save(path.join(directory, "inventory.json"), { version: 1, defects: [] });
+
+  const plan = planProbes();
+  const results = await Promise.all(plan.pairs.map((pair) => stage({
+    directory, phase: "preflight", caseId: "tools", profileId: pair.model, stage: pair.reasoning_effort,
+    ...pair, hash: digest(plan),
+  }, () => ({ ok: true, value: {} }))));
+  save(path.join(directory, "preflight.json"), plan);
+  save(path.join(directory, "admission.json"), { plan: digest(plan), results });
+
+  const classifier = require("./agents/classifier.json");
+  for (const profile of fixed.profiles) {
+    const pair = profile.roles.classifier;
+    const config = { ...classifier, ...pair, provider: { max_price: fixed.priceCap, require_parameters: true } };
+    await stage({
+      directory, caseId: item.id, profileId: profile.id, stage: "classifier", phase: "primary", ...pair,
+      hash: digest([fingerprint, item.id, profile.id, config, undefined]),
+    }, () => ({ ok: false }));
+  }
+  t.mock.method(globalThis, "fetch", () => assert.fail("resumed classification invoked the provider"));
+  t.mock.method(console, "log", () => {});
+  const apiKey = process.env.OPENROUTER_API_KEY;
+  process.env.OPENROUTER_API_KEY = "offline";
+  t.after(() => { if (apiKey !== undefined) process.env.OPENROUTER_API_KEY = apiKey; });
+
+  await cli(["resume", directory]);
+  const { measuredFullRunWallMs, rosters } = read(path.join(directory, "report.json"));
+  assert.equal(measuredFullRunWallMs, null);
+  for (const { cases: [row] } of rosters) {
+    assert.equal(row.measuredWallMs, null);
+  }
+});

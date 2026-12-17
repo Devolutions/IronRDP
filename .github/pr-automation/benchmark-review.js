@@ -129,6 +129,7 @@ async function execute(directory, apiKey) {
   const { fixed, protocolSha } = manifest;
   admitted(directory, fixed);
   const previous = attempts(directory);
+  const executionId = randomBytes(16).toString("hex");
   const unavailable = new Set();
   for (const row of previous) block(row, unavailable);
   const queue = [...cases];
@@ -149,6 +150,8 @@ async function execute(directory, apiKey) {
         }
         const started = Date.now();
         const ids = { caseId: item.id, profileId: profile.id };
+        const resumed = previous.some((row) =>
+          row.phase === "primary" && row.caseId === item.id && row.profileId === profile.id);
         const blockedStages = [];
         async function run(name, inputs, upstream) {
           const pair = profile.roles[name];
@@ -171,7 +174,7 @@ async function execute(directory, apiKey) {
           blockedStages,
           ...(blockedStages.length && !evaluation.final
             ? { status: "blocked", reason: "shared provider failure" } : {}),
-          durationMs: Date.now() - started };
+          executionId, durationMs: resumed ? null : Date.now() - started };
         save(file, { fingerprint, row, hash: digest(row) });
         console.log(item.id, profile.id, row.status, row.durationMs);
       }
@@ -203,6 +206,9 @@ function report(directory) {
   const ledger = attempts(directory);
   const extra = path.join(directory, "prior-preflight.json");
   if (fs.existsSync(extra)) ledger.push(...read(extra));
+  const executionId = evaluations[0]?.executionId;
+  const fullRun = executionId && evaluations.length === cases.length * manifest.fixed.profiles.length &&
+    evaluations.every((row) => row.executionId === executionId && Number.isFinite(row.durationMs));
   const starts = ledger.filter((row) => row.phase === "primary").map((row) => row.started);
   const ends = ledger.filter((row) => row.phase === "primary").map((row) => row.started + row.durationMs);
   const adjudication = path.join(directory, "adjudication.json");
@@ -214,7 +220,7 @@ function report(directory) {
     inventory: fs.existsSync(inventory) ? read(inventory) : loadInventory(),
     reconciledCosts: fs.existsSync(charges) ? read(charges) : {},
     adjudication: fs.existsSync(adjudication) ? read(adjudication) : null,
-    wallTimeMs: evaluations.length === 80 && starts.length && ends.every(Number.isFinite)
+    wallTimeMs: fullRun && starts.length && ends.every(Number.isFinite)
       ? Math.max(...ends) - Math.min(...starts) : null,
   });
   save(path.join(directory, "report.json"), result);
