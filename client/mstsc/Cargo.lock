@@ -2067,6 +2067,7 @@ dependencies = [
  "ironrdp-core 0.3.1",
  "ironrdp-error 0.2.1",
  "ironrdp-pdu",
+ "ironrdp-str",
  "ironrdp-svc",
  "tracing",
 ]
@@ -2079,6 +2080,7 @@ dependencies = [
  "ironrdp-pdu",
  "ironrdp-rdpdr",
  "ironrdp-rdpexps",
+ "ironrdp-str",
  "ironrdp-svc",
  "nix",
  "tracing",
