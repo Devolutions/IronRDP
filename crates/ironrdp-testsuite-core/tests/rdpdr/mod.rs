@@ -2895,10 +2895,12 @@ fn drive_create_completion_round_trips_response_data() {
 // oracle: spec MS-SMB2 §2.2.13 - ShareAccess defines only FILE_SHARE_READ, FILE_SHARE_WRITE and FILE_SHARE_DELETE
 // (0x1, 0x2 and 0x4).
 // oracle: spec MS-FSA §2.1.5.1 - an open whose ShareAccess is not a valid value MUST fail with
-// STATUS_INVALID_PARAMETER, which a Windows client returned for every open while every bit was sent.
-// oracle: spec MS-RDPEFS §2.2.1.4.1 - SharedAccess follows the 24-byte DR_DEVICE_IOREQUEST, DesiredAccess,
-// AllocationSize and FileAttributes in DR_CREATE_REQ.
-// oracle: mutant sending every bit, as SharedAccess::all() does.
+// STATUS_INVALID_PARAMETER, which a Windows client returned for every open while every bit was sent; so no bit
+// outside 0x7 is set.
+// oracle: spec MS-RDPEFS §2.2.1.1 and §2.2.1.4.1 - SharedAccess follows the 4-byte RDPDR_HEADER, the 20-byte
+// DR_DEVICE_IOREQUEST, DesiredAccess, AllocationSize and FileAttributes.
+// oracle: contract RdpdrServer::drive_create - shared_access is read, write and delete sharing, the exact mask.
+// oracle: mutant one of the three sharing modes left out.
 #[test]
 fn drive_create_sends_only_the_defined_share_access_bits() {
     let mut server = RdpdrServer::new(Box::new(TrackingServerBackend::default()));
@@ -2914,7 +2916,18 @@ fn drive_create_sends_only_the_defined_share_access_bits() {
         )
         .unwrap();
     let bytes = sent[0].encode_unframed_pdu().unwrap();
-    assert_eq!(bytes[40..44], 0x0000_0007u32.to_le_bytes());
+    const SHARED_ACCESS: usize = 4 /* RDPDR_HEADER */
+        + 20 /* DR_DEVICE_IOREQUEST */
+        + 4 /* DesiredAccess */
+        + 8 /* AllocationSize */
+        + 4 /* FileAttributes */;
+    let shared_access = u32::from_le_bytes(bytes[SHARED_ACCESS..SHARED_ACCESS + 4].try_into().unwrap());
+    assert_eq!(
+        shared_access & !0x7,
+        0,
+        "undefined ShareAccess bits: {shared_access:#x}"
+    );
+    assert_eq!(shared_access, 0x7);
 }
 
 #[test]
