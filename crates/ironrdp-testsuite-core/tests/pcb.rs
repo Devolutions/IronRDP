@@ -20,7 +20,7 @@ encode_decode_test! {
         PreconnectionBlob {
             version: PcbVersion::V2,
             id: 0,
-            v2_payload: Some(String::from("TestVM")),
+            v2_payload: Some("TestVM".into()),
         },
         [
             0x20, 0x00, 0x00, 0x00, // -> RDP_PRECONNECTION_PDU_V1::cbSize = 0x20 = 32 bytes
@@ -47,7 +47,7 @@ encode_decode_test! {
                 "p2dMBcElUOWU9Gh0YWlbIcRS6zkp6vAARdWGn0L98HgyxOFqnihsdmAESsm9ma7EVeTLoXJMYVCUwPj6tW",
                 "QOs9SGNnNoGShJLQbPeHUB6lGJs_g1V7ojSK-0K0rVtBRI6iG0a8Q6sMLomRoM7IKwVMHCfYte6I3fLaY1",
                 "_b3SrwXIWjn5A"
-            ).to_owned()),
+            ).into()),
         },
         hex::decode(concat!(
             "f2050000000000000200000000000000f002650079004a00680062004700630069004f0069004a00530055007a0049",
@@ -174,4 +174,30 @@ fn pcb_v2_string_too_big() {
         }
     "#]]
     .assert_debug_eq(&e);
+}
+
+// oracle: property round-trip
+#[test]
+fn opaque_payload_preserves_unpaired_surrogate() {
+    let wire = b"\x16\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\x02\0\0\xd8\0\0";
+    let pcb = ironrdp_core::decode::<PreconnectionBlob>(wire).unwrap();
+    assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), wire);
+}
+
+// oracle: spec MS-RDPEPS §2.2.1.2
+#[test]
+fn zero_count_omits_the_payload() {
+    let wire = b"\x12\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\0\0";
+    let pcb = ironrdp_core::decode::<PreconnectionBlob>(wire).unwrap();
+    assert!(pcb.v2_payload.is_none());
+    assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), wire);
+}
+
+// oracle: mutant discard the final code unit when the peer omits the terminator.
+#[test]
+fn unterminated_payload_gains_a_counted_terminator() {
+    let wire = b"\x14\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\x01\0A\0";
+    let pcb = ironrdp_core::decode::<PreconnectionBlob>(wire).unwrap();
+    let expected = b"\x16\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\x02\0A\0\0\0";
+    assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), expected);
 }

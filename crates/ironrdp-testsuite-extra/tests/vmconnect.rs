@@ -31,7 +31,7 @@ fn pcb_v2_serialization_selects_console_mode() {
         let pcb: PreconnectionBlob = decode(&bytes).expect("decode");
 
         assert_eq!(pcb.version, PcbVersion::V2);
-        assert_eq!(pcb.v2_payload.as_deref(), Some(expected.as_str()));
+        assert_eq!(pcb.v2_payload.unwrap().to_native().unwrap(), expected);
     }
 }
 
@@ -50,7 +50,7 @@ fn pcb_v2_supports_long_unicode_payloads() {
     let bytes = encode_preconnection_blob_payload(payload.clone()).expect("encode");
     let pcb: PreconnectionBlob = decode(&bytes).expect("decode");
 
-    assert_eq!(pcb.v2_payload.as_deref(), Some(payload.as_str()));
+    assert_eq!(pcb.v2_payload.unwrap().to_native().unwrap(), payload);
     assert_eq!(
         usize::from(u16::from_le_bytes(bytes[16..18].try_into().unwrap())),
         payload.encode_utf16().count() + 1

@@ -127,7 +127,7 @@ pub fn encode_preconnection_blob_payload(payload: String) -> ConnectorResult<Vec
     encode_vec(&PreconnectionBlob {
         id: 0,
         version: PcbVersion::V2,
-        v2_payload: Some(payload),
+        v2_payload: Some(payload.into()),
     })
     .map_err(ConnectorError::encode)
 }
