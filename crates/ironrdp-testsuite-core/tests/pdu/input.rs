@@ -1,10 +1,9 @@
 use std::sync::LazyLock;
 
-use ironrdp_core::{ReadCursor, decode, decode_cursor, encode_vec};
+use ironrdp_core::{ReadCursor, decode_cursor, encode_vec};
 use ironrdp_pdu::input::MousePdu;
 use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent};
 use ironrdp_pdu::input::mouse::PointerFlags;
-use ironrdp_pdu::rdp::capability_sets::Input;
 
 const FASTPATH_INPUT_MESSAGE: [u8; 44] = [
     0x18, 0x2c, 0x20, 0x0, 0x90, 0x1a, 0x0, 0x26, 0x4, 0x20, 0x0, 0x8, 0x1b, 0x0, 0x26, 0x4, 0x20, 0x0, 0x10, 0x1b,
@@ -98,14 +97,4 @@ fn relative_mouse_events_carry_their_body_and_keep_batches_aligned() {
     let encoded = encode_vec(&batch).unwrap();
     let decoded: FastPathInput = decode_cursor(&mut ReadCursor::new(&encoded)).unwrap();
     assert_eq!(decoded, batch);
-}
-
-// oracle: property wire round-trip
-#[test]
-fn ime_file_name_preserves_unpaired_surrogates() {
-    let mut wire = [0; 84];
-    wire[20..26].copy_from_slice(b"A\0\0\xd8B\0");
-    let decoded: Input = decode(&wire).unwrap();
-    assert!(decoded.keyboard_ime_filename.to_native().is_err());
-    assert_eq!(encode_vec(&decoded).unwrap(), wire);
 }

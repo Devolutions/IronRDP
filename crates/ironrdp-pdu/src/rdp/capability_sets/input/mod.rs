@@ -38,6 +38,8 @@ pub struct Input {
     pub keyboard_type: Option<KeyboardType>,
     pub keyboard_subtype: u32,
     pub keyboard_function_key: u32,
+    /// Retains unpaired surrogates from the peer until text conversion.
+    /// Use [UnframedString::to_native] for strict validation.
     pub keyboard_ime_filename: UnframedString,
 }
 

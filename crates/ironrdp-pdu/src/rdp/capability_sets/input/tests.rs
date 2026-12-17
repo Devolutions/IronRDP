@@ -93,7 +93,7 @@ fn over_long_ime_file_name_is_truncated_to_the_field() {
 /// 64 non-zero bytes decode to a 32-code-unit name, which is one more than the
 /// slot can re-encode. Such a name arrives from a peer, so the round trip has to
 /// terminate rather than panic.
-// oracle: regression a full-width peer name must still decode
+// oracle: mutant reject a peer name that fills the entire slot
 #[test]
 fn ime_file_name_filling_the_field_survives_a_round_trip() {
     let mut buffer = INPUT_BUFFER;

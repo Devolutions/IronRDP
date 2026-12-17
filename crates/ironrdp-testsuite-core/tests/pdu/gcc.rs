@@ -1349,7 +1349,7 @@ fn conference_create_request_rejects_gcc_blocks_exceeding_u16_connect_pdu_length
     assert!(matches!(err.kind(), DecodeErrorKind::InvalidField { .. }));
 }
 
-// oracle: property wire round-trip
+// oracle: property round-trip
 #[test]
 fn gcc_names_preserve_unpaired_surrogates() {
     let mut wire = encode_vec(&*CLIENT_CORE_DATA_WITHOUT_OPTIONAL_FIELDS).unwrap();
@@ -1357,12 +1357,13 @@ fn gcc_names_preserve_unpaired_surrogates() {
         wire[offset..offset + 6].copy_from_slice(b"A\0\0\xd8B\0");
     }
     let decoded: ClientCoreData = decode(&wire).unwrap();
+    // oracle: reference String::from_utf16 rejects a lone high surrogate.
     assert!(decoded.client_name.to_native().is_err());
     assert!(decoded.ime_file_name.to_native().is_err());
     assert_eq!(encode_vec(&decoded).unwrap(), wire);
 }
 
-// oracle: regression full-width peer names remain readable, including lone surrogates at the cut
+// oracle: mutant reject full-width peer names or replace a lone surrogate at the cut
 #[test]
 fn gcc_names_accept_full_width_and_restore_the_terminator() {
     let mut wire = encode_vec(&*CLIENT_CORE_DATA_WITHOUT_OPTIONAL_FIELDS).unwrap();
