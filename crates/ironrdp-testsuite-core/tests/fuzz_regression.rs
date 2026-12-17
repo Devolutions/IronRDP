@@ -80,7 +80,11 @@ fn check_mmr_channel_process() {
 // then initializes the renderer again with video only.
 // `seed-replaced-renderer.bin` acquires the handle of an initialized renderer again.
 // `seed-limits.bin` maps, acquires and places past the processor's and the handler's limits, then reopens the channel.
-// oracle: regression crates/ironrdp-testsuite-core/test_data/fuzz_regression/mmr_handler_process, a stream end counted twice, an audio stream kept playing after an initialization without audio, and a replaced renderer's streams kept playing
+// `seed-failed-renderer-mapping.bin` maps a handle without a source, then releases the playing renderer with that handle
+// while a renderer whose initialization failed still has it, and initializes that one again.
+// `seed-channels.bin` plays a renderer on one opening of the channel while another opening with the same renderer closes
+// and reopens.
+// oracle: regression crates/ironrdp-testsuite-core/test_data/fuzz_regression/mmr_handler_process, a stream end counted twice, an audio stream kept playing after an initialization without audio, a replaced renderer's streams kept playing, the streams of a previous initialization still counted as ended, and a mapping without a source dropped while a renderer whose initialization failed had its handle
 #[test]
 fn check_mmr_handler_process() {
     check!(mmr_handler_process);

@@ -1047,19 +1047,24 @@ pub fn mmr_channel_process(input: &[u8]) {
 /// renderer, demuxer or stream handle, and a 64-bit little-endian value.
 /// The operation byte is taken modulo 18: operations 0 to 14 send a server message, 15 polls the player, and 16
 /// closes and reopens the channel.
+/// The operation byte divided by 18 picks, by its parity, one of two openings of the channel, whose handlers come from
+/// one `MmrHandlers` as the client's do.
 /// Operation 17 repeats the next record up to 1021 times, adding the repetition's index to its source, handle and
 /// value, so that one record reaches the processor's and the handler's limits.
-/// The handler plays on an engine that decodes inline, with a backend that takes H.264 video and Opus audio and
+/// Each handler plays on an engine that decodes inline, with a backend that takes H.264 video and Opus audio and
 /// decodes each sample to a 2x2 picture or to PCM, and with a silent audio output, so that 16-bit PCM plays too.
-/// After each operation it checks that:
-/// - the handler and its engine keep the same renderers, all of which the processor keeps;
+/// After each operation it checks, for both openings, that:
+/// - the handler knows exactly the renderers its processor keeps, and it and its engine play the same renderers among
+///   them;
 /// - the engine plays no stream the handler does not read frames for, and the handler counts each ended stream once;
+/// - a renderer starts each initialization with no stream ended;
 /// - the layer groups, and the renderer mappings, stay within `MAX_PLACEMENTS`;
-/// - no renderer mapping is left for a renderer the processor released, nor a mapping without a source for its handle
-///   once the processor keeps no renderer with that handle, unless the server mapped it again since;
-/// - the handler asks for nothing about a renderer the processor does not keep.
+/// - no renderer mapping is left for a renderer the processor released, and a mapping without a source the handler
+///   took stays until the server removes it, or until the processor releases a renderer with its handle and keeps no
+///   other one;
+/// - the handler asks for nothing about a renderer its processor does not keep.
 ///
-/// Once the channel closes, the handler keeps nothing.
+/// Once a channel closes, its handler keeps nothing.
 pub fn mmr_handler_process(input: &[u8]) {
     use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -1083,13 +1088,13 @@ pub fn mmr_handler_process(input: &[u8]) {
         AudioCodec, AudioFormat, AudioOutput, Decoded, Decoder, DecoderBackend, MediaEngine, Packet, PcmBlock,
         TrackFormat, TrackKind, VideoCodec, VideoFormat,
     };
-    use ironrdp_rdpev_native::mmr::{__test, MAX_PLACEMENTS, MmrMediaHandler, mmr_handler};
+    use ironrdp_rdpev_native::mmr::{__test, MAX_PLACEMENTS, MmrHandlers, MmrMediaHandler, MmrPlayer};
     use ironrdp_rdpev_native::picture::Picture;
 
-    const CHANNEL_ID: u32 = 1;
     const RECORD_LEN: usize = 13;
     const OPERATIONS: u8 = 18;
     const REPEAT: u8 = 17;
+    const CHANNELS: u8 = 2;
 
     /// Takes H.264 video and Opus audio.
     struct SolidBackend;
@@ -1156,8 +1161,8 @@ pub fn mmr_handler_process(input: &[u8]) {
         kept: BTreeSet<RendererId>,
         /// Renderers the processor released, not mapped again since.
         released: BTreeSet<RendererId>,
-        /// Handles that no renderer the processor keeps had once one with it was released, not mapped again since.
-        released_handles: BTreeSet<i32>,
+        /// Handles of the mappings without a source the handler took and has to keep.
+        unscoped: BTreeSet<i32>,
     }
 
     impl Seen {
@@ -1183,6 +1188,10 @@ pub fn mmr_handler_process(input: &[u8]) {
 
         fn check(&self, handler: &MmrMediaHandler) {
             let kept = __test::kept(handler);
+            assert!(
+                kept.acquired.iter().eq(self.kept.iter()),
+                "the handler's renderers are not the processor's: {kept:?}"
+            );
             assert!(kept.renderers.keys().eq(kept.engine.keys()), "{kept:?}");
             assert!(kept.renderers.len() <= MAX_PLACEMENTS);
             assert!(
@@ -1208,10 +1217,9 @@ pub fn mmr_handler_process(input: &[u8]) {
                 "a mapping outlived its released renderer: {kept:?}"
             );
             assert!(
-                kept.unscoped_mappings
-                    .iter()
-                    .all(|handle| !self.released_handles.contains(handle)),
-                "a mapping without a source outlived the last renderer of its handle: {kept:?}"
+                kept.unscoped_mappings.iter().eq(self.unscoped.iter()),
+                "the mappings without a source are not those of {:?}: {kept:?}",
+                self.unscoped
             );
         }
     }
@@ -1238,15 +1246,23 @@ pub fn mmr_handler_process(input: &[u8]) {
         }
 
         fn renderer_mapping(&mut self, source_id: Option<u32>, renderer_id: u32, mapping_id: Option<i64>) {
-            if mapping_id.is_some() {
-                let handle = i32::from_ne_bytes(renderer_id.to_ne_bytes());
-                let mut seen = self.seen();
-                match source_id {
-                    Some(source_id) => seen.released.remove(&RendererId { source_id, handle }),
-                    None => seen.released_handles.remove(&handle),
-                };
-            }
             self.handler.renderer_mapping(source_id, renderer_id, mapping_id);
+            let handle = i32::from_ne_bytes(renderer_id.to_ne_bytes());
+            match (source_id, mapping_id) {
+                (Some(source_id), Some(_)) => {
+                    self.seen().released.remove(&RendererId { source_id, handle });
+                }
+                (Some(_), None) => {}
+                // The handler may refuse a new mapping past its limit.
+                (None, Some(_)) => {
+                    if __test::kept(&self.handler).unscoped_mappings.contains(&handle) {
+                        self.seen().unscoped.insert(handle);
+                    }
+                }
+                (None, None) => {
+                    self.seen().unscoped.remove(&handle);
+                }
+            }
         }
 
         fn configure_layer_group(
@@ -1273,7 +1289,7 @@ pub fn mmr_handler_process(input: &[u8]) {
                 assert!(seen.kept.remove(&renderer), "released {renderer:?}, which was not kept");
                 seen.released.insert(renderer);
                 if !seen.kept.iter().any(|kept| kept.handle == renderer.handle) {
-                    seen.released_handles.insert(renderer.handle);
+                    seen.unscoped.remove(&renderer.handle);
                 }
             }
             self.handler.renderer_released(renderer);
@@ -1288,6 +1304,15 @@ pub fn mmr_handler_process(input: &[u8]) {
         ) -> bool {
             let ready = self.handler.initialize_renderer(renderer, audio, video, out);
             self.seen().check_requests(out.requests());
+            if ready {
+                let kept = __test::kept(&self.handler);
+                assert!(
+                    kept.renderers
+                        .get(&renderer)
+                        .is_some_and(|initialized| initialized.ended.is_empty()),
+                    "{renderer:?} starts an initialization with ended streams: {kept:?}"
+                );
+            }
             ready
         }
 
@@ -1342,7 +1367,8 @@ pub fn mmr_handler_process(input: &[u8]) {
     fn check_closed(handler: &MmrMediaHandler) {
         let kept = __test::kept(handler);
         assert!(
-            kept.renderers.is_empty()
+            kept.acquired.is_empty()
+                && kept.renderers.is_empty()
                 && kept.engine.is_empty()
                 && kept.layer_groups.is_empty()
                 && kept.mappings.is_empty()
@@ -1380,16 +1406,35 @@ pub fn mmr_handler_process(input: &[u8]) {
         }
     }
 
-    let engine = MediaEngine::new(Arc::new(SolidBackend))
-        .with_audio(Arc::new(|| -> Box<dyn AudioOutput> { Box::new(SilentOutput) }))
-        .with_inline_decoding();
-    let (handler, player) = mmr_handler(engine, ("IronRDP".to_owned(), "1.0".to_owned()));
-    let seen = Arc::new(Mutex::new(Seen::default()));
-    let mut client = MmrClient::new(Box::new(Recording {
-        handler: handler.clone(),
-        seen: Arc::clone(&seen),
-    }));
-    let _ = client.start(CHANNEL_ID);
+    /// An opening of the channel.
+    struct Opening {
+        client: MmrClient,
+        handler: MmrMediaHandler,
+        player: MmrPlayer,
+        seen: Arc<Mutex<Seen>>,
+    }
+
+    let handlers = MmrHandlers::new(("IronRDP".to_owned(), "1.0".to_owned()));
+    let mut openings: Vec<_> = (1..=u32::from(CHANNELS))
+        .map(|channel_id| {
+            let engine = MediaEngine::new(Arc::new(SolidBackend))
+                .with_audio(Arc::new(|| -> Box<dyn AudioOutput> { Box::new(SilentOutput) }))
+                .with_inline_decoding();
+            let (handler, player) = handlers.handler(engine);
+            let seen = Arc::new(Mutex::new(Seen::default()));
+            let mut client = MmrClient::new(Box::new(Recording {
+                handler: handler.clone(),
+                seen: Arc::clone(&seen),
+            }));
+            let _ = client.start(channel_id);
+            Opening {
+                client,
+                handler,
+                player,
+                seen,
+            }
+        })
+        .collect();
 
     let mut records = input.chunks_exact(RECORD_LEN);
     while let Some(record) = records.next() {
@@ -1401,7 +1446,15 @@ pub fn mmr_handler_process(input: &[u8]) {
         } else {
             (1, record)
         };
+        let index = record[0] / OPERATIONS % CHANNELS;
+        let channel_id = u32::from(index) + 1;
         for step in 0..repetitions {
+            let Opening {
+                client,
+                handler,
+                player,
+                seen,
+            } = &mut openings[usize::from(index)];
             let aux = record[1];
             let source = u32::from(record[2]) + u32::from(step);
             let handle = i32::from(u16::from_le_bytes([record[3], record[4]])) + i32::from(step);
@@ -1524,9 +1577,9 @@ pub fn mmr_handler_process(input: &[u8]) {
                     None
                 }
                 16 => {
-                    client.close(CHANNEL_ID);
-                    check_closed(&handler);
-                    let _ = client.start(CHANNEL_ID);
+                    client.close(channel_id);
+                    check_closed(handler);
+                    let _ = client.start(channel_id);
                     None
                 }
                 // A repetition of a repetition repeats nothing.
@@ -1536,13 +1589,21 @@ pub fn mmr_handler_process(input: &[u8]) {
                 let length = u32::try_from(encoded.len()).expect("a message of a few bytes");
                 let mut write = encode_vec(&FramePrefix { length }).expect("a length prefix");
                 write.extend_from_slice(&encoded);
-                let _ = client.process(CHANNEL_ID, &write);
+                let _ = client.process(channel_id, &write);
             }
-            seen.lock().unwrap_or_else(PoisonError::into_inner).check(&handler);
+            for opening in &openings {
+                opening
+                    .seen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .check(&opening.handler);
+            }
         }
     }
-    client.close(CHANNEL_ID);
-    check_closed(&handler);
+    for (opening, channel_id) in openings.iter_mut().zip(1..) {
+        opening.client.close(channel_id);
+        check_closed(&opening.handler);
+    }
 }
 
 /// Drives the Easy Print ([MS-RDPEXPS]) processors, whose interface and dialog bookkeeping parses what the server
