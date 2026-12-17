@@ -1,6 +1,7 @@
 use ironrdp_str::encoded::{ConversionError, EncodedString, Encoding, SecretString};
 
-// oracle: reference Windows-1252 maps byte 0x80 to the euro sign.
+// oracle: mutant. Treating page 1252 as UTF-8 or bypassing the supplied mapping loses the euro sign.
+// oracle: property round-trip
 #[test]
 fn ansi_conversion_uses_the_declared_page() {
     let value = EncodedString::from_wire(Encoding::Ansi(1252), vec![0x80]);
@@ -26,6 +27,8 @@ fn ansi_conversion_uses_the_declared_page() {
 fn secret_debug_hides_wire_bytes() {
     let secret = SecretString::from_native(Encoding::Unicode, "hidden").unwrap();
     assert_eq!(format!("{secret:?}"), "SecretString([REDACTED])");
+    let password = secret.to_native().unwrap();
+    assert!(!format!("{password:?}").contains("hidden"));
 }
 
 // oracle: mutant. Reading text cannot consume or rewrite a cookie.
@@ -36,7 +39,7 @@ fn reading_a_text_shaped_cookie_preserves_the_original() {
     assert_eq!(cookie.as_bytes(), &[65, 0]);
 }
 
-// oracle: reference Unicode Standard Table 3-5 and Table 3-6. U+1F600 encodes as surrogate pair D83D DE00 or four UTF-8 bytes.
+// oracle: spec Unicode Standard Tables 3-5 and 3-6\n// U+1F600 encodes as surrogate pair D83D DE00 or four UTF-8 bytes.
 #[rstest::rstest]
 #[case::utf16(Encoding::Unicode, [0x3d, 0xd8, 0, 0xde])]
 #[case::utf8(Encoding::Ansi(65001), [0xf0, 0x9f, 0x98, 0x80])]
@@ -101,11 +104,13 @@ fn mappings_cannot_introduce_a_terminator() {
 fn explicit_wipe_clears_secret_storage() {
     use zeroize::{Zeroize as _, ZeroizeOnDrop};
 
-    fn wiped_on_drop<T: ZeroizeOnDrop>() {}
-    wiped_on_drop::<SecretString>();
     let mut secret = SecretString::from_wire(Encoding::Unicode, vec![65, 0]);
+    assert_zeroize_on_drop(&secret);
     secret.zeroize();
     assert!(secret.as_bytes().is_empty());
+    return;
+
+    fn assert_zeroize_on_drop<T: ZeroizeOnDrop>(_: &T) {}
 }
 
 proptest::proptest! {
@@ -118,7 +123,7 @@ proptest::proptest! {
         }
     }
 
-    // oracle: reference Rust strict UTF-16 decoding over little-endian pairs.
+    // oracle: mutant. Accepting a zero unit would let a terminator through text conversion.\n    // oracle: reference Rust strict UTF-16 decoding over little-endian pairs.
     #[test]
     fn opaque_unicode_preserves_arbitrary_bytes(bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..128)) {
         let units = bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect::<Vec<_>>();
