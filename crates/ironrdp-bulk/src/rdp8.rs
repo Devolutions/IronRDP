@@ -287,7 +287,7 @@ impl Rdp8Decompressor {
                         });
                     }
                     bits.skip(8);
-                    self.push_literal(u8::try_from(prefix).expect("the high bit is zero"), output);
+                    self.push_literal(u8::try_from(prefix).map_err(|_| Rdp8Error::TokenNotFound)?, output);
                     1
                 }
                 TokenKind::Literal(value) => {
@@ -300,7 +300,7 @@ impl Rdp8Decompressor {
                 } => {
                     // At most 2^24 - 1 + 17,094,304, so neither the sum nor the conversion fails.
                     let distance = usize::try_from(bits.read(distance_bits)? + distance_base)
-                        .expect("match distance fits in usize");
+                        .map_err(|_| Rdp8Error::MatchDistanceOutOfRange(usize::MAX))?;
 
                     if distance == 0 {
                         self.copy_unencoded(&mut bits, remaining_budget, output)?
@@ -560,12 +560,12 @@ enum TokenKind {
 }
 
 struct Token {
-    prefix: u16,
+    prefix: usize,
     prefix_len: usize,
     kind: TokenKind,
 }
 
-const fn literal(prefix: u16, prefix_len: usize, value: u8) -> Token {
+const fn literal(prefix: usize, prefix_len: usize, value: u8) -> Token {
     Token {
         prefix,
         prefix_len,
@@ -573,7 +573,7 @@ const fn literal(prefix: u16, prefix_len: usize, value: u8) -> Token {
     }
 }
 
-const fn distance(prefix: u16, prefix_len: usize, distance_bits: usize, distance_base: u32) -> Token {
+const fn distance(prefix: usize, prefix_len: usize, distance_bits: usize, distance_base: u32) -> Token {
     Token {
         prefix,
         prefix_len,
@@ -639,7 +639,7 @@ static TOKEN_LOOKUP: [Option<&Token>; 512] = {
     while i < TOKENS.len() {
         let token = &TOKENS[i];
         let width = 9 - token.prefix_len;
-        let first = (token.prefix as usize) << width;
+        let first = token.prefix << width;
         let mut slot = first;
         while slot < first + (1 << width) {
             assert!(table[slot].is_none());
@@ -679,7 +679,7 @@ mod tests {
         for (index, actual) in TOKEN_LOOKUP.iter().enumerate() {
             let expected = TOKENS
                 .iter()
-                .find(|token| index >> (9 - token.prefix_len) == usize::from(token.prefix));
+                .find(|token| index >> (9 - token.prefix_len) == token.prefix);
             assert_eq!(actual.map(|t| t.prefix), expected.map(|t| t.prefix));
         }
     }
