@@ -1,0 +1,178 @@
+{
+  "version": 1,
+  "algorithm": "ironrdp-corpus-rank-v1",
+  "seed": "7d06cd3ac57fa95828fe21e9d728e7dd164dd6388fd6980cd8c0b3828e5f63b9",
+  "sourcePrerequisite": "077d4f24b10564745980740b3b1dea3cd67942df",
+  "discovery": {
+    "cutoffUtc": "2026-12-17T00:00:00Z",
+    "initialStartUtc": "2026-06-20T00:00:00Z",
+    "windowDays": 180,
+    "expansionDays": 180,
+    "expansions": 0,
+    "repository": "Devolutions/IronRDP",
+    "masterHistory": "077d4f24b10564745980740b3b1dea3cd67942df",
+    "pullRequestCount": 1071,
+    "queries": [
+      "GitHub search: repo:Devolutions/IronRDP is:pr is:merged merged:2026-06-20T00:00:00Z..2026-12-16T23:59:59Z. Paginate sort:created-desc and sort:created-asc, deduplicating by PR number.",
+      "For master-targeted merged PRs with a complete commit sequence in commits(last:30), match the earliest noninitial commit headline against /^fix(?:\\([^)]+\\))?!?:/i and use its first parent if present in that sequence.",
+      "Scan the pinned master's first-parent history within the window. Search fix-prefixed subjects or subjects and bodies containing regression, regressed, or follow-up. Resolve numeric # references or explicit IronRDP pull URLs to the merged PR set, excluding the correction PR's own number.",
+      "Include corroborated public regression-origin leads outside the merge window if their correction occurred within it. PR #1198 is traceable from issue #2497 and corrective PR #2817. PRs #2640 and #2778 were recovered independently by the commit-sequence query."
+    ],
+    "candidateRules": [
+      "Use one head per PR. Prefer the parent of the earliest discovered in-PR fix. Otherwise use the recorded original head and newest candidate corrective first-parent commit that mentions it.",
+      "Use the recorded GitHub PR base where cutoff-safe. If later than the head, take the last first-parent ancestor no later than the head's commit time. Record the source base, frozen base and independently calculated merge base.",
+      "Keep the exact recorded original comparison for PR #1198. Its recorded base is 96 seconds newer than the head and the comparison uses only the historical merge base.",
+      "Use the original comparison to establish defect attribution. Require a pre-fix revision, independent expectation, complete file statistics and original evidence within the 4 MiB production limit."
+    ],
+    "sizeStatistics": "NUL-delimited Git name-status and numstat from the merge base to the head at each original snapshot, including renames, reconciled before calling production analyzeFiles.",
+    "selectionRationale": "The specified quotas cover six production cost and diff-size strata. Use the first eligible cases in each seeded stratum and retain all screened exclusions."
+  },
+  "screening": [
+    {
+      "number": 1494,
+      "head": "a1d719d68d51e51c879586eed554ede3ea00ed8a",
+      "size": "size/XS",
+      "disposition": "accepted"
+    },
+    {
+      "number": 2537,
+      "head": "a4d43c4c78bf758aaa0c5053324321d1fd64588f",
+      "size": "size/XS",
+      "disposition": "rejected",
+      "reason": "The correction preserves the same root-open disposition. It documents the invariant and adds passing success-path coverage."
+    },
+    {
+      "number": 1382,
+      "head": "ef141429e3c4eaf2dc5890f89beacb169e7b15c4",
+      "size": "size/XS",
+      "disposition": "rejected",
+      "reason": "The corrective candidate mentions the PR in dependency release notes and does not correct the Fast-Path change."
+    },
+    {
+      "number": 2123,
+      "head": "30bc346d8cd6d2fa9263225555570ea5904ebf5c",
+      "size": "size/XS",
+      "disposition": "accepted"
+    },
+    {
+      "number": 1540,
+      "head": "5520e199436fc279f9457b024198e501846cc405",
+      "size": "size/XS",
+      "disposition": "accepted"
+    },
+    {
+      "number": 2011,
+      "head": "568f9554aa803d9c3d3ff3b3fb77dec7902ab596",
+      "size": "size/XS",
+      "disposition": "accepted"
+    },
+    {
+      "number": 2119,
+      "head": "bca3da4ace9a9d6bb45f59970330b693f3107186",
+      "size": "size/XS",
+      "disposition": "rejected",
+      "reason": "This PR changes the Demand Active source descriptor. The later cap fixes an encoder path outside the original diff."
+    },
+    {
+      "number": 2278,
+      "head": "5107b4ae2efa549bb3add14236f79a3f4eb63f0d",
+      "size": "size/XS",
+      "disposition": "accepted"
+    },
+    {
+      "number": 1447,
+      "head": "1b4012c053ee7d3de95836ec3aaf711a64348715",
+      "size": "size/S",
+      "disposition": "accepted"
+    },
+    {
+      "number": 1511,
+      "head": "cd2b8304ac45ab7dd74511c0e8e68eaf833dfe2f",
+      "size": "size/S",
+      "disposition": "rejected",
+      "reason": "The original decoder change accepts zero-length payloads. The later missing connector response also applies to the already-working nonempty decode path, so its attribution to the original change was not established."
+    },
+    {
+      "number": 2479,
+      "head": "3a202e1a19549280dd7cdf89a51f7e920949ccf4",
+      "size": "size/S",
+      "disposition": "rejected",
+      "reason": "The later defect occurs when no matching cookie is available and the regression exercises a credential-validator configuration that predates this PR's binder-specific cookie suppression."
+    },
+    {
+      "number": 1461,
+      "head": "0a3308d4547e58f0df28d83c9bd4240b930ea669",
+      "size": "size/S",
+      "disposition": "accepted"
+    },
+    {
+      "number": 1685,
+      "head": "0c6cec5f63f83819328396a99dcf957a4a6bfe5d",
+      "size": "size/S",
+      "disposition": "accepted"
+    },
+    {
+      "number": 1489,
+      "head": "f4cbbb184baff8a7e936a2ba0c68769838401e97",
+      "size": "size/S",
+      "disposition": "accepted"
+    },
+    {
+      "number": 1773,
+      "head": "7cbc6088882da68b8343679af3e5206da59cdc87",
+      "size": "size/M",
+      "disposition": "accepted"
+    },
+    {
+      "number": 2535,
+      "head": "29fa985b990167f838edd2b04dca1bd3331478fe",
+      "size": "size/M",
+      "disposition": "rejected",
+      "reason": "The correction documents invariants and strengthens tests while keeping the candidate pool implementation and behavior."
+    },
+    {
+      "number": 1987,
+      "head": "cb7f7e904e64169454a9466e3836013fdfa5064a",
+      "size": "size/M",
+      "disposition": "accepted"
+    },
+    {
+      "number": 1699,
+      "head": "9ab4eec96ce58fd597e679b676069686fc1bd7b4",
+      "size": "size/M",
+      "disposition": "accepted"
+    },
+    {
+      "number": 2175,
+      "head": "fc9301a675e61a7cdfbe560a8cd8a060a196a0e5",
+      "size": "size/L",
+      "disposition": "accepted"
+    },
+    {
+      "number": 1631,
+      "head": "49bc3ab774092b2ed29ed49ecdde5fc5cb913f87",
+      "size": "size/L",
+      "disposition": "accepted"
+    },
+    {
+      "number": 1543,
+      "head": "db546630f3dd4c770ad6ffa8de1b3816648eb12e",
+      "size": "size/XL",
+      "disposition": "accepted"
+    },
+    {
+      "number": 2757,
+      "head": "88a4c27f824a06950c38b7de19bd1bdf7a4a69f5",
+      "size": "size/XXL",
+      "disposition": "accepted"
+    }
+  ],
+  "pool": {
+    "count": 437,
+    "sha256": "bf8bf12a7fb6b94dd9173102b72ce2ba451f4e655bf44f920c9c3820902e390b"
+  },
+  "casesSha256": "e4bec83d539d03dff857e9261e02c282977265a04b23ab4f93aa9f8a8ff19128",
+  "evidenceAttributesSha256": "0a866231ee8e4ba52775cfbe9d5d936394f35d382b4a238e2f983ef6f2de4fff",
+  "bundleSha256": "3062e6f2f77ab1e387d10bdfc19c98f99a4c45cf42a39e52508f02f818efc34f",
+  "defectsSha256": "7e3f89aa32391715f60fce4c0b98da4de38d511775a582462b421369dc859566"
+}
