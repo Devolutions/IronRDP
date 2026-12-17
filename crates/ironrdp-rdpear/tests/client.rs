@@ -342,8 +342,9 @@ fn drdynvc_drop_releases_backend_and_processing_errors_propagate() {
     assert_eq!(calls.lock().expect("test lock").closes, 1);
 }
 
+// oracle: mutant passing an oversized advertised request to the backend, or keeping the channel open after refusing it.
 #[test]
-fn drdynvc_rejects_oversized_advertised_request_before_backend() {
+fn drdynvc_refuses_oversized_advertised_request_before_backend() {
     let (client, calls) = client(28, vec![1], false);
     let mut drdynvc = DrdynvcClient::new().with_dynamic_channel(client);
     let create = DrdynvcServerPdu::Create(CreateRequestPdu::new(7, CHANNEL_NAME.to_owned()));
@@ -352,8 +353,26 @@ fn drdynvc_rejects_oversized_advertised_request_before_backend() {
         .expect("create channel");
 
     let first = DrdynvcDataPdu::DataFirst(DataFirstPdu::new(7, 29, FRAME[..10].to_vec()));
-    assert!(drdynvc.process(&encode_vec(&first).expect("first fragment")).is_err());
+    let responses = drdynvc
+        .process(&encode_vec(&first).expect("first fragment"))
+        .expect("an oversized request closes its channel");
+    assert_eq!(responses.len(), 1);
+    assert_eq!(
+        DrdynvcClientPdu::decode(&mut ReadCursor::new(
+            &responses[0].encode_unframed_pdu().expect("close request")
+        ))
+        .expect("decode close request"),
+        DrdynvcClientPdu::Close(ClosePdu::new(7))
+    );
+    let rest = DrdynvcDataPdu::Data(DataPdu::new(7, FRAME[10..].to_vec()));
+    assert!(
+        drdynvc
+            .process(&encode_vec(&rest).expect("rest of the request"))
+            .expect("data for a closed channel")
+            .is_empty()
+    );
     assert!(calls.lock().expect("test lock").requests.is_empty());
+    assert_eq!(calls.lock().expect("test lock").closes, 1);
 }
 
 #[test]

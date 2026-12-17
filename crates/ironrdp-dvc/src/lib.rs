@@ -109,10 +109,8 @@ pub trait DvcProcessor: AsAny + Send {
     /// Without either, it applies [`DEFAULT_MAX_MESSAGE_SIZE`]; return a larger value to accept bigger messages.
     ///
     /// A message over the limit, declared or received, is never reassembled.
-    /// [`DrdynvcServer`] then closes the channel, and the session goes on without it.
-    /// [`DrdynvcClient`] instead returns an error from processing and keeps the channel open for its next message;
-    /// a session that stops on that error loses every channel, so raise the limit of a channel that may carry
-    /// larger messages.
+    /// [`DrdynvcClient`] and [`DrdynvcServer`] both close its channel, and the session goes on without it.
+    /// The rest of the message is dropped as data for a closed channel.
     fn max_message_size(&self) -> Option<usize> {
         None
     }

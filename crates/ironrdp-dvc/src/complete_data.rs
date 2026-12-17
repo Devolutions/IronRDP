@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 use core::cmp;
 
 use ironrdp_bulk::rdp8::Rdp8Decompressor;
-use ironrdp_core::{DecodeError, DecodeResult, cast_length, invalid_field_err, other_err};
+use ironrdp_core::{DecodeResult, cast_length, invalid_field_err, other_err};
 use tracing::error;
 
 use crate::pdu::DrdynvcDataPdu;
@@ -25,23 +25,10 @@ pub(crate) enum Reassembly {
     Pending,
     /// A whole message.
     Complete(Vec<u8>),
-    /// The message is over the channel's limit, and nothing of it is kept.
-    TooLarge(TooLarge),
-}
-
-/// A message refused for its size, declared in a `DataFirst` PDU or received unfragmented.
-#[derive(Debug)]
-pub(crate) struct TooLarge {
-    /// The size the message declared or arrived with.
-    pub(crate) size: usize,
-    field: &'static str,
-}
-
-impl TooLarge {
-    /// The error reported by an endpoint that keeps the channel open after refusing the message.
-    pub(crate) fn into_error(self) -> DecodeError {
-        invalid_field_err!(self.field, "DVC message exceeds configured maximum size")
-    }
+    /// The message, of the size it declared in a `DataFirst` PDU or arrived with unfragmented, is over the channel's
+    /// limit, and nothing of it is kept.
+    /// The caller closes the channel, so the rest of the message is never taken for messages of its own.
+    TooLarge(usize),
 }
 
 #[derive(Debug)]
@@ -130,10 +117,7 @@ impl CompleteData {
         }
 
         if max_message_size < total_data_size {
-            return Ok(Reassembly::TooLarge(TooLarge {
-                size: total_data_size,
-                field: "DataFirstPdu::length",
-            }));
+            return Ok(Reassembly::TooLarge(total_data_size));
         }
 
         if data.len() > total_data_size {
@@ -157,10 +141,7 @@ impl CompleteData {
         let Some(total_size) = self.total_size else {
             // The message is not fragmented.
             if max_message_size < data.len() {
-                return Ok(Reassembly::TooLarge(TooLarge {
-                    size: data.len(),
-                    field: "DataPdu::data",
-                }));
+                return Ok(Reassembly::TooLarge(data.len()));
             }
             return Ok(Reassembly::Complete(data));
         };

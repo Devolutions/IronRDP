@@ -134,17 +134,26 @@ impl DynamicVirtualChannel {
         Ok(messages)
     }
 
-    fn process(&mut self, pdu: DrdynvcDataPdu) -> PduResult<Vec<DvcMessage>> {
+    /// Returns `None` for a message over the channel's limit, which the caller answers by closing the channel.
+    fn process(&mut self, pdu: DrdynvcDataPdu) -> PduResult<Option<Vec<DvcMessage>>> {
         let channel_id = pdu.channel_id();
         match self
             .complete_data
             .process_data(pdu, self.max_message_size)
             .map_err(|e| decode_err!(e))?
         {
-            Reassembly::Pending => Ok(Vec::new()),
-            Reassembly::Complete(message) => self.channel_processor.process(channel_id, &message),
-            // The channel stays open, and its next message starts afresh.
-            Reassembly::TooLarge(too_large) => Err(decode_err!(too_large.into_error())),
+            Reassembly::Pending => Ok(Some(Vec::new())),
+            Reassembly::Complete(message) => self.channel_processor.process(channel_id, &message).map(Some),
+            Reassembly::TooLarge(size) => {
+                warn!(
+                    channel_id,
+                    size,
+                    limit = self.max_message_size,
+                    channel_name = self.channel_name(),
+                    "Closing dynamic channel because its message limit was exceeded"
+                );
+                Ok(None)
+            }
         }
     }
 
@@ -225,7 +234,7 @@ impl DrdynvcClient {
     ///
     /// Without this, [`DEFAULT_MAX_MESSAGE_SIZE`] applies.
     /// Pass a larger value to accept bigger messages, including on channels whose processor the caller cannot change.
-    /// A message over the limit, declared or received, fails [`SvcProcessor::process`].
+    /// A message over the limit, declared or received, closes its channel, and the session goes on without it.
     /// It applies to channels opened after the call.
     #[must_use]
     pub fn with_max_message_size(mut self, max_message_size: usize) -> Self {
@@ -731,11 +740,20 @@ impl DrdynvcClient {
 
     fn process_data(&mut self, data: DrdynvcDataPdu) -> PduResult<Vec<SvcMessage>> {
         let channel_id = data.channel_id();
-        let messages = self
+        let processed = self
             .dynamic_channels
             .get_by_channel_id_mut(channel_id)
             .ok_or_else(|| pdu_other_err!("access to non existing DVC channel"))?
             .process(data)?;
+        let Some(messages) = processed else {
+            // An oversized message closes only its channel, as on the server. The peer still sends the rest of the
+            // message, which is then dropped as data for a channel the client closed.
+            return Ok(self
+                .client_close(channel_id)
+                .map(|(close, _)| close)
+                .into_iter()
+                .collect());
+        };
 
         encode_dvc_messages(channel_id, messages, ChannelFlags::empty()).map_err(|e| encode_err!(e))
     }

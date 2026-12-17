@@ -523,7 +523,7 @@ impl DrdynvcServer {
                 encode_dvc_messages(channel_id, msg, ChannelFlags::SHOW_PROTOCOL).map_err(|e| encode_err!(e))
             }
             // An oversized message closes only its channel.
-            Reassembly::TooLarge(too_large) => Ok(self.close_for_message_limit(channel_id, too_large.size)),
+            Reassembly::TooLarge(size) => Ok(self.close_for_message_limit(channel_id, size)),
         }
     }
 
