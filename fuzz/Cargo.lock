@@ -696,6 +696,7 @@ dependencies = [
  "ironrdp-rdpeudp",
  "ironrdp-rdpeusb",
  "ironrdp-rdpev",
+ "ironrdp-rdpewa",
  "ironrdp-rdpexps",
  "ironrdp-rdpnano",
  "ironrdp-rdpnano-tokio",
@@ -946,6 +947,17 @@ dependencies = [
 [[package]]
 name = "ironrdp-rdpev"
 version = "0.1.0"
+dependencies = [
+ "ironrdp-core",
+ "ironrdp-dvc",
+ "ironrdp-pdu",
+ "ironrdp-svc",
+ "tracing",
+]
+
+[[package]]
+name = "ironrdp-rdpewa"
+version = "0.3.0"
 dependencies = [
  "ironrdp-core",
  "ironrdp-dvc",

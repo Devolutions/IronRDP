@@ -351,3 +351,10 @@ path = "fuzz_targets/srtp.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "rdpewa_credentials"
+path = "fuzz_targets/rdpewa_credentials.rs"
+test = false
+doc = false
+bench = false

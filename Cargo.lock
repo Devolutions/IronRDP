@@ -3427,6 +3427,7 @@ dependencies = [
  "ironrdp-rdpeudp",
  "ironrdp-rdpeusb",
  "ironrdp-rdpev",
+ "ironrdp-rdpewa",
  "ironrdp-rdpexps",
  "ironrdp-rdpnano",
  "ironrdp-rdpnano-tokio",

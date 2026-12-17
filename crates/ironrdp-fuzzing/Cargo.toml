@@ -28,6 +28,7 @@ ironrdp-assistance.path = "../ironrdp-assistance"
 ironrdp-egfx = { path = "../ironrdp-egfx", features = ["arbitrary"] }
 ironrdp-svc.path = "../ironrdp-svc"
 ironrdp-rdpel.path = "../ironrdp-rdpel"
+ironrdp-rdpewa.path = "../ironrdp-rdpewa"
 ironrdp-rdpet.path = "../ironrdp-rdpet"
 ironrdp-rdpemsc.path = "../ironrdp-rdpemsc"
 ironrdp-gfxredir.path = "../ironrdp-gfxredir"

@@ -659,6 +659,10 @@ impl WebAuthnResponsePayload {
 /// Per [MS-RDPEWA 2.2.2.2], the response is a CBOR array of maps with unsigned integer keys.
 /// The authenticator logo (key 7) is not kept.
 ///
+/// Decoding requires the credential ID and the relying party and user IDs, which identify the credential. The
+/// specification gives no presence rules, so an absent version, flag or transport set decodes as 0 or `false`,
+/// the values an authenticator reports when it has nothing to say.
+///
 /// [MS-RDPEWA 2.2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpewa/13771d3f-2ee3-4292-bbfe-853021efb6c0
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CredentialMetadata {
@@ -721,11 +725,17 @@ impl CredentialMetadata {
 
     fn decode(value: &CborValue) -> DecodeResult<Self> {
         let map = value.as_map()?;
-        let optional_text = |entity: &BTreeMap<CborKey, CborValue>, key: &str| -> DecodeResult<Option<String>> {
+        let optional_text = |entity: &BTreeMap<CborKey, CborValue>, key: CborKey| -> DecodeResult<Option<String>> {
             entity
-                .get(&CborKey::text(key))
+                .get(&key)
                 .map(|value| value.as_text().map(str::to_owned))
                 .transpose()
+        };
+        let number = |key: i64| -> DecodeResult<u32> {
+            map.get(&CborKey::Int(key))
+                .map(CborValue::as_u32)
+                .transpose()
+                .map(|value| value.unwrap_or(0))
         };
         let flag = |key: i64| -> DecodeResult<bool> {
             map.get(&CborKey::Int(key))
@@ -748,34 +758,27 @@ impl CredentialMetadata {
             .ok_or_else(|| invalid_field_err!("credential", "user", "missing"))?
             .as_map()?;
 
+        let rp_id = optional_text(rp, CborKey::text("id"))?
+            .ok_or_else(|| invalid_field_err!("credential", "rp.id", "missing"))?;
+        let user_id = user
+            .get(&CborKey::text("id"))
+            .ok_or_else(|| invalid_field_err!("credential", "user.id", "missing"))?
+            .as_bytes()?
+            .to_vec();
+
         Ok(Self {
-            version: map
-                .get(&CborKey::Int(0))
-                .map(CborValue::as_u32)
-                .transpose()?
-                .unwrap_or(0),
+            version: number(0)?,
             credential_id,
-            rp_id: optional_text(rp, "id")?.unwrap_or_default(),
-            rp_name: optional_text(rp, "name")?,
-            user_id: user
-                .get(&CborKey::text("id"))
-                .map(|value| value.as_bytes().map(<[u8]>::to_vec))
-                .transpose()?
-                .unwrap_or_default(),
-            user_name: optional_text(user, "name")?,
-            user_display_name: optional_text(user, "displayName")?,
+            rp_id,
+            rp_name: optional_text(rp, CborKey::text("name"))?,
+            user_id,
+            user_name: optional_text(user, CborKey::text("name"))?,
+            user_display_name: optional_text(user, CborKey::text("displayName"))?,
             removable: flag(4)?,
             backed_up: flag(5)?,
-            authenticator_name: map
-                .get(&CborKey::Int(6))
-                .map(|value| value.as_text().map(str::to_owned))
-                .transpose()?,
+            authenticator_name: optional_text(map, CborKey::Int(6))?,
             third_party_payment: flag(8)?,
-            transports: map
-                .get(&CborKey::Int(9))
-                .map(CborValue::as_u32)
-                .transpose()?
-                .unwrap_or(0),
+            transports: number(9)?,
         })
     }
 

@@ -74,19 +74,36 @@ impl RdpewaServerRpc {
 
     /// Queries `CTAPCBOR_RPC_COMMAND_IUVPAA` on a newly opened `WebAuthN_Channel`.
     pub fn iuvpaa(transaction_id: [u8; 16], on_complete: Box<dyn FnOnce(Result<bool, u32>) + Send>) -> Self {
+        Self::simple(
+            RpcCommand::Iuvpaa,
+            None,
+            transaction_id,
+            Vec::new(),
+            PendingRpc::Iuvpaa(on_complete),
+        )
+    }
+
+    /// A request with no flags, timeout or WebAuthn parameters.
+    fn simple(
+        command: RpcCommand,
+        rp_id: Option<String>,
+        transaction_id: [u8; 16],
+        request_body: Vec<u8>,
+        pending: PendingRpc,
+    ) -> Self {
         Self {
             request: Some(RdpewaRequest {
-                command: RpcCommand::Iuvpaa,
+                command,
                 flags: 0,
-                rp_id: None,
+                rp_id,
                 timeout_ms: 0,
                 transaction_id: transaction_id.to_vec(),
                 client_data_json: None,
                 webauthn_para: None,
-                request_body: Vec::new(),
+                request_body,
                 raw: BTreeMap::new(),
             }),
-            pending: Some(PendingRpc::Iuvpaa(on_complete)),
+            pending: Some(pending),
             can_start: None,
         }
     }
@@ -125,21 +142,13 @@ impl RdpewaServerRpc {
         transaction_id: [u8; 16],
         on_complete: Box<dyn FnOnce(Result<(), u32>) + Send>,
     ) -> Self {
-        Self {
-            request: Some(RdpewaRequest {
-                command: RpcCommand::CancelCurOp,
-                flags: 0,
-                rp_id: None,
-                timeout_ms: 0,
-                transaction_id: transaction_id.to_vec(),
-                client_data_json: None,
-                webauthn_para: None,
-                request_body: cancellation_id.to_vec(),
-                raw: BTreeMap::new(),
-            }),
-            pending: Some(PendingRpc::Cancel(on_complete)),
-            can_start: None,
-        }
+        Self::simple(
+            RpcCommand::CancelCurOp,
+            None,
+            transaction_id,
+            cancellation_id.to_vec(),
+            PendingRpc::Cancel(on_complete),
+        )
     }
 
     /// Lists the client's platform credentials for `rp_id` with `CTAPCBOR_RPC_COMMAND_GET_CREDENTIALS`.
@@ -153,21 +162,13 @@ impl RdpewaServerRpc {
         transaction_id: [u8; 16],
         on_complete: Box<dyn FnOnce(Result<Vec<CredentialMetadata>, u32>) + Send>,
     ) -> Self {
-        Self {
-            request: Some(RdpewaRequest {
-                command: RpcCommand::GetCredentials,
-                flags: 0,
-                rp_id: Some(rp_id),
-                timeout_ms: 0,
-                transaction_id: transaction_id.to_vec(),
-                client_data_json: None,
-                webauthn_para: None,
-                request_body: Vec::new(),
-                raw: BTreeMap::new(),
-            }),
-            pending: Some(PendingRpc::Credentials(on_complete)),
-            can_start: None,
-        }
+        Self::simple(
+            RpcCommand::GetCredentials,
+            Some(rp_id),
+            transaction_id,
+            Vec::new(),
+            PendingRpc::Credentials(on_complete),
+        )
     }
 
     fn abort(&mut self) {
