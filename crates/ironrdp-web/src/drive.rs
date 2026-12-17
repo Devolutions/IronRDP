@@ -1923,7 +1923,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn completions_go_out_in_the_order_the_irps_arrived() {
-        use ironrdp::rdpdr::backend::RdpdrBackend;
+        use ironrdp::rdpdr::backend::RdpdrBackend as _;
 
         // oracle: mutant a cached answer sent before the earlier read, or a waiting change
         // notification holding up the completions after it.
