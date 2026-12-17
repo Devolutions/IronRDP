@@ -175,8 +175,8 @@ pub enum DisconnectDescription {
 pub struct Processor {
     static_channels: StaticChannelSet,
     user_channel_id: u16,
-    io_channel_id: u16,
-    message_channel_id: Option<u16>,
+    pub(crate) io_channel_id: u16,
+    pub(crate) message_channel_id: Option<u16>,
     share_id: u32,
     auto_detect: AutoDetectResponder,
 }

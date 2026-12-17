@@ -743,6 +743,7 @@ impl StaticChannelSet {
 
     /// Carries the connection's cipher streams to the session even when no static channels were joined.
     #[cfg(feature = "rdpsec")]
+    #[must_use]
     pub fn with_rdp_security(mut self, security: Option<SharedSecurity>) -> Self {
         self.rdp_security = security;
         self

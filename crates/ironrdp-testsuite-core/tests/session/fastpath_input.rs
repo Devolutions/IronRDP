@@ -138,7 +138,10 @@ fn changing_only_the_checksum_flag_invalidates_the_shared_stream() {
         security.decrypt_frame(Action::X224, &frame, None, None),
         Err(SecurityError::InvalidMac)
     );
-    assert_eq!(other.encrypt_frame(&[4, 3, 0], None), Err(SecurityError::InvalidState));
+    assert_eq!(
+        other.encrypt_frame(&[4, 3, 0], 1003, None),
+        Err(SecurityError::InvalidState)
+    );
 }
 
 // oracle: spec MS-RDPBCGR §2.2.8.1.2
@@ -149,7 +152,7 @@ fn extended_input_count_can_push_the_frame_past_the_short_length_limit() {
     let frames = encode_fastpath_input(&events).unwrap();
     // 125 event bytes, one count, one header byte and two length bytes.
     assert_eq!(&frames[0][..4], &[0, 0x80, 129, 19]);
-    let protected = security().encrypt_frame(&frames[0], None).unwrap();
+    let protected = security().encrypt_frame(&frames[0], 1003, None).unwrap();
     assert_eq!(&protected[..3], &[0x80, 0x80, 137]);
 }
 
@@ -190,19 +193,48 @@ fn standard_security_protects_redraw_and_shutdown() {
     }
 }
 
+// oracle: spec MS-RDPBCGR §2.2.8.1.1.1.1 and §5.3.8
+#[test]
+fn protecting_an_io_frame_twice_does_not_consume_another_packet() {
+    let stream = security();
+    let sender = stage(Some(stream.clone()));
+    let protected = sender.encode_suppress_output(None).unwrap();
+    assert_eq!(
+        stream.encrypt_frame(&protected, 1003, None),
+        Err(SecurityError::InvalidFrame)
+    );
+    let next = sender.encode_suppress_output(None).unwrap();
+    let reference = stage(Some(security()));
+    reference.encode_suppress_output(None).unwrap();
+    assert_eq!(next, reference.encode_suppress_output(None).unwrap());
+
+    // A rejected second request must not leave a usable stream advanced past the discarded first request.
+    let mut batch = stage(None).encode_suppress_output(None).unwrap();
+    batch.extend(protected);
+    assert_eq!(
+        stream.encrypt_frame(&batch, 1003, None),
+        Err(SecurityError::InvalidFrame)
+    );
+    assert!(sender.encode_suppress_output(None).is_err());
+}
+
 // oracle: spec MS-RDPBCGR §2.2.2.3 and §4.2.3
 #[test]
 fn disconnect_ultimatum_has_no_security_envelope() {
     let ultimatum = [0x03, 0, 0, 9, 0x02, 0xf0, 0x80, 0x21, 0x80];
-    let stage = stage(Some(security()));
-    assert_eq!(stage.secure_outgoing_frame(ultimatum.to_vec()).unwrap(), ultimatum);
+    assert_eq!(security().encrypt_frame(&ultimatum, 1003, None).unwrap(), ultimatum);
 }
 
 // oracle: spec MS-RDPBCGR §2.2.14.4 and §5.3.8
 #[test]
 fn each_channel_chunk_gets_one_header_and_the_message_channel_keeps_its_type() {
     let mut batch = Vec::new();
-    for (channel_id, payload) in [(1004, &[1; 8][..]), (1004, &[2; 8]), (1005, &[0, 0x20, 0, 0, 3, 4])] {
+    // An eight-byte SVC message length starts with the same bytes as SEC_ENCRYPT.
+    for (channel_id, payload) in [
+        (1004, &[8, 0, 0, 0, 1, 0, 0, 0][..]),
+        (1004, &[2; 8]),
+        (1005, &[0, 0x20, 0, 0, 3, 4]),
+    ] {
         batch.extend(
             encode_vec(&X224(SendDataRequest {
                 initiator_id: 1002,
@@ -212,7 +244,7 @@ fn each_channel_chunk_gets_one_header_and_the_message_channel_keeps_its_type() {
             .unwrap(),
         );
     }
-    let protected = security().encrypt_frame(&batch, Some(1005)).unwrap();
+    let protected = security().encrypt_frame(&batch, 1003, Some(1005)).unwrap();
     let mut src = ReadCursor::new(&protected);
     for (channel, flags, length) in [(1004, 0, 20), (1004, 0, 20), (1005, 0x20, 14)] {
         let X224(request) = decode_cursor::<X224<SendDataRequest<'_>>>(&mut src).unwrap();

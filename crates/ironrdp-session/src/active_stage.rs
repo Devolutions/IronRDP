@@ -59,7 +59,6 @@ pub struct ActiveStage {
     graphics_output_reset: Option<(u16, u16)>,
     server_error_info: Option<ErrorInfo>,
     damage_regions: Vec<InclusiveRectangle>,
-    message_channel_id: Option<u16>,
     /// Standard RDP Security cryptor shared with the connector; `None` when
     /// the session was negotiated over TLS/CredSSP (or plaintext).
     rdp_security: Option<SharedSecurity>,
@@ -126,7 +125,6 @@ impl ActiveStageBuilder {
             graphics_output_reset: None,
             server_error_info: None,
             damage_regions: Vec::new(),
-            message_channel_id,
             rdp_security,
         }
     }
@@ -268,7 +266,7 @@ impl ActiveStage {
         self.damage_regions.clear();
         let (frame, bandwidth_bytes) = match &self.rdp_security {
             Some(security) => security
-                .decrypt_frame(action, frame, self.message_channel_id, None)
+                .decrypt_frame(action, frame, self.x224_processor.message_channel_id, None)
                 .map_err(|e| SessionError::custom("decrypt RDP frame", e))?,
             None => (Cow::Borrowed(frame), frame.len()),
         };
@@ -492,12 +490,14 @@ impl ActiveStage {
         }
     }
 
-    /// Protects externally encoded client frames when Standard RDP Security is active.
-    /// Send the result in encoding order and never pass already protected stage output here.
-    pub fn secure_outgoing_frame(&self, frame: Vec<u8>) -> SessionResult<Vec<u8>> {
+    fn secure_outgoing_frame(&self, frame: Vec<u8>) -> SessionResult<Vec<u8>> {
         match &self.rdp_security {
             Some(security) => security
-                .encrypt_frame(&frame, self.message_channel_id)
+                .encrypt_frame(
+                    &frame,
+                    self.x224_processor.io_channel_id,
+                    self.x224_processor.message_channel_id,
+                )
                 .map_err(|e| SessionError::custom("encrypt RDP frame", e)),
             None => Ok(frame),
         }

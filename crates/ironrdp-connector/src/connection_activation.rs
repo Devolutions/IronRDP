@@ -206,15 +206,12 @@ impl ConnectionActivationSequence {
         if written.is_nothing() {
             return Ok(written);
         }
-        let frame = security
-            .encrypt_frame(scratch.filled(), None)
-            .map_err(|e| ConnectorError::custom("encrypt activation frame", e))?;
-        // Confirm Active completes the capability exchange; only subsequent packets use the new mode.
-        if confirming {
-            security
-                .set_salted_checksum(self.salted_checksum)
-                .map_err(|e| ConnectorError::custom("negotiate salted checksum", e))?;
+        let frame = if confirming {
+            security.encrypt_confirm_active(scratch.filled(), self.io_channel_id, self.salted_checksum)
+        } else {
+            security.encrypt_frame(scratch.filled(), self.io_channel_id, None)
         }
+        .map_err(|e| ConnectorError::custom("encrypt activation frame", e))?;
         output.write_slice(&frame);
         Written::from_size(frame.len())
     }

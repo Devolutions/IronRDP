@@ -13,9 +13,13 @@ use crate::{RdpSecurity, SecurityError, SharedSecurity};
 const MAC_SIZE: usize = 8;
 // A two-byte PER length reserves its high bit for the length discriminator.
 const MAX_PER_LENGTH: usize = 0x7fff;
+const MAX_FAST_PATH_DATA: usize = MAX_PER_LENGTH - 3 /* long header */ - MAC_SIZE;
 
 impl SharedSecurity {
+    /// Derives the client streams using [MS-RDPBCGR] section 5.3.5, "Initial Session Key Generation".
     /// Rejects unsupported combinations of server-selected encryption level and method.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
     pub fn new(
         client_random: &[u8; 32],
         server_random: &[u8; 32],
@@ -34,13 +38,33 @@ impl SharedSecurity {
         Ok(state)
     }
 
-    /// Selects the outbound checksum mode agreed in the General Capability Set.
-    pub fn set_salted_checksum(&self, negotiated: bool) -> Result<(), SecurityError> {
-        self.lock()?.secure_checksum = negotiated;
-        Ok(())
+    /// Protects Confirm Active before switching subsequent sends to the negotiated checksum mode.
+    /// See [MS-RDPBCGR] section 5.3.6.1.1, "Salted MAC Generation".
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    pub fn encrypt_confirm_active(
+        &self,
+        frame: &[u8],
+        io_channel_id: u16,
+        salted_checksum: bool,
+    ) -> Result<Vec<u8>, SecurityError> {
+        let mut src = ReadCursor::new(frame);
+        let X224(req) =
+            decode_cursor::<X224<mcs::SendDataRequest<'_>>>(&mut src).map_err(|_| SecurityError::InvalidFrame)?;
+        // The Share Control pduType combines version 1 with PDUTYPE_CONFIRMACTIVEPDU (3).
+        if !src.is_empty() || req.channel_id != io_channel_id || req.user_data.get(2..4) != Some(&[0x13, 0]) {
+            return Err(SecurityError::InvalidFrame);
+        }
+        let mut state = self.lock()?;
+        let packet = encrypt_request(&mut state, &req, io_channel_id, None)?;
+        state.secure_checksum = salted_checksum;
+        Ok(packet)
     }
 
     /// Protects a Client Info, licensing or message-channel PDU whose basic header is already encoded.
+    /// See [MS-RDPBCGR] section 2.2.8.1.1.2, "Security Headers".
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
     pub fn encrypt_with_header(&self, data: &[u8]) -> Result<Vec<u8>, SecurityError> {
         let mut src = ReadCursor::new(data);
         let header = decode_cursor::<BasicSecurityHeader>(&mut src).map_err(|_| SecurityError::InvalidFrame)?;
@@ -50,7 +74,17 @@ impl SharedSecurity {
 
     /// Protects one fast-path input frame or a batch of complete X.224 Send Data Requests in wire order.
     /// A standalone MCS Disconnect Provider Ultimatum carries no security header.
-    pub fn encrypt_frame(&self, frame: &[u8], message_channel_id: Option<u16>) -> Result<Vec<u8>, SecurityError> {
+    /// Pass only plaintext channel chunks: their length field can also look like encryption flags.
+    /// A failed batch invalidates the stream if it already consumed a packet.
+    /// See [MS-RDPBCGR] section 5.3.8, "Packet Layout in the I/O Data Stream".
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    pub fn encrypt_frame(
+        &self,
+        frame: &[u8],
+        io_channel_id: u16,
+        message_channel_id: Option<u16>,
+    ) -> Result<Vec<u8>, SecurityError> {
         let mut state = self.lock()?;
         let Some(&first) = frame.first() else {
             return Ok(Vec::new());
@@ -62,7 +96,7 @@ impl SharedSecurity {
             let header = decode_cursor::<FastPathHeader>(&mut src).map_err(|_| SecurityError::InvalidFrame)?;
             if !header.flags.is_empty()
                 || header.data_length != src.remaining().len()
-                || header.data_length + MAC_SIZE + 3 /* long header */ > MAX_PER_LENGTH
+                || MAX_FAST_PATH_DATA < header.data_length
             {
                 return Err(SecurityError::InvalidFrame);
             }
@@ -75,40 +109,23 @@ impl SharedSecurity {
             return Ok(out);
         }
 
-        let mut out = Vec::with_capacity(frame.len());
-        while !src.is_empty() {
-            let pdu = decode_cursor::<X224<mcs::McsMessage<'_>>>(&mut src).map_err(|_| SecurityError::InvalidFrame)?;
-            let req = match pdu.0 {
-                mcs::McsMessage::SendDataRequest(req) => req,
-                mcs::McsMessage::DisconnectProviderUltimatum(ultimatum) if out.is_empty() && src.is_empty() => {
-                    return encode_vec(&X224(ultimatum)).map_err(|_| SecurityError::InvalidFrame);
-                }
-                _ => return Err(SecurityError::InvalidFrame),
-            };
-            let mut body = ReadCursor::new(&req.user_data);
-            let flags = if Some(req.channel_id) == message_channel_id {
-                decode_cursor::<BasicSecurityHeader>(&mut body)
-                    .map_err(|_| SecurityError::InvalidFrame)?
-                    .flags
-            } else {
-                Flags::empty()
-            };
-            let secured = mcs::SendDataRequest {
-                initiator_id: req.initiator_id,
-                channel_id: req.channel_id,
-                user_data: Cow::Owned(encrypt_payload(&mut state, flags, body.remaining())?),
-            };
-            out.extend_from_slice(&encode_vec(&X224(secured)).map_err(|_| SecurityError::InvalidFrame)?);
+        let before = state.enc_total;
+        let batch = encrypt_batch(&mut state, src, io_channel_id, message_channel_id);
+        if batch.is_err() && state.enc_total != before {
+            // The caller cannot send a discarded prefix, and RC4 cannot roll it back.
+            state.failed = true;
         }
-        Ok(out)
+        batch
     }
 
     /// Authenticates a received frame and removes its encryption envelope before dispatch.
+    /// See [MS-RDPBCGR] section 5.3.6, "Encrypting and Decrypting the I/O Data Stream".
     /// Returns the reconstructed frame and the byte count for [3.2.5.14] Network Characteristics Detection.
     /// Count only data after the security header, or the entire frame when no header was present.
     /// Only pass the I/O channel as `license_channel_id` while expecting a licensing PDU.
     /// A MAC mismatch invalidates the connection, including all clones of this handle.
     ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
     /// [3.2.5.14]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/16ffa852-8aa7-481c-99a0-36c1a9a198f6
     pub fn decrypt_frame<'a>(
         &self,
@@ -181,8 +198,56 @@ impl SharedSecurity {
     }
 }
 
+fn encrypt_batch(
+    state: &mut RdpSecurity,
+    mut src: ReadCursor<'_>,
+    io_channel_id: u16,
+    message_channel_id: Option<u16>,
+) -> Result<Vec<u8>, SecurityError> {
+    let mut out = Vec::with_capacity(src.len());
+    while !src.is_empty() {
+        let pdu = decode_cursor::<X224<mcs::McsMessage<'_>>>(&mut src).map_err(|_| SecurityError::InvalidFrame)?;
+        let req = match pdu.0 {
+            mcs::McsMessage::SendDataRequest(req) => req,
+            mcs::McsMessage::DisconnectProviderUltimatum(ultimatum) if out.is_empty() && src.is_empty() => {
+                return encode_vec(&X224(ultimatum)).map_err(|_| SecurityError::InvalidFrame);
+            }
+            _ => return Err(SecurityError::InvalidFrame),
+        };
+        out.extend_from_slice(&encrypt_request(state, &req, io_channel_id, message_channel_id)?);
+    }
+    Ok(out)
+}
+
+fn encrypt_request(
+    state: &mut RdpSecurity,
+    req: &mcs::SendDataRequest<'_>,
+    io_channel_id: u16,
+    message_channel_id: Option<u16>,
+) -> Result<Vec<u8>, SecurityError> {
+    let mut body = ReadCursor::new(&req.user_data);
+    let flags = if Some(req.channel_id) == message_channel_id {
+        decode_cursor::<BasicSecurityHeader>(&mut body)
+            .map_err(|_| SecurityError::InvalidFrame)?
+            .flags
+    } else {
+        // On the I/O channel a nonzero Share Control pduType occupies the same bytes as our zero flagsHi.
+        // Static channels have a message length there instead, so this test would reject valid chunks.
+        if req.channel_id == io_channel_id && matches!(req.user_data.get(2..4), None | Some([0, 0])) {
+            return Err(SecurityError::InvalidFrame);
+        }
+        Flags::empty()
+    };
+    let secured = mcs::SendDataRequest {
+        initiator_id: req.initiator_id,
+        channel_id: req.channel_id,
+        user_data: Cow::Owned(encrypt_payload(state, flags, body.remaining())?),
+    };
+    encode_vec(&X224(secured)).map_err(|_| SecurityError::InvalidFrame)
+}
+
 fn encrypt_payload(state: &mut RdpSecurity, mut flags: Flags, data: &[u8]) -> Result<Vec<u8>, SecurityError> {
-    if data.len() > MAX_PER_LENGTH - BASIC_SECURITY_HEADER_SIZE - MAC_SIZE || flags.contains(Flags::ENCRYPT) {
+    if MAX_PER_LENGTH - BASIC_SECURITY_HEADER_SIZE - MAC_SIZE < data.len() || flags.contains(Flags::ENCRYPT) {
         return Err(SecurityError::InvalidFrame);
     }
     flags.insert(Flags::ENCRYPT);

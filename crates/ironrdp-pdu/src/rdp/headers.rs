@@ -880,6 +880,8 @@ bitflags! {
         const IGNORE_SEQNO = 0x0020;
         const INFO_PKT = 0x0040;
         const LICENSE_PKT = 0x0080;
+        // MS-RDPBCGR 2.2.8.1.1.2.1 assigns both directions 0x0200, not 0x0100.
+        // The server advertises CS in licensing PDUs and the client advertises SC in Security Exchange.
         const LICENSE_ENCRYPT_CS = 0x0200;
         const LICENSE_ENCRYPT_SC = 0x0200;
         const REDIRECTION_PKT = 0x0400;

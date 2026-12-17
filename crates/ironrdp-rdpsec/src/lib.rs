@@ -1,5 +1,7 @@
-//! Standard RDP Security for legacy RC4 connections (MS-RDPBCGR §5.3).
+//! Legacy RC4 connections follow [MS-RDPBCGR] section 5.3, "Standard RDP Security".
 //! Use TLS or CredSSP instead whenever possible.
+//!
+//! [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
 
 use std::sync::{Arc, Mutex};
 
@@ -187,11 +189,16 @@ impl RdpSecurity {
 }
 
 /// One connection's RC4 streams, shared across licensing, activation and the active session.
+/// Serialize encoding and sending in the same order across all clones.
+/// The lock protects cipher state, not the order in which a transport sends the resulting bytes.
 #[derive(Debug, Clone)]
 pub struct SharedSecurity(Arc<Mutex<RdpSecurity>>);
 
 /// Encrypts the client random with the little-endian RSA key in a proprietary RDP certificate.
 /// X.509 certificate chains are not supported.
+/// See [MS-RDPBCGR] section 5.3.4.1, "Encrypting Client Random".
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
 pub fn encrypt_client_random(server_cert: &[u8], client_random: &[u8; 32]) -> Result<Vec<u8>, SecurityError> {
     let mut src = ReadCursor::new(server_cert);
     let certificate = decode_cursor::<ServerCertificate>(&mut src).map_err(|_| SecurityError::InvalidCertificate)?;

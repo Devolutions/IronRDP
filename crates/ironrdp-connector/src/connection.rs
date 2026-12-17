@@ -2154,9 +2154,9 @@ impl Sequence for ClientConnector {
 
                     let security =
                         SharedSecurity::new(&client_random, &server_random, method, server_security.encryption_level)
-                            .map_err(|e| custom_err!("Security Exchange", e))?;
+                            .map_err(|e| custom_err!("security exchange", e))?;
                     let enc_rand = encrypt_client_random(&server_security.server_cert, &client_random)
-                        .map_err(|e| custom_err!("Security Exchange", e))?;
+                        .map_err(|e| custom_err!("security exchange", e))?;
 
                     // The encrypted client random includes eight zero padding bytes ([MS-RDPBCGR] 5.3.4.1).
                     let length = u32::try_from(enc_rand.len())
