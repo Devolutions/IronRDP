@@ -87,6 +87,12 @@ pub trait RdpdrBackend: AsAny + fmt::Debug + Send {
     /// Handles a decoded filesystem IRP.
     fn handle_drive_io_request(&mut self, req: ServerDriveIoRequest) -> PduResult<Vec<SvcMessage>>;
 
+    /// Orders a channel-generated filesystem rejection with pending drive completions.
+    /// Synchronous backends can return it immediately. The rejected path never reaches the backend.
+    fn queue_drive_rejection(&mut self, message: SvcMessage) -> Vec<SvcMessage> {
+        vec![message]
+    }
+
     /// Handles a filesystem Device Control request and its exact opaque input.
     ///
     /// The default preserves the existing `handle_drive_io_request` contract

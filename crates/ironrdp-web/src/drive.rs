@@ -917,6 +917,13 @@ impl WasmDriveBackend {
         Ok(self.flush())
     }
 
+    /// A locally rejected IRP must wait for earlier JavaScript replies too.
+    pub(crate) fn queue_rejection(&mut self, message: SvcMessage) -> Vec<SvcMessage> {
+        let place = self.take_place();
+        self.ready.insert(place, vec![message]);
+        self.flush()
+    }
+
     /// Takes the next place in the completion order.
     fn take_place(&mut self) -> u64 {
         let place = self.next_seq;
@@ -1916,6 +1923,8 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn completions_go_out_in_the_order_the_irps_arrived() {
+        use ironrdp::rdpdr::backend::RdpdrBackend;
+
         // oracle: mutant a cached answer sent before the earlier read, or a waiting change
         // notification holding up the completions after it.
         let (mut backend, mut rx) = backend();
@@ -1932,6 +1941,15 @@ mod tests {
         let request = next_request(&mut rx);
         // The cached answer waits for the read.
         assert_eq!(query_information(&mut backend, 3), 0);
+        // oracle: mutant a channel-generated rejection overtakes the pending read.
+        let rejection = SvcMessage::from(RdpdrPdu::DeviceCreateResponse(DeviceCreateResponse {
+            device_io_reply: DeviceIoResponse::new(io(0, 6, MajorFunction::Create), NtStatus::OBJECT_NAME_INVALID),
+            file_id: 0,
+            information: Information::empty(),
+        }));
+        let mut browser = crate::rdpdr::WasmRdpdrBackend::new(None, Vec::new(), Some(backend));
+        assert!(browser.queue_drive_rejection(rejection).is_empty());
+        let backend = browser.drive_mut().unwrap();
         // A change notification waits for a change and holds nothing up.
         backend
             .handle(ServerDriveIoRequest::ServerDriveNotifyChangeDirectoryRequest(
@@ -1949,8 +1967,11 @@ mod tests {
                 ..DriveReply::default()
             })
             .unwrap();
-        assert_eq!(out.len(), 2, "the read and then the query");
-        assert_eq!(query_information(&mut backend, 5), 1);
+        assert_eq!(
+            out.iter().map(completed).collect::<Vec<_>>(),
+            [(2, 0), (3, 0), (6, u32::from(NtStatus::OBJECT_NAME_INVALID))]
+        );
+        assert_eq!(query_information(backend, 5), 1);
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

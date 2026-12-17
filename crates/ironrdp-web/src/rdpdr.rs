@@ -123,6 +123,13 @@ impl RdpdrBackend for WasmRdpdrBackend {
         }
     }
 
+    fn queue_drive_rejection(&mut self, message: SvcMessage) -> Vec<SvcMessage> {
+        match &mut self.drive {
+            Some(drive) => drive.queue_rejection(message),
+            None => vec![message],
+        }
+    }
+
     fn handle_printer_io_request(&mut self, req: PrinterIoRequest) -> PduResult<Vec<SvcMessage>> {
         match &mut self.printer {
             Some(printer) => printer.handle_printer_io_request(req),

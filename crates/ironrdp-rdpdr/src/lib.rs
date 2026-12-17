@@ -907,7 +907,13 @@ impl Rdpdr {
                 }
                 let req = match req {
                     Ok(req) => req,
-                    Err(unsupported) => return Ok(vec![Self::unsupported_drive_io_response(unsupported)]),
+                    Err(unsupported) => {
+                        let response = Self::unsupported_drive_io_response(unsupported);
+                        return Ok(match &mut self.backend {
+                            Some(backend) => backend.queue_drive_rejection(response),
+                            None => vec![response],
+                        });
+                    }
                 };
 
                 debug!(?req);

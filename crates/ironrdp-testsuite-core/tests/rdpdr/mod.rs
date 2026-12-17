@@ -1896,11 +1896,12 @@ fn malformed_create_path_fails_only_that_request(#[case] path: &[u8]) {
     let completion = single_drive_completion(&mut channel, &request, NtStatus::OBJECT_NAME_INVALID);
     // oracle: spec MS-RDPEFS §2.2.1.5.1
     assert_eq!(completion.len(), 21);
+    // oracle: mutant a failed create returns a live file identifier.
     assert_eq!(read_u32(&completion[16..]), 0);
-    // oracle: mutant a bad path leaves the next drive request undispatchable.
 
     let mut close = encoded_drive_device_io_request(MajorFunction::Close, MinorFunction::from(0));
     close.extend_from_slice(&[0; 32]);
+    // oracle: mutant a bad path leaves the next drive request undispatchable.
     assert!(
         channel
             .process(&close)
