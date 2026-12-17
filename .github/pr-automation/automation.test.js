@@ -5584,6 +5584,43 @@ test("review prose needs a letter or number before repair or publication can suc
   assert.deepEqual(validateGeneral(valid, { metadata: fixture.general() }), { ok: true });
 });
 
+test("specialist repair feedback identifies the affected prose field and its limits", () => {
+  // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+  const metadata = validatorFixture().specialist();
+  const cases = [
+    [candidateReview("skeptical", { summary: "Invalid\u0000summary" }), /summary/, /1000 characters/],
+    [candidateReview("skeptical", { findings: [candidateFinding({ title: "t".repeat(201) })] }),
+      /title/, /200 characters/],
+    [candidateReview("skeptical", { findings: [candidateFinding({ rationale: "Invalid\u0000rationale" })] }),
+      /rationale/, /1200 characters/],
+  ];
+  for (const [candidate, field, limit] of cases) {
+    const result = validateSpecialist(candidate, { metadata });
+    assert.equal(result.ok, false);
+    assert.match(result.reason, field);
+    assert.match(result.reason, /no forbidden controls/);
+    assert.match(result.reason, limit);
+  }
+});
+
+test("general repair feedback distinguishes a dropped titled finding from a placeholder", () => {
+  // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+  const original = finalReview().findings[0];
+  const placeholder = { ...original, sources: [], title: "...", rationale: "Missing error handler" };
+  const replacement = { ...placeholder, title: "Missing error path" };
+  const unrelated = { ...original, title: "Wrong offset", rationale: "Wrong type" };
+  const initial = finalReview({ findings: [original, placeholder] });
+  const options = { metadata: validatorFixture().general(), previousCandidate: initial };
+
+  const dropped = validateGeneral(finalReview({ findings: [replacement, unrelated] }), options);
+  assert.equal(dropped.ok, false);
+  assert.match(dropped.reason, /keep every earlier finding/);
+
+  const unresolved = validateGeneral(initial, options);
+  assert.equal(unresolved.ok, false);
+  assert.match(unresolved.reason, /replace placeholder titles/);
+});
+
 test("repair can replace a placeholder title without losing a general-only finding", () => {
   // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
   const review = finalReview();

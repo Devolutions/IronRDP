@@ -367,7 +367,6 @@ function preservesPlaceholders(review, history) {
   // require separate slots alongside the findings they coexisted with in an individual attempt.
   const usable = new Map();
   for (const baseline of baselines) {
-    if ([...baseline.titles].some(([title, count]) => (current.get(title)?.count ?? 0) < count)) return false;
     for (const [rationale, count] of baseline.placeholders) {
       if (rationale) usable.set(rationale, Math.max(count, usable.get(rationale) ?? 0));
     }
@@ -383,15 +382,16 @@ function preservedFinalFindings(review, history, candidates) {
   if (withdrawn) {
     return "repair must not reject a candidate it previously accepted or refined; correct the finding instead";
   }
-  if (!preservesPlaceholders(review, history)) {
-    return "repair must replace placeholder titles and keep each finding with its usable rationale";
-  }
   const dropped = droppedFindings(review, history, {
     identify: finalIdentity, maximum: FINAL_LIMITS.maxItems,
   });
-  return dropped.length === 0
-    ? ""
-    : "repair must keep every earlier finding; restore the one it dropped and correct it instead of replacing it";
+  if (dropped.length !== 0) {
+    return "repair must keep every earlier finding; restore the one it dropped and correct it instead of replacing it";
+  }
+  if (!preservesPlaceholders(review, history)) {
+    return "repair must replace placeholder titles and keep each finding with its usable rationale";
+  }
+  return "";
 }
 
 function validateSpecialist(candidate, { metadata, previousCandidate, candidates } = {}) {

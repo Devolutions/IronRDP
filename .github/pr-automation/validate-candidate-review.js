@@ -11,6 +11,10 @@ const SEVERITIES = new Set(["critical", "high", "medium", "low"]);
 const FINDING_ID = /^[a-z][a-z0-9-]{0,63}$/;
 const PROTOCOL_ID = /^(?:MS|MC)-[A-Z0-9]+$/;
 const SECTION = /^[0-9]+(?:\.[0-9]+)*$/;
+const MAX_SUMMARY_LENGTH = 1000;
+const MAX_TITLE_LENGTH = 200;
+const MAX_RATIONALE_LENGTH = 1200;
+const PROSE_REQUIREMENTS = "must be well-formed text with a letter or number and no forbidden controls";
 const FINDING_KEYS = [
   "id", "question", "severity", "path", "start_line", "end_line", "title", "rationale",
   "confidence", "references",
@@ -40,8 +44,10 @@ function normalizeCandidateReview(raw, {
     return invalid("invalid candidate review object");
   }
 
-  const summary = normalizeReviewProse(value.summary, 1000);
-  if (!summary) return invalid("invalid candidate review summary, include a letter or number");
+  const summary = normalizeReviewProse(value.summary, MAX_SUMMARY_LENGTH);
+  if (!summary) {
+    return invalid(`invalid candidate review summary, ${PROSE_REQUIREMENTS}, within ${MAX_SUMMARY_LENGTH} characters`);
+  }
 
   const paths = new Set(changedPaths);
   const ids = new Set();
@@ -51,9 +57,12 @@ function normalizeCandidateReview(raw, {
 
     const id = normalizeText(finding.id, 64);
     const path = typeof finding.path === "string" ? finding.path : null;
-    const title = normalizeReviewProse(finding.title, 200);
-    const rationale = normalizeReviewProse(finding.rationale, 1200);
-    if (!title || !rationale) return invalid("candidate title and rationale must each include a letter or number");
+    const title = normalizeReviewProse(finding.title, MAX_TITLE_LENGTH);
+    const rationale = normalizeReviewProse(finding.rationale, MAX_RATIONALE_LENGTH);
+    if (!title) return invalid(`candidate finding title ${PROSE_REQUIREMENTS}, within ${MAX_TITLE_LENGTH} characters`);
+    if (!rationale) {
+      return invalid(`candidate finding rationale ${PROSE_REQUIREMENTS}, within ${MAX_RATIONALE_LENGTH} characters`);
+    }
     if (!id || !FINDING_ID.test(id) || ids.has(id) ||
         typeof finding.question !== "boolean" || !SEVERITIES.has(finding.severity) ||
         path === null || unicodeLength(path) > 300 || path.includes("\\") ||
