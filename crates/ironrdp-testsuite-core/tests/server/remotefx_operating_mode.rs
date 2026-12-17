@@ -13,9 +13,44 @@ const SIZE: DesktopSize = DesktopSize { width: 64, height: 64 };
 /// What one encoded frame's RemoteFX message sequence says about its mode.
 #[derive(Debug, PartialEq)]
 struct Frame {
-    /// The TS_RFX_CONTEXT flags, when the frame carries the encode headers.
+    /// The TS_RFX_CONTEXT flags, when the frame carries the complete encode headers.
     context: Option<OperatingMode>,
     frame_index: u32,
+}
+
+/// An encode header message, in the order it appears before TS_RFX_FRAME_BEGIN.
+#[derive(Debug, PartialEq)]
+enum Header {
+    Sync,
+    CodecVersions,
+    Channels,
+    Context(OperatingMode),
+}
+
+/// Checks a frame's encode headers against MS-RDPRFX §3.1.8.3.1 and returns the TS_RFX_CONTEXT flags.
+///
+/// TS_RFX_SYNC comes first, followed by TS_RFX_CHANNELS, TS_RFX_CODEC_VERSIONS and TS_RFX_CONTEXT in any order.
+fn context_of(headers: &[Header]) -> Option<OperatingMode> {
+    let (first, rest) = headers.split_first()?;
+    assert_eq!(
+        *first,
+        Header::Sync,
+        "the encode headers must start with TS_RFX_SYNC: {headers:?}"
+    );
+    assert_eq!(
+        rest.len(),
+        3,
+        "the encode headers must hold each message once: {headers:?}"
+    );
+    assert!(rest.contains(&Header::Channels), "missing TS_RFX_CHANNELS: {headers:?}");
+    assert!(
+        rest.contains(&Header::CodecVersions),
+        "missing TS_RFX_CODEC_VERSIONS: {headers:?}"
+    );
+    rest.iter().find_map(|header| match header {
+        Header::Context(flags) => Some(*flags),
+        _ => None,
+    })
 }
 
 fn bitmap(fill: u8) -> BitmapUpdate {
@@ -58,18 +93,28 @@ async fn frames(codec: RemoteFxCodec, codec_id: u8) -> Vec<Frame> {
             SurfaceCommand::FrameMarker(_) => panic!("expected a surface bits command"),
         };
         let mut cursor = ReadCursor::new(stream.extended_bitmap_data.data);
-        let mut frame = Frame {
-            context: None,
-            frame_index: u32::MAX,
-        };
+        let mut headers = Vec::new();
+        let mut frame_index = None;
         while !cursor.is_empty() {
-            match decode_cursor::<Block<'_>>(&mut cursor).unwrap() {
-                Block::CodecChannel(CodecChannel::Context(context)) => frame.context = Some(context.flags),
-                Block::CodecChannel(CodecChannel::FrameBegin(begin)) => frame.frame_index = begin.index,
-                _ => {}
-            }
+            let header = match decode_cursor::<Block<'_>>(&mut cursor).unwrap() {
+                Block::Sync(_) => Header::Sync,
+                Block::CodecVersions(_) => Header::CodecVersions,
+                Block::Channels(_) => Header::Channels,
+                Block::CodecChannel(CodecChannel::Context(context)) => Header::Context(context.flags),
+                Block::CodecChannel(CodecChannel::FrameBegin(begin)) => {
+                    assert_eq!(frame_index, None, "one TS_RFX_FRAME_BEGIN per frame");
+                    frame_index = Some(begin.index);
+                    continue;
+                }
+                _ => continue,
+            };
+            assert_eq!(frame_index, None, "{header:?} must precede TS_RFX_FRAME_BEGIN");
+            headers.push(header);
         }
-        frames.push(frame);
+        frames.push(Frame {
+            context: context_of(&headers),
+            frame_index: frame_index.expect("a TS_RFX_FRAME_BEGIN"),
+        });
     }
     frames
 }
@@ -96,7 +141,10 @@ async fn remotefx_streams_in_video_mode() {
     );
 }
 
-// oracle: spec MS-RDPRFX §2.2.2.2.4 (CODEC_MODE: image mode), §3.1.8.3.1 (in image mode the encode headers MUST always precede an encoded frame)
+// oracle: spec MS-RDPRFX §2.2.2.2.4 (CODEC_MODE: image mode), §3.1.8.3.1 (in image mode the encode headers MUST
+// always precede an encoded frame: TS_RFX_SYNC first, then TS_RFX_CHANNELS, TS_RFX_CODEC_VERSIONS and TS_RFX_CONTEXT
+// in any order)
+// mutant: a header dropped, TS_RFX_SYNC moved, or TS_RFX_CONTEXT written after TS_RFX_FRAME_BEGIN
 #[tokio::test]
 async fn image_remotefx_repeats_the_encode_headers_in_image_mode() {
     let image = || Frame {
