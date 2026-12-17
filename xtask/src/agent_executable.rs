@@ -1,6 +1,8 @@
 use anyhow::Context as _;
 
-// Read Cargo's actual executable path, including any configured target directory or target triple.
+/// Finds the Agent executable in Cargo's [“Artifact messages”], accounting for the target directory and triple.
+///
+/// [“Artifact messages”]: https://doc.rust-lang.org/cargo/reference/external-tools.html#artifact-messages
 pub(super) fn from_cargo_messages(messages: &str) -> anyhow::Result<String> {
     use tinyjson::JsonValue;
 

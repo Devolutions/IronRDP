@@ -40,10 +40,11 @@ impl Agent {
     fn new() -> Self {
         let id = uuid::Uuid::new_v4().simple();
         #[cfg(windows)]
-        let (state, endpoint) = (
-            std::env::temp_dir().join(format!("ir-{id}")),
-            format!(r"\\.\pipe\ironrdp-agent-{id}"),
-        );
+        let (state, endpoint) = {
+            let state = std::env::temp_dir().join(format!("ir-{id}"));
+            fs::create_dir(&state).expect("create test directory");
+            (state, format!(r"\\.\pipe\ironrdp-agent-{id}"))
+        };
         // Keep the daemon's bootstrap and NOW socket paths short even on systems with a long TMPDIR.
         #[cfg(unix)]
         let (state, endpoint) = {
@@ -57,8 +58,6 @@ impl Agent {
             let endpoint = state.join("ipc").display().to_string();
             (state, endpoint)
         };
-        #[cfg(windows)]
-        fs::create_dir(&state).expect("create test directory");
 
         Self { endpoint, state }
     }
@@ -183,9 +182,9 @@ fn with_background_daemon(test: impl FnOnce(&Agent) + core::panic::UnwindSafe) {
     let result = std::panic::catch_unwind(|| test(&agent));
     // Stop over IPC directly so a broken CLI cannot strand the detached child or overwrite diagnostics.
     let endpoint = transport::endpoint_from_string(agent.endpoint.clone());
-    // UNTESTED: The detached daemon must exit after closing its listener. Without a process handle,
-    // the suite cannot reap a stranded daemon. When changing shutdown, force an assertion failure
-    // and check the process list for a daemon using the test's private endpoint.
+    // UNTESTED: The detached daemon must exit after closing its listener.
+    // Without a process handle, the suite cannot reap a stranded daemon.
+    // When changing shutdown, force an assertion failure and check for a process using the private endpoint.
     let cleanup = runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(10), async {
             // Several scenarios deliberately leave no daemon to stop.
