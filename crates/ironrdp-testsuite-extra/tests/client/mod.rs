@@ -1,6 +1,7 @@
 #[cfg(windows)]
 mod addins;
 mod assistance;
+mod audio_endpoints;
 mod audio_playback;
 mod avd;
 mod avd_directstream;

@@ -25,6 +25,8 @@ Which channels carry a stream is the server's choice.
 
 It enumerates the endpoints once, when the session starts, with `IMMDeviceEnumerator::EnumAudioEndpoints` for active endpoints, and does not report endpoints that appear or disappear later.
 
+The IronRDP client registers the channels, and sets the bit, only when the setting is on and audio plays on the local computer or the microphone is redirected; with neither, it registers no device enumerator channel, where Windows App does.
+
 ## Device enumerator channel
 
 `RDPAUDIO_DEVICE_ENUMERATOR`.
