@@ -1092,7 +1092,7 @@ fn server_redirection_during_capabilities_exchange_ends_the_connection_sequence(
         connection_activation: ConnectionActivationSequence::new(config, IO_CHANNEL_ID, USER_CHANNEL_ID),
     };
 
-    let frame = encode_server_share_control(ShareControlPdu::ServerRedirect(server_redirection()));
+    let frame = encode_server_share_control(ShareControlPdu::ServerRedirect(Box::new(server_redirection())));
     let written = connector.step(&frame, None, &mut WriteBuf::new()).unwrap();
 
     assert_eq!(written, Written::Nothing);
@@ -1113,7 +1113,7 @@ fn informational_server_redirection_does_not_interrupt_activation() {
         ..server_redirection()
     };
 
-    let frame = encode_server_share_control(ShareControlPdu::ServerRedirect(informational));
+    let frame = encode_server_share_control(ShareControlPdu::ServerRedirect(Box::new(informational)));
     sequence.step(&frame, None, &mut WriteBuf::new()).unwrap();
 
     assert!(matches!(
@@ -1125,7 +1125,7 @@ fn informational_server_redirection_does_not_interrupt_activation() {
 // oracle: spec MS-RDPBCGR §3.2.5.13.1
 #[test]
 fn active_processor_surfaces_server_redirection() {
-    let frame = encode_server_share_control(ShareControlPdu::ServerRedirect(server_redirection()));
+    let frame = encode_server_share_control(ShareControlPdu::ServerRedirect(Box::new(server_redirection())));
     let mut processor = Processor::new(
         StaticChannelSet::new(),
         USER_CHANNEL_ID,
@@ -1148,10 +1148,10 @@ fn active_processor_surfaces_server_redirection() {
 #[test]
 fn active_processor_processes_the_pdu_after_an_informational_server_redirection() {
     let mut user_data = encode_vec(&ShareControlHeader {
-        share_control_pdu: ShareControlPdu::ServerRedirect(ServerRedirectionPdu {
+        share_control_pdu: ShareControlPdu::ServerRedirect(Box::new(ServerRedirectionPdu {
             flags: ServerRedirectionFlags::NO_REDIRECT,
             ..server_redirection()
-        }),
+        })),
         pdu_source: USER_CHANNEL_ID,
         share_id: SHARE_ID,
     })

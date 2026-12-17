@@ -193,10 +193,9 @@ pub mod ffi {
         use core::fmt::Write as _;
 
         if let Some(value) = value {
-            let text = value.to_native().map_err(|_| "invalid UTF-16 in redirection")?;
-            writeable
-                .write_str(text.split('\0').next().unwrap_or_default())
-                .map_err(|_| "failed to write string")?;
+            let text = ironrdp::pdu::rdp::server_redirection::redirection_text(value)
+                .map_err(|_| "invalid UTF-16 in redirection")?;
+            writeable.write_str(&text).map_err(|_| "failed to write string")?;
         }
         Ok(())
     }

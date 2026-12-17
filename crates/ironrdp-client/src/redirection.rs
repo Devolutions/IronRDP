@@ -93,6 +93,11 @@ pub(crate) fn apply_server_redirection(
     config: &mut Config,
     redirection: &ServerRedirectionPdu,
 ) -> ConnectorResult<String> {
+    fn native(value: &CbU32StringNullIncluded) -> ConnectorResult<String> {
+        ironrdp_pdu::rdp::server_redirection::redirection_text(value)
+            .map_err(|_| reason_err!("Redirect", "invalid UTF-16 in redirection"))
+    }
+
     #[cfg(windows)]
     if matches!(config.transport, Transport::NamedPipe { .. }) {
         return Err(reason_err!(
@@ -170,13 +175,6 @@ pub(crate) fn apply_server_redirection(
         .as_deref()
         .map(routing_token)
         .transpose()?;
-
-    fn native(value: &CbU32StringNullIncluded) -> ConnectorResult<String> {
-        let text = value
-            .to_native()
-            .map_err(|_| reason_err!("Redirect", "invalid UTF-16 in redirection"))?;
-        Ok(text.split('\0').next().unwrap_or_default().to_owned())
-    }
 
     let username = redirection.username.as_ref().map(native).transpose()?;
     let domain = redirection.domain.as_ref().map(native).transpose()?;

@@ -77,7 +77,7 @@ fn enhanced_security_server_redirection_with_freerdp_pdu_version_is_decoded() {
 #[test]
 fn encodes_the_annotated_enhanced_security_server_redirection_pdu() {
     let header = ShareControlHeader {
-        share_control_pdu: ShareControlPdu::ServerRedirect(annotated_redirection()),
+        share_control_pdu: ShareControlPdu::ServerRedirect(Box::new(annotated_redirection())),
         pdu_source: 1002,
         share_id: 0,
     };
@@ -304,4 +304,15 @@ fn redirection_normalizes_unterminated_username() {
         encode_vec(&pdu).unwrap(),
         b"\0\x04\x1c\0\0\0\0\0\x04\0\0\0\x04\0\0\0A\0\0\0\0\0\0\0\0\0\0\0"
     );
+}
+
+// oracle: input only the text before the first null is visible to the client
+#[test]
+fn redirection_ignores_invalid_padding_when_reading_text() {
+    use ironrdp_pdu::rdp::server_redirection::{CbU32StringNullIncluded, redirection_text};
+
+    let name = CbU32StringNullIncluded::from_wire_units(vec![0x41, 0, 0xd800]);
+    assert_eq!(redirection_text(&name).unwrap(), "A");
+    let invalid = CbU32StringNullIncluded::from_wire_units(vec![0xd800, 0, 0x41]);
+    assert!(redirection_text(&invalid).is_err());
 }

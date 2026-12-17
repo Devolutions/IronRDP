@@ -630,7 +630,7 @@ pub fn decode_server_redirection(user_data: &[u8]) -> DecodeResult<Option<Server
     }
     let header: crate::rdp::headers::ShareControlHeader = ironrdp_core::decode(user_data)?;
     match header.share_control_pdu {
-        crate::rdp::headers::ShareControlPdu::ServerRedirect(redirection) => Ok(Some(redirection)),
+        crate::rdp::headers::ShareControlPdu::ServerRedirect(redirection) => Ok(Some(*redirection)),
         _ => Ok(None),
     }
 }
@@ -654,6 +654,15 @@ fn read_bytes_field<'de>(src: &mut ReadCursor<'de>) -> DecodeResult<&'de [u8]> {
     let length = cast_length!("length", src.read_u32())?;
     ensure_size!(ctx: ServerRedirectionPdu::NAME, in: src, size: length);
     Ok(src.read_slice(length))
+}
+
+/// Converts the text before the first null, ignoring any padding after it.
+///
+/// Returns an error if that prefix contains an unpaired surrogate.
+pub fn redirection_text(value: &CbU32StringNullIncluded) -> Result<String, ironrdp_str::InvalidUtf16> {
+    let units = value.to_wire_units();
+    let end = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
+    String::from_utf16(&units[..end]).map_err(|_| ironrdp_str::InvalidUtf16)
 }
 
 fn read_unicode_field(src: &mut ReadCursor<'_>, field: &'static str) -> DecodeResult<CbU32StringNullIncluded> {
