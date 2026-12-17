@@ -212,6 +212,7 @@ impl DrdynvcServer {
     /// channel; a declared length over it does so before any fragment is kept.
     /// The DRDYNVC static channel is bounded at the limit plus [`MAX_CHANNEL_CHUNK_LENGTH`] in place of a static
     /// channel set's limit, which admits every PDU a conforming client sends.
+    /// Without this, the static channel is bounded only by a static channel set's limit, if it has one.
     #[must_use]
     pub fn with_max_message_size(mut self, max_message_size: usize) -> Self {
         self.max_message_size = Some(max_message_size);
@@ -514,7 +515,7 @@ impl DrdynvcServer {
             .unwrap_or(DEFAULT_MAX_MESSAGE_SIZE);
         match c
             .complete_data
-            .process_data(data, max_message_size)
+            .process_data(max_message_size, data)
             .map_err(|e| decode_err!(e))?
         {
             Reassembly::Pending => Ok(Vec::new()),
@@ -593,6 +594,8 @@ impl SvcProcessor for DrdynvcServer {
     /// against the specification, reach [`Self::process`] and close only its channel, as it does for a client that
     /// fragments its messages at that chunk length instead of at 1,600 bytes.
     /// Without a dynamic channel limit, a static channel set's limit applies.
+    /// [`DEFAULT_MAX_MESSAGE_SIZE`] is not fed into this bound, which replaces the set's limit, so the default cannot
+    /// loosen a tighter set limit; the default still bounds each dynamic message.
     ///
     /// [2.2.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/69377767-56a6-4ab8-996b-7758676e9261
     /// [2.2.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/15b59886-db44-47f1-8da3-47c8fcd82803

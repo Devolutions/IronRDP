@@ -139,7 +139,7 @@ impl DynamicVirtualChannel {
         let channel_id = pdu.channel_id();
         match self
             .complete_data
-            .process_data(pdu, self.max_message_size)
+            .process_data(self.max_message_size, pdu)
             .map_err(|e| decode_err!(e))?
         {
             Reassembly::Pending => Ok(Some(Vec::new())),

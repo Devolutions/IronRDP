@@ -10,12 +10,14 @@ use crate::pdu::DrdynvcDataPdu;
 /// Largest reassembled DVC message accepted when nothing sets a limit for the channel.
 ///
 /// Keeps a peer from holding memory by declaring a huge total in a `DataFirst` PDU and never completing it.
-/// 64 MiB is a local resource policy, not a protocol value: MS-RDPEDYC 2.2.3.1 lets the `Length` field of a
-/// `DataFirst` PDU be up to 32 bits wide, and the spec sets no smaller bound.
+/// 64 MiB is a local resource policy, not a protocol value: [MS-RDPEDYC 2.2.3.1] DVC Data First PDU
+/// (`DYNVC_DATA_FIRST`) lets its `Length` field be up to 32 bits wide, and the spec sets no smaller bound.
 /// Raise it for one channel with [`DvcProcessor::max_message_size`](crate::DvcProcessor::max_message_size).
 /// Raise it for every channel whose processor sets none with
 /// [`DrdynvcClient::with_max_message_size`](crate::DrdynvcClient::with_max_message_size) or
 /// [`DrdynvcServer::with_max_message_size`](crate::DrdynvcServer::with_max_message_size).
+///
+/// [MS-RDPEDYC 2.2.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/69377767-56a6-4ab8-996b-7758676e9261
 pub const DEFAULT_MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
 /// What one data PDU does to a channel's message reassembly.
@@ -59,28 +61,28 @@ impl CompleteData {
     /// [`Reassembly::TooLarge`].
     /// A refused message is never stored, and a new `DataFirst` drops any earlier partial message first.
     /// Drops any partial message when processing fails, so a rejected sequence retains nothing.
-    pub(crate) fn process_data(&mut self, pdu: DrdynvcDataPdu, max_message_size: usize) -> DecodeResult<Reassembly> {
-        let result = self.process_pdu(pdu, max_message_size);
+    pub(crate) fn process_data(&mut self, max_message_size: usize, pdu: DrdynvcDataPdu) -> DecodeResult<Reassembly> {
+        let result = self.process_pdu(max_message_size, pdu);
         if result.is_err() {
             self.clear();
         }
         result
     }
 
-    fn process_pdu(&mut self, pdu: DrdynvcDataPdu, max_message_size: usize) -> DecodeResult<Reassembly> {
+    fn process_pdu(&mut self, max_message_size: usize, pdu: DrdynvcDataPdu) -> DecodeResult<Reassembly> {
         match pdu {
             DrdynvcDataPdu::DataFirst(data_first) => {
                 let total_size = data_first.length();
-                self.process_data_first(total_size, data_first.into_data(), max_message_size)
+                self.process_data_first(max_message_size, total_size, data_first.into_data())
             }
-            DrdynvcDataPdu::Data(data) => self.process_data_block(data.into_data(), max_message_size),
+            DrdynvcDataPdu::Data(data) => self.process_data_block(max_message_size, data.into_data()),
             DrdynvcDataPdu::DataFirstCompressed(data_first) => {
                 let data = self.decompress(data_first.data())?;
-                self.process_data_first(data_first.length(), data, max_message_size)
+                self.process_data_first(max_message_size, data_first.length(), data)
             }
             DrdynvcDataPdu::DataCompressed(data) => {
                 let data = self.decompress(data.data())?;
-                self.process_data_block(data, max_message_size)
+                self.process_data_block(max_message_size, data)
             }
         }
     }
@@ -105,9 +107,9 @@ impl CompleteData {
 
     fn process_data_first(
         &mut self,
+        max_message_size: usize,
         total_size: u32,
         data: Vec<u8>,
-        max_message_size: usize,
     ) -> DecodeResult<Reassembly> {
         let total_data_size: DecodeResult<_> = cast_length!("DataFirstPdu::length", total_size);
         let total_data_size = total_data_size?;
@@ -137,7 +139,7 @@ impl CompleteData {
         Ok(Reassembly::Pending)
     }
 
-    fn process_data_block(&mut self, mut data: Vec<u8>, max_message_size: usize) -> DecodeResult<Reassembly> {
+    fn process_data_block(&mut self, max_message_size: usize, mut data: Vec<u8>) -> DecodeResult<Reassembly> {
         let Some(total_size) = self.total_size else {
             // The message is not fragmented.
             if max_message_size < data.len() {
