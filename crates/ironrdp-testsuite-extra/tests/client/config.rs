@@ -2563,12 +2563,18 @@ fn web_sign_in_redirection_writes_redirectwebsignin(#[case] enabled: bool) {
 fn smart_card_redirection_ignores_the_username() {
     use ironrdp_pdu::rdp::server_redirection::{CbU32StringNullIncluded, ServerRedirectionPdu};
 
-    let mut config = complete_builder().with_credentials(smart_card_credentials()).build().unwrap();
+    let mut config = complete_builder()
+        .with_credentials(smart_card_credentials())
+        .build()
+        .unwrap();
     let redirect = ServerRedirectionPdu {
         username: Some(CbU32StringNullIncluded::from_wire_units(vec![0xd800])),
         target_fqdn: Some("target.invalid".into()),
         ..ServerRedirectionPdu::default()
     };
     ironrdp_client::__test_apply_server_redirection(&mut config, &redirect).unwrap();
-    assert!(matches!(&config.connector().credentials, ironrdp_connector::Credentials::SmartCard { .. }));
+    assert!(matches!(
+        &config.connector().credentials,
+        ironrdp_connector::Credentials::SmartCard { .. }
+    ));
 }
