@@ -156,7 +156,8 @@ fn logon_names_preserve_unpaired_surrogates() {
     assert_eq!(encode_vec(&decode::<LogonInfoVersion2>(&v2).unwrap()).unwrap(), v2);
 }
 
-// oracle: mutant. Advancing by complete units alone shifts the next field. A partial WCHAR is skipped within its own field, preserving the following name.
+// oracle: spec MS-RDPBCGR §2.2.10.1.1.2 counts bytes in cbDomain and cbUserName.
+// oracle: mutant rejecting an incomplete trailing WCHAR instead of skipping it within the field
 #[test]
 fn odd_name_lengths_preserve_field_boundaries() {
     let info = logon_info("D", "U");
@@ -170,4 +171,18 @@ fn odd_name_lengths_preserve_field_boundaries() {
     wire.remove(VERSION_2_FIXED_SIZE + 3);
     wire.pop();
     assert_eq!(decode::<LogonInfoVersion2>(&wire).unwrap().logon_info, info);
+}
+
+// oracle: spec MS-RDPBCGR §2.2.10.1.1.1
+#[test]
+fn fixed_logon_names_ignore_bytes_past_the_declared_length() {
+    let expected = LogonInfoVersion1 {
+        logon_info: logon_info("D", "U"),
+    };
+    let mut wire = encode_vec(&expected).unwrap();
+    for offset in [VERSION_1_DOMAIN_SIZE_OFFSET, VERSION_1_USER_NAME_SIZE_OFFSET] {
+        let padding = offset + 4 /* length */ + 4 /* letter and terminator */;
+        wire[padding] = b'X';
+    }
+    assert_eq!(decode::<LogonInfoVersion1>(&wire).unwrap(), expected);
 }

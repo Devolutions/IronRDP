@@ -47,10 +47,10 @@ impl Encode for LogonInfoVersion1 {
 
         dst.write_u32(cast_length!("domainNameSize", domain_name_size, in: dst)?);
         self.logon_info.domain_name.encode_into(dst)?;
-        write_padding!(dst, DOMAIN_NAME_SIZE_V1 - domain_name_size + TERMINATOR_SIZE);
+        write_padding!(dst, DOMAIN_NAME_SIZE_V1 - domain_name_size + TERMINATOR_SIZE); // Domain terminator and padding
         dst.write_u32(cast_length!("userNameSize", user_name_size, in: dst)?);
         self.logon_info.user_name.encode_into(dst)?;
-        write_padding!(dst, USER_NAME_SIZE_V1 - user_name_size + TERMINATOR_SIZE);
+        write_padding!(dst, USER_NAME_SIZE_V1 - user_name_size + TERMINATOR_SIZE); // UserName terminator and padding
         dst.write_u32(self.logon_info.session_id);
 
         Ok(())
@@ -74,14 +74,20 @@ impl<'de> Decode<'de> for LogonInfoVersion1 {
             return Err(invalid_field_err!("domainNameSize", "invalid domain name size", in: src));
         }
 
-        let domain_name = UnframedString::decode_from_byte_len(src, DOMAIN_NAME_SIZE_V1)?;
+        let domain_name = UnframedString::decode(
+            &mut ReadCursor::new(src.read_slice(DOMAIN_NAME_SIZE_V1)),
+            domain_name_size / 2,
+        )?;
 
         let user_name_size: usize = cast_length!("userNameSize", src.read_u32(), in: src)?;
         if user_name_size > USER_NAME_SIZE_V1 {
             return Err(invalid_field_err!("userNameSize", "invalid user name size", in: src));
         }
 
-        let user_name = UnframedString::decode_from_byte_len(src, USER_NAME_SIZE_V1)?;
+        let user_name = UnframedString::decode(
+            &mut ReadCursor::new(src.read_slice(USER_NAME_SIZE_V1)),
+            user_name_size / 2,
+        )?;
 
         let session_id = src.read_u32();
 
@@ -205,8 +211,8 @@ impl LogonInfo {
     /// Returns `cbDomain` and `cbUserName`, which count UTF-16 bytes and the null terminator.
     fn encoded_name_sizes(&self) -> (usize, usize) {
         (
-            self.domain_name.wire_size() + TERMINATOR_SIZE,
-            self.user_name.wire_size() + TERMINATOR_SIZE,
+            self.domain_name.wire_size() + TERMINATOR_SIZE, // cbDomain
+            self.user_name.wire_size() + TERMINATOR_SIZE,   // cbUserName
         )
     }
 }
