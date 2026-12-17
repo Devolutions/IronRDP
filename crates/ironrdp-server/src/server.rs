@@ -1130,13 +1130,14 @@ fn graphics_pipeline_output(_display: &DisplayContext) -> ServerResult<Option<(u
 /// Image mode makes every frame self-contained: Windows App's msrdc 1.2.7430, which offers both,
 /// disconnects on the second video-mode frame, and decodes image-mode frames as mstsc does.
 ///
-/// The operational mode follows the [2.2.1.1.1.1.1] TS_RFX_ICAP of the picked entropy coder, as MS-RDPRFX 3.1.5.1
-/// requires: `CODEC_MODE` means image mode, its absence video mode. When several capabilities list that coder,
+/// The operational mode follows the [2.2.1.1.1.1.1] TS_RFX_ICAP of the picked entropy coder, as [3.1.5.1] Processing
+/// the TS_RFX_CLNT_CAPS_CONTAINER Message requires: `CODEC_MODE` means image mode, its absence video mode. When several capabilities list that coder,
 /// any one with `CODEC_MODE` makes it image mode, whatever their order: image mode is the one mode every such
 /// decoder supports. [2.2.7.2.10.1.1] defines `CODEC_GUID_IMAGE_REMOTEFX` as RemoteFX in image mode, so that codec
 /// stays in image mode.
 ///
 /// [2.2.1.1.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/02ff8a2d-ba59-430d-917e-48ee90a6bc76
+/// [3.1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/b253aeab-5120-4b05-8061-7c51e8e9750f
 /// [2.2.7.2.10.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/86507fed-a0ee-4242-b802-237534a8f65e
 #[cfg_attr(feature = "__test", visibility::make(pub))]
 fn pick_remotefx_codec(

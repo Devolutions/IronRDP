@@ -7,6 +7,7 @@ use ironrdp_pdu::surface_commands::SurfaceCommand;
 use ironrdp_server::{
     BitmapUpdate, DesktopSize, DisplayUpdate, PixelFormat, RemoteFxCodec, UpdateEncoder, UpdateEncoderCodecs,
 };
+use proptest::prelude::*;
 
 const SIZE: DesktopSize = DesktopSize { width: 64, height: 64 };
 
@@ -160,8 +161,8 @@ async fn remotefx_streams_in_video_mode() {
 }
 
 // oracle: spec MS-RDPRFX §3.1.1 (FrameIndex counts every frame of the encoding session, so a resize does not restart it)
-// oracle: contract UpdateEncoder::set_desktop_size (in video mode the next frame carries the encode headers again,
-// with the new channel size)
+// oracle: mutant (no spec sentence requires the encode headers again after a resize; the resend keeps the schedule
+// the encoder already had before RemoteFX followed the client's mode)
 // mutant: the headers not sent after a resize, sent with the old size, or the frame index restarted at 0
 #[tokio::test]
 async fn video_mode_sends_the_encode_headers_again_after_a_resize() {
@@ -192,6 +193,60 @@ async fn video_mode_sends_the_encode_headers_again_after_a_resize() {
             },
         ]
     );
+}
+
+/// One step of a video-mode stream: a frame of the given fill, or a resize.
+#[derive(Debug, Clone)]
+enum Step {
+    Frame(u8),
+    Resize(u16, u16),
+}
+
+fn steps() -> impl Strategy<Value = Vec<Step>> {
+    proptest::collection::vec(
+        prop_oneof![
+            3 => any::<u8>().prop_map(Step::Frame),
+            1 => (64u16..=256, 64u16..=256).prop_map(|(width, height)| Step::Resize(width, height)),
+        ],
+        1..16,
+    )
+}
+
+fn channel_size(size: DesktopSize) -> (i16, i16) {
+    (i16::try_from(size.width).unwrap(), i16::try_from(size.height).unwrap())
+}
+
+// oracle: spec MS-RDPRFX §3.1.8.3.1 (video mode sends the encode headers at the start of the stream), §3.1.1 (FrameIndex
+// starts at 0 and grows by 1 per frame over the encoding session)
+// oracle: mutant (the encode headers again on the first frame after any number of resizes, with the latest size, as in
+// video_mode_sends_the_encode_headers_again_after_a_resize)
+// mutant: the headers on a frame with no resize before it, missing after a resize, sent with an earlier size, or the
+// frame index restarted
+#[test]
+fn video_mode_sends_the_encode_headers_only_at_the_start_and_after_a_resize() {
+    let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    proptest!(ProptestConfig::with_cases(64), |(steps in steps())| {
+        let mut encoder = encoder(RemoteFxCodec::RemoteFx, 3, OperatingMode::empty());
+        let mut size = SIZE;
+        let mut headers_due = true;
+        let mut frame_index = 0;
+        for step in steps {
+            match step {
+                Step::Resize(width, height) => {
+                    size = DesktopSize { width, height };
+                    encoder.set_desktop_size(size);
+                    headers_due = true;
+                }
+                Step::Frame(fill) => {
+                    let frame = runtime.block_on(next_frame(&mut encoder, fill));
+                    let headers = headers_due.then(|| (OperatingMode::empty(), channel_size(size)));
+                    prop_assert_eq!(frame, Frame { headers, frame_index });
+                    headers_due = false;
+                    frame_index += 1;
+                }
+            }
+        }
+    });
 }
 
 // oracle: spec MS-RDPRFX §2.2.2.2.4 (CODEC_MODE: image mode), §3.1.8.3.1 (in image mode the encode headers MUST

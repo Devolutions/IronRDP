@@ -340,7 +340,9 @@ impl UpdateEncoder {
     /// Sets the desktop size of the next updates.
     ///
     /// In RemoteFX video mode, the next frame carries the encode headers again with the new channel size, which
-    /// MS-RDPRFX 2.2.2.2.4 TS_RFX_CONTEXT allows anywhere in a video-mode stream.
+    /// [2.2.2.2.4] TS_RFX_CONTEXT allows anywhere in a video-mode stream.
+    ///
+    /// [2.2.2.2.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/bde1ce78-5d9e-44c1-8a15-5843fa12270a
     ///
     /// # Panics
     ///
@@ -1030,13 +1032,13 @@ impl BitmapUpdateHandler for RemoteFxHandler {
         if self.buffer.len() < min_len {
             self.buffer.resize(min_len, 0);
         }
-        // [3.1.8.3.1]: image mode precedes every frame with the encode headers; video mode sends them
-        // at the start of the stream, here also after a resize changes the channel's size, as
-        // [2.2.2.2.4] lets them appear elsewhere in the stream. The frame index keeps counting: the
-        // FrameIndex of MS-RDPRFX 3.1.1 counts frames over the encoding session.
+        // Per [3.1.8.3.1], image mode precedes every frame with the encode headers, and video mode sends them
+        // at the start of the stream; here video mode also sends them after a resize changes the channel's
+        // size, as [2.2.2.2.4] lets them appear elsewhere in the stream. The frame index keeps counting,
+        // since the FrameIndex of MS-RDPRFX 3.1.1 counts frames over the encoding session.
         //
         // [3.1.8.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/028ed301-385c-4b17-84ec-0a158a22c1b2
-        // [2.2.2.2.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/bde1ce78-5d9e-44c1-8a12-4d93a3b0f0b5
+        // [2.2.2.2.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/bde1ce78-5d9e-44c1-8a15-5843fa12270a
         let desktop_size = (self.headers_due || self.remotefx.is_image_mode()).then_some(self.desktop_size);
         self.headers_due = false;
         let len = loop {

@@ -20,7 +20,7 @@ pub(crate) struct RfxEncoder {
     quant: Quant,
     /// [2.2.2.2.4] TS_RFX_CONTEXT `flags`: the operational mode the client's capabilities chose.
     ///
-    /// [2.2.2.2.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/bde1ce78-5d9e-44c1-8a12-4d93a3b0f0b5
+    /// [2.2.2.2.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/bde1ce78-5d9e-44c1-8a15-5843fa12270a
     mode: OperatingMode,
     /// [3.2.1.1] FrameIndex: in video mode, the index of the next frame since the start of the stream.
     ///
@@ -43,8 +43,10 @@ impl RfxEncoder {
     }
 
     /// Whether every frame needs its encode headers: [3.1.8.3.1] has image mode send them before every frame and
-    /// video mode only at the start of the stream.
+    /// video mode at the start of the stream. The server's video mode also sends them again on the first frame after
+    /// a resize, with the new channel size (see [`UpdateEncoder::set_desktop_size`]).
     ///
+    /// [`UpdateEncoder::set_desktop_size`]: super::UpdateEncoder::set_desktop_size
     /// [3.1.8.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/028ed301-385c-4b17-84ec-0a158a22c1b2
     pub(crate) fn is_image_mode(&self) -> bool {
         self.mode.contains(OperatingMode::IMAGE_MODE)

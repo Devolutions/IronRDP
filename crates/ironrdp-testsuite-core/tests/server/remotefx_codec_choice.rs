@@ -90,8 +90,8 @@ fn remotefx_codec(id: u8, icaps: &[(RfxICapFlags, EntropyBits)], image: bool) ->
 const IMAGE_MODE: RfxICapFlags = RfxICapFlags::CODEC_MODE;
 const VIDEO_MODE: RfxICapFlags = RfxICapFlags::empty();
 
-// oracle: contract pick_remotefx_codec (ImageRemoteFX outranks RemoteFX whenever the server enables both, a server
-// choice: either codec suits msrdc when both are in image mode)
+// oracle: mutant (no outside source ranks the two codecs once both are in image mode; ImageRemoteFX keeps winning so
+// that the choice never depends on RemoteFX's capabilities)
 // mutant: a RemoteFX capability with CODEC_MODE outranks ImageRemoteFX
 #[test]
 fn image_remotefx_wins_over_remotefx_in_image_mode() {
@@ -142,8 +142,8 @@ fn remotefx_mode_follows_the_picked_capability(#[case] preferred: EntropyBits, #
     );
 }
 
-// oracle: contract pick_remotefx_codec (any capability of the picked entropy coder with CODEC_MODE makes it image mode,
-// whatever the order); spec MS-RDPRFX §2.2.1.1.1.1.1 (CODEC_MODE: the decoder supports image mode only)
+// oracle: spec MS-RDPRFX §2.2.1.1.1.1.1 (CODEC_MODE: the decoder supports image mode only, so a coder listed with it
+// in any capability gets image mode)
 // mutant: the mode taken from the first or last capability of the entropy coder
 #[rstest::rstest]
 #[case::image_mode_first(IMAGE_MODE, VIDEO_MODE)]
