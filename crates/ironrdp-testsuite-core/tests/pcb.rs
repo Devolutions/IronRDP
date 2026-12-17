@@ -229,7 +229,7 @@ proptest::proptest! {
         wire.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
         wire.extend_from_slice(&[0, 0]);
         let pcb = ironrdp_core::decode::<PreconnectionBlob>(&wire).unwrap();
-        proptest::prop_assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), &wire[..]);
+        proptest::prop_assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), wire.as_slice());
         if units.last().is_some_and(|unit| *unit != 0) {
             let mut bare = wire[..wire.len()-2].to_vec();
             bare[..4].copy_from_slice(&(18 + 2 * u32::from(count-1)).to_le_bytes());
