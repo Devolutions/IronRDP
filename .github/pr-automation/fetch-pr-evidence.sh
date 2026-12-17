@@ -8,8 +8,8 @@
 # This is shared by every stage because the instruction-file removal below is a security boundary that duplicated scripts would eventually drift from.
 set -euo pipefail
 
-if [ "$#" -ne 2 ]; then
-  echo "usage: fetch-pr-evidence.sh <head-sha> <base-sha>" >&2
+if [ "$#" -ne 2 ] && { [ "$#" -ne 3 ] || [ "$3" != "--local" ]; }; then
+  echo "usage: fetch-pr-evidence.sh <head-sha> <base-sha> [--local]" >&2
   exit 1
 fi
 
@@ -20,11 +20,18 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 export GIT_CONFIG_NOSYSTEM=1
 export GIT_CONFIG_GLOBAL=/dev/null
 
-git init pr-head
-git -C pr-head config --local core.hooksPath /dev/null
-git -C pr-head remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
-git -C pr-head fetch --no-tags origin "+$head_sha:refs/remotes/origin/pull-request-head"
-git -C pr-head fetch --no-tags origin "+$base_sha:refs/remotes/origin/pull-request-base"
+if [ "$#" -eq 3 ]; then
+  # A historical replay already has the verified objects in a fresh repository.
+  git -C pr-head config --local core.hooksPath /dev/null
+  git -C pr-head update-ref refs/remotes/origin/pull-request-head "$head_sha"
+  git -C pr-head update-ref refs/remotes/origin/pull-request-base "$base_sha"
+else
+  git init pr-head
+  git -C pr-head config --local core.hooksPath /dev/null
+  git -C pr-head remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+  git -C pr-head fetch --no-tags origin "+$head_sha:refs/remotes/origin/pull-request-head"
+  git -C pr-head fetch --no-tags origin "+$base_sha:refs/remotes/origin/pull-request-base"
+fi
 git -C pr-head checkout --detach origin/pull-request-head
 
 # Apply the trusted evidence policy instead of contributor-controlled diff attributes.
