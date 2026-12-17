@@ -106,7 +106,7 @@ const merge = {
 };
 const failure = {
   id: "clipboard-x11", revision: merge.revision, catalogVersion: 1, platform: "Linux",
-  configuration: "default", outcome: "failure", run: "401", attempt: 1,
+  configuration: "default", outcome: "failure", run: "401", attempt: 1, completedAt: "2031-01-01T00:00:00Z",
 };
 
 // oracle: reference two identical exports and one distinct rerun of a five-minute recommendation
@@ -128,6 +128,7 @@ test("first decisions count once, even though reruns also incur inference cost",
 test("unrelated failures, invalid predictions and conflicting reruns stay unknown", async () => {
   const { record } = await simulate([]);
   for (const change of [
+    { completedAt: undefined }, { completedAt: record.timestamp }, { completedAt: merge.mergedAt },
     { revision: "f".repeat(40) }, { platform: "Windows" }, { configuration: "other" }, { catalogVersion: 2 },
   ]) {
     const report = analyze([record], [merge], [{ ...failure, ...change }], "Linux", "default");
@@ -176,7 +177,7 @@ test("a late prediction cannot explain an earlier merge", async () => {
 // oracle: mutant counting a Windows-only recommendation on Linux
 test("a subsequent result for this head takes precedence over a merge proxy", async () => {
   const { record } = await simulate([{ ...selected, id: "clipboard-windows" }]);
-  const head = { ...failure, revision: record.head, completedAt: "2031-01-01T00:00:00Z" };
+  const head = { ...failure, revision: record.head };
   const report = analyze([record], [merge], [head, { ...failure, outcome: "pass" }], "Linux", "default");
   assert.equal(report.missed, 1);
   assert.equal(report.estimatedMinutes, 0);

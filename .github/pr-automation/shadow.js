@@ -27,6 +27,7 @@ async function readJson(response, limit) {
 }
 
 async function evidence(record, title, env, request) {
+  // GitHub paginates commits. The first page includes up to 300 files across the comparison.
   const url = `https://api.github.com/repos/${record.repository}/compare/${record.base}...${record.head}?per_page=1`;
   const comparison = await readJson(await request(url, {
     headers: { Authorization: `Bearer ${env.GITHUB_TOKEN}` },

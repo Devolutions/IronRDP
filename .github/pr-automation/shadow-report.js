@@ -3,6 +3,8 @@
 const fs = require("node:fs");
 const path = require("node:path");
 
+const CORPUS_ID = "external-corpus-correctness";
+
 function outcomeOf(results, corpus) {
   const outcomes = new Set(results.map(result => {
     if (!["pass", "failure", "infrastructure", "skipped", "flaky", "acquisition-failure"].includes(result.outcome)) {
@@ -49,9 +51,10 @@ function analyze(records, merges, results, platform, configuration) {
     const { pr, head, run, attempt, recommendations } = record;
     const finished = Date.parse(record.timestamp) + record.durationMs;
     const merge = merges.find(m => m.pr === pr && m.head === head);
-    const timely = !merge || finished < Date.parse(merge.mergedAt);
+    const mergedAt = merge && Date.parse(merge.mergedAt);
+    const timely = !merge || finished < mergedAt;
     const checks = record.eligible.filter(c => c.platform === platform || c.platform === "Windows or Unix client"
-      || c.id === "external-corpus-correctness");
+      || c.id === CORPUS_ID);
     if (timely && recommendations && checks.length) {
       decisions++;
       const picks = recommendations.filter(p => checks.some(c => c.id === p.id));
@@ -59,12 +62,13 @@ function analyze(records, merges, results, platform, configuration) {
       for (const pick of picks) estimatedMinutes += pick.minutes;
     }
     for (const { id } of checks) {
-      const corpus = id === "external-corpus-correctness";
-      const comparable = results.filter(r => r.id === id && r.platform === platform &&
+      const corpus = id === CORPUS_ID;
+      const comparable = results.filter(r => Date.parse(r.completedAt) > finished &&
+        r.id === id && r.platform === platform &&
         r.configuration === configuration && r.catalogVersion === record.catalogVersion &&
         (!corpus || r.corpusVersion === record.corpusVersion));
-      const direct = comparable.filter(r => r.revision === head && Date.parse(r.completedAt) > finished);
-      const proxy = merge ? comparable.filter(r => r.revision === merge.revision) : [];
+      const direct = comparable.filter(r => r.revision === head);
+      const proxy = merge ? comparable.filter(r => r.revision === merge.revision && Date.parse(r.completedAt) > mergedAt) : [];
       const matches = direct.length ? direct : proxy;
       const source = direct.length ? "head" : proxy.length ? "merge" : null;
       const selected = timely ? recommendations?.some(pick => pick.id === id) ?? null : null;

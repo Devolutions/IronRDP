@@ -115,7 +115,8 @@ It scores the first captured attempt per PR head, excluding decisions completed 
 `estimatedMinutes` sums those recommendations.
 The Agent checks apply across platforms and corpus validation remains unprovisioned.
 
-For each check the report prefers exact head results completed after prediction, otherwise using only the exact merge revision linked to that final head.
+Only results with a completion timestamp after prediction qualify.
+The report prefers results for the exact head, falling back to results for its exact merge revision only when they also completed after the merge.
 Inspect `source` to separate direct evidence from merge proxies.
 Later scheduled revisions cannot establish attribution.
 `matched` and `missed` estimate how often the selector would have included or omitted a failing check.
