@@ -727,6 +727,7 @@ dependencies = [
  "bitflags",
  "bitvec",
  "byteorder",
+ "ironrdp-bulk",
  "ironrdp-core",
  "ironrdp-pdu",
  "num-derive",

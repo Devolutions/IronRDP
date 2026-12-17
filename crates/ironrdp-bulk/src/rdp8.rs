@@ -428,7 +428,7 @@ impl Rdp8Decompressor {
     fn advance(&mut self, count: usize) {
         debug_assert!(count <= self.history.len());
         self.position += count;
-        if self.position >= self.history.len() {
+        if self.history.len() <= self.position {
             self.position -= self.history.len();
         }
     }
@@ -495,7 +495,7 @@ impl<'a> BitReader<'a> {
 
     fn read(&mut self, count: usize) -> Result<u32, Rdp8Error> {
         debug_assert!(count <= 24);
-        if count > self.remaining() {
+        if self.remaining() < count {
             return Err(Rdp8Error::IncompleteBitStream {
                 needed: count,
                 remaining: self.remaining(),
@@ -514,7 +514,7 @@ impl<'a> BitReader<'a> {
         let ones = usize::try_from(self.window().leading_ones())
             .expect("at most 32 bits")
             .min(self.remaining());
-        if ones > 14 {
+        if 14 < ones {
             return Err(Rdp8Error::ReservedMatchPrefix(ones));
         }
         if ones == self.remaining() {

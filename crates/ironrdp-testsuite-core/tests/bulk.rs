@@ -1,8 +1,7 @@
-//! The RDP 8.0 decompressor in `ironrdp-bulk` serves the dynamic virtual channels. These
-//! tests hold it to the same results as the graphics pipeline's ZGFX implementation.
+//! RDP 8 framing and profile limits around the shared graphics and bulk payload decoder.
 
-use ironrdp_bulk::rdp8::Rdp8Decompressor;
-use ironrdp_graphics::zgfx::{CompressionMode, Compressor, compress_and_wrap_egfx};
+use ironrdp_bulk::rdp8::{Rdp8Decompressor, Rdp8Error};
+use ironrdp_graphics::zgfx::{CompressionMode, Compressor, Decompressor, ZgfxError, compress_and_wrap_egfx};
 
 macro_rules! zgfx_asset {
     ($name:literal) => {
@@ -58,4 +57,60 @@ fn rdp8_decodes_ironrdp_compressor_output() {
             .unwrap_or_else(|e| panic!("message #{i} should decompress: {e}"));
         assert_eq!(&output, message, "message #{i}");
     }
+}
+
+// oracle: mutant reading the zero terminator from unused bits past the declared end.
+#[test]
+fn match_prefix_requires_a_terminator_inside_the_segment() {
+    for ones in 0usize..=14 {
+        // A distance-one match starts with 10001 00001, followed by the unary length.
+        let bits = 10 + ones;
+        let bytes = bits.div_ceil(8);
+        let padding = bytes * 8 - bits;
+        for fill in [0u8, 0xff] {
+            let mut input = vec![0xe0, 0x24, 0x88, 0x7f, 0xff];
+            input.truncate(2 + bytes);
+            let mask = (1u8 << padding) - 1;
+            input[1 + bytes] = (input[1 + bytes] & !mask) | (fill & mask);
+            input.push(u8::try_from(padding).unwrap());
+            assert_eq!(
+                Rdp8Decompressor::new().decompress(&input, &mut Vec::new()),
+                Err(Rdp8Error::IncompleteBitStream {
+                    needed: ones + 1,
+                    remaining: ones
+                })
+            );
+        }
+    }
+}
+
+// oracle: mutant accepting a reserved 15-one length prefix through graphics framing.
+#[test]
+fn graphics_rejects_reserved_match_lengths() {
+    let input = [0xe0, 0x24, 0x88, 0x7f, 0xff, 0x80, 6];
+    assert!(matches!(
+        Decompressor::new().decompress(&input, &mut Vec::new()),
+        Err(ZgfxError::LengthTokenSizeTooLarge(15))
+    ));
+}
+
+// oracle: mutant recording rejected raw bytes in the history or counting the header against the limit.
+#[test]
+fn graphics_checks_the_raw_limit_before_updating_history() {
+    const LIMIT: usize = 64 * 1024 * 1024;
+    let mut decoder = Decompressor::new();
+    let mut input = vec![0xab; LIMIT + 2];
+    input[..2].copy_from_slice(&[0xe0, 0x04]);
+    let mut output = Vec::new();
+    assert_eq!(decoder.decompress(&input, &mut output).unwrap(), LIMIT);
+    output.clear();
+    input.push(0xcd);
+    assert!(matches!(
+        decoder.decompress(&input, &mut output),
+        Err(ZgfxError::SegmentDecompressedSizeExceedsLimit { decompressed, limit: LIMIT }) if decompressed == LIMIT + 1
+    ));
+    assert!(output.is_empty());
+    // Copy three bytes at distance one from the last accepted segment.
+    decoder.decompress(&[0xe0, 0x24, 0x88, 0x40, 5], &mut output).unwrap();
+    assert_eq!(output, [0xab; 3]);
 }
