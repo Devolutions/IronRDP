@@ -13,14 +13,14 @@ use pdu::gcc::ChannelName;
 use tracing::{debug, trace, warn};
 
 use crate::alloc::borrow::ToOwned as _;
-use crate::complete_data::CompleteData;
+use crate::complete_data::{CompleteData, Reassembly};
 use crate::pdu::{
     CapabilitiesResponsePdu, CapsVersion, ClosePdu, CreateResponsePdu, CreationStatus, DrdynvcClientPdu,
     DrdynvcDataPdu, DrdynvcServerPdu, SoftSyncResponsePdu, SoftSyncTunnelType,
 };
 use crate::{
-    DvcMessage, DvcMessageBatch, DvcProcessor, DynamicChannelId, DynamicChannelMut, DynamicChannelName,
-    DynamicChannelRef, encode_dvc_messages,
+    DEFAULT_MAX_MESSAGE_SIZE, DvcMessage, DvcMessageBatch, DvcProcessor, DynamicChannelId, DynamicChannelMut,
+    DynamicChannelName, DynamicChannelRef, encode_dvc_messages,
 };
 
 pub trait DvcClientProcessor: DvcProcessor {}
@@ -93,6 +93,8 @@ impl DvcChannelListener for OnceListener {
 struct DynamicVirtualChannel {
     channel_processor: Box<dyn DvcClientProcessor + Send>,
     complete_data: CompleteData,
+    /// The channel's message limit, resolved when the channel is created.
+    max_message_size: usize,
     /// The channel ID assigned by the server.
     ///
     /// `Some` only after [`DynamicVirtualChannel::start`] has succeeded.
@@ -110,10 +112,14 @@ impl Drop for DynamicVirtualChannel {
 impl DynamicVirtualChannel {
     /// `max_message_size` applies only when the processor sets no limit of its own.
     fn from_boxed(processor: Box<dyn DvcClientProcessor + Send>, max_message_size: Option<usize>) -> Self {
-        let max_message_size = processor.max_message_size().or(max_message_size);
+        let max_message_size = processor
+            .max_message_size()
+            .or(max_message_size)
+            .unwrap_or(DEFAULT_MAX_MESSAGE_SIZE);
         Self {
             channel_processor: processor,
-            complete_data: CompleteData::new(max_message_size),
+            complete_data: CompleteData::new(),
+            max_message_size,
             channel_id: None,
         }
     }
@@ -130,11 +136,15 @@ impl DynamicVirtualChannel {
 
     fn process(&mut self, pdu: DrdynvcDataPdu) -> PduResult<Vec<DvcMessage>> {
         let channel_id = pdu.channel_id();
-        let complete_data = self.complete_data.process_data(pdu).map_err(|e| decode_err!(e))?;
-        if let Some(complete_data) = complete_data {
-            self.channel_processor.process(channel_id, &complete_data)
-        } else {
-            Ok(Vec::new())
+        match self
+            .complete_data
+            .process_data(pdu, self.max_message_size)
+            .map_err(|e| decode_err!(e))?
+        {
+            Reassembly::Pending => Ok(Vec::new()),
+            Reassembly::Complete(message) => self.channel_processor.process(channel_id, &message),
+            // The channel stays open, and its next message starts afresh.
+            Reassembly::TooLarge(too_large) => Err(decode_err!(too_large.into_error())),
         }
     }
 
@@ -213,7 +223,7 @@ impl DrdynvcClient {
 
     /// Bounds the messages of each dynamic channel whose processor sets no limit of its own.
     ///
-    /// Without this, [`DEFAULT_MAX_MESSAGE_SIZE`](crate::DEFAULT_MAX_MESSAGE_SIZE) applies.
+    /// Without this, [`DEFAULT_MAX_MESSAGE_SIZE`] applies.
     /// Pass a larger value to accept bigger messages, including on channels whose processor the caller cannot change.
     /// A message over the limit, declared or received, fails [`SvcProcessor::process`].
     /// It applies to channels opened after the call.
@@ -894,7 +904,7 @@ struct DynamicChannelSet {
     active_channels: BTreeMap<DynamicChannelId, DynamicVirtualChannel>,
     type_id_to_channel_id: BTreeMap<TypeId, DynamicChannelId>,
     /// Message limit for channels whose processor sets none.
-    /// `None` leaves them at [`DEFAULT_MAX_MESSAGE_SIZE`](crate::DEFAULT_MAX_MESSAGE_SIZE).
+    /// `None` leaves them at [`DEFAULT_MAX_MESSAGE_SIZE`].
     max_message_size: Option<usize>,
 }
 
@@ -1039,7 +1049,7 @@ impl DynamicChannelSet {
             if let Some(id) = dvc.channel_id.take() {
                 dvc.channel_processor.close(id);
             }
-            dvc.complete_data = CompleteData::new(dvc.channel_processor.max_message_size().or(self.max_message_size));
+            dvc.complete_data = CompleteData::new();
             entry.closed = Some(dvc);
         }
         true

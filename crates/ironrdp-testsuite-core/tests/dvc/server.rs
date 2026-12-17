@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use ironrdp_core::{encode_vec, impl_as_any};
 use ironrdp_dvc::ironrdp_pdu::PduResult;
 use ironrdp_dvc::ironrdp_pdu::rdp::vc::ChannelControlFlags;
-use ironrdp_dvc::{DrdynvcServer, DvcMessage, DvcProcessor, DvcServerProcessor};
+use ironrdp_dvc::{DEFAULT_MAX_MESSAGE_SIZE, DrdynvcServer, DvcMessage, DvcProcessor, DvcServerProcessor};
 use ironrdp_svc::{MAX_CHANNEL_CHUNK_LENGTH, StaticChannelSet, SvcProcessor as _};
 use rstest::rstest;
 
@@ -299,6 +299,28 @@ fn data_sent_before_the_create_response_is_delivered_once_the_channel_opens() {
     process_client_pdu(&mut server, data_pdu(channel_id, b"third"));
 
     assert_eq!(*log.lock().unwrap(), ["start", "first", "second", "third"]);
+}
+
+// oracle: mutant replaying data kept before the Create Response past the message limit, or leaving the channel open.
+#[test]
+fn data_kept_before_the_create_response_is_bounded_like_any_other() {
+    let (mut server, channel_id, log) = requested_logged_server();
+    let over_the_limit = u32::try_from(DEFAULT_MAX_MESSAGE_SIZE + 1).unwrap();
+    process_client_pdu(
+        &mut server,
+        DrdynvcClientPdu::Data(DrdynvcDataPdu::DataFirst(DataFirstPdu::new(
+            channel_id,
+            over_the_limit,
+            vec![1],
+        ))),
+    );
+    process_client_pdu(
+        &mut server,
+        DrdynvcClientPdu::Create(CreateResponsePdu::new(channel_id, CreationStatus::OK)),
+    );
+
+    assert!(!server.is_channel_opened(channel_id));
+    assert_eq!(*log.lock().unwrap(), ["start"]);
 }
 
 // oracle: mutant delivering early data to a channel the client then declined, or failing on it.

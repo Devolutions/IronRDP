@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 use core::cmp;
 
 use ironrdp_bulk::rdp8::Rdp8Decompressor;
-use ironrdp_core::{DecodeResult, cast_length, invalid_field_err, other_err};
+use ironrdp_core::{DecodeError, DecodeResult, cast_length, invalid_field_err, other_err};
 use tracing::error;
 
 use crate::pdu::DrdynvcDataPdu;
@@ -18,9 +18,34 @@ use crate::pdu::DrdynvcDataPdu;
 /// [`DrdynvcServer::with_max_message_size`](crate::DrdynvcServer::with_max_message_size).
 pub const DEFAULT_MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
+/// What one data PDU does to a channel's message reassembly.
+#[derive(Debug)]
+pub(crate) enum Reassembly {
+    /// The message needs more fragments.
+    Pending,
+    /// A whole message.
+    Complete(Vec<u8>),
+    /// The message is over the channel's limit, and nothing of it is kept.
+    TooLarge(TooLarge),
+}
+
+/// A message refused for its size, declared in a `DataFirst` PDU or received unfragmented.
+#[derive(Debug)]
+pub(crate) struct TooLarge {
+    /// The size the message declared or arrived with.
+    pub(crate) size: usize,
+    field: &'static str,
+}
+
+impl TooLarge {
+    /// The error reported by an endpoint that keeps the channel open after refusing the message.
+    pub(crate) fn into_error(self) -> DecodeError {
+        invalid_field_err!(self.field, "DVC message exceeds configured maximum size")
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct CompleteData {
-    max_message_size: usize,
     total_size: Option<usize>,
     data: Vec<u8>,
     /// MS-RDPEDYC 3.1.5.2.5: each channel has its own decompression context, created when
@@ -32,9 +57,8 @@ pub(crate) struct CompleteData {
 }
 
 impl CompleteData {
-    pub(crate) fn new(max_message_size: Option<usize>) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            max_message_size: max_message_size.unwrap_or(DEFAULT_MAX_MESSAGE_SIZE),
             total_size: None,
             data: Vec::new(),
             decompressor: None,
@@ -42,29 +66,34 @@ impl CompleteData {
         }
     }
 
+    /// Adds one data PDU to the channel's message, which is never reassembled past `max_message_size`.
+    ///
+    /// A message over the limit, declared or received, is refused here for every caller, so each one must handle
+    /// [`Reassembly::TooLarge`].
+    /// A refused message is never stored, and a new `DataFirst` drops any earlier partial message first.
     /// Drops any partial message when processing fails, so a rejected sequence retains nothing.
-    pub(crate) fn process_data(&mut self, pdu: DrdynvcDataPdu) -> DecodeResult<Option<Vec<u8>>> {
-        let result = self.process_pdu(pdu);
+    pub(crate) fn process_data(&mut self, pdu: DrdynvcDataPdu, max_message_size: usize) -> DecodeResult<Reassembly> {
+        let result = self.process_pdu(pdu, max_message_size);
         if result.is_err() {
             self.clear();
         }
         result
     }
 
-    fn process_pdu(&mut self, pdu: DrdynvcDataPdu) -> DecodeResult<Option<Vec<u8>>> {
+    fn process_pdu(&mut self, pdu: DrdynvcDataPdu, max_message_size: usize) -> DecodeResult<Reassembly> {
         match pdu {
             DrdynvcDataPdu::DataFirst(data_first) => {
                 let total_size = data_first.length();
-                self.process_data_first(total_size, data_first.into_data())
+                self.process_data_first(total_size, data_first.into_data(), max_message_size)
             }
-            DrdynvcDataPdu::Data(data) => self.process_data_block(data.into_data()),
+            DrdynvcDataPdu::Data(data) => self.process_data_block(data.into_data(), max_message_size),
             DrdynvcDataPdu::DataFirstCompressed(data_first) => {
                 let data = self.decompress(data_first.data())?;
-                self.process_data_first(data_first.length(), data)
+                self.process_data_first(data_first.length(), data, max_message_size)
             }
             DrdynvcDataPdu::DataCompressed(data) => {
                 let data = self.decompress(data.data())?;
-                self.process_data_block(data)
+                self.process_data_block(data, max_message_size)
             }
         }
     }
@@ -87,7 +116,12 @@ impl CompleteData {
         Ok(data)
     }
 
-    fn process_data_first(&mut self, total_size: u32, data: Vec<u8>) -> DecodeResult<Option<Vec<u8>>> {
+    fn process_data_first(
+        &mut self,
+        total_size: u32,
+        data: Vec<u8>,
+        max_message_size: usize,
+    ) -> DecodeResult<Reassembly> {
         let total_data_size: DecodeResult<_> = cast_length!("DataFirstPdu::length", total_size);
         let total_data_size = total_data_size?;
         if self.total_size.is_some() {
@@ -95,11 +129,11 @@ impl CompleteData {
             self.clear();
         }
 
-        if self.max_message_size < total_data_size {
-            return Err(invalid_field_err!(
-                "DataFirstPdu::length",
-                "DVC message exceeds configured maximum size"
-            ));
+        if max_message_size < total_data_size {
+            return Ok(Reassembly::TooLarge(TooLarge {
+                size: total_data_size,
+                field: "DataFirstPdu::length",
+            }));
         }
 
         if data.len() > total_data_size {
@@ -110,24 +144,25 @@ impl CompleteData {
         }
 
         if total_data_size == data.len() {
-            return Ok(Some(data));
+            return Ok(Reassembly::Complete(data));
         }
 
+        // INVARIANT: `total_size`, and so the reassembled message, is at most the limit checked above.
         self.total_size = Some(total_data_size);
         self.data = data;
-        Ok(None)
+        Ok(Reassembly::Pending)
     }
 
-    fn process_data_block(&mut self, mut data: Vec<u8>) -> DecodeResult<Option<Vec<u8>>> {
+    fn process_data_block(&mut self, mut data: Vec<u8>, max_message_size: usize) -> DecodeResult<Reassembly> {
         let Some(total_size) = self.total_size else {
-            // message is not fragmented
-            if self.max_message_size < data.len() {
-                return Err(invalid_field_err!(
-                    "DataPdu::data",
-                    "DVC message exceeds configured maximum size"
-                ));
+            // The message is not fragmented.
+            if max_message_size < data.len() {
+                return Ok(Reassembly::TooLarge(TooLarge {
+                    size: data.len(),
+                    field: "DataPdu::data",
+                }));
             }
-            return Ok(Some(data));
+            return Ok(Reassembly::Complete(data));
         };
 
         // The message is fragmented and needs to be reassembled.
@@ -137,13 +172,13 @@ impl CompleteData {
                     cmp::Ordering::Less => {
                         // this is one of the fragmented messages, just append it
                         self.data.append(&mut data);
-                        Ok(None)
+                        Ok(Reassembly::Pending)
                     }
                     cmp::Ordering::Equal => {
                         // this is the last fragmented message, need to return the whole reassembled message
                         self.data.append(&mut data);
                         self.total_size = None;
-                        Ok(Some(core::mem::take(&mut self.data)))
+                        Ok(Reassembly::Complete(core::mem::take(&mut self.data)))
                     }
                     cmp::Ordering::Greater => {
                         error!("Actual DVC message size is greater than expected total DVC message size");

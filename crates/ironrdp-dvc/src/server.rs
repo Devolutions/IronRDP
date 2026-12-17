@@ -13,13 +13,12 @@ use pdu::PduResult;
 use pdu::gcc::ChannelName;
 use tracing::{debug, trace};
 
+use crate::complete_data::{CompleteData, Reassembly};
 use crate::pdu::{
     CapabilitiesRequestPdu, CapsVersion, ClosePdu, CreateRequestPdu, CreationStatus, DrdynvcClientPdu,
     DrdynvcServerPdu, SoftSyncChannelList, SoftSyncRequestPdu, SoftSyncTunnelType,
 };
-use crate::{
-    CompleteData, DEFAULT_MAX_MESSAGE_SIZE, DvcProcessor, DynamicChannelMut, DynamicChannelRef, encode_dvc_messages,
-};
+use crate::{DEFAULT_MAX_MESSAGE_SIZE, DvcProcessor, DynamicChannelMut, DynamicChannelRef, encode_dvc_messages};
 
 pub trait DvcServerProcessor: DvcProcessor {
     /// Invoked when the client declines a server-initiated `Create Request` PDU.
@@ -150,9 +149,7 @@ impl DynamicChannel {
         Self {
             state,
             processor,
-            // `DrdynvcServer::process_data` enforces the limit, with its default, so oversized data closes only this channel.
-            // A declared total over it never reaches `CompleteData`, so the reassembly buffer stays bounded by it.
-            complete_data: CompleteData::new(Some(usize::MAX)),
+            complete_data: CompleteData::new(),
             early_data: Vec::new(),
             early_data_size: 0,
             channel_id,
@@ -515,26 +512,19 @@ impl DrdynvcServer {
             .max_message_size()
             .or(server_max_message_size)
             .unwrap_or(DEFAULT_MAX_MESSAGE_SIZE);
-        let declared_length = match &data {
-            crate::pdu::DrdynvcDataPdu::DataFirst(first) => Some(first.length()),
-            crate::pdu::DrdynvcDataPdu::DataFirstCompressed(first) => Some(first.length()),
-            crate::pdu::DrdynvcDataPdu::Data(_) | crate::pdu::DrdynvcDataPdu::DataCompressed(_) => None,
-        };
-        if let Some(length) = declared_length {
-            let size = usize::try_from(length).unwrap_or(usize::MAX);
-            if max_message_size < size {
-                return Ok(self.close_for_message_limit(channel_id, size));
+        match c
+            .complete_data
+            .process_data(data, max_message_size)
+            .map_err(|e| decode_err!(e))?
+        {
+            Reassembly::Pending => Ok(Vec::new()),
+            Reassembly::Complete(message) => {
+                let msg = c.processor.process(channel_id, &message)?;
+                encode_dvc_messages(channel_id, msg, ChannelFlags::SHOW_PROTOCOL).map_err(|e| encode_err!(e))
             }
+            // An oversized message closes only its channel.
+            Reassembly::TooLarge(too_large) => Ok(self.close_for_message_limit(channel_id, too_large.size)),
         }
-        let mut resp = Vec::new();
-        if let Some(complete) = c.complete_data.process_data(data).map_err(|e| decode_err!(e))? {
-            if max_message_size < complete.len() {
-                return Ok(self.close_for_message_limit(channel_id, complete.len()));
-            }
-            let msg = c.processor.process(channel_id, &complete)?;
-            resp.extend(encode_dvc_messages(channel_id, msg, ChannelFlags::SHOW_PROTOCOL).map_err(|e| encode_err!(e))?);
-        }
-        Ok(resp)
     }
 
     fn process_soft_sync_response(&mut self, response: crate::pdu::SoftSyncResponsePdu) -> PduResult<()> {
