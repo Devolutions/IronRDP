@@ -465,16 +465,16 @@ fn names_are_not_cut_inside_a_surrogate_pair() {
     // oracle: spec MS-RDPBCGR §2.2.1.3.2 (clientName keeps 15 UTF-16 units, imeFileName 31)
     // oracle: spec RFC 2781 §2.2 (a high surrogate must be followed by a low one)
     let mut data = CLIENT_CORE_DATA_WITHOUT_OPTIONAL_FIELDS.clone();
-    data.client_name = format!("{}\u{1F600}", "A".repeat(14));
-    data.ime_file_name = format!("{}\u{1F600}", "B".repeat(30));
+    data.client_name = format!("{}\u{1F600}", "A".repeat(14)).into();
+    data.ime_file_name = format!("{}\u{1F600}", "B".repeat(30)).into();
 
     let buffer = encode_vec(&data).unwrap();
     assert_eq!(last_name_unit(&buffer, CLIENT_NAME_OFFSET, CLIENT_NAME_UNITS), 0);
     assert_eq!(last_name_unit(&buffer, IME_FILE_NAME_OFFSET, IME_FILE_NAME_UNITS), 0);
     let decoded: ClientCoreData = decode(buffer.as_slice()).unwrap();
 
-    assert_eq!("A".repeat(14), decoded.client_name);
-    assert_eq!("B".repeat(30), decoded.ime_file_name);
+    assert_eq!("A".repeat(14), decoded.client_name.to_native().unwrap());
+    assert_eq!("B".repeat(30), decoded.ime_file_name.to_native().unwrap());
 }
 
 // oracle: reference str::encode_utf16 models the cut at 15 and 31 units (MS-RDPBCGR §2.2.1.3.2)
@@ -483,16 +483,16 @@ proptest! {
     #[test]
     fn names_keep_their_longest_well_formed_prefix((client_name, ime_file_name) in (names(), names())) {
         let mut data = CLIENT_CORE_DATA_WITHOUT_OPTIONAL_FIELDS.clone();
-        data.client_name = client_name.clone();
-        data.ime_file_name = ime_file_name.clone();
+        data.client_name = client_name.clone().into();
+        data.ime_file_name = ime_file_name.clone().into();
 
         let buffer = encode_vec(&data).unwrap();
         prop_assert!(!(0xD800..=0xDBFF).contains(&last_name_unit(&buffer, CLIENT_NAME_OFFSET, CLIENT_NAME_UNITS)));
         prop_assert!(!(0xD800..=0xDBFF).contains(&last_name_unit(&buffer, IME_FILE_NAME_OFFSET, IME_FILE_NAME_UNITS)));
         let decoded: ClientCoreData = decode(buffer.as_slice()).unwrap();
 
-        prop_assert_eq!(decoded.client_name, kept(&client_name, CLIENT_NAME_UNITS));
-        prop_assert_eq!(decoded.ime_file_name, kept(&ime_file_name, IME_FILE_NAME_UNITS));
+        prop_assert_eq!(decoded.client_name.to_native().unwrap(), kept(&client_name, CLIENT_NAME_UNITS));
+        prop_assert_eq!(decoded.ime_file_name.to_native().unwrap(), kept(&ime_file_name, IME_FILE_NAME_UNITS));
     }
 }
 
@@ -1347,4 +1347,40 @@ fn conference_create_request_rejects_gcc_blocks_exceeding_u16_connect_pdu_length
         panic!("expected InvalidField error when connectPDU length exceeds u16::MAX");
     };
     assert!(matches!(err.kind(), DecodeErrorKind::InvalidField { .. }));
+}
+
+// oracle: property wire round-trip
+#[test]
+fn gcc_names_preserve_unpaired_surrogates() {
+    let mut wire = encode_vec(&*CLIENT_CORE_DATA_WITHOUT_OPTIONAL_FIELDS).unwrap();
+    for offset in [CLIENT_NAME_OFFSET, IME_FILE_NAME_OFFSET] {
+        wire[offset..offset + 6].copy_from_slice(b"A\0\0\xd8B\0");
+    }
+    let decoded: ClientCoreData = decode(&wire).unwrap();
+    assert!(decoded.client_name.to_native().is_err());
+    assert!(decoded.ime_file_name.to_native().is_err());
+    assert_eq!(encode_vec(&decoded).unwrap(), wire);
+}
+
+// oracle: input accept the entire field even when the peer omits the terminator
+// oracle: spec MS-RDPBCGR §2.2.1.3.2 requires a terminator on output
+#[test]
+fn gcc_names_accept_full_width_and_restore_the_terminator() {
+    for (offset, units) in [
+        (CLIENT_NAME_OFFSET, CLIENT_NAME_UNITS),
+        (IME_FILE_NAME_OFFSET, IME_FILE_NAME_UNITS),
+    ] {
+        let mut wire = encode_vec(&*CLIENT_CORE_DATA_WITHOUT_OPTIONAL_FIELDS).unwrap();
+        let end = offset + (units + 1) * 2;
+        wire[offset..end].fill(0x41);
+        let decoded: ClientCoreData = decode(&wire).unwrap();
+        let name = if offset == CLIENT_NAME_OFFSET {
+            &decoded.client_name
+        } else {
+            &decoded.ime_file_name
+        };
+        assert_eq!(name.to_native().unwrap(), "\u{4141}".repeat(units + 1));
+        wire[end - 2..end].fill(0);
+        assert_eq!(encode_vec(&decoded).unwrap(), wire);
+    }
 }

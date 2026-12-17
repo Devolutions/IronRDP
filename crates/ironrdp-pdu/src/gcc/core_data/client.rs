@@ -3,6 +3,7 @@ use ironrdp_core::{
     Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, ensure_fixed_part_size, ensure_size,
     invalid_field_err, write_padding,
 };
+use ironrdp_str::unframed::UnframedString;
 use num_derive::FromPrimitive;
 use num_traits::FromPrimitive as _;
 use tap::Pipe as _;
@@ -54,11 +55,11 @@ pub struct ClientCoreData {
     pub sec_access_sequence: SecureAccessSequence,
     pub keyboard_layout: u32,
     pub client_build: u32,
-    pub client_name: String,
+    pub client_name: UnframedString,
     pub keyboard_type: KeyboardType,
     pub keyboard_subtype: u32,
     pub keyboard_functional_keys_count: u32,
-    pub ime_file_name: String,
+    pub ime_file_name: UnframedString,
     pub optional_data: ClientCoreOptionalData,
 }
 
@@ -101,9 +102,6 @@ impl Encode for ClientCoreData {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(in: dst, size: self.size());
 
-        let client_name_dst = utf16_field(&self.client_name, CLIENT_NAME_SIZE - 2);
-        let ime_file_name_dst = utf16_field(&self.ime_file_name, IME_FILE_NAME_SIZE - 2);
-
         dst.write_u32(self.version.0);
         dst.write_u16(self.desktop_width);
         dst.write_u16(self.desktop_height);
@@ -111,13 +109,11 @@ impl Encode for ClientCoreData {
         dst.write_u16(self.sec_access_sequence.as_u16());
         dst.write_u32(self.keyboard_layout);
         dst.write_u32(self.client_build);
-        dst.write_slice(client_name_dst.as_ref());
-        dst.write_u16(0); // client name UTF-16 null terminator
+        write_fixed_name(dst, &self.client_name, CLIENT_NAME_SIZE);
         dst.write_u32(self.keyboard_type.0);
         dst.write_u32(self.keyboard_subtype);
         dst.write_u32(self.keyboard_functional_keys_count);
-        dst.write_slice(ime_file_name_dst.as_ref());
-        dst.write_u16(0); // ime file name UTF-16 null terminator
+        write_fixed_name(dst, &self.ime_file_name, IME_FILE_NAME_SIZE);
 
         self.optional_data.encode(dst)
     }
@@ -131,18 +127,19 @@ impl Encode for ClientCoreData {
     }
 }
 
-/// Encodes `value` as UTF-16, cut or padded to `len` bytes.
-///
-/// INVARIANT: the last UTF-16 unit is never an unpaired high surrogate.
-fn utf16_field(value: &str, len: usize) -> Vec<u8> {
-    let mut dst = utils::to_utf16_bytes(value);
-    dst.resize(len, 0);
-    if let Some(unit) = dst.chunks_exact_mut(2).next_back() {
-        if matches!(unit, [_, 0xD8..=0xDB]) {
-            unit.fill(0);
-        }
+/// Accept full-width names from peers, but reserve a terminator on output.
+/// Keep lone surrogates intact and only back up when the cut would split a pair.
+pub(crate) fn write_fixed_name(dst: &mut WriteCursor<'_>, name: &UnframedString, byte_width: usize) {
+    let units = name.to_wire_units();
+    let capacity = byte_width / 2;
+    let mut end = units.len().min(capacity - 1);
+    if matches!(units.get(end), Some(0xDC00..=0xDFFF)) && matches!(units[..end].last(), Some(0xD800..=0xDBFF)) {
+        end -= 1;
     }
-    dst
+    for &unit in &units[..end] {
+        dst.write_u16(unit);
+    }
+    write_padding!(dst, byte_width - end * 2);
 }
 
 impl<'de> Decode<'de> for ClientCoreData {
@@ -163,19 +160,13 @@ impl<'de> Decode<'de> for ClientCoreData {
         let keyboard_layout = src.read_u32();
         let client_build = src.read_u32();
 
-        let client_name_buffer = src.read_slice(CLIENT_NAME_SIZE);
-        let client_name = utils::from_utf16_bytes(client_name_buffer)
-            .trim_end_matches('\u{0}')
-            .into();
+        let client_name = UnframedString::decode_from_byte_len(src, CLIENT_NAME_SIZE)?;
 
         let keyboard_type = src.read_u32().pipe(KeyboardType);
         let keyboard_subtype = src.read_u32();
         let keyboard_functional_keys_count = src.read_u32();
 
-        let ime_file_name_buffer = src.read_slice(IME_FILE_NAME_SIZE);
-        let ime_file_name = utils::from_utf16_bytes(ime_file_name_buffer)
-            .trim_end_matches('\u{0}')
-            .into();
+        let ime_file_name = UnframedString::decode_from_byte_len(src, IME_FILE_NAME_SIZE)?;
 
         let optional_data = ClientCoreOptionalData::decode(src)?;
 
