@@ -2,7 +2,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { digest, read, save, stage } = require("./benchmark-ledger");
+const { attempts, digest, read, save, stage } = require("./benchmark-ledger");
 const { recordRouteBlock } = require("./benchmark-action");
 const { loadProfiles, loadPublicCatalog, profilePairs, qualifiedProvider } = require("./benchmark-profiles");
 const { probe } = require("./benchmark-probe");
@@ -33,14 +33,18 @@ async function preflight(directory, apiKey, Client) {
     if (digest(read(file)) !== digest(plan)) throw Error("Preflight changed, use a new experiment");
   } else save(file, plan);
   const blocked = new Set();
+  for (const row of attempts(directory)) {
+    if (row.phase === "preflight") recordRouteBlock(row, blocked);
+  }
   const results = [];
   // Keep calls for a model sequential so later probes observe confirmed route blocks.
   await Promise.all([...new Set(plan.pairs.map((pair) => pair.model))].map(async (model) => {
+    const allowed = () => !blocked.has(model) && !blocked.has("*");
     for (const pair of plan.pairs.filter((entry) => entry.model === model)) {
-      if (blocked.has(model) || blocked.has("*")) break;
+      if (!allowed()) break;
       const input = { phase: "preflight", caseId: "tools", profileId: model, stage: pair.reasoning_effort,
         ...pair, hash: digest(plan) };
-      const entry = await stage({ directory, ...input }, async () => {
+      const entry = await stage({ directory, allowed, ...input }, async () => {
         const workspace = fs.mkdtempSync(path.join(directory, "probe-"));
         return probe({ workspace, apiKey, Client }, pair, plan.providers[model]);
       });

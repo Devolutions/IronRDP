@@ -396,3 +396,37 @@ test("preflight stops subsequent probes only for confirmed shared quota exhausti
     });
   }
 });
+
+// oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
+test("resuming preflight leaves new and retryable probes untouched after confirmed shared quota exhaustion", async (t) => {
+  const { directory } = experiment(t);
+  const { digest, save } = require("./benchmark-ledger");
+  const { planProbes, preflight } = require("./benchmark-preflight");
+  const plan = planProbes();
+  save(path.join(directory, "preflight.json"), plan);
+  const quota = plan.pairs[0];
+  const retry = plan.pairs.find((pair) => pair.model !== quota.model);
+  const input = (pair) => ({
+    directory, phase: "preflight", caseId: "tools", profileId: pair.model,
+    stage: pair.reasoning_effort, ...pair, hash: digest(plan),
+  });
+
+  const priorTime = Date.now() - 60_000;
+  const clock = t.mock.method(Date, "now", () => priorTime);
+  const interrupted = Error("interrupted before retry");
+  await assert.rejects(stage({ ...input(retry), pause: async () => { throw interrupted; } }, () => ({
+    ok: false, retryable: "true", diagnostics: { failureCategory: "provider-rate-limit" },
+  })), interrupted);
+  await stage(input(quota), () => ({ ok: false, retryable: "false", diagnostics: {
+    failureCategory: "provider-quota", providerAttempts: [{ status: 429 }],
+  } }));
+  clock.mock.restore();
+
+  t.mock.method(console, "log", () => {});
+  const fetch = t.mock.method(globalThis, "fetch",
+    async () => rejectedProviderResponse(403, { code: "moderation" }));
+  const previous = attempts(directory);
+  await assert.rejects(preflight(directory, "offline"), /Not all model settings passed preflight/);
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.deepEqual(attempts(directory), previous);
+});
