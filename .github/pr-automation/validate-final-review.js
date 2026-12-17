@@ -2,7 +2,7 @@
 
 const {
   MAXIMUM_GITHUB_INTEGER, REPO_PATH, SHA, exactKeys, invalid, isBoundedArray, linesAreInRange,
-  linesAreValidated, normalizeText, parseJson,
+  linesAreValidated, normalizeReviewProse, normalizeText, parseJson,
   unicodeLength,
 } = require("./validation");
 const {
@@ -41,8 +41,7 @@ const MAXIMUM_GUIDANCE_BYTES = 16 * 1024;
 
 const count = (value, noun) => `${value} ${noun}${value === 1 ? "" : "s"}`;
 
-// `normalizeText` checks character limits and forbidden controls; callers also reject empty results.
-const NORMALIZED_TEXT_RULE = "non-blank and free of forbidden control characters";
+const NORMALIZED_TEXT_RULE = "text with a letter or number and no forbidden controls";
 
 function referenceKey(reference) {
   return `${reference.reviewer}\0${reference.finding_id}`;
@@ -189,7 +188,7 @@ function aggregateCandidates(specialistAggregate, expectedSha) {
     }
     if (review.status !== "valid" ||
         !exactKeys(review, ["reviewer", "status", "summary", "findings"]) ||
-        !normalizeText(review.summary, 1000) ||
+        !normalizeReviewProse(review.summary, 1000) ||
         !isBoundedArray(review.findings, SPECIALIST_FINDING_LIMITS[review.reviewer])) return null;
     for (const [index, candidate] of review.findings.entries()) {
       if (!exactKeys(candidate, candidateKeys) ||
@@ -265,7 +264,7 @@ function diagnoseDispositions(entries, candidates) {
       if (seenCandidates.has(key)) duplicated.push(index);
       seenCandidates.add(key);
     }
-    const rationale = normalizeText(entry.rationale, MAXIMUM_DISPOSITION_RATIONALE_LENGTH);
+    const rationale = normalizeReviewProse(entry.rationale, MAXIMUM_DISPOSITION_RATIONALE_LENGTH);
     if (!rationale) {
       unusableRationale.push(index);
     } else if (known && !byCandidate.has(key)) {
@@ -288,7 +287,7 @@ function diagnoseDispositions(entries, candidates) {
     [duplicated, "repeating a candidate an earlier entry already covered", "duplicate"],
     [unusableRationale,
       `with a rationale that must be ${NORMALIZED_TEXT_RULE}, within ${MAXIMUM_DISPOSITION_RATIONALE_LENGTH} characters`,
-      `with a blank, forbidden-control, or over ${MAXIMUM_DISPOSITION_RATIONALE_LENGTH} character rationale`],
+      `with an invalid rationale or more than ${MAXIMUM_DISPOSITION_RATIONALE_LENGTH} characters`],
     [malformed, "not well formed for a known reviewer", "malformed"],
   ]) {
     if (indexes.length === 0) continue;
@@ -352,8 +351,8 @@ function normalizeFinding(finding, changedPaths, changedLines, dispositions, ref
     return rejected("start_line and end_line must both be null or integers with end_line at or after start_line");
   }
 
-  const title = normalizeText(finding.title, MAXIMUM_TITLE_LENGTH);
-  const rationale = normalizeText(finding.rationale, MAXIMUM_RATIONALE_LENGTH);
+  const title = normalizeReviewProse(finding.title, MAXIMUM_TITLE_LENGTH);
+  const rationale = normalizeReviewProse(finding.rationale, MAXIMUM_RATIONALE_LENGTH);
   if (!title || !rationale) {
     return rejected(`title and rationale must be ${NORMALIZED_TEXT_RULE}; character limits: title ${MAXIMUM_TITLE_LENGTH}, rationale ${MAXIMUM_RATIONALE_LENGTH}`);
   }
@@ -414,9 +413,9 @@ function validateFinalReview(raw, {
       !isBoundedArray(value.findings, MAXIMUM_FINDINGS)) {
     return invalid("invalid final review object");
   }
-  const summary = normalizeText(value.summary, MAXIMUM_SUMMARY_LENGTH);
+  const summary = normalizeReviewProse(value.summary, MAXIMUM_SUMMARY_LENGTH);
   if (!summary) {
-    return invalid(`invalid final review summary: summary must be ${NORMALIZED_TEXT_RULE}, within ${MAXIMUM_SUMMARY_LENGTH} characters`);
+    return invalid(`invalid final review summary: summary must be ${NORMALIZED_TEXT_RULE}, within ${MAXIMUM_SUMMARY_LENGTH} characters. Replace placeholders in every title and rationale too`);
   }
 
   const dispositions = diagnoseDispositions(value.candidate_dispositions, candidates);
@@ -482,7 +481,7 @@ function validateNormalizedFinalReview(value, expectedShaOrContext) {
     "head_sha", "summary", "findings",
   ]) || value.head_sha !== expectedSha || !SHA.test(value.head_sha) ||
       !isBoundedArray(value.findings, MAXIMUM_FINDINGS)) return invalid("invalid validated final review");
-  const summary = normalizeText(value.summary, MAXIMUM_SUMMARY_LENGTH);
+  const summary = normalizeReviewProse(value.summary, MAXIMUM_SUMMARY_LENGTH);
   if (!summary || summary !== value.summary) return invalid("invalid validated final review summary");
   const paths = Array.isArray(changedPaths) ? new Set(changedPaths) : null;
   const candidates = specialistAggregate === undefined
@@ -513,8 +512,8 @@ function validateNormalizedFinalReview(value, expectedShaOrContext) {
           finding.path, finding.start_line, finding.end_line, changedLines)))) {
       return invalid("invalid validated final review finding lines");
     }
-    const title = normalizeText(finding.title, MAXIMUM_TITLE_LENGTH);
-    const rationale = normalizeText(finding.rationale, MAXIMUM_RATIONALE_LENGTH);
+    const title = normalizeReviewProse(finding.title, MAXIMUM_TITLE_LENGTH);
+    const rationale = normalizeReviewProse(finding.rationale, MAXIMUM_RATIONALE_LENGTH);
     if (!title || title !== finding.title || !rationale || rationale !== finding.rationale) {
       return invalid("invalid validated final review finding text");
     }

@@ -2,7 +2,7 @@
 
 const {
   MAXIMUM_GITHUB_INTEGER, REPO_PATH, SHA, exactKeys, invalid, linesAreInRange, linesAreValidated,
-  normalizeText, parseJson,
+  normalizeReviewProse, normalizeText, parseJson,
   unicodeLength,
 } = require("./validation");
 const { REVIEWER_ORDER: REVIEWERS, SPECIALIST_FINDING_LIMITS } = require("./routing");
@@ -40,8 +40,8 @@ function normalizeCandidateReview(raw, {
     return invalid("invalid candidate review object");
   }
 
-  const summary = normalizeText(value.summary, 1000);
-  if (!summary) return invalid("invalid candidate review summary");
+  const summary = normalizeReviewProse(value.summary, 1000);
+  if (!summary) return invalid("invalid candidate review summary, include a letter or number");
 
   const paths = new Set(changedPaths);
   const ids = new Set();
@@ -51,12 +51,13 @@ function normalizeCandidateReview(raw, {
 
     const id = normalizeText(finding.id, 64);
     const path = typeof finding.path === "string" ? finding.path : null;
-    const title = normalizeText(finding.title, 200);
-    const rationale = normalizeText(finding.rationale, 1200);
+    const title = normalizeReviewProse(finding.title, 200);
+    const rationale = normalizeReviewProse(finding.rationale, 1200);
+    if (!title || !rationale) return invalid("candidate title and rationale must each include a letter or number");
     if (!id || !FINDING_ID.test(id) || ids.has(id) ||
         typeof finding.question !== "boolean" || !SEVERITIES.has(finding.severity) ||
         path === null || unicodeLength(path) > 300 || path.includes("\\") ||
-        !REPO_PATH.test(path) || !paths.has(path) || !title || !rationale ||
+        !REPO_PATH.test(path) || !paths.has(path) ||
         !Number.isFinite(finding.confidence) || finding.confidence < 0 || finding.confidence > 1 ||
         !Array.isArray(finding.references) || finding.references.length > 5 ||
         (value.reviewer !== "protocol" && finding.references.length !== 0)) {

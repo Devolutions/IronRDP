@@ -35,6 +35,11 @@ function normalizeText(value, maximumLength) {
   return normalized;
 }
 
+function normalizeReviewProse(value, maximumLength) {
+  const text = normalizeText(value, maximumLength);
+  return text && /[\p{L}\p{N}]/u.test(text) ? text : null;
+}
+
 function hasForbiddenTextControl(value) {
   return typeof value === "string" && FORBIDDEN_TEXT_CONTROL.test(value);
 }
@@ -65,5 +70,5 @@ function linesAreValidated(path, start, end, changedLines) {
 module.exports = {
   MAXIMUM_GITHUB_INTEGER, REPO_PATH, SHA,
   exactKeys, invalid, isBoundedArray, isPlainObject, linesAreInRange, linesAreValidated,
-  hasForbiddenTextControl, normalizeText, parseJson, unicodeLength,
+  hasForbiddenTextControl, normalizeReviewProse, normalizeText, parseJson, unicodeLength,
 };

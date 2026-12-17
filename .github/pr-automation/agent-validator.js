@@ -18,7 +18,7 @@
 const fs = require("node:fs");
 
 const { REVIEWER_ORDER, SPECIALIST_FINDING_LIMITS } = require("./routing");
-const { MAXIMUM_GITHUB_INTEGER, linesAreInRange, normalizeText } = require("./validation");
+const { MAXIMUM_GITHUB_INTEGER, linesAreInRange, normalizeReviewProse, normalizeText } = require("./validation");
 const { corpusFromDirectory, validateProtocolReferences } = require("./validate-protocol-review");
 const { normalizeCandidateReview } = require("./validate-candidate-review");
 const {
@@ -33,6 +33,7 @@ const MAXIMUM_TRUSTED_BYTES = 8 * 1024 * 1024;
 const CANDIDATE_LIMITS = require("./schemas/candidate-review.json").properties.findings;
 const FINAL_LIMITS = require("./schemas/final-review.json").properties.findings;
 const CANDIDATE_FINDING_ID = new RegExp(CANDIDATE_LIMITS.items.properties.id.pattern);
+const MAX_RATIONALE_LENGTH = FINAL_LIMITS.items.properties.rationale.maxLength;
 const MAX_TITLE_LENGTH = FINAL_LIMITS.items.properties.title.maxLength;
 const DISPOSITION_REVIEWERS = require("./schemas/final-review.json")
   .properties.candidate_dispositions.items.properties.reviewer.enum;
@@ -218,7 +219,7 @@ const candidateIdentity = (finding) =>
 // line range, never the issue a finding reports. The title is normalized exactly as the review
 // validators do, so a title only they would reject is never protected.
 const finalIdentity = (finding) => {
-  const title = normalizeText(finding?.title, MAX_TITLE_LENGTH);
+  const title = normalizeReviewProse(finding?.title, MAX_TITLE_LENGTH);
   return title ? title.toLowerCase() : null;
 };
 
@@ -260,6 +261,37 @@ function acceptedKeys(review, candidates) {
     .filter((key) => candidates.has(key)));
 }
 
+// A placeholder title must change. Match those findings by the remaining prose,
+// reserving separate slots for findings whose titles already identify them.
+function preservesPlaceholders(review, baseline) {
+  const findings = baseline?.findings;
+  if (!Array.isArray(findings) || findings.length > FINAL_LIMITS.maxItems) return true;
+  const titled = findings.filter((finding) => normalizeText(finding?.title, MAX_TITLE_LENGTH));
+  const placeholders = titled.filter((finding) => !finalIdentity(finding));
+  if (placeholders.length === 0) return true;
+
+  const current = Array.isArray(review?.findings) ? review.findings : [];
+  if (current.length < titled.length) return false;
+  const rationale = (finding) => normalizeReviewProse(finding?.rationale, MAX_RATIONALE_LENGTH)?.toLowerCase();
+
+  // Duplicate titles and rationales can overlap. Reassign an earlier match
+  // when needed so that the order of the repaired findings cannot matter.
+  const owners = new Map();
+  function match(finding, seen) {
+    const title = finalIdentity(finding);
+    const reason = rationale(finding);
+    return current.some((entry, index) => {
+      if (seen.has(index)) return false;
+      if (title ? finalIdentity(entry) !== title : reason && rationale(entry) !== reason) return false;
+      seen.add(index);
+      if (owners.has(index) && !match(owners.get(index), seen)) return false;
+      owners.set(index, finding);
+      return true;
+    });
+  }
+  return titled.every((finding) => match(finding, new Set()));
+}
+
 function preservedFinalFindings(review, history, candidates) {
   if (history.length === 0) return "";
   const current = acceptedKeys(review, candidates);
@@ -267,6 +299,9 @@ function preservedFinalFindings(review, history, candidates) {
     [...acceptedKeys(baseline, candidates)].some((key) => !current.has(key)));
   if (withdrawn) {
     return "repair must not reject a candidate it previously accepted or refined; correct the finding instead";
+  }
+  if (history.some((baseline) => !preservesPlaceholders(review, baseline))) {
+    return "repair must replace placeholder titles and keep each finding with its usable rationale";
   }
   const dropped = droppedFindings(review, history, {
     identify: finalIdentity, maximum: FINAL_LIMITS.maxItems,
