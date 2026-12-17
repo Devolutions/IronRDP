@@ -9,12 +9,12 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use devolutions_browser_chrome::{
-    AddressKey, BLANK_PAGE, HistoryButton, Hit, Key, Modifiers, Page, PixelRect, SPINNER_STEPS, TAB_SLOTS, TabState,
-    Toolbar, ToolbarCommand, strip_title,
+    AddressKey, BLANK_PAGE, HistoryButton, Hit, Key, Modifiers, Page, PixelRect, SPINNER_STEPS, Security, TAB_SLOTS,
+    TabAudio, TabState, Toolbar, ToolbarCommand, strip_title,
 };
 use now_browser_pdu::{
-    NowBrowserTabChanged, NowBrowserTabCommand as Command, NowBrowserTabCommandMsg, NowBrowserTabFlags,
-    NowBrowserTabStateMsg,
+    NowBrowserSecurity, NowBrowserTabChanged, NowBrowserTabCommand as Command, NowBrowserTabCommandMsg,
+    NowBrowserTabFlags, NowBrowserTabStateMsg,
 };
 
 /// How long each step of the loading indicators shows, as the server's chrome draws them.
@@ -58,6 +58,54 @@ pub struct Chrome {
     width: u32,
     /// The toolbar's pixels, BGRA rows.
     pixels: Vec<u8>,
+    /// The user clicked the lock or information icon, which the window answers with the site's connection.
+    site_info: bool,
+    /// A page is fullscreen, which hides the chrome.
+    fullscreen: bool,
+}
+
+/// What a tab's menu offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabMenu {
+    pub tab: u32,
+    pub muted: bool,
+}
+
+/// An entry of a tab's menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabMenuEntry {
+    Reload,
+    Duplicate,
+    /// Mute, or unmute a muted tab.
+    ToggleMute,
+    Close,
+}
+
+impl TabMenuEntry {
+    pub const ALL: [Self; 4] = [Self::Reload, Self::Duplicate, Self::ToggleMute, Self::Close];
+
+    /// The entry's label in the menu of a tab muted or not.
+    pub fn label(self, muted: bool) -> &'static str {
+        match self {
+            Self::Reload => "Reload",
+            Self::Duplicate => "Duplicate",
+            Self::ToggleMute if muted => "Unmute tab",
+            Self::ToggleMute => "Mute tab",
+            Self::Close => "Close tab",
+        }
+    }
+
+    /// The command picking this entry in `menu` sends.
+    pub fn command(self, menu: &TabMenu) -> NowBrowserTabCommandMsg {
+        match self {
+            Self::Reload => NowBrowserTabCommandMsg::new(menu.tab, Command::RELOAD),
+            Self::Duplicate => NowBrowserTabCommandMsg::new(menu.tab, Command::DUPLICATE),
+            Self::ToggleMute => {
+                NowBrowserTabCommandMsg::new(menu.tab, Command::SET_MUTED).with_value(u32::from(!menu.muted))
+            }
+            Self::Close => NowBrowserTabCommandMsg::new(menu.tab, Command::CLOSE),
+        }
+    }
 }
 
 impl Chrome {
@@ -68,6 +116,8 @@ impl Chrome {
         let mut chrome = Self {
             width,
             pixels: Vec::new(),
+            site_info: false,
+            fullscreen: false,
             toolbar,
             mode: Mode::Waiting,
             tabs: BTreeMap::new(),
@@ -92,7 +142,17 @@ impl Chrome {
 
     /// Whether the window shows the chrome.
     pub fn shown(&self) -> bool {
-        self.mode != Mode::Server
+        self.mode != Mode::Server && !self.fullscreen
+    }
+
+    /// Hides the chrome while a page is fullscreen; returns whether the window shows it differently.
+    pub fn set_fullscreen(&mut self, fullscreen: bool) -> bool {
+        let shown = self.shown();
+        self.fullscreen = fullscreen;
+        if !self.shown() {
+            self.blur();
+        }
+        shown != self.shown()
     }
 
     /// Changes who draws the chrome; returns whether the window shows it differently.
@@ -230,6 +290,13 @@ impl Chrome {
                     title: strip_title(&tab.title, &tab.url).to_owned(),
                     loading: tab.state.contains(NowBrowserTabFlags::LOADING),
                     active: tab.state.contains(NowBrowserTabFlags::ACTIVE),
+                    audio: if tab.state.contains(NowBrowserTabFlags::MUTED) {
+                        TabAudio::Muted
+                    } else if tab.state.contains(NowBrowserTabFlags::AUDIBLE) {
+                        TabAudio::Playing
+                    } else {
+                        TabAudio::Silent
+                    },
                 })
                 .collect(),
             can_add_tab: self.tabs.len() < TAB_SLOTS,
@@ -238,6 +305,17 @@ impl Chrome {
             url: self.url(),
             error: false,
             spinner: self.spinner,
+            security: active.map_or(Security::Unknown, |tab| match tab.security {
+                NowBrowserSecurity::SECURE => Security::Secure,
+                NowBrowserSecurity::WARNING => Security::Warning,
+                NowBrowserSecurity::DANGEROUS => Security::Dangerous,
+                NowBrowserSecurity::INTERNAL => Security::Internal,
+                _ => Security::NotSecure,
+            }),
+            zoom_percent: active.map_or(0, |tab| tab.zoom_percent),
+            progress: active
+                .filter(|tab| tab.state.contains(NowBrowserTabFlags::LOADING))
+                .map(|tab| tab.load_progress),
         }
     }
 
@@ -252,6 +330,7 @@ impl Chrome {
 
     /// Applies a tab's state from the server.
     pub fn tab(&mut self, state: NowBrowserTabStateMsg) {
+        let before = self.active().map(|tab| tab.context.tab_id);
         let id = state.context.tab_id;
         match self.tabs.get_mut(&id) {
             Some(tab) => merge(tab, &state),
@@ -269,14 +348,23 @@ impl Chrome {
             self.toolbar.refresh();
             return;
         }
-        // The active tab changing takes the focus away from an address being typed for the previous one.
-        self.sync();
+        self.sync_after(before);
     }
 
     /// A tab went away.
     pub fn closed(&mut self, id: u32) {
+        let before = self.active().map(|tab| tab.context.tab_id);
         self.tabs.remove(&id);
+        self.sync_after(before);
+    }
+
+    /// Shows the tabs once the active one may have changed from `before`, which takes the focus away from an address
+    /// being typed for the previous one.
+    fn sync_after(&mut self, before: Option<u32>) {
         self.sync();
+        if self.active().map(|tab| tab.context.tab_id) != before && self.toolbar.address().focused() {
+            self.blur();
+        }
     }
 
     /// Forgets every tab, as the server is about to send them anew.
@@ -299,6 +387,31 @@ impl Chrome {
             HistoryButton::Forward => NowBrowserTabFlags::CAN_GO_FORWARD,
         };
         tab.state.contains(way).then_some((tab.context.tab_id, button))
+    }
+
+    /// The menu of the tab at (`x`, `y`) device pixels, which a secondary press shows.
+    pub fn tab_menu(&self, x: f64, y: f64) -> Option<TabMenu> {
+        let index = self.toolbar.tab_at(x, y).filter(|_| self.shown())?;
+        let tab = *self.ordered().get(index)?;
+        Some(TabMenu {
+            tab: tab.context.tab_id,
+            muted: tab.state.contains(NowBrowserTabFlags::MUTED),
+        })
+    }
+
+    /// The active tab's connection, once the user clicked the lock or information icon, for the window to show.
+    pub fn take_site_info(&mut self) -> Option<String> {
+        if !std::mem::take(&mut self.site_info) {
+            return None;
+        }
+        let tab = self.active()?;
+        let summary = match (tab.security, tab.security_summary.as_str()) {
+            (NowBrowserSecurity::INTERNAL, _) => "This is a page of the browser".to_owned(),
+            (NowBrowserSecurity::SECURE, "") => "Connection is secure".to_owned(),
+            (_, "") => "Your connection to this site is not secure".to_owned(),
+            (_, summary) => summary.to_owned(),
+        };
+        Some(summary)
     }
 
     /// Whether the address field has the keyboard.
@@ -469,6 +582,16 @@ impl Chrome {
             ToolbarCommand::Forward => NowBrowserTabCommandMsg::new(active?, Command::FORWARD),
             ToolbarCommand::Reload => NowBrowserTabCommandMsg::new(active?, Command::RELOAD),
             ToolbarCommand::Stop => NowBrowserTabCommandMsg::new(active?, Command::STOP),
+            ToolbarCommand::ToggleMute(index) => {
+                let tab = self.tabs.get(ordered.get(index)?)?;
+                let muted = tab.state.contains(NowBrowserTabFlags::MUTED);
+                NowBrowserTabCommandMsg::new(tab.context.tab_id, Command::SET_MUTED).with_value(u32::from(!muted))
+            }
+            ToolbarCommand::ResetZoom => NowBrowserTabCommandMsg::new(active?, Command::SET_ZOOM).with_value(0),
+            ToolbarCommand::SiteInfo => {
+                self.site_info = active.is_some();
+                return None;
+            }
         };
         Some(message)
     }
@@ -601,6 +724,87 @@ mod tests {
         );
         chrome.closed(2);
         assert_eq!(chrome.page().tabs.len(), 1);
+    }
+
+    // oracle: Chrome's address field shows the newly active tab's address when the tab it was typed for goes away
+    // mutant: the focus and the empty text of a closed new tab kept over the tab that becomes active
+    #[test]
+    fn closing_the_tab_being_typed_for_shows_the_next_address() {
+        let mut chrome = chrome();
+        let mut update = state(2, 1, "", true);
+        update.changed = NowBrowserTabChanged::STATE;
+        chrome.tab(update);
+        let mut update = state(1, 0, "", false);
+        update.changed = NowBrowserTabChanged::STATE;
+        chrome.tab(update);
+        chrome.focus_address();
+        chrome.text("half typed");
+        // The server activates the other tab before it reports the closed one.
+        let mut update = state(1, 0, "", true);
+        update.changed = NowBrowserTabChanged::STATE;
+        chrome.tab(update);
+        chrome.closed(2);
+        assert!(!chrome.takes_keys());
+        assert_eq!(chrome.toolbar.address().text(), "https://a.test/");
+        // A background tab's update leaves an address being typed alone.
+        chrome.focus_address();
+        chrome.text("typing");
+        let mut update = state(1, 0, "", true);
+        update.changed = NowBrowserTabChanged::TITLE;
+        "Alpha".clone_into(&mut update.title);
+        chrome.tab(update);
+        assert!(chrome.takes_keys());
+    }
+
+    // oracle: NOW_BROWSER_TAB_STATE_MSG: AUDIBLE 0x10 and MUTED 0x20 state flags, zoomPercent, loadProgress in
+    // thousandths while LOADING, and security; Set muted 1 mutes and 0 unmutes, Set zoom 0 resets
+    // mutant: a muted tab drawn as playing, progress kept after the load, or the mute entry sending the same state
+    #[test]
+    fn tab_sound_zoom_progress_and_security_reach_the_toolbar() {
+        let mut chrome = chrome();
+        let mut update = state(1, 0, "", true);
+        update.changed = NowBrowserTabChanged::STATE
+            | NowBrowserTabChanged::ZOOM
+            | NowBrowserTabChanged::LOAD_PROGRESS
+            | NowBrowserTabChanged::SECURITY;
+        update.state |= NowBrowserTabFlags::AUDIBLE | NowBrowserTabFlags::LOADING;
+        update.zoom_percent = 125;
+        update.load_progress = 300;
+        update.security = NowBrowserSecurity::DANGEROUS;
+        chrome.tab(update.clone());
+        let page = chrome.page();
+        assert_eq!(page.tabs[0].audio, TabAudio::Playing);
+        assert_eq!(
+            (page.zoom_percent, page.progress, page.security),
+            (125, Some(300), Security::Dangerous)
+        );
+
+        update.state = NowBrowserTabFlags::ACTIVE | NowBrowserTabFlags::AUDIBLE | NowBrowserTabFlags::MUTED;
+        chrome.tab(update);
+        let page = chrome.page();
+        assert_eq!(page.tabs[0].audio, TabAudio::Muted);
+        assert_eq!(page.progress, None);
+
+        let menu = TabMenu { tab: 1, muted: true };
+        assert_eq!(TabMenuEntry::ToggleMute.label(true), "Unmute tab");
+        assert_eq!(
+            TabMenuEntry::ToggleMute.command(&menu),
+            NowBrowserTabCommandMsg::new(1, Command::SET_MUTED).with_value(0)
+        );
+        assert_eq!(
+            chrome.command(ToolbarCommand::ToggleMute(0)),
+            Some(NowBrowserTabCommandMsg::new(1, Command::SET_MUTED).with_value(0))
+        );
+        assert_eq!(
+            chrome.command(ToolbarCommand::ResetZoom),
+            Some(NowBrowserTabCommandMsg::new(1, Command::SET_ZOOM).with_value(0))
+        );
+        assert_eq!(chrome.command(ToolbarCommand::SiteInfo), None);
+        assert_eq!(
+            chrome.take_site_info().as_deref(),
+            Some("Your connection to this site is not secure")
+        );
+        assert_eq!(chrome.take_site_info(), None, "once per click");
     }
 
     // oracle: NOW_BROWSER_TAB_COMMAND_MSG: Navigate carries the typed text for the active tab; Back, Reload, Close and

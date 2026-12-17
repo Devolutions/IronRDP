@@ -13,14 +13,18 @@ inside the remote desktop as for any RDP client.
 
 With the chrome, the window also draws over the page:
 
-- the questions pages ask (JavaScript dialogs, leave-page confirmations and permission requests), in a card below the
-  chrome; `--client-prompts=false` leaves them to the server;
+- the questions pages ask (JavaScript dialogs, leave-page confirmations, permission requests and HTTP sign-in), in a
+  card below the chrome; `--client-prompts=false` leaves them to the server, which refuses sign-in;
 - the status text, such as a hovered link's target, at the bottom left;
 - find in page (Ctrl+F, then Enter or F3 for the next match, Shift for the previous one, Escape to close), at the top
   right;
-- the downloads, below the find bar: progress, Cancel while one runs or waits for a location, Remove and Clear once
-  they end;
-- the history of the back and forward buttons, in a menu on a right click.
+- the downloads, below the find bar: progress, Pause and Resume, Cancel while one runs or waits for a location, Remove
+  and Clear once they end;
+- the history of the back and forward buttons, in a menu on a right click;
+- a tab's menu on a right click: reload, duplicate, mute or unmute, close;
+- a speaker on tabs that play sound, which mutes them, the zoom in the address field while it is not 100%, which resets
+  it, the lock or information icon, which shows the page's connection, and a load progress line under the toolbar;
+- a page going fullscreen takes the window fullscreen without the chrome, with a note that Escape leaves it.
 
 The server's file panel, where a download is saved and a page's files are chosen, and its printing and passkey offers
 stay in the remote desktop.

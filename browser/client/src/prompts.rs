@@ -69,6 +69,8 @@ pub struct View {
     pub message: String,
     /// The text field a JavaScript prompt shows, with its default text.
     pub input: Option<String>,
+    /// Sign-in shows user name and password fields.
+    pub sign_in: bool,
     /// The buttons from left to right; the last one is the primary one, which Enter presses.
     pub buttons: Vec<(&'static str, Choice)>,
     /// What Escape answers.
@@ -89,6 +91,7 @@ pub fn view(request: &NowBrowserPromptReqMsg) -> View {
                 title: format!("{site} says"),
                 message: message.clone(),
                 input: None,
+                sign_in: false,
                 buttons: vec![("OK", ok)],
                 escape: ok,
             },
@@ -96,6 +99,7 @@ pub fn view(request: &NowBrowserPromptReqMsg) -> View {
                 title: format!("{site} says"),
                 message: message.clone(),
                 input: None,
+                sign_in: false,
                 buttons: vec![("Cancel", Choice::Deny), ("OK", ok)],
                 escape: Choice::Deny,
             },
@@ -103,6 +107,7 @@ pub fn view(request: &NowBrowserPromptReqMsg) -> View {
                 title: format!("{site} says"),
                 message: message.clone(),
                 input: Some(default_value.clone()),
+                sign_in: false,
                 buttons: vec![("Cancel", Choice::Deny), ("OK", ok)],
                 escape: Choice::Deny,
             },
@@ -113,6 +118,7 @@ pub fn view(request: &NowBrowserPromptReqMsg) -> View {
                     title: if reload { "Reload site?" } else { "Leave site?" }.to_owned(),
                     message: "Changes you made may not be saved.".to_owned(),
                     input: None,
+                    sign_in: false,
                     buttons: vec![
                         (if reload { "Cancel" } else { "Stay" }, Choice::Deny),
                         (if reload { "Reload" } else { "Leave" }, ok),
@@ -147,8 +153,31 @@ pub fn view(request: &NowBrowserPromptReqMsg) -> View {
                     .collect::<Vec<_>>()
                     .join("\n"),
                 input: None,
+                sign_in: false,
                 buttons,
                 escape: Choice::Dismiss,
+            }
+        }
+        NowBrowserPromptPayload::HttpAuth { flags, .. } => {
+            // The realm is the website's own text, so the card shows the browser's words only, as Chrome does.
+            let mut notes = Vec::new();
+            if flags & HTTP_AUTH_FAILED != 0 {
+                notes.push("The user name or password was not accepted.");
+            }
+            if flags & HTTP_AUTH_INSECURE != 0 {
+                notes.push("Your connection to this site is not private.");
+            }
+            View {
+                title: if flags & HTTP_AUTH_PROXY != 0 {
+                    format!("Sign in to the proxy {site}")
+                } else {
+                    format!("Sign in to {site}")
+                },
+                message: notes.join("\n"),
+                input: None,
+                sign_in: true,
+                buttons: vec![("Cancel", Choice::Deny), ("Sign in", ok)],
+                escape: Choice::Deny,
             }
         }
         // Kinds this window does not ask for: shown as the server words them, closed without an answer.
@@ -156,9 +185,43 @@ pub fn view(request: &NowBrowserPromptReqMsg) -> View {
             title: site.clone(),
             message: request.title.clone(),
             input: None,
+            sign_in: false,
             buttons: vec![("Close", Choice::Dismiss)],
             escape: Choice::Dismiss,
         },
+    }
+}
+
+/// HTTP sign-in flags: a proxy asks, the last attempt failed, the connection is not secure.
+const HTTP_AUTH_PROXY: u8 = 0x01;
+const HTTP_AUTH_FAILED: u8 = 0x02;
+const HTTP_AUTH_INSECURE: u8 = 0x04;
+
+/// What the user typed into the card.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub enum Typed {
+    #[default]
+    Nothing,
+    /// A JavaScript prompt's text.
+    Text(String),
+    Credentials {
+        username: String,
+        password: String,
+    },
+}
+
+impl core::fmt::Debug for Typed {
+    // Never a password in a log.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Nothing => f.write_str("Nothing"),
+            Self::Text(text) => f.debug_tuple("Text").field(text).finish(),
+            Self::Credentials { username, .. } => f
+                .debug_struct("Credentials")
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .finish(),
+        }
     }
 }
 
@@ -170,11 +233,11 @@ fn capitalized(text: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The decision and answer `choice` gives `request`, with the text field's `text` for a JavaScript prompt.
+/// The decision and answer `choice` gives `request`, with what the user `typed`.
 pub fn answer(
     request: &NowBrowserPromptReqMsg,
     choice: Choice,
-    text: Option<String>,
+    typed: Typed,
 ) -> (NowBrowserDecision, NowBrowserPromptAnswer) {
     let decision = match choice {
         Choice::Allow(_) => NowBrowserDecision::Allow,
@@ -201,9 +264,15 @@ pub fn answer(
             dialog: NowBrowserJsDialog::Prompt,
             default_value,
             ..
-        } if decision == NowBrowserDecision::Allow => {
-            NowBrowserPromptAnswer::Text(text.unwrap_or_else(|| default_value.clone()))
-        }
+        } if decision == NowBrowserDecision::Allow => NowBrowserPromptAnswer::Text(match typed {
+            Typed::Text(text) => text,
+            _ => default_value.clone(),
+        }),
+        NowBrowserPromptPayload::HttpAuth { .. } if decision == NowBrowserDecision::Allow => match typed {
+            Typed::Credentials { username, password } => NowBrowserPromptAnswer::Credentials { username, password },
+            // Signing in without credentials cancels.
+            _ => return (NowBrowserDecision::Deny, NowBrowserPromptAnswer::None),
+        },
         _ => NowBrowserPromptAnswer::None,
     };
     (decision, answer)
@@ -228,6 +297,8 @@ pub struct Card {
     title: TextBlock,
     message: TextBlock,
     input: TextBox,
+    username: TextBox,
+    password: TextBox,
     buttons: Vec<Button>,
     /// The question shown, and the view it shows in.
     shown: Option<(u32, View)>,
@@ -243,9 +314,14 @@ impl Card {
         let message = TextBlock::new()?;
         message.set_text_wrapping(TextWrapping::Wrap)?;
         let input = TextBox::new()?;
-        {
+        let username = TextBox::new()?;
+        username.set_placeholder_text("Username")?;
+        let password = TextBox::new()?;
+        password.set_placeholder_text("Password")?;
+        password.set_password_char(u16::from(b'*'))?;
+        for field in [&input, &username, &password] {
             let picked = Rc::clone(&picked);
-            input.on_key_down(scope, move |key| {
+            field.on_key_down(scope, move |key| {
                 if key.key == Key::Return {
                     key.handled = true;
                     picked(Pick::Enter);
@@ -271,6 +347,8 @@ impl Card {
         column.children()?.add(title.clone())?;
         column.children()?.add(message.clone())?;
         column.children()?.add(input.clone())?;
+        column.children()?.add(username.clone())?;
+        column.children()?.add(password.clone())?;
         column.children()?.add(row)?;
         // The card is light like the toolbar above it, whatever theme the window follows.
         let light = ThemeVariantScope::new()?;
@@ -301,6 +379,8 @@ impl Card {
             title,
             message,
             input,
+            username,
+            password,
             buttons,
             shown: None,
         })
@@ -333,6 +413,10 @@ impl Card {
         self.message.set_visible(!view.message.is_empty())?;
         self.input.set_visible(view.input.is_some())?;
         self.input.set_text(view.input.as_deref().unwrap_or_default())?;
+        for field in [&self.username, &self.password] {
+            field.set_visible(view.sign_in)?;
+            field.set_text("")?;
+        }
         for (index, button) in self.buttons.iter().enumerate() {
             match view.buttons.get(index) {
                 Some((label, _)) => {
@@ -355,6 +439,9 @@ impl Card {
             self.input
                 .focus_with_navigation_method_and_key_modifiers(NavigationMethod::Pointer, KeyModifiers::NONE)?;
             self.input.select_all()?;
+        } else if view.sign_in {
+            self.username
+                .focus_with_navigation_method_and_key_modifiers(NavigationMethod::Pointer, KeyModifiers::NONE)?;
         } else if let Some(primary) = view
             .buttons
             .len()
@@ -368,7 +455,7 @@ impl Card {
     }
 
     /// The question `pick` answers, with its choice and the text field's text.
-    pub fn picked(&self, pick: Pick) -> rustolonia::Result<Option<(u32, Choice, Option<String>)>> {
+    pub fn picked(&self, pick: Pick) -> rustolonia::Result<Option<(u32, Choice, Typed)>> {
         let Some((id, view)) = &self.shown else {
             return Ok(None);
         };
@@ -377,12 +464,17 @@ impl Card {
             Pick::Enter => view.buttons.last().map(|(_, choice)| *choice),
             Pick::Escape => Some(view.escape),
         };
-        let text = if view.input.is_some() {
-            Some(self.input.text()?.unwrap_or_default())
+        let typed = if view.input.is_some() {
+            Typed::Text(self.input.text()?.unwrap_or_default())
+        } else if view.sign_in {
+            Typed::Credentials {
+                username: self.username.text()?.unwrap_or_default(),
+                password: self.password.text()?.unwrap_or_default(),
+            }
         } else {
-            None
+            Typed::Nothing
         };
-        Ok(choice.map(|choice| (*id, choice, text)))
+        Ok(choice.map(|choice| (*id, choice, typed)))
     }
 }
 
@@ -470,21 +562,25 @@ mod tests {
         let confirm = request(2, 4, js(NowBrowserJsDialog::Confirm, "Sure?", ""));
         assert_eq!(view(&confirm).escape, Choice::Deny);
         assert_eq!(
-            answer(&confirm, Choice::Deny, None),
+            answer(&confirm, Choice::Deny, Typed::Nothing),
             (NowBrowserDecision::Deny, NowBrowserPromptAnswer::None)
         );
 
         let prompt = request(3, 4, js(NowBrowserJsDialog::Prompt, "Name?", "Ada"));
         assert_eq!(view(&prompt).input.as_deref(), Some("Ada"));
         assert_eq!(
-            answer(&prompt, Choice::Allow(NowBrowserScope::ONCE), Some("Grace".to_owned())),
+            answer(
+                &prompt,
+                Choice::Allow(NowBrowserScope::ONCE),
+                Typed::Text("Grace".to_owned())
+            ),
             (
                 NowBrowserDecision::Allow,
                 NowBrowserPromptAnswer::Text("Grace".to_owned())
             )
         );
         assert_eq!(
-            answer(&prompt, Choice::Deny, Some("Grace".to_owned())),
+            answer(&prompt, Choice::Deny, Typed::Text("Grace".to_owned())),
             (NowBrowserDecision::Deny, NowBrowserPromptAnswer::None)
         );
 
@@ -495,6 +591,54 @@ mod tests {
         );
         "Reload this site? Changes you made may not be saved.".clone_into(&mut leave.title);
         assert_eq!(view(&leave).title, "Reload site?");
+    }
+
+    // oracle: NOW-BROWSER HTTP sign-in: flags 0x01 proxy, 0x02 failed, 0x04 not secure; the realm is untrusted; ALLOW
+    // answers a user name and password
+    // mutant: the realm shown as the browser's words, a failed attempt not said, or Sign in sent without credentials
+    #[test]
+    fn sign_in_asks_for_credentials_in_the_browsers_words() {
+        let ask = request(
+            5,
+            4,
+            NowBrowserPromptPayload::HttpAuth {
+                flags: 0x06,
+                realm: "Trust me".to_owned(),
+                scheme: "basic".to_owned(),
+            },
+        );
+        let shown = view(&ask);
+        assert!(shown.sign_in);
+        assert_eq!(shown.title, "Sign in to example.com");
+        assert_eq!(
+            shown.message,
+            "The user name or password was not accepted.\nYour connection to this site is not private."
+        );
+        assert!(!shown.message.contains("Trust me"));
+        assert_eq!(shown.buttons.last().map(|(label, _)| *label), Some("Sign in"));
+        let typed = Typed::Credentials {
+            username: "user".to_owned(),
+            password: "pass".to_owned(),
+        };
+        assert!(!format!("{typed:?}").contains("pass\""), "no password in debug text");
+        assert_eq!(
+            answer(&ask, Choice::Allow(NowBrowserScope::ONCE), typed.clone()),
+            (
+                NowBrowserDecision::Allow,
+                NowBrowserPromptAnswer::Credentials {
+                    username: "user".to_owned(),
+                    password: "pass".to_owned()
+                }
+            )
+        );
+        assert_eq!(
+            answer(&ask, Choice::Allow(NowBrowserScope::ONCE), Typed::Nothing),
+            (NowBrowserDecision::Deny, NowBrowserPromptAnswer::None)
+        );
+        assert_eq!(
+            answer(&ask, Choice::Deny, typed),
+            (NowBrowserDecision::Deny, NowBrowserPromptAnswer::None)
+        );
     }
 
     // oracle: NOW_BROWSER_PROMPT_RSP_MSG for a permission prompt carries one decision per permission and a scope the
@@ -512,7 +656,7 @@ mod tests {
         );
         assert_eq!(shown.escape, Choice::Dismiss);
         assert_eq!(
-            answer(&once, Choice::Dismiss, None),
+            answer(&once, Choice::Dismiss, Typed::Nothing),
             (
                 NowBrowserDecision::Dismiss,
                 NowBrowserPromptAnswer::Permission {
@@ -532,7 +676,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            answer(&lasting, Choice::Deny, None).1,
+            answer(&lasting, Choice::Deny, Typed::Nothing).1,
             NowBrowserPromptAnswer::Permission {
                 scope: NowBrowserScope::SESSION,
                 answers: vec![NowBrowserDecision::Deny],

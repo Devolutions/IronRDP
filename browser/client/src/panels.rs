@@ -89,6 +89,50 @@ impl StatusBubble {
     }
 }
 
+/// The note that a page went fullscreen, at the top of the screen for a few seconds, as Chrome shows it.
+pub struct FullscreenHint {
+    root: Border,
+    text: TextBlock,
+}
+
+impl FullscreenHint {
+    pub fn new() -> rustolonia::Result<Self> {
+        let text = text(14.0, Color::rgb(0xFF, 0xFF, 0xFF))?;
+        let root = Border::new()?;
+        root.set_child(&text)?;
+        root.set_padding(Thickness::new(16.0, 10.0, 16.0, 10.0))?;
+        root.set_corner_radius(CornerRadius::uniform(8.0))?;
+        root.set_background(Some(Paint::from(Color::argb(0xE6, 0x20, 0x21, 0x24))))?;
+        root.set_margin(Thickness::new(16.0, 24.0, 16.0, 16.0))?;
+        root.set_horizontal_alignment(HorizontalAlignment::Center)?;
+        root.set_vertical_alignment(VerticalAlignment::Top)?;
+        root.set_hit_test_visible(false)?;
+        root.set_visible(false)?;
+        Ok(Self { root, text })
+    }
+
+    pub fn root(&self) -> &Border {
+        &self.root
+    }
+
+    /// Says that `site` is fullscreen, or hides the note for `None`.
+    pub fn show(&self, site: Option<&str>) -> rustolonia::Result<()> {
+        if let Some(site) = site {
+            self.text.set_text(fullscreen_hint(site))?;
+        }
+        self.root.set_visible(site.is_some())
+    }
+}
+
+/// What the fullscreen note says for `site`.
+pub fn fullscreen_hint(site: &str) -> String {
+    if site.is_empty() {
+        "Press Esc to exit full screen".to_owned()
+    } else {
+        format!("{site} is now full screen. Press Esc to exit")
+    }
+}
+
 /// What the user does with the find bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FindEvent {
@@ -262,6 +306,8 @@ impl Downloads {
 enum Act {
     Cancel,
     Remove,
+    Pause,
+    Resume,
 }
 
 impl Act {
@@ -269,6 +315,17 @@ impl Act {
         match self {
             Act::Cancel => NowBrowserDownloadAction::CANCEL,
             Act::Remove => NowBrowserDownloadAction::REMOVE,
+            Act::Pause => NowBrowserDownloadAction::PAUSE,
+            Act::Resume => NowBrowserDownloadAction::RESUME,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Act::Cancel => "Cancel",
+            Act::Remove => "Remove",
+            Act::Pause => "Pause",
+            Act::Resume => "Resume",
         }
     }
 }
@@ -280,6 +337,8 @@ struct Row {
     /// How much arrived, from 0 to 1, while it runs with a known size.
     progress: Option<f64>,
     action: Option<Act>,
+    /// Pause a running download, or resume a paused one.
+    pause: Option<Act>,
 }
 
 fn row(download: &NowBrowserDownloadStateMsg) -> Row {
@@ -293,7 +352,10 @@ fn row(download: &NowBrowserDownloadStateMsg) -> Row {
     } else if state == NowBrowserDownloadState::WAITING {
         "Choose where to save it".to_owned()
     } else if state == NowBrowserDownloadState::PAUSED {
-        "Paused".to_owned()
+        match total {
+            Some(total) => format!("Paused, {} of {}", size_text(download.received), size_text(total)),
+            None => format!("Paused, {}", size_text(download.received)),
+        }
     } else if state == NowBrowserDownloadState::COMPLETE {
         format!("Done, {}", size_text(total.unwrap_or(download.received)))
     } else if state == NowBrowserDownloadState::CANCELLED {
@@ -315,6 +377,13 @@ fn row(download: &NowBrowserDownloadStateMsg) -> Row {
         status,
         progress,
         action: Some(if running { Act::Cancel } else { Act::Remove }),
+        pause: if state == NowBrowserDownloadState::IN_PROGRESS {
+            Some(Act::Pause)
+        } else if state == NowBrowserDownloadState::PAUSED {
+            Some(Act::Resume)
+        } else {
+            None
+        },
     }
 }
 
@@ -342,8 +411,13 @@ struct DownloadRow {
     bar: ProgressBar,
     button: Button,
     /// The download and what the button does to it.
-    target: Rc<Cell<Option<(u32, Act)>>>,
+    target: Target,
+    pause: Button,
+    pause_target: Target,
 }
+
+/// A download and what a row's button does to it.
+type Target = Rc<Cell<Option<(u32, Act)>>>;
 
 /// The downloads, in the page's bottom right corner while there are any.
 pub struct DownloadsPanel {
@@ -399,23 +473,27 @@ impl DownloadsPanel {
             info.children()?.add(name.clone())?;
             info.children()?.add(status.clone())?;
             info.children()?.add(bar.clone())?;
-            let button = Button::new()?;
-            button.set_min_width(64.0)?;
-            button.set_vertical_alignment(VerticalAlignment::Center)?;
-            let target: Rc<Cell<Option<(u32, Act)>>> = Rc::new(Cell::new(None));
-            {
+            let action_button = || -> rustolonia::Result<(Button, Target)> {
+                let button = Button::new()?;
+                button.set_min_width(64.0)?;
+                button.set_vertical_alignment(VerticalAlignment::Center)?;
+                let target: Target = Rc::new(Cell::new(None));
                 let act = Rc::clone(&act);
-                let target = Rc::clone(&target);
+                let clicked = Rc::clone(&target);
                 button.on_click(scope, move |()| {
-                    if let Some((id, what)) = target.get() {
+                    if let Some((id, what)) = clicked.get() {
                         act(id, what.action());
                     }
                 })?;
-            }
+                Ok((button, target))
+            };
+            let (pause, pause_target) = action_button()?;
+            let (button, target) = action_button()?;
             let root = StackPanel::new()?;
             root.set_orientation(Orientation::Horizontal)?;
             root.set_spacing(8.0)?;
             root.children()?.add(info)?;
+            root.children()?.add(pause.clone())?;
             root.children()?.add(button.clone())?;
             root.set_visible(false)?;
             column.children()?.add(root.clone())?;
@@ -426,6 +504,8 @@ impl DownloadsPanel {
                 bar,
                 button,
                 target,
+                pause,
+                pause_target,
             });
         }
         let root = card(&column, Thickness::uniform(14.0))?;
@@ -448,6 +528,7 @@ impl DownloadsPanel {
         for slot in &self.rows {
             let Some(download) = newest.next() else {
                 slot.target.set(None);
+                slot.pause_target.set(None);
                 slot.root.set_visible(false)?;
                 continue;
             };
@@ -456,18 +537,20 @@ impl DownloadsPanel {
             slot.status.set_text(&shown.status)?;
             slot.bar.set_visible(shown.progress.is_some())?;
             slot.bar.set_value(shown.progress.unwrap_or_default())?;
-            match shown.action {
-                Some(what) => {
-                    slot.button.set_content_text(match what {
-                        Act::Cancel => "Cancel",
-                        Act::Remove => "Remove",
-                    })?;
-                    slot.button.set_visible(true)?;
-                    slot.target.set(Some((download.download_id, what)));
-                }
-                None => {
-                    slot.button.set_visible(false)?;
-                    slot.target.set(None);
+            for (button, target, what) in [
+                (&slot.pause, &slot.pause_target, shown.pause),
+                (&slot.button, &slot.target, shown.action),
+            ] {
+                match what {
+                    Some(what) => {
+                        button.set_content_text(what.label())?;
+                        button.set_visible(true)?;
+                        target.set(Some((download.download_id, what)));
+                    }
+                    None => {
+                        button.set_visible(false)?;
+                        target.set(None);
+                    }
                 }
             }
             slot.root.set_visible(true)?;
@@ -597,7 +680,8 @@ mod tests {
 
     // oracle: NOW_BROWSER_DOWNLOAD_STATE_MSG: total is all ones when the size is unknown; running and waiting
     // downloads take NOW_BROWSER_DOWNLOAD_ACTION_CANCEL and finished ones NOW_BROWSER_DOWNLOAD_ACTION_REMOVE
-    // mutant: an unknown size shown as a huge one, a finished download offered a cancel, or a running one removed
+    // mutant: an unknown size shown as a huge one, a finished download offered a cancel, a running one removed, or a
+    // waiting one offered a pause
     #[test]
     fn downloads_show_their_progress_and_what_their_button_does() {
         let unknown = NowBrowserDownloadStateMsg::UNKNOWN_TOTAL;
@@ -612,6 +696,7 @@ mod tests {
                 status: "512.0 KB of 2.0 MB".to_owned(),
                 progress: Some(0.25),
                 action: Some(Act::Cancel),
+                pause: Some(Act::Pause),
             }
         );
         assert_eq!(
@@ -620,6 +705,7 @@ mod tests {
                 status: "100 B".to_owned(),
                 progress: None,
                 action: Some(Act::Cancel),
+                pause: Some(Act::Pause),
             }
         );
         assert_eq!(
@@ -632,11 +718,31 @@ mod tests {
                 status: "Done, 2.0 KB".to_owned(),
                 progress: None,
                 action: Some(Act::Remove),
+                pause: None,
             }
         );
         assert_eq!(
             row(&download(5, NowBrowserDownloadState::CANCELLED, 0, unknown)).action,
             Some(Act::Remove)
+        );
+        // PAUSE applies to a running download, RESUME to a paused one, and a paused one still cancels.
+        assert_eq!(
+            row(&download(6, NowBrowserDownloadState::PAUSED, 1024, 4096)),
+            Row {
+                status: "Paused, 1.0 KB of 4.0 KB".to_owned(),
+                progress: None,
+                action: Some(Act::Cancel),
+                pause: Some(Act::Resume),
+            }
+        );
+        assert_eq!(
+            row(&download(7, NowBrowserDownloadState::WAITING, 0, unknown)).pause,
+            None
+        );
+        assert_eq!(Act::Resume.action(), NowBrowserDownloadAction::RESUME);
+        assert_eq!(
+            fullscreen_hint("a.test"),
+            "a.test is now full screen. Press Esc to exit"
         );
     }
 

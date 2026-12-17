@@ -38,6 +38,8 @@ pub struct Granted {
     pub history: bool,
     /// The window lists the downloads.
     pub downloads: bool,
+    /// The window goes fullscreen with the page.
+    pub fullscreen: bool,
 }
 
 impl Granted {
@@ -48,6 +50,7 @@ impl Granted {
             find: tabs.contains(NowBrowserTabCaps::FIND),
             history: tabs.contains(NowBrowserTabCaps::HISTORY),
             downloads: downloads.contains(NowBrowserDownloadCaps::STATE),
+            fullscreen: tabs.contains(NowBrowserTabCaps::FULLSCREEN),
         }
     }
 }
@@ -77,6 +80,8 @@ pub enum Update {
     Download(Box<NowBrowserDownloadStateMsg>),
     /// A download left the list.
     DownloadGone(u32),
+    /// A tab's page entered fullscreen, or left it when `entered` is false; `origin` names the site, for the hint.
+    Fullscreen { tab: u32, entered: bool, origin: String },
     /// The channel closed: the server draws the chrome again, and takes back the questions it handed over.
     Gone,
 }
@@ -87,6 +92,7 @@ pub type Deliver = Arc<dyn Fn(Update) + Send + Sync>;
 /// The tab capabilities a window that draws the chrome asks for: with it the status text, find in page and history.
 pub const CHROME_CAPS: NowBrowserTabCaps = NowBrowserTabCaps::CLIENT_CHROME
     .union(NowBrowserTabCaps::STATE)
+    .union(NowBrowserTabCaps::FULLSCREEN)
     .union(NowBrowserTabCaps::STATUS_TEXT)
     .union(NowBrowserTabCaps::FIND)
     .union(NowBrowserTabCaps::HISTORY);
@@ -95,7 +101,9 @@ pub const CHROME_CAPS: NowBrowserTabCaps = NowBrowserTabCaps::CLIENT_CHROME
 pub const DOWNLOAD_CAPS: NowBrowserDownloadCaps = NowBrowserDownloadCaps::STATE;
 
 /// The prompt capabilities a window that answers questions asks for: the kinds the server hands over.
-pub const PROMPT_CAPS: NowBrowserPromptCaps = NowBrowserPromptCaps::PERMISSION.union(NowBrowserPromptCaps::JS_DIALOG);
+pub const PROMPT_CAPS: NowBrowserPromptCaps = NowBrowserPromptCaps::PERMISSION
+    .union(NowBrowserPromptCaps::JS_DIALOG)
+    .union(NowBrowserPromptCaps::HTTP_AUTH);
 
 /// The window's handle on the channel: it sends tab commands and answers while the channel is open.
 #[derive(Clone)]
@@ -270,6 +278,16 @@ impl Processor {
             }
             NowBrowserMessage::DownloadState(download) => {
                 (self.deliver)(Update::Download(Box::new(download)));
+                Vec::new()
+            }
+            NowBrowserMessage::TabFullscreen(fullscreen) => {
+                (self.deliver)(Update::Fullscreen {
+                    tab: fullscreen.context.tab_id,
+                    entered: fullscreen
+                        .flags
+                        .contains(now_browser_pdu::NowBrowserFullscreenFlags::ENTERED),
+                    origin: fullscreen.origin.display,
+                });
                 Vec::new()
             }
             NowBrowserMessage::DownloadRemoved(removed) => {
@@ -473,6 +491,7 @@ mod tests {
         find: true,
         history: true,
         downloads: true,
+        fullscreen: true,
     };
 
     fn processor_with_grant() -> (Link, Processor, Arc<Mutex<Vec<Update>>>) {
@@ -584,6 +603,14 @@ mod tests {
             NowBrowserMessage::TabHistoryRsp(history.clone()),
             NowBrowserMessage::DownloadState(download.clone()),
             NowBrowserMessage::DownloadRemoved(now_browser_pdu::NowBrowserDownloadRemovedMsg { download_id: 5 }),
+            NowBrowserMessage::TabFullscreen(now_browser_pdu::NowBrowserTabFullscreenMsg::new(
+                now_browser_pdu::NowBrowserContext {
+                    tab_id: 4,
+                    document_id: 0,
+                },
+                now_browser_pdu::NowBrowserFullscreenFlags::ENTERED,
+                now_browser_pdu::NowBrowserOrigin::new("https://a.test", "a.test"),
+            )),
         ] {
             bytes.extend(now_core::encode_vec(&message).expect("encode"));
         }
@@ -600,6 +627,11 @@ mod tests {
                 Update::History(history),
                 Update::Download(Box::new(download)),
                 Update::DownloadGone(5),
+                Update::Fullscreen {
+                    tab: 4,
+                    entered: true,
+                    origin: "a.test".to_owned()
+                },
             ]
         );
     }

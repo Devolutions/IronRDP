@@ -24,14 +24,17 @@ use rustolonia::pixel_surface::{
 };
 use rustolonia::{
     AppScope, Border, Color, Paint, Panel, PixelSurface, SurfaceInput, TextBlock, Thickness, VerticalAlignment, Window,
+    WindowState,
 };
 use smallvec::SmallVec;
 
-use crate::chrome::{Chrome, KeyOutcome, Mode, chrome_key};
+use crate::chrome::{Chrome, KeyOutcome, Mode, TabMenu, TabMenuEntry, chrome_key};
 use crate::keymap;
 use crate::launch::Host;
 use crate::now;
-use crate::panels::{Corner, DownloadsPanel, FindBar, FindEvent, HistoryMenu, StatusBubble, history_entries};
+use crate::panels::{
+    Corner, DownloadsPanel, FindBar, FindEvent, FullscreenHint, HistoryMenu, StatusBubble, history_entries,
+};
 use crate::prompts::{self, Card, Pick, Prompts};
 use crate::session::{self, Event, Pointer};
 
@@ -45,6 +48,8 @@ const RESIZE_SETTLE: Duration = Duration::from_millis(300);
 const CHROME_WAIT: Duration = Duration::from_secs(5);
 /// How often the chrome's loading indicators step.
 const CHROME_FRAME: Duration = Duration::from_millis(33);
+/// How long the note that a page went fullscreen shows, as Chrome shows it.
+const FULLSCREEN_HINT: Duration = Duration::from_secs(4);
 
 /// Messages to the UI thread.
 enum Message {
@@ -57,6 +62,10 @@ enum Message {
     ChromeTimeout,
     /// Time for the chrome's next frame.
     Tick,
+    /// Time to hide the fullscreen note this many notes ago.
+    HideHint(u64),
+    /// Puts the window in this state, which resizes it and so must not hold the window's state.
+    WindowState(WindowState),
 }
 
 /// How the window starts.
@@ -96,6 +105,16 @@ struct WindowChrome {
     /// The history request awaiting its answer, and the button whose menu it fills.
     history_request: Option<(u32, devolutions_browser_chrome::HistoryButton)>,
     last_request: u32,
+    tab_menu: HistoryMenu,
+    /// The tab whose menu is open.
+    tab_menu_target: Option<TabMenu>,
+    /// The connection of the active tab's page, shown from the lock or information icon.
+    site_info: HistoryMenu,
+    hint: FullscreenHint,
+    /// The tab whose page is fullscreen, and the window state to go back to.
+    fullscreen: Option<(u32, WindowState)>,
+    /// Counts fullscreen notes, so a timer hides only its own.
+    hints: u64,
 }
 
 fn with_chrome<R>(action: impl FnOnce(&mut WindowChrome) -> R) -> Option<R> {
@@ -126,6 +145,8 @@ struct State {
     resizes: Option<mpsc::Sender<(u16, u16, u32)>>,
     /// The chrome needs frames for its animations.
     animating: Arc<AtomicBool>,
+    /// The window's own messages, for timers.
+    messages: Option<rustolonia::UiSender<Message>>,
 }
 
 impl State {
@@ -413,9 +434,9 @@ impl State {
         else {
             return Ok(());
         };
-        let (id, choice, text) = picked;
+        let (id, choice, typed) = picked;
         if let Some(request) = window.prompts.take(id) {
-            let (decision, answer) = prompts::answer(&request, choice, text);
+            let (decision, answer) = prompts::answer(&request, choice, typed);
             tracing::info!(id, ?decision, "Answered a page's question");
             match &self.input {
                 Some(input) => self.link.answer(input, id, decision, &answer),
@@ -423,6 +444,63 @@ impl State {
             }
         }
         self.refresh_prompt(window)
+    }
+
+    /// Takes the window fullscreen with tab `tab`'s page, hiding the chrome, and says so for a few seconds.
+    fn enter_fullscreen(
+        &mut self,
+        surface: &PixelSurface,
+        window: &mut WindowChrome,
+        tab: u32,
+        site: &str,
+    ) -> rustolonia::Result<()> {
+        let Some(frame) = window.window.clone() else {
+            return Ok(());
+        };
+        if window.fullscreen.is_none() {
+            let restore = frame.window_state().unwrap_or(WindowState::Normal);
+            window.fullscreen = Some((tab, restore));
+            self.set_window_state(WindowState::FullScreen);
+        }
+        tracing::info!(tab, "Page went fullscreen");
+        if window.chrome.set_fullscreen(true) {
+            self.over_chrome = false;
+            self.chrome_keys.clear();
+            self.place(surface, &mut window.chrome)?;
+            self.request_desktop();
+        }
+        window.hints += 1;
+        window.hint.show(Some(site))?;
+        if let Some(messages) = self.messages.clone() {
+            let hint = window.hints;
+            std::thread::spawn(move || {
+                std::thread::sleep(FULLSCREEN_HINT);
+                let _ = messages.send(Message::HideHint(hint));
+            });
+        }
+        Ok(())
+    }
+
+    /// Changes the window's state once the window's state is no longer held, as the change resizes it.
+    fn set_window_state(&self, next: WindowState) {
+        if let Some(messages) = &self.messages {
+            let _ = messages.send(Message::WindowState(next));
+        }
+    }
+
+    /// Puts the window back as it was before the page went fullscreen.
+    fn leave_fullscreen(&mut self, surface: &PixelSurface, window: &mut WindowChrome) -> rustolonia::Result<()> {
+        let Some((tab, restore)) = window.fullscreen.take() else {
+            return Ok(());
+        };
+        tracing::info!(tab, "Page left fullscreen");
+        window.hint.show(None)?;
+        self.set_window_state(restore);
+        if window.chrome.set_fullscreen(false) {
+            self.place(surface, &mut window.chrome)?;
+            self.request_desktop();
+        }
+        Ok(())
     }
 
     fn place_pointer(&self, surface: &PixelSurface) -> rustolonia::Result<()> {
@@ -546,9 +624,28 @@ pub fn build(
         });
         HistoryMenu::new(scope, picked)?
     };
+    let tab_menu = {
+        let state = Arc::clone(&state);
+        let picked: Rc<dyn Fn(i32)> = Rc::new(move |entry| {
+            let state = state.lock().expect("window state lock poisoned");
+            with_chrome(|window| {
+                let entry = usize::try_from(entry)
+                    .ok()
+                    .and_then(|entry| TabMenuEntry::ALL.get(entry));
+                if let (Some(entry), Some(menu)) = (entry, window.tab_menu_target.take()) {
+                    tracing::info!(tab = menu.tab, ?entry, "Picked from a tab's menu");
+                    state.send_commands(vec![entry.command(&menu)]);
+                }
+            });
+        });
+        HistoryMenu::new(scope, picked)?
+    };
+    // The connection summary is only read.
+    let site_info = HistoryMenu::new(scope, Rc::new(|_| {}))?;
+    let hint = FullscreenHint::new()?;
     let bubble = StatusBubble::new()?;
     let corner = Corner::new(&find, &downloads_panel)?;
-    let (bubble_root, corner_root) = (bubble.root().clone(), corner.root().clone());
+    let (bubble_root, corner_root, hint_root) = (bubble.root().clone(), corner.root().clone(), hint.root().clone());
     WINDOW_CHROME.set(Some(WindowChrome {
         chrome,
         window: None,
@@ -565,6 +662,12 @@ pub fn build(
         history,
         history_request: None,
         last_request: 0,
+        tab_menu,
+        tab_menu_target: None,
+        site_info,
+        hint,
+        fullscreen: None,
+        hints: 0,
     }));
     let status = TextBlock::new()?;
     status.set_text("Starting the browser…")?;
@@ -604,6 +707,12 @@ pub fn build(
         let status = status.clone();
         let banner = banner.clone();
         scope.channel(move |message: Message| -> rustolonia::Result<()> {
+            if let Message::WindowState(next) = message {
+                if let Some(frame) = with_chrome(|window| window.window.clone()).flatten() {
+                    frame.set_window_state(next)?;
+                }
+                return Ok(());
+            }
             let mut state = state.lock().expect("window state lock poisoned");
             let Some(surface) = state.surface.clone() else {
                 return Ok(());
@@ -631,6 +740,7 @@ pub fn build(
                                 window.downloads.clear();
                                 window.downloads_panel.show(&window.downloads)?;
                                 window.history_request = None;
+                                state.leave_fullscreen(&surface, window)?;
                                 state.set_mode(&surface, window, Mode::Server)?;
                             }
                             now::Update::StatusText { tab, text } => {
@@ -667,10 +777,28 @@ pub fn build(
                                 window.downloads.remove(id);
                                 window.downloads_panel.show(&window.downloads)?;
                             }
-                            now::Update::Tab(tab) => window.chrome.tab(tab),
+                            now::Update::Tab(tab) => {
+                                window.chrome.tab(tab);
+                                // Another tab becoming active ends the fullscreen of the page that took it.
+                                if let Some((shown, _)) = window.fullscreen
+                                    && window.chrome.active_tab().is_some_and(|active| active != shown)
+                                {
+                                    state.leave_fullscreen(&surface, window)?;
+                                }
+                            }
                             now::Update::Closed(id) => {
                                 window.status.remove(&id);
                                 window.chrome.closed(id);
+                                if window.fullscreen.is_some_and(|(tab, _)| tab == id) {
+                                    state.leave_fullscreen(&surface, window)?;
+                                }
+                            }
+                            now::Update::Fullscreen { tab, entered, origin } => {
+                                if entered && window.granted.fullscreen && window.chrome.active_tab() == Some(tab) {
+                                    state.enter_fullscreen(&surface, window, tab, &origin)?;
+                                } else if !entered && window.fullscreen.is_some_and(|(shown, _)| shown == tab) {
+                                    state.leave_fullscreen(&surface, window)?;
+                                }
                             }
                             now::Update::Resync => window.chrome.forget_tabs(),
                             now::Update::Prompt(request) => {
@@ -698,6 +826,17 @@ pub fn build(
                             state.set_mode(&surface, window, Mode::Server)?;
                         }
                         Ok(())
+                    })
+                    .transpose()?;
+                }
+                // Taken before the state is locked.
+                Message::WindowState(_) => {}
+                Message::HideHint(hint) => {
+                    with_chrome(|window| {
+                        if window.hints == hint {
+                            window.hint.show(None)?;
+                        }
+                        rustolonia::Result::Ok(())
                     })
                     .transpose()?;
                 }
@@ -784,6 +923,7 @@ pub fn build(
     {
         let mut state = state.lock().expect("window state lock poisoned");
         state.resizes = Some(resizes);
+        state.messages = Some(messages.clone());
         let chrome = (options.client_chrome || options.client_prompts).then(|| {
             let messages = messages.clone();
             let deliver: now::Deliver = Arc::new(move |update| {
@@ -877,6 +1017,19 @@ pub fn build(
                     if *physical_key == Some(rustolonia::PhysicalKey::F4) && modifiers.alt() {
                         return Ok(false);
                     }
+                    // Escape leaves a page's fullscreen, and the page does not see it.
+                    if *down && *key == Some(rustolonia::Key::Escape) {
+                        let exited = with_chrome(|window| {
+                            let tab = window.fullscreen.map(|(tab, _)| tab)?;
+                            state.send_commands(vec![NowBrowserTabCommandMsg::new(tab, Command::EXIT_FULLSCREEN)]);
+                            Some(())
+                        })
+                        .flatten()
+                        .is_some();
+                        if exited {
+                            return Ok(true);
+                        }
+                    }
                     if *down {
                         let found = with_chrome(|window| find_key(&mut state, window, *key, *modifiers))
                             .transpose()?
@@ -929,6 +1082,7 @@ pub fn build(
     layers.children()?.add(banner)?;
     layers.children()?.add(bubble_root)?;
     layers.children()?.add(corner_root)?;
+    layers.children()?.add(hint_root)?;
     layers.children()?.add(card_root)?;
     let window = Window::new()?;
     window.set_title(title)?;
@@ -988,9 +1142,17 @@ fn chrome_pointer(
         return Ok(false);
     }
     if pointer.kind == PointerKind::Pressed && pointer.button == MouseButton::Right {
-        // A secondary press on back or forward lists the history that way.
+        // A secondary press on back or forward lists the history that way, and on a tab opens its menu.
         if let Some((tab, button)) = chrome.history_button(x, y).filter(|_| window.granted.history) {
             state.request_history(window, tab, button);
+        } else if let Some(menu) = chrome.tab_menu(x, y) {
+            let entries: Vec<(String, i32)> = TabMenuEntry::ALL
+                .iter()
+                .zip(0..)
+                .map(|(entry, index)| (entry.label(menu.muted).to_owned(), index))
+                .collect();
+            window.tab_menu_target = Some(menu);
+            window.tab_menu.open(surface.control(), &entries)?;
         }
         return Ok(true);
     }
@@ -1021,6 +1183,9 @@ fn chrome_pointer(
         state.place_pointer(surface)?;
     }
     state.send_commands(commands);
+    if let Some(summary) = window.chrome.take_site_info() {
+        window.site_info.open(surface.control(), &[(summary, 0)])?;
+    }
     state.draw(surface, window)?;
     Ok(true)
 }
