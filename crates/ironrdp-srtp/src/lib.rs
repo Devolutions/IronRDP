@@ -381,7 +381,9 @@ impl SessionKeys {
 
     /// Encrypts the payload after `header_len` with the keystream of packet index `roc || seq` and appends the tag.
     ///
-    /// The HMAC-SHA1 tag of AES-CM authenticates the packet followed by `auth_roc`, which RFC 3711 sets to `roc`.
+    /// The HMAC-SHA1 tag of AES-CM authenticates the packet followed by `auth_roc`, which [RFC 3711] sets to `roc`.
+    ///
+    /// [RFC 3711]: https://www.rfc-editor.org/rfc/rfc3711#section-4.2
     fn protect(
         &self,
         packet: &mut Vec<u8>,

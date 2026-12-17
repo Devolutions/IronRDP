@@ -330,8 +330,8 @@ impl NanoConnection {
         }
         self.now_ms = now_ms;
 
-        // No layer reads RTCP, so SRTCP is dropped here too; a caller that reads it unprotects it with
-        // `SrtpFilterReceiver::unprotect_rtcp`.
+        // No layer reads RTCP, so SRTCP is dropped here like plain RTCP, before its tag is checked, and the receiver
+        // below never sees it.
         if rtp::is_rtcp(datagram) {
             trace!("Dropping RTCP packet");
             return Ok(());

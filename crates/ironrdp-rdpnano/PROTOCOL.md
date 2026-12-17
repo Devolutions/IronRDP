@@ -296,7 +296,8 @@ It differs from the client in these points:
 - The sender stops once its 48-bit counter is used up, where the client's counter wraps and repeats keystream.
 - The sender refuses RTCP rather than protecting it as SRTP.
 - `SrtpFilterReceiver::unprotect_rtcp` keeps one SRTCP replay window per sender SSRC, and refuses GCM SRTCP whose tag it cannot check: without the `E` flag, or with no room for the tag.
-- `NanoConnection` still drops RTCP before the filter, protected or not, since no layer of it reads RTCP; a layer that reads RTCP on a protected connection must call `SrtpFilterReceiver::unprotect_rtcp` itself.
+- `NanoConnection` still drops RTCP before the filter, protected or not and without checking its tag, since no layer of it reads RTCP, and it does not give out its receiver.
+  Reading SRTCP next to a protected connection takes a `SrtpFilterReceiver` of its own, built from the same master keys, whose SRTCP replay windows are its own.
 
 The caller supplies the master keys and salts, the modes and the connection ID; no Windows App session was seen supplying them, so the filter was never run against a session host.
 `ironrdp-rdpnano-tokio` takes the filter in `NanoUdpTransport::connect_with_srtp` and `accept_with_srtp` (its `srtp` feature), and the IronRDP client has no setting for it, since the source of the keys is unknown.

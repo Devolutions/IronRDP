@@ -8,9 +8,9 @@
 //! index are 0.
 //! The receiver also takes SRTCP in the layouts of RFC 3711 and RFC 7714, as the client does; the client's sender has no
 //! SRTCP path.
-//! See [`PROTOCOL.md`] for the layout.
+//! See [SRTP packet layout] for the layout.
 //!
-//! [`PROTOCOL.md`]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-rdpnano/PROTOCOL.md#srtp-packet-layout
+//! [SRTP packet layout]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-rdpnano/PROTOCOL.md#srtp-packet-layout
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -363,8 +363,10 @@ impl SrtpFilterReceiver {
     /// section 3.4); in GCM the packet and its AEAD tag are followed by the `E` flag and index ([RFC 7714] section 9).
     /// The replay window is kept per sender SSRC, where the client keeps one for all of them.
     ///
-    /// [`NanoConnection`](crate::NanoConnection) drops RTCP, protected or not, since none of its layers reads RTCP, so a
-    /// layer that reads RTCP from a protected connection calls this itself.
+    /// [`NanoConnection`](crate::NanoConnection) drops RTCP, protected or not, before checking its tag, since none of its
+    /// layers reads RTCP, and it does not give out its receiver.
+    /// Reading SRTCP next to a protected connection therefore takes a receiver of its own, built from the same master
+    /// keys, whose SRTCP replay windows are its own.
     ///
     /// # Errors
     ///
