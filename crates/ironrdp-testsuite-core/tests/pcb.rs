@@ -204,7 +204,8 @@ fn unterminated_payload_gains_a_counted_terminator() {
     assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), expected);
 }
 
-// oracle: property. Adding a terminator to u16::MAX content units exceeds the count field.
+// oracle: spec MS-RDPEPS §2.2.1.2 defines cchPCB as a 16-bit count.
+// Adding a terminator to u16::MAX content units exceeds the count field.
 #[test]
 fn maximum_unterminated_payload_is_decode_only() {
     let mut wire = (18 + 2 * u32::from(u16::MAX)).to_le_bytes().to_vec();
@@ -218,7 +219,8 @@ fn maximum_unterminated_payload_is_decode_only() {
     assert!(ironrdp_core::encode_vec(&pcb).is_err());
 }
 
-// oracle: property round-trip. A bare array normalizes to the same bytes as its terminated form.
+// oracle: property round-trip
+// oracle: spec MS-RDPEPS §2.2.1.2 counts the UTF-16 array in cchPCB.
 proptest::proptest! {
     #[test]
     fn counted_payload_preserves_all_units(units in proptest::collection::vec(proptest::num::u16::ANY, 0..128)) {
@@ -229,13 +231,22 @@ proptest::proptest! {
         wire.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
         wire.extend_from_slice(&[0, 0]);
         let pcb = ironrdp_core::decode::<PreconnectionBlob>(&wire).unwrap();
-        proptest::prop_assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), wire.as_slice());
-        if units.last().is_some_and(|unit| *unit != 0) {
-            let mut bare = wire[..wire.len()-2].to_vec();
-            bare[..4].copy_from_slice(&(18 + 2 * u32::from(count-1)).to_le_bytes());
-            bare[16..18].copy_from_slice(&(count-1).to_le_bytes());
-            let pcb = ironrdp_core::decode::<PreconnectionBlob>(&bare).unwrap();
-            proptest::prop_assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), wire);
-        }
+        proptest::prop_assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), wire);
+    }
+
+    // oracle: property idempotence. A bare array normalizes to its counted, terminated form.
+    #[test]
+    fn bare_payload_gains_one_terminator(mut units in proptest::collection::vec(proptest::num::u16::ANY, 0..128), last in 1..=u16::MAX) {
+        units.push(last);
+        let count = u16::try_from(units.len()).unwrap();
+        let mut bare = (18 + 2 * u32::from(count)).to_le_bytes().to_vec();
+        bare.extend_from_slice(&[0,0,0,0,2,0,0,0,0,0,0,0]);
+        bare.extend_from_slice(&count.to_le_bytes());
+        bare.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
+        let pcb = ironrdp_core::decode::<PreconnectionBlob>(&bare).unwrap();
+        bare[..4].copy_from_slice(&(20 + 2 * u32::from(count)).to_le_bytes());
+        bare[16..18].copy_from_slice(&(count+1).to_le_bytes());
+        bare.extend_from_slice(&[0,0]);
+        proptest::prop_assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), bare);
     }
 }

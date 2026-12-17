@@ -37,11 +37,11 @@ pub struct PreconnectionBlob {
     /// can be obfuscated.
     pub id: u32,
     /// Opaque V2 payload, including any unpaired UTF-16 surrogates.
-    /// A zero character count denotes an absent payload ([MS-RDPEPS 3.1.5.2]).
+    /// A zero character count denotes an absent payload ([MS-RDPEPS 3.1.5.2 Sending the RDP_PRECONNECTION_PDU_V2]).
     /// Unterminated input is accepted, but sending a present payload always adds a counted terminator.
     /// A full 65535-unit unterminated array therefore cannot be re-encoded.
     ///
-    /// [MS-RDPEPS 3.1.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeps/
+    /// [MS-RDPEPS 3.1.5.2 Sending the RDP_PRECONNECTION_PDU_V2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeps/
     pub v2_payload: Option<CchString>,
 }
 
@@ -103,7 +103,9 @@ impl<'de> Decode<'de> for PreconnectionBlob {
                 if content.ends_with(&[0, 0]) {
                     Some(CchString::decode_owned(&mut ReadCursor::new(field))?)
                 } else {
-                    CchString::from_utf16le_bytes(content)
+                    Some(CchString::from_utf16le_bytes(content).ok_or_else(|| {
+                        invalid_field_err(Self::NAME, "wszPCB", "incomplete UTF-16 unit", Some(src.pos()))
+                    })?)
                 }
             }
         } else {
@@ -155,7 +157,7 @@ impl Encode for PreconnectionBlob {
     fn size(&self) -> usize {
         Self::FIXED_PART_SIZE
             + match &self.v2_payload {
-                Some(payload) => payload.size(),
+                Some(payload) => payload.size(),             // cchPCB and wszPCB
                 None if self.version == PcbVersion::V2 => 2, // cchPCB
                 None => 0,
             }
