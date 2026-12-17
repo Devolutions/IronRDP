@@ -2,7 +2,10 @@
 
 [The catalog](optional-checks.json) lists checks a model may recommend for a pull request.
 Use the catalog from a trusted revision.
-In shadow mode, record recommendations by catalog version, check ID and PR head SHA.
+In shadow mode, record the catalog version and recommended check IDs for each eligible PR head SHA, including an empty list when no checks are recommended.
+Record service errors and invalid responses separately from valid empty selections.
+To measure missed failures, compare independent results across all eligible heads, including checks the model did not recommend.
+Treat failed attempts as unknown selections.
 Never execute recommendations, acquire captures, change guaranteed runs or gate a merge on the selection.
 Keep IDs stable across test moves, assign a new ID for a different scenario and increment the catalog version when entries change.
 
