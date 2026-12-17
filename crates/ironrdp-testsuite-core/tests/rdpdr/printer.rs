@@ -175,21 +175,21 @@ fn printer_cache_data_pdus_round_trip() {
     let pdus = [
         PrinterCacheData::Add(AddPrinterCacheData {
             port_dos_name: "PRN2".to_owned(),
-            pnp_name: String::new(),
-            driver_name: "Server Driver".to_owned(),
-            printer_name: r"\\print\Office".to_owned(),
+            pnp_name: "".into(),
+            driver_name: "Server Driver".into(),
+            printer_name: r"\\print\Office".into(),
             config_data: vec![1, 2, 3, 4],
         }),
         PrinterCacheData::Update(UpdatePrinterCacheData {
-            printer_name: "Office".to_owned(),
+            printer_name: "Office".into(),
             config_data: vec![5; 300],
         }),
         PrinterCacheData::Delete(DeletePrinterCacheData {
-            printer_name: "Office".to_owned(),
+            printer_name: "Office".into(),
         }),
         PrinterCacheData::Rename(RenamePrinterCacheData {
-            old_printer_name: "Office".to_owned(),
-            new_printer_name: "Office (renamed)".to_owned(),
+            old_printer_name: "Office".into(),
+            new_printer_name: "Office (renamed)".into(),
         }),
     ];
 
@@ -201,7 +201,7 @@ fn printer_cache_data_pdus_round_trip() {
     }
 
     let update = encode_vec(&PrinterCacheData::Update(UpdatePrinterCacheData {
-        printer_name: "Office".to_owned(),
+        printer_name: "Office".into(),
         config_data: vec![7, 8],
     }))
     .unwrap();
@@ -221,14 +221,14 @@ fn printer_cache_data_pdus_round_trip() {
 #[test]
 fn printer_cache_data_rejects_truncated_and_unknown_events() {
     let mut truncated = encode_vec(&PrinterCacheData::Delete(DeletePrinterCacheData {
-        printer_name: "Office".to_owned(),
+        printer_name: "Office".into(),
     }))
     .unwrap();
     truncated.pop();
     assert!(decode::<PrinterCacheData>(&truncated).is_err());
 
     let mut unknown = encode_vec(&PrinterCacheData::Delete(DeletePrinterCacheData {
-        printer_name: "Office".to_owned(),
+        printer_name: "Office".into(),
     }))
     .unwrap();
     unknown[4..8].copy_from_slice(&9u32.to_le_bytes());
@@ -252,18 +252,18 @@ fn printer_cache_data_persists_and_replays_as_cached_fields() {
     for pdu in [
         PrinterCacheData::Add(AddPrinterCacheData {
             port_dos_name: "PRN1".to_owned(),
-            pnp_name: String::new(),
-            driver_name: "Server Driver".to_owned(),
-            printer_name: "Office".to_owned(),
+            pnp_name: "".into(),
+            driver_name: "Server Driver".into(),
+            printer_name: "Office".into(),
             config_data: vec![1, 2, 3],
         }),
         PrinterCacheData::Update(UpdatePrinterCacheData {
-            printer_name: "Office".to_owned(),
+            printer_name: "Office".into(),
             config_data: vec![4, 5],
         }),
         // Not announced by this client: ignored.
         PrinterCacheData::Update(UpdatePrinterCacheData {
-            printer_name: "Elsewhere".to_owned(),
+            printer_name: "Elsewhere".into(),
             config_data: vec![6],
         }),
     ] {
@@ -289,7 +289,7 @@ fn printer_cache_data_persists_and_replays_as_cached_fields() {
     // Configuration produced for the server driver is replayed with it.
     assert!(rdpdr.process(&device_reply(42, NtStatus::SUCCESS)).unwrap().is_empty());
     let update = PrinterCacheData::Update(UpdatePrinterCacheData {
-        printer_name: "Office".to_owned(),
+        printer_name: "Office".into(),
         config_data: vec![6, 7],
     });
     rdpdr.process(&encode_vec(&update).unwrap()).unwrap();
@@ -345,17 +345,17 @@ fn renamed_printer_is_announced_with_the_new_name_on_the_next_connection() {
 
     for pdu in [
         PrinterCacheData::Rename(RenamePrinterCacheData {
-            old_printer_name: "Office".to_owned(),
-            new_printer_name: "Office 2".to_owned(),
+            old_printer_name: "Office".into(),
+            new_printer_name: "Office 2".into(),
         }),
         // Later messages use the new name.
         PrinterCacheData::Update(UpdatePrinterCacheData {
-            printer_name: "Office 2".to_owned(),
+            printer_name: "Office 2".into(),
             config_data: vec![1, 2],
         }),
         // The old name no longer refers to the printer.
         PrinterCacheData::Update(UpdatePrinterCacheData {
-            printer_name: "Office".to_owned(),
+            printer_name: "Office".into(),
             config_data: vec![3],
         }),
     ] {
@@ -385,14 +385,14 @@ fn renamed_printer_is_announced_with_the_new_name_on_the_next_connection() {
 
     // Renaming back to the local name needs no record.
     let rename_back = PrinterCacheData::Rename(RenamePrinterCacheData {
-        old_printer_name: "Office 2".to_owned(),
-        new_printer_name: "Office".to_owned(),
+        old_printer_name: "Office 2".into(),
+        new_printer_name: "Office".into(),
     });
     rdpdr.process(&encode_vec(&rename_back).unwrap()).unwrap();
     assert_eq!(store.load("Office").unwrap().unwrap().printer_name, None);
 
     let delete = PrinterCacheData::Delete(DeletePrinterCacheData {
-        printer_name: "Office".to_owned(),
+        printer_name: "Office".into(),
     });
     rdpdr.process(&encode_vec(&delete).unwrap()).unwrap();
     assert_eq!(store.load("Office").unwrap(), None);
@@ -408,8 +408,8 @@ fn rename_to_an_empty_name_is_ignored() {
     announce_after_logon(&mut rdpdr);
 
     let rename = PrinterCacheData::Rename(RenamePrinterCacheData {
-        old_printer_name: "Office".to_owned(),
-        new_printer_name: String::new(),
+        old_printer_name: "Office".into(),
+        new_printer_name: "".into(),
     });
     rdpdr.process(&encode_vec(&rename).unwrap()).unwrap();
 
@@ -424,7 +424,7 @@ fn malformed_printer_messages_fail_the_channel() {
         .with_printer_cache_store(Arc::new(InMemoryRdpdrPrinterCacheStore::new()))
         .with_redirected_printer(RdpdrPrinter::new(42, "Office".to_owned(), "Driver".to_owned()));
     let mut truncated_cache_data = encode_vec(&PrinterCacheData::Delete(DeletePrinterCacheData {
-        printer_name: "Office".to_owned(),
+        printer_name: "Office".into(),
     }))
     .unwrap();
     truncated_cache_data.pop();
@@ -490,7 +490,7 @@ fn printer_cache_data_without_a_store_is_ignored() {
     let mut rdpdr = Rdpdr::new(Box::new(NoopRdpdrBackend), "IronRDP".to_owned())
         .with_redirected_printer(RdpdrPrinter::new(42, "Office".to_owned(), "Driver".to_owned()));
     let update = PrinterCacheData::Update(UpdatePrinterCacheData {
-        printer_name: "Office".to_owned(),
+        printer_name: "Office".into(),
         config_data: vec![1],
     });
 
@@ -633,14 +633,14 @@ fn add_cache_data_for_a_manual_queue_matches_the_redirected_port() {
     for pdu in [
         PrinterCacheData::Add(AddPrinterCacheData {
             port_dos_name: "PRN1".to_owned(),
-            pnp_name: String::new(),
-            driver_name: "Server Driver".to_owned(),
-            printer_name: "Manual".to_owned(),
+            pnp_name: "".into(),
+            driver_name: "Server Driver".into(),
+            printer_name: "Manual".into(),
             config_data: vec![1],
         }),
         // Later messages use the manual queue's name.
         PrinterCacheData::Update(UpdatePrinterCacheData {
-            printer_name: "Manual".to_owned(),
+            printer_name: "Manual".into(),
             config_data: vec![2],
         }),
     ] {
@@ -691,7 +691,7 @@ fn update_drops_a_cached_driver_the_session_does_not_announce() {
     assert!(rdpdr.process(&device_reply(42, NtStatus::SUCCESS)).unwrap().is_empty());
 
     let update = PrinterCacheData::Update(UpdatePrinterCacheData {
-        printer_name: "Office".to_owned(),
+        printer_name: "Office".into(),
         config_data: vec![2],
     });
     rdpdr.process(&encode_vec(&update).unwrap()).unwrap();
@@ -711,9 +711,9 @@ fn update_drops_a_cached_driver_the_session_does_not_announce() {
 fn add_cache_data_omits_an_empty_pnp_name() {
     let add = PrinterCacheData::Add(AddPrinterCacheData {
         port_dos_name: "PRN1".to_owned(),
-        pnp_name: String::new(),
-        driver_name: "D".to_owned(),
-        printer_name: "P".to_owned(),
+        pnp_name: "".into(),
+        driver_name: "D".into(),
+        printer_name: "P".into(),
         config_data: Vec::new(),
     });
     let encoded = encode_vec(&add).unwrap();
@@ -721,4 +721,35 @@ fn add_cache_data_omits_an_empty_pnp_name() {
     // Header (4), EventId (4), PortDosName (8), then PnPNameLen.
     assert_eq!(read_u32(&encoded[16..]), 0);
     assert_eq!(decode::<PrinterCacheData>(&encoded).unwrap(), add);
+}
+
+// oracle: regression. A cache delete must not turn a malformed name into another queue's identity.
+#[test]
+fn printer_cache_preserves_an_unpaired_surrogate() {
+    let mut wire = encode_vec(&PrinterCacheData::Delete(DeletePrinterCacheData {
+        printer_name: "P".into(),
+    }))
+    .unwrap();
+    // Shared header, event ID, and byte count precede the UTF-16 name.
+    wire[12..14].copy_from_slice(&0xd800u16.to_le_bytes());
+    let decoded = decode::<PrinterCacheData>(&wire).unwrap();
+    assert_eq!(encode_vec(&decoded).unwrap(), wire);
+}
+
+// oracle: regression. Lossy decoding aliases a lone surrogate to a queue named U+FFFD.
+#[test]
+fn invalid_printer_name_cannot_delete_the_replacement_character_queue() {
+    let store = Arc::new(InMemoryRdpdrPrinterCacheStore::new());
+    let queue = "\u{fffd}";
+    let mut rdpdr = Rdpdr::new(Box::new(NoopRdpdrBackend), "IronRDP".to_owned())
+        .with_printer_cache_store(store.clone())
+        .with_redirected_printer(RdpdrPrinter::new(42, queue.to_owned(), "Local Driver".to_owned()));
+    let _ = announce_after_logon(&mut rdpdr);
+    rdpdr.process(&device_reply(42, NtStatus::SUCCESS)).unwrap();
+    store.save(queue, &RdpdrPrinterCacheEntry::default()).unwrap();
+    let delete = PrinterCacheData::Delete(DeletePrinterCacheData {
+        printer_name: ironrdp_str::unframed::UnframedString::from_wire_units(vec![0xd800]),
+    });
+    rdpdr.process(&encode_vec(&delete).unwrap()).unwrap();
+    assert!(store.load(queue).unwrap().is_some());
 }

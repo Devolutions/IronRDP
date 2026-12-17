@@ -1193,10 +1193,12 @@ impl Rdpdr {
     /// [MS-RDPEPC 3.2.5.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/
     fn handle_printer_cache_data(&mut self, pdu: PrinterCacheData) {
         let Some(store) = self.printer_cache_store.clone() else {
-            debug!(
-                printer = pdu.printer_name(),
-                "Ignoring printer cache data without a cache store"
-            );
+            debug!("Ignoring printer cache data without a cache store");
+            return;
+        };
+        // Lossy conversion can alias two distinct queue names and update the wrong cache entry.
+        let Ok(server_name) = pdu.printer_name().to_native() else {
+            warn!("Ignoring printer cache data with an invalid queue name");
             return;
         };
         // An add event names the queue a user created on the redirected port, which may differ
@@ -1208,7 +1210,7 @@ impl Rdpdr {
         let Some(index) = self
             .printers
             .iter()
-            .position(|redirected| redirected.server_name == pdu.printer_name())
+            .position(|redirected| redirected.server_name == server_name)
             .or_else(|| {
                 let port_dos_name = port_dos_name?;
                 self.printers.iter().position(|redirected| {
@@ -1219,7 +1221,7 @@ impl Rdpdr {
             })
         else {
             warn!(
-                printer = pdu.printer_name(),
+                printer = %server_name,
                 "Ignoring printer cache data for a printer this client did not announce"
             );
             return;
@@ -1231,17 +1233,21 @@ impl Rdpdr {
 
         let result = match &pdu {
             PrinterCacheData::Add(pdu) if pdu.config_data.len() <= MAX_PRINTER_CACHE_DATA_BYTES => {
-                let driver_name = (!pdu.driver_name.is_empty()).then(|| pdu.driver_name.clone());
+                let Ok(driver_name) = pdu.driver_name.to_native() else {
+                    warn!("Ignoring printer cache data with an invalid driver name");
+                    return;
+                };
+                let driver_name = (!driver_name.is_empty()).then(|| driver_name.into_owned());
                 // The server queue now uses the manually installed driver and name, so later
                 // messages refer to it, and the next connection announces it (MS-RDPEPC 3.2.5.1.3).
                 if let Some(driver_name) = &driver_name {
                     redirected.announced_driver.clone_from(driver_name);
                 }
-                redirected.server_name.clone_from(&pdu.printer_name);
+                redirected.server_name = server_name.to_string();
                 store.0.save(
                     &printer_name,
                     &RdpdrPrinterCacheEntry {
-                        printer_name: recorded_name(&pdu.printer_name),
+                        printer_name: recorded_name(&server_name),
                         config_driver_name: Some(
                             driver_name
                                 .clone()
@@ -1273,29 +1279,33 @@ impl Rdpdr {
             }
             PrinterCacheData::Add(_) | PrinterCacheData::Update(_) => {
                 warn!(
-                    printer = pdu.printer_name(),
+                    printer = %server_name,
                     limit = MAX_PRINTER_CACHE_DATA_BYTES,
                     "Ignoring oversized printer cache data"
                 );
                 return;
             }
             PrinterCacheData::Delete(_) => store.0.delete(&printer_name),
-            PrinterCacheData::Rename(pdu) if pdu.new_printer_name.is_empty() => {
-                warn!(printer = %pdu.old_printer_name, "Ignoring a rename to an empty printer name");
+            PrinterCacheData::Rename(pdu) if pdu.new_printer_name.wire_size() == 0 => {
+                warn!(printer = %server_name, "Ignoring a rename to an empty printer name");
                 return;
             }
             PrinterCacheData::Rename(pdu) => {
-                redirected.server_name.clone_from(&pdu.new_printer_name);
+                let Ok(new_name) = pdu.new_printer_name.to_native() else {
+                    warn!("Ignoring a rename to an invalid printer name");
+                    return;
+                };
+                redirected.server_name = new_name.into_owned();
                 store.0.load(&printer_name).and_then(|entry| {
                     let mut entry = entry.unwrap_or_default();
-                    entry.printer_name = recorded_name(&pdu.new_printer_name);
+                    entry.printer_name = recorded_name(&redirected.server_name);
                     store.0.save(&printer_name, &entry)
                 })
             }
         };
         match result {
-            Ok(()) => debug!(printer = pdu.printer_name(), "Updated printer cache data"),
-            Err(error) => warn!(%error, printer = pdu.printer_name(), "Failed to update printer cache data"),
+            Ok(()) => debug!(printer = %server_name, "Updated printer cache data"),
+            Err(error) => warn!(%error, printer = %server_name, "Failed to update printer cache data"),
         }
     }
 
