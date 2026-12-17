@@ -4908,6 +4908,8 @@ pub struct FileFsVolumeInformation {
 }
 
 impl FileFsVolumeInformation {
+    const TERMINATOR_SIZE: usize = size_of::<u16>();
+
     pub fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(in: dst, size: self.size());
         dst.write_i64(self.volume_creation_time);
@@ -4915,7 +4917,7 @@ impl FileFsVolumeInformation {
         dst.write_u32(cast_length!(
             "FileFsVolumeInformation::encode",
             "volume_label_length",
-            self.volume_label.wire_size() + 2, in: dst)?);
+            self.volume_label.wire_size() + Self::TERMINATOR_SIZE, in: dst)?);
         dst.write_u8(self.supports_objects.into());
         // MS-RDPEFS requires the FileFsVolumeInformation reserved byte to be
         // omitted from the RDPDR query-volume response.
@@ -4952,7 +4954,7 @@ impl FileFsVolumeInformation {
         + 4 // VolumeSerialNumber
         + 4 // VolumeLabelLength
         + 1 // SupportsObjects
-        + self.volume_label.wire_size() + 2
+        + self.volume_label.wire_size() + Self::TERMINATOR_SIZE
     }
 }
 
@@ -6045,6 +6047,19 @@ mod tests {
         assert!(decoded.path.is_empty());
     }
 
+    // oracle: property round-trip
+    #[test]
+    fn volume_label_preserves_a_lone_surrogate() {
+        let mut wire = [0; 21];
+        wire[12] = 4; // VolumeLabelLength includes the terminator.
+        wire[17..19].copy_from_slice(&0xd800u16.to_le_bytes());
+        let decoded = FileFsVolumeInformation::decode(&mut ReadCursor::new(&wire)).unwrap();
+        assert!(decoded.volume_label.to_native().is_err());
+        let mut encoded = vec![0; decoded.size()];
+        decoded.encode(&mut WriteCursor::new(&mut encoded)).unwrap();
+        assert_eq!(encoded, wire);
+    }
+
     #[test]
     fn volume_information_label_uses_the_rdpdr_layout() {
         let volume = FileFsVolumeInformation {
@@ -6068,13 +6083,6 @@ mod tests {
             4
         );
         assert_eq!(&volume_bytes[17..], &[b'C', 0, 0, 0]);
-
-        volume_bytes[17..19].copy_from_slice(&0xd800u16.to_le_bytes());
-        let decoded = FileFsVolumeInformation::decode(&mut ReadCursor::new(&volume_bytes)).unwrap();
-        assert!(decoded.volume_label.to_native().is_err());
-        let mut encoded = vec![0; decoded.size()];
-        decoded.encode(&mut WriteCursor::new(&mut encoded)).unwrap();
-        assert_eq!(encoded, volume_bytes);
 
         let mut attribute_bytes = vec![0; attributes.size()];
         attributes

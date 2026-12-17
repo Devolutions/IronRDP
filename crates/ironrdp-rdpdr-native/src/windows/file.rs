@@ -1209,7 +1209,7 @@ mod tests {
             panic!("attribute query must return FileFsAttributeInformation");
         };
         assert_ne!(attribute_information.max_component_name_len, 0);
-        assert!(attribute_information.file_system_name.utf16_len() > 0);
+        assert!(0 < attribute_information.file_system_name.utf16_len());
 
         let full_size_information = query_volume_information_inner(
             &backend,
