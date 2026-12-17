@@ -176,3 +176,35 @@ test("one compound report may cover two inventory defects with one candidate dis
   assert.equal(quality.verifier.severeRetained, 1);
   assert.equal(quality.verifier.dispositionCompleteReviews, 1);
 });
+
+// oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
+test("an unrelated disputed claim cannot erase a known miss on the same change", () => {
+  const { buildBlindPacket } = require("./benchmark-report");
+  const evaluations = [{ caseId: "a", profileId: "R0", status: "complete",
+    final: { findings: [{ title: "Which surface?", rationale: "The specification is silent" }] } }];
+  const id = buildBlindPacket(evaluations).findings[0].id;
+  const report = buildBenchmarkReport({
+    manifest: loadProfiles(), cases: [{ id: "a" }], evaluations,
+    inventory: { version: 2, defects: [{ id: "row-order", caseId: "a", severity: "medium" }] },
+    adjudication: { inventoryVersion: 2, judgments: [
+      { id, verdict: "unresolved", inventoryMatch: false, source: "example.rs:1",
+        rationale: "The dispute concerns surface selection, independent of row order" },
+    ] },
+  });
+  const { quality } = report.rosters[0];
+  assert.equal(quality.unresolvedFinalFindings, 1);
+  assert.equal(quality.operationalRecall, 0);
+  assert.equal(quality.precision, null);
+});
+
+// oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
+test("a single fully billed profile cannot establish a frontier against unknown bills", () => {
+  const report = buildBenchmarkReport({
+    manifest: loadProfiles(), cases: [{ id: "a" }],
+    inventory: { version: 1, defects: [{ id: "known", caseId: "a", severity: "high" }] },
+    evaluations: [{ profileId: "R0", caseId: "a", status: "failed" }],
+    attempts: [{ profileId: "R0", caseId: "a", outcome: "terminal",
+      diagnostics: { providerAttempts: [{ usage: { cost: 1 } }] } }],
+  });
+  assert.equal(report.priceAndQuality[0].paretoCostRecall, null);
+});

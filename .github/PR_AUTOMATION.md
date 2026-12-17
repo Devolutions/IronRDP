@@ -39,6 +39,7 @@ A fresh run still respects the [review policy](#classification-and-review-policy
 
 [Benchmark profiles](pr-automation/benchmarks/profiles/README.md) describe the five complete configurations and the limits of their public evidence.
 R0 uses the ten model assignments from [#2818](https://github.com/Devolutions/IronRDP/pull/2818) at high effort.
+The [December 2026 comparison](pr-automation/benchmarks/results/2026-12-17/README.md) retains R0 because the lower observed costs came with additional high-severity misses.
 The comparison holds prompts, tools, routing, stage budgets and validation constant.
 The local runner reads the [versioned corpus](pr-automation/benchmarks/corpus-v1/README.md) and never publishes results on GitHub.
 

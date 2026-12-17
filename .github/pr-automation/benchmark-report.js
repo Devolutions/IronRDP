@@ -230,7 +230,7 @@ function compareCostsAndQuality(rosters) {
     precision: roster.quality.precision,
     completionRate: roster.completionRate,
     severeMisses: roster.quality.severeMisses,
-    paretoCostRecall: !ready.includes(roster) ? null : !ready.some((other) =>
+    paretoCostRecall: ready.length !== rosters.length ? null : !ready.some((other) =>
       other.cost.totalUsd <= roster.cost.totalUsd &&
       other.quality.operationalRecall >= roster.quality.operationalRecall &&
       (other.cost.totalUsd < roster.cost.totalUsd ||

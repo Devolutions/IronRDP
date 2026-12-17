@@ -7,7 +7,7 @@ const { attempts, digest, read, save, stage } = require("./benchmark-ledger");
 const { evaluate, invoke, source, trustedFiles } = require("./benchmark-action");
 const { protocolSources, treeHash } = require("./benchmark-evidence");
 const { planProbes, preflight } = require("./benchmark-preflight");
-const { loadCorpus, QUOTAS, sha256, git } = require("./benchmark-corpus");
+const { loadCorpus, loadInventory, QUOTAS, sha256, git } = require("./benchmark-corpus");
 
 function identity() {
   const plan = planProbes();
@@ -183,7 +183,7 @@ async function execute(directory, apiKey) {
 
 function report(directory) {
   const { buildBenchmarkReport, buildBlindPacket, renderBenchmarkReport } = require("./benchmark-report");
-  const { cases, selection, directory: data, sha256: corpus } = loadCorpus();
+  const { cases, selection, sha256: corpus } = loadCorpus();
   const manifest = read(path.join(directory, "experiment.json"));
   if (digest(manifest) !== read(path.join(directory, "experiment.sha256")) || corpus !== manifest.fixed.corpus) {
     throw Error("Report inputs do not match this experiment");
@@ -207,10 +207,12 @@ function report(directory) {
   const ends = ledger.filter((row) => row.phase === "primary").map((row) => row.started + row.durationMs);
   const adjudication = path.join(directory, "adjudication.json");
   const inventory = path.join(directory, "inventory.json");
+  const charges = path.join(directory, "reconciled-costs.json");
   save(path.join(directory, "blind.json"), buildBlindPacket(evaluations));
   const result = buildBenchmarkReport({
     cases, evaluations, attempts: ledger, manifest: manifest.fixed, corpusVersion: selection.version,
-    inventory: read(fs.existsSync(inventory) ? inventory : path.join(data, "evaluator/defects.json")),
+    inventory: fs.existsSync(inventory) ? read(inventory) : loadInventory(),
+    reconciledCosts: fs.existsSync(charges) ? read(charges) : {},
     adjudication: fs.existsSync(adjudication) ? read(adjudication) : null,
     wallTimeMs: evaluations.length === 80 && starts.length && ends.every(Number.isFinite)
       ? Math.max(...ends) - Math.min(...starts) : null,

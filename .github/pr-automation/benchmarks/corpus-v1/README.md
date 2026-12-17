@@ -1,5 +1,6 @@
 # IronRDP review benchmark corpus v1
 
+The default scoring inventory applies [version 2 corrections and additions](../results/2026-12-17/inventory-v2.json) to the original evaluator cards.
 The 16 cases retain original IronRDP pull request comparisons with a documented defect before its correction.
 The production size quotas exercise different diff sizes while giving the evaluation more observations on smaller changes.
 

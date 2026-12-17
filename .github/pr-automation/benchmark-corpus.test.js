@@ -47,3 +47,15 @@ test("the committed corpus is complete and follows its recorded screened order",
   assert.equal(new Set(cases.map((row) => row.number)).size, 16);
   assert.equal(selection.screening.filter((row) => row.disposition === "accepted").length, 16);
 });
+
+// oracle: regression https://github.com/Devolutions/IronRDP/commit/f50d31b6ffb1ba05d6b4b8102f70be11ae121450
+test("the default inventory attributes checkout failure to the added token input", () => {
+  const { loadInventory, loadCorpus } = require("./benchmark-corpus");
+  const { cases } = loadCorpus();
+  const inventory = loadInventory();
+  assert.equal(inventory.version, 2);
+  const labeler = inventory.defects.filter((item) => item.caseId === "pr-1494");
+  assert.deepEqual(labeler.map((item) => item.correctiveCommit), ["f50d31b6ffb1ba05d6b4b8102f70be11ae121450"]);
+  assert.equal(new Set(inventory.defects.map((item) => item.id)).size, inventory.defects.length);
+  assert.deepEqual(new Set(inventory.defects.map((item) => item.caseId)), new Set(cases.map((item) => item.id)));
+});

@@ -199,7 +199,16 @@ function restoreCase(row, { source, destination, directory = DIRECTORY }) {
   return destination;
 }
 
+// The selection digest binds the original cards. Corrections and new defects
+// belong to a separate scoring version so no replay inputs need to change.
+function loadInventory() {
+  const original = readJson(DIRECTORY, "evaluator/defects.json");
+  const revision = readJson(DIRECTORY, "../results/2026-12-17/inventory-v2.json");
+  const retained = original.defects.filter(({ id }) => !revision.withdrawn.includes(id));
+  return { version: revision.version, defects: [...retained, ...revision.additions] };
+}
+
 module.exports = {
-  ATTRIBUTES_PATH, DIRECTORY, QUOTAS, RANK_VERSION, evidenceAt, filesAt, git, hashJson, loadCorpus,
+  ATTRIBUTES_PATH, DIRECTORY, QUOTAS, RANK_VERSION, evidenceAt, filesAt, git, hashJson, loadCorpus, loadInventory,
   rankCandidates, restoreCase, sha256, sizeOf,
 };

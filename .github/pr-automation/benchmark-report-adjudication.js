@@ -209,7 +209,7 @@ function scoreQuality(evaluation, caseDefects, judgments) {
   const confirmed = new Set(delivered.bugIds);
   const seen = new Set(discovered.bugIds);
   const unresolved = judgedFindings.filter(({ judgment }) => judgment.verdict === "unresolved");
-  const unspecifiedMatch = unresolved.some(({ judgment }) => !judgment.issueId);
+  const unspecifiedMatch = unresolved.some(({ judgment }) => !judgment.issueId && judgment.inventoryMatch !== false);
   const possibleMatches = new Set(unresolved.map(({ judgment }) => judgment.issueId));
   const unmatched = caseDefects.filter((defect) => !confirmed.has(defect.id));
   const pending = unmatched.filter(({ id }) => unspecifiedMatch || possibleMatches.has(id));

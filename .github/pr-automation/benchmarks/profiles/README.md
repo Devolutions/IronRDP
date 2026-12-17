@@ -55,12 +55,15 @@ Keep model output, private provenance, and defect cards outside reviewer access.
 Pass adjudication as a JSON object with `inventoryVersion` and a `judgments` array.
 Each judgment contains its packet `id`, `verdict` (`bug`, `suggestion`, `unsupported` or `unresolved`), `rationale`, and frozen `source` location.
 The `bug` verdict requires an `issueId` from the same case in the specified inventory.
+Use `additionalIssueIds` for distinct verified bugs described in a single claim with one disposition.
 An unresolved claim may reference a tentative `issueId`.
+Set `inventoryMatch` to `false` only when the disputed behavior is independent of every known issue on that PR.
 An optional `routing` array contains independent case judgments with `caseId`, `legitimate`, `requiredReviewers`, `allowedReviewers`, `rationale`, and `source`.
 Adjudication without direct evidence stays unresolved.
 
 The report consumes the append-only invocation ledger with bounded per-HTTP-attempt diagnostics.
-A reconciled provider charge can be supplied by generation ID without another model request.
+To reconcile missing charges without another model request, save a private `reconciled-costs.json` object mapping generation IDs to verified USD totals in the experiment directory and rerun `report`.
+Use the [generation metadata endpoint](https://openrouter.ai/docs/api/api-reference/generations/get-generation) and omit unresolved IDs.
 A price estimate requires an unambiguous, sourced rate matched to the requested model and reported provider, with explicitly labeled historical estimate or current repricing.
 Supply supported rates in dollars per million tokens for `prompt`, `completion`, and any `cacheRead` or `cacheWrite` components, and dollars per call for `request`.
 Cache counts are interpreted as components already included in input, and reasoning tokens as part of output.
