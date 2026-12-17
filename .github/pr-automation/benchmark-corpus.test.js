@@ -59,3 +59,33 @@ test("the default inventory attributes checkout failure to the added token input
   assert.equal(new Set(inventory.defects.map((item) => item.id)).size, inventory.defects.length);
   assert.deepEqual(new Set(inventory.defects.map((item) => item.caseId)), new Set(cases.map((item) => item.id)));
 });
+
+
+// oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
+test("a later correction must strictly follow the original commit and merge instants", async (t) => {
+  const { discover } = require("./benchmark-corpus-discover");
+  const originalAt = "2026-02-20T09:00:00Z";
+  const mergedAt = "2026-02-20T10:00:00Z";
+  const correctionAt = "2026-02-20T11:00:00Z";
+  const head = "a".repeat(40);
+  for (const [name, committedDate, mergeDate, date, expected] of [
+    ["later despite an earlier clock time", originalAt, mergedAt, "2026-02-20T06:00:00-05:00", 1],
+    ["earlier despite a later clock time", originalAt, mergedAt, "2026-02-20T18:30:00+09:00", 0],
+    ["equal to the merge", originalAt, mergedAt, "2026-02-20T19:00:00+09:00", 0],
+    ["equal to the original commit", originalAt, "2026-02-20T08:00:00Z", "2026-02-20T18:00:00+09:00", 0],
+    ["malformed original timestamp", "2026-01-xxT09:00:00Z", mergedAt, correctionAt, 0],
+    ["missing merge timestamp", originalAt, undefined, correctionAt, 0],
+    ["missing correction timestamp", originalAt, mergedAt, undefined, 0],
+    ["timezone-free correction timestamp", originalAt, mergedAt, "2026-02-20T11:00:00", 0],
+    ["impossible correction date", originalAt, mergedAt, "2026-02-30T19:00:00+09:00", 0],
+  ]) {
+    await t.test(name, () => {
+      const pr = { number: 10, baseRefName: "master", headRefOid: head, mergedAt: mergeDate,
+        mergeCommit: { oid: "b".repeat(40) }, commits: {
+          totalCount: 1, nodes: [{ commit: { oid: head, committedDate } }],
+        } };
+      const later = { number: 11, title: "fix: correct the behavior", body: "Fixes #10.", date, oid: "c".repeat(40) };
+      assert.equal(discover([pr], [later]).length, expected);
+    });
+  }
+});

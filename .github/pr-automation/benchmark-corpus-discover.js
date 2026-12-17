@@ -7,6 +7,15 @@ const FIX = /^fix(?:\([^)]+\))?!?:/i;
 const REGRESSION = /\b(?:regression|regressed|follow[- ]?up)\b/i;
 const PR_LINK = /(?:https:\/\/github\.com\/Devolutions\/IronRDP\/pull\/|#)(\d+)\b/gi;
 const REPOSITORY = "Devolutions/IronRDP";
+const INSTANT = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function instant(value) {
+  if (typeof value !== "string" || !INSTANT.test(value)) return NaN;
+  const day = value.slice(0, 10);
+  const midnight = new Date(day);
+  if (!Number.isFinite(midnight.getTime()) || midnight.toISOString().slice(0, 10) !== day) return NaN;
+  return Date.parse(value);
+}
 
 function lead(pr, original, correction, kind) {
   return {
@@ -30,12 +39,15 @@ function discover(pullRequests, history, corroborated = []) {
   for (const correction of history) {
     const { title, body, date, number: correctivePr } = correction;
     if (!FIX.test(title) && !REGRESSION.test(title + " " + body)) continue;
+    const correctedAt = instant(date);
+    if (!Number.isFinite(correctedAt)) continue;
     for (const match of (title.replace(/\(#\d+\)$/, "") + " " + body).matchAll(PR_LINK)) {
       const number = Number(match[1]);
       const pr = target.get(number);
       if (!pr || number === correctivePr || candidates.has(number)) continue;
       const original = pr.commits.nodes.at(-1)?.commit;
-      if (!original || original.oid !== pr.headRefOid || original.committedDate >= date || pr.mergedAt >= date) continue;
+      if (!original || original.oid !== pr.headRefOid) continue;
+      if (!(instant(original.committedDate) < correctedAt && instant(pr.mergedAt) < correctedAt)) continue;
       candidates.set(number, lead(pr, original, { ...correction, messageHeadline: title }, "later-fix"));
     }
   }
