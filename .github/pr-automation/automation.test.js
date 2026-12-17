@@ -7780,3 +7780,4 @@ test("publication stays fail closed on required coverage and independent validat
 });
 
 require("./optional-checks.test");
+require("./shadow.test");
