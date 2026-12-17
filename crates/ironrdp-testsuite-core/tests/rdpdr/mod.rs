@@ -32,6 +32,7 @@ use ironrdp_rdpdr::{NoopRdpdrBackend, Rdpdr, RdpdrBackend};
 use rstest::rstest;
 
 mod printer;
+mod server_printer;
 
 /// Encodes via a plain `Vec<u8>` buffer for the server-side types in this file, which have
 /// their own inherent `encode`/`size` rather than implementing the crate-wide `Encode` trait
@@ -2276,6 +2277,7 @@ fn decode_io_completion_rejects_set_volume_information() {
 #[derive(Debug, Default)]
 struct TrackingServerBackend {
     max_message_size: Option<usize>,
+    redirects_printers: bool,
     accepted: Vec<u32>,
     accepted_types: Vec<DeviceType>,
     rejected_device_ids: Vec<u32>,
@@ -2310,6 +2312,10 @@ impl_as_any!(TrackingServerBackend);
 impl RdpdrServerBackend for TrackingServerBackend {
     fn max_message_size(&self) -> Option<usize> {
         self.max_message_size
+    }
+
+    fn redirects_printers(&self) -> bool {
+        self.redirects_printers
     }
 
     fn on_device_announce(&mut self, devices: &[DeviceAnnounceHeader]) -> Vec<(u32, bool)> {
@@ -3527,6 +3533,7 @@ fn request_on_the_wire(message: &RdpdrServerMessage, completion_id: u32) -> Serv
             input_buffer_length: u32::try_from(input_buffer.len()).unwrap(),
             io_control_code: AnyIoCtlCode(*io_control_code),
         }),
+        RdpdrServerMessage::PrinterCreate { .. } => unreachable!("a printer create is not a drive request"),
     }
 }
 

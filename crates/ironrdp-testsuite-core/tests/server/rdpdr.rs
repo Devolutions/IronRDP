@@ -5,7 +5,7 @@ use ironrdp_rdpdr::pdu::efs::{
 use ironrdp_server::RdpdrServerMessage;
 
 /// One value per `RdpdrServerMessage` variant, matching `ironrdp-rdpdr::server::RdpdrServer`'s fourteen `drive_*`
-/// methods.
+/// methods and its `printer_create` method.
 /// `RdpdrServer::drive_request` matches this enum exhaustively (no wildcard arm) to route each variant to its `drive_*`
 /// call; this test exercises the same exhaustive match here so that a future variant added to one side without the
 /// other fails to compile instead of silently falling through a wildcard.
@@ -91,11 +91,15 @@ fn all_variants() -> Vec<RdpdrServerMessage> {
             input_buffer: Vec::new(),
             output_buffer_length: 0,
         },
+        RdpdrServerMessage::PrinterCreate {
+            device_id: 1,
+            xps: true,
+        },
     ]
 }
 
 /// Every variant clones and formats without panicking, and matches exhaustively (no
-/// wildcard arm) against the fourteen variants above.
+/// wildcard arm) against the fifteen variants above.
 #[test]
 fn rdpdr_server_message_variants_clone_debug_and_match_exhaustively() {
     for message in all_variants() {
@@ -116,7 +120,8 @@ fn rdpdr_server_message_variants_clone_debug_and_match_exhaustively() {
             | RdpdrServerMessage::LockControl { .. }
             | RdpdrServerMessage::QuerySecurity { .. }
             | RdpdrServerMessage::SetSecurity { .. }
-            | RdpdrServerMessage::DeviceControl { .. } => {}
+            | RdpdrServerMessage::DeviceControl { .. }
+            | RdpdrServerMessage::PrinterCreate { .. } => {}
         }
     }
 }

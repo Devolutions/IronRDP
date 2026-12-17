@@ -1595,6 +1595,13 @@ impl DeviceAnnounceHeader {
         &self.device_data
     }
 
+    /// Decodes the printer-specific data of a [`DeviceType::Print`] announce.
+    ///
+    /// Fails for any other device type, and for data that does not hold the fields its lengths describe.
+    pub fn printer_announce(&self) -> DecodeResult<PrinterAnnounce> {
+        PrinterAnnounce::decode(self.device_type, &self.device_data)
+    }
+
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         dst.write_u32(self.device_type.into());
         dst.write_u32(self.device_id);
@@ -1627,6 +1634,98 @@ impl DeviceAnnounceHeader {
     fn size(&self) -> usize {
         Self::FIXED_PART_SIZE + self.device_data.len()
     }
+}
+
+/// The printer-specific data a client puts in a printer's `DeviceData`, from [MS-RDPEPC 2.2.2.1] Client Device List
+/// Announce Request (DR_PRN_DEVICE_ANNOUNCE).
+///
+/// [MS-RDPEPC 2.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/2057a02f-57d5-47db-9a32-e337ac3f50e9
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrinterAnnounce {
+    /// The `RDPDR_PRINTER_ANNOUNCE_FLAG_*` combination.
+    pub flags: u32,
+    /// The client's driver for the printer, which a server uses to pick a matching driver of its own.
+    pub driver_name: String,
+    /// The name the user gave the printer on the client.
+    pub printer_name: String,
+    /// The opaque `CachedPrinterConfigData` the server sent for the printer in an earlier session.
+    pub cached_config_data: Vec<u8>,
+}
+
+impl PrinterAnnounce {
+    const NAME: &'static str = "PrinterAnnounce";
+
+    const FIXED_PART_SIZE: usize = 4 /* Flags */
+        + 4 /* CodePage */
+        + 4 /* PnPNameLen */
+        + 4 /* DriverNameLen */
+        + 4 /* PrintNameLen */
+        + 4 /* CachedFieldsLen */;
+
+    fn decode(device_type: DeviceType, device_data: &[u8]) -> DecodeResult<Self> {
+        let mut src = ReadCursor::new(device_data);
+        if device_type != DeviceType::Print {
+            return Err(invalid_field_err!("DeviceType", "not a printer", in: src));
+        }
+        ensure_size!(ctx: Self::NAME, in: src, size: Self::FIXED_PART_SIZE);
+        let flags = src.read_u32();
+        let _code_page = src.read_u32();
+        let pnp_name_len = cast_length!(Self::NAME, "PnPNameLen", src.read_u32(), in: src)?;
+        let driver_name_len = cast_length!(Self::NAME, "DriverNameLen", src.read_u32(), in: src)?;
+        let print_name_len = cast_length!(Self::NAME, "PrintNameLen", src.read_u32(), in: src)?;
+        let cached_fields_len = cast_length!(Self::NAME, "CachedFieldsLen", src.read_u32(), in: src)?;
+
+        // [MS-RDPEPC 2.2.2.1]: PnPName "MUST be ignored on receipt".
+        ensure_size!(ctx: Self::NAME, in: src, size: pnp_name_len);
+        src.advance(pnp_name_len);
+
+        ensure_size!(ctx: Self::NAME, in: src, size: driver_name_len);
+        let driver_name = src.read_slice(driver_name_len);
+        let driver_name = if flags & RDPDR_PRINTER_ANNOUNCE_FLAG_ASCII != 0 {
+            driver_name
+                .iter()
+                .take_while(|byte| **byte != 0)
+                .map(|byte| char::from(*byte))
+                .collect()
+        } else {
+            unicode_field(driver_name, "DriverName", &src)?
+        };
+
+        ensure_size!(ctx: Self::NAME, in: src, size: print_name_len);
+        let printer_name = unicode_field(src.read_slice(print_name_len), "PrinterName", &src)?;
+
+        ensure_size!(ctx: Self::NAME, in: src, size: cached_fields_len);
+        let cached_config_data = src.read_slice(cached_fields_len).to_vec();
+
+        Ok(Self {
+            flags,
+            driver_name,
+            printer_name,
+            cached_config_data,
+        })
+    }
+
+    /// Whether the client set the printer as its default.
+    pub fn is_default(&self) -> bool {
+        self.flags & RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER != 0
+    }
+
+    /// Whether the client takes the printer's jobs as XPS documents once told so with `DR_PRN_USING_XPS`.
+    pub fn supports_xps(&self) -> bool {
+        self.flags & RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT != 0
+    }
+}
+
+/// Decodes a null-terminated UTF-16LE field of a printer announce.
+fn unicode_field(bytes: &[u8], field: &'static str, src: &ReadCursor<'_>) -> DecodeResult<String> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err(invalid_field_err!(field, "Unicode string length must be a multiple of two", in: src));
+    }
+    Ok(from_utf16_bytes(bytes)
+        .split('\0')
+        .next()
+        .unwrap_or_default()
+        .to_owned())
 }
 
 fn utf16le_with_nul(s: &str) -> Vec<u8> {
@@ -2929,9 +3028,20 @@ impl DeviceCreateResponse {
     }
 
     pub fn decode(device_io_reply: DeviceIoResponse, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
-        ensure_size!(ctx: Self::NAME, in: src, size: 5);
+        // A successful create may skip Information, which then reads as 0: Windows clients skip it for printers
+        // (MS-RDPEFS 2.2.1.5.1, and the DR_PRN_CREATE_RSP of MS-RDPEPC 2.2.2.10).
+        let size = if device_io_reply.io_status == NtStatus::SUCCESS {
+            4
+        } else {
+            5
+        };
+        ensure_size!(ctx: Self::NAME, in: src, size: size);
         let file_id = src.read_u32();
-        let information = Information::from_bits_retain(src.read_u8());
+        let information = if src.is_empty() {
+            Information::empty()
+        } else {
+            Information::from_bits_retain(src.read_u8())
+        };
 
         Ok(Self {
             device_io_reply,

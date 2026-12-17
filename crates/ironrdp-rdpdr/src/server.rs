@@ -35,6 +35,7 @@ use crate::pdu::efs::{
     ServerDriveQuerySecurityRequest, ServerDriveQueryVolumeInformationRequest, ServerDriveSetInformationRequest,
     ServerDriveSetSecurityRequest, SharedAccess, VERSION_MAJOR, VERSION_MINOR_13, VersionAndIdPdu, VersionAndIdPduKind,
 };
+use crate::pdu::epc::PrinterUsingXps;
 use crate::pdu::{Component, PacketId, RdpdrPdu, SharedHeader};
 
 /// The wire size of [`SharedHeader`] (`Component` + `PacketId`, both `u16`).
@@ -233,6 +234,13 @@ pub trait RdpdrServerBackend: AsAny + fmt::Debug + Send {
     /// The default leaves the size unlimited.
     fn max_message_size(&self) -> Option<usize> {
         None
+    }
+
+    /// Whether the server advertises the printer capability set, inviting the client to announce its printers.
+    ///
+    /// The default advertises drives only, so clients announce no printers.
+    fn redirects_printers(&self) -> bool {
+        false
     }
 
     /// The client announced `devices` (initial announce or a later hot-plug).
@@ -482,6 +490,13 @@ pub enum RdpdrServerMessage {
         input_buffer: Vec<u8>,
         output_buffer_length: u32,
     },
+    /// Opens a print job on a client printer; see [`RdpdrServer::printer_create`].
+    ///
+    /// The job's data then goes in `Write` requests on the returned file, and `Close` ends the job.
+    PrinterCreate {
+        device_id: u32,
+        xps: bool,
+    },
 }
 
 /// A drive I/O request that [`RdpdrServer::drive_request`] registered and encoded.
@@ -602,8 +617,12 @@ impl RdpdrServer {
         };
         self.backend.on_client_name(&computer_name);
 
+        let mut capabilities = vec![CapabilityMessage::new_general(0), CapabilityMessage::new_drive()];
+        if self.backend.redirects_printers() {
+            capabilities.push(CapabilityMessage::new_printer());
+        }
         let capability_request = RdpdrPdu::CoreCapability(CoreCapability {
-            capabilities: vec![CapabilityMessage::new_general(0), CapabilityMessage::new_drive()],
+            capabilities,
             kind: CoreCapabilityKind::ServerCoreCapabilityRequest,
         });
         let client_id_confirm = RdpdrPdu::VersionAndIdPdu(VersionAndIdPdu {
@@ -879,6 +898,7 @@ impl RdpdrServer {
                 input_buffer,
                 output_buffer_length,
             } => self.drive_device_control(device_id, file_id, io_control_code, input_buffer, output_buffer_length),
+            RdpdrServerMessage::PrinterCreate { device_id, xps } => self.printer_create(device_id, xps),
         }?;
 
         // UNTESTED: Every `drive_*` method registers a request before it succeeds, so no caller reaches this error.
@@ -926,6 +946,43 @@ impl RdpdrServer {
             create_options,
             path,
         })
+    }
+
+    /// Opens a print job on the client printer `device_id`, as [MS-RDPEPC 2.2.2.7] Server Create Request
+    /// (DR_PRN_CREATE_REQ).
+    ///
+    /// With `xps`, a [MS-RDPEPC 2.2.2.2] Server Printer Set XPS Mode (DR_PRN_USING_XPS) message goes first, so the
+    /// client takes the job's data as an XPS document rather than as data for its printer driver. A client accepts
+    /// it only for a printer it announced with `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`.
+    ///
+    /// The job's data then goes in [`Self::drive_write`] requests on the file the create completes with, and
+    /// [`Self::drive_close`] ends the job.
+    ///
+    /// [MS-RDPEPC 2.2.2.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/
+    /// [MS-RDPEPC 2.2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/
+    pub fn printer_create(&mut self, device_id: u32, xps: bool) -> PduResult<Vec<SvcMessage>> {
+        if self.state != RdpdrServerState::Active {
+            return Err(pdu_other_err!("RdpdrServer", "printer I/O requires an active session"));
+        }
+        let mut messages = Vec::with_capacity(2);
+        if xps {
+            messages.push(SvcMessage::from(PrinterUsingXps {
+                printer_id: device_id,
+                flags: 0,
+            }));
+        }
+        messages.extend(
+            self.send_device_io_request(device_id, PendingIrp::Create, |completion_id| PrinterCreateRequest {
+                device_io_request: device_io_request_header(
+                    device_id,
+                    0,
+                    MajorFunction::Create,
+                    MinorFunction::from(0),
+                    completion_id,
+                ),
+            })?,
+        );
+        Ok(messages)
     }
 
     /// Reads `length` bytes at `offset` from an open file handle.
@@ -1235,6 +1292,42 @@ impl DriveRequestBody for DeviceControlIo {
 
     fn wire_size(&self) -> usize {
         self.request.size() + self.input_buffer.len()
+    }
+}
+
+/// [MS-RDPEPC 2.2.2.7] Server Create Request (DR_PRN_CREATE_REQ).
+///
+/// Unlike a drive's create request, it names no path: `PathLength` "MUST be set to 0 for the printer devices", and the
+/// client ignores every other field.
+struct PrinterCreateRequest {
+    device_io_request: DeviceIoRequest,
+}
+
+impl PrinterCreateRequest {
+    const FIXED_PART_SIZE: usize = 4 // DesiredAccess
+        + 8 // AllocationSize
+        + 4 // FileAttributes
+        + 4 // SharedAccess
+        + 4 // Disposition
+        + 4 // CreateOptions
+        + 4; // PathLength
+}
+
+impl DriveRequestBody for PrinterCreateRequest {
+    fn encode_into(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
+        self.device_io_request.encode(dst)?;
+        dst.write_u32(DesiredAccess::FILE_WRITE_DATA_OR_FILE_ADD_FILE.bits());
+        dst.write_u64(0); // AllocationSize
+        dst.write_u32(FileAttributes::empty().bits());
+        dst.write_u32(SharedAccess::empty().bits());
+        dst.write_u32(CreateDisposition::FILE_OPEN_IF.into());
+        dst.write_u32(CreateOptions::empty().bits());
+        dst.write_u32(0); // PathLength
+        Ok(())
+    }
+
+    fn wire_size(&self) -> usize {
+        self.device_io_request.size() + Self::FIXED_PART_SIZE
     }
 }
 

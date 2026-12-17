@@ -12,6 +12,7 @@ use ironrdp_core::{
     ensure_size, invalid_field_err, unsupported_value_err,
 };
 use ironrdp_pdu::utils::{CharacterSet, encoded_str_len, from_utf16_bytes, write_string_to_cursor};
+use ironrdp_svc::SvcEncode;
 
 use super::{Component, PacketId, SharedHeader};
 
@@ -323,6 +324,8 @@ impl Encode for PrinterUsingXps {
         Self::FIXED_PART_SIZE
     }
 }
+
+impl SvcEncode for PrinterUsingXps {}
 
 impl<'de> Decode<'de> for PrinterUsingXps {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
