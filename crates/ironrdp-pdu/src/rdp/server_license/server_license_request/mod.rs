@@ -7,20 +7,19 @@ use core::fmt;
 
 use cert::{CertificateType, ProprietaryCertificate, X509CertificateChain};
 use ironrdp_core::{
-    Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size,
-    ensure_size, invalid_field_err,
+    Decode, DecodeOwned as _, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length,
+    ensure_fixed_part_size, ensure_size, invalid_field_err,
 };
+use ironrdp_str::prefixed::CbU32StringNullIncluded;
 
 use super::{
     BLOB_LENGTH_SIZE, BLOB_TYPE_SIZE, BlobHeader, BlobType, KEY_EXCHANGE_ALGORITHM_RSA, LicenseHeader, PreambleType,
-    RANDOM_NUMBER_SIZE, ServerLicenseError, UTF8_NULL_TERMINATOR_SIZE, UTF16_NULL_TERMINATOR_SIZE, Withheld,
+    RANDOM_NUMBER_SIZE, ServerLicenseError, UTF8_NULL_TERMINATOR_SIZE, Withheld,
 };
-use crate::utils;
 
 const CERT_VERSION_FIELD_SIZE: usize = 4;
 const KEY_EXCHANGE_FIELD_SIZE: usize = 4;
 const SCOPE_ARRAY_SIZE_FIELD_SIZE: usize = 4;
-const PRODUCT_INFO_STATIC_FIELDS_SIZE: usize = 12;
 const CERT_CHAIN_VERSION_MASK: u32 = 0x7FFF_FFFF;
 const CERT_CHAIN_ISSUED_MASK: u32 = 0x8000_0000;
 const MAX_SCOPE_COUNT: u32 = 256;
@@ -324,14 +323,14 @@ impl<'de> Decode<'de> for ServerCertificate {
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ProductInfo {
     pub version: u32,
-    pub company_name: String,
-    pub product_id: String,
+    pub company_name: CbU32StringNullIncluded,
+    pub product_id: CbU32StringNullIncluded,
 }
 
 impl ProductInfo {
     const NAME: &'static str = "ProductInfo";
 
-    const FIXED_PART_SIZE: usize = PRODUCT_INFO_STATIC_FIELDS_SIZE;
+    const FIXED_PART_SIZE: usize = 4 /* dwVersion */;
 }
 
 impl Encode for ProductInfo {
@@ -340,17 +339,8 @@ impl Encode for ProductInfo {
 
         dst.write_u32(self.version);
 
-        let mut company_name = utils::to_utf16_bytes(&self.company_name);
-        company_name.resize(company_name.len() + 2, 0);
-
-        dst.write_u32(cast_length!("companyLen", company_name.len(), in: dst)?);
-        dst.write_slice(&company_name);
-
-        let mut product_id = utils::to_utf16_bytes(&self.product_id);
-        product_id.resize(product_id.len() + 2, 0);
-
-        dst.write_u32(cast_length!("produceLen", product_id.len(), in: dst)?);
-        dst.write_slice(&product_id);
+        self.company_name.encode(dst)?;
+        self.product_id.encode(dst)?;
 
         Ok(())
     }
@@ -360,14 +350,7 @@ impl Encode for ProductInfo {
     }
 
     fn size(&self) -> usize {
-        let company_name_utf_16 = utils::to_utf16_bytes(&self.company_name);
-        let product_id_utf_16 = utils::to_utf16_bytes(&self.product_id);
-
-        Self::FIXED_PART_SIZE
-            + company_name_utf_16.len()
-            + UTF16_NULL_TERMINATOR_SIZE
-            + product_id_utf_16.len()
-            + UTF16_NULL_TERMINATOR_SIZE
+        Self::FIXED_PART_SIZE + self.company_name.size() + self.product_id.size()
     }
 }
 
@@ -377,26 +360,21 @@ impl<'de> Decode<'de> for ProductInfo {
 
         let version = src.read_u32();
 
-        let company_name_len = cast_length!("companyLen", src.read_u32(), in: src)?;
+        ensure_size!(in: src, size: 4);
+        let company_name_len = cast_length!("companyLen", src.peek_u32(), in: src)?;
         if !(2..=MAX_COMPANY_NAME_LEN).contains(&company_name_len) {
             return Err(invalid_field_err!("companyLen", "invalid company name length", in: src));
         }
 
-        ensure_size!(in: src, size: company_name_len);
-        let mut company_name = src.read_slice(company_name_len).to_vec();
-        company_name.resize(company_name_len - 2, 0);
-        let company_name = utils::from_utf16_bytes(company_name.as_slice());
+        let company_name = CbU32StringNullIncluded::decode_owned(src)?;
 
         ensure_size!(in: src, size: 4);
-        let product_id_len = cast_length!("productIdLen", src.read_u32(), in: src)?;
+        let product_id_len = cast_length!("productIdLen", src.peek_u32(), in: src)?;
         if !(2..=MAX_PRODUCT_ID_LEN).contains(&product_id_len) {
-            return Err(invalid_field_err!("productIdLen", "invalid produce ID length", in: src));
+            return Err(invalid_field_err!("productIdLen", "invalid product ID length", in: src));
         }
 
-        ensure_size!(in: src, size: product_id_len);
-        let mut product_id = src.read_slice(product_id_len).to_vec();
-        product_id.resize(product_id_len - 2, 0);
-        let product_id = utils::from_utf16_bytes(product_id.as_slice());
+        let product_id = CbU32StringNullIncluded::decode_owned(src)?;
 
         Ok(Self {
             version,

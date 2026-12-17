@@ -152,22 +152,9 @@ impl StringRepr {
 
     /// Consumes `self` and returns the raw UTF-16LE bytes.
     ///
-    /// For `Wire` on little-endian targets, this is a zero-cost move via `bytemuck::cast_vec`.
-    /// For `Native`, or on big-endian targets, this encodes to UTF-16LE and allocates.
+    /// A byte vector needs its own allocation because u16 and u8 have different alignments.
     pub(crate) fn into_wire(self) -> Vec<u8> {
-        match self {
-            Self::Wire(units) => {
-                #[cfg(target_endian = "little")]
-                {
-                    bytemuck::cast_vec(units)
-                }
-                #[cfg(not(target_endian = "little"))]
-                {
-                    units.iter().flat_map(|u| u.to_le_bytes()).collect()
-                }
-            }
-            Self::Native(s) => s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect(),
-        }
+        self.as_wire_bytes().into_owned()
     }
 }
 

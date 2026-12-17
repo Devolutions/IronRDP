@@ -4,9 +4,10 @@ mod tests;
 use core::fmt;
 
 use ironrdp_core::{
-    Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size,
-    ensure_size, invalid_field_err,
+    Decode, DecodeOwned as _, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length,
+    ensure_fixed_part_size, ensure_size, invalid_field_err,
 };
+use ironrdp_str::prefixed::CbU32StringNullIncluded;
 
 use super::{
     BLOB_LENGTH_SIZE, BLOB_TYPE_SIZE, BlobHeader, BlobType, LicenseEncryptionData, LicenseHeader, MAC_SIZE,
@@ -15,8 +16,6 @@ use super::{
 use crate::crypto::rc4::Rc4;
 use crate::utils;
 use crate::utils::CharacterSet;
-
-const LICENSE_INFO_STATIC_FIELDS_SIZE: usize = 20;
 
 /// [2.2.2.6] Server Upgrade License (SERVER_UPGRADE_LICENSE)
 ///
@@ -105,8 +104,8 @@ impl ServerUpgradeLicense {
 pub struct LicenseInformation {
     pub version: u32,
     pub scope: String,
-    pub company_name: String,
-    pub product_id: String,
+    pub company_name: CbU32StringNullIncluded,
+    pub product_id: CbU32StringNullIncluded,
     /// INVARIANT: `Debug` output withholds this field.
     pub license_info: Vec<u8>,
 }
@@ -114,7 +113,7 @@ pub struct LicenseInformation {
 impl LicenseInformation {
     const NAME: &'static str = "LicenseInformation";
 
-    const FIXED_PART_SIZE: usize = LICENSE_INFO_STATIC_FIELDS_SIZE;
+    const FIXED_PART_SIZE: usize = 4 /* dwVersion */ + 4 /* cbScope */ + 4 /* cbLicenseInfo */;
 }
 
 impl Encode for LicenseInformation {
@@ -128,15 +127,8 @@ impl Encode for LicenseInformation {
         );
         utils::write_string_to_cursor(dst, &self.scope, CharacterSet::Ansi, true)?;
 
-        dst.write_u32(cast_length!(
-            "companyLen",
-            utils::encoded_str_len(&self.company_name, CharacterSet::Unicode, true), in: dst)?);
-        utils::write_string_to_cursor(dst, &self.company_name, CharacterSet::Unicode, true)?;
-
-        dst.write_u32(cast_length!(
-            "produceIdLen",
-            utils::encoded_str_len(&self.product_id, CharacterSet::Unicode, true), in: dst)?);
-        utils::write_string_to_cursor(dst, &self.product_id, CharacterSet::Unicode, true)?;
+        self.company_name.encode(dst)?;
+        self.product_id.encode(dst)?;
 
         dst.write_u32(cast_length!("licenseInfoLen", self.license_info.len(), in: dst)?);
         dst.write_slice(self.license_info.as_slice());
@@ -151,8 +143,8 @@ impl Encode for LicenseInformation {
     fn size(&self) -> usize {
         Self::FIXED_PART_SIZE
             + utils::encoded_str_len(&self.scope, CharacterSet::Ansi, true)
-            + utils::encoded_str_len(&self.company_name, CharacterSet::Unicode, true)
-            + utils::encoded_str_len(&self.product_id, CharacterSet::Unicode, true)
+            + self.company_name.size()
+            + self.product_id.size()
             + self.license_info.len()
     }
 }
@@ -167,14 +159,11 @@ impl<'de> Decode<'de> for LicenseInformation {
         ensure_size!(in: src, size: scope_len);
         let scope = utils::decode_string(src.read_slice(scope_len), CharacterSet::Ansi, true)?;
 
-        let company_name_len: usize = cast_length!("companyLen", src.read_u32(), in: src)?;
-        ensure_size!(in: src, size: company_name_len);
-        let company_name = utils::decode_string(src.read_slice(company_name_len), CharacterSet::Unicode, true)?;
+        let company_name = CbU32StringNullIncluded::decode_owned(src)?;
 
-        let product_id_len: usize = cast_length!("productIdLen", src.read_u32(), in: src)?;
-        ensure_size!(in: src, size: product_id_len);
-        let product_id = utils::decode_string(src.read_slice(product_id_len), CharacterSet::Unicode, true)?;
+        let product_id = CbU32StringNullIncluded::decode_owned(src)?;
 
+        ensure_size!(in: src, size: 4);
         let license_info_len = cast_length!("licenseInfoLen", src.read_u32(), in: src)?;
         ensure_size!(in: src, size: license_info_len);
         let license_info = src.read_slice(license_info_len).into();

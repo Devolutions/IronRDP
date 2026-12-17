@@ -1711,6 +1711,7 @@ dependencies = [
  "ironrdp-rdpeudp-tokio",
  "ironrdp-rdpeusb",
  "ironrdp-rdpeusb-native",
+ "ironrdp-rdpev-native",
  "ironrdp-rdpevor",
  "ironrdp-rdpewa",
  "ironrdp-rdpewa-native",
@@ -2024,6 +2025,7 @@ dependencies = [
  "hmac 0.12.1",
  "ironrdp-core 0.3.1",
  "ironrdp-error 0.2.1",
+ "ironrdp-str",
  "md-5 0.10.6",
  "num-bigint",
  "num-derive 0.5.1",
@@ -2228,6 +2230,29 @@ dependencies = [
  "ironrdp-usb",
  "nusb",
  "tokio",
+ "tracing",
+ "windows",
+]
+
+[[package]]
+name = "ironrdp-rdpev"
+version = "0.1.0"
+dependencies = [
+ "ironrdp-core 0.3.1",
+ "ironrdp-dvc",
+ "ironrdp-pdu",
+ "ironrdp-svc",
+ "tracing",
+]
+
+[[package]]
+name = "ironrdp-rdpev-native"
+version = "0.1.0"
+dependencies = [
+ "ironrdp-pdu",
+ "ironrdp-rdpev",
+ "ironrdp-rdpsnd",
+ "ironrdp-rdpsnd-native",
  "tracing",
  "windows",
 ]

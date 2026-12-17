@@ -5,6 +5,7 @@ use ironrdp_pdu::rdp::server_license::{
     ClientLicenseInfo, ClientNewLicenseRequest, LicenseHeader, LicenseInformation, LicensePdu, PreambleFlags,
     PreambleType, PreambleVersion, ProductInfo, ServerCertificate, ServerLicenseRequest,
 };
+use ironrdp_str::InvalidUtf16;
 use proptest::prelude::*;
 use rstest::rstest;
 
@@ -80,8 +81,8 @@ fn licensing_accepts_only_moduli_of_at_least_512_bits(
         server_random: vec![0x44; 32],
         product_info: ProductInfo {
             version: 0x60000,
-            company_name: "Microsoft Corporation".to_owned(),
-            product_id: "A02".to_owned(),
+            company_name: "Microsoft Corporation".into(),
+            product_id: "A02".into(),
         },
         server_certificate: Some(ServerCertificate {
             issued_permanently: true,
@@ -125,8 +126,8 @@ fn license_information_unicode(
     let info = LicenseInformation {
         version: 0x0006_0000,
         scope: "microsoft.com".to_owned(),
-        company_name: company.to_owned(),
-        product_id: product.to_owned(),
+        company_name: company.into(),
+        product_id: product.into(),
         license_info: vec![0xab, 0xcd],
     };
     let expected = [
@@ -144,18 +145,17 @@ fn license_information_unicode(
 }
 
 proptest! {
-    // An embedded NUL would terminate the wire string before the end of the generated value.
     // oracle: property round-trip
     #[test]
     fn license_information_round_trips(
-        company_name in r"[^\x00]{1,32}",
-        product_id in r"[^\x00]{1,32}",
+        company_name in "(?s:.{0,32})",
+        product_id in "(?s:.{0,32})",
     ) {
         let info = LicenseInformation {
             version: 0x0006_0000,
             scope: "microsoft.com".to_owned(),
-            company_name,
-            product_id,
+            company_name: company_name.into(),
+            product_id: product_id.into(),
             license_info: vec![0xab, 0xcd],
         };
 
@@ -164,4 +164,102 @@ proptest! {
         prop_assert_eq!(LicenseInformation::decode(&mut src).unwrap(), info);
         prop_assert_eq!(src.pos(), buf.len());
     }
+}
+
+// The company has an embedded NUL and a lone high surrogate and the product ID ends in a low surrogate and a content NUL.
+const UNPAIRED_FIELDS: &[u8] = b"\x0a\0\0\0A\0\0\0\0\xd8B\0\0\0\x06\0\0\0\0\xdc\0\0\0\0";
+
+// oracle: property round-trip
+#[test]
+fn product_info_preserves_unpaired_surrogates() {
+    let wire = [b"\0\0\x06\0".as_slice(), UNPAIRED_FIELDS].concat();
+    let info = ProductInfo::decode(&mut ReadCursor::new(&wire)).unwrap();
+    assert_eq!(encode_vec(&info).unwrap(), wire);
+    // oracle: spec Unicode Standard §3.9, D91
+    assert_eq!(info.company_name.to_native(), Err(InvalidUtf16));
+    assert_eq!(info.product_id.to_native(), Err(InvalidUtf16));
+    // oracle: property round-trip
+    assert_eq!(info.company_name.into_wire(), b"A\0\0\0\0\xd8B\0");
+}
+
+// oracle: property round-trip
+#[test]
+fn license_information_preserves_unpaired_surrogates() {
+    let wire = [
+        b"\0\0\x06\0\x02\0\0\0x\0".as_slice(),
+        UNPAIRED_FIELDS,
+        b"\x01\0\0\0\xab",
+    ]
+    .concat();
+    let info = LicenseInformation::decode(&mut ReadCursor::new(&wire)).unwrap();
+    assert_eq!(encode_vec(&info).unwrap(), wire);
+    // oracle: spec Unicode Standard §3.9, D91
+    assert_eq!(info.company_name.to_native(), Err(InvalidUtf16));
+    assert_eq!(info.product_id.to_native(), Err(InvalidUtf16));
+    // oracle: property round-trip
+    assert_eq!(info.company_name.into_wire(), b"A\0\0\0\0\xd8B\0");
+}
+
+// oracle: spec MS-RDPELE §2.2.2.1.1 and §2.2.2.6.1
+#[rstest]
+#[case::zero_length(b"\0\0\0\0")]
+#[case::odd_length(b"\x05\0\0\0A\0\0\0")]
+#[case::missing_terminator(b"\x02\0\0\0A\0")]
+fn license_strings_require_counted_terminators(#[case] field: &[u8]) {
+    let product = [b"\0\0\x06\0".as_slice(), field, b"\x04\0\0\0B\0\0\0"].concat();
+    assert!(ProductInfo::decode(&mut ReadCursor::new(&product)).is_err());
+
+    let license = [
+        b"\0\0\x06\0\x02\0\0\0x\0\x04\0\0\0B\0\0\0".as_slice(),
+        field,
+        b"\x01\0\0\0\xab",
+    ]
+    .concat();
+    assert!(LicenseInformation::decode(&mut ReadCursor::new(&license)).is_err());
+}
+
+// oracle: spec MS-RDPELE §2.2.2.1.1 and §2.2.2.6.1
+#[test]
+fn product_info_rejects_truncated_product_id() {
+    let wire = b"\0\0\x06\0\x04\0\0\0A\0\0\0\x04\0\0\0B\0";
+    assert!(ProductInfo::decode(&mut ReadCursor::new(wire)).is_err());
+}
+
+// oracle: spec MS-RDPELE §2.2.2.6.1 requires a four-byte cbLicenseInfo after the product ID.
+#[test]
+fn license_information_rejects_truncated_payload_length() {
+    let wire = b"\0\0\x06\0\x02\0\0\0x\0\x04\0\0\0A\0\0\0\x04\0\0\0B\0\0\0\x01\0\0";
+    assert!(LicenseInformation::decode(&mut ReadCursor::new(wire)).is_err());
+}
+
+proptest! {
+    // oracle: property round-trip
+    #[test]
+    fn product_info_round_trips(
+        company_name in "(?s:.{0,32})",
+        product_id in "(?s:.{0,32})",
+    ) {
+        let product = ProductInfo {
+            version: 0x0006_0000,
+            company_name: company_name.into(),
+            product_id: product_id.into(),
+        };
+        let buf = encode_vec(&product).unwrap();
+        prop_assert_eq!(ProductInfo::decode(&mut ReadCursor::new(&buf)).unwrap(), product);
+    }
+}
+
+// oracle: mutant reject exactly 1024 bytes or allow either field to exceed that limit.
+#[rstest]
+#[case::at_limit(511, 511, true)]
+#[case::company_over_limit(512, 1, false)]
+#[case::product_over_limit(1, 512, false)]
+fn product_info_limits_include_terminators(#[case] company: usize, #[case] product: usize, #[case] accepted: bool) {
+    let info = ProductInfo {
+        version: 0x0006_0000,
+        company_name: "A".repeat(company).into(),
+        product_id: "B".repeat(product).into(),
+    };
+    let wire = encode_vec(&info).unwrap();
+    assert_eq!(ProductInfo::decode(&mut ReadCursor::new(&wire)).is_ok(), accepted);
 }
