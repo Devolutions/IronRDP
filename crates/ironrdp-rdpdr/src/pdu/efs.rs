@@ -4908,7 +4908,7 @@ pub struct FileFsVolumeInformation {
 }
 
 impl FileFsVolumeInformation {
-    const TERMINATOR_SIZE: usize = size_of::<u16>();
+    const TERMINATOR_SIZE: usize = 2;
 
     pub fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(in: dst, size: self.size());
@@ -4954,7 +4954,8 @@ impl FileFsVolumeInformation {
         + 4 // VolumeSerialNumber
         + 4 // VolumeLabelLength
         + 1 // SupportsObjects
-        + self.volume_label.wire_size() + Self::TERMINATOR_SIZE
+        + self.volume_label.wire_size() // VolumeLabel
+        + Self::TERMINATOR_SIZE // Null terminator
     }
 }
 
@@ -5048,7 +5049,7 @@ impl FileFsAttributeInformation {
         4 // FileSystemAttributes
         + 4 // MaximumComponentNameLength
         + 4 // FileSystemNameLength
-        + self.file_system_name.wire_size()
+        + self.file_system_name.wire_size() // FileSystemName
     }
 }
 
@@ -6374,6 +6375,7 @@ mod tests {
             .expect("valid set-volume request");
 
         assert_eq!(decoded.device_io_request, request);
+        // oracle: reference std::char::decode_utf16
         assert_eq!(decoded.volume_label.to_native().unwrap(), "CD");
 
         payload[4..8].copy_from_slice(&4u32.to_le_bytes()); // Length

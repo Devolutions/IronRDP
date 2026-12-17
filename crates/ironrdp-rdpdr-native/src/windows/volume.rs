@@ -129,7 +129,8 @@ fn volume_information(buffer: &[u8]) -> Result<FileFsVolumeInformation, NtStatus
     let supports_objects = read_u8(buffer, 16)?;
 
     let mut volume_label = read_utf16(buffer, label_offset, label_length)?.into_wire_units();
-    // Count surrogate pairs once and retain unmatched units verbatim.
+    // The limit counts 32 characters, so a pair at the boundary can extend past
+    // 32 units. Sum complete widths and retain each unmatched unit verbatim.
     let end = char::decode_utf16(volume_label.iter().copied())
         .take(32)
         .map(|ch| ch.map_or(1, char::len_utf16))

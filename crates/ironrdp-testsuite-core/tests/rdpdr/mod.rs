@@ -24,7 +24,7 @@ use ironrdp_rdpdr::pdu::efs::{
     ServerDriveIoRequest, ServerDriveLockControlRequest, ServerDriveNotifyChangeDirectoryRequest,
     ServerDriveQueryDirectoryRequest, ServerDriveQueryInformationRequest, ServerDriveQuerySecurityRequest,
     ServerDriveQueryVolumeInformationRequest, ServerDriveSetInformationRequest, ServerDriveSetSecurityRequest,
-    SharedAccess, VERSION_MINOR_RDP51, VersionAndIdPdu, VersionAndIdPduKind,
+    ServerDriveSetVolumeInformationRequest, SharedAccess, VERSION_MINOR_RDP51, VersionAndIdPdu, VersionAndIdPduKind,
 };
 use ironrdp_rdpdr::pdu::esc::{ReturnCode, ScardCall, ScardIoCtlCode};
 use ironrdp_rdpdr::server::{NoopRdpdrServerBackend, RdpdrServer, RdpdrServerBackend, RdpdrServerMessage};
@@ -1763,6 +1763,46 @@ fn client_drive_query_directory_response_round_trips_empty_buffer() {
     )
     .unwrap();
     assert!(decoded.buffer.is_none());
+}
+
+#[test]
+fn set_volume_label_preserves_a_lone_surrogate() {
+    let mut wire = [0; 38];
+    wire[0] = 2; // FileFsLabelInformation
+    wire[4] = 6; // Length
+    wire[32] = 2; // VolumeLabelLength
+    wire[36..].copy_from_slice(&0xd800u16.to_le_bytes());
+    let decoded = ServerDriveSetVolumeInformationRequest::decode(
+        some_device_io_request(MajorFunction::SetVolumeInformation, MinorFunction::from(0)),
+        &mut ReadCursor::new(&wire),
+    )
+    .unwrap();
+    // oracle: property round-trip
+    assert_eq!(decoded.volume_label.to_wire_units().as_ref(), &[0xd800]);
+    // oracle: reference std::char::decode_utf16
+    assert!(decoded.volume_label.to_native().is_err());
+}
+
+#[test]
+fn file_system_name_preserves_a_lone_surrogate() {
+    let mut wire = [0; 18];
+    wire[0] = 14; // Length of FileFsAttributeInformation
+    wire[12] = 2; // FileSystemNameLength
+    wire[16..].copy_from_slice(&0xd800u16.to_le_bytes());
+    let decoded = ClientDriveQueryVolumeInformationResponse::decode_for_class(
+        FileSystemInformationClassLevel::FILE_FS_ATTRIBUTE_INFORMATION,
+        some_device_io_response(),
+        &mut ReadCursor::new(&wire),
+    )
+    .unwrap();
+    let Some(FileSystemInformationClass::FileFsAttributeInformation(info)) = &decoded.buffer else {
+        panic!("expected attribute information");
+    };
+    // oracle: reference std::char::decode_utf16
+    assert!(info.file_system_name.to_native().is_err());
+    // oracle: property round-trip
+    let encoded = encode_to_vec(decoded.size(), |dst| decoded.encode(dst));
+    assert_eq!(&encoded[12..], wire);
 }
 
 #[test]
