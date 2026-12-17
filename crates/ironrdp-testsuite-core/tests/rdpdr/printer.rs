@@ -196,7 +196,7 @@ fn printer_cache_data_pdus_round_trip() {
 
     for pdu in pdus {
         let encoded = encode_vec(&pdu).unwrap();
-        // RDPDR_CTYP_PRN + PAKID_PRN_CACHE_DATA
+        // oracle: spec MS-RDPEPC §§2.2.2.3–2.2.2.6 and MS-RDPEFS §2.2.1.1 (RDPDR_CTYP_PRN + PAKID_PRN_CACHE_DATA)
         assert_eq!(&encoded[..4], &[0x52, 0x50, 0x43, 0x50]);
         assert_eq!(decode::<PrinterCacheData>(&encoded).unwrap(), pdu);
     }
@@ -206,7 +206,7 @@ fn printer_cache_data_pdus_round_trip() {
         config_data: vec![7, 8],
     }))
     .unwrap();
-    // EventId, PrinterNameLen ("Office" + NUL in UTF-16), ConfigDataLen.
+    // oracle: spec MS-RDPEPC §2.2.2.4, EventId, PrinterNameLen ("Office" + NUL in UTF-16), ConfigDataLen.
     assert_eq!(read_u32(&update[4..]), 2);
     assert_eq!(read_u32(&update[8..]), 14);
     assert_eq!(read_u32(&update[12..]), 2);
@@ -423,7 +423,7 @@ fn rename_to_an_empty_name_is_ignored() {
     assert_eq!(next[0].printer_name, "Office");
 }
 
-// oracle: spec MS-RDPEFS §3.1.5.2 via MS-RDPEPC §2.1
+// oracle: spec MS-RDPEPC §2.1 refers to MS-RDPEFS §3.1.5.2 (short packets SHOULD terminate the channel).
 #[test]
 fn malformed_printer_messages_fail_the_channel() {
     let mut rdpdr = Rdpdr::new(Box::new(NoopRdpdrBackend), "IronRDP".to_owned())
@@ -441,7 +441,6 @@ fn malformed_printer_messages_fail_the_channel() {
     .unwrap();
     truncated_xps.pop();
 
-    // MS-RDPEFS 3.1.5.2, which MS-RDPEPC 2.1 incorporates.
     assert!(rdpdr.process(&truncated_cache_data).is_err());
     assert!(rdpdr.process(&truncated_xps).is_err());
 }
@@ -787,15 +786,16 @@ fn invalid_printer_name_cannot_delete_the_replacement_character_queue() {
     assert!(store.load(queue).unwrap().is_some());
 }
 
-// oracle: mutant. Matching by port or old queue must not admit a NUL-delimited identity.
+// oracle: mutant. Matching by port or old queue must not admit an empty or NUL-delimited queue identity.
 #[rstest::rstest]
+#[case::empty_queue(add_printer_event("", "Driver"))]
 #[case::queue(add_printer_event("Office\0other", "Driver"))]
 #[case::driver(add_printer_event("Office", "Driver\0other"))]
 #[case::rename(PrinterCacheData::Rename(RenamePrinterCacheData {
     old_printer_name: "Office".into(),
     new_printer_name: "Office\0other".into(),
 }))]
-fn embedded_null_cannot_change_a_cached_printer(#[case] event: PrinterCacheData) {
+fn invalid_name_cannot_change_a_cached_printer(#[case] event: PrinterCacheData) {
     let store = Arc::new(InMemoryRdpdrPrinterCacheStore::new());
     let mut rdpdr = Rdpdr::new(Box::new(NoopRdpdrBackend), "IronRDP".to_owned())
         .with_printer_cache_store(Arc::<InMemoryRdpdrPrinterCacheStore>::clone(&store))

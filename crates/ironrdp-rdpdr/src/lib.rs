@@ -1196,8 +1196,9 @@ impl Rdpdr {
             debug!("Ignoring printer cache data without a cache store");
             return;
         };
-        // Lossy conversion can alias two distinct queue names and update the wrong cache entry.
-        let Some(server_name) = cache_name(pdu.printer_name()) else {
+        // Client policy: skip an unusable identity without disrupting other devices on this channel.
+        // A lossy name can alias another queue, and an empty name can replace a queue matched by port.
+        let Some(server_name) = cache_name(pdu.printer_name()).filter(|name| !name.is_empty()) else {
             warn!("Ignoring printer cache data with an invalid queue name");
             return;
         };
@@ -1243,7 +1244,7 @@ impl Rdpdr {
                 if let Some(driver_name) = &driver_name {
                     redirected.announced_driver.clone_from(driver_name);
                 }
-                redirected.server_name = server_name.to_string();
+                server_name.as_ref().clone_into(&mut redirected.server_name);
                 store.0.save(
                     &printer_name,
                     &RdpdrPrinterCacheEntry {
@@ -1286,19 +1287,15 @@ impl Rdpdr {
                 return;
             }
             PrinterCacheData::Delete(_) => store.0.delete(&printer_name),
-            PrinterCacheData::Rename(pdu) if pdu.new_printer_name.wire_size() == 0 => {
-                warn!(printer = %server_name, "Ignoring a rename to an empty printer name");
-                return;
-            }
             PrinterCacheData::Rename(pdu) => {
-                let Some(new_name) = cache_name(&pdu.new_printer_name) else {
+                let Some(new_name) = cache_name(&pdu.new_printer_name).filter(|name| !name.is_empty()) else {
                     warn!(printer = %server_name, "Ignoring a rename to an invalid printer name");
                     return;
                 };
-                redirected.server_name = new_name.into_owned();
+                new_name.as_ref().clone_into(&mut redirected.server_name);
                 store.0.load(&printer_name).and_then(|entry| {
                     let mut entry = entry.unwrap_or_default();
-                    entry.printer_name = recorded_name(&redirected.server_name);
+                    entry.printer_name = recorded_name(&new_name);
                     store.0.save(&printer_name, &entry)
                 })
             }
