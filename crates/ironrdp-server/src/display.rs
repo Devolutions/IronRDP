@@ -408,6 +408,10 @@ pub struct DisplayContext {
     /// `LARGE_POINTER_FLAG_384x384` and [`Self::pointer_cache_size`] is nonzero, as the Large Pointer Update needs
     /// both; otherwise 96 with `LARGE_POINTER_FLAG_96x96` and 32 without. A [`LargePointer`] needs both as well.
     ///
+    /// A [`ColorPointer`] within the Color Pointer Update ceiling (96 or 32) goes as a Color Pointer Update, so its
+    /// `cache_index` must also be less than [`Self::color_pointer_cache_size`]; while that is 0, only a larger one,
+    /// promoted to a Large Pointer Update, is sent.
+    ///
     /// [2.2.7.2.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/4ef45f93-42a2-4989-9308-9e1fd5eedd3e
     pub max_pointer_size: u16,
 }

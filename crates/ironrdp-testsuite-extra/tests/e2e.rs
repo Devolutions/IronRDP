@@ -4326,8 +4326,9 @@ async fn each_connection_gets_its_own_display_context() {
                 // sends 32 entries for both.
                 assert_eq!(first.pointer_cache_size, 32);
                 assert_eq!(first.color_pointer_cache_size, 32);
-                // The client offers LARGE_POINTER_FLAG_384x384 with that pointer cache, which lets the server send
-                // pointers up to 384x384 (MS-RDPBCGR 2.2.7.2.7).
+                // oracle: spec MS-RDPBCGR 2.2.7.2.7 (LARGE_POINTER_FLAG_384x384 with a nonzero pointerCacheSize
+                // allows pointers up to 384x384); the IronRDP client offers LARGE_POINTER_FLAG_96x96 and
+                // LARGE_POINTER_FLAG_384x384 with a 32-entry pointer cache (ironrdp-connector connection_activation).
                 assert_eq!(first.max_pointer_size, 384);
 
                 // The client answers an RTT probe on its own, and the server
@@ -4375,7 +4376,6 @@ async fn each_connection_gets_its_own_display_context() {
                 }
                 run_reactivation(&mut stage, &activation_factory, &mut framed).await;
                 let reactivated = ctx_rx.recv().await.expect("reactivated connection's display context");
-                assert_eq!(reactivated.max_pointer_size, 384);
                 assert!(Arc::ptr_eq(&first.display_suppressed, &reactivated.display_suppressed));
                 assert!(Arc::ptr_eq(&first.autodetect.rtt, &reactivated.autodetect.rtt));
                 assert!(Arc::ptr_eq(

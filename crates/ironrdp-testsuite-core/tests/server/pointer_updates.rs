@@ -205,7 +205,7 @@ fn alpha_pointer(width: u16, height: u16) -> DisplayUpdate {
 // to 96x96; LARGE_POINTER_FLAG_384x384 enables the Large Pointer Update, up to 384x384) and §2.2.7.1.5 (the Large
 // Pointer Update stores into the pointer cache, so a zero pointerCacheSize rules it out). The bound a display handler
 // sees is the largest pointer the encoder sends, and one pixel more is dropped.
-// mutant: a flag check or branch swapped, or the pointer cache ignored, so the bound disagrees with what is sent
+// mutant: a flag check or branch swapped, or the pointer cache ignored, so the bound disagrees with what is sent.
 #[rstest::rstest]
 #[case::no_flags(20, LargePointerSupportFlags::empty(), 32)]
 #[case::flag_96(20, LargePointerSupportFlags::UP_TO_96X96_PIXELS, 96)]
@@ -214,21 +214,43 @@ fn alpha_pointer(width: u16, height: u16) -> DisplayUpdate {
 #[case::both_flags_without_pointer_cache(0, LargePointerSupportFlags::all(), 96)]
 #[case::flag_384_without_pointer_cache(0, LargePointerSupportFlags::UP_TO_384X384_PIXELS, 32)]
 #[tokio::test]
-async fn max_pointer_size_is_the_largest_pointer_sent(
+async fn max_pointer_size_is_the_largest_color_pointer_sent(
     #[case] pointer_cache_size: u16,
     #[case] flags: LargePointerSupportFlags,
     #[case] expected: u16,
 ) {
     let mut encoder = test_encoder(pointer_cache_size, flags);
     assert_eq!(encoder.max_pointer_size(), expected);
-    for (side, sent) in [(expected, true), (expected + 1, false)] {
-        let color = encoder.update(color_pointer(side, side)).next().await.is_some();
-        assert_eq!(color, sent, "{side}x{side} ColorPointer");
-        // An RGBAPointer needs the pointer cache at any size.
-        if pointer_cache_size != 0 {
-            let alpha = encoder.update(alpha_pointer(side, side)).next().await.is_some();
-            assert_eq!(alpha, sent, "{side}x{side} RGBAPointer");
-        }
+    assert!(is_sent(&mut encoder, color_pointer(expected, expected)).await);
+    assert!(!is_sent(&mut encoder, color_pointer(expected + 1, expected + 1)).await);
+}
+
+// oracle: spec MS-RDPBCGR §2.2.7.2.7 and §2.2.7.1.5, as for the ColorPointer bound: with a pointer cache an RGBAPointer
+// goes as a New or Large Pointer Update under the same ceilings. Without one it is never sent, which
+// alpha_pointer_exceeding_the_negotiated_ceiling_is_dropped covers.
+// mutant: the RGBAPointer path checked against another ceiling than the bound a display handler sees.
+#[rstest::rstest]
+#[case::no_flags(LargePointerSupportFlags::empty(), 32)]
+#[case::flag_96(LargePointerSupportFlags::UP_TO_96X96_PIXELS, 96)]
+#[case::flag_384(LargePointerSupportFlags::UP_TO_384X384_PIXELS, 384)]
+#[case::both_flags(LargePointerSupportFlags::all(), 384)]
+#[tokio::test]
+async fn max_pointer_size_is_the_largest_alpha_pointer_sent_with_a_pointer_cache(
+    #[case] flags: LargePointerSupportFlags,
+    #[case] expected: u16,
+) {
+    let mut encoder = test_encoder(20, flags);
+    assert_eq!(encoder.max_pointer_size(), expected);
+    assert!(is_sent(&mut encoder, alpha_pointer(expected, expected)).await);
+    assert!(!is_sent(&mut encoder, alpha_pointer(expected + 1, expected + 1)).await);
+}
+
+/// Whether the encoder sends `update`: it yields an encoded update, not an error, or nothing for a dropped one.
+async fn is_sent(encoder: &mut UpdateEncoder, update: DisplayUpdate) -> bool {
+    match encoder.update(update).next().await {
+        Some(Ok(_)) => true,
+        None => false,
+        Some(Err(error)) => panic!("the pointer failed to encode: {error}"),
     }
 }
 
