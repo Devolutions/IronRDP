@@ -80,7 +80,7 @@ public partial class MainWindow : Window
     {
         Log.InitWithEnv();
 
-        WindowState = WindowState.Maximized;
+        if (Perf.Size is null) WindowState = WindowState.Maximized;
 
         var username = Environment.GetEnvironmentVariable("IRONRDP_USERNAME");
         var password = Environment.GetEnvironmentVariable("IRONRDP_PASSWORD");
@@ -127,7 +127,7 @@ public partial class MainWindow : Window
 
         Trace.TraceInformation($"Target server: {server}:{port}");
 
-        var config = BuildConfig(username, password, domain, _renderModel.Width, _renderModel.Height);
+        var config = BuildConfig(username, password, domain, Perf.Size?.Width ?? _renderModel.Width, Perf.Size?.Height ?? _renderModel.Height);
 
         CliprdrBackendFactory? factory = null;
 
@@ -238,7 +238,7 @@ public partial class MainWindow : Window
             Avalonia.Platform.PixelFormat.Rgba8888, AlphaFormat.Opaque
         );
         _imageControl.Source = bitmap;
-        _imageControl.SizeChanged += (sender, e) => { Resize(e.NewSize.Width, e.NewSize.Height); };
+        if (Perf.Size is null) _imageControl.SizeChanged += (sender, e) => { Resize(e.NewSize.Width, e.NewSize.Height); };
     }
 
     private void Render(InclusiveRectangle damage)
@@ -334,7 +334,7 @@ public partial class MainWindow : Window
 
                     var (action, payload) = await readPduTask;
                     readPduTask = null;
-                    var outputIterator = WithStageLock(() => _activeStage!.Process(_decodedImage!, action, payload));
+                    var processStart = Stopwatch.GetTimestamp(); var outputIterator = WithStageLock(() => _activeStage!.Process(_decodedImage!, action, payload)); Perf.AddProcess(processStart);
                     keepLooping = await HandleActiveStageOutput(outputIterator);
                 }
 
@@ -572,7 +572,7 @@ public partial class MainWindow : Window
                 }
                 else if (output.EnumType == ActiveStageOutputType.GraphicsUpdate)
                 {
-                    Render(output.GraphicsUpdate);
+                    var renderStart = Stopwatch.GetTimestamp(); Render(output.GraphicsUpdate); Perf.AddRender(renderStart);
                 }
                 else if (output.EnumType == ActiveStageOutputType.DeactivateAll)
                 {
