@@ -18,7 +18,7 @@ std = ["alloc", "ironrdp-core/std"]
 alloc = ["ironrdp-core/alloc", "dep:zeroize"]
 
 [dependencies]
-arbitrary = { version = "1", features = ["derive"], optional = true } # public
+arbitrary = { version = "1", optional = true } # public
 bytemuck = { version = "1", default-features = false }
 ironrdp-core = { path = "../ironrdp-core", version = "0.3" } # public
 zeroize = { version = "1.8", optional = true, default-features = false, features = ["alloc"] } # public

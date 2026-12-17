@@ -2,7 +2,7 @@
 
 Typed wire-aware string primitives for RDP protocol fields.
 
-RDP encodes strings as UTF-16LE on the wire, with three independent dimensions in how string fields are laid out:
+RDP usually encodes strings as UTF-16LE on the wire, with three independent dimensions in how string fields are laid out:
 
 1. **Length prefix**: none (fixed-size), `cch` (WCHAR count), or `cb` (byte count)
 2. **Null terminator**: present and counted in prefix, present but not counted, or absent
@@ -13,7 +13,13 @@ This crate provides typed wrappers for each combination, along with foundational
 ## Architectural invariant: defer native conversion
 
 **String values must not be eagerly converted to Rust `String` on decode.**
-Every string type in this crate stores the wire representation internally — as a flat `Vec<u16>` of UTF-16 code units — and only converts to a Rust-native `String` when the caller explicitly calls `to_native()`, `to_native_lossy()`, or `into_native()`.
+Unicode fields retain UTF-16 code units until a caller requests native text.
+When the packet selects an encoding, `EncodedString` and `SecretString` keep a `Vec<u8>` with its encoding instead.
+UTF-16LE and the explicit UTF-8 code page (65001) have built-in strict conversions.
+For other pages, supply a mapping through `from_native_with` or `to_native_with`.
+An unmappable value remains available as bytes.
+`SecretString` also redacts debug output and wipes its storage on drop.
+A cookie can contain valid text, so only the consumer decides whether to interpret it as a password.
 
 Two concrete benefits drive this invariant:
 

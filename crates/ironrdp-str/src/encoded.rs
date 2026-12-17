@@ -1,4 +1,8 @@
 //! Unframed text and opaque credentials whose encoding is selected by the packet.
+//! In the [Info Packet], INFO_UNICODE selects UTF-16LE and otherwise CodePage selects the ANSI mapping.
+//!
+//! [Info Packet]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
+//!
 //! Field lengths and terminators belong to the enclosing protocol.
 
 #[cfg(not(feature = "std"))]
@@ -11,7 +15,6 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 /// The encoding selected by the enclosing packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum Encoding {
     /// UTF-16 little endian.
     Unicode,
@@ -39,9 +42,9 @@ impl fmt::Display for ConversionError {
 
 impl core::error::Error for ConversionError {}
 
-/// Wire bytes with their original encoding. No validation occurs until text access.
+/// Wire bytes with their original encoding.
+/// No validation occurs until text access.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct EncodedString {
     encoding: Encoding,
     bytes: Vec<u8>,
@@ -54,16 +57,27 @@ impl EncodedString {
         Self { encoding, bytes }
     }
 
-    /// Encodes Unicode or explicit UTF-8 (65001). Other pages require a mapping.
+    /// Encodes Unicode or explicit UTF-8 (65001).
+    /// Other pages require a mapping.
     pub fn from_native(encoding: Encoding, text: &str) -> Result<Self, ConversionError> {
         Self::from_native_with(encoding, text, |_, _| None)
     }
 
-    /// Supplies a strict encoder for other code pages. Return None for unmappable input.
+    /// Supplies a strict encoder for other code pages.
+    /// Return None for unmappable input.
     pub fn from_native_with(
         encoding: Encoding,
         text: &str,
         encode: impl FnOnce(u32, &str) -> Option<Vec<u8>>,
+    ) -> Result<Self, ConversionError> {
+        let mut encode = Some(encode);
+        Self::encode_text(encoding, text, &mut |page, input| encode.take()?(page, input))
+    }
+
+    fn encode_text(
+        encoding: Encoding,
+        text: &str,
+        encode: &mut dyn FnMut(u32, &str) -> Option<Vec<u8>>,
     ) -> Result<Self, ConversionError> {
         if text.contains('\0') {
             return Err(ConversionError::EmbeddedNul);
@@ -99,20 +113,28 @@ impl EncodedString {
         &self.bytes
     }
 
-    /// Decodes Unicode or explicit UTF-8 (65001). Other pages require a mapping.
+    /// Decodes Unicode or explicit UTF-8 (65001).
+    /// Other pages require a mapping.
     pub fn to_native(&self) -> Result<String, ConversionError> {
         self.to_native_with(|_, _| None)
     }
 
-    /// Supplies a strict decoder for other pages. Return None for unsupported or invalid input.
+    /// Supplies a strict decoder for other pages.
+    /// Return None for unsupported or invalid input.
     pub fn to_native_with(&self, decode: impl FnOnce(u32, &[u8]) -> Option<String>) -> Result<String, ConversionError> {
+        let mut decode = Some(decode);
+        self.decode_text(&mut |page, input| decode.take()?(page, input))
+    }
+
+    fn decode_text(&self, decode: &mut dyn FnMut(u32, &[u8]) -> Option<String>) -> Result<String, ConversionError> {
         let mut text = match self.encoding {
             Encoding::Unicode => {
                 let pairs = self.bytes.chunks_exact(2);
                 if !pairs.remainder().is_empty() {
                     return Err(ConversionError::InvalidEncoding);
                 }
-                // Reserve enough for every BMP unit so a secret never moves during growth.
+                // UNTESTED: Reallocation or early return could leave partial passwords in freed memory.
+                // Preserve the three-byte upper bound per unit and wipe the buffer on every error.
                 let mut out = Zeroizing::new(String::with_capacity(pairs.len().saturating_mul(3)));
                 for ch in char::decode_utf16(pairs.map(|pair| u16::from_le_bytes([pair[0], pair[1]]))) {
                     out.push(ch.map_err(|_| ConversionError::InvalidEncoding)?);
@@ -137,9 +159,9 @@ impl EncodedString {
     }
 }
 
-/// An opaque password or cookie. Only the consumer can decide whether to read it as text.
+/// An opaque password or cookie.
+/// Only the consumer can decide whether to read it as text.
 #[derive(Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct SecretString(EncodedString);
 
 impl SecretString {
@@ -197,7 +219,8 @@ impl fmt::Debug for SecretString {
 
 impl Drop for SecretString {
     fn drop(&mut self) {
-        // UNTESTED: Wipe owned bytes on drop. Inspect all storage paths when changing the representation.
+        // UNTESTED: Freed allocations could retain passwords or cookies.
+        // Check that every secret buffer is wiped on drop when changing the representation.
         self.0.bytes.zeroize();
     }
 }
