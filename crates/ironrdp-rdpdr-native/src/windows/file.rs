@@ -1185,7 +1185,7 @@ mod tests {
         let FileSystemInformationClass::FileFsVolumeInformation(volume_information) = volume_information else {
             panic!("volume query must return FileFsVolumeInformation");
         };
-        assert!(!volume_information.volume_label.to_native().unwrap().contains('\0'));
+        assert!(!volume_information.volume_label.to_wire_units().contains(&0));
 
         let size_information = query_volume_information_inner(
             &backend,

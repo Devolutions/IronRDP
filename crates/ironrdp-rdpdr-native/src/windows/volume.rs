@@ -232,19 +232,22 @@ mod tests {
 
     #[test]
     fn long_volume_labels_are_truncated_to_the_protocol_limit() {
-        let label = "a".repeat(40);
+        // Two unmatched units, then 29 ASCII characters and a pair at character 32.
+        let mut label = vec![0xdc00u16, 0xd800];
+        label.extend([u16::from(b'a'); 29]);
+        label.extend([0xd83d, 0xde00, u16::from(b'b')]);
         let label_offset = offset_of!(FILE_FS_VOLUME_INFORMATION, VolumeLabel);
         let mut buffer = vec![0; label_offset + label.len() * size_of::<u16>()];
         buffer[12..16]
             .copy_from_slice(&(u32::try_from(label.len() * size_of::<u16>()).expect("length fits")).to_le_bytes());
-        for (offset, code_unit) in label.encode_utf16().enumerate() {
+        for (offset, code_unit) in label.iter().enumerate() {
             let start = label_offset + offset * size_of::<u16>();
             buffer[start..start + size_of::<u16>()].copy_from_slice(&code_unit.to_le_bytes());
         }
 
         let information = volume_information(&buffer).expect("valid native volume information");
 
-        assert_eq!(information.volume_label.to_native().unwrap(), "a".repeat(32));
+        assert_eq!(information.volume_label.to_wire_units().as_ref(), &label[..33]);
     }
 
     #[test]
