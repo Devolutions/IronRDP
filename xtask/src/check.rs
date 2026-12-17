@@ -92,22 +92,48 @@ pub fn dependencies(sh: &Shell) -> anyhow::Result<()> {
     let _s = Section::new("DEPENDENCIES");
 
     // Dependency-graph invariants that must hold to keep crate boundaries slim.
-    // Each pair `(package, banned)` asserts that `package` has no transitive
-    // (non-dev) edge to `banned`, ensuring consumers can depend on the
-    // former without pulling in the latter’s graph.
-    const FORBIDDEN: &[(&str, &str)] = &[("ironrdp-session", "ironrdp-connector"), ("ironrdp-session", "sspi")];
+    // Each `(packages, features, banned)` asserts that `packages`, resolved together,
+    // have no transitive (non-dev) edge to `banned`, ensuring consumers can depend
+    // on the former without pulling in the latter’s graph.
+    // `features` replaces the default features when it is not empty.
+    const FORBIDDEN: &[(&[&str], &str, &str)] = &[
+        (&["ironrdp-session"], "", "ironrdp-connector"),
+        (&["ironrdp-session"], "", "sspi"),
+        // A gateway client on ring must not link aws-lc-rs as a second crypto provider.
+        // The connector is resolved too, since every client also depends on it and shares its sspi features.
+        (
+            &["ironrdp-mstsgu", "ironrdp-connector"],
+            "ironrdp-mstsgu/rustls-ring",
+            "aws-lc-rs",
+        ),
+    ];
 
     let mut violations = Vec::new();
 
-    for &(package, banned) in FORBIDDEN {
+    for &(packages, features, banned) in FORBIDDEN {
+        let package_args = packages.iter().flat_map(|package| ["-p", package]);
+        let feature_args: &[&str] = if features.is_empty() {
+            &[]
+        } else {
+            &["--no-default-features", "--features", features]
+        };
+        let package = packages.join(" + ");
+        let package = if features.is_empty() {
+            package
+        } else {
+            format!("{package} with {features}")
+        };
         // `cargo tree -i` inverts the graph to show what depends on `banned`,
         // scoped to `package`’s subtree. When there is no such edge, cargo exits
         // non-zero with a "did not match any packages" error; a successful,
         // non-empty output means the forbidden edge is present.
-        let output = cmd!(sh, "{CARGO} tree -p {package} -e no-dev -i {banned}")
-            .ignore_status()
-            .quiet()
-            .output()?;
+        let output = cmd!(
+            sh,
+            "{CARGO} tree {package_args...} {feature_args...} -e no-dev -i {banned}"
+        )
+        .ignore_status()
+        .quiet()
+        .output()?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -357,6 +383,11 @@ pub fn tests_compile(sh: &Shell) -> anyhow::Result<()> {
     .run()?;
     cmd!(
         sh,
+        "{CARGO} test -p ironrdp-mstsgu --test tcp_options --features rustls-ring,test-support --locked --no-run"
+    )
+    .run()?;
+    cmd!(
+        sh,
         "{CARGO} test -p ironrdp-mstsgu --test http_auth --features native-tls,smartcard --locked --no-run"
     )
     .run()?;
@@ -470,6 +501,11 @@ pub fn tests_run_package_variants(sh: &Shell) -> anyhow::Result<()> {
     cmd!(
         sh,
         "{CARGO} test -p ironrdp-mstsgu --test tcp_options --features rustls,test-support --locked"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-mstsgu --test tcp_options --features rustls-ring,test-support --locked"
     )
     .run()?;
     cmd!(

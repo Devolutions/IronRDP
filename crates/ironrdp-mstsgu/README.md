@@ -19,10 +19,18 @@ This crate
 - encodes and decodes DCE/RPC fragments, including the NTLM bind/bind_ack/rpc_auth_3 association exchange, caller-owned packet-integrity trailer framing, and response reassembly, and
 - finishes write-side shutdown by closing the outbound WebSocket or ending the dual HTTP IN request body.
 
+## TLS backend
+
+Enable `rustls` (an alias for `rustls-aws-lc-rs`), `rustls-ring` or `native-tls`.
+`rustls-ring` keeps `aws-lc-rs` out of the build.
+sspi's KDC proxy client (HTTP or HTTPS) then uses the process-level default rustls provider.
+Install one before connecting; otherwise that client panics when Kerberos goes through a KDC proxy.
+Without any of these features, nothing supplies a provider for that client either.
+
 ## Bounded RPC-over-HTTP channel
 
 `RpchClient::connect` opens HTTPS `RPC_IN_DATA` and `RPC_OUT_DATA` channels and completes the MS-RPCH v2 CONN sequence.
-Enable the crate's `rustls` or `native-tls` feature to select a TLS backend.
+Enable one of the crate's [TLS backends](#tls-backend).
 Pass the RPC proxy backend authority, usually `gateway-host:3388`, separately from the destination RDP server.
 The channel shares `GwConnectTarget` credentials, outbound proxy settings and certificate-policy semantics with `GwClient`; its default certificate policy is strict.
 It preserves caller-supplied RPC authentication trailers, handles flow-control acknowledgements and peer pings, and exposes the negotiated timeout for caller-driven idle pings.
