@@ -293,7 +293,7 @@ async fn http_discovery_sends_bearer_and_decodes_page() {
     let (url, request) = serve(http_response("200 OK", r#"{"value":[{"id":"demo"}]}"#)).await;
     let page = test_client().fetch_page(url, "test-token").await.unwrap();
     assert_eq!(page.cloud_pcs[0].id, "demo");
-    let request = request.await.unwrap().to_ascii_lowercase();
+    let request = received(request).await.to_ascii_lowercase();
     assert!(request.starts_with("get /v1.0/me/cloudpcs http/1.1\r\n"));
     assert!(request.contains("\r\nauthorization: bearer test-token\r\n"));
     assert!(request.contains("\r\naccept: application/json\r\n"));
@@ -324,7 +324,7 @@ async fn http_launch_detail_returns_redacted_service_browser_url() {
     let debug = format!("{detail:?}");
     assert!(debug.contains("[REDACTED]"));
     assert!(!debug.contains("opaque-secret"));
-    let request = request.await.unwrap().to_ascii_lowercase();
+    let request = received(request).await.to_ascii_lowercase();
     assert!(request.contains("\r\nauthorization: bearer test-token\r\n"));
     assert!(!request.contains("opaque-secret"));
 }
@@ -338,7 +338,7 @@ async fn launch_detail_rejects_mismatched_or_untrusted_service_urls() {
         test_client().fetch_launch_detail(url, "token", PC_ID).await,
         Err(Error::LaunchDetailMismatch)
     ));
-    request.await.unwrap();
+    received(request).await;
 
     for launch_url in [
         "http://rdweb.example/launch",
@@ -353,7 +353,7 @@ async fn launch_detail_rejects_mismatched_or_untrusted_service_urls() {
             test_client().fetch_launch_detail(url, "token", PC_ID).await,
             Err(Error::InvalidLaunchUrl)
         ));
-        request.await.unwrap();
+        received(request).await;
     }
 }
 
@@ -366,7 +366,7 @@ async fn launch_detail_rejects_missing_contract_fields_and_service_errors() {
             test_client().fetch_launch_detail(url, "token", "demo").await,
             Err(Error::InvalidResponse(_))
         ));
-        request.await.unwrap();
+        received(request).await;
     }
     let (url, request) = serve(http_response("403 Forbidden", "secret error")).await;
     let error = test_client()
@@ -375,7 +375,7 @@ async fn launch_detail_rejects_missing_contract_fields_and_service_errors() {
         .unwrap_err();
     assert!(matches!(error, Error::HttpStatus(403)));
     assert!(!format!("{error:?}").contains("secret error"));
-    request.await.unwrap();
+    received(request).await;
 }
 
 // oracle: spec crates/ironrdp-client/README.md §Cloud discovery and browser handoff
@@ -389,9 +389,12 @@ async fn http_status_and_redirects_are_not_success() {
     ] {
         let (url, request) = serve(http_response(status, "sensitive service error")).await;
         let error = test_client().fetch_page(url, "test-token").await.unwrap_err();
-        assert!(matches!(error, Error::HttpStatus(code) if code == expected_code));
+        assert!(
+            matches!(error, Error::HttpStatus(code) if code == expected_code),
+            "{expected_code}: {error:?}"
+        );
         assert!(!format!("{error:?}").contains("sensitive"));
-        request.await.unwrap();
+        received(request).await;
     }
     let (url, request) =
         serve(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/token-leak\r\nContent-Length: 0\r\n\r\n".to_vec())
@@ -400,7 +403,7 @@ async fn http_status_and_redirects_are_not_success() {
         test_client().fetch_page(url, "test-token").await,
         Err(Error::HttpStatus(302))
     ));
-    request.await.unwrap();
+    received(request).await;
 }
 
 // oracle: spec crates/ironrdp-client/README.md §Cloud discovery and browser handoff
@@ -412,7 +415,7 @@ async fn oversized_streams_and_invalid_http_bodies_fail() {
         test_client().fetch_page(url, "test-token").await,
         Err(Error::ResponseTooLarge)
     ));
-    request.await.unwrap();
+    received(request).await;
     let mut response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
     response.resize(response.len() + MAX_PAGE_BYTES + 1, b' ');
     let (url, request) = serve(response).await;
@@ -420,13 +423,13 @@ async fn oversized_streams_and_invalid_http_bodies_fail() {
         test_client().fetch_page(url, "test-token").await,
         Err(Error::ResponseTooLarge)
     ));
-    request.await.unwrap();
+    received(request).await;
     let (url, request) = serve(http_response("200 OK", "{}")).await;
     assert!(matches!(
         test_client().fetch_page(url, "test-token").await,
         Err(Error::InvalidResponse(_))
     ));
-    request.await.unwrap();
+    received(request).await;
 }
 
 // oracle: spec crates/ironrdp-client/README.md §Cloud discovery and browser handoff
@@ -434,9 +437,10 @@ async fn oversized_streams_and_invalid_http_bodies_fail() {
 async fn transport_errors_do_not_expose_continuation_urls() {
     let (url, request) = serve(b"not an HTTP response".to_vec()).await;
     let error = test_client().fetch_page(url, "test-token").await.unwrap_err();
+    // The request reached the server, so the error comes from the response and not from a connection that failed.
+    received(request).await;
     assert!(matches!(&error, Error::Transport(source) if source.url().is_none()));
     assert!(!format!("{error:?}").contains("test-token"));
-    request.await.unwrap();
 }
 
 // oracle: spec MS-TSWP §2.2.2
@@ -812,7 +816,7 @@ async fn download_avd_rdp_file_decodes_utf16le_with_bom_and_verifies() {
     // Non-sensitive properties (such as `use multimon:i:1`) are preserved in the returned canonical document.
     assert!(rdp_text.contains("use multimon:i:1\r\n"));
     assert_eq!(verified.signed_scope.len(), 30);
-    let req_str = request.await.unwrap().to_ascii_lowercase();
+    let req_str = received(request).await.to_ascii_lowercase();
     assert!(req_str.contains("\r\nauthorization: bearer test-token\r\n"));
 }
 
@@ -889,6 +893,7 @@ fn http_response(status: &str, body: &str) -> Vec<u8> {
     format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
 }
 
+/// Answers one request with `response`; the returned task gives the request, which [`received`] waits for.
 async fn serve(response: Vec<u8>) -> (Url, JoinHandle<String>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -907,4 +912,15 @@ async fn serve(response: Vec<u8>) -> (Url, JoinHandle<String>) {
         String::from_utf8(request).unwrap()
     });
     (Url::parse(&format!("http://{addr}/v1.0/me/cloudPCs")).unwrap(), task)
+}
+
+/// The request that the [`serve`] task received.
+///
+/// Call it once the client has returned: a request that has not reached the task by then never will, for instance when
+/// the client's connection did not get through, and the task would wait for it forever.
+async fn received(request: JoinHandle<String>) -> String {
+    tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .expect("the request reached the test server")
+        .unwrap()
 }

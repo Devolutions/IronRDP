@@ -1870,6 +1870,10 @@ async fn serve_one_pdu(
 
 /// Sends echo requests and serves the client session until the server reports
 /// the round trip for `payload`, or five seconds pass.
+///
+/// The server drops a request sent before the client has opened the ECHO channel, so a request sent then is sent
+/// again as soon as the channel is open, instead of after the next 20 PDUs: with no PDUs to serve, those take three
+/// of the five seconds.
 async fn drive_echo_round_trip(
     stage: &mut ActiveStage,
     framed: &mut Framed<TokioStream<TlsStream<TcpStream>>>,
@@ -1880,6 +1884,7 @@ async fn drive_echo_round_trip(
     let deadline = Instant::now() + Duration::from_secs(5);
 
     while Instant::now() < deadline {
+        let sent_while_open = echo_handle.is_channel_open();
         echo_handle.send_request(payload.to_vec()).expect("send echo request");
 
         for _ in 0..20 {
@@ -1892,6 +1897,9 @@ async fn drive_echo_round_trip(
             }
 
             serve_one_pdu(stage, framed, &mut image).await;
+            if !sent_while_open && echo_handle.is_channel_open() {
+                break;
+            }
         }
     }
 
@@ -2837,7 +2845,7 @@ async fn a_client_still_sending_on_a_plain_connection_gets_the_reason_and_the_ul
     let ev = server.event_sender().clone();
 
     let local = tokio::task::LocalSet::new();
-    let reasons = Box::pin(local.run_until(async move {
+    let session = Box::pin(local.run_until(async move {
         let server_task = tokio::task::spawn_local(async move {
             let _ = server.run().await;
         });
@@ -2899,8 +2907,10 @@ async fn a_client_still_sending_on_a_plain_connection_gets_the_reason_and_the_ul
         drop(display_tx);
         server_task.abort();
         reasons
-    }))
-    .await;
+    }));
+    let reasons = tokio::time::timeout(SESSION_TIMEOUT, session)
+        .await
+        .expect("the client and server sessions ended");
 
     assert_reason_then_ultimatum(&reasons, DISCONNECT_REASON);
 }
@@ -4218,50 +4228,55 @@ async fn tls_validation_preserves_the_default_and_strict_is_explicit() {
         .expect("bind TLS test listener");
     let address = listener.local_addr().expect("TLS test listener address");
 
-    let server = tokio::spawn(async move {
-        for expected_success in [true, false, true] {
-            let (stream, _) = listener.accept().await.expect("accept TLS test connection");
-            let result = acceptor.accept(stream).await;
-            assert_eq!(result.is_ok(), expected_success);
-        }
-    });
+    // Every connection and handshake here waits on the network, so the test as a whole has a limit.
+    tokio::time::timeout(SESSION_TIMEOUT, async move {
+        let server = tokio::spawn(async move {
+            for expected_success in [true, false, true] {
+                let (stream, _) = listener.accept().await.expect("accept TLS test connection");
+                let result = acceptor.accept(stream).await;
+                assert_eq!(result.is_ok(), expected_success);
+            }
+        });
 
-    let (tls_stream, _) = ironrdp_tls::upgrade(
-        TcpStream::connect(address).await.expect("connect default TLS client"),
-        "localhost",
-    )
+        let (tls_stream, _) = ironrdp_tls::upgrade(
+            TcpStream::connect(address).await.expect("connect default TLS client"),
+            "localhost",
+        )
+        .await
+        .expect("default validation accepts the self-signed test certificate");
+        drop(tls_stream);
+
+        let strict_result = ironrdp_tls::upgrade_with_certificate_validation(
+            TcpStream::connect(address).await.expect("connect strict TLS client"),
+            "localhost",
+            ironrdp_tls::CertificateValidation::Strict,
+        )
+        .await;
+        assert!(
+            strict_result.is_err(),
+            "strict validation must reject the self-signed test certificate"
+        );
+
+        let callback_called = Arc::new(AtomicBool::new(false));
+        let callback_called_for_callback = Arc::clone(&callback_called);
+        let callback: ironrdp_tls::CertificateValidationCallback = Arc::new(move |certificate, server_name, reason| {
+            callback_called_for_callback.store(true, Ordering::Relaxed);
+            !certificate.is_empty() && server_name == "localhost" && !reason.is_empty()
+        });
+        let (tls_stream, _) = ironrdp_tls::upgrade_with_certificate_validation_callback(
+            TcpStream::connect(address).await.expect("connect callback TLS client"),
+            "localhost",
+            callback,
+        )
+        .await
+        .expect("TLS callback accepts the self-signed test certificate");
+        drop(tls_stream);
+
+        assert!(callback_called.load(Ordering::Relaxed));
+        server.await.expect("TLS test server task");
+    })
     .await
-    .expect("default validation accepts the self-signed test certificate");
-    drop(tls_stream);
-
-    let strict_result = ironrdp_tls::upgrade_with_certificate_validation(
-        TcpStream::connect(address).await.expect("connect strict TLS client"),
-        "localhost",
-        ironrdp_tls::CertificateValidation::Strict,
-    )
-    .await;
-    assert!(
-        strict_result.is_err(),
-        "strict validation must reject the self-signed test certificate"
-    );
-
-    let callback_called = Arc::new(AtomicBool::new(false));
-    let callback_called_for_callback = Arc::clone(&callback_called);
-    let callback: ironrdp_tls::CertificateValidationCallback = Arc::new(move |certificate, server_name, reason| {
-        callback_called_for_callback.store(true, Ordering::Relaxed);
-        !certificate.is_empty() && server_name == "localhost" && !reason.is_empty()
-    });
-    let (tls_stream, _) = ironrdp_tls::upgrade_with_certificate_validation_callback(
-        TcpStream::connect(address).await.expect("connect callback TLS client"),
-        "localhost",
-        callback,
-    )
-    .await
-    .expect("TLS callback accepts the self-signed test certificate");
-    drop(tls_stream);
-
-    assert!(callback_called.load(Ordering::Relaxed));
-    server.await.expect("TLS test server task");
+    .expect("the TLS clients and the server finished");
 }
 
 /// The display backend gets the handles the server writes, the same ones again
@@ -5185,7 +5200,10 @@ async fn client_server_with_display<D, DF, F, Fut, C>(
                 let _ = ev.send(ServerEvent::Quit("bye".into()));
             });
 
-            tokio::try_join!(server, client).expect("join");
+            tokio::time::timeout(SESSION_TIMEOUT, async { tokio::try_join!(server, client) })
+                .await
+                .expect("the client and server sessions ended")
+                .expect("join");
         })
         .await;
 }
@@ -5538,8 +5556,9 @@ async fn a_reactivation_during_the_udp_handshake_keeps_the_udp_accept() {
     let ev = server.event_sender().clone();
 
     let local = tokio::task::LocalSet::new();
-    local
-        .run_until(Box::pin(async move {
+    tokio::time::timeout(
+        SESSION_TIMEOUT,
+        local.run_until(Box::pin(async move {
             let server_task = tokio::task::spawn_local(async move {
                 let _ = server.run().await;
             });
@@ -5693,8 +5712,10 @@ async fn a_reactivation_during_the_udp_handshake_keeps_the_udp_accept() {
             drop(tunnel);
             drop(framed);
             server_task.abort();
-        }))
-        .await;
+        })),
+    )
+    .await
+    .expect("the client and server sessions ended");
 }
 
 /// A client that tried to bring UDP up and then failed reports it with an Initiate Multitransport Response, and
@@ -5714,8 +5735,9 @@ async fn a_failure_after_a_reactivation_stops_the_udp_accept() {
     let ev = server.event_sender().clone();
 
     let local = tokio::task::LocalSet::new();
-    local
-        .run_until(Box::pin(async move {
+    tokio::time::timeout(
+        SESSION_TIMEOUT,
+        local.run_until(Box::pin(async move {
             let server_task = tokio::task::spawn_local(async move {
                 let _ = server.run().await;
             });
@@ -5820,8 +5842,10 @@ async fn a_failure_after_a_reactivation_stops_the_udp_accept() {
 
             drop(framed);
             server_task.abort();
-        }))
-        .await;
+        })),
+    )
+    .await
+    .expect("the client and server sessions ended");
 }
 
 /// The client's core Frame Acknowledge capability (MS-RDPRFX 2.2.1.3) is defined
@@ -6660,9 +6684,10 @@ async fn a_logon_signal_for_a_replaced_connection_does_not_reach_its_replacement
                 (stale, fresh)
             });
 
-            let (server, client) = tokio::join!(server, client);
-            server.expect("server task");
-            client.expect("client task")
+            // The server task waits for the client's connection, so a client that fails before it connects must end
+            // the test instead of leaving it waiting on the server.
+            let ((), client) = tokio::try_join!(server, client).expect("server and client tasks");
+            client
         })
         .await;
 
@@ -7380,20 +7405,24 @@ impl CookieProbe {
                 height: 2048,
             }))
             .expect("resize the server display");
-        loop {
-            let (action, frame) = self.framed.read_pdu().await.expect("read PDU");
-            let outputs = self
-                .stage
-                .process(&mut self.image, action, &frame, None)
-                .expect("stage process");
-            if outputs
-                .iter()
-                .any(|output| matches!(output, ActiveStageOutput::DeactivateAll))
-            {
-                run_reactivation(&mut self.stage, &self.activation_factory, &mut self.framed).await;
-                return;
+        tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, async {
+            loop {
+                let (action, frame) = self.framed.read_pdu().await.expect("read PDU");
+                let outputs = self
+                    .stage
+                    .process(&mut self.image, action, &frame, None)
+                    .expect("stage process");
+                if outputs
+                    .iter()
+                    .any(|output| matches!(output, ActiveStageOutput::DeactivateAll))
+                {
+                    run_reactivation(&mut self.stage, &self.activation_factory, &mut self.framed).await;
+                    return;
+                }
             }
-        }
+        })
+        .await
+        .expect("the server ran a Deactivation-Reactivation Sequence");
     }
 
     /// Whether the server accepts the cookie this client presented.
@@ -7410,9 +7439,15 @@ impl CookieProbe {
                 self.framed.write_all(&frame).await.expect("write frame");
             }
         }
-        while let Ok(pdu) = self.framed.read_pdu().await {
-            debug!(?pdu);
-        }
+        // Reads until the server closes the connection. The limit ends the reading and does not fail the test: it
+        // keeps a connection whose server end is gone from holding the test, and a test that paused time may see the
+        // clock jump to it.
+        let drain = async {
+            while let Ok(pdu) = self.framed.read_pdu().await {
+                debug!(?pdu);
+            }
+        };
+        let _ = tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, drain).await;
     }
 }
 
@@ -7961,9 +7996,10 @@ async fn a_vouch_for_a_replaced_connection_does_not_reach_its_replacement() {
                 (stale, fresh)
             });
 
-            let (server, client) = tokio::join!(server, client);
-            server.expect("server task");
-            client.expect("client task")
+            // The server task waits for the client's connection, so a client that fails before it connects must end
+            // the test instead of leaving it waiting on the server.
+            let ((), client) = tokio::try_join!(server, client).expect("server and client tasks");
+            client
         })
         .await;
 
@@ -8099,6 +8135,22 @@ where
     let client = Box::pin(UpgradedClient::connect_on(tcp_stream, make_connector)).await;
     Box::pin(client.finalize(wrap)).await
 }
+
+/// How long a test client waits for the server through each part of its handshake: the X.224 negotiation and the
+/// TLS upgrade, then the rest of the connection sequence.
+///
+/// A connection whose server side is gone without the client hearing of it would otherwise leave the client waiting
+/// forever. On Windows that happens on loopback under heavy connection churn: the server's end of a new connection is
+/// reset, or its packets are dropped, while the client's end stays open. Each part takes milliseconds when the server
+/// answers.
+const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a whole client and server session of a test may take, handshake included, before the test fails instead of
+/// waiting on.
+///
+/// It leaves room for both parts of the client's handshake to reach [`CLIENT_HANDSHAKE_TIMEOUT`], so a stalled
+/// handshake fails with its own message.
+const SESSION_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// A client that has done X.224 and the TLS upgrade, and not yet the rest of
 /// the connection sequence.
@@ -8273,17 +8325,22 @@ impl UpgradedClient {
         let client_addr = tcp_stream.local_addr().expect("local_addr");
         let mut framed = ironrdp_tokio::TokioFramed::new(tcp_stream);
         let mut connector = make_connector(client_addr);
-        let should_upgrade = ironrdp_async::connect_begin(&mut framed, &mut connector)
+        let (should_upgrade, stream, tls_cert) = tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, async {
+            let should_upgrade = ironrdp_async::connect_begin(&mut framed, &mut connector)
+                .await
+                .expect("begin connection");
+            let initial_stream = framed.into_inner_no_leftover();
+            let (stream, tls_cert) = ironrdp_tls::upgrade_with_certificate_validation(
+                initial_stream,
+                "localhost",
+                ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate,
+            )
             .await
-            .expect("begin connection");
-        let initial_stream = framed.into_inner_no_leftover();
-        let (stream, tls_cert) = ironrdp_tls::upgrade_with_certificate_validation(
-            initial_stream,
-            "localhost",
-            ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate,
-        )
+            .expect("TLS upgrade");
+            (should_upgrade, stream, tls_cert)
+        })
         .await
-        .expect("TLS upgrade");
+        .expect("the server neither took the client through the TLS upgrade nor closed the connection");
         let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
         let server_public_key = ironrdp_tls::extract_tls_server_public_key(&tls_cert)
             .expect("extract server public key")
@@ -8316,17 +8373,20 @@ impl UpgradedClient {
         S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
     {
         let mut upgraded_framed = ironrdp_tokio::TokioFramed::new(wrap(self.stream));
-        let connection_result = ironrdp_async::connect_finalize(
+        let mut network_client = ironrdp_tokio::reqwest::ReqwestNetworkClient::new();
+        let finalize = Box::pin(ironrdp_async::connect_finalize(
             self.upgraded,
             self.connector,
             &mut upgraded_framed,
-            &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+            &mut network_client,
             "localhost".into(),
             self.server_public_key,
             None,
-        )
-        .await
-        .and_then(connector::ConnectionOutcome::into_connected)?;
+        ));
+        let connection_result = tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, finalize)
+            .await
+            .expect("the server neither finished the connection sequence nor closed the connection")
+            .and_then(connector::ConnectionOutcome::into_connected)?;
         Ok((upgraded_framed, connection_result))
     }
 }
