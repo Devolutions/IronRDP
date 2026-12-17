@@ -1184,21 +1184,37 @@ fn complete_builder() -> ConfigBuilder {
         .with_client_name("client")
 }
 
-// oracle: Windows Sandbox's named pipe takes standard RDP security; a local server that requires NLA takes TLS and
-// CredSSP only when the caller opts in
-// mutant: the opt-in ignored, so a client never offers CredSSP over a pipe; or the default changed for Sandbox
+/// A builder for a local transport, with the destination that transport takes.
 #[cfg(windows)]
-#[test]
-fn named_pipes_negotiate_enhanced_security_on_request() {
-    let pipe = || TransportKind::NamedPipe {
-        path: r"\\.\pipe\rdp".to_owned(),
-    };
-    let sandbox = complete_builder().with_transport(pipe()).build().expect("valid");
-    assert!(sandbox.connector().enable_standard_rdp_security);
-    assert!(!sandbox.connector().enable_credssp);
+fn local_transport_builder(hvsocket: bool) -> ConfigBuilder {
+    if hvsocket {
+        complete_builder()
+            .with_destination(Destination::new(WSL_VM_ID).unwrap())
+            .with_transport(TransportKind::HvSocket {
+                service_id: WSLG_SERVICE_ID.to_owned(),
+            })
+    } else {
+        complete_builder().with_transport(TransportKind::NamedPipe {
+            path: r"\\.\pipe\rdp".to_owned(),
+        })
+    }
+}
 
-    let nla = complete_builder()
-        .with_transport(pipe())
+// oracle: regression #1580 - Windows Sandbox's named pipe takes standard RDP security
+// oracle: reference microsoft/weston-mirror@7fbf69314f8a:libweston/backend-rdp/rdp.c - over AF_VSOCK the WSLg server
+// has no TLS certificate and turns NLA off
+// oracle: contract with_local_transport_enhanced_security - TLS and CredSSP over a local transport on request
+// oracle: mutant the opt-in ignored, or applied to only one of the two local transports
+#[cfg(windows)]
+#[rstest::rstest]
+#[case::named_pipe(false)]
+#[case::hvsocket(true)]
+fn local_transports_negotiate_enhanced_security_on_request(#[case] hvsocket: bool) {
+    let default = local_transport_builder(hvsocket).build().expect("valid");
+    assert!(default.connector().enable_standard_rdp_security);
+    assert!(!default.connector().enable_credssp);
+
+    let nla = local_transport_builder(hvsocket)
         .with_local_transport_enhanced_security(true)
         .with_credssp(true)
         .build()
@@ -1206,6 +1222,22 @@ fn named_pipes_negotiate_enhanced_security_on_request() {
     assert!(!nla.connector().enable_standard_rdp_security);
     assert!(nla.connector().enable_credssp);
     assert!(nla.connector().enable_tls);
+}
+
+// oracle: contract with_local_transport_enhanced_security - build rejects the option with a transport it cannot
+// apply to
+// oracle: mutant the option accepted and ignored over TCP
+#[cfg(windows)]
+#[test]
+fn local_transport_enhanced_security_is_rejected_over_tcp() {
+    let error = complete_builder()
+        .with_local_transport_enhanced_security(true)
+        .build()
+        .expect_err("TCP always negotiates enhanced security");
+    assert!(
+        format!("{error:#}").contains("named pipe or Hyper-V socket"),
+        "{error:#}"
+    );
 }
 
 // oracle: regression explicit credentials override username and password inputs regardless of setter order.
