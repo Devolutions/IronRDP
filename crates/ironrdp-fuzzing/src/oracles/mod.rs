@@ -2535,16 +2535,19 @@ pub fn rdpnano_pdu_round_trip(data: &[u8]) {
 ///
 /// The input is a sequence of records: a selector byte, a big-endian 16-bit length, and that many datagram bytes (fewer
 /// when the input ends first).
-/// The selector modulo 3 picks the profile; the selector divided by 3, modulo 3, feeds the bytes to the receiver,
-/// protects them with the sender of the receiver's direction then unprotects them, or feeds them, as they are and
-/// protected by the peer's sender, to a server connection over the filter with `AES128_CM_HMAC_SHA1_80`.
+/// The selector modulo 3 picks the profile; the selector divided by 3, modulo 4, feeds the bytes to the receiver,
+/// protects them with the sender of the receiver's direction then unprotects them, feeds them, as they are and
+/// protected by the peer's sender, to a server connection over the filter with `AES128_CM_HMAC_SHA1_80`, or feeds them
+/// to the receiver's SRTCP path, as they are and protected by an SRTCP sender of the receiver's direction.
 ///
 /// Nothing may panic, and since only a packet that authenticates moves a receiver, a receiver must restore every
 /// packet its sender protected, in order, after any forged datagrams, and must refuse it the second time.
+/// The SRTCP path must restore every RTCP packet the SRTCP sender protected unless it tracks too many sender SSRCs,
+/// refuse it the second time, and refuse what is not RTCP.
 pub fn rdpnano_srtp(data: &[u8]) {
-    use ironrdp_rdpnano::srtp::SrtpProfile;
-    use ironrdp_rdpnano::srtp_filter::{SrtpFilterReceiver, SrtpFilterSender};
-    use ironrdp_rdpnano::{ConnectionConfig, NanoConnection, Role};
+    use ironrdp_rdpnano::srtp::{SrtcpSender, SrtpError, SrtpProfile};
+    use ironrdp_rdpnano::srtp_filter::{SrtpFilterError, SrtpFilterReceiver, SrtpFilterSender};
+    use ironrdp_rdpnano::{ConnectionConfig, NanoConnection, Role, rtp};
 
     const PROFILES: [SrtpProfile; 3] = [
         SrtpProfile::Aes128CmHmacSha1_80,
@@ -2567,7 +2570,11 @@ pub fn rdpnano_srtp(data: &[u8]) {
         let (key, salt) = keys(profile, direction);
         SrtpFilterReceiver::new(profile, key, salt).expect("SRTP keys")
     };
-    let mut contexts = PROFILES.map(|profile| (sender(profile, 0), receiver(profile, 0)));
+    let mut contexts = PROFILES.map(|profile| {
+        let (key, salt) = keys(profile, 0);
+        let rtcp_sender = SrtcpSender::with_master_key(profile, key, salt).expect("SRTCP keys");
+        (sender(profile, 0), receiver(profile, 0), rtcp_sender)
+    });
     let connection_profile = SrtpProfile::Aes128CmHmacSha1_80;
     let mut connection = NanoConnection::with_srtp(
         ConnectionConfig::new(Role::Server, 0),
@@ -2581,9 +2588,9 @@ pub fn rdpnano_srtp(data: &[u8]) {
         let len = usize::from(u16::from_be_bytes([*high, *low])).min(tail.len());
         let (datagram, tail) = tail.split_at(len);
         rest = tail;
-        let (sender, receiver) = &mut contexts[usize::from(*selector % 3)];
+        let (sender, receiver, rtcp_sender) = &mut contexts[usize::from(*selector % 3)];
 
-        match *selector / 3 % 3 {
+        match *selector / 3 % 4 {
             0 => drop(receiver.unprotect(datagram)),
             1 => {
                 if let Ok(protected) = sender.protect(datagram) {
@@ -2597,13 +2604,32 @@ pub fn rdpnano_srtp(data: &[u8]) {
                     );
                 }
             }
-            _ => {
+            2 => {
                 let _ = connection.handle_datagram(0, datagram);
                 if let Ok(protected) = peer.protect(datagram) {
                     let _ = connection.handle_datagram(0, &protected);
                 }
                 while connection.poll_transmit().is_some() {}
                 while connection.poll_event().is_some() {}
+            }
+            _ => {
+                drop(receiver.unprotect_rtcp(datagram));
+                if let Ok(protected) = rtcp_sender.protect(datagram) {
+                    match receiver.unprotect_rtcp(&protected) {
+                        Ok(unprotected) => {
+                            assert_eq!(unprotected, datagram, "an SRTCP round trip changed the datagram");
+                            assert!(
+                                receiver.unprotect_rtcp(&protected).is_err(),
+                                "the receiver accepted an SRTCP replay"
+                            );
+                        }
+                        Err(SrtpFilterError::Srtp(SrtpError::TooManyStreams)) => {}
+                        Err(error) => assert!(
+                            !rtp::is_rtcp(datagram),
+                            "the receiver refused an RTCP packet its SRTCP sender protected: {error}"
+                        ),
+                    }
+                }
             }
         }
     }

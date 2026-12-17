@@ -20,6 +20,8 @@ test = false
 default = []
 # DTLS on the bridge (`BridgeDtls::Client` and `BridgeDtls::Server`).
 dtls = ["dep:dimpl"]
+# `NanoUdpTransport::connect_with_srtp` and `accept_with_srtp`, over the SRTP filter of `ironrdp-rdpnano`.
+srtp = ["ironrdp-rdpnano/srtp"]
 
 [dependencies]
 ironrdp-core = { path = "../ironrdp-core", version = "0.3", features = ["std"] }

@@ -6,6 +6,8 @@
 //! original sequence number in 2 encrypted bytes after the payload.
 //! The HMAC-SHA1 tag authenticates a roll-over counter that is one less than RFC 3711's whenever the low 16 bits of the
 //! index are 0.
+//! The receiver also takes SRTCP in the layouts of RFC 3711 and RFC 7714, as the client does; the client's sender has no
+//! SRTCP path.
 //! See [`PROTOCOL.md`] for the layout.
 //!
 //! [`PROTOCOL.md`]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-rdpnano/PROTOCOL.md#srtp-packet-layout
@@ -13,7 +15,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use ironrdp_srtp::{SrtpError, SrtpPacketCipher, SrtpProfile};
+use ironrdp_srtp::{SrtcpReceiver, SrtpError, SrtpPacketCipher, SrtpProfile};
 
 use crate::rtp;
 
@@ -112,8 +114,11 @@ pub fn profile_for_modes(
 pub enum SrtpFilterError {
     /// Keying, truncation, authentication or replay error.
     Srtp(SrtpError),
-    /// The datagram is RTCP, which the client protects with SRTCP; this filter does not implement SRTCP.
+    /// The datagram is RTCP: the sender has no SRTCP path, as in the client, and the receiver takes RTCP only through
+    /// [`SrtpFilterReceiver::unprotect_rtcp`].
     Rtcp,
+    /// The datagram given to [`SrtpFilterReceiver::unprotect_rtcp`] is not RTCP.
+    NotRtcp,
     /// The keystream and authentication modes have no implemented profile.
     UnsupportedMode,
     /// The 48-bit send counter is used up; sending more would reuse keystream.
@@ -124,7 +129,8 @@ impl fmt::Display for SrtpFilterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Srtp(error) => write!(f, "{error}"),
-            Self::Rtcp => f.write_str("SRTCP is not implemented"),
+            Self::Rtcp => f.write_str("RTCP datagram on the SRTP path"),
+            Self::NotRtcp => f.write_str("not an SRTCP datagram"),
             Self::UnsupportedMode => f.write_str("unsupported SRTP keystream and authentication modes"),
             Self::IndexExhausted => f.write_str("SRTP send counter exhausted"),
         }
@@ -267,6 +273,7 @@ pub struct SrtpFilterReceiver {
     highest: u64,
     /// Bit `n` is set when the packet `n` behind the highest index was received.
     window: u64,
+    rtcp: SrtcpReceiver,
 }
 
 impl fmt::Debug for SrtpFilterReceiver {
@@ -289,6 +296,7 @@ impl SrtpFilterReceiver {
             cipher: SrtpPacketCipher::with_master_key(profile, master_key, master_salt)?,
             highest: 0,
             window: 0,
+            rtcp: SrtcpReceiver::with_master_key(profile, master_key, master_salt)?,
         })
     }
 
@@ -351,6 +359,28 @@ impl SrtpFilterReceiver {
         packet.truncate(trailer_at);
         packet[2..4].copy_from_slice(&original.to_be_bytes());
         Ok(packet)
+    }
+
+    /// Authenticates, replay-checks and decrypts one SRTCP datagram, returning the RTCP compound packet.
+    ///
+    /// The session keys come from the SRTCP labels 3, 4 and 5.
+    /// In counter mode the packet is followed by the `E` flag and 31-bit SRTCP index, then the 10-byte tag ([RFC 3711]
+    /// section 3.4); in GCM the packet and its AEAD tag are followed by the `E` flag and index ([RFC 7714] section 9).
+    /// The replay window is kept per sender SSRC, where the client keeps one for all of them.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a datagram that is not RTCP, is too short, does not authenticate or is a replay, and on a new sender
+    /// SSRC once [`MAX_STREAMS`](ironrdp_srtp::MAX_STREAMS) are tracked.
+    /// GCM without the `E` flag fails as well, where the client accepts it without checking the tag.
+    ///
+    /// [RFC 3711]: https://www.rfc-editor.org/rfc/rfc3711#section-3.4
+    /// [RFC 7714]: https://www.rfc-editor.org/rfc/rfc7714#section-9
+    pub fn unprotect_rtcp(&mut self, datagram: &[u8]) -> Result<Vec<u8>, SrtpFilterError> {
+        if !rtp::is_rtcp(datagram) {
+            return Err(SrtpFilterError::NotRtcp);
+        }
+        Ok(self.rtcp.unprotect(datagram)?)
     }
 
     /// Estimates the index of a packet from its sequence number and the highest index ([RFC 3711] appendix A).

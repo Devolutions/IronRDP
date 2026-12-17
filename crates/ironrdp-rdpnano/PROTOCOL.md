@@ -273,6 +273,19 @@ Receiving a packet (`0x1802A3768`, checks in `0x1802A429C`):
 So the protected packet is the RTP header carrying the sender's packet counter, the encrypted payload followed by the encrypted little-endian original sequence number, then the tag.
 The layers above see the original sequence numbers, which may repeat or jump, while SRTP sees a dense counter, so its replay window and roll-over estimate work whatever the layers above number.
 
+Receiving SRTCP (`0x1802A3A74`) follows RFC 3711 and RFC 7714 with the receive context's SRTCP session keys, which the `SrtpContext` constructor derives with labels 3, 4 and 5 (`DeriveSessionKeysRTCP`) after the SRTP ones:
+
+1. In counter mode the datagram is the RTCP packet, the big-endian `E` flag and 31-bit SRTCP index, then the 10-byte tag, the HMAC-SHA1 of everything before it (RFC 3711 section 3.4); a datagram shorter than the tag and index is dropped.
+   Without authentication, which is GCM, it is the packet with its 16-byte AEAD tag, then the `E` flag and index, and the additional data is the first 8 bytes followed by the `E` flag and index (RFC 7714 section 9); a datagram shorter than 12 bytes is dropped.
+2. The sender SSRC is bytes 4 to 7, and the IVs are those of SRTP with the SRTCP index in place of the packet index.
+3. A 64-packet replay window of its own (`+0x48` and `+0x50`, where SRTP's is at `+0x38` and `+0x40`), shared by every sender SSRC and starting empty at index 0, is checked before the tag and moved after it ("Duplicate packet detected!").
+4. With the `E` flag clear nothing is decrypted, and in GCM nothing is authenticated either, so the packet passes up with its AEAD tag still attached; GCM also skips decryption and the tag when no more than the 8-byte header comes before the trailer.
+5. The 8-byte header becomes an RTCP descriptor (`IODescriptor::DeserializeRTCP`) and the rest is passed up.
+
+Sending has no SRTCP path.
+`0x1802A49F0` serializes every descriptor through `IODescriptor::Serialize` (`0x1801C9068`), which writes an RTCP header for a payload type of 128 or more, then resequences and protects the result as SRTP with the SRTP keys; a receiving filter takes a packet type between 193 and 223 as SRTCP under the SRTCP keys, so such a packet would not come through.
+No instruction in the library stores a byte constant of 128 or more outside JSON, WebSocket and C runtime code, and `RtcpHeader::Encode` is reached only from `Serialize`, so nothing found makes Nano send RTCP through the filter.
+
 `DCTFactory::GetWellKnownStackDescription` (`0x1801E4844`) also builds a stack of `ICEFilter`, a TLS filter with `Tls.UseSRTP` set to true, and further layers, but `Tls.UseSRTP` has no other reference in the library, so nothing derives the master keys from the DTLS handshake; the keys still come only from the stack description.
 
 IronRDP implements this layout in `srtp_filter` for `AES128_CM_HMAC_SHA1_80` (counter mode with `HMACSha1` and a 16-byte key), and `AEAD_AES_128_GCM` and `AEAD_AES_256_GCM` (GCM without `HMACSha1`), and `NanoConnection::with_srtp` runs a connection over it.
@@ -281,9 +294,13 @@ It differs from the client in these points:
 - The null and f8 keystreams and counter mode without authentication have no profile, as the client refuses them too; GCM with an HMAC-SHA1 tag after the AEAD tag, and counter mode with another key length, which the client accepts, have none either.
 - The receiver moves its highest index and window only for a packet that authenticates, as RFC 3711 requires.
 - The sender stops once its 48-bit counter is used up, where the client's counter wraps and repeats keystream.
-- SRTCP is refused rather than unprotected, since `NanoConnection` drops RTCP anyway.
+- The sender refuses RTCP rather than protecting it as SRTP.
+- `SrtpFilterReceiver::unprotect_rtcp` keeps one SRTCP replay window per sender SSRC, and refuses GCM SRTCP whose tag it cannot check: without the `E` flag, or with no room for the tag.
+- `NanoConnection` still drops RTCP before the filter, since no layer of it reads RTCP.
 
 The caller supplies the master keys and salts, the modes and the connection ID; no Windows App session was seen supplying them, so the filter was never run against a session host.
+`ironrdp-rdpnano-tokio` takes the filter in `NanoUdpTransport::connect_with_srtp` and `accept_with_srtp` (its `srtp` feature), and the IronRDP client has no setting for it, since the source of the keys is unknown.
+The bridge and the side transport have no SRTP layer in the client, so their drivers take no filter.
 
 ## Connection state machine
 

@@ -138,9 +138,11 @@ fn check_srtp() {
 
 // The seed is hand-built, not a crash reproduction: a round trip for each profile, the second one with sequence number
 // 0xFFFF, a forged datagram between them, and a connection handshake request sent in the clear then protected.
+// The seeds are hand-built records for the SRTP round trips and handshake, and for the SRTCP receive path; neither is a
+// crash reproduction.
 // oracle: property round-trip (a receiver restores, in order, every packet its sender protected, even after a forged
-// datagram, and refuses it the second time); reference rdpnanoTransport.dll 3.2611.21002 as recorded in
-// crates/ironrdp-rdpnano/PROTOCOL.md §SRTP packet layout (the 64-packet replay window)
+// datagram, and refuses it the second time, on the SRTP and the SRTCP path); reference rdpnanoTransport.dll
+// 3.2611.21002 as recorded in crates/ironrdp-rdpnano/PROTOCOL.md §SRTP packet layout (the 64-packet replay window)
 #[test]
 fn check_rdpnano_srtp() {
     check!(rdpnano_srtp);

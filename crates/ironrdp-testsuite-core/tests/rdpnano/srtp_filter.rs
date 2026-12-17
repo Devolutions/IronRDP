@@ -4,7 +4,7 @@
 use hmac::{Hmac, Mac as _};
 use ironrdp_core::{decode, encode_vec};
 use ironrdp_rdpnano::rtp::{self, PayloadType, RtpHeader, RtpPacket};
-use ironrdp_rdpnano::srtp::{SrtpError, SrtpPacketCipher, SrtpProfile, derive_session_key};
+use ironrdp_rdpnano::srtp::{SrtcpSender, SrtpError, SrtpPacketCipher, SrtpProfile, derive_session_key};
 use ironrdp_rdpnano::srtp_filter::{
     AuthenticationMode, KeystreamMode, SrtpFilterError, SrtpFilterReceiver, SrtpFilterSender, authenticated_roc,
     profile_for_modes,
@@ -242,6 +242,109 @@ fn filter_refuses_rtcp_and_short_datagrams() {
     assert!(receiver.unprotect(&protected).is_ok());
 }
 
+/// An RTCP receiver report (packet type 201) from `ssrc`, followed by `body`.
+fn rtcp(ssrc: u32, body: &[u8]) -> Vec<u8> {
+    let mut packet = vec![0x80, 201, 0x00, 0x01];
+    packet.extend_from_slice(&ssrc.to_be_bytes());
+    packet.extend_from_slice(body);
+    packet
+}
+
+// oracle: reference rdpnanoTransport.dll 3.2611.21002 as recorded in crates/ironrdp-rdpnano/PROTOCOL.md §SRTP packet layout (the receiver unprotects SRTCP in the layouts of RFC 3711 and RFC 7714, apart from the SRTP path); spec RFC 3711 §3.4 and RFC 7714 §9 through ironrdp-srtp's SrtcpSender, which tests/srtp.rs checks against libsrtp and RFC 7714 vectors
+#[rstest::rstest]
+#[case::aes_128_cm_hmac_sha1_80(SrtpProfile::Aes128CmHmacSha1_80, 10, 0)]
+#[case::aead_aes_128_gcm(SrtpProfile::AeadAes128Gcm, 16, 16)]
+#[case::aead_aes_256_gcm(SrtpProfile::AeadAes256Gcm, 16, 16)]
+fn receiver_unprotects_srtcp_apart_from_srtp(
+    #[case] profile: SrtpProfile,
+    #[case] tag_len: usize,
+    #[case] tag_before_index: usize,
+) {
+    let (key, salt) = keys(profile, 0);
+    let (mut sender, mut receiver) = pair(profile);
+    let mut peer = SrtcpSender::with_master_key(profile, &key, &salt).unwrap();
+    for seq in 0..3 {
+        let protected = sender.protect(&datagram(seq, rtp::ssrc(1, 2), b"media")).unwrap();
+        receiver.unprotect(&protected).unwrap();
+    }
+
+    let report = rtcp(rtp::ssrc(1, 2), b"report block");
+    let protected = peer.protect(&report).unwrap();
+    assert_eq!(protected.len(), report.len() + 4 + tag_len);
+    assert_eq!(
+        protected[report.len() + tag_before_index..][..4],
+        [0x80, 0, 0, 0],
+        "the E flag and index 0"
+    );
+    assert_eq!(receiver.unprotect_rtcp(&protected), Ok(report));
+    assert_eq!(
+        receiver.unprotect_rtcp(&protected),
+        Err(SrtpFilterError::Srtp(SrtpError::Replay))
+    );
+    assert_eq!(receiver.unprotect(&protected), Err(SrtpFilterError::Rtcp));
+
+    let media = sender.protect(&datagram(3, rtp::ssrc(1, 2), b"media")).unwrap();
+    assert_eq!(receiver.unprotect_rtcp(&media), Err(SrtpFilterError::NotRtcp));
+    assert!(receiver.unprotect(&media).is_ok());
+}
+
+// oracle: spec RFC 3711 §3.4 and §4.3.2 (the big-endian E flag and SRTCP index follow the packet, and the tag is the HMAC-SHA1 of both under the session key of label 4), computed with an HMAC-SHA1 independent of ironrdp-srtp
+#[test]
+fn receiver_authenticates_srtcp_with_the_srtcp_key() {
+    let profile = SrtpProfile::Aes128CmHmacSha1_80;
+    let (key, salt) = keys(profile, 0);
+    let report = rtcp(rtp::ssrc(1, 2), b"in the clear");
+    let sealed = |label: u8, index: u32| {
+        let mut auth_key = [0; 20];
+        derive_session_key(&key, &salt, label, &mut auth_key).unwrap();
+        let mut packet = report.clone();
+        // The E flag is clear, so the packet is authenticated but not encrypted.
+        packet.extend_from_slice(&index.to_be_bytes());
+        let mut mac = <Hmac<sha1::Sha1>>::new_from_slice(&auth_key).unwrap();
+        mac.update(&packet);
+        packet.extend_from_slice(&mac.finalize().into_bytes()[..10]);
+        packet
+    };
+    let mut receiver = SrtpFilterReceiver::new(profile, &key, &salt).unwrap();
+
+    assert_eq!(
+        receiver.unprotect_rtcp(&sealed(1, 7)),
+        Err(SrtpFilterError::Srtp(SrtpError::Authentication)),
+        "the SRTP authentication key does not authenticate SRTCP"
+    );
+    assert_eq!(receiver.unprotect_rtcp(&sealed(4, 7)), Ok(report.clone()));
+    assert_eq!(receiver.unprotect_rtcp(&sealed(4, 6)), Ok(report.clone()));
+    assert_eq!(
+        receiver.unprotect_rtcp(&sealed(4, 6)),
+        Err(SrtpFilterError::Srtp(SrtpError::Replay))
+    );
+}
+
+// oracle: intent crates/ironrdp-rdpnano/PROTOCOL.md §SRTP packet layout (IronRDP refuses GCM SRTCP that the client takes without checking a tag: without the E flag, or with no room for the tag)
+#[test]
+fn receiver_refuses_gcm_srtcp_it_cannot_authenticate() {
+    let profile = SrtpProfile::AeadAes128Gcm;
+    let (key, salt) = keys(profile, 0);
+    let mut peer = SrtcpSender::with_master_key(profile, &key, &salt).unwrap();
+    let mut receiver = SrtpFilterReceiver::new(profile, &key, &salt).unwrap();
+    let report = rtcp(rtp::ssrc(1, 2), b"report block");
+
+    let mut unencrypted = peer.protect(&report).unwrap();
+    let e_flag_at = unencrypted.len() - 4;
+    unencrypted[e_flag_at] &= 0x7F;
+    assert_eq!(
+        receiver.unprotect_rtcp(&unencrypted),
+        Err(SrtpFilterError::Srtp(SrtpError::Authentication))
+    );
+
+    let mut bare = report[..8].to_vec();
+    bare.extend_from_slice(&[0x80, 0, 0, 1]);
+    assert_eq!(
+        receiver.unprotect_rtcp(&bare),
+        Err(SrtpFilterError::Srtp(SrtpError::Truncated))
+    );
+}
+
 // oracle: spec RFC 3711 §3.3.1 (a key protects at most 2^48 packets)
 #[test]
 fn sender_stops_when_the_48_bit_counter_is_used_up() {
@@ -320,6 +423,26 @@ proptest! {
             let datagram = datagram(sequence_number, rtp::ssrc(9, 4), &payload);
             let protected = sender.protect(&datagram).unwrap();
             prop_assert_eq!(receiver.unprotect(&protected), Ok(datagram));
+        }
+    }
+
+    // oracle: property round-trip (any RTCP packet type, sender SSRC and body through the SRTCP path)
+    #[test]
+    fn srtcp_round_trips(
+        profile in prop::sample::select(PROFILES.to_vec()),
+        packet_type in 193u8..=223,
+        ssrc in any::<u32>(),
+        bodies in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..64), 1..6),
+    ) {
+        let (key, salt) = keys(profile, 0);
+        let mut peer = SrtcpSender::with_master_key(profile, &key, &salt).unwrap();
+        let mut receiver = SrtpFilterReceiver::new(profile, &key, &salt).unwrap();
+
+        for body in bodies {
+            let mut report = rtcp(ssrc, &body);
+            report[1] = packet_type;
+            let protected = peer.protect(&report).unwrap();
+            prop_assert_eq!(receiver.unprotect_rtcp(&protected), Ok(report));
         }
     }
 }
