@@ -12,7 +12,7 @@ use tracing::{debug, warn};
 
 use crate::CHANNEL_NAME;
 use crate::pdu::{
-    DeviceInfo, E_FAIL, E_NOTIMPL, RdpewaRequest, RdpewaResponse, RpcCommand, S_OK, WebAuthnPara,
+    CredentialMetadata, DeviceInfo, E_FAIL, E_NOTIMPL, RdpewaRequest, RdpewaResponse, RpcCommand, S_OK, WebAuthnPara,
     WebAuthnResponsePayload, WebAuthnSubcommand,
 };
 
@@ -99,6 +99,14 @@ pub trait RdpewaClientHandler: Send {
         request: WebAuthnOperationRequest,
         reply: RdpewaResponseSender,
     ) -> RdpewaResult<WebAuthnDispatch>;
+
+    /// Lists platform credentials for `rp_id`, like `WebAuthNGetPlatformCredentialList`.
+    ///
+    /// The default answers `E_NOTIMPL`, as clients that predate the command do.
+    fn get_credentials(&mut self, rp_id: &str) -> RdpewaResult<Vec<CredentialMetadata>> {
+        let _ = rp_id;
+        Err(RdpewaHandlerError::not_impl("GET_CREDENTIALS is not implemented"))
+    }
 }
 
 /// How the handler handles a WEB_AUTHN request.
@@ -272,9 +280,23 @@ impl RdpewaClient {
                 }
             }
             RpcCommand::WebAuthn => self.handle_webauthn(request, raw_payload),
-            RpcCommand::GetCredentials | RpcCommand::GetAuthenticatorList => {
-                Ok(Some(RdpewaResponse::from_hresult(E_NOTIMPL)))
+            RpcCommand::GetCredentials => {
+                let Some(rp_id) = request.rp_id.as_deref() else {
+                    warn!("GET_CREDENTIALS request without rpId");
+                    return Ok(Some(RdpewaResponse::from_hresult(crate::pdu::E_INVALIDARG)));
+                };
+                match self.handler.get_credentials(rp_id).and_then(|credentials| {
+                    CredentialMetadata::encode_list(&credentials)
+                        .map_err(|_| RdpewaHandlerError::fail("failed to encode the credential list"))
+                }) {
+                    Ok(payload) => Ok(Some(RdpewaResponse::with_payload(S_OK, payload))),
+                    Err(e) => {
+                        debug!(error = %e, "get_credentials failed");
+                        Ok(Some(RdpewaResponse::from_hresult(e.hresult)))
+                    }
+                }
             }
+            RpcCommand::GetAuthenticatorList => Ok(Some(RdpewaResponse::from_hresult(E_NOTIMPL))),
         }
     }
 

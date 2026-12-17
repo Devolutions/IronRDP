@@ -9,9 +9,9 @@ use tracing::debug;
 
 use crate::CHANNEL_NAME;
 use crate::pdu::{
-    CTAPCLT_UV_NOT_REQUIRED_FLAG, CTAPCLT_UV_PREFERRED_FLAG, CTAPCLT_UV_REQUIRED_FLAG, E_ABORT, E_FAIL, E_NOTIMPL,
-    RdpewaRequest, RdpewaResponse, RpcCommand, S_OK, UserVerification, WebAuthnPara, WebAuthnRequestBody,
-    WebAuthnResponsePayload,
+    CTAPCLT_UV_NOT_REQUIRED_FLAG, CTAPCLT_UV_PREFERRED_FLAG, CTAPCLT_UV_REQUIRED_FLAG, CredentialMetadata, E_ABORT,
+    E_FAIL, E_NOTIMPL, RdpewaRequest, RdpewaResponse, RpcCommand, S_OK, UserVerification, WebAuthnPara,
+    WebAuthnRequestBody, WebAuthnResponsePayload,
 };
 
 /// Server-initiated `CTAPCBOR_RPC_COMMAND_WEB_AUTHN` ceremony parameters.
@@ -29,6 +29,7 @@ enum PendingRpc {
     Iuvpaa(Box<dyn FnOnce(Result<bool, u32>) + Send>),
     WebAuthn(Box<dyn FnOnce(Result<WebAuthnResponsePayload, u32>) + Send>),
     Cancel(Box<dyn FnOnce(Result<(), u32>) + Send>),
+    Credentials(Box<dyn FnOnce(Result<Vec<CredentialMetadata>, u32>) + Send>),
 }
 
 impl PendingRpc {
@@ -37,6 +38,7 @@ impl PendingRpc {
             Self::Iuvpaa(done) => done(Err(hresult)),
             Self::WebAuthn(done) => done(Err(hresult)),
             Self::Cancel(done) => done(Err(hresult)),
+            Self::Credentials(done) => done(Err(hresult)),
         }
     }
 }
@@ -140,6 +142,34 @@ impl RdpewaServerRpc {
         }
     }
 
+    /// Lists the client's platform credentials for `rp_id` with `CTAPCBOR_RPC_COMMAND_GET_CREDENTIALS`.
+    ///
+    /// Per [MS-RDPEWA 4.5.1], the request carries `rpId` and no `request` field.
+    /// Clients that predate the command answer with a failure HRESULT, such as `E_NOTIMPL`.
+    ///
+    /// [MS-RDPEWA 4.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpewa/bd5f5cb0-5b89-4d14-bdb7-f04f050db0b9
+    pub fn get_credentials(
+        rp_id: String,
+        transaction_id: [u8; 16],
+        on_complete: Box<dyn FnOnce(Result<Vec<CredentialMetadata>, u32>) + Send>,
+    ) -> Self {
+        Self {
+            request: Some(RdpewaRequest {
+                command: RpcCommand::GetCredentials,
+                flags: 0,
+                rp_id: Some(rp_id),
+                timeout_ms: 0,
+                transaction_id: transaction_id.to_vec(),
+                client_data_json: None,
+                webauthn_para: None,
+                request_body: Vec::new(),
+                raw: BTreeMap::new(),
+            }),
+            pending: Some(PendingRpc::Credentials(on_complete)),
+            can_start: None,
+        }
+    }
+
     fn abort(&mut self) {
         if let Some(pending) = self.pending.take() {
             pending.fail(E_ABORT);
@@ -209,6 +239,13 @@ impl DvcProcessor for RdpewaServerRpc {
                 }
             },
             PendingRpc::Cancel(done) => done(Ok(())),
+            PendingRpc::Credentials(done) => match CredentialMetadata::decode_list(&response.payload) {
+                Ok(credentials) => done(Ok(credentials)),
+                Err(error) => {
+                    done(Err(E_FAIL));
+                    return Err(decode_err!(error));
+                }
+            },
         }
         Ok(Vec::new())
     }
