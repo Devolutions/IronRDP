@@ -2,6 +2,7 @@
   "id": "deepseek/deepseek-v4.1-flash-1214",
   "source": "https://openrouter.ai/api/v1/models/deepseek/deepseek-v4.1-flash-1214/endpoints",
   "observedOn": "2026-12-17",
+  "exampleTag": "inferact-vllm",
   "fields": [
     "name",
     "tag",

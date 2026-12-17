@@ -2,6 +2,7 @@
   "id": "meta/muse-ember-1.1",
   "source": "https://openrouter.ai/api/v1/models/meta/muse-ember-1.1/endpoints",
   "observedOn": "2026-12-17",
+  "exampleTag": "meta",
   "fields": [
     "name",
     "tag",

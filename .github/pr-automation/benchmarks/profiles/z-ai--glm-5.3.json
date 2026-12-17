@@ -2,6 +2,7 @@
   "id": "z-ai/glm-5.3",
   "source": "https://openrouter.ai/api/v1/models/z-ai/glm-5.3/endpoints",
   "observedOn": "2026-12-17",
+  "exampleTag": "baseten/fp4",
   "fields": [
     "name",
     "tag",

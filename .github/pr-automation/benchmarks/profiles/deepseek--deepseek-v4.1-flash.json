@@ -2,6 +2,7 @@
   "id": "deepseek/deepseek-v4.1-flash",
   "source": "https://openrouter.ai/api/v1/models/deepseek/deepseek-v4.1-flash/endpoints",
   "observedOn": "2026-12-17",
+  "exampleTag": "fireworks",
   "fields": [
     "name",
     "tag",

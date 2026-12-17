@@ -87,7 +87,7 @@ function qualityTotals(rows, defects) {
 
 function caseRow(caseEntry, evaluation, attempts, ledger, context) {
   const { defects, judgments, routing } = context;
-  const size = caseEntry.size?.label ?? caseEntry.size?.sizeLabel ?? null;
+  const size = caseEntry.size?.label ?? null;
   const quality = scoreQuality(evaluation, [...defects.values()].filter((defect) =>
     defect.caseId === caseEntry.id), judgments);
   return {
@@ -239,19 +239,12 @@ function compareCostsAndQuality(rosters) {
 }
 
 function summarizePublicPrices(manifest, catalog) {
-  const preferredEndpoints = {
-    "z-ai/glm-5.3": "baseten/fp4",
-    "z-ai/glm-5.3-flash": "z-ai/fp8",
-    "deepseek/deepseek-v4.1-flash": "fireworks",
-    "deepseek/deepseek-v4.1-flash-1214": "inferact-vllm",
-    "meta/muse-ember-1.1": "meta",
-  };
   const models = new Set(profilePairs(manifest).map(({ model }) => model));
   return [...models].map((model) => {
     const record = catalog[model];
     if (!record) return { model, qualifyingEndpointCount: null };
     const endpoints = qualifyPublicEndpoints(record, model, manifest.priceCap);
-    const example = endpoints.find((entry) => entry.tag === preferredEndpoints[model]) ?? endpoints[0];
+    const example = endpoints.find((entry) => entry.tag === record.exampleTag) ?? endpoints[0];
     const quote = (value) => Number((Number(value) * 1_000_000).toPrecision(12));
     return {
       model,

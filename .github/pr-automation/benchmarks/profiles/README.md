@@ -29,12 +29,32 @@ R0 retains its GLM verifier and the whole-roster comparison cannot isolate the v
 
 Luna remains outside the executable grid. Its high-effort Chat Completions tool compatibility needs account-specific verification. [OpenAI model documentation](https://developers.openai.com/api/docs/models/gpt-6-luna)
 
+## Benchmark references
+
+The comparison tests whether different assignments and reasoning efforts can lower cost without losing confirmed findings or missing more severe defects.
+The sources below describe the tasks named in the reviewer selection guidance.
+Only the scores in `model-evidence-v1.json` informed this comparison.
+
+| Reference | Scope and limits |
+| --- | --- |
+| [ReviewBench](https://review-bench.ai/methodology/) | Review findings on pull requests. The methodology describes its categories as provisional. |
+| [CodeReviewBench](https://codereviewbench.com/model/deepseek-v4.1-flash-1214) | Review results for a specific model version. |
+| [SecPRBench](https://github.com/secprbench/secprbench) | Security review of vulnerable changes and paired fixes. |
+| [MacroscopeBench](https://macroscope.com/benchmark) | Precision and recall on bug-introducing changes. |
+| [AACR-Bench](https://arxiv.org/abs/2601.19494) | Code review with repository context. |
+| [LongBench v2](https://github.com/THUDM/LongBench) | Comprehension across long inputs. |
+| [IFBench](https://github.com/allenai/IFBench) | Adherence to verifiable instructions. |
+| [TestGenEval](https://github.com/facebookresearch/testgeneval) | Generating and completing unit tests. |
+| [SWE-bench Multilingual](https://www.swebench.com/multilingual) | Issue resolution in several languages, including Rust. |
+
 ## Public catalog
 
 The six model files record public OpenRouter endpoint metadata retrieved on 2026-12-17.
 The `fields` array names the columns in each `rows` record.
 Each capture includes the catalog source, requested ID, advertised endpoint snapshot, provider, route tag, prices, context limits, relevant supported parameters, and declared tool-choice compatibility.
-The GLM 5.4 record supports the fixed price ceiling and the excluded DeepSeek Pro model has no executable profile.
+The GLM 5.4 reference is the `primeintellect` row identified by `priceReference` in `rosters-v2.json`.
+The optional `exampleTag` is a local display preference for the report and has no effect on routing.
+The excluded DeepSeek Pro model has no executable profile.
 The public endpoint prices are per token except `request`, which is per call.
 The ordinary-rate check excludes promotional discounts and opt-in flex, batch, and spot routes and checks advertised pricing overrides.
 The runner freezes the qualifying route tags for each model and sends them in `provider.only` during preflight and evaluation.
