@@ -266,17 +266,17 @@ fn read_bytes(buffer: &[u8], offset: usize, length: usize) -> Result<&[u8], NtSt
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use core::time::Duration;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use ironrdp_rdpdr::RdpdrBackend;
     use ironrdp_rdpdr::pdu::efs::{
         CreateDisposition, CreateOptions, DesiredAccess, DeviceCreateRequest, DeviceIoRequest, FileAttributes,
         MajorFunction, MinorFunction, ServerDriveIoRequest, SharedAccess,
     };
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
+    use super::*;
     use crate::windows::factory::RedirectedDrive;
     use crate::windows::file::create_inner;
 
@@ -322,18 +322,25 @@ mod tests {
             }
             buffer[name_offset..].copy_from_slice(&name_bytes);
 
-            let information =
-                parse_information(information_class.clone(), &buffer).expect("valid native directory response");
+            let information = parse_information(information_class, &buffer).expect("valid native directory response");
             assert_eq!(file_name(&information), name);
-            buffer[name_offset..name_offset + 2].copy_from_slice(&0xd800u16.to_le_bytes());
-            let parsed = parse_information(information_class.clone(), &buffer).unwrap();
-            assert_eq!(wire_name(&parsed).clone().into_wire(), buffer[name_offset..]);
-            let length_offset = if name_offset == 12 { 8 } else { 60 };
-            buffer[length_offset] = 1;
-            assert!(parse_information(information_class, &buffer).is_err());
         }
     }
 
+    // oracle: property round-trip
+    #[test]
+    fn native_file_name_preserves_lone_surrogates() {
+        let bytes = [2, 0, 0, 0, 0, 0xd8];
+        let name = read_file_name(&bytes, 4, 0).unwrap();
+        assert_eq!(name.into_wire(), bytes[4..]);
+    }
+
+    // oracle: regression #2832
+    #[test]
+    fn native_file_name_rejects_partial_units() {
+        let bytes = [1, 0, 0, 0, 65];
+        assert!(read_file_name(&bytes, 4, 0).is_err());
+    }
     #[test]
     fn query_paths_select_a_confined_directory_and_pattern() {
         let wildcard = "*".encode_utf16().collect::<Vec<_>>();

@@ -1062,6 +1062,9 @@ impl Rdpdr {
         }
         let req = match req {
             Ok(req) => req,
+            Err(rejection) if rejection.device_io_request.major_function == MajorFunction::Create => {
+                return Ok(vec![Self::invalid_create_path(rejection.device_io_request)]);
+            }
             Err(rejection) => {
                 // MS-RDPESP only describes create, close, read, write and device control for
                 // ports. Other requests are completed instead of tearing down the channel.
@@ -1095,6 +1098,14 @@ impl Rdpdr {
             .handle_port_io_request(req)
     }
 
+    fn invalid_create_path(request: DeviceIoRequest) -> SvcMessage {
+        SvcMessage::from(RdpdrPdu::DeviceCreateResponse(DeviceCreateResponse {
+            device_io_reply: DeviceIoResponse::new(request, NtStatus::OBJECT_NAME_INVALID),
+            file_id: 0,
+            information: Information::empty(),
+        }))
+    }
+
     /// Completes a filesystem IRP that is well-formed but asks for a function or information class
     /// this client does not implement, so that the server receives a failure status instead of the
     /// whole channel being torn down.
@@ -1106,6 +1117,7 @@ impl Rdpdr {
         let not_supported = |device_io_request| DeviceIoResponse::new(device_io_request, NtStatus::NOT_SUPPORTED);
 
         let message = match req {
+            UnsupportedDriveIoRequest::InvalidCreatePath(request) => Self::invalid_create_path(request),
             UnsupportedDriveIoRequest::SetVolumeInformation {
                 device_io_request,
                 length,
