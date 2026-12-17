@@ -399,6 +399,27 @@ test("runtime preserves a usage-only post-finish tail before executing a complet
   });
 });
 
+test("OpenRouter repeats the terminal choice on the usage chunk", async () => {
+  const metrics = new RuntimeMetrics();
+  const terminal = { index: 0, delta: { content: "", role: "assistant" }, finish_reason: "stop" };
+  const result = await runAgent({
+    client: clientFrom([() => {
+      metrics.beginAttempt();
+      return completionStream(null, {
+        fragments: [
+          { choices: [{ index: 0, delta: { content: '{"answer":"done"}' } }] },
+          { choices: [terminal] },
+          { choices: [terminal], usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 } },
+        ],
+      });
+    }]),
+    config: { ...baseConfig, max_tool_calls: 0 },
+    methodologies: [], prompt: "p", sandbox, schema, metrics,
+  });
+  assert.equal(result.output, '{"answer":"done"}');
+  assert.equal(metrics.snapshot().tokenUsage.totalTokens, 8);
+});
+
 test("runtime ignores and counts a repeated terminal with an empty delta", async () => {
   const metrics = new RuntimeMetrics();
   const result = await runAgent({
@@ -1088,6 +1109,21 @@ test("runtime rejects every non-no-op post-finish tail without executing tools",
   };
   const cases = [
     {
+      name: "assistant marker without usage",
+      shape: "delta-extension",
+      choices: [{ delta: { role: "assistant", content: "" }, finish_reason: "tool_calls" }],
+    },
+    ...[
+      ["missing finish", null, { role: "assistant", content: "" }, "delta-extension"],
+      ["wrong finish", "stop", { role: "assistant", content: "" }, "finish-mismatch"],
+      ["wrong role", "tool_calls", { role: "user", content: "" }, "delta-extension"],
+      ["null text", "tool_calls", { role: "assistant", content: null }, "delta-extension"],
+      ["late text", "tool_calls", { role: "assistant", content: sentinel }, "delta-content"],
+      ["extra key", "tool_calls", { role: "assistant", content: "", extra: "" }, "delta-extension"],
+    ].map(([name, finish_reason, delta, shape]) => ({
+      name, shape, choices: [{ index: 0, delta, finish_reason }], usage: { total_tokens: 8 },
+    })),
+    {
       name: "multiple choices",
       shape: "choice-count",
       choices: [{ index: 0, delta: {} }, { index: 0, delta: {} }],
@@ -1238,7 +1274,7 @@ test("runtime rejects every non-no-op post-finish tail without executing tools",
                 finish_reason: "tool_calls",
               }],
             },
-            { choices: streamCase.choices },
+            { choices: streamCase.choices, usage: streamCase.usage },
           ],
         })]),
         config: baseConfig,
