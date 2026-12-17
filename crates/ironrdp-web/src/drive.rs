@@ -524,6 +524,8 @@ pub(crate) struct WasmDriveBackend {
     next_seq: u64,
     next_out: u64,
     ready: BTreeMap<u64, Vec<SvcMessage>>,
+    /// Rejected device IDs reserved until the indicated completion batch goes out.
+    removals: HashMap<u32, u64>,
     /// The sequence number of the IRP being handled, and whether it was deferred.
     current_seq: u64,
     deferred: bool,
@@ -612,6 +614,7 @@ impl WasmDriveBackend {
             next_seq: 0,
             next_out: 0,
             ready: BTreeMap::new(),
+            removals: HashMap::new(),
             current_seq: 0,
             deferred: false,
             listings: HashMap::new(),
@@ -637,7 +640,7 @@ impl WasmDriveBackend {
             spec.device_id
         );
         anyhow::ensure!(
-            !self.departing.contains(&spec.device_id),
+            !self.departing.contains(&spec.device_id) && !self.removals.contains_key(&spec.device_id),
             "drive deviceId {} is still being removed",
             spec.device_id
         );
@@ -657,10 +660,8 @@ impl WasmDriveBackend {
     /// Its handles and listings are dropped, and JavaScript's late replies to its requests are ignored.
     /// Returns the completions that may go out now.
     ///
-    /// The channel sends the drive's removal right after these completions.
-    /// A removal JavaScript asked for waits until none is queued ([`Self::withdraw`]).
-    /// A rejection does not wait: when an earlier IRP of another drive is still pending, a rejected
-    /// drive's cancellations follow its removal.
+    /// JavaScript withdrawals wait for queued replies via [`Self::withdraw`].
+    /// Server rejections follow their queued replies via [`Self::queue_removal`].
     pub(crate) fn release(&mut self, device_id: u32) -> PduResult<Vec<SvcMessage>> {
         self.forget(device_id);
         self.departing.retain(|departing| *departing != device_id);
@@ -741,6 +742,7 @@ impl WasmDriveBackend {
     pub(crate) fn reset(&mut self) {
         self.pending.clear();
         self.ready.clear();
+        self.removals.clear();
         self.next_out = self.next_seq;
         self.listings.clear();
         self.files.clear();
@@ -924,6 +926,17 @@ impl WasmDriveBackend {
         self.flush()
     }
 
+    /// After [`Self::release`], every remaining reply for this drive is already queued.
+    /// Append the removal to the last such batch without waiting for later pending reads.
+    pub(crate) fn queue_removal(&mut self, device_id: u32, message: SvcMessage) -> Vec<SvcMessage> {
+        let Some(mut last) = self.ready.last_entry() else {
+            return vec![message];
+        };
+        self.removals.insert(device_id, *last.key());
+        last.get_mut().push(message);
+        Vec::new()
+    }
+
     /// Takes the next place in the completion order.
     fn take_place(&mut self) -> u64 {
         let place = self.next_seq;
@@ -938,6 +951,7 @@ impl WasmDriveBackend {
             out.extend(messages);
             self.next_out += 1;
         }
+        self.removals.retain(|_, place| *place >= self.next_out);
         out
     }
 

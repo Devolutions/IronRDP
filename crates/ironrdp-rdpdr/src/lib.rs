@@ -786,9 +786,14 @@ impl Rdpdr {
         }
 
         if device_type == DeviceType::Filesystem {
-            messages.push(SvcMessage::from(RdpdrPdu::ClientDeviceListRemove(
-                ClientDeviceListRemove::remove_device(device_id),
+            let removal = SvcMessage::from(RdpdrPdu::ClientDeviceListRemove(ClientDeviceListRemove::remove_device(
+                device_id,
             )));
+            let backend = self
+                .backend
+                .as_mut()
+                .ok_or_else(|| pdu_other_err!("missing rdpdr backend"))?;
+            messages.extend(backend.queue_rejected_drive_removal(device_id, removal));
         }
         Ok(messages)
     }
