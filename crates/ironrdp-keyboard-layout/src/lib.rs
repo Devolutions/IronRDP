@@ -90,12 +90,20 @@ impl Layout {
     /// United States. Among the tables of one identifier, those made for the keyboard type and subtype
     /// win, so a Japanese 106/109-key keyboard (type 7, subtype 2) gets its own scancode map.
     ///
+    /// A `keyboardLayout` of 0 asks the server for the user's default input locale, which this crate cannot know:
+    /// it gets United States like any unknown identifier, so a server that knows the session's default handles 0
+    /// before calling this.
+    ///
     /// [2.2.1.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/00f1da4a-ee9c-421a-852f-c19f92343d73
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "the last candidate is United States, which the generated tables always include"
+    )]
     pub fn find(id: u32, keyboard_type: u32, keyboard_subtype: u32) -> Self {
         [id, id & 0xFFFF, US]
             .into_iter()
             .find_map(|candidate| Self::pick(candidate, Some((keyboard_type, keyboard_subtype))))
-            .unwrap_or_else(Self::us)
+            .expect("the generated tables include United States")
     }
 
     /// The layout registered under exactly this identifier, for a standard keyboard.
@@ -140,10 +148,6 @@ impl Layout {
         }?;
         let [vk, flags] = entry.to_le_bytes();
         (vk != 0 && vk != VK_CONTINUATION).then_some((vk, u16::from(flags) << 8))
-    }
-
-    fn us() -> Self {
-        Self::pick(US, None).expect("the generated tables include United States")
     }
 
     fn pick(id: u32, keyboard: Option<(u32, u32)>) -> Option<Self> {

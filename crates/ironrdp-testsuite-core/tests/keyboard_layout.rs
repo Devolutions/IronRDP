@@ -35,7 +35,7 @@ fn with(keyboard: &mut Keyboard, modifier: Scancode, code: u8) -> String {
     text
 }
 
-// oracle: Microsoft keyboard layout reference, "US" (kbdus.dll): letters, Shift, and Control characters
+// oracle: reference Microsoft keyboard layout reference, "US" (kbdus.dll): letters, Shift, and Control characters
 #[test]
 fn us_letters_follow_shift_caps_lock_and_control() {
     let mut us = keyboard(US);
@@ -58,7 +58,7 @@ fn us_letters_follow_shift_caps_lock_and_control() {
     // mutant: dropping the CAPLOK inversion types "a" here
 }
 
-// oracle: Microsoft keyboard layout reference, "French" (kbdfr.dll): AZERTY letters, digits on Shift,
+// oracle: reference Microsoft keyboard layout reference, "French" (kbdfr.dll): AZERTY letters, digits on Shift,
 // AltGr characters, and the ^ and ¨ dead keys
 #[test]
 fn french_types_azerty_altgr_and_dead_keys() {
@@ -108,7 +108,7 @@ fn french_types_azerty_altgr_and_dead_keys() {
     assert_eq!(tap(&mut french, 0x10), "A");
 }
 
-// oracle: Microsoft keyboard layout reference, "German" (kbdgr.dll): QWERTZ, ß, umlauts, AltGr+Q, and the ´ dead key
+// oracle: reference Microsoft keyboard layout reference, "German" (kbdgr.dll): QWERTZ, ß, umlauts, AltGr+Q, and the ´ dead key
 #[test]
 fn german_types_qwertz_and_altgr_at() {
     let mut german = keyboard(GERMAN);
@@ -122,7 +122,7 @@ fn german_types_qwertz_and_altgr_at() {
     assert_eq!(tap(&mut german, 0x12), "\u{e9}");
 }
 
-// oracle: Microsoft keyboard layout reference, "Swiss German" (kbdsg.dll): the ü key types è with Shift
+// oracle: reference Microsoft keyboard layout reference, "Swiss German" (kbdsg.dll): the ü key types è with Shift
 // and Ü with Caps Lock (SGCAPS)
 #[test]
 fn swiss_german_caps_lock_uses_its_own_row() {
@@ -137,7 +137,7 @@ fn swiss_german_caps_lock_uses_its_own_row() {
     // mutant: ignoring SGCAPS types "è" (the Shift column) here
 }
 
-// oracle: Microsoft keyboard layout reference, "United States-International" (kbdusx.dll): ' and " are dead keys
+// oracle: reference Microsoft keyboard layout reference, "United States-International" (kbdusx.dll): ' and " are dead keys
 #[test]
 fn us_international_quotes_are_dead_keys() {
     let mut international = keyboard(US_INTERNATIONAL);
@@ -150,7 +150,7 @@ fn us_international_quotes_are_dead_keys() {
     // mutant: dropping the pending dead key when nothing composes types "s" here
 }
 
-// oracle: JIS X 6002 key arrangement, as in Microsoft's "Japanese" layout for the 106/109-key keyboard (kbd106.dll)
+// oracle: reference JIS X 6002 key arrangement, as in Microsoft's "Japanese" layout for the 106/109-key keyboard (kbd106.dll)
 #[test]
 fn japanese_keyboard_type_selects_the_jis_tables() {
     let layout = Layout::find(0xE001_0411, 7, 2);
@@ -167,8 +167,9 @@ fn japanese_keyboard_type_selects_the_jis_tables() {
     // mutant: ignoring the keyboard type picks kbd101.dll and types "@" with Shift+2 above
 }
 
-// oracle: MS-RDPBCGR §2.2.1.3.2 (keyboardLayout carries the layout identifier, whose low 16 bits are the language)
-// oracle: contract Layout::find (an unknown identifier falls back to its language's layout, then to US, a crate choice)
+// oracle: spec MS-RDPBCGR §2.2.1.3.2 (keyboardLayout carries the layout identifier, whose low 16 bits are the language)
+// oracle: mutant an unknown identifier not falling back to its language's layout, then to US, an order this crate
+// chooses; or a regeneration dropping layouts, which the count catches
 #[test]
 fn find_falls_back_to_the_language_and_then_to_us() {
     assert_eq!(Layout::find(0x1234_040C, 4, 0).id(), FRENCH);
@@ -177,7 +178,9 @@ fn find_falls_back_to_the_language_and_then_to_us() {
     assert!(Layout::all().count() > 200);
 }
 
-// oracle: Windows virtual-key codes (VK_NUMPAD7 0x67, VK_HOME 0x24, VK_SHIFT 0x10, VK_MENU 0x12)
+// oracle: reference Windows virtual-key codes (VK_NUMPAD7 0x67, VK_HOME 0x24, VK_SHIFT 0x10, VK_MENU 0x12)
+// oracle: mutant a key coming up as Num Lock now translates it rather than as it went down, which is this crate's
+// choice: Windows translates the key-up with the new Num Lock state and leaves VK_NUMPAD7 down
 #[test]
 fn keypad_follows_num_lock_and_shift() {
     let mut us = keyboard(US);
@@ -215,7 +218,7 @@ fn keypad_follows_num_lock_and_shift() {
     assert_eq!((home.virtual_key, home.location), (0x24, KeyLocation::Standard));
 }
 
-// oracle: Windows key messages (left and right modifiers are VK_LSHIFT/VK_RSHIFT and so on, the previous key state
+// oracle: reference Windows key messages (left and right modifiers are VK_LSHIFT/VK_RSHIFT and so on, the previous key state
 // of WM_KEYDOWN makes a held key's press a repeat, and right Alt is AltGr only on a layout with KLLF_ALTGR)
 #[test]
 fn modifiers_report_sides_repeats_and_altgr() {
@@ -254,7 +257,7 @@ fn modifiers_report_sides_repeats_and_altgr() {
     assert!(french.locks().caps_lock);
 }
 
-// oracle: Windows key messages (WM_KEYDOWN lParam bit 30, the previous key state, is per virtual key; Control+Num Lock
+// oracle: reference Windows key messages (WM_KEYDOWN lParam bit 30, the previous key state, is per virtual key; Control+Num Lock
 // is VK_PAUSE)
 // oracle: mutant an autorepeat remapping a held key, or a release clearing a virtual key another key still holds
 #[test]
@@ -310,7 +313,7 @@ fn pause_does_not_toggle_num_lock() {
     assert!(us.locks().num_lock);
 }
 
-// oracle: USB HID Usage Tables 1.12 §10 (Keyboard/Keypad page 0x07)
+// oracle: spec USB HID Usage Tables 1.12 §10 (Keyboard/Keypad page 0x07)
 #[test]
 fn scancodes_map_to_usb_usages() {
     assert_eq!(Scancode::new(0x1E, false).usb_usage(), Some(0x07_0004));
@@ -341,7 +344,7 @@ fn key_value(keyboard: &mut Keyboard, modifier: Scancode, code: u8) -> String {
     }
 }
 
-// oracle: UI Events KeyboardEvent key Values §2 and Chromium's Windows PlatformKeyMap: `key` is the character with
+// oracle: spec UI Events KeyboardEvent key Values §2 and Chromium's Windows PlatformKeyMap: `key` is the character with
 // Control and Alt set aside but AltGr kept, and a dead key's value is its spacing character
 #[test]
 fn key_values_set_control_and_alt_aside_but_keep_altgr() {
@@ -374,7 +377,7 @@ fn text_and_key(keyboard: &mut Keyboard, modifiers: &[Scancode], code: u8) -> (S
     (down.text.chars().collect(), key)
 }
 
-// oracle: Microsoft keyboard layout reference, "US" (kbdus.dll): no AltGr, so Control+Alt is no character shift;
+// oracle: reference Microsoft keyboard layout reference, "US" (kbdus.dll): no AltGr, so Control+Alt is no character shift;
 // UI Events KeyboardEvent key Values §2 for `key`
 // oracle: mutant Control+Alt taken as AltGr on US, or Alt keeping Caps Lock from shifting the letters
 #[test]

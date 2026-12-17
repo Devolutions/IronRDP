@@ -448,24 +448,39 @@ fn units(units: &[u16]) -> String {
 /// Emits shared tables once, so the many layouts with the same scancode map refer to one copy.
 struct Shared<T> {
     prefix: &'static str,
-    names: BTreeMap<Vec<T>, String>,
+    /// The distinct tables in first-use order, which is also the order they are emitted in.
+    tables: Vec<Vec<T>>,
+    /// The position of each table in `tables`.
+    positions: BTreeMap<Vec<T>, usize>,
 }
 
 impl<T: Ord + Clone> Shared<T> {
     fn new(prefix: &'static str) -> Self {
         Self {
             prefix,
-            names: BTreeMap::new(),
+            tables: Vec::new(),
+            positions: BTreeMap::new(),
         }
     }
 
     fn name(&mut self, values: &[T]) -> String {
-        let next = self.names.len();
-        let prefix = self.prefix;
-        self.names
-            .entry(values.to_vec())
-            .or_insert_with(|| format!("{prefix}_{next}"))
-            .clone()
+        let position = *self.positions.entry(values.to_vec()).or_insert_with(|| {
+            self.tables.push(values.to_vec());
+            self.tables.len() - 1
+        });
+        self.name_at(position)
+    }
+
+    fn name_at(&self, position: usize) -> String {
+        format!("{}_{position}", self.prefix)
+    }
+
+    /// The distinct tables with their names, in first-use order.
+    fn entries(&self) -> impl Iterator<Item = (&Vec<T>, String)> {
+        self.tables
+            .iter()
+            .enumerate()
+            .map(|(position, values)| (values, self.name_at(position)))
     }
 }
 
@@ -475,14 +490,19 @@ fn emit(layouts: &[Layout], build: &str) -> String {
     let mut modifiers = Shared::<(u8, u8)>::new("MODIFIERS");
     let mut columns = Shared::<u8>::new("COLUMNS");
 
+    let statics = layouts
+        .iter()
+        .map(|layout| {
+            format!(
+                "LAYOUT_{:08X}_{}",
+                layout.id,
+                layout.file.trim_end_matches(".dll").to_ascii_uppercase()
+            )
+        })
+        .collect::<Vec<_>>();
     let mut body = String::new();
-    for layout in layouts {
-        let suffix = format!(
-            "{:08X}_{}",
-            layout.id,
-            layout.file.trim_end_matches(".dll").to_ascii_uppercase()
-        );
-        let _ = writeln!(body, "static LAYOUT_{suffix}: LayoutTables = LayoutTables {{");
+    for (layout, name) in layouts.iter().zip(&statics) {
+        let _ = writeln!(body, "static {name}: LayoutTables = LayoutTables {{");
         let _ = writeln!(body, "    id: 0x{:08x},", layout.id);
         let _ = writeln!(body, "    name: {},", rust_string(&layout.name));
         let _ = writeln!(body, "    file: {},", rust_string(&layout.file));
@@ -532,16 +552,11 @@ fn emit(layouts: &[Layout], build: &str) -> String {
         "pub(crate) static LAYOUTS: [&LayoutTables; {}] = [",
         layouts.len()
     );
-    for layout in layouts {
-        let _ = writeln!(
-            source,
-            "    &LAYOUT_{:08X}_{},",
-            layout.id,
-            layout.file.trim_end_matches(".dll").to_ascii_uppercase()
-        );
+    for name in &statics {
+        let _ = writeln!(source, "    &{name},");
     }
     source.push_str("];\n\n");
-    for (values, name) in sorted(&modifiers.names) {
+    for (values, name) in modifiers.entries() {
         let pairs = values
             .iter()
             .map(|(vk, bits)| format!("(0x{vk:02x}, 0x{bits:02x})"))
@@ -553,7 +568,7 @@ fn emit(layouts: &[Layout], build: &str) -> String {
             pairs.join(", ")
         );
     }
-    for (values, name) in sorted(&columns.names) {
+    for (values, name) in columns.entries() {
         let numbers = values.iter().map(|number| format!("{number}")).collect::<Vec<_>>();
         let _ = writeln!(
             source,
@@ -562,14 +577,14 @@ fn emit(layouts: &[Layout], build: &str) -> String {
             numbers.join(", ")
         );
     }
-    for (values, name) in sorted(&scancodes.names) {
+    for (values, name) in scancodes.entries() {
         let _ = writeln!(source, "static {name}: [u16; {}] = [", values.len());
         for chunk in values.chunks(8) {
             let _ = writeln!(source, "    {},", units(chunk));
         }
         source.push_str("];\n");
     }
-    for (values, name) in sorted(&extended.names) {
+    for (values, name) in extended.entries() {
         let pairs = values
             .iter()
             .map(|(scancode, vk)| format!("(0x{scancode:02x}, 0x{vk:04x})"))
@@ -585,16 +600,4 @@ fn emit(layouts: &[Layout], build: &str) -> String {
     source.truncate(source.trim_end().len());
     source.push('\n');
     source
-}
-
-/// Orders shared tables by name number, so the output follows first use.
-fn sorted<T>(names: &BTreeMap<Vec<T>, String>) -> Vec<(&Vec<T>, &String)> {
-    let mut entries = names.iter().collect::<Vec<_>>();
-    entries.sort_by_key(|(_, name)| {
-        name.rsplit('_')
-            .next()
-            .and_then(|number| number.parse::<usize>().ok())
-            .unwrap_or_default()
-    });
-    entries
 }

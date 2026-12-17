@@ -285,7 +285,8 @@ fn rdpnano_ice_oracle_accepts_what_the_writers_normalize() {
     rdpnano_ice_parse(&servers);
 }
 
-// oracle: spec crates/ironrdp-fuzzing/src/oracles/mod.rs §keyboard_layout_events (no panic, dead keys type nothing, only held keys come up; hand-built coverage seeds for French AltGr and dead keys and Swiss German lock keys and keypad, and the CI crash of an E1 key released with both prefix flags)
+// oracle: spec crates/ironrdp-fuzzing/src/oracles/mod.rs §keyboard_layout_events (no panic, dead keys type nothing, only held keys come up; hand-built coverage seeds for French AltGr and dead keys and Swiss German lock keys and keypad)
+// oracle: regression crates/ironrdp-testsuite-core/test_data/fuzz_regression/keyboard_layout_events/e1_release_with_both_prefixes.bin (the CI crash of an E1 key released with both prefix flags)
 #[test]
 fn check_keyboard_layout_events() {
     check!(keyboard_layout_events);

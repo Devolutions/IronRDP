@@ -139,7 +139,11 @@ pub struct KeyUp {
     pub location: KeyLocation,
 }
 
-/// Toggle keys, as the RDP Synchronize event (`TS_SYNC_EVENT`) reports them.
+/// Toggle keys, as the [2.2.8.1.1.3.1.1.5] Synchronize Event (TS_SYNC_EVENT) and the [2.2.8.1.2.2.5] Fast-Path
+/// Synchronize Event (TS_FP_SYNC_EVENT) report them.
+///
+/// [2.2.8.1.1.3.1.1.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/6c5d0ef9-4653-4d69-9ba9-09ba3acd660f
+/// [2.2.8.1.2.2.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/26d44af0-7eb2-4e7d-8a94-c05b9fa4a98e
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LockKeys {
     pub caps_lock: bool,
@@ -203,7 +207,10 @@ impl Keyboard {
         self.layout
     }
 
-    /// Sets the toggle keys, as on an RDP Synchronize event, which also means every key is up.
+    /// Sets the toggle keys, as on a [2.2.8.1.1.3.1.1.5] Synchronize Event (TS_SYNC_EVENT), which also means every key
+    /// is up.
+    ///
+    /// [2.2.8.1.1.3.1.1.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/6c5d0ef9-4653-4d69-9ba9-09ba3acd660f
     pub fn synchronize(&mut self, locks: LockKeys) {
         self.release_all();
         self.locks = locks;
