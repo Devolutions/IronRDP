@@ -2625,6 +2625,36 @@ impl GraphicsPipelineServer {
         region: ExclusiveRectangle,
         timestamp_ms: u32,
     ) -> Result<u32, FrameSubmissionError> {
+        self.send_bitmap_region(surface_id, bitmap_data, region, timestamp_ms, false)
+    }
+
+    /// Queue packed BGRA pixels for a surface with format [`PixelFormat::ARgb`] in one frame.
+    ///
+    /// A mapped window ignores alpha in uncompressed bitmaps ([MS-RDPEGFX 3.3.5.1]
+    /// "Processing an RDPGFX_WIRE_TO_SURFACE_PDU_1 message").
+    /// Sending the Alpha command in the same frame keeps opacity and color together even with one frame in flight.
+    /// The region and rejection rules match [`Self::try_send_uncompressed_region`], except that an XRGB
+    /// surface returns [`FrameSubmissionError::InvalidFrame`].
+    ///
+    /// [MS-RDPEGFX 3.3.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/3fdfcd8d-ec4f-4b7a-8e0d-0385a840ec81
+    pub fn try_send_bgra_region(
+        &mut self,
+        surface_id: u16,
+        bgra: &[u8],
+        region: ExclusiveRectangle,
+        timestamp_ms: u32,
+    ) -> Result<u32, FrameSubmissionError> {
+        self.send_bitmap_region(surface_id, bgra, region, timestamp_ms, true)
+    }
+
+    fn send_bitmap_region(
+        &mut self,
+        surface_id: u16,
+        bitmap_data: &[u8],
+        region: ExclusiveRectangle,
+        timestamp_ms: u32,
+        send_alpha: bool,
+    ) -> Result<u32, FrameSubmissionError> {
         // The checks that depend only on the arguments come first, as in the AVC444
         // sender, so `InvalidFrame` doesn't vary with readiness or backpressure and a
         // malformed region isn't counted as a backpressure rejection.
@@ -2642,7 +2672,7 @@ impl GraphicsPipelineServer {
         let surface = self.prepare_with(surface_id, |_| Ok(()))?;
         // Whether the region lies inside the surface needs the surface, so it follows
         // the lookup.
-        if !Self::rect_fits_surface(&surface, &region) {
+        if !Self::rect_fits_surface(&surface, &region) || (send_alpha && surface.pixel_format != PixelFormat::ARgb) {
             return Err(FrameSubmissionError::InvalidFrame);
         }
 
@@ -2655,9 +2685,16 @@ impl GraphicsPipelineServer {
             surface_id,
             codec_id: Codec1Type::Uncompressed,
             pixel_format: surface.pixel_format,
-            destination_rectangle: region,
+            destination_rectangle: region.clone(),
             bitmap_data: bitmap_data.to_vec(),
         }));
+        if send_alpha {
+            let alpha: Vec<_> = bitmap_data
+                .chunks_exact(UNCOMPRESSED_BYTES_PER_PIXEL)
+                .map(|p| p[3])
+                .collect();
+            self.queue_alpha(&surface, &alpha, region);
+        }
         self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
 
         Ok(frame_id)
@@ -2790,16 +2827,20 @@ impl GraphicsPipelineServer {
         let frame_id = self.frames.begin_frame(timestamp);
         self.output_queue
             .push_back(GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id }));
+        self.queue_alpha(&surface, alpha, region);
+        self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
+
+        Ok(frame_id)
+    }
+
+    fn queue_alpha(&mut self, surface: &Surface, alpha: &[u8], region: ExclusiveRectangle) {
         self.output_queue.push_back(GfxPdu::WireToSurface1(WireToSurface1Pdu {
-            surface_id,
+            surface_id: surface.id,
             codec_id: Codec1Type::Alpha,
             pixel_format: surface.pixel_format,
             destination_rectangle: region,
             bitmap_data: ironrdp_graphics::alpha::encode(alpha),
         }));
-        self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
-
-        Ok(frame_id)
     }
 
     /// Queue part of a frame as RemoteFX Codec data, with a typed rejection.

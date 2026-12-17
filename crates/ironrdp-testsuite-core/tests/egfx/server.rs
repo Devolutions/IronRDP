@@ -2886,6 +2886,27 @@ fn uncompressed_region_is_placed_at_its_rectangle() {
 }
 
 #[test]
+fn bgra_region_rejects_an_opaque_surface_without_queuing_color() {
+    // oracle: spec MS-RDPEGFX §2.2.1.4 (XRGB has no valid alpha).
+    // oracle: mutant a rejected BGRA update queues color or consumes the last frame slot.
+    let (mut server, surface_id) = mixed_frame_server(CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::SMALL_CACHE,
+    });
+    let region = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 1,
+        bottom: 1,
+    };
+    assert_eq!(
+        server.try_send_bgra_region(surface_id, &[1, 2, 3, 128], region, 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(server.drain_output().is_empty());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+#[test]
 fn alpha_region_goes_through_the_alpha_codec() {
     // oracle: spec MS-RDPEGFX §3.3.5.1 (only the Alpha codec sets a window surface's alpha)
     let (mut server, surface_id) = mixed_frame_server(CapabilitySet::V8 {
