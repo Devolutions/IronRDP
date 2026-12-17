@@ -199,9 +199,26 @@ fn with_background_daemon(test: impl FnOnce(&Agent) + core::panic::UnwindSafe) {
         .await
     });
     if let Err(error) = result {
+        #[expect(
+            clippy::print_stderr,
+            reason = "preserve the original assertion and also report a cleanup timeout"
+        )]
+        if cleanup.is_err() {
+            eprintln!("detached daemon did not shut down at {endpoint}");
+        }
         std::panic::resume_unwind(error);
     }
     assert!(cleanup.is_ok(), "detached daemon did not shut down at {endpoint}");
+}
+
+#[track_caller]
+fn assert_success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "agent exited with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 // oracle: mutant a daemon reporting a session before any connect request
@@ -210,7 +227,7 @@ fn daemon_reports_no_active_session() {
     let agent = Agent::new();
     let _daemon = agent.start(&["daemon-start"]);
     let output = agent.run(&["status"]);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_success(&output);
 
     let stdout = String::from_utf8(output.stdout).expect("stdout");
     assert!(stdout.contains("state: NoSession"), "{stdout}");
@@ -236,7 +253,7 @@ fn daemon_start_foreground_stops_after_ipc_shutdown() {
     let agent = Agent::new();
     let mut daemon = agent.start(&["daemon", "start", "--foreground"]);
     let stop = agent.run(&["daemon", "stop"]);
-    assert!(stop.status.success(), "{}", String::from_utf8_lossy(&stop.stderr));
+    assert_success(&stop);
     let exit = daemon.wait(Duration::from_secs(5));
     assert!(exit.success(), "{exit}");
 }
@@ -246,19 +263,15 @@ fn daemon_start_foreground_stops_after_ipc_shutdown() {
 fn daemon_start_status_list_and_stop_use_the_selected_endpoint() {
     with_background_daemon(|agent| {
         let start = agent.run(&["daemon", "start"]);
-        assert!(start.status.success(), "{}", String::from_utf8_lossy(&start.stderr));
+        assert_success(&start);
         assert!(String::from_utf8_lossy(&start.stdout).contains("daemon started"));
 
         let status = agent.run(&["daemon", "status"]);
-        assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+        assert_success(&status);
         assert!(String::from_utf8_lossy(&status.stdout).contains("state: NoSession"));
 
         let start_again = agent.run(&["daemon", "start"]);
-        assert!(
-            start_again.status.success(),
-            "{}",
-            String::from_utf8_lossy(&start_again.stderr)
-        );
+        assert_success(&start_again);
         assert!(String::from_utf8_lossy(&start_again.stdout).contains("already running"));
 
         let incompatible = agent.run(&["daemon", "start", "--prop", "desktopwidth:i:1234"]);
@@ -266,15 +279,15 @@ fn daemon_start_status_list_and_stop_use_the_selected_endpoint() {
         assert!(String::from_utf8_lossy(&incompatible.stderr).contains("startup-only options"));
 
         let list = agent.run(&["daemon", "list"]);
-        assert!(list.status.success(), "{}", String::from_utf8_lossy(&list.stderr));
+        assert_success(&list);
         assert!(String::from_utf8_lossy(&list.stdout).contains("daemon running"));
 
         let stop = agent.run(&["daemon", "stop"]);
-        assert!(stop.status.success(), "{}", String::from_utf8_lossy(&stop.stderr));
+        assert_success(&stop);
         assert!(String::from_utf8_lossy(&stop.stdout).contains("daemon stopped"));
 
         let absent = agent.run(&["daemon", "list"]);
-        assert!(absent.status.success(), "{}", String::from_utf8_lossy(&absent.stderr));
+        assert_success(&absent);
         assert!(String::from_utf8_lossy(&absent.stdout).contains("no daemon running"));
     });
 }
@@ -284,10 +297,10 @@ fn daemon_start_status_list_and_stop_use_the_selected_endpoint() {
 fn background_daemon_receives_overlay() {
     with_background_daemon(|agent| {
         let start = agent.run(&["daemon", "start", "--prop", "ClearTextPassword:s:example-secret"]);
-        assert!(start.status.success(), "{}", String::from_utf8_lossy(&start.stderr));
+        assert_success(&start);
 
         let status = agent.run(&["status"]);
-        assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+        assert_success(&status);
         assert!(String::from_utf8_lossy(&status.stdout).contains("credentials loaded: true"));
     });
 }
@@ -347,7 +360,7 @@ fn connect_can_start_a_selected_daemon_without_a_valid_rdp_configuration() {
         );
 
         let status = agent.run(&["daemon", "status"]);
-        assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+        assert_success(&status);
         assert!(String::from_utf8_lossy(&status.stdout).contains("state: NoSession"));
     });
 }
@@ -357,13 +370,13 @@ fn connect_can_start_a_selected_daemon_without_a_valid_rdp_configuration() {
 fn session_list_and_disconnect_distinguish_session_from_daemon() {
     with_background_daemon(|agent| {
         let absent = agent.run(&["session", "list"]);
-        assert!(absent.status.success(), "{}", String::from_utf8_lossy(&absent.stderr));
+        assert_success(&absent);
         assert!(String::from_utf8_lossy(&absent.stdout).contains("no active sessions"));
 
         let start = agent.run(&["daemon", "start"]);
-        assert!(start.status.success(), "{}", String::from_utf8_lossy(&start.stderr));
+        assert_success(&start);
         let empty = agent.run(&["session", "list"]);
-        assert!(empty.status.success(), "{}", String::from_utf8_lossy(&empty.stderr));
+        assert_success(&empty);
         assert!(String::from_utf8_lossy(&empty.stdout).contains("no active sessions"));
 
         let disconnect = agent.run(&["session", "disconnect"]);
@@ -375,11 +388,7 @@ fn session_list_and_disconnect_distinguish_session_from_daemon() {
         assert!(String::from_utf8_lossy(&guarded.stderr).contains("no active session"));
 
         let still_running = agent.run(&["daemon", "status"]);
-        assert!(
-            still_running.status.success(),
-            "{}",
-            String::from_utf8_lossy(&still_running.stderr)
-        );
+        assert_success(&still_running);
         assert!(String::from_utf8_lossy(&still_running.stdout).contains("state: NoSession"));
     });
 }
@@ -444,7 +453,7 @@ fn status_prints_the_frame_number() {
     let output = answer_one_request(&["status"], Request::Status, status_at_frame(7));
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_success(&output);
     assert!(stdout.lines().any(|line| line == "frame: 7"), "{stdout}");
 }
 
@@ -463,7 +472,7 @@ fn wait_frame_sends_its_options_and_prints_the_report() {
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_success(&output);
     assert!(stdout.lines().any(|line| line == "frame: 13"), "{stdout}");
 }
 
@@ -562,7 +571,7 @@ fn reported_session() -> ironrdp_rpc::ipc::SessionInfo {
 )]
 fn session_info_prints_human_facts(#[case] info: ironrdp_rpc::ipc::SessionInfo, #[case] expected_lines: &[&str]) {
     let output = run_session_info(info, &["session", "info"]);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_success(&output);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(stdout.lines().collect::<Vec<_>>(), expected_lines);
 }
@@ -596,7 +605,7 @@ fn session_info_prints_human_facts(#[case] info: ironrdp_rpc::ipc::SessionInfo, 
 )]
 fn session_info_prints_json_facts(#[case] info: ironrdp_rpc::ipc::SessionInfo, #[case] expected: serde_json::Value) {
     let output = run_session_info(info, &["session", "info", "--format", "json"]);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_success(&output);
     let document: serde_json::Value = serde_json::from_slice(&output.stdout).expect("session info JSON");
     assert_eq!(document, expected);
 }
