@@ -402,7 +402,16 @@ pub fn tests_run_base(sh: &Shell) -> anyhow::Result<()> {
 
 pub fn tests_run_workspace(sh: &Shell) -> anyhow::Result<()> {
     let _s = Section::new("TESTS-RUN-WORKSPACE");
-    workspace_tests(sh).run()?;
+    // Discover the binary in the same feature graph that will run the tests.
+    let messages = workspace_tests(sh)
+        .args(["--no-run", "--message-format=json-render-diagnostics"])
+        .read()?;
+    workspace_tests(sh)
+        .env(
+            "IRONRDP_AGENT_EXE",
+            crate::agent_executable::from_cargo_messages(&messages)?,
+        )
+        .run()?;
     println!("All good!");
     Ok(())
 }

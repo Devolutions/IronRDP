@@ -4,6 +4,7 @@
 
 mod macros;
 
+mod agent_executable;
 mod bench;
 mod bin_install;
 mod bin_version;
