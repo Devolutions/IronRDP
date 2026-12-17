@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { randomBytes } = require("node:crypto");
 const { attempts, digest, read, save, stage } = require("./benchmark-ledger");
-const { evaluate, invoke, source, trustedFiles } = require("./benchmark-action");
+const { evaluate, invoke, recordRouteBlock, source, trustedFiles } = require("./benchmark-action");
 const { protocolSources, treeHash } = require("./benchmark-evidence");
 const { planProbes, preflight } = require("./benchmark-preflight");
 const { loadCorpus, loadInventory, QUOTAS, sha256, git } = require("./benchmark-corpus");
@@ -117,13 +117,6 @@ function admitted(directory, fixed) {
   }
 }
 
-function block(row, unavailable) {
-  if (row.phase !== "primary" || row.outcome !== "terminal") return;
-  const status = row.diagnostics?.providerAttempts?.at(-1)?.status;
-  if ([401, 402, 403].includes(status)) unavailable.add("*");
-  if (status === 404) unavailable.add(row.model);
-}
-
 async function execute(directory, apiKey) {
   const { manifest, cases } = verify(directory);
   const { fixed, protocolSha } = manifest;
@@ -131,7 +124,9 @@ async function execute(directory, apiKey) {
   const previous = attempts(directory);
   const executionId = randomBytes(16).toString("hex");
   const unavailable = new Set();
-  for (const row of previous) block(row, unavailable);
+  for (const row of previous) {
+    if (row.phase === "primary") recordRouteBlock(row, unavailable);
+  }
   const queue = [...cases];
   const fingerprint = digest(manifest);
   async function worker() {
@@ -166,7 +161,7 @@ async function execute(directory, apiKey) {
             }),
           }));
           if (attempt.outcome === "blocked") blockedStages.push(name);
-          block(attempt, unavailable);
+          recordRouteBlock(attempt, unavailable);
           return attempt;
         }
         const evaluation = await evaluate({ item, workspace, protocolSha, deterministic, run });

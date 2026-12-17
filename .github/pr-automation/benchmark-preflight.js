@@ -3,6 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { digest, read, save, stage } = require("./benchmark-ledger");
+const { recordRouteBlock } = require("./benchmark-action");
 const { loadProfiles, loadPublicCatalog, profilePairs, qualifiedProvider } = require("./benchmark-profiles");
 const { probe } = require("./benchmark-probe");
 
@@ -33,7 +34,7 @@ async function preflight(directory, apiKey, Client) {
   } else save(file, plan);
   const blocked = new Set();
   const results = [];
-  // Keep calls for a model sequential so one non-retryable route failure stops that model.
+  // Keep calls for a model sequential so later probes observe confirmed route blocks.
   await Promise.all([...new Set(plan.pairs.map((pair) => pair.model))].map(async (model) => {
     for (const pair of plan.pairs.filter((entry) => entry.model === model)) {
       if (blocked.has(model) || blocked.has("*")) break;
@@ -44,10 +45,7 @@ async function preflight(directory, apiKey, Client) {
         return probe({ workspace, apiKey, Client }, pair, plan.providers[model]);
       });
       const status = entry.diagnostics?.providerAttempts?.at(-1)?.status;
-      if (!entry.ok && entry.outcome === "terminal") {
-        if ([401, 402, 403].includes(status)) blocked.add("*");
-        if (status === 404) blocked.add(model);
-      }
+      recordRouteBlock(entry, blocked);
       results.push(entry);
       console.log(model, pair.reasoning_effort, entry.outcome, status ?? "-", entry.diagnostics?.failureCategory ?? "");
     }

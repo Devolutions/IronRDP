@@ -61,6 +61,16 @@ async function invoke({ workspace, apiKey, Client }, config, inputs = {}) {
   };
 }
 
+function recordRouteBlock({ outcome, diagnostics, model }, blocked) {
+  if (outcome !== "terminal") return;
+  const category = diagnostics?.failureCategory;
+  if (category === "provider-credential" || category === "provider-quota") {
+    blocked.add("*");
+  } else if (category === "provider-request" && diagnostics.providerAttempts?.at(-1)?.status === 404) {
+    blocked.add(model);
+  }
+}
+
 function actionInputs(workspace, reviewer, expectedSha, protocolSha, aggregate) {
   const general = reviewer === "general-reviewer";
   const classifier = reviewer === "classifier";
@@ -138,4 +148,4 @@ async function evaluate({ item, workspace, protocolSha, deterministic, run }) {
     final: final.value, candidateDispositions: general.value.candidate_dispositions };
 }
 
-module.exports = { evaluate, invoke, prepareTrusted, source, trustedFiles };
+module.exports = { evaluate, invoke, prepareTrusted, recordRouteBlock, source, trustedFiles };

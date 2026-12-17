@@ -214,15 +214,22 @@ test("a later route outage blocks fresh calls without hiding a validated stage o
 });
 
 // oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
-test("the frozen input hashes cover the executed action and its dependency lock", () => {
+test("the frozen inputs and preflight receipt bind the action and route policy", (t) => {
   const { identity } = require("./benchmark-review");
+  const { planProbes } = require("./benchmark-preflight");
   const { createHash } = require("node:crypto");
   const { inputs } = identity();
-  for (const name of ["src/agent.js", "src/provider.js", "package-lock.json"]) {
-    const file = ".github/actions/openai-agent/" + name;
+  const routePolicy = ".github/pr-automation/benchmark-action.js";
+  for (const file of [".github/actions/openai-agent/src/agent.js", ".github/actions/openai-agent/src/provider.js",
+    ".github/actions/openai-agent/package-lock.json", routePolicy]) {
     const bytes = fs.readFileSync(path.resolve(__dirname, "../..", file));
     assert.equal(inputs[file], createHash("sha256").update(bytes).digest("hex"));
   }
+  const runtime = planProbes().runtime;
+  const readFileSync = fs.readFileSync;
+  const action = require.resolve("./benchmark-action");
+  t.mock.method(fs, "readFileSync", (file, ...args) => file === action ? "changed route policy" : readFileSync(file, ...args));
+  assert.notEqual(planProbes().runtime, runtime);
 });
 
 function benchmarkCase(number) {
@@ -336,5 +343,56 @@ test("a context-length rejection does not block later primary requests on resume
   for (const profile of sameModelProfiles) {
     const roster = rosters.find(({ id }) => id === profile.id);
     assert.deepEqual(roster.cases.map(({ status }) => status), ["failed", "failed"]);
+  }
+});
+
+
+function rejectedProviderResponse(status, error) {
+  return new Response(JSON.stringify({ error }), {
+    status, headers: { "content-type": "application/json", "retry-after": "3600" },
+  });
+}
+
+const inFlightContention = { code: 402, metadata: { reason: "in_flight_budget_exhausted" } };
+
+// oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
+test("a stage limit after temporary contention or a prompt rejection does not block primary work", async (t) => {
+  const item = benchmarkCase(1);
+  const { profiles, recordClassification, resume } = await scheduledBenchmark(t, [item]);
+  await recordClassification(item, profiles[0], { ok: false, retryable: "false", diagnostics: {
+    failureCategory: "limit", providerAttempts: [{ status: 402 }],
+  } });
+  await recordClassification(item, profiles[1], { ok: false, retryable: "false", diagnostics: {
+    failureCategory: "provider-access", providerAttempts: [{ status: 403 }],
+  } });
+
+  const fetch = t.mock.method(globalThis, "fetch", async () => rejectedProviderResponse(402, inFlightContention));
+  const report = await resume();
+  assert.equal(fetch.mock.callCount(), profiles.length - 2);
+  assert.deepEqual(report.rosters.map((roster) => roster.cases[0].status), profiles.map(() => "failed"));
+  assert.equal(report.accounting.ledger.filter((row) =>
+    row.phase === "primary" && row.httpStatus === 402 && row.failureCategory === "limit").length, profiles.length - 1);
+});
+
+
+// oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
+test("preflight stops subsequent probes only for confirmed shared quota exhaustion", async (t) => {
+  const { planProbes, preflight } = require("./benchmark-preflight");
+  const { pairs } = planProbes();
+  t.mock.method(console, "log", () => {});
+  for (const [name, status, body, category, count] of [
+    ["temporary contention with no time left to retry", 402, inFlightContention, "limit", pairs.length],
+    ["confirmed quota exhaustion", 429, { code: "quota_exceeded" }, "provider-quota",
+      new Set(pairs.map(({ model }) => model)).size],
+  ]) {
+    await t.test(name, async (testCase) => {
+      const { directory } = experiment(testCase);
+      const fetch = testCase.mock.method(globalThis, "fetch", async () => rejectedProviderResponse(status, body));
+      await assert.rejects(preflight(directory, "offline"), /Not all model settings passed preflight/);
+      assert.equal(fetch.mock.callCount(), count);
+      const ledger = attempts(directory);
+      assert.equal(ledger.length, count);
+      assert.ok(ledger.every((row) => row.outcome === "terminal" && row.diagnostics.failureCategory === category));
+    });
   }
 });
