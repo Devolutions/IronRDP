@@ -323,8 +323,8 @@ function preservesPlaceholders(review, history) {
   if (baselines.length === 0) return true;
 
   const findings = Array.isArray(review?.findings) ? review.findings : [];
-  if (findings.length > FINAL_LIMITS.maxItems) return false;
-  if (findings.length >= 32) throw terminal("repair placeholder matching cannot represent this review size");
+  // Leave one bit free when building masks with JavaScript's 32-bit shifts.
+  if (findings.length > Math.min(FINAL_LIMITS.maxItems, 31)) return false;
   const current = new Map();
   let currentCount = 0;
   for (const [index, finding] of findings.entries()) {

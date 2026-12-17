@@ -11,9 +11,11 @@ const SEVERITIES = new Set(["critical", "high", "medium", "low"]);
 const FINDING_ID = /^[a-z][a-z0-9-]{0,63}$/;
 const PROTOCOL_ID = /^(?:MS|MC)-[A-Z0-9]+$/;
 const SECTION = /^[0-9]+(?:\.[0-9]+)*$/;
-const MAX_SUMMARY_LENGTH = 1000;
-const MAX_TITLE_LENGTH = 200;
-const MAX_RATIONALE_LENGTH = 1200;
+const CANDIDATE_PROPERTIES = require("./schemas/candidate-review.json").properties;
+const FINDING_PROPERTIES = CANDIDATE_PROPERTIES.findings.items.properties;
+const MAX_SUMMARY_LENGTH = CANDIDATE_PROPERTIES.summary.maxLength;
+const MAX_TITLE_LENGTH = FINDING_PROPERTIES.title.maxLength;
+const MAX_RATIONALE_LENGTH = FINDING_PROPERTIES.rationale.maxLength;
 const PROSE_REQUIREMENTS = "must be well-formed text with a letter or number and no forbidden controls";
 const FINDING_KEYS = [
   "id", "question", "severity", "path", "start_line", "end_line", "title", "rationale",
