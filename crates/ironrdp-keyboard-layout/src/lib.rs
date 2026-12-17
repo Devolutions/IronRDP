@@ -50,8 +50,7 @@ impl Scancode {
         usb::USAGES
             .binary_search_by_key(&prefixed, |&(scancode, _)| scancode)
             .ok()
-            .and_then(|index| usb::USAGES.get(index))
-            .map(|&(_, usage)| usage)
+            .map(|index| usb::USAGES[index].1)
     }
 }
 
@@ -83,15 +82,15 @@ impl Eq for Layout {}
 const US: u32 = 0x0000_0409;
 
 impl Layout {
-    /// The layout for an RDP client's `keyboardLayout`, `keyboardType` and `keyboardSubType`
-    /// ([MS-RDPBCGR] 2.2.1.3.2).
+    /// The layout for an RDP client's `keyboardLayout`, `keyboardType` and `keyboardSubType`, the fields of
+    /// [2.2.1.3.2] Client Core Data (TS_UD_CS_CORE).
     ///
     /// A layout identifier this crate does not know falls back to its language's default layout
     /// (the low 16 bits, which also resolves input method identifiers such as `E0010411`), and then to
     /// United States. Among the tables of one identifier, those made for the keyboard type and subtype
     /// win, so a Japanese 106/109-key keyboard (type 7, subtype 2) gets its own scancode map.
     ///
-    /// [MS-RDPBCGR] 2.2.1.3.2: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/00f1da4a-ee9c-421a-852f-c19f92343d73
+    /// [2.2.1.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/00f1da4a-ee9c-421a-852f-c19f92343d73
     pub fn find(id: u32, keyboard_type: u32, keyboard_subtype: u32) -> Self {
         [id, id & 0xFFFF, US]
             .into_iter()
@@ -144,10 +143,7 @@ impl Layout {
     }
 
     fn us() -> Self {
-        // The generated tables always include United States.
-        Self::pick(US, None).unwrap_or(Self {
-            tables: layouts::LAYOUTS[0],
-        })
+        Self::pick(US, None).expect("the generated tables include United States")
     }
 
     fn pick(id: u32, keyboard: Option<(u32, u32)>) -> Option<Self> {

@@ -137,8 +137,8 @@ pub(crate) fn generate() -> Result<String, Error> {
     for (id, file, name) in entries {
         match load(id, &file, &name) {
             Ok(Some(layout)) => layouts.push(layout),
-            Ok(None) => eprintln!("skipped {id:08X} {file}: no KbdLayerDescriptor"),
-            Err(error) => eprintln!("skipped {id:08X} {file}: {error}"),
+            Ok(None) => eprintln!("Skipped {id:08X} {file}: no KbdLayerDescriptor"),
+            Err(error) => eprintln!("Skipped {id:08X} {file}: {error}"),
         }
     }
     layouts.sort_by(|a, b| {
@@ -278,23 +278,24 @@ fn read_layout(module: HMODULE, id: u32, file: &str, name: &str) -> Result<Optio
     };
     // SAFETY: the export is a `KbdLayerDescriptor` function, which has no preconditions.
     let tables = unsafe { descriptor() };
-    if tables.is_null() {
-        return Err("KbdLayerDescriptor returned no tables".into());
+    // SAFETY: the tables, when not null, are static data of the loaded DLL.
+    let tables = unsafe { tables.as_ref() }.ok_or("KbdLayerDescriptor returned no tables")?;
+    // The keyboard's text holds a pending dead key and one ligature in 8 UTF-16 units.
+    if tables.lg_max > 7 {
+        return Err(format!(
+            "ligatures of {} characters do not fit the keyboard's text",
+            tables.lg_max
+        )
+        .into());
     }
-    // SAFETY: the tables are static data of the loaded DLL.
-    let tables = unsafe { tables.as_ref() }.ok_or("no tables")?;
 
     // SAFETY: `char_modifiers` points to the layout's `MODIFIERS`.
     let modifiers_header = unsafe { tables.char_modifiers.as_ref() }.ok_or("no modifiers")?;
-    let mut modifiers = Vec::new();
-    for index in 0.. {
-        // SAFETY: the modifier list ends with a zero virtual key.
+    let modifiers = read_until_sentinel("modifier", |index| {
+        // SAFETY: the modifier list ends with a zero virtual key, which read_until_sentinel stops at.
         let entry = unsafe { read(modifiers_header.vk_to_bit.wrapping_add(index)) };
-        if entry.vk == 0 {
-            break;
-        }
-        modifiers.push((entry.vk, entry.mod_bits));
-    }
+        (entry.vk != 0).then_some((entry.vk, entry.mod_bits))
+    })?;
     let mod_number = modifiers_header.mod_number.as_ptr();
     let mod_numbers = (0..=usize::from(modifiers_header.max_mod_bits))
         // SAFETY: `ModNumber` has `wMaxModBits + 1` entries.
@@ -306,68 +307,71 @@ fn read_layout(module: HMODULE, id: u32, file: &str, name: &str) -> Result<Optio
         .map(|index| unsafe { read(tables.vsc_to_vk.wrapping_add(index)) })
         .collect();
 
-    let mut keys = Vec::new();
-    for table_index in 0.. {
-        // SAFETY: the table list ends with a null table.
+    let character_tables = read_until_sentinel("character table", |table_index| {
+        // SAFETY: the table list ends with a null table, which read_until_sentinel stops at.
         let table = unsafe { read(tables.vk_to_wchar_table.wrapping_add(table_index)) };
-        if table.vk_to_wchars.is_null() {
-            break;
-        }
+        (!table.vk_to_wchars.is_null()).then_some(table)
+    })?;
+    let mut keys = Vec::new();
+    for table in character_tables {
         let width = usize::from(table.cb_size.saturating_sub(2) / 2);
-        for row in 0.. {
+        keys.extend(read_until_sentinel("character row", |row| {
             let base = table.vk_to_wchars.wrapping_add(row * usize::from(table.cb_size));
-            // SAFETY: each table ends with a row whose virtual key is zero.
+            // SAFETY: each table ends with a row whose virtual key is zero, which read_until_sentinel stops at.
             let vk = unsafe { read(base) };
             if vk == 0 {
-                break;
+                return None;
             }
             // SAFETY: the row has its attributes after the virtual key.
             let attributes = unsafe { read(base.wrapping_add(1)) };
-            let chars = (0..width)
+            let chars: Vec<u16> = (0..width)
                 // SAFETY: the row holds `width` characters after its two header bytes.
                 .map(|column| unsafe { read_u16(base.wrapping_add(2 + column * 2)) })
                 .collect();
-            keys.push((vk, attributes, chars));
-        }
+            Some((vk, attributes, chars))
+        })?);
     }
 
-    let mut dead_keys = Vec::new();
-    if !tables.dead_key.is_null() {
-        for index in 0.. {
-            // SAFETY: the dead-key list ends with a zero entry.
+    let dead_keys = if tables.dead_key.is_null() {
+        Vec::new()
+    } else {
+        read_until_sentinel("dead key", |index| {
+            // SAFETY: the dead-key list ends with a zero entry, which read_until_sentinel stops at.
             let entry = unsafe { read(tables.dead_key.wrapping_add(index)) };
             if entry.both == 0 {
-                break;
+                return None;
             }
             let [base_low, base_high, diacritic_low, diacritic_high] = entry.both.to_le_bytes();
-            dead_keys.push((
+            Some((
                 u16::from_le_bytes([diacritic_low, diacritic_high]),
                 u16::from_le_bytes([base_low, base_high]),
                 entry.composed,
                 entry.flags,
-            ));
-        }
-    }
+            ))
+        })?
+    };
 
-    let mut ligatures = Vec::new();
-    if !tables.ligature.is_null() && tables.cb_lg_entry != 0 {
-        for index in 0.. {
+    let ligatures = if tables.ligature.is_null() || tables.cb_lg_entry == 0 {
+        Vec::new()
+    } else {
+        read_until_sentinel("ligature", |index| {
             let base = tables.ligature.wrapping_add(index * usize::from(tables.cb_lg_entry));
-            // SAFETY: the ligature list ends with an entry whose virtual key is zero.
+            // SAFETY: the ligature list ends with an entry whose virtual key is zero, which read_until_sentinel
+            // stops at.
             let vk = unsafe { read(base) };
             if vk == 0 {
-                break;
+                return None;
             }
             // SAFETY: the shift state follows the virtual key at an aligned offset.
             let column = unsafe { read_u16(base.wrapping_add(2)) };
-            let chars = (0..usize::from(tables.lg_max))
+            let chars: Vec<u16> = (0..usize::from(tables.lg_max))
                 // SAFETY: the entry holds `nLgMax` characters after its four header bytes.
                 .map(|position| unsafe { read_u16(base.wrapping_add(4 + position * 2)) })
                 .take_while(|&unit| unit != 0xF000)
                 .collect();
-            ligatures.push((vk, column, chars));
-        }
-    }
+            Some((vk, column, chars))
+        })?
+    };
 
     Ok(Some(Layout {
         id,
@@ -379,28 +383,40 @@ fn read_layout(module: HMODULE, id: u32, file: &str, name: &str) -> Result<Optio
         modifiers,
         mod_numbers,
         scancodes,
-        scancodes_e0: scancode_pairs(tables.vsc_to_vk_e0),
-        scancodes_e1: scancode_pairs(tables.vsc_to_vk_e1),
+        scancodes_e0: scancode_pairs(tables.vsc_to_vk_e0)?,
+        scancodes_e1: scancode_pairs(tables.vsc_to_vk_e1)?,
         keys,
         dead_keys,
         ligatures,
     }))
 }
 
-fn scancode_pairs(table: *const VscVk) -> Vec<(u8, u16)> {
-    let mut pairs = Vec::new();
+fn scancode_pairs(table: *const VscVk) -> Result<Vec<(u8, u16)>, Error> {
     if table.is_null() {
-        return pairs;
+        return Ok(Vec::new());
     }
-    for index in 0.. {
-        // SAFETY: the list ends with a zero scancode.
+    read_until_sentinel("prefixed scancode", |index| {
+        // SAFETY: the list ends with a zero scancode, which read_until_sentinel stops at.
         let entry = unsafe { read(table.wrapping_add(index)) };
-        if entry.vsc == 0 {
-            break;
+        (entry.vsc != 0).then_some((entry.vsc, entry.vk))
+    })
+}
+
+/// The most entries a layout DLL list may have before its terminator, so a list without one ends in an error rather than
+/// a walk through the rest of memory. Key and scancode lists stay below 256 entries, while dead-key lists pair
+/// diacritics with base characters and run to a few thousand in Windows layouts such as Cherokee and German IBM.
+const MAX_LIST_ENTRIES: usize = 65_536;
+
+/// Reads the entries of a terminated list until `entry` gives `None` for its terminator.
+fn read_until_sentinel<T>(list: &str, mut entry: impl FnMut(usize) -> Option<T>) -> Result<Vec<T>, Error> {
+    let mut entries = Vec::new();
+    for index in 0..MAX_LIST_ENTRIES {
+        match entry(index) {
+            Some(value) => entries.push(value),
+            None => return Ok(entries),
         }
-        pairs.push((entry.vsc, entry.vk));
     }
-    pairs
+    Err(format!("the {list} list has no terminator in its first {MAX_LIST_ENTRIES} entries").into())
 }
 
 fn rust_string(text: &str) -> String {

@@ -167,7 +167,8 @@ fn japanese_keyboard_type_selects_the_jis_tables() {
     // mutant: ignoring the keyboard type picks kbd101.dll and types "@" with Shift+2 above
 }
 
-// oracle: MS-RDPBCGR §2.2.1.3.2 (keyboardLayout); unknown layouts fall back to the language, then to US
+// oracle: MS-RDPBCGR §2.2.1.3.2 (keyboardLayout carries the layout identifier, whose low 16 bits are the language)
+// oracle: contract Layout::find (an unknown identifier falls back to its language's layout, then to US, a crate choice)
 #[test]
 fn find_falls_back_to_the_language_and_then_to_us() {
     assert_eq!(Layout::find(0x1234_040C, 4, 0).id(), FRENCH);
@@ -214,6 +215,8 @@ fn keypad_follows_num_lock_and_shift() {
     assert_eq!((home.virtual_key, home.location), (0x24, KeyLocation::Standard));
 }
 
+// oracle: Windows key messages (left and right modifiers are VK_LSHIFT/VK_RSHIFT and so on, the previous key state
+// of WM_KEYDOWN makes a held key's press a repeat, and right Alt is AltGr only on a layout with KLLF_ALTGR)
 #[test]
 fn modifiers_report_sides_repeats_and_altgr() {
     let mut us = keyboard(US);
@@ -280,6 +283,31 @@ fn held_keys_keep_their_virtual_key_until_they_come_up() {
     us.release(enter);
     us.release(keypad_enter);
     assert!(!us.press(enter).expect("Enter").repeat);
+}
+
+// oracle: spec MS-RDPBCGR §2.2.8.1.1.3.1.1.1 (the Pause key is E1 0x1D down, 0x45 down, E1 0x1D up, 0x45 up)
+// oracle: mutant the 0x45 of the Pause sequence taken as Num Lock, which toggles it
+#[test]
+fn pause_does_not_toggle_num_lock() {
+    let mut us = keyboard(US);
+    let pause = Scancode {
+        code: 0x1D,
+        extended: false,
+        extended1: true,
+    };
+    let num_lock = Scancode::new(0x45, false);
+
+    let down = us.press(pause).expect("Pause");
+    assert_eq!(down.virtual_key, 0x13); // VK_PAUSE
+    assert!(us.press(num_lock).is_none());
+    assert!(us.release(pause).is_some());
+    assert!(us.release(num_lock).is_none());
+    assert!(!us.locks().num_lock);
+
+    // Num Lock on its own still toggles.
+    us.press(num_lock).expect("Num Lock");
+    us.release(num_lock);
+    assert!(us.locks().num_lock);
 }
 
 // oracle: USB HID Usage Tables 1.12 §10 (Keyboard/Keypad page 0x07)

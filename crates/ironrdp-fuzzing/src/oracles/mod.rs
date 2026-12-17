@@ -2388,9 +2388,7 @@ pub fn keyboard_layout_events(data: &[u8]) {
     };
     let count = Layout::all().count();
     let index = usize::from(u16::from_be_bytes([*high, *low])) % count;
-    let Some(layout) = Layout::all().nth(index) else {
-        return;
-    };
+    let layout = Layout::all().nth(index).expect("the index is below the layout count");
     let mut keyboard = Keyboard::new(layout);
     let mut held = std::collections::HashSet::new();
     for event in events.chunks_exact(2) {

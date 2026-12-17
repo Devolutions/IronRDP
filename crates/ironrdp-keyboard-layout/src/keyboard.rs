@@ -61,6 +61,11 @@ impl Text {
     }
 
     fn push(&mut self, unit: u16) {
+        // A pending dead key and a ligature of at most 7 units, which the generator checks, always fit.
+        debug_assert!(
+            usize::from(self.len) < self.units.len(),
+            "Text overflows its 8 UTF-16 units"
+        );
         if let Some(slot) = self.units.get_mut(usize::from(self.len)) {
             *slot = unit;
             self.len += 1;
@@ -165,7 +170,9 @@ pub struct Keyboard {
     layout: Layout,
     /// Virtual keys down, by side for the modifiers (`VK_LSHIFT`, ...).
     down: [u64; 4],
-    /// The virtual key each held scancode went down as, indexed by prefix and code, zero when up.
+    /// The virtual key each held scancode went down as, zero when up.
+    ///
+    /// INVARIANT: indexed by [`held_index`], which is below 768 since the prefix is at most 2 and the code a byte.
     held: [u8; 768],
     locks: LockKeys,
     dead: Option<u16>,
@@ -214,7 +221,7 @@ impl Keyboard {
     }
 
     pub fn modifiers(&self) -> Modifiers {
-        let altgr = self.layout.has_altgr() && self.is_down(VK_RMENU);
+        let altgr = self.altgr_down();
         Modifiers {
             shift: self.is_down(VK_LSHIFT) || self.is_down(VK_RSHIFT),
             control: self.is_down(VK_LCONTROL) || self.is_down(VK_RCONTROL),
@@ -229,6 +236,11 @@ impl Keyboard {
 
     /// A key goes down. `None` for a scancode the layout has no key for.
     pub fn press(&mut self, scancode: Scancode) -> Option<KeyDown> {
+        // MS-RDPBCGR 2.2.8.1.1.3.1.1.1 sends the Pause key as E1 0x1D down, 0x45 down, E1 0x1D up, 0x45 up. The 0x45
+        // events belong to Pause, so they must not toggle Num Lock; their release then finds nothing held.
+        if scancode == PAUSE_NUM_LOCK && self.held.get(held_index(PAUSE)).is_some_and(|&vk| vk != 0) {
+            return None;
+        }
         let index = held_index(scancode);
         let held = self.held.get(index).copied().unwrap_or(0);
         // An autorepeat keeps the virtual key the key went down as, whatever the modifiers do meanwhile.
@@ -330,9 +342,14 @@ impl Keyboard {
         }
     }
 
+    /// Whether right Alt acts as AltGr: it is down on a layout that has AltGr.
+    fn altgr_down(&self) -> bool {
+        self.layout.has_altgr() && self.is_down(VK_RMENU)
+    }
+
     /// Whether a modifier key of the layout's list is in effect.
     fn modifier_down(&self, vk: u8) -> bool {
-        let altgr = self.layout.has_altgr() && self.is_down(VK_RMENU);
+        let altgr = self.altgr_down();
         match vk {
             VK_SHIFT => self.shift_down(),
             VK_CONTROL => self.control_down() || altgr,
@@ -407,10 +424,12 @@ impl Keyboard {
         }
         let control_only = bits & (KBDCTRL | KBDALT) == KBDCTRL;
 
-        let Some(index) = tables.keys.iter().position(|row| row.vk == vk && vk != VK_CONTINUATION) else {
-            return Output::None;
-        };
-        let Some(row) = tables.keys.get(index) else {
+        let Some((index, row)) = tables
+            .keys
+            .iter()
+            .enumerate()
+            .find(|(_, row)| row.vk == vk && vk != VK_CONTINUATION)
+        else {
             return Output::None;
         };
         let next = tables.keys.get(index + 1);
@@ -465,6 +484,20 @@ enum Output {
     Dead(u16),
     Text(Text),
 }
+
+/// The E1 0x1D that starts the Pause key's sequence.
+const PAUSE: Scancode = Scancode {
+    code: 0x1D,
+    extended: false,
+    extended1: true,
+};
+
+/// The unprefixed 0x45 that the Pause key's sequence carries.
+const PAUSE_NUM_LOCK: Scancode = Scancode {
+    code: 0x45,
+    extended: false,
+    extended1: false,
+};
 
 fn held_index(scancode: Scancode) -> usize {
     let prefix = if scancode.extended1 {

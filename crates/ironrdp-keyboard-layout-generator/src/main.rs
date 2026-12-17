@@ -24,12 +24,12 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     );
     let source = windows_tables::generate()?;
     std::fs::write(&output, source)?;
-    println!("wrote {}", output.display());
+    println!("Wrote {}", output.display());
     Ok(())
 }
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("ironrdp-keyboard-layout-generator reads the keyboard layout DLLs of Windows and only runs there");
+    eprintln!("This generator reads the keyboard layout DLLs of Windows and only runs there");
     std::process::exit(1);
 }
