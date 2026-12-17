@@ -14,11 +14,13 @@ use ironrdp_rdpdr::pdu::efs::*;
 use ironrdp_server::{RdpdrServerBackend, RdpdrServerFactory, RdpdrServerMessage, ServerEvent, ServerEventSender};
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{Budget, Limits, collision_name, pdf_file_name, safe_name};
+use super::{Budget, Limits, Listed, Progress, collision_name, pdf_file_name, safe_name};
 
 const CHUNK: usize = 64 * 1024;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+/// The first identifier of PDFs of printed pages, above CEF's download identifiers.
+const FIRST_PRINT_ID: u32 = 0x8000_0000;
 
 #[derive(Debug)]
 struct Entry {
@@ -26,6 +28,8 @@ struct Entry {
     name: String,
     path: PathBuf,
     received: u64,
+    /// The download's size, when the site gave one.
+    total: Option<u64>,
     delivered: u64,
     cef_terminal: bool,
     ready: bool,
@@ -76,7 +80,7 @@ impl Downloads {
             enabled,
             root,
             nonce: SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
-            next_print_id: 0x8000_0000,
+            next_print_id: FIRST_PRINT_ID,
             budget,
             entries: BTreeMap::new(),
             latest: String::new(),
@@ -182,6 +186,7 @@ impl Downloads {
                 name,
                 path: path.clone(),
                 received: 0,
+                total: None,
                 delivered: 0,
                 cef_terminal: false,
                 ready: false,
@@ -228,6 +233,13 @@ impl Downloads {
         }
     }
 
+    /// Records the size of download `id`, as the site gave it.
+    pub fn set_total(&self, id: u32, total: Option<u64>) {
+        if let Some(entry) = self.0.lock().unwrap().entries.get_mut(&id) {
+            entry.total = total.filter(|&total| 0 < total);
+        }
+    }
+
     pub fn should_cancel(&self, id: u32) -> bool {
         let state = self.0.lock().unwrap();
         state.stopping || state.entries.get(&id).is_some_and(|entry| entry.cancelled)
@@ -238,11 +250,20 @@ impl Downloads {
     }
 
     pub fn cancel_all(&self) {
+        self.cancel_where(|_| true);
+    }
+
+    /// Cancels download `id`, as the user asked.
+    pub fn cancel(&self, id: u32) {
+        self.cancel_where(|candidate| candidate == id);
+    }
+
+    fn cancel_where(&self, wanted: impl Fn(u32) -> bool) {
         let mut state = self.0.lock().unwrap();
         for (&id, entry) in state
             .entries
             .iter_mut()
-            .filter(|(_, entry)| !entry.retiring && !entry.retired && !entry.committed)
+            .filter(|&(&id, ref entry)| wanted(id) && !entry.retiring && !entry.retired && !entry.committed)
         {
             if !entry.cancelled {
                 entry.cancelled = true;
@@ -250,6 +271,31 @@ impl Downloads {
                 tracing::info!(id, download_state = "cancelled", "Download cancelled by user");
             }
         }
+    }
+
+    /// The browser's downloads the bottom bar would show, oldest first; PDFs of printed pages are left out.
+    pub fn listed(&self) -> Vec<Listed> {
+        let state = self.0.lock().unwrap();
+        state
+            .entries
+            .iter()
+            .filter(|&(&id, _)| id < FIRST_PRINT_ID)
+            .map(|(&id, entry)| Listed {
+                id,
+                name: entry.name.clone(),
+                progress: if entry.closed {
+                    Progress::Complete
+                } else if entry.status.starts_with("Cancelled") {
+                    Progress::Cancelled
+                } else if entry.cancelled || entry.status.starts_with("Failed") {
+                    Progress::Failed
+                } else {
+                    Progress::Running
+                },
+                received: entry.received,
+                total: entry.total,
+            })
+            .collect()
     }
 
     pub fn status(&self) -> String {

@@ -3,6 +3,29 @@ use std::collections::BTreeMap;
 #[cfg(feature = "runtime")]
 pub mod runtime;
 
+/// How far a download got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    /// It waits for the user to choose where it goes.
+    Waiting,
+    Running,
+    Complete,
+    Failed,
+    Cancelled,
+}
+
+/// A download, as a client that shows the downloads lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    /// The browser's identifier of the download.
+    pub id: u32,
+    pub name: String,
+    pub progress: Progress,
+    pub received: u64,
+    /// Its size, when the site gave one.
+    pub total: Option<u64>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub file_bytes: u64,

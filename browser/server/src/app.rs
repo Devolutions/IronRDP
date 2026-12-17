@@ -1300,6 +1300,16 @@ fn run_browser(
                     prompts.forget(id, now_browser_pdu::NowBrowserCancelReason::NAVIGATION);
                     dirty = true;
                 }
+                native::Event::StatusText(tab, text) => {
+                    if let Ok(tab) = u32::try_from(tab) {
+                        prompts.channel.status_text(tab, &text);
+                    }
+                }
+                native::Event::Found(tab, found) => {
+                    if let Ok(tab) = u32::try_from(tab) {
+                        prompts.channel.find_result(find_result(tab, found));
+                    }
+                }
                 native::Event::PrinterPdf {
                     device,
                     title,
@@ -1360,7 +1370,12 @@ fn run_browser(
         };
         dirty |= model.set_save_status(&saving, dismissable)?;
         dirty |= model.set_print_status(&printing.status().unwrap_or_default())?;
-        dirty |= model.set_download_status(&engine.download_status())?;
+        let download_status = if prompts.channel.shows_downloads() {
+            String::new()
+        } else {
+            engine.download_status()
+        };
+        dirty |= model.set_download_status(&download_status)?;
         let offer = engine
             .browser_id(model.active_id())
             .and_then(|browser| webauthn.passkey_offer(browser));
@@ -1379,6 +1394,26 @@ fn run_browser(
             for step in tab_steps(model, &command) {
                 let action = match step {
                     TabStep::Act(action) => action,
+                    TabStep::Find {
+                        id,
+                        text,
+                        forward,
+                        match_case,
+                        next,
+                    } => {
+                        engine.find(id, &text, forward, match_case, next);
+                        continue;
+                    }
+                    TabStep::StopFinding { id, keep_selection } => {
+                        engine.stop_finding(id, !keep_selection);
+                        continue;
+                    }
+                    TabStep::History { id, offset } => {
+                        if let Err(error) = engine.go_to_history(id, offset) {
+                            tracing::warn!(%error, tab = id, offset, "Could not move through the tab's history");
+                        }
+                        continue;
+                    }
                     TabStep::Open(url) => {
                         let before = model.active_id();
                         perform(
@@ -1418,6 +1453,26 @@ fn run_browser(
                 )?;
             }
             dirty = true;
+        }
+        for request in prompts.channel.take_history_requests() {
+            let response = history_response(engine, &request);
+            tracing::debug!(
+                tab = request.tab_id,
+                request = request.request_id,
+                entries = response.entries().len(),
+                "Answered a history request"
+            );
+            prompts.channel.answer_history(response);
+        }
+        let shows_downloads = prompts.channel.shows_downloads();
+        choosers.saves.saves.borrow_mut().set_downloads_listed(shows_downloads);
+        if shows_downloads {
+            for id in prompts.channel.take_download_cancels() {
+                cancel_download(model, engine, &mut choosers, id)?;
+            }
+            let mut downloads = choosers.saves.saves.borrow().downloads();
+            downloads.extend(engine.listed_downloads());
+            prompts.channel.publish_downloads(&downloads);
         }
         dirty |= model.set_prompt(prompts.shown(model.active_id()))?;
         dirty |= update_choosers(model, engine, &mut choosers)?;
@@ -1506,6 +1561,24 @@ enum TabStep {
     Act(Action),
     /// Open a tab, then go to this address in it.
     Open(Option<String>),
+    /// Find text in a tab's page.
+    Find {
+        id: i32,
+        text: String,
+        forward: bool,
+        match_case: bool,
+        next: bool,
+    },
+    /// End find in page in a tab, clearing the selected match unless kept.
+    StopFinding {
+        id: i32,
+        keep_selection: bool,
+    },
+    /// Move through a tab's history by this many entries.
+    History {
+        id: i32,
+        offset: i32,
+    },
 }
 
 /// The steps that carry out `command`. Commands the browser does not offer, and commands for tabs it does not have,
@@ -1531,12 +1604,82 @@ fn tab_steps(model: &Model, command: &now_browser_pdu::NowBrowserTabCommandMsg) 
         (Command::ACTIVATE, Some(id)) => Some(TabStep::Act(Action::Activate { id })),
         (Command::CLOSE, Some(id)) => Some(TabStep::Act(Action::CloseTab { id })),
         (Command::PRINT, Some(id)) => Some(TabStep::Act(Action::Print { id })),
+        (Command::FIND, Some(id)) if !command.text.is_empty() => Some(TabStep::Find {
+            id,
+            text: command.text.clone(),
+            forward: command.value & Msg::FIND_FORWARD != 0,
+            match_case: command.value & Msg::FIND_MATCH_CASE != 0,
+            next: command.value & Msg::FIND_NEXT != 0,
+        }),
+        (Command::FIND | Command::STOP_FINDING, Some(id)) => Some(TabStep::StopFinding {
+            id,
+            keep_selection: command.command == Command::STOP_FINDING && command.value == 1,
+        }),
+        // The offset is signed on the wire.
+        (Command::GO_TO_HISTORY_ENTRY, Some(id)) => match command.value.cast_signed() {
+            0 => None,
+            offset => Some(TabStep::History { id, offset }),
+        },
         _ => {
             tracing::debug!(command = command.command.0, tab = command.tab_id, "Ignored tab command");
             None
         }
     };
     step.into_iter().collect()
+}
+
+/// The find result message of `found` in tab `tab`.
+fn find_result(tab: u32, found: native::Found) -> now_browser_pdu::NowBrowserTabFindResultMsg {
+    now_browser_pdu::NowBrowserTabFindResultMsg::new(tab, found.matches, found.active, found.rect)
+        .with_final(found.last)
+}
+
+/// The answer to a client's request for a tab's history.
+fn history_response(
+    engine: &native::Engine,
+    request: &now_browser_pdu::NowBrowserTabHistoryReqMsg,
+) -> now_browser_pdu::NowBrowserTabHistoryRspMsg {
+    use now_browser_pdu::{NowBrowserHistoryEntry, NowBrowserTabHistoryRspMsg as Rsp, now_proto_pdu::NowStatusError};
+
+    let history = i32::try_from(request.tab_id).ok().and_then(|tab| engine.history(tab));
+    let response = history.and_then(|(current, entries)| {
+        let entries = entries
+            .into_iter()
+            .map(|entry| NowBrowserHistoryEntry::new(0, entry.title, entry.url))
+            .collect();
+        Rsp::new(request.request_id, u32::try_from(current).ok()?, entries).ok()
+    });
+    response.unwrap_or_else(|| Rsp::from_error(request.request_id, NowStatusError::new_generic(1)))
+}
+
+/// Cancels download `id` for a client that shows the downloads.
+fn cancel_download(
+    model: &mut Model,
+    engine: &native::Engine,
+    choosers: &mut FileChoosers,
+    id: u32,
+) -> anyhow::Result<()> {
+    let saves = Rc::clone(&choosers.saves.saves);
+    let Some(save) = saves.borrow().for_download(id) else {
+        tracing::info!(id, "The client cancelled a download");
+        engine.cancel_download(id);
+        return Ok(());
+    };
+    tracing::info!(id, "The client cancelled a download it was saving");
+    let request = saves.borrow().request(save);
+    if let Some(download) = saves.borrow_mut().cancel(save) {
+        engine.cancel_save_download(download);
+    }
+    if let Some(request) = request {
+        // The file panel asks where no file goes now.
+        if model.chooser().is_some_and(|chooser| chooser.request().id == request) {
+            model.close_chooser()?;
+            choosers.uploads.cancel();
+        }
+        choosers.opened.retain(|opened| opened.id != request);
+        engine.finish_file_chooser(request, None);
+    }
+    Ok(())
 }
 
 /// Every tab's state, in strip order, as the client that follows tabs receives it.
@@ -2122,6 +2265,61 @@ mod tab_command_tests {
         );
         assert!(tab_steps(&model, &Msg::new(tab + 100, Command::RELOAD)).is_empty());
         assert!(tab_steps(&model, &Msg::new(tab, Command(0x7F))).is_empty());
+    }
+
+    // oracle: NOW_BROWSER_TAB_COMMAND_MSG: Find's value holds the forward (0x1), match case (0x2) and find next (0x4)
+    // flags with the search in text; Stop finding's value 1 keeps the current match; Go to history entry's value is a
+    // signed offset
+    // mutant: flags read from the wrong bits, a backward history move read as a huge forward one, or an empty search
+    // starting a find
+    #[test]
+    fn find_and_history_commands_become_browser_steps() {
+        let model = Model::new(320, 240).unwrap();
+        let id = model.active_id();
+        let tab = u32::try_from(id).unwrap();
+        let find = Msg::new(tab, Command::FIND).with_text("Needle");
+        assert_eq!(
+            tab_steps(&model, &find.clone().with_value(Msg::FIND_MATCH_CASE | Msg::FIND_NEXT)),
+            [TabStep::Find {
+                id,
+                text: "Needle".to_owned(),
+                forward: false,
+                match_case: true,
+                next: true,
+            }]
+        );
+        assert_eq!(
+            tab_steps(&model, &find.with_value(Msg::FIND_FORWARD)),
+            [TabStep::Find {
+                id,
+                text: "Needle".to_owned(),
+                forward: true,
+                match_case: false,
+                next: false,
+            }]
+        );
+        assert_eq!(
+            tab_steps(&model, &Msg::new(tab, Command::FIND)),
+            [TabStep::StopFinding {
+                id,
+                keep_selection: false
+            }]
+        );
+        assert_eq!(
+            tab_steps(&model, &Msg::new(tab, Command::STOP_FINDING).with_value(1)),
+            [TabStep::StopFinding {
+                id,
+                keep_selection: true
+            }]
+        );
+        assert_eq!(
+            tab_steps(
+                &model,
+                &Msg::new(tab, Command::GO_TO_HISTORY_ENTRY).with_value((-2_i32).cast_unsigned())
+            ),
+            [TabStep::History { id, offset: -2 }]
+        );
+        assert!(tab_steps(&model, &Msg::new(tab, Command::GO_TO_HISTORY_ENTRY)).is_empty());
     }
 
     // oracle: NOW_BROWSER_TAB_STATE_MSG fields: the active and loading flags, strip index, url and origin

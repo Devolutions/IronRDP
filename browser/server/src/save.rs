@@ -5,9 +5,11 @@
 //! A page saving through a save chooser may write its file again later, as the File System Access API lets it, and
 //! each version is written to the client once it has stopped changing.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::download::{Listed, Progress};
 use crate::files::Target;
 
 /// How long a page's file must stay unchanged before it is written to the client.
@@ -68,6 +70,12 @@ pub struct Saves {
     saves: Vec<Save>,
     /// How the latest save went, shown until another starts.
     latest: String,
+    /// Whether the latest save was a download.
+    latest_download: bool,
+    /// The downloads that ended, oldest first, for a client that lists downloads.
+    ended: VecDeque<Listed>,
+    /// A client lists the downloads, so the status leaves them out.
+    downloads_listed: bool,
 }
 
 impl Saves {
@@ -80,6 +88,9 @@ impl Saves {
             next: 1,
             saves: Vec::new(),
             latest: String::new(),
+            latest_download: false,
+            ended: VecDeque::new(),
+            downloads_listed: false,
         })
     }
 
@@ -156,6 +167,11 @@ impl Saves {
             .map(|save| save.id)
     }
 
+    /// The file panel request that asks where the save `id` goes, while it shows or waits to.
+    pub fn request(&self, id: u64) -> Option<u64> {
+        self.saves.iter().find(|save| save.id == id)?.request
+    }
+
     /// The save of the download `id`.
     pub fn for_download(&self, id: u32) -> Option<u64> {
         self.saves
@@ -199,9 +215,11 @@ impl Saves {
             Err(error) => {
                 let name = save.name.clone();
                 let asked = save.request.is_some() || save.target.is_some();
+                self.end(id, Progress::Failed);
                 self.remove(id);
                 if asked {
                     self.latest = format!("Could not save {name}: {error}");
+                    self.latest_download = true;
                 }
             }
         }
@@ -213,6 +231,7 @@ impl Saves {
             Source::Download { id, ready: false } => Some(id),
             _ => None,
         };
+        self.end(id, Progress::Cancelled);
         self.remove(id);
         download
     }
@@ -291,19 +310,29 @@ impl Saves {
             Ok(()) => format!("Saved {} to {place} on {client}", save.name),
             Err(error) => format!("Could not save {}: {error}", save.name),
         };
+        self.latest_download = matches!(save.source, Source::Download { .. });
         let id = save.id;
+        let progress = if result.is_ok() {
+            Progress::Complete
+        } else {
+            Progress::Failed
+        };
         match (&save.source, result) {
             (Source::Page { .. }, Ok(())) => save.saved = true,
             // A version that failed is not written again until the page changes the file.
             (Source::Page { .. }, Err(_)) => {}
-            _ => self.remove(id),
+            _ => {
+                self.end(id, progress);
+                self.remove(id);
+            }
         }
     }
 
     /// What the bottom bar says about saves: the one being written, else the downloads still running for a place the
     /// user chose, else how the latest went.
     pub fn status(&self, writing: Option<(u64, u64, u64)>) -> String {
-        if let Some(save) = self.saves.iter().find(|save| save.job.is_some()) {
+        let shown = |save: &&Save| !(self.downloads_listed && matches!(save.source, Source::Download { .. }));
+        if let Some(save) = self.saves.iter().filter(shown).find(|save| save.job.is_some()) {
             let progress = match writing {
                 Some((job, done, total)) if Some(job) == save.job && 0 < total => {
                     format!(" ({}%)", done * 100 / total)
@@ -312,9 +341,14 @@ impl Saves {
             };
             return format!("Saving {}{progress}", save.name);
         }
-        let downloading: Vec<&Save> = self.saves.iter().filter(|save| save.downloading()).collect();
+        let downloading: Vec<&Save> = self
+            .saves
+            .iter()
+            .filter(shown)
+            .filter(|save| save.downloading())
+            .collect();
         let Some(first) = downloading.first() else {
-            return self.latest.clone();
+            return self.latest_shown().to_owned();
         };
         let progress = match first.received {
             Some((received, Some(total))) => format!(" ({}%)", received.min(total) * 100 / total),
@@ -331,7 +365,79 @@ impl Saves {
 
     /// Whether the status is a result the user may close: no save is being written or downloaded.
     pub fn dismissable(&self) -> bool {
-        !self.latest.is_empty() && !self.saves.iter().any(|save| save.job.is_some() || save.downloading())
+        !self.latest_shown().is_empty() && self.status(None) == self.latest_shown()
+    }
+
+    /// How the latest save went, unless a client lists it as a download.
+    fn latest_shown(&self) -> &str {
+        if self.downloads_listed && self.latest_download {
+            ""
+        } else {
+            &self.latest
+        }
+    }
+
+    /// Whether a client lists the downloads, which the status then leaves out.
+    pub fn set_downloads_listed(&mut self, listed: bool) {
+        self.downloads_listed = listed;
+    }
+
+    /// The downloads, as a client that lists them shows them: those that ended, oldest first, then those still
+    /// running or waiting for the user to choose where they go.
+    pub fn downloads(&self) -> Vec<Listed> {
+        let running = self.saves.iter().filter_map(|save| {
+            let Source::Download { id, ready } = save.source else {
+                return None;
+            };
+            let (received, total) = save.received.unwrap_or_default();
+            Some(Listed {
+                id,
+                name: save.name.clone(),
+                progress: if save.target.is_none() {
+                    Progress::Waiting
+                } else {
+                    Progress::Running
+                },
+                // A finished download being written has received it all.
+                received: if ready {
+                    total.unwrap_or(received).max(received)
+                } else {
+                    received
+                },
+                total,
+            })
+        });
+        self.ended.iter().cloned().chain(running).collect()
+    }
+
+    /// Records the end of save `id`, when it is a download.
+    fn end(&mut self, id: u64, progress: Progress) {
+        let Some(save) = self.saves.iter().find(|save| save.id == id) else {
+            return;
+        };
+        let Source::Download { id: download, .. } = save.source else {
+            return;
+        };
+        let (received, total) = save.received.unwrap_or_default();
+        let received = if progress == Progress::Complete {
+            total.unwrap_or(received).max(received)
+        } else {
+            received
+        };
+        if self.ended.len() == WATCHED {
+            self.ended.pop_front();
+        }
+        self.ended.push_back(Listed {
+            id: download,
+            name: save.name.clone(),
+            progress,
+            received,
+            total: if progress == Progress::Complete {
+                Some(received)
+            } else {
+                total
+            },
+        });
     }
 
     /// Stops showing how the latest save went.
@@ -446,6 +552,64 @@ mod tests {
         // oracle: a written download leaves nothing staged.
         assert!(!path.exists());
         assert_eq!(saves.for_download(7), None);
+    }
+
+    // oracle: NOW-BROWSER download states: a download waits while the user picks its place, runs once placed, and
+    // ends complete, failed or cancelled; a client that lists downloads takes them off the bottom bar
+    // mutant: a download listed before its place is known as running, its end forgotten, or still in the status
+    #[test]
+    fn downloads_are_listed_for_a_client_that_shows_them() {
+        let mut saves = saves();
+        saves.set_downloads_listed(true);
+        let (done, path) = saves.download(7, "report.zip").unwrap();
+        let (cancelled, _) = saves.download(8, "big.iso").unwrap();
+        saves.downloaded(done, 30, Some(60));
+        let listed = saves.downloads();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|download| (download.id, download.progress))
+                .collect::<Vec<_>>(),
+            [(7, Progress::Waiting), (8, Progress::Waiting)]
+        );
+        saves.set_target(done, target("report.zip", false));
+        assert_eq!(saves.downloads()[0].progress, Progress::Running);
+        assert_eq!(
+            (saves.downloads()[0].received, saves.downloads()[0].total),
+            (30, Some(60))
+        );
+        assert_eq!(saves.status(None), "", "the client shows the download");
+        assert_eq!(saves.cancel(cancelled), Some(8));
+
+        std::fs::write(&path, b"zip").unwrap();
+        saves.finished(done, Ok(()));
+        saves.writing(done, 3);
+        assert_eq!(saves.status(Some((3, 1, 2))), "", "nor its write");
+        saves.written(3, Ok(()));
+        assert_eq!(saves.status(None), "");
+        assert!(!saves.dismissable());
+        assert_eq!(
+            saves.downloads(),
+            [
+                Listed {
+                    id: 8,
+                    name: "big.iso".to_owned(),
+                    progress: Progress::Cancelled,
+                    received: 0,
+                    total: None,
+                },
+                Listed {
+                    id: 7,
+                    name: "report.zip".to_owned(),
+                    progress: Progress::Complete,
+                    received: 60,
+                    total: Some(60),
+                },
+            ]
+        );
+
+        saves.set_downloads_listed(false);
+        assert_eq!(saves.status(None), "Saved report.zip to C\\Users on DESK");
     }
 
     #[test]

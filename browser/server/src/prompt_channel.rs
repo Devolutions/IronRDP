@@ -7,9 +7,10 @@
 //! A client that negotiates the tab class follows every tab's state; one that also negotiates
 //! NOW_BROWSER_CAP_TAB_CLIENT_CHROME draws the tab strip and toolbar and acts on tabs with tab commands, and the
 //! remote desktop is then the page alone. A client without the channel, or without that capability, keeps the
-//! server's chrome.
+//! server's chrome. A client may also take the status text, find in page and tabs' history, each with its own
+//! capability, and the downloads, which the bottom bar then leaves out.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -24,14 +25,18 @@ use now_browser_pdu::now_proto_pdu::NowChannelCloseMsg;
 use now_browser_pdu::now_proto_pdu::ironrdp_core as now_core;
 use now_browser_pdu::{
     CLIENT_ALLOCATED_ID, NowBrowserCancelReason, NowBrowserCapsetMsg, NowBrowserContext, NowBrowserDecision,
-    NowBrowserJsDialog, NowBrowserMessage, NowBrowserOrigin, NowBrowserPermission, NowBrowserPermissionRequest,
-    NowBrowserPromptAnswer, NowBrowserPromptCancelMsg, NowBrowserPromptCaps, NowBrowserPromptKind,
-    NowBrowserPromptPayload, NowBrowserPromptReqMsg, NowBrowserPromptRspMsg, NowBrowserResyncMsg, NowBrowserScope,
-    NowBrowserTabCaps, NowBrowserTabChanged, NowBrowserTabClosedMsg, NowBrowserTabCommandMsg, NowBrowserTabStateMsg,
+    NowBrowserDownloadAction, NowBrowserDownloadCaps, NowBrowserDownloadRemovedMsg, NowBrowserDownloadState,
+    NowBrowserDownloadStateMsg, NowBrowserJsDialog, NowBrowserMessage, NowBrowserOrigin, NowBrowserPermission,
+    NowBrowserPermissionRequest, NowBrowserPromptAnswer, NowBrowserPromptCancelMsg, NowBrowserPromptCaps,
+    NowBrowserPromptKind, NowBrowserPromptPayload, NowBrowserPromptReqMsg, NowBrowserPromptRspMsg, NowBrowserResyncMsg,
+    NowBrowserScope, NowBrowserTabCaps, NowBrowserTabChanged, NowBrowserTabClosedMsg, NowBrowserTabCommand,
+    NowBrowserTabCommandMsg, NowBrowserTabFindResultMsg, NowBrowserTabHistoryReqMsg, NowBrowserTabHistoryRspMsg,
+    NowBrowserTabStateMsg, NowBrowserTabStatusTextMsg,
 };
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Semaphore, oneshot};
 
+use crate::download::{Listed, Progress};
 use crate::prompt::{Answer, Kind, Permission, Request, display_origin};
 use crate::pump::Pump;
 
@@ -39,6 +44,12 @@ use crate::pump::Pump;
 const HEADER_SIZE: usize = 8;
 /// The most messages to the client awaiting their transport write.
 const QUEUED_WRITES: usize = 32;
+
+/// The tab capabilities the server offers besides drawing the chrome: what the client may show of the tabs itself.
+const TAB_EXTRAS: NowBrowserTabCaps = NowBrowserTabCaps::STATE
+    .union(NowBrowserTabCaps::STATUS_TEXT)
+    .union(NowBrowserTabCaps::FIND)
+    .union(NowBrowserTabCaps::HISTORY);
 
 /// What became of a prompt handed to the client.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +80,10 @@ struct Shared {
     client_chrome: bool,
     /// Tab commands from a client that draws the chrome, not yet applied.
     tab_commands: Vec<NowBrowserTabCommandMsg>,
+    /// History requests from a client that shows tabs' history, not yet answered.
+    history_requests: Vec<NowBrowserTabHistoryReqMsg>,
+    /// Downloads a client that shows downloads asked to cancel, not yet cancelled.
+    download_cancels: Vec<u32>,
     sender: Option<UnboundedSender<ServerEvent>>,
     generation: u64,
     open: Option<Open>,
@@ -89,6 +104,14 @@ struct Open {
     tabs: BTreeMap<u32, NowBrowserTabStateMsg>,
     /// The client asked for every tab state again.
     resync: bool,
+    /// The status text the client shows for each tab.
+    status: BTreeMap<u32, String>,
+    /// The download classes both sides support, empty until the client sent its capabilities.
+    download_caps: NowBrowserDownloadCaps,
+    /// The download states the client holds, by download.
+    downloads: BTreeMap<u32, NowBrowserDownloadStateMsg>,
+    /// The finished downloads the client took off its list, which stay off it.
+    removed: BTreeSet<u32>,
     /// Bytes of a message the client has not finished sending.
     buffer: Vec<u8>,
 }
@@ -107,6 +130,8 @@ impl PromptChannel {
                 client_prompts,
                 client_chrome,
                 tab_commands: Vec::new(),
+                history_requests: Vec::new(),
+                download_cancels: Vec::new(),
                 sender: None,
                 generation: 0,
                 open: None,
@@ -209,6 +234,118 @@ impl PromptChannel {
         core::mem::take(&mut self.lock().tab_commands)
     }
 
+    /// Whether the client shows the downloads.
+    pub(crate) fn shows_downloads(&self) -> bool {
+        self.lock()
+            .open
+            .as_ref()
+            .is_some_and(|open| open.download_caps.contains(NowBrowserDownloadCaps::STATE))
+    }
+
+    /// The downloads the client asked to cancel since the last call.
+    pub(crate) fn take_download_cancels(&self) -> Vec<u32> {
+        core::mem::take(&mut self.lock().download_cancels)
+    }
+
+    /// Brings the client's downloads up to `downloads`, every download the browser lists: those gone go as removed,
+    /// and the others whenever they change. What cannot be sent now goes at a later call.
+    pub(crate) fn publish_downloads(&self, downloads: &[Listed]) {
+        let mut shared = self.lock();
+        let Shared { sender, open, .. } = &mut *shared;
+        let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
+            return;
+        };
+        if !open.download_caps.contains(NowBrowserDownloadCaps::STATE) {
+            return;
+        }
+        let send = |open: &Open, message: NowBrowserMessage| match self.send(sender, open, message) {
+            Ok(sent) => sent,
+            Err(error) => {
+                tracing::warn!(%error, "Download state could not be sent to the client");
+                false
+            }
+        };
+        let gone: Vec<u32> = open
+            .downloads
+            .keys()
+            .copied()
+            .filter(|id| !downloads.iter().any(|download| download.id == *id) || open.removed.contains(id))
+            .collect();
+        for download_id in gone {
+            if !send(
+                open,
+                NowBrowserMessage::DownloadRemoved(NowBrowserDownloadRemovedMsg { download_id }),
+            ) {
+                return;
+            }
+            open.downloads.remove(&download_id);
+        }
+        for download in downloads.iter().filter(|download| !open.removed.contains(&download.id)) {
+            let message = download_message(download);
+            if open.downloads.get(&download.id) == Some(&message) {
+                continue;
+            }
+            if !send(open, NowBrowserMessage::DownloadState(message.clone())) {
+                return;
+            }
+            open.downloads.insert(download.id, message);
+        }
+    }
+
+    /// The history requests the client sent since the last call.
+    pub(crate) fn take_history_requests(&self) -> Vec<NowBrowserTabHistoryReqMsg> {
+        core::mem::take(&mut self.lock().history_requests)
+    }
+
+    /// Answers a history request.
+    pub(crate) fn answer_history(&self, response: NowBrowserTabHistoryRspMsg) {
+        self.send_tab(NowBrowserTabCaps::HISTORY, NowBrowserMessage::TabHistoryRsp(response));
+    }
+
+    /// Shows `text` as tab `tab`'s status text on the client, such as a hovered link's target; empty hides it.
+    pub(crate) fn status_text(&self, tab: u32, text: &str) {
+        let mut shared = self.lock();
+        let Shared { sender, open, .. } = &mut *shared;
+        let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
+            return;
+        };
+        if !open.tab_caps.contains(NowBrowserTabCaps::STATUS_TEXT)
+            || open.status.get(&tab).map_or(text.is_empty(), |shown| shown == text)
+        {
+            return;
+        }
+        match self.send(
+            sender,
+            open,
+            NowBrowserMessage::TabStatusText(NowBrowserTabStatusTextMsg::new(tab, text)),
+        ) {
+            Ok(true) => {
+                open.status.insert(tab, text.to_owned());
+            }
+            Ok(false) => {}
+            Err(error) => tracing::debug!(%error, "Status text could not be sent to the client"),
+        }
+    }
+
+    /// Reports how find in page goes for the client's last Find command.
+    pub(crate) fn find_result(&self, result: NowBrowserTabFindResultMsg) {
+        self.send_tab(NowBrowserTabCaps::FIND, NowBrowserMessage::TabFindResult(result));
+    }
+
+    /// Sends `message` when the client negotiated `capability` of the tab class.
+    fn send_tab(&self, capability: NowBrowserTabCaps, message: NowBrowserMessage) {
+        let shared = self.lock();
+        let (Some(sender), Some(open)) = (shared.sender.as_ref(), shared.open.as_ref()) else {
+            return;
+        };
+        if !open.tab_caps.contains(capability) {
+            return;
+        }
+        if let Err(error) = self.send(sender, open, message) {
+            tracing::debug!(%error, "Tab message could not be sent to the client");
+        }
+    }
+
     /// Brings the client's tabs up to `tabs`, the state of every tab: closed tabs go as closed, new ones whole, and
     /// the others with the fields that changed. What cannot be sent now goes at a later call.
     pub(crate) fn publish_tabs(&self, tabs: &[NowBrowserTabStateMsg]) {
@@ -305,6 +442,26 @@ impl PromptChannel {
     }
 }
 
+/// The state message of `download`.
+fn download_message(download: &Listed) -> NowBrowserDownloadStateMsg {
+    let mut message = NowBrowserDownloadStateMsg::new(
+        download.id,
+        download.name.as_str(),
+        // UNTESTED: the browser does not keep where a download comes from, so the client cannot name the site.
+        NowBrowserOrigin::new(NowBrowserOrigin::OPAQUE, ""),
+    );
+    message.state = match download.progress {
+        Progress::Waiting => NowBrowserDownloadState::WAITING,
+        Progress::Running => NowBrowserDownloadState::IN_PROGRESS,
+        Progress::Complete => NowBrowserDownloadState::COMPLETE,
+        Progress::Failed => NowBrowserDownloadState::FAILED,
+        Progress::Cancelled => NowBrowserDownloadState::CANCELLED,
+    };
+    message.received = download.received;
+    message.total = download.total.unwrap_or(NowBrowserDownloadStateMsg::UNKNOWN_TOTAL);
+    message
+}
+
 fn return_all(outcomes: &mut Vec<(u64, Outcome)>, open: Open) {
     for sent in open.sent.into_values() {
         outcomes.push((sent.id, Outcome::Returned));
@@ -344,6 +501,8 @@ impl Processor {
         let Handling {
             outcomes,
             tab_commands,
+            history_requests,
+            download_cancels,
             client_prompts,
             client_chrome,
         } = shared;
@@ -355,13 +514,14 @@ impl Processor {
                     NowBrowserPromptCaps::empty()
                 };
                 let tab_caps = if client_chrome {
-                    NowBrowserTabCaps::CLIENT_CHROME | NowBrowserTabCaps::STATE
+                    NowBrowserTabCaps::CLIENT_CHROME | TAB_EXTRAS
                 } else {
-                    NowBrowserTabCaps::STATE
+                    TAB_EXTRAS
                 };
                 let server = NowBrowserCapsetMsg::new(concat!("ironrdp-browser ", env!("CARGO_PKG_VERSION")))
                     .with_prompt_caps(caps)
-                    .with_tab_caps(tab_caps);
+                    .with_tab_caps(tab_caps)
+                    .with_download_caps(NowBrowserDownloadCaps::STATE);
                 let reply = match client.negotiate(&server) {
                     Ok(reply) => reply,
                     Err(error) => {
@@ -374,6 +534,7 @@ impl Processor {
                         );
                         open.caps = NowBrowserPromptCaps::empty();
                         open.tab_caps = NowBrowserTabCaps::empty();
+                        open.download_caps = NowBrowserDownloadCaps::empty();
                         return NowChannelCloseMsg::from_error(error)
                             .map(|close| vec![NowBrowserMessage::Close(close)])
                             .unwrap_or_default();
@@ -382,7 +543,16 @@ impl Processor {
                 open.caps = reply.prompt_caps();
                 open.tab_caps = reply.tab_caps();
                 open.tabs.clear();
-                tracing::info!(client = %client.client_name, prompts = ?open.caps, tabs = ?open.tab_caps, "Client joined the browser channel");
+                open.status.clear();
+                open.download_caps = reply.download_caps();
+                open.downloads.clear();
+                tracing::info!(
+                    client = %client.client_name,
+                    prompts = ?open.caps,
+                    tabs = ?open.tab_caps,
+                    downloads = ?open.download_caps,
+                    "Client joined the browser channel"
+                );
                 if open.tab_caps.contains(NowBrowserTabCaps::CLIENT_CHROME) {
                     tracing::info!("Client draws the chrome");
                 } else if client.tab_caps().contains(NowBrowserTabCaps::CLIENT_CHROME) {
@@ -400,9 +570,43 @@ impl Processor {
             }
             NowBrowserMessage::TabCommand(command) => {
                 // Without client chrome, find and fullscreen exit are the only commands that apply, and the browser
-                // offers neither.
-                if open.tab_caps.contains(NowBrowserTabCaps::CLIENT_CHROME) {
+                // has no fullscreen to exit.
+                let finding = matches!(
+                    command.command,
+                    NowBrowserTabCommand::FIND | NowBrowserTabCommand::STOP_FINDING
+                ) && open.tab_caps.contains(NowBrowserTabCaps::FIND);
+                if finding || open.tab_caps.contains(NowBrowserTabCaps::CLIENT_CHROME) {
                     tab_commands.push(command);
+                }
+                Vec::new()
+            }
+            NowBrowserMessage::DownloadAction(action) => {
+                let listed = open.downloads.get(&action.download_id).map(|download| download.state);
+                match (action.action, listed) {
+                    (NowBrowserDownloadAction::CANCEL, Some(state))
+                        if state == NowBrowserDownloadState::IN_PROGRESS
+                            || state == NowBrowserDownloadState::WAITING =>
+                    {
+                        download_cancels.push(action.download_id);
+                    }
+                    (NowBrowserDownloadAction::REMOVE, Some(state))
+                        if state != NowBrowserDownloadState::IN_PROGRESS
+                            && state != NowBrowserDownloadState::WAITING =>
+                    {
+                        // The next publication sends it as removed.
+                        open.removed.insert(action.download_id);
+                    }
+                    _ => tracing::debug!(
+                        download = action.download_id,
+                        action = action.action.0,
+                        "Ignored download action"
+                    ),
+                }
+                Vec::new()
+            }
+            NowBrowserMessage::TabHistoryReq(request) => {
+                if open.tab_caps.contains(NowBrowserTabCaps::HISTORY) {
+                    history_requests.push(request);
                 }
                 Vec::new()
             }
@@ -431,6 +635,8 @@ impl Processor {
 struct Handling<'a> {
     outcomes: &'a mut Vec<(u64, Outcome)>,
     tab_commands: &'a mut Vec<NowBrowserTabCommandMsg>,
+    history_requests: &'a mut Vec<NowBrowserTabHistoryReqMsg>,
+    download_cancels: &'a mut Vec<u32>,
     client_prompts: bool,
     client_chrome: bool,
 }
@@ -453,6 +659,10 @@ impl DvcProcessor for Processor {
             tab_caps: NowBrowserTabCaps::empty(),
             tabs: BTreeMap::new(),
             resync: false,
+            status: BTreeMap::new(),
+            download_caps: NowBrowserDownloadCaps::empty(),
+            downloads: BTreeMap::new(),
+            removed: BTreeSet::new(),
             buffer: Vec::new(),
         });
         self.channel.current.store(self.generation, Ordering::Release);
@@ -470,6 +680,8 @@ impl DvcProcessor for Processor {
                 open,
                 outcomes,
                 tab_commands,
+                history_requests,
+                download_cancels,
                 ..
             } = &mut *shared;
             let Some(open) = open
@@ -478,7 +690,13 @@ impl DvcProcessor for Processor {
             else {
                 return Ok(Vec::new());
             };
-            let before = (outcomes.len(), tab_commands.len(), open.tab_caps, open.resync);
+            let before = (
+                outcomes.len(),
+                tab_commands.len() + history_requests.len() + download_cancels.len(),
+                open.tab_caps,
+                open.resync,
+                open.removed.len(),
+            );
             open.buffer.extend_from_slice(payload);
             loop {
                 match take_message(&mut open.buffer) {
@@ -486,6 +704,8 @@ impl DvcProcessor for Processor {
                         let handling = Handling {
                             outcomes: &mut *outcomes,
                             tab_commands: &mut *tab_commands,
+                            history_requests: &mut *history_requests,
+                            download_cancels: &mut *download_cancels,
                             client_prompts: *client_prompts,
                             client_chrome: *client_chrome,
                         };
@@ -500,6 +720,9 @@ impl DvcProcessor for Processor {
                         open.caps = NowBrowserPromptCaps::empty();
                         open.tab_caps = NowBrowserTabCaps::empty();
                         open.tabs.clear();
+                        open.status.clear();
+                        open.download_caps = NowBrowserDownloadCaps::empty();
+                        open.downloads.clear();
                         for (_, sent) in core::mem::take(&mut open.sent) {
                             outcomes.push((sent.id, Outcome::Returned));
                         }
@@ -508,7 +731,13 @@ impl DvcProcessor for Processor {
                 }
             }
             // The browser applies answers and commands, and switches chrome, at its next turn.
-            (outcomes.len(), tab_commands.len(), open.tab_caps, open.resync) != before
+            (
+                outcomes.len(),
+                tab_commands.len() + history_requests.len() + download_cancels.len(),
+                open.tab_caps,
+                open.resync,
+                open.removed.len(),
+            ) != before
         };
         if answered {
             self.channel.pump.wake();
@@ -658,6 +887,8 @@ impl DvcEncode for Raw {}
 
 #[cfg(test)]
 mod tests {
+    use now_browser_pdu::NowBrowserDownloadActionMsg;
+
     use super::*;
 
     fn notification_request() -> Request {
@@ -991,5 +1222,190 @@ mod tests {
                 if state.changed == NowBrowserTabChanged::all()),
             "{sent:?}"
         );
+    }
+
+    fn full_capset() -> Vec<u8> {
+        let capset = NowBrowserCapsetMsg::new("Devolutions Browser")
+            .with_tab_caps(
+                NowBrowserTabCaps::CLIENT_CHROME
+                    | NowBrowserTabCaps::STATE
+                    | NowBrowserTabCaps::STATUS_TEXT
+                    | NowBrowserTabCaps::FIND
+                    | NowBrowserTabCaps::HISTORY,
+            )
+            .with_download_caps(NowBrowserDownloadCaps::STATE | NowBrowserDownloadCaps::DANGER);
+        encoded(NowBrowserMessage::Capset(capset))
+    }
+
+    fn listed(id: u32, progress: Progress, received: u64) -> Listed {
+        Listed {
+            id,
+            name: format!("file-{id}.bin"),
+            progress,
+            received,
+            total: Some(100),
+        }
+    }
+
+    // oracle: NOW-BROWSER capability negotiation: the reply holds the intersection, so status text, find, history and
+    // download states are granted without client chrome, and DANGER, which the server never sends, is not
+    // mutant: an extra capability granted that the browser does not serve, or the extras tied to client chrome
+    #[test]
+    fn status_text_find_history_and_downloads_are_offered_with_or_without_client_chrome() {
+        for client_chrome in [true, false] {
+            let (channel, mut processor, _events) = open_channel_with(true, client_chrome);
+            let reply = decode_reply(&processor.process(7, &full_capset()).expect("process"));
+            assert_eq!(
+                reply.tab_caps() - NowBrowserTabCaps::CLIENT_CHROME,
+                TAB_EXTRAS,
+                "client chrome {client_chrome}"
+            );
+            assert_eq!(
+                reply.tab_caps().contains(NowBrowserTabCaps::CLIENT_CHROME),
+                client_chrome
+            );
+            assert_eq!(reply.download_caps(), NowBrowserDownloadCaps::STATE);
+            assert!(channel.shows_downloads());
+        }
+
+        // A client that asks for none of them, as ironrdp-agent does, gets none.
+        let (channel, mut processor, _events) = open_channel_with(true, true);
+        let reply = decode_reply(&processor.process(7, &client_capset()).expect("process"));
+        assert!(reply.download_caps().is_empty());
+        assert!(!channel.shows_downloads());
+    }
+
+    // oracle: NOW_BROWSER_TAB_STATUS_TEXT_MSG: sent when a tab's status text changes, an empty text clearing it
+    // mutant: the same text sent on every hover event, a clear sent for a tab that shows none, or text sent to a
+    // client without NOW_BROWSER_CAP_TAB_STATUS_TEXT
+    #[test]
+    fn status_text_goes_out_when_it_changes() {
+        let (channel, mut processor, mut events) = open_channel_with(true, false);
+        channel.status_text(1, "http://before.test/");
+        processor.process(7, &full_capset()).expect("capset");
+        let _ = written(&mut events);
+
+        channel.status_text(1, "");
+        channel.status_text(1, "http://a.test/");
+        channel.status_text(1, "http://a.test/");
+        channel.status_text(2, "http://b.test/");
+        channel.status_text(1, "");
+        let sent = written(&mut events);
+        let texts: Vec<(u32, &str)> = sent
+            .iter()
+            .map(|message| match message {
+                NowBrowserMessage::TabStatusText(status) => (status.tab_id, status.text.as_str()),
+                other => panic!("expected status text, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(texts, [(1, "http://a.test/"), (2, "http://b.test/"), (1, "")]);
+
+        let (channel, mut processor, mut events) = open_channel_with(true, true);
+        processor.process(7, &chrome_capset()).expect("capset");
+        let _ = written(&mut events);
+        channel.status_text(1, "http://a.test/");
+        assert!(written(&mut events).is_empty());
+    }
+
+    // oracle: NOW-BROWSER Tab class: without NOW_BROWSER_CAP_TAB_CLIENT_CHROME the server still applies find commands
+    // when NOW_BROWSER_CAP_TAB_FIND was negotiated; NOW_BROWSER_TAB_HISTORY_REQ_MSG needs NOW_BROWSER_CAP_TAB_HISTORY
+    // mutant: find dropped for a client that leaves the chrome to the server, or history requests taken from a client
+    // that did not negotiate them
+    #[test]
+    fn find_and_history_reach_the_browser_when_negotiated() {
+        let find = encoded(NowBrowserMessage::TabCommand(NowBrowserTabCommandMsg {
+            tab_id: 3,
+            command: NowBrowserTabCommand::FIND,
+            value: NowBrowserTabCommandMsg::FIND_FORWARD,
+            text: "needle".to_owned(),
+        }));
+        let reload = encoded(NowBrowserMessage::TabCommand(NowBrowserTabCommandMsg::new(
+            3,
+            NowBrowserTabCommand::RELOAD,
+        )));
+        let history = encoded(NowBrowserMessage::TabHistoryReq(NowBrowserTabHistoryReqMsg::new(9, 3)));
+
+        let (channel, mut processor, _events) = open_channel_with(true, false);
+        processor.process(7, &full_capset()).expect("capset");
+        for message in [&find, &reload, &history] {
+            processor.process(7, message).expect("message");
+        }
+        let commands = channel.take_tab_commands();
+        assert_eq!(commands.len(), 1, "{commands:?}");
+        assert_eq!(commands[0].command, NowBrowserTabCommand::FIND);
+        let requests = channel.take_history_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!((requests[0].request_id, requests[0].tab_id), (9, 3));
+
+        let (channel, mut processor, _events) = open_channel_with(true, true);
+        processor.process(7, &chrome_capset()).expect("capset");
+        processor.process(7, &history).expect("history");
+        assert!(channel.take_history_requests().is_empty());
+    }
+
+    // oracle: NOW_BROWSER_DOWNLOAD_STATE_MSG goes out when a download is new or changed and
+    // NOW_BROWSER_DOWNLOAD_REMOVED_MSG when it leaves the list; NOW_BROWSER_DOWNLOAD_ACTION_MSG cancel applies to a
+    // running or waiting download and remove to a finished one
+    // mutant: unchanged states resent every turn, a removed download listed again, a finished download cancelled, or a
+    // running one removed
+    #[test]
+    fn downloads_go_out_as_differences_and_follow_the_clients_actions() {
+        let (channel, mut processor, mut events) = open_channel_with(true, true);
+        processor.process(7, &full_capset()).expect("capset");
+        let _ = written(&mut events);
+
+        channel.publish_downloads(&[listed(1, Progress::Running, 10), listed(2, Progress::Waiting, 0)]);
+        let sent = written(&mut events);
+        assert!(
+            matches!(&sent[..], [NowBrowserMessage::DownloadState(one), NowBrowserMessage::DownloadState(two)]
+                if one.download_id == 1 && one.state == NowBrowserDownloadState::IN_PROGRESS && one.received == 10
+                    && one.total == 100 && one.file_name == "file-1.bin"
+                    && two.state == NowBrowserDownloadState::WAITING),
+            "{sent:?}"
+        );
+        channel.publish_downloads(&[listed(1, Progress::Running, 10), listed(2, Progress::Waiting, 0)]);
+        assert!(written(&mut events).is_empty(), "nothing changed, nothing sent");
+
+        let action = |id, action| {
+            encoded(NowBrowserMessage::DownloadAction(NowBrowserDownloadActionMsg::new(
+                id, action,
+            )))
+        };
+        processor
+            .process(7, &action(1, NowBrowserDownloadAction::REMOVE))
+            .expect("remove");
+        processor
+            .process(7, &action(2, NowBrowserDownloadAction::CANCEL))
+            .expect("cancel");
+        processor
+            .process(7, &action(5, NowBrowserDownloadAction::CANCEL))
+            .expect("unknown");
+        assert_eq!(channel.take_download_cancels(), [2]);
+
+        channel.publish_downloads(&[listed(1, Progress::Complete, 100), listed(2, Progress::Cancelled, 0)]);
+        let sent = written(&mut events);
+        assert!(
+            matches!(&sent[..], [NowBrowserMessage::DownloadState(one), NowBrowserMessage::DownloadState(two)]
+                if one.state == NowBrowserDownloadState::COMPLETE && two.state == NowBrowserDownloadState::CANCELLED),
+            "{sent:?}"
+        );
+
+        processor
+            .process(7, &action(1, NowBrowserDownloadAction::REMOVE))
+            .expect("remove");
+        processor
+            .process(7, &action(2, NowBrowserDownloadAction::CANCEL))
+            .expect("cancel");
+        assert!(channel.take_download_cancels().is_empty());
+        channel.publish_downloads(&[listed(1, Progress::Complete, 100), listed(2, Progress::Cancelled, 0)]);
+        channel.publish_downloads(&[listed(1, Progress::Complete, 100)]);
+        let sent = written(&mut events);
+        assert!(
+            matches!(&sent[..], [NowBrowserMessage::DownloadRemoved(one), NowBrowserMessage::DownloadRemoved(two)]
+                if one.download_id == 1 && two.download_id == 2),
+            "{sent:?}"
+        );
+        channel.publish_downloads(&[listed(1, Progress::Complete, 100)]);
+        assert!(written(&mut events).is_empty(), "a removed download stays off the list");
     }
 }

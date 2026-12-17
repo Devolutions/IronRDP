@@ -71,6 +71,28 @@ pub enum Event {
     Prompt(crate::prompt::Request),
     /// Question `id` is no longer asked, as its page navigated away or took it back.
     PromptGone(u64),
+    /// A tab's status text changed, such as the target of a hovered link; empty when it has none.
+    StatusText(i32, String),
+    /// How find in page goes in a tab.
+    Found(i32, Found),
+}
+
+/// How find in page goes: the matches so far, which one is selected, and where it is in the view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub matches: u32,
+    /// The selected match, counting from 1, or 0 when none is.
+    pub active: u32,
+    pub rect: now_browser_pdu::NowBrowserRect,
+    /// The search is over, so the count is final.
+    pub last: bool,
+}
+
+/// An entry of a tab's history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub title: String,
+    pub url: String,
 }
 
 #[derive(Clone)]
@@ -281,7 +303,11 @@ impl Bridge {
             return;
         }
         match &mut event {
-            Event::Url(_, text) | Event::Title(_, text) | Event::Error(_, text) | Event::Open(text) => {
+            Event::Url(_, text)
+            | Event::Title(_, text)
+            | Event::Error(_, text)
+            | Event::Open(text)
+            | Event::StatusText(_, text) => {
                 if 8192 < text.len() {
                     *text = text.chars().take(2048).collect();
                 }
@@ -429,6 +455,9 @@ wrap_display_handler! {
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
             self.bridge.emit(Event::Title(self.bridge.tab, title.map(ToString::to_string).unwrap_or_default()));
         }
+        fn on_status_message(&self, _browser: Option<&mut Browser>, value: Option<&CefString>) {
+            self.bridge.emit(Event::StatusText(self.bridge.tab, value.map(ToString::to_string).unwrap_or_default()));
+        }
         fn on_cursor_change(
             &self,
             _browser: Option<&mut Browser>,
@@ -438,6 +467,47 @@ wrap_display_handler! {
         ) -> i32 {
             self.bridge
                 .emit(Event::Cursor(self.bridge.tab, CursorShape::from_cef(kind, custom)));
+            1
+        }
+    }
+}
+
+wrap_find_handler! {
+    struct FindHandlerImpl { bridge: Bridge }
+    impl FindHandler {
+        fn on_find_result(&self, _browser: Option<&mut Browser>, _identifier: i32, count: i32,
+                          selection_rect: Option<&Rect>, active_match_ordinal: i32, final_update: i32) {
+            self.bridge.emit(Event::Found(self.bridge.tab, Found {
+                matches: u32::try_from(count).unwrap_or(0),
+                active: u32::try_from(active_match_ordinal).unwrap_or(0),
+                rect: selection_rect.map_or(now_browser_pdu::NowBrowserRect::new(0, 0, 0, 0), |rect| {
+                    now_browser_pdu::NowBrowserRect::new(
+                        rect.x,
+                        rect.y,
+                        u32::try_from(rect.width).unwrap_or(0),
+                        u32::try_from(rect.height).unwrap_or(0),
+                    )
+                }),
+                last: final_update != 0,
+            }));
+        }
+    }
+}
+
+wrap_navigation_entry_visitor! {
+    struct HistoryVisitor { history: Rc<RefCell<(Option<usize>, Vec<HistoryEntry>)>> }
+    impl NavigationEntryVisitor {
+        fn visit(&self, entry: Option<&mut NavigationEntry>, current: i32, _index: i32, _total: i32) -> i32 {
+            let mut history = self.history.borrow_mut();
+            if let Some(entry) = entry.filter(|entry| entry.is_valid() != 0) {
+                if current != 0 {
+                    history.0 = Some(history.1.len());
+                }
+                history.1.push(HistoryEntry {
+                    title: CefString::from(&entry.title()).to_string(),
+                    url: CefString::from(&entry.display_url()).to_string(),
+                });
+            }
             1
         }
     }
@@ -531,6 +601,7 @@ wrap_download_handler! {
                     self.bridge.save_download_updated(id, (received, total), complete, cancelled, callback);
                     return;
                 }
+                self.bridge.downloads.set_total(id, u64::try_from(item.total_bytes()).ok());
                 self.bridge.downloads.progress(id, item.received_bytes().max(0) as u64, complete, cancelled);
                 if complete || cancelled {
                     self.bridge.download_callbacks.borrow_mut().remove(&id);
@@ -954,6 +1025,9 @@ const OVERRIDE_RETRY_DELAY: Duration = Duration::from_secs(2);
 struct DevToolsMail {
     expected: BTreeSet<i32>,
     results: BTreeMap<i32, CdpReply>,
+    /// Commands whose whole reply is wanted, not only whether it succeeded.
+    wanted: BTreeSet<i32>,
+    replies: BTreeMap<i32, String>,
     subtargets: VecDeque<SubtargetEvent>,
 }
 
@@ -966,6 +1040,16 @@ impl DevToolsMail {
         if self.expected.remove(&id) {
             self.results.insert(id, reply);
         }
+    }
+
+    /// Keeps the whole reply to command `id`, for [`Self::take_reply`].
+    fn want_reply(&mut self, id: i32) {
+        self.wanted.insert(id);
+    }
+
+    fn take_reply(&mut self, id: i32) -> Option<String> {
+        self.wanted.remove(&id);
+        self.replies.remove(&id)
     }
 
     fn release_ids(&mut self, ids: &[i32]) {
@@ -1068,7 +1152,11 @@ wrap_dev_tools_message_observer! {
                     Some(err) if err.int(Some(&"code".into())) == CDP_SESSION_NOT_FOUND => CdpReply::SessionNotFound,
                     Some(_) => CdpReply::Rejected,
                 };
-                self.mail.borrow_mut().record_response(id, reply);
+                let mut mail = self.mail.borrow_mut();
+                if mail.wanted.remove(&id) {
+                    mail.replies.insert(id, raw.to_owned());
+                }
+                mail.record_response(id, reply);
                 return 1;
             }
             let parent_session_id = {
@@ -1192,6 +1280,7 @@ struct Handlers {
     request: RequestHandler,
     context_menu: ContextMenuHandler,
     permission: PermissionHandler,
+    find: FindHandler,
 }
 
 impl Handlers {
@@ -1211,6 +1300,7 @@ impl Handlers {
             jsdialog: JsDialogPolicy::new(bridge.clone()),
             request: RequestHandlerImpl::new(bridge.clone()),
             context_menu: ContextMenuPolicy::new(),
+            find: FindHandlerImpl::new(bridge.clone()),
             permission: MediaPolicy::new(
                 bridge.clone(),
                 Rc::clone(&bridge.permissions),
@@ -1235,6 +1325,7 @@ wrap_client! {
         fn request_handler(&self) -> Option<RequestHandler> { Some(self.handlers.request.clone()) }
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> { Some(self.handlers.context_menu.clone()) }
         fn permission_handler(&self) -> Option<PermissionHandler> { Some(self.handlers.permission.clone()) }
+        fn find_handler(&self) -> Option<FindHandler> { Some(self.handlers.find.clone()) }
     }
 }
 
@@ -1652,6 +1743,61 @@ impl Engine {
         self.downloads.cancel_all();
     }
 
+    /// Cancels download `id`, which goes to the client's download drive.
+    pub fn cancel_download(&self, id: u32) {
+        self.downloads.cancel(id);
+    }
+
+    /// The downloads that go to the client's download drive.
+    pub fn listed_downloads(&self) -> Vec<crate::download::Listed> {
+        self.downloads.listed()
+    }
+
+    /// Finds `text` in tab `tab`'s page: the next match of the previous search when `next`, else a new search.
+    pub fn find(&self, tab: i32, text: &str, forward: bool, match_case: bool, next: bool) {
+        tracing::debug!(tab, forward, match_case, next, "Finding in the page");
+        if let Some(host) = self.tabs.get(&tab).and_then(|entry| entry.browser.host()) {
+            host.find(
+                Some(&text.into()),
+                i32::from(forward),
+                i32::from(match_case),
+                i32::from(next),
+            );
+        }
+    }
+
+    /// Ends find in page in tab `tab`, clearing the selected match when `clear`.
+    pub fn stop_finding(&self, tab: i32, clear: bool) {
+        if let Some(host) = self.tabs.get(&tab).and_then(|entry| entry.browser.host()) {
+            host.stop_finding(i32::from(clear));
+        }
+    }
+
+    /// Moves tab `tab` `offset` entries through its history: back when negative, forward when positive.
+    pub fn go_to_history(&mut self, tab: i32, offset: i32) -> anyhow::Result<()> {
+        let id = self.send_cdp(tab, None, "Page.getNavigationHistory", "{}", true)?;
+        let outcomes = self.wait_devtools_outcomes(&[(id, (tab, None))]);
+        let reply = self.devtools_mail.borrow_mut().take_reply(id);
+        anyhow::ensure!(outcomes? == [true], "CEF rejected Page.getNavigationHistory");
+        let entry = history_entry_id(&reply.context("CEF sent no history")?, offset)?;
+        let params = format!("{{\"entryId\":{entry}}}");
+        let id = self.send_cdp_command(tab, None, "Page.navigateToHistoryEntry", &params)?;
+        let outcomes = self.wait_devtools_outcomes(&[(id, (tab, None))])?;
+        anyhow::ensure!(outcomes == [true], "CEF rejected Page.navigateToHistoryEntry");
+        Ok(())
+    }
+
+    /// Tab `tab`'s history and the index of its current entry, or `None` when it has none yet.
+    pub fn history(&self, tab: i32) -> Option<(usize, Vec<HistoryEntry>)> {
+        let host = self.tabs.get(&tab)?.browser.host()?;
+        let history = Rc::new(RefCell::new((None, Vec::new())));
+        let mut visitor = HistoryVisitor::new(Rc::clone(&history));
+        // CEF visits the entries before it returns, as the app runs on its UI thread.
+        host.navigation_entries(Some(&mut visitor), 0);
+        let (current, entries) = history.take();
+        Some((current?, entries))
+    }
+
     /// Whether downloads reach the client's download drive.
     pub fn downloads_available(&self) -> bool {
         self.downloads.available().is_ok()
@@ -1921,6 +2067,18 @@ impl Engine {
         method: &str,
         params_json: &str,
     ) -> anyhow::Result<i32> {
+        self.send_cdp(tab, session_id, method, params_json, false)
+    }
+
+    /// Sends a DevTools command, keeping its whole reply for [`DevToolsMail::take_reply`] when `want_reply`.
+    fn send_cdp(
+        &self,
+        tab: i32,
+        session_id: Option<&str>,
+        method: &str,
+        params_json: &str,
+        want_reply: bool,
+    ) -> anyhow::Result<i32> {
         let entry = self.tabs.get(&tab).context("unknown browser tab")?;
         let host = entry.browser.host().context("browser tab has no CEF host")?;
         let id = self.next_message_id();
@@ -1937,9 +2095,18 @@ impl Engine {
             method,
             "Sending DevTools command"
         );
-        self.devtools_mail.borrow_mut().expect_id(id);
+        {
+            let mut mail = self.devtools_mail.borrow_mut();
+            mail.expect_id(id);
+            // CEF may answer before it returns.
+            if want_reply {
+                mail.want_reply(id);
+            }
+        }
         if host.send_dev_tools_message(Some(payload.as_bytes())) == 0 {
-            self.devtools_mail.borrow_mut().release_ids(&[id]);
+            let mut mail = self.devtools_mail.borrow_mut();
+            mail.release_ids(&[id]);
+            mail.take_reply(id);
             anyhow::bail!("failed to send DevTools command {method}");
         }
         Ok(id)
@@ -2478,6 +2645,23 @@ fn is_safe_cdp_session_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
+/// The id of the entry `offset` entries from the current one in a `Page.getNavigationHistory` reply.
+fn history_entry_id(reply: &str, offset: i32) -> anyhow::Result<i64> {
+    let reply: serde_json::Value = serde_json::from_str(reply).context("CEF sent an unreadable history")?;
+    let history = &reply["result"];
+    let current = history["currentIndex"]
+        .as_i64()
+        .context("CEF sent no current history entry")?;
+    let index = current
+        .checked_add(i64::from(offset))
+        .and_then(|index| usize::try_from(index).ok())
+        .context("the tab's history has no such entry")?;
+    history["entries"]
+        .get(index)
+        .and_then(|entry| entry["id"].as_i64())
+        .context("the tab's history has no such entry")
+}
+
 fn is_safe_timezone_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -2513,6 +2697,20 @@ fn disable_scripted_printing() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // oracle: CDP Page.getNavigationHistory returns { currentIndex, entries: [{ id, ... }] } oldest first, and
+    // Page.navigateToHistoryEntry takes the id of the entry to go to
+    // mutant: the offset counted from the first entry rather than the current one, or an index past either end
+    // wrapping onto an entry
+    #[test]
+    fn history_moves_pick_the_entry_that_many_steps_from_the_current_one() {
+        let reply = r#"{"id":4,"result":{"currentIndex":2,"entries":[{"id":10},{"id":11},{"id":12},{"id":13}]}}"#;
+        assert_eq!(history_entry_id(reply, -2).unwrap(), 10);
+        assert_eq!(history_entry_id(reply, 1).unwrap(), 13);
+        assert!(history_entry_id(reply, -3).is_err(), "before the first entry");
+        assert!(history_entry_id(reply, 2).is_err(), "after the last entry");
+        assert!(history_entry_id(r#"{"id":4,"error":{"code":-32000}}"#, -1).is_err());
+    }
 
     // oracle: the browser's media policy, which never exposes host devices: a request asks the user only when every
     // permission in it is one the browser can grant without the host
