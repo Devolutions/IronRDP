@@ -29,7 +29,8 @@ enum PendingRpc {
     Iuvpaa(Box<dyn FnOnce(Result<bool, u32>) + Send>),
     WebAuthn(Box<dyn FnOnce(Result<WebAuthnResponsePayload, u32>) + Send>),
     Cancel(Box<dyn FnOnce(Result<(), u32>) + Send>),
-    Credentials(Box<dyn FnOnce(Result<Vec<CredentialMetadata>, u32>) + Send>),
+    /// The requested relying party ID and the completion.
+    Credentials(String, Box<dyn FnOnce(Result<Vec<CredentialMetadata>, u32>) + Send>),
 }
 
 impl PendingRpc {
@@ -38,7 +39,7 @@ impl PendingRpc {
             Self::Iuvpaa(done) => done(Err(hresult)),
             Self::WebAuthn(done) => done(Err(hresult)),
             Self::Cancel(done) => done(Err(hresult)),
-            Self::Credentials(done) => done(Err(hresult)),
+            Self::Credentials(_, done) => done(Err(hresult)),
         }
     }
 }
@@ -155,6 +156,7 @@ impl RdpewaServerRpc {
     ///
     /// Per [MS-RDPEWA 4.5.1], the request carries `rpId` and no `request` field.
     /// Clients that predate the command answer with a failure HRESULT, such as `E_NOTIMPL`.
+    /// A response listing a credential of another relying party completes with `E_FAIL`.
     ///
     /// [MS-RDPEWA 4.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpewa/bd5f5cb0-5b89-4d14-bdb7-f04f050db0b9
     pub fn get_credentials(
@@ -164,10 +166,10 @@ impl RdpewaServerRpc {
     ) -> Self {
         Self::simple(
             RpcCommand::GetCredentials,
-            Some(rp_id),
+            Some(rp_id.clone()),
             transaction_id,
             Vec::new(),
-            PendingRpc::Credentials(on_complete),
+            PendingRpc::Credentials(rp_id, on_complete),
         )
     }
 
@@ -240,8 +242,17 @@ impl DvcProcessor for RdpewaServerRpc {
                 }
             },
             PendingRpc::Cancel(done) => done(Ok(())),
-            PendingRpc::Credentials(done) => match CredentialMetadata::decode_list(&response.payload) {
-                Ok(credentials) => done(Ok(credentials)),
+            PendingRpc::Credentials(rp_id, done) => match CredentialMetadata::decode_list(&response.payload) {
+                Ok(credentials) if credentials.iter().all(|credential| credential.rp_id == rp_id) => {
+                    done(Ok(credentials));
+                }
+                Ok(_) => {
+                    debug!(
+                        rp_id,
+                        "GET_CREDENTIALS response lists another relying party's credential"
+                    );
+                    done(Err(E_FAIL));
+                }
                 Err(error) => {
                     done(Err(E_FAIL));
                     return Err(decode_err!(error));

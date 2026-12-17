@@ -666,6 +666,7 @@ fn spec_bytes(hex: &str) -> Vec<u8> {
 /// The credential described by the example response of [MS-RDPEWA 2.2.2.2], also used in 4.5.2.
 ///
 /// [MS-RDPEWA 2.2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpewa/13771d3f-2ee3-4292-bbfe-853021efb6c0
+// oracle: spec MS-RDPEWA §2.2.2.2 example response (test_data/pdu/rdpewa/get_credentials_response.hex), logo left out
 fn spec_example_credential() -> CredentialMetadata {
     CredentialMetadata {
         version: 4,
@@ -867,6 +868,48 @@ fn credential_without_rp_id_is_rejected() {
         0x81, 0xA3, 0x01, 0x41, 0x01, 0x02, 0xA0, 0x03, 0xA1, 0x62, b'i', b'd', 0x41, 0x02,
     ];
     assert!(CredentialMetadata::decode_list(&payload).is_err());
+}
+
+// oracle: mutant a server accepting a credential of another relying party than the one it asked for; MS-RDPEWA §2.2.1
+// defines rpId as the relying party the credential metadata is requested for.
+#[test]
+fn server_get_credentials_rpc_rejects_another_relying_party() {
+    let outcome = Arc::new(Mutex::new(None));
+    let recorded = Arc::clone(&outcome);
+    let mut server = RdpewaServerRpc::get_credentials(
+        "example.com".to_owned(),
+        [0x5E; 16],
+        Box::new(move |result| *recorded.lock().unwrap() = Some(result)),
+    );
+    let _ = server.start(11).unwrap();
+
+    // S_OK, then the specification's example response, whose credential is for ctap.dev.
+    let mut reply = 0u32.to_le_bytes().to_vec();
+    reply.extend(spec_bytes(include_str!(
+        "../test_data/pdu/rdpewa/get_credentials_response.hex"
+    )));
+    assert!(server.process(11, &reply).unwrap().is_empty());
+    assert_eq!(outcome.lock().unwrap().take(), Some(Err(E_FAIL)));
+}
+
+// oracle: spec MS-RDPEWA §2.2.2.2 example response: the fuzz seeds are that example, bare and behind an S_OK HRESULT.
+#[test]
+fn rdpewa_credentials_fuzz_seeds_are_the_spec_example() {
+    let example = spec_bytes(include_str!("../test_data/pdu/rdpewa/get_credentials_response.hex"));
+    let seeds = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/test_data/fuzz_regression/rdpewa_credentials"
+    );
+    assert_eq!(
+        std::fs::read(format!("{seeds}/spec_example_payload.bin")).unwrap(),
+        example
+    );
+    let mut response = 0u32.to_le_bytes().to_vec();
+    response.extend(&example);
+    assert_eq!(
+        std::fs::read(format!("{seeds}/spec_example_response.bin")).unwrap(),
+        response
+    );
 }
 
 fn credential_strategy() -> impl Strategy<Value = CredentialMetadata> {

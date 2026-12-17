@@ -661,7 +661,8 @@ impl WebAuthnResponsePayload {
 ///
 /// Decoding requires the credential ID and the relying party and user IDs, which identify the credential. The
 /// specification gives no presence rules, so an absent version, flag or transport set decodes as 0 or `false`,
-/// the values an authenticator reports when it has nothing to say.
+/// the values an authenticator reports when it has nothing to say. Keys this type does not know are ignored, so a
+/// newer version's additions do not fail the list.
 ///
 /// [MS-RDPEWA 2.2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpewa/13771d3f-2ee3-4292-bbfe-853021efb6c0
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -725,24 +726,7 @@ impl CredentialMetadata {
 
     fn decode(value: &CborValue) -> DecodeResult<Self> {
         let map = value.as_map()?;
-        let optional_text = |entity: &BTreeMap<CborKey, CborValue>, key: CborKey| -> DecodeResult<Option<String>> {
-            entity
-                .get(&key)
-                .map(|value| value.as_text().map(str::to_owned))
-                .transpose()
-        };
-        let number = |key: i64| -> DecodeResult<u32> {
-            map.get(&CborKey::Int(key))
-                .map(CborValue::as_u32)
-                .transpose()
-                .map(|value| value.unwrap_or(0))
-        };
-        let flag = |key: i64| -> DecodeResult<bool> {
-            map.get(&CborKey::Int(key))
-                .map(CborValue::as_bool)
-                .transpose()
-                .map(|value| value.unwrap_or(false))
-        };
+        let text = |value: &CborValue| value.as_text().map(str::to_owned);
 
         let credential_id = map
             .get(&CborKey::Int(1))
@@ -758,7 +742,7 @@ impl CredentialMetadata {
             .ok_or_else(|| invalid_field_err!("credential", "user", "missing"))?
             .as_map()?;
 
-        let rp_id = optional_text(rp, CborKey::text("id"))?
+        let rp_id = field(rp, CborKey::text("id"), text)?
             .ok_or_else(|| invalid_field_err!("credential", "rp.id", "missing"))?;
         let user_id = user
             .get(&CborKey::text("id"))
@@ -767,18 +751,18 @@ impl CredentialMetadata {
             .to_vec();
 
         Ok(Self {
-            version: number(0)?,
+            version: field(map, CborKey::Int(0), CborValue::as_u32)?.unwrap_or(0),
             credential_id,
             rp_id,
-            rp_name: optional_text(rp, CborKey::text("name"))?,
+            rp_name: field(rp, CborKey::text("name"), text)?,
             user_id,
-            user_name: optional_text(user, CborKey::text("name"))?,
-            user_display_name: optional_text(user, CborKey::text("displayName"))?,
-            removable: flag(4)?,
-            backed_up: flag(5)?,
-            authenticator_name: optional_text(map, CborKey::Int(6))?,
-            third_party_payment: flag(8)?,
-            transports: number(9)?,
+            user_name: field(user, CborKey::text("name"), text)?,
+            user_display_name: field(user, CborKey::text("displayName"), text)?,
+            removable: field(map, CborKey::Int(4), CborValue::as_bool)?.unwrap_or(false),
+            backed_up: field(map, CborKey::Int(5), CborValue::as_bool)?.unwrap_or(false),
+            authenticator_name: field(map, CborKey::Int(6), text)?,
+            third_party_payment: field(map, CborKey::Int(8), CborValue::as_bool)?.unwrap_or(false),
+            transports: field(map, CborKey::Int(9), CborValue::as_u32)?.unwrap_or(0),
         })
     }
 
@@ -791,6 +775,15 @@ impl CredentialMetadata {
     pub fn decode_list(data: &[u8]) -> DecodeResult<Vec<Self>> {
         decode_all(data)?.as_array()?.iter().map(Self::decode).collect()
     }
+}
+
+/// Reads `key` from `entity` with `read`: `None` when the key is absent, an error when its value has the wrong type.
+fn field<'a, T>(
+    entity: &'a BTreeMap<CborKey, CborValue>,
+    key: CborKey,
+    read: impl FnOnce(&'a CborValue) -> DecodeResult<T>,
+) -> DecodeResult<Option<T>> {
+    entity.get(&key).map(read).transpose()
 }
 
 /// Build a CTAP-style response body: status byte + CBOR map.
