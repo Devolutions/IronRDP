@@ -20,7 +20,7 @@ test = false
 default = []
 # Plays the audio streams on the default output device, with NativeAudioOutput.
 audio = ["dep:ironrdp-rdpsnd", "dep:ironrdp-rdpsnd-native"]
-# Plays Azure Virtual Desktop multimedia redirection, with mmr::mmr_handler.
+# Plays Azure Virtual Desktop multimedia redirection, with mmr::MmrHandlers.
 mmr = ["dep:ironrdp-mmr"]
 # Internal testing surface, not a supported API.
 __test = []

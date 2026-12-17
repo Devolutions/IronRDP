@@ -10,7 +10,8 @@
 
 use core::time::Duration;
 #[cfg(feature = "tsmf")]
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Mutex;
+use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
 use ironrdp_dvc::{DrdynvcClient, DvcMessageBatch};
@@ -143,6 +144,9 @@ mod tsmf {
 
 #[cfg(feature = "mmr")]
 mod mmr {
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex, PoisonError};
+
     use ironrdp_core::impl_as_any;
     use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DvcMessage, DvcProcessor};
     use ironrdp_mmr::client::MmrClient;
@@ -150,16 +154,24 @@ mod mmr {
     use ironrdp_rdpev::PendingMessages;
     #[cfg(feature = "sound")]
     use ironrdp_rdpev_native::NativeAudioOutput;
-    use ironrdp_rdpev_native::engine::MediaEngine;
-    use ironrdp_rdpev_native::mmr::{MmrPlayer, mmr_handler};
+    use ironrdp_rdpev_native::engine::{AudioOutputFactory, DecoderBackend, MediaEngine};
+    use ironrdp_rdpev_native::mmr::{MmrHandlers, MmrPlayer};
     use tracing::debug;
 
-    /// The multimedia redirection channel processor, with the renderers' player.
+    /// The IDs of the open multimedia redirection channels, which their processors keep.
+    pub(super) type OpenChannels = Arc<Mutex<BTreeSet<u32>>>;
+
+    /// A multimedia redirection channel processor, with the player of its renderers.
+    ///
+    /// Each opening of the channel has renderers of its own, as in Windows App, so closing one leaves the others
+    /// playing.
     pub(super) struct MmrChannel {
         pub(super) client: MmrClient,
         pub(super) player: MmrPlayer,
         /// Requests the player made, waiting for a dynamic channel batch of their own.
         pub(super) outgoing: PendingMessages,
+        /// The open channels, this one included while it is open.
+        pub(super) open: OpenChannels,
     }
 
     impl_as_any!(MmrChannel);
@@ -175,7 +187,12 @@ mod mmr {
 
         fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
             self.outgoing = PendingMessages::default();
-            self.client.start(channel_id)
+            let messages = self.client.start(channel_id)?;
+            self.open
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(channel_id);
+            Ok(messages)
         }
 
         fn process(&mut self, channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
@@ -183,6 +200,10 @@ mod mmr {
         }
 
         fn close(&mut self, channel_id: u32) {
+            self.open
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&channel_id);
             self.outgoing = PendingMessages::default();
             self.client.close(channel_id);
         }
@@ -196,20 +217,50 @@ mod mmr {
             debug!("No media decoder backend on this platform; multimedia redirection stays off");
             return drdynvc;
         };
-        let engine = MediaEngine::new(backend);
         // Without sound redirection redirected media is silent too: the engine, given no audio output, refuses audio
         // streams, so no audio codec is advertised.
-        let engine = match sound {
+        let audio = match sound {
             #[cfg(feature = "sound")]
-            true => engine.with_audio(NativeAudioOutput::factory()),
-            _ => engine,
+            true => Some(NativeAudioOutput::factory()),
+            _ => None,
         };
-        let (handler, player) = mmr_handler(engine, ("IronRDP".to_owned(), env!("CARGO_PKG_VERSION").to_owned()));
-        drdynvc.with_dynamic_channel_factory(ironrdp_mmr::CHANNEL_NAME, move || MmrChannel {
-            client: MmrClient::new(Box::new(handler.clone())),
-            player: player.clone(),
-            outgoing: PendingMessages::default(),
-        })
+        drdynvc.with_dynamic_channel_factory(ironrdp_mmr::CHANNEL_NAME, channels(backend, audio))
+    }
+
+    /// Creates the processor of each opening of the channel, whose renderers play on an engine of their own on
+    /// `backend`, with `audio` as the audio output.
+    pub(super) fn channels(
+        backend: Arc<dyn DecoderBackend>,
+        audio: Option<AudioOutputFactory>,
+    ) -> impl FnMut() -> MmrChannel + Send + 'static {
+        let handlers = MmrHandlers::new(("IronRDP".to_owned(), env!("CARGO_PKG_VERSION").to_owned()));
+        let open = OpenChannels::default();
+        move || {
+            let engine = MediaEngine::new(Arc::clone(&backend));
+            let engine = match &audio {
+                Some(audio) => engine.with_audio(Arc::clone(audio)),
+                None => engine,
+            };
+            let (handler, player) = handlers.handler(engine);
+            MmrChannel {
+                client: MmrClient::new(Box::new(handler)),
+                player,
+                outgoing: PendingMessages::default(),
+                open: Arc::clone(&open),
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "__test", feature = "mmr"))]
+pub(crate) fn __test_mmr_channels(
+    backend: Arc<dyn ironrdp_rdpev_native::engine::DecoderBackend>,
+) -> impl FnMut() -> (Box<dyn ironrdp_dvc::DvcProcessor>, ironrdp_rdpev_native::mmr::MmrPlayer) {
+    let mut channels = mmr::channels(backend, None);
+    move || {
+        let channel = channels();
+        let player = channel.player.clone();
+        (Box::new(channel), player)
     }
 }
 
@@ -251,15 +302,38 @@ pub(crate) fn attach_mmr(drdynvc: DrdynvcClient, enabled: bool, sound: bool) -> 
 ///
 /// Every TSMF channel shares one state, which outlives the channels: once a channel was seen, the loop keeps
 /// presenting and acknowledging even while the server has no channel open, or after the latest one closed.
-/// The multimedia redirection channel is looked up on each iteration instead, as its renderers close with it.
+/// Each opening of the multimedia redirection channel has renderers of its own, which close with it, so the loop
+/// polls every open one.
 #[derive(Default)]
 pub(crate) struct MediaRedirection {
     #[cfg(feature = "tsmf")]
     shared: Option<Arc<Mutex<tsmf::Shared>>>,
+    /// The open multimedia redirection channels, found through the first channel opened.
+    #[cfg(feature = "mmr")]
+    mmr_channels: Option<mmr::OpenChannels>,
 }
 
-#[cfg(feature = "tsmf")]
 impl MediaRedirection {
+    /// Returns the IDs of the open multimedia redirection channels.
+    #[cfg(feature = "mmr")]
+    fn mmr_channels(&mut self, active_stage: &ActiveStage) -> Vec<u32> {
+        if self.mmr_channels.is_none() {
+            let channel = active_stage.get_dvc::<mmr::MmrChannel>();
+            self.mmr_channels = channel.map(|channel| Arc::clone(&channel.processor().open));
+        }
+        self.mmr_channels
+            .as_ref()
+            .map(|open| {
+                open.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .iter()
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(feature = "tsmf")]
     fn shared(&mut self, active_stage: &ActiveStage) -> Option<Arc<Mutex<tsmf::Shared>>> {
         if self.shared.is_none() {
             let channel = active_stage.get_dvc::<tsmf::TsmfChannel>()?;
@@ -272,16 +346,9 @@ impl MediaRedirection {
 /// When [`present`] is due next: when the player has a picture or acknowledgment due, or shortly when messages wait
 /// for a free dynamic channel batch.
 ///
-/// UNTESTED: the retry while messages wait. No client test drives the session loop; check it when changing how the
-/// loop schedules media.
-pub(crate) fn deadline(
-    #[cfg_attr(
-        not(feature = "tsmf"),
-        expect(unused_variables, reason = "only TSMF keeps state in `media`")
-    )]
-    media: &mut MediaRedirection,
-    active_stage: &ActiveStage,
-) -> Option<tokio::time::Instant> {
+/// UNTESTED: the retry while messages wait, and that every open multimedia redirection channel is polled. No client
+/// test drives the session loop; check it when changing how the loop schedules media.
+pub(crate) fn deadline(media: &mut MediaRedirection, active_stage: &ActiveStage) -> Option<tokio::time::Instant> {
     let now = Instant::now();
     let mut next: Option<Instant> = None;
     #[cfg(feature = "tsmf")]
@@ -295,7 +362,10 @@ pub(crate) fn deadline(
             .min();
     }
     #[cfg(feature = "mmr")]
-    if let Some(channel) = active_stage.get_dvc::<mmr::MmrChannel>() {
+    for channel_id in media.mmr_channels(active_stage) {
+        let Some(channel) = active_stage.get_dvc_by_channel_id::<mmr::MmrChannel>(channel_id) else {
+            continue;
+        };
         let channel = channel.processor();
         let retry = (!channel.outgoing.is_empty()).then(|| now + RETRY_INTERVAL);
         next = next
@@ -313,14 +383,10 @@ pub(crate) fn deadline(
 /// for a later iteration. Returns whether `dvc_batch` now holds them, in which case they must be routed for their own
 /// channel rather than for the request that produced the iteration.
 ///
-/// UNTESTED: that queued messages join only an iteration without another batch, and the caller's reset of the reply
-/// route. The queue's own rules are tested on [`ironrdp_rdpev::PendingMessages`]; no client test drives the session
-/// loop.
+/// UNTESTED: that queued messages join only an iteration without another batch, the caller's reset of the reply route,
+/// and that every open multimedia redirection channel is polled. The queue's own rules are tested on
+/// [`ironrdp_rdpev::PendingMessages`]; no client test drives the session loop.
 pub(crate) fn present(
-    #[cfg_attr(
-        not(feature = "tsmf"),
-        expect(unused_variables, reason = "only TSMF keeps state in `media`")
-    )]
     media: &mut MediaRedirection,
     active_stage: &mut ActiveStage,
     image: &mut DecodedImage,
@@ -341,7 +407,13 @@ pub(crate) fn present(
     }
 
     #[cfg(feature = "mmr")]
-    if let Some(mut channel) = active_stage.get_dvc_mut::<mmr::MmrChannel>() {
+    for channel_id in media.mmr_channels(active_stage) {
+        let Some(mut channel) = active_stage
+            .get_svc_processor_mut::<DrdynvcClient>()
+            .and_then(|drdynvc| drdynvc.get_dvc_by_channel_id_mut::<mmr::MmrChannel>(channel_id))
+        else {
+            continue;
+        };
         let channel = channel.processor_mut();
         let poll = channel.player.poll(now, image.width(), image.height());
         updates.extend(poll.updates);

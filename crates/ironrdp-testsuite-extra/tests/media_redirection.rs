@@ -8,10 +8,12 @@ use std::time::Instant;
 use ironrdp_core::encode_vec;
 use ironrdp_dvc::DvcProcessor as _;
 use ironrdp_mmr::client::{ClientRequest, MmrHandler as _, Outbox, RendererId, StreamKind};
-use ironrdp_mmr::msg::LayerGroupParameters;
+use ironrdp_mmr::frame::FramePrefix;
+use ironrdp_mmr::msg::{Control, ControlType, LayerGroupParameters, MmrMessage};
 use ironrdp_mmr::remoting::{
-    AudioCodec as MmrAudioCodec, AudioDecoderConfig, DecoderBuffer, DemuxerStreamReadUntilCallback, MediaFrame,
-    ReadUntilStatus, Rect as MmrRect, Size, VideoCodec as MmrVideoCodec, VideoDecoderConfig,
+    AudioCodec as MmrAudioCodec, AudioDecoderConfig, DecoderBuffer, DemuxerStreamInitializeCallback,
+    DemuxerStreamReadUntilCallback, MediaFrame, ReadUntilStatus, Rect as MmrRect, RendererInitialize, RpcMessage,
+    RpcProc, RpcValue, Size, VideoCodec as MmrVideoCodec, VideoDecoderConfig,
 };
 use ironrdp_mmr::webrtc::{WebRtcControl, WebRtcMethod, WebRtcObjectType};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
@@ -1210,6 +1212,27 @@ fn the_codecs_are_checked_once_for_every_session_start() {
     assert_eq!(second.video_codecs, first.video_codecs);
 }
 
+// oracle: mutant codecs checked again for each opening of the channel
+#[test]
+fn the_codecs_are_checked_once_for_every_opening_of_the_channel() {
+    let checks = Arc::new(Mutex::new(0));
+    let handlers = ironrdp_rdpev_native::mmr::MmrHandlers::new(("IronRDP".to_owned(), "1.0".to_owned()));
+    let opening = || {
+        let engine = MediaEngine::new(Arc::new(CountingBackend {
+            checks: Arc::clone(&checks),
+        }));
+        handlers.handler(engine).0
+    };
+    let (mut first_opening, mut second_opening) = (opening(), opening());
+
+    let first = first_opening.sink_init(None, None);
+    let second = second_opening.sink_init(None, None);
+
+    assert_eq!(*checks.lock().unwrap(), 1);
+    assert_eq!(first.video_codecs, [MmrVideoCodec::H264]);
+    assert_eq!(second.video_codecs, first.video_codecs);
+}
+
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Playback (RPC_R_STARTPLAYINGFROM carries the start time and RPC_RC_ONTIMEUPDATE the position, both in microseconds)
 #[test]
 fn playback_started_from_a_time_reports_positions_from_that_time() {
@@ -1550,6 +1573,180 @@ fn an_initialization_without_audio_stops_the_previous_audio() {
     player.poll(Instant::now(), 10, 10);
 
     assert_eq!(*heard.lock().unwrap(), []);
+}
+
+// oracle: regression a renderer initialized again without a flush reported no end for the streams of the new initialization, since the end of the previous one's was already sent
+#[test]
+fn a_renderer_initialized_again_reports_the_end_of_its_new_streams() {
+    let renderer = RendererId {
+        source_id: 7,
+        handle: 5,
+    };
+    let engine = MediaEngine::new(Arc::new(H264Backend)).with_inline_decoding();
+    let (mut handler, player) =
+        ironrdp_rdpev_native::mmr::mmr_handler(engine, ("IronRDP".to_owned(), "1.0".to_owned()));
+    let mut out = Outbox::default();
+    let mut play_to_the_end = |handler: &mut ironrdp_rdpev_native::mmr::MmrMediaHandler, polls: [Instant; 2]| {
+        assert!(handler.initialize_renderer(renderer, None, Some(&h264_config()), &mut out));
+        for buffer in [
+            DecoderBuffer {
+                timestamp_usec: Some(0),
+                duration_usec: Some(40_000),
+                is_key_frame: Some(true),
+                ..DecoderBuffer::default()
+            },
+            DecoderBuffer {
+                is_eos: Some(true),
+                ..DecoderBuffer::default()
+            },
+        ] {
+            let frame = MediaFrame {
+                version: 0,
+                buffer,
+                data: RED.to_vec(),
+            };
+            handler.media_frame(renderer, StreamKind::Video, frame, &mut out);
+        }
+        handler.set_playback_rate(renderer, 1.0, &mut out);
+        handler.start_playing_from(renderer, Some(0), &mut out);
+        polls
+            .into_iter()
+            .flat_map(|now| player.poll(now, 10, 10).requests)
+            .filter(|request| matches!(request, ClientRequest::Ended { .. }))
+            .count()
+    };
+    handler.renderer_created(renderer);
+    let start = Instant::now();
+
+    let first = play_to_the_end(&mut handler, [start, start + Duration::from_secs(1)]);
+    let second = play_to_the_end(
+        &mut handler,
+        [start + Duration::from_secs(2), start + Duration::from_secs(3)],
+    );
+
+    assert_eq!((first, second), (1, 1));
+}
+
+// oracle: regression a mapping without a source was dropped with the last initialized renderer of its handle while a renderer whose initialization failed still had the handle, so that renderer, once initialized again, was not placed
+#[test]
+fn a_mapping_without_a_source_stays_for_a_renderer_whose_initialization_failed() {
+    let failed = RendererId {
+        source_id: 7,
+        handle: 5,
+    };
+    let other = RendererId {
+        source_id: 8,
+        handle: 5,
+    };
+    let (mut handler, player) = mmr_video_renderers(&[(other, GREEN)]);
+    let mut out = Outbox::default();
+    let vp9 = VideoDecoderConfig {
+        codec: Some(MmrVideoCodec::VP9),
+        ..h264_config()
+    };
+    handler.renderer_created(failed);
+    assert!(!handler.initialize_renderer(failed, None, Some(&vp9), &mut out));
+    handler.renderer_mapping(None, 5, Some(100));
+    handler.configure_layer_group(None, Some(100), &layer_group(4, 0, 2, 2));
+
+    handler.renderer_released(other);
+    assert!(handler.initialize_renderer(failed, None, Some(&h264_config()), &mut out));
+    let frame = MediaFrame {
+        version: 0,
+        buffer: DecoderBuffer {
+            timestamp_usec: Some(0),
+            is_key_frame: Some(true),
+            ..DecoderBuffer::default()
+        },
+        data: RED.to_vec(),
+    };
+    handler.media_frame(failed, StreamKind::Video, frame, &mut out);
+    let poll = player.poll(Instant::now(), 10, 10);
+
+    assert_eq!(placed(&poll.updates), [(4, RED.to_vec())]);
+}
+
+/// A multimedia redirection message from the server, with its length prefix.
+fn mmr_write(message: &MmrMessage) -> Vec<u8> {
+    let encoded = encode_vec(message).unwrap();
+    let length = u32::try_from(encoded.len()).unwrap();
+    let mut write = encode_vec(&FramePrefix { length }).unwrap();
+    write.extend_from_slice(&encoded);
+    write
+}
+
+// oracle: regression closing one opening of the multimedia redirection channel released the renderers of another, as all the openings shared one handler, while Windows App 2.0.1747.0 gives each connection of the channel its own message handler (crates/ironrdp-mmr/PROTOCOL.md §Loading)
+#[test]
+fn closing_one_multimedia_redirection_channel_leaves_another_playing() {
+    const SOURCE: u32 = 7;
+    const RENDERER: RendererId = RendererId {
+        source_id: SOURCE,
+        handle: 5,
+    };
+    const DEMUXER: i32 = 9;
+    let renderer_rpc = |proc, value| {
+        mmr_write(&MmrMessage::cast_rpc(
+            SOURCE,
+            RpcMessage::new(RENDERER.handle, proc, Some(value)),
+        ))
+    };
+    let mut channels = ironrdp_client::__test_mmr_channels(Arc::new(H264Backend));
+    let (mut first, player) = channels();
+    let (mut second, _) = channels();
+    for (channel_id, channel) in [(1, &mut first), (2, &mut second)] {
+        channel.start(channel_id).unwrap();
+        let writes = [
+            mmr_write(&MmrMessage::control(Control::new(ControlType::SINK_INIT))),
+            mmr_write(&MmrMessage {
+                id: Some(SOURCE),
+                ..MmrMessage::control(Control::new(ControlType::SOURCE_INIT))
+            }),
+            renderer_rpc(RpcProc::ACQUIRE_RENDERER, RpcValue::Integer(RENDERER.handle)),
+            renderer_rpc(
+                RpcProc::R_INITIALIZE,
+                RpcValue::RendererInitialize(RendererInitialize {
+                    client_handle: Some(1),
+                    audio_demuxer_handle: Some(-1),
+                    video_demuxer_handle: Some(DEMUXER),
+                    callback_handle: Some(2),
+                }),
+            ),
+            mmr_write(&MmrMessage::cast_rpc(
+                SOURCE,
+                RpcMessage::new(
+                    DEMUXER,
+                    RpcProc::DS_INITIALIZE_CALLBACK,
+                    Some(RpcValue::DemuxerStreamInitializeCallback(
+                        DemuxerStreamInitializeCallback {
+                            stream_type: Some(2),
+                            audio_decoder_config: None,
+                            video_decoder_config: Some(h264_config()),
+                        },
+                    )),
+                ),
+            )),
+        ];
+        for write in writes {
+            channel.process(channel_id, &write).unwrap();
+        }
+    }
+    first
+        .process(1, &renderer_rpc(RpcProc::R_SETPLAYBACKRATE, RpcValue::Double(1.0)))
+        .unwrap();
+    first
+        .process(1, &renderer_rpc(RpcProc::R_STARTPLAYINGFROM, RpcValue::Integer64(0)))
+        .unwrap();
+
+    second.close(2);
+    let poll = player.poll(Instant::now(), 10, 10);
+
+    assert!(
+        poll.requests
+            .iter()
+            .any(|request| matches!(request, ClientRequest::TimeUpdate { renderer, .. } if *renderer == RENDERER)),
+        "{:?}",
+        poll.requests
+    );
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Playback (on a failure, the client reports an error)

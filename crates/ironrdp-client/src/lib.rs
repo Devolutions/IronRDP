@@ -167,6 +167,16 @@ pub fn __test_queue_tsmf_events(
     media_redirection::__test_queue_tsmf_events(session, player, events)
 }
 
+/// Creates the processor of each opening of the multimedia redirection channel as the session does, on `backend`
+/// without audio, with the player of its renderers.
+#[cfg(all(feature = "__test", feature = "mmr"))]
+#[doc(hidden)]
+pub fn __test_mmr_channels(
+    backend: std::sync::Arc<dyn ironrdp_rdpev_native::engine::DecoderBackend>,
+) -> impl FnMut() -> (Box<dyn ironrdp_dvc::DvcProcessor>, ironrdp_rdpev_native::mmr::MmrPlayer) {
+    media_redirection::__test_mmr_channels(backend)
+}
+
 #[cfg(feature = "__test")]
 #[doc(hidden)]
 pub fn __test_reconnect_through_broker(config: &mut config::Config) -> bool {

@@ -15,6 +15,10 @@ A browser extension in the session intercepts `<video>` and `<audio>` playback a
 com.microsoft.rdc.dvc.mmr.1
 ```
 
+Each connection of the channel gets a message handler of its own from `MainMessageHandlerFactory` (`MsMmrVirtualChannel::OnNewChannelConnection` at `0x18000F2F0`; addresses here are in `MsMmrDVCPlugin.dll` 1.0.2610.26004, image base `0x180000000`), which owns the connection's sources, renderers and composition handler; the connections share only the factory of the video frame sinks.
+
+*IronRDP:* each opening of the channel gets a handler of its own from `MmrHandlers`, with its own renderers, mappings and layer groups, and the session loop polls every open one.
+
 The Windows App RDP client (`msrdc.exe`) loads it from its built-in table of optional add-ins under the name `Multimedia Remoter`, next to `WebRTC Redirector` (`MsRdcWebRTCAddIn.dll`), `VDI Plugin 2.0` (`MsTeamsPluginAvd.dll`) and `ACS Calling Redirector` (`CallRemoting.dll`).
 The plugin reads its settings from `Software\Microsoft\Terminal Server Client\Default\AddIns\MMR` (`EnableDoubleHopScenario`, `OcclusionVersion`), and asks the host client for its activity id through the RDP client data service.
 
@@ -300,6 +304,10 @@ The audio element's `SET_ATTRIBUTE` names the attribute in an `AttributeNameValu
 *IronRDP:* the local demuxer handle is the remote one.
 No message removes a source or a renderer, so the processor keeps at most 64 sources and 8 renderers per source.
 Past either limit, it forgets the source or the source's renderer created longest ago, and tells the handler which renderers it forgot.
+
+`RPC_R_INITIALIZE` to a renderer that was initialized before drops its demuxer streams and replaces its local renderer with a new one from the renderer factory (`RendererMessageHandler::HandleInitialization`, `0x180015AE0`).
+
+*IronRDP:* a new initialization reads its streams afresh and forgets which streams ended, so `RPC_RC_ONENDED` is sent again once the new streams end; the playback rate and clock carry over.
 
 The client ignores `RPC_ACQUIRE_CDM` and `RPC_R_SETCDM`.
 
