@@ -84,7 +84,8 @@ fn check_mmr_channel_process() {
 // while a renderer whose initialization failed still has it, and initializes that one again.
 // `seed-channels.bin` plays a renderer on one opening of the channel while another opening with the same renderer closes
 // and reopens.
-// oracle: regression crates/ironrdp-testsuite-core/test_data/fuzz_regression/mmr_handler_process, a stream end counted twice, an audio stream kept playing after an initialization without audio, a replaced renderer's streams kept playing, the streams of a previous initialization still counted as ended, and a mapping without a source dropped while a renderer whose initialization failed had its handle
+// `seed-reinitialized.bin` initializes a renderer again after starting it at another rate and volume.
+// oracle: regression crates/ironrdp-testsuite-core/test_data/fuzz_regression/mmr_handler_process, a stream end counted twice, an audio stream kept playing after an initialization without audio, a replaced renderer's streams kept playing, the streams of a previous initialization still counted as ended, a mapping without a source dropped while a renderer whose initialization failed had its handle, and the clock, rate and volume of a previous initialization kept by the next
 #[test]
 fn check_mmr_handler_process() {
     check!(mmr_handler_process);

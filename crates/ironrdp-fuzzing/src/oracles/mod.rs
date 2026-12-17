@@ -1057,7 +1057,8 @@ pub fn mmr_channel_process(input: &[u8]) {
 /// - the handler knows exactly the renderers its processor keeps, and it and its engine play the same renderers among
 ///   them;
 /// - the engine plays no stream the handler does not read frames for, and the handler counts each ended stream once;
-/// - a renderer starts each initialization with no stream ended;
+/// - a renderer starts each initialization as a new one: with no stream ended, not started, at rate 1, its clock
+///   stopped at 0, at full volume and not muted;
 /// - the layer groups, and the renderer mappings, stay within `MAX_PLACEMENTS`;
 /// - no renderer mapping is left for a renderer the processor released, and a mapping without a source the handler
 ///   took stays until the server removes it, or until the processor releases a renderer with its handle and keeps no
@@ -1306,12 +1307,15 @@ pub fn mmr_handler_process(input: &[u8]) {
             self.seen().check_requests(out.requests());
             if ready {
                 let kept = __test::kept(&self.handler);
-                assert!(
-                    kept.renderers
-                        .get(&renderer)
-                        .is_some_and(|initialized| initialized.ended.is_empty()),
-                    "{renderer:?} starts an initialization with ended streams: {kept:?}"
-                );
+                #[expect(clippy::float_cmp, reason = "a new renderer's rate is exactly 1")]
+                let new = kept.renderers.get(&renderer).is_some_and(|initialized| {
+                    initialized.ended.is_empty()
+                        && !initialized.started
+                        && initialized.rate == 1.0
+                        && initialized.clock == Some((0, false))
+                        && initialized.volume == Some((1.0, false))
+                });
+                assert!(new, "{renderer:?} is not a new renderer once initialized: {kept:?}");
             }
             ready
         }
