@@ -2570,10 +2570,17 @@ pub fn rdpnano_srtp(data: &[u8]) {
         let (key, salt) = keys(profile, direction);
         SrtpFilterReceiver::new(profile, key, salt).expect("SRTP keys")
     };
+    // Arbitrary input may authenticate under these fixed keys, so it goes to a probe receiver of its own: a round
+    // trip's receiver sees only what its sender protected.
     let mut contexts = PROFILES.map(|profile| {
         let (key, salt) = keys(profile, 0);
         let rtcp_sender = SrtcpSender::with_master_key(profile, key, salt).expect("SRTCP keys");
-        (sender(profile, 0), receiver(profile, 0), rtcp_sender)
+        (
+            sender(profile, 0),
+            receiver(profile, 0),
+            rtcp_sender,
+            receiver(profile, 0),
+        )
     });
     let connection_profile = SrtpProfile::Aes128CmHmacSha1_80;
     let mut connection = NanoConnection::with_srtp(
@@ -2588,10 +2595,10 @@ pub fn rdpnano_srtp(data: &[u8]) {
         let len = usize::from(u16::from_be_bytes([*high, *low])).min(tail.len());
         let (datagram, tail) = tail.split_at(len);
         rest = tail;
-        let (sender, receiver, rtcp_sender) = &mut contexts[usize::from(*selector % 3)];
+        let (sender, receiver, rtcp_sender, probe) = &mut contexts[usize::from(*selector % 3)];
 
         match *selector / 3 % 4 {
-            0 => drop(receiver.unprotect(datagram)),
+            0 => drop(probe.unprotect(datagram)),
             1 => {
                 if let Ok(protected) = sender.protect(datagram) {
                     let unprotected = receiver
@@ -2613,7 +2620,7 @@ pub fn rdpnano_srtp(data: &[u8]) {
                 while connection.poll_event().is_some() {}
             }
             _ => {
-                drop(receiver.unprotect_rtcp(datagram));
+                drop(probe.unprotect_rtcp(datagram));
                 if let Ok(protected) = rtcp_sender.protect(datagram) {
                     match receiver.unprotect_rtcp(&protected) {
                         Ok(unprotected) => {

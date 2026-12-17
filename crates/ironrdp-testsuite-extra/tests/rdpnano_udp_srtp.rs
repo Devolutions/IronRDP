@@ -70,85 +70,83 @@ async fn relay(socket: UdpSocket, server: SocketAddr, from_client: Arc<Mutex<Vec
 // oracle: property round-trip (bytes sent on a channel arrive unchanged on the peer's channel); reference rdpnanoTransport.dll 3.2611.21002 as recorded in crates/ironrdp-rdpnano/PROTOCOL.md §SRTP packet layout (each datagram on the wire is encrypted and carries the 2-byte trailer and the tag)
 // One fixed exchange per profile: the stack runs over real UDP sockets, tasks and timers, so generated input would make
 // the test slow without reaching code the exchange does not.
+// Each case runs on a runtime of its own, whose end stops the relay and the server whether the case passes or not.
+#[rstest::rstest]
+#[case::aes_128_cm_hmac_sha1_80(SrtpProfile::Aes128CmHmacSha1_80, 10)]
+#[case::aead_aes_128_gcm(SrtpProfile::AeadAes128Gcm, 16)]
+#[case::aead_aes_256_gcm(SrtpProfile::AeadAes256Gcm, 16)]
 #[tokio::test]
-async fn udp_loopback_runs_over_the_srtp_filter() {
-    for (profile, tag_len) in [
-        (SrtpProfile::Aes128CmHmacSha1_80, 10),
-        (SrtpProfile::AeadAes128Gcm, 16),
-        (SrtpProfile::AeadAes256Gcm, 16),
-    ] {
-        let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let server_addr = server_socket.local_addr().unwrap();
-        let relay_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let relay_addr = relay_socket.local_addr().unwrap();
-        let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let from_client = Arc::new(Mutex::new(Vec::new()));
-        let relay_task = tokio::spawn(relay(relay_socket, server_addr, Arc::clone(&from_client)));
+async fn udp_loopback_runs_over_the_srtp_filter(#[case] profile: SrtpProfile, #[case] tag_len: usize) {
+    let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server_socket.local_addr().unwrap();
+    let relay_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_socket.local_addr().unwrap();
+    let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let from_client = Arc::new(Mutex::new(Vec::new()));
+    let _relay = tokio::spawn(relay(relay_socket, server_addr, Arc::clone(&from_client)));
 
-        let server = tokio::spawn(async move {
-            let (sender, receiver) = filter(profile, SERVER_KEYS, CLIENT_KEYS);
-            let mut server =
-                NanoUdpTransport::accept_with_srtp(server_socket, config(Role::Server), sender, receiver).await?;
-            let (channel_id, name) = server.accept_channel().await?;
-            assert_eq!(name, CHANNEL_NAME);
-            let event = server.next_event().await?;
-            assert_eq!(
-                event,
-                Event::ChannelData {
-                    channel_id,
-                    data: b"ping over SRTP".to_vec()
-                }
-            );
-            server
-                .send(channel_id, DeliveryMode::Guaranteed, b"pong over SRTP")
-                .await?;
-            let event = server.next_event().await?;
-            assert_eq!(event, Event::ChannelClosed { channel_id });
-            io::Result::Ok(())
-        });
-
-        let client = async {
-            let (sender, receiver) = filter(profile, CLIENT_KEYS, SERVER_KEYS);
-            let mut client =
-                NanoUdpTransport::connect_with_srtp(client_socket, relay_addr, config(Role::Client), sender, receiver)
-                    .await?;
-            let channel_id = client.open_channel(CHANNEL_NAME).await?;
-            client
-                .send(channel_id, DeliveryMode::Guaranteed, b"ping over SRTP")
-                .await?;
-            let event = client.next_event().await?;
-            assert_eq!(
-                event,
-                Event::ChannelData {
-                    channel_id,
-                    data: b"pong over SRTP".to_vec()
-                }
-            );
-            client.close_channel(channel_id).await?;
-            io::Result::Ok(())
-        };
-
-        timeout(TEST_TIMEOUT, client).await.unwrap().unwrap();
-        timeout(TEST_TIMEOUT, server).await.unwrap().unwrap().unwrap();
-        relay_task.abort();
-
-        let mut plain = NanoConnection::new(config(Role::Client));
-        plain.connect(0).unwrap();
-        let plain_handshake = plain.poll_transmit().unwrap();
-        let from_client = from_client.lock().unwrap();
+    let server = tokio::spawn(async move {
+        let (sender, receiver) = filter(profile, SERVER_KEYS, CLIENT_KEYS);
+        let mut server =
+            NanoUdpTransport::accept_with_srtp(server_socket, config(Role::Server), sender, receiver).await?;
+        let (channel_id, name) = server.accept_channel().await?;
+        assert_eq!(name, CHANNEL_NAME);
+        let event = server.next_event().await?;
         assert_eq!(
-            from_client[0].len(),
-            plain_handshake.len() + 2 + tag_len,
-            "{profile:?}: the handshake carries the trailer and the tag"
+            event,
+            Event::ChannelData {
+                channel_id,
+                data: b"ping over SRTP".to_vec()
+            }
         );
-        assert_ne!(from_client[0][12..plain_handshake.len()], plain_handshake[12..]);
-        assert!(
-            !from_client
-                .iter()
-                .any(|datagram| datagram.windows(4).any(|window| window == b"ping")),
-            "{profile:?}: channel data went out in the clear"
+        server
+            .send(channel_id, DeliveryMode::Guaranteed, b"pong over SRTP")
+            .await?;
+        let event = server.next_event().await?;
+        assert_eq!(event, Event::ChannelClosed { channel_id });
+        io::Result::Ok(())
+    });
+
+    let client = async {
+        let (sender, receiver) = filter(profile, CLIENT_KEYS, SERVER_KEYS);
+        let mut client =
+            NanoUdpTransport::connect_with_srtp(client_socket, relay_addr, config(Role::Client), sender, receiver)
+                .await?;
+        let channel_id = client.open_channel(CHANNEL_NAME).await?;
+        client
+            .send(channel_id, DeliveryMode::Guaranteed, b"ping over SRTP")
+            .await?;
+        let event = client.next_event().await?;
+        assert_eq!(
+            event,
+            Event::ChannelData {
+                channel_id,
+                data: b"pong over SRTP".to_vec()
+            }
         );
-    }
+        client.close_channel(channel_id).await?;
+        io::Result::Ok(())
+    };
+
+    timeout(TEST_TIMEOUT, client).await.unwrap().unwrap();
+    timeout(TEST_TIMEOUT, server).await.unwrap().unwrap().unwrap();
+
+    let mut plain = NanoConnection::new(config(Role::Client));
+    plain.connect(0).unwrap();
+    let plain_handshake = plain.poll_transmit().unwrap();
+    let from_client = from_client.lock().unwrap();
+    assert_eq!(
+        from_client[0].len(),
+        plain_handshake.len() + 2 + tag_len,
+        "{profile:?}: the handshake carries the trailer and the tag"
+    );
+    assert_ne!(from_client[0][12..plain_handshake.len()], plain_handshake[12..]);
+    assert!(
+        !from_client
+            .iter()
+            .any(|datagram| datagram.windows(4).any(|window| window == b"ping")),
+        "{profile:?}: channel data went out in the clear"
+    );
 }
 
 // oracle: spec RFC 3711 §3.3 (a packet that does not authenticate is discarded)

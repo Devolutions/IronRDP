@@ -535,6 +535,28 @@ fn packet_cipher_with_the_rfc_index_matches_rfc_7714_vectors() {
     );
 }
 
+// oracle: mutant offset and tag length added without an overflow check
+#[rstest::rstest]
+#[case::aes_cm(SrtpProfile::Aes128CmHmacSha1_80)]
+#[case::aes_128_gcm(SrtpProfile::AeadAes128Gcm)]
+fn packet_cipher_refuses_an_offset_past_the_packet(#[case] profile: SrtpProfile) {
+    let material = keying_material(profile);
+    let cipher = SrtpPacketCipher::with_master_key(
+        profile,
+        &material[..profile.master_key_len()],
+        &material[..profile.master_salt_len()],
+    )
+    .unwrap();
+    let packet = [0; 16];
+
+    assert_eq!(cipher.protect(&packet, usize::MAX, 1, 0, 0), Err(SrtpError::Truncated));
+    assert_eq!(
+        cipher.unprotect(&packet, usize::MAX, 1, 0, 0),
+        Err(SrtpError::Truncated)
+    );
+    assert_eq!(cipher.unprotect(&packet, 17, 1, 0, 0), Err(SrtpError::Truncated));
+}
+
 // oracle: spec RFC 3711 §4.2 (the HMAC-SHA1 tag covers the packet followed by a big-endian rollover counter) and
 // §4.1.1 (the keystream depends on the SSRC and packet index only); the HMAC comes from the `hmac` crate
 #[test]

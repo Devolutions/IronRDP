@@ -952,7 +952,7 @@ impl SrtpPacketCipher {
         auth_roc: u32,
     ) -> Result<Vec<u8>, SrtpError> {
         let index = split_packet_index(index)?;
-        if packet.len() < encrypt_from + self.keys.tag_len() {
+        if packet.len() < encrypt_from || packet.len() - encrypt_from < self.keys.tag_len() {
             return Err(SrtpError::Truncated);
         }
         self.keys.unprotect(packet, encrypt_from, ssrc, index, auth_roc)

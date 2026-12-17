@@ -118,7 +118,8 @@ fn sender_writes_the_resequencing_layout(#[case] profile: SrtpProfile, #[case] t
         "ServerConnectionId over the connection ID"
     );
     assert_ne!(protected[12..12 + payload.len()], payload);
-    assert_eq!(sender.next_index(), 0x0002_0006);
+    let next = sender.protect(&original).unwrap();
+    assert_eq!(next[2..4], [0x00, 0x06], "the send counter moved on by one");
 
     // The trailer is encrypted with the payload under the full index and the SSRC the header carries.
     let cipher = SrtpPacketCipher::with_master_key(profile, &key, &salt).unwrap();
@@ -130,6 +131,33 @@ fn sender_writes_the_resequencing_layout(#[case] profile: SrtpProfile, #[case] t
         [0xB2, 0xA1],
         "the original sequence number, little-endian"
     );
+}
+
+// oracle: reference rdpnanoTransport.dll 3.2611.21002 as recorded in crates/ironrdp-rdpnano/PROTOCOL.md §SRTP packet layout (encryption starts at byte 12 whatever the header carries)
+// oracle: mutant encryption start taken from the header's CSRC count and extension
+#[rstest::rstest]
+#[case::aes_128_cm_hmac_sha1_80(SrtpProfile::Aes128CmHmacSha1_80)]
+#[case::aead_aes_128_gcm(SrtpProfile::AeadAes128Gcm)]
+#[case::aead_aes_256_gcm(SrtpProfile::AeadAes256Gcm)]
+fn sender_encrypts_from_byte_12_past_csrcs_and_an_extension(#[case] profile: SrtpProfile) {
+    let (key, salt) = keys(profile, 0);
+    let mut sender = SrtpFilterSender::new(profile, &key, &salt).unwrap();
+    let mut original = datagram(0x0102, rtp::ssrc(1, 1), &[0x5A; 8]);
+    // One CSRC and a one-word header extension follow the fixed header.
+    original[0] |= 0x10 | 0x01;
+    original.splice(
+        12..12,
+        [0xC5, 0xC5, 0xC5, 0xC5, 0xBE, 0xDE, 0x00, 0x01, 0xE7, 0xE7, 0xE7, 0xE7],
+    );
+
+    let protected = sender.protect(&original).unwrap();
+
+    assert_ne!(protected[12..16], original[12..16], "the CSRC is encrypted");
+    let cipher = SrtpPacketCipher::with_master_key(profile, &key, &salt).unwrap();
+    let plain = cipher
+        .unprotect(&protected, 12, rtp::ssrc(1, 1), 0, authenticated_roc(0))
+        .unwrap();
+    assert_eq!(plain[12..original.len()], original[12..]);
 }
 
 // oracle: reference rdpnanoTransport.dll 3.2611.21002 as recorded in crates/ironrdp-rdpnano/PROTOCOL.md §SRTP packet layout (the roll-over counter after the packet is one less than RFC 3711's when the low 16 bits of the index are 0); the HMAC comes from the `hmac` crate
@@ -320,7 +348,27 @@ fn receiver_authenticates_srtcp_with_the_srtcp_key() {
     );
 }
 
-// oracle: intent crates/ironrdp-rdpnano/PROTOCOL.md §SRTP packet layout (IronRDP refuses GCM SRTCP that the client takes without checking a tag: without the E flag, or with no room for the tag)
+// oracle: spec RFC 3711 §3.2.3 (each SSRC has its own cryptographic context and replay list)
+// oracle: mutant one SRTCP replay window shared by every sender SSRC
+#[test]
+fn each_srtcp_sender_has_a_replay_window_of_its_own() {
+    let profile = SrtpProfile::Aes128CmHmacSha1_80;
+    let (key, salt) = keys(profile, 0);
+    let mut receiver = SrtpFilterReceiver::new(profile, &key, &salt).unwrap();
+
+    for ssrc in [rtp::ssrc(1, 2), rtp::ssrc(1, 3)] {
+        // Each sender starts at SRTCP index 0.
+        let mut peer = SrtcpSender::with_master_key(profile, &key, &salt).unwrap();
+        let report = rtcp(ssrc, b"report block");
+        assert_eq!(
+            receiver.unprotect_rtcp(&peer.protect(&report).unwrap()),
+            Ok(report),
+            "{ssrc:#x}"
+        );
+    }
+}
+
+// oracle: spec RFC 7714 §9 (the E flag and SRTCP index are authenticated with the packet, and the AEAD tag is always present)
 #[test]
 fn receiver_refuses_gcm_srtcp_it_cannot_authenticate() {
     let profile = SrtpProfile::AeadAes128Gcm;

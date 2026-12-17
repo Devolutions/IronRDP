@@ -127,7 +127,10 @@ pub enum Event {
 }
 
 /// Nano connection error.
+///
+/// It is non-exhaustive because its variants depend on the crate's features.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum NanoError {
     Decode(DecodeError),
     Encode(EncodeError),
@@ -327,6 +330,8 @@ impl NanoConnection {
         }
         self.now_ms = now_ms;
 
+        // No layer reads RTCP, so SRTCP is dropped here too; a caller that reads it unprotects it with
+        // `SrtpFilterReceiver::unprotect_rtcp`.
         if rtp::is_rtcp(datagram) {
             trace!("Dropping RTCP packet");
             return Ok(());

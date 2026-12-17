@@ -218,11 +218,6 @@ impl SrtpFilterSender {
         Ok(self)
     }
 
-    /// The index the next packet is sent with.
-    pub fn next_index(&self) -> u64 {
-        self.next_index
-    }
-
     /// Protects one RTP datagram: the original sequence number is appended after the payload, the header carries the
     /// low 16 bits of the send counter, everything from byte 12 is encrypted, and the tag follows.
     ///
@@ -368,6 +363,9 @@ impl SrtpFilterReceiver {
     /// section 3.4); in GCM the packet and its AEAD tag are followed by the `E` flag and index ([RFC 7714] section 9).
     /// The replay window is kept per sender SSRC, where the client keeps one for all of them.
     ///
+    /// [`NanoConnection`](crate::NanoConnection) drops RTCP, protected or not, since none of its layers reads RTCP, so a
+    /// layer that reads RTCP from a protected connection calls this itself.
+    ///
     /// # Errors
     ///
     /// Fails on a datagram that is not RTCP, is too short, does not authenticate or is a replay, and on a new sender
@@ -385,8 +383,8 @@ impl SrtpFilterReceiver {
 
     /// Estimates the index of a packet from its sequence number and the highest index ([RFC 3711] appendix A).
     ///
-    /// The roll-over counter stays within 0 and `u32::MAX`: at 0, a sequence number more than half the space ahead is
-    /// ahead, not behind.
+    /// INVARIANT: the returned roll-over counter is at most `u32::MAX`.
+    /// At 0, a sequence number more than half the space ahead is ahead, not behind.
     ///
     /// [RFC 3711]: https://www.rfc-editor.org/rfc/rfc3711#appendix-A
     fn estimate_index(&self, seq: u16) -> u64 {
