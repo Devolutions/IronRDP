@@ -2,8 +2,7 @@ use ironrdp_core::{
     Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size,
     ensure_size, invalid_field_err, read_padding, write_padding,
 };
-
-use crate::utils;
+use ironrdp_str::unframed::UnframedString;
 
 const DOMAIN_NAME_SIZE_FIELD_SIZE: usize = 4;
 const DOMAIN_NAME_SIZE_V1: usize = 52;
@@ -45,17 +44,12 @@ impl Encode for LogonInfoVersion1 {
             return Err(invalid_field_err!("userNameSize", "user name is too long", in: dst));
         }
 
-        let mut domain_name_buffer = utils::to_utf16_bytes(self.logon_info.domain_name.as_ref());
-        domain_name_buffer.resize(DOMAIN_NAME_SIZE_V1 - 2, 0);
-        let mut user_name_buffer = utils::to_utf16_bytes(self.logon_info.user_name.as_ref());
-        user_name_buffer.resize(USER_NAME_SIZE_V1 - 2, 0);
-
         dst.write_u32(cast_length!("domainNameSize", domain_name_size, in: dst)?);
-        dst.write_slice(domain_name_buffer.as_ref());
-        dst.write_u16(0); // UTF-16 null terminator
+        self.logon_info.domain_name.encode_into(dst)?;
+        write_padding!(dst, DOMAIN_NAME_SIZE_V1 - self.logon_info.domain_name.wire_size());
         dst.write_u32(cast_length!("userNameSize", user_name_size, in: dst)?);
-        dst.write_slice(user_name_buffer.as_ref());
-        dst.write_u16(0); // UTF-16 null terminator
+        self.logon_info.user_name.encode_into(dst)?;
+        write_padding!(dst, USER_NAME_SIZE_V1 - self.logon_info.user_name.wire_size());
         dst.write_u32(self.logon_info.session_id);
 
         Ok(())
@@ -79,15 +73,14 @@ impl<'de> Decode<'de> for LogonInfoVersion1 {
             return Err(invalid_field_err!("domainNameSize", "invalid domain name size", in: src));
         }
 
-        let domain_name =
-            utils::decode_string(src.read_slice(DOMAIN_NAME_SIZE_V1), utils::CharacterSet::Unicode, false)?;
+        let domain_name = UnframedString::decode_from_byte_len(src, DOMAIN_NAME_SIZE_V1)?;
 
         let user_name_size: usize = cast_length!("userNameSize", src.read_u32(), in: src)?;
         if user_name_size > USER_NAME_SIZE_V1 {
             return Err(invalid_field_err!("userNameSize", "invalid user name size", in: src));
         }
 
-        let user_name = utils::decode_string(src.read_slice(USER_NAME_SIZE_V1), utils::CharacterSet::Unicode, false)?;
+        let user_name = UnframedString::decode_from_byte_len(src, USER_NAME_SIZE_V1)?;
 
         let session_id = src.read_u32();
 
@@ -133,19 +126,10 @@ impl Encode for LogonInfoVersion2 {
         dst.write_u32(cast_length!("userNameSize", user_name_size, in: dst)?);
         write_padding!(dst, LOGON_INFO_V2_PADDING_SIZE);
 
-        utils::write_string_to_cursor(
-            dst,
-            self.logon_info.domain_name.as_ref(),
-            utils::CharacterSet::Unicode,
-            true,
-        )?;
-        utils::write_string_to_cursor(
-            dst,
-            self.logon_info.user_name.as_ref(),
-            utils::CharacterSet::Unicode,
-            true,
-        )?;
-
+        self.logon_info.domain_name.encode_into(dst)?;
+        dst.write_u16(0);
+        self.logon_info.user_name.encode_into(dst)?;
+        dst.write_u16(0);
         Ok(())
     }
 
@@ -187,11 +171,9 @@ impl<'de> Decode<'de> for LogonInfoVersion2 {
 
         read_padding!(src, LOGON_INFO_V2_PADDING_SIZE);
 
-        ensure_size!(in: src, size: domain_name_size);
-        let domain_name = utils::decode_string(src.read_slice(domain_name_size), utils::CharacterSet::Unicode, false)?;
+        let domain_name = UnframedString::decode_from_byte_len(src, domain_name_size)?;
 
-        ensure_size!(in: src, size: user_name_size);
-        let user_name = utils::decode_string(src.read_slice(user_name_size), utils::CharacterSet::Unicode, false)?;
+        let user_name = UnframedString::decode_from_byte_len(src, user_name_size)?;
 
         Ok(Self {
             logon_info: LogonInfo {
@@ -207,16 +189,13 @@ impl<'de> Decode<'de> for LogonInfoVersion2 {
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct LogonInfo {
     pub session_id: u32,
-    pub user_name: String,
-    pub domain_name: String,
+    pub user_name: UnframedString,
+    pub domain_name: UnframedString,
 }
 
 impl LogonInfo {
     /// Returns `cbDomain` and `cbUserName`, which count UTF-16 bytes and the null terminator.
     fn encoded_name_sizes(&self) -> (usize, usize) {
-        (
-            utils::encoded_str_len(&self.domain_name, utils::CharacterSet::Unicode, true),
-            utils::encoded_str_len(&self.user_name, utils::CharacterSet::Unicode, true),
-        )
+        (self.domain_name.wire_size() + 2, self.user_name.wire_size() + 2)
     }
 }

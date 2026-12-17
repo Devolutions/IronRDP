@@ -12,8 +12,8 @@ const VERSION_2_FIXED_SIZE: usize = VERSION_2_USER_NAME_SIZE_OFFSET + 4 /* cbUse
 fn logon_info(domain_name: &str, user_name: &str) -> LogonInfo {
     LogonInfo {
         session_id: 2,
-        user_name: user_name.to_owned(),
-        domain_name: domain_name.to_owned(),
+        user_name: user_name.into(),
+        domain_name: domain_name.into(),
     }
 }
 
@@ -25,8 +25,8 @@ fn read_u32(bytes: &[u8], offset: usize) -> u32 {
 fn any_logon_info() -> impl Strategy<Value = LogonInfo> {
     (any::<u32>(), "\\PC{0,127}", "\\PC{0,12}").prop_map(|(session_id, user_name, domain_name)| LogonInfo {
         session_id,
-        user_name,
-        domain_name,
+        user_name: user_name.into(),
+        domain_name: domain_name.into(),
     })
 }
 
@@ -133,4 +133,19 @@ proptest! {
 
         prop_assert_eq!(decode::<LogonInfoVersion2>(&encode_vec(&pdu).unwrap()).unwrap(), pdu);
     }
+}
+
+// oracle: property round-trip
+#[test]
+fn logon_names_preserve_unpaired_surrogates() {
+    let info = logon_info("D", "U");
+    let mut v1 = encode_vec(&LogonInfoVersion1 {
+        logon_info: info.clone(),
+    })
+    .unwrap();
+    let mut v2 = encode_vec(&LogonInfoVersion2 { logon_info: info }).unwrap();
+    v1[4..6].copy_from_slice(&0xd800_u16.to_le_bytes());
+    v2[VERSION_2_FIXED_SIZE..VERSION_2_FIXED_SIZE + 2].copy_from_slice(&0xd800_u16.to_le_bytes());
+    assert_eq!(encode_vec(&decode::<LogonInfoVersion1>(&v1).unwrap()).unwrap(), v1);
+    assert_eq!(encode_vec(&decode::<LogonInfoVersion2>(&v2).unwrap()).unwrap(), v2);
 }
