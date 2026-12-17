@@ -679,7 +679,8 @@ async function runAgent({
     if (allowTools) {
       request.tools = TOOLS;
       request.tool_choice = "auto";
-      request.parallel_tool_calls = false;
+      // Strict routing excludes endpoints that do not advertise this optional preference.
+      if (controls.provider === undefined) request.parallel_tool_calls = false;
     } else if (schema.type === "object") {
       // Enable strict output only for models that support the configured schema.
       request.response_format = config.output_format === "json_schema"

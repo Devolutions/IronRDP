@@ -25,7 +25,7 @@ function attempts(directory, prefix = "") {
   return entries.sort((a, b) => a.started - b.started || a.invocation - b.invocation);
 }
 
-async function stage({ directory, pause = wait, ...input }, invoke) {
+async function stage({ directory, pause = wait, allowed = () => true, ...input }, invoke) {
   const id = digest([input.phase, input.caseId, input.profileId, input.stage]);
   const history = attempts(directory, id + ".");
   let last = history.at(-1);
@@ -37,9 +37,13 @@ async function stage({ directory, pause = wait, ...input }, invoke) {
     return { ...last, value };
   }
   for (let invocation = history.length + 1; invocation <= 3; invocation++) {
+    const beforeWait = Date.now();
     if (last) await pause(Math.max(0, last.started + last.durationMs + last.waitMs - Date.now()));
+    if (!allowed()) return { ok: false, outcome: "blocked" };
     const stem = path.join(directory, id + "." + invocation);
-    const start = { ...input, id, hash: digest(input), invocation, started: Date.now() };
+    const started = Date.now();
+    const start = { ...input, id, hash: digest(input), invocation, started,
+      actualWaitMs: last ? started - beforeWait : 0 };
     save(stem + ".start.json", start);
     const { ok, value, retryable, diagnostics } = await invoke();
     const transient = retryable === "true" || (retryable === undefined && diagnostics?.retryable === true);

@@ -192,3 +192,12 @@ test("the historical evidence path keeps original lines and removes nested instr
   const patch = fs.readFileSync(path.join(directory, "pr-evidence/pull-request.diff"), "utf8");
   assert.match(patch, /\+second\n/);
 });
+
+test("a later route outage blocks fresh calls without hiding a validated stage on resume", async (t) => {
+  const input = experiment(t);
+  await stage(input, () => ({ ok: true, value: { risk: "high" } }));
+  const offline = { ...input, allowed: () => false };
+  const unexpected = () => assert.fail("paid call after route failure");
+  assert.equal((await stage(offline, unexpected)).value.risk, "high");
+  assert.equal((await stage({ ...offline, caseId: "pr-2" }, unexpected)).outcome, "blocked");
+});

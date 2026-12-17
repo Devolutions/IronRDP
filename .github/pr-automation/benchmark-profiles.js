@@ -8,7 +8,7 @@ const ROLES = Object.freeze([
   "dependency", "code-compressor", "rust-style", "general-reviewer",
 ]);
 const EFFORTS = new Set(["low", "high", "max"]);
-const EXCLUDED_MODELS = ["z-ai/glm-5.4", "deepseek/deepseek-v4-pro-0813"];
+const EXCLUDED_MODELS = ["deepseek/deepseek-v4.1-flash-1214", "meta/muse-ember-1.1", "z-ai/glm-5.4", "deepseek/deepseek-v4-pro-0813"];
 const CEILING = Object.freeze({ prompt: 1.2, completion: 4, request: 0 });
 const PROFILE_IDS = new Set(["R0", "R1", "R2", "R3", "R4"]);
 const MODEL_ID = /^[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9.-]*$/;
@@ -94,7 +94,7 @@ function readProfileData(filename) {
 }
 
 function loadProfiles() {
-  return validateProfiles(readProfileData("rosters-v1.json"));
+  return validateProfiles(readProfileData("rosters-v2.json"));
 }
 
 function catalogRate(value) {

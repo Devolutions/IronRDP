@@ -105,7 +105,8 @@ function prepareCase(item, workspace, references) {
   save(path.join(evidence, "validation-context.json"), validation);
   prepareTrusted(workspace);
   linkReferences(references, path.join(workspace, "review-sources/windows-protocols"));
-  return { deterministic, head: treeHash(repository), evidence: treeHash(evidence) };
+  return { deterministic, context: sha256(fs.readFileSync(path.join(workspace, "pr-automation-context.json"))),
+    head: treeHash(repository), evidence: treeHash(evidence) };
 }
 
 module.exports = { treeHash, prepareCase, protocolSources };

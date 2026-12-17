@@ -38,8 +38,13 @@ async function probe(context, pair, priceCap) {
       const completions = this.chat.completions;
       const create = completions.create.bind(completions);
       completions.create = (request, opts) => {
+        const names = new Map();
         for (const message of request.messages) {
-          for (const call of message.tool_calls || []) seen.add(call.function.name);
+          for (const call of message.tool_calls || []) names.set(call.id, call.function.name);
+          if (message.role !== "tool") continue;
+          const name = names.get(message.tool_call_id);
+          if (name && JSON.parse(message.content).ok === true &&
+              message.content.includes(name === "list_files" ? "item.txt" : token)) seen.add(name);
         }
         return create(request, opts);
       };

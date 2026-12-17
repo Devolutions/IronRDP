@@ -21,7 +21,7 @@ function identity() {
   ])].sort();
   return { ...plan.manifest, plan: digest(plan), corpus: corpus.sha256,
     inputs: Object.fromEntries(runtime.map((name) => [name, sha256(fs.readFileSync(path.join(source, name)))])),
-    quotas: QUOTAS, node: process.version, concurrency: 4, recovery: {
+    quotas: QUOTAS, node: process.version, concurrency: 8, recovery: {
       maxInvocations: 3, initialWaitMs: 15000, factor: 2, jitter: 0.25, maxTotalWaitMs: 600000,
     } };
 }
@@ -42,7 +42,17 @@ function freeze(directory, references) {
     seed: randomBytes(32).toString("hex"), created: new Date().toISOString(), cases: {} };
   for (const item of loadCorpus().cases) {
     const workspace = path.join(directory, item.id);
-    manifest.cases[item.id] = prepareCase(item, workspace, references);
+    const cache = path.join(directory, item.id + ".prepared.json");
+    const key = digest([item, manifest.protocolHash, fixed.inputs, fixed.corpus]);
+    if (fs.existsSync(cache)) {
+      const prior = read(cache);
+      if (prior.key !== key || digest(prior.result) !== prior.hash) throw Error("Incompatible prepared case");
+      manifest.cases[item.id] = prior.result;
+    } else {
+      const result = prepareCase(item, workspace, references);
+      save(cache, { key, result, hash: digest(result) });
+      manifest.cases[item.id] = result;
+    }
     console.log("verified", item.id, item.size.label);
   }
   save(file, manifest);
@@ -60,7 +70,7 @@ function verify(directory) {
     if (treeHash(path.join(workspace, "pr-head")) !== facts.head ||
         treeHash(path.join(workspace, "pr-evidence")) !== facts.evidence ||
         treeHash(path.join(workspace, "review-sources/windows-protocols")) !== manifest.protocolHash ||
-        read(path.join(workspace, "pr-automation-context.json")).head_sha !== item.head) {
+        sha256(fs.readFileSync(path.join(workspace, "pr-automation-context.json"))) !== facts.context) {
       throw Error("Altered evidence for " + item.id);
     }
     for (const file of trustedFiles()) {
@@ -116,28 +126,28 @@ async function execute(directory, apiKey) {
         }
         const started = Date.now();
         const ids = { caseId: item.id, profileId: profile.id };
-        let blocked = false;
+        const blockedStages = [];
         async function run(name, inputs, upstream) {
           const pair = profile.roles[name];
           const config = { ...read(path.join(__dirname, "agents", name + ".json")), ...pair,
             provider: { max_price: fixed.priceCap, require_parameters: true } };
-          if (unavailable.has("*") || unavailable.has(pair.model)) {
-            blocked = true;
-            return { ok: false };
-          }
           const attempt = await stage({ directory, ...ids, stage: name, phase: "primary", ...pair,
+            allowed: () => !unavailable.has("*") && !unavailable.has(pair.model),
             hash: digest([fingerprint, item.id, profile.id, config, upstream]) },
           () => invoke({ workspace, apiKey }, config, {
             ...inputs, ...(inputs.validator && {
               "structured-output-file": ".openai-agent-output/" + randomBytes(16).toString("hex") + ".json",
             }),
           }));
+          if (attempt.outcome === "blocked") blockedStages.push(name);
           block(attempt, unavailable);
           return attempt;
         }
         const evaluation = await evaluate({ item, workspace, protocolSha, deterministic, run });
         const row = { ...ids, ...evaluation, deterministicReviewers: deterministic.reviewers,
-          ...(blocked && { status: "blocked", reason: "shared provider failure" }),
+          blockedStages,
+          ...(blockedStages.length && !evaluation.final
+            ? { status: "blocked", reason: "shared provider failure" } : {}),
           durationMs: Date.now() - started };
         save(file, { fingerprint, row, hash: digest(row) });
         console.log(item.id, profile.id, row.status, row.durationMs);
@@ -150,8 +160,11 @@ async function execute(directory, apiKey) {
 
 function report(directory) {
   const { buildBenchmarkReport, buildBlindPacket, renderBenchmarkReport } = require("./benchmark-report");
-  const { cases, selection, directory: data } = loadCorpus();
+  const { cases, selection, directory: data, sha256: corpus } = loadCorpus();
   const manifest = read(path.join(directory, "experiment.json"));
+  if (digest(manifest) !== read(path.join(directory, "experiment.sha256")) || corpus !== manifest.fixed.corpus) {
+    throw Error("Report inputs do not match this experiment");
+  }
   const evaluations = [];
   for (const item of cases) {
     for (const profile of manifest.fixed.profiles) {

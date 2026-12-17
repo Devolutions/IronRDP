@@ -1,10 +1,16 @@
 # Review benchmark configurations
 
-`rosters-v1.json` fixes five complete assignments across the ten production review roles.
+`rosters-v2.json` fixes five complete assignments across the ten production review roles.
 R0 records the [#2818 roster](https://github.com/Devolutions/IronRDP/pull/2818) with explicit high effort on every role.
-Its skeptical reviewer requests `deepseek/deepseek-v4.1-flash`, whose public catalog snapshot differs from the challengers' `deepseek/deepseek-v4.1-flash-1214`.
-R1 through R4 test their declared model and effort combinations.
-The paired results compare complete configurations with R0 on the frozen IronRDP cases.
+The initial grid in `rosters-v1.json` remains a record of the proposed comparison.
+The account catalog omitted DeepSeek V4.1 Flash 1214 and Muse Ember 1.1, and both returned HTTP 404 during preflight.
+The new grid uses the same `deepseek/deepseek-v4.1-flash` as R0 in place of 1214 and GLM 5.3 in place of Ember.
+R1 allocates low effort to classification and Rust style while requesting max for protocol and final verification.
+R2 uses DeepSeek throughout.
+R3 uses GLM 5.3 upstream with the same DeepSeek verifier and requested efforts as R2.
+R4 pairs GLM 5.3 discovery with DeepSeek verification at high effort.
+Price and quality differences apply to whole configurations.
+No dated DeepSeek or Ember score transfers to a replacement model.
 
 ## Candidate evidence
 
@@ -14,10 +20,11 @@ The broader coding scores inform which families to try across roles and the dire
 No exact published scores validate IronRDP classifier decisions, RDP specification interpretation, applicable intent boundaries, dependency necessity, or Rust test oracles.
 
 The classifier and Rust style assignments test whether lowering effort preserves rule adherence.
-Protocol assignments test DeepSeek and Ember source reasoning at the declared efforts, with semantic specification checks in local adjudication.
+Protocol assignments test DeepSeek and GLM source reasoning at the declared efforts, with semantic specification checks in local adjudication.
 Skeptical discovery and final verification use the CodeReviewBench comparisons as whole-review evidence, with false acceptance and false rejection judged locally.
 Intent drift, intent review, test review, dependency review, and behavior-preserving simplification use coding and comprehension proxies where direct evidence is unavailable.
-DeepSeek precision on CodeReviewBench motivates evaluating it as the challenger verifier family. R0 retains its GLM verifier and the whole-roster comparison cannot isolate the verifier model.
+The dated DeepSeek precision result motivates testing a related model as verifier.
+R0 retains its GLM verifier and the whole-roster comparison cannot isolate the verifier model.
 
 Luna remains outside the executable grid. Its high-effort Chat Completions tool compatibility needs account-specific verification. [OpenAI model documentation](https://developers.openai.com/api/docs/models/gpt-6-luna)
 

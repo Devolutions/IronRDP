@@ -35,6 +35,64 @@ A retry could duplicate a review or leave the count incorrect.
 Check the resulting classification or review on the current commit.
 A fresh run still respects the [review policy](#classification-and-review-policy) and [fork limits](#size-and-fork-limits).
 
+## Comparing review models locally
+
+[Benchmark profiles](pr-automation/benchmarks/profiles/README.md) describe the five complete configurations and the limits of their public evidence.
+R0 uses the ten model assignments from [#2818](https://github.com/Devolutions/IronRDP/pull/2818) at high effort.
+The comparison holds prompts, tools, routing, stage budgets and validation constant.
+The local runner reads the [versioned corpus](pr-automation/benchmarks/corpus-v1/README.md) and never publishes results on GitHub.
+
+Use a full checkout, Git, Bash, Node 24 and npm 11.17 or newer.
+Keep experiment files in a private directory outside the checkout on the same volume as the staged protocol files.
+They include source snapshots, model findings, generation identifiers and accounting records.
+Use a trusted checkout of `awakecoding/openspecs` at the exact commit supplied to `sources`.
+Run the following from the repository root with `trial`, `openspecs` and `sha` set in the shell.
+
+```sh
+npm ci --prefix .github/actions/openai-agent
+runner=.github/pr-automation/benchmark-review.js
+node "$runner" sources "$trial" "$openspecs" "$sha"
+node "$runner" freeze "$trial" "$trial/review-sources/windows-protocols"
+node "$runner" verify "$trial"
+```
+
+The frozen manifest binds the historical revisions, evidence, model settings, trusted runtime files, reference corpus and randomized schedule.
+Historical analysis uses recorded compatibility assessments for the public facade.
+It omits lifecycle and publication gates, historical comments and overlap candidates.
+Overlap accuracy is unscored.
+Each profile receives the same original diff and sanitized head.
+A PR's configurations run serially in seeded order, with up to eight PRs in flight and production specialist selection within each.
+
+Only `preflight`, `run` and `resume` need `OPENROUTER_API_KEY` from a private secret source.
+Each can incur charges.
+Keep the same account policy throughout the comparison.
+An ordinary endpoint price above $1.20 per million input tokens, $4 per million output tokens or $0 in flat request fees disqualifies the route.
+These limits do not cap total spending.
+A successful account preflight exercises tools, continuation, JSON and repair for each distinct model and effort.
+It cannot establish the provider's internal reasoning budget.
+
+```sh
+node "$runner" preflight "$trial"
+node "$runner" run "$trial"
+node "$runner" report "$trial"
+```
+
+Use `node "$runner" resume "$trial"` after interruption.
+If a lock remains, verify that the recorded process stopped before removing the `running` file.
+The runner records a start before each invocation and preserves incomplete attempts as potentially billed.
+Only explicit retryable failures allow a fresh invocation, up to three total per stage.
+Completed outputs stay bound to their original case, profile and upstream inputs.
+A shared terminal route failure blocks further calls to that model.
+Keep previous attempt ledgers when revising an experiment.
+Use a separate directory for changed inputs and record earlier preflight spending in `prior-preflight.json` as an array of invocation records.
+
+Give independent evaluators `blind.json` and the frozen source evidence.
+Record judgments in `adjudication.json` using the [judgment format](pr-automation/benchmarks/profiles/README.md#adjudication-and-accounting).
+Validate new defects against the original change, version the issue inventory as `inventory.json` and rerun `report` to score all five configurations together.
+Review `report.md` alongside the local accounting details in `report.json`.
+The bug-enriched sample supports paired comparisons on these cases.
+It cannot establish typical defect prevalence, false alarms on clean PRs or effectiveness for reviewers that never ran.
+
 ## Review pipeline
 
 Classification and review use [OpenRouter's OpenAI-compatible endpoint](https://openrouter.ai/api/v1).
@@ -190,7 +248,10 @@ The action owns retry HTTP attempts for that logical call through the SDK's publ
 Pre-header failures, status failures, interrupted streams, and structurally malformed streams share one retry budget and discard partial response state before resending the unchanged history.
 Known transient statuses retry, while known terminal statuses stop despite provider retry hints.
 Every request streams under a per-attempt raw-body and idle-progress budget plus one monotonic stage deadline that also covers backoff, tools, validation, and repair.
-The checked-in profiles request high reasoning effort and leave the provider token cap unset.
+Production configurations explicitly request high reasoning effort and leave the provider token cap unset.
+All ten use strict parameter routing with the [benchmark price ceilings](#comparing-review-models-locally).
+Capped requests omit the optional parallel tool call preference because strict routing can exclude otherwise eligible endpoints.
+The runtime validates the entire batch against its remaining tool budget and executes each call sequentially.
 The runtime assembles reasoning, content, usage, finish reason, and indexed tool-call fragments, and no tool executes until the complete batch passes preflight.
 Strict provider JSON Schema mode is opt-in only for a configured supported endpoint; local validation always remains enforced.
 It reports safe activity, deterministic logical-call and HTTP-attempt indices, request and tool-result byte counts, retry and repair counts, finish reason, available token usage with completeness state, bounded provider error codes, and machine-readable terminal or transient failure categories through one diagnostics output.
