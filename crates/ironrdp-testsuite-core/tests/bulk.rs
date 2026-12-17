@@ -1,6 +1,6 @@
 //! RDP 8 framing and profile limits around the shared graphics and bulk payload decoder.
 
-use ironrdp_bulk::rdp8::{Rdp8Decompressor, Rdp8Error};
+use ironrdp_bulk::rdp8::{RDP8_LITE_HISTORY_SIZE, Rdp8Decompressor, Rdp8Error, Rdp8PayloadError};
 use ironrdp_graphics::zgfx::{CompressionMode, Compressor, Decompressor, ZgfxError, compress_and_wrap_egfx};
 
 macro_rules! zgfx_asset {
@@ -84,14 +84,90 @@ fn match_prefix_requires_a_terminator_inside_the_segment() {
     }
 }
 
-// oracle: mutant accepting a reserved 15-one length prefix through graphics framing.
+fn pack_payload(bits: &str) -> Vec<u8> {
+    let mut data = vec![0; bits.len().div_ceil(8)];
+    for (index, bit) in bits.bytes().enumerate() {
+        data[index / 8] |= (bit - b'0') << (7 - index % 8);
+    }
+    data.push(u8::try_from(data.len() * 8 - bits.len()).unwrap());
+    data
+}
+
+// oracle: reference the literal and match code ranges in the RDP 8 token table.
 #[test]
-fn graphics_rejects_reserved_match_lengths() {
-    let input = [0xe0, 0x24, 0x88, 0x7f, 0xff, 0x80, 6];
-    assert!(matches!(
-        Decompressor::new().decompress(&input, &mut Vec::new()),
-        Err(ZgfxError::LengthTokenSizeTooLarge(15))
-    ));
+fn every_nine_bit_lookahead_selects_the_expected_token_class() {
+    for word in 0u16..512 {
+        let mut decoder = Rdp8Decompressor::new_lite();
+        let data = pack_payload(&format!("{word:09b}"));
+        let mut output = Vec::new();
+        let result = decoder.decompress_payload(&data, true, &mut output);
+        match word {
+            0..=255 => {
+                assert_eq!(result, Ok(1));
+                assert_eq!(output, [u8::try_from(word).unwrap()]);
+            }
+            256..=271 | 383 => assert_eq!(result, Err(Rdp8PayloadError::Bitstream(Rdp8Error::TokenNotFound))),
+            272..=382 => assert!(matches!(
+                result,
+                Err(Rdp8PayloadError::Bitstream(Rdp8Error::IncompleteBitStream { .. }))
+            )),
+            _ => assert_eq!(output.len(), 1, "literal prefix {word:09b}"),
+        }
+    }
+}
+
+// oracle: mutant truncating reserved unary lengths to a single bit-reader window.
+#[test]
+fn graphics_reports_reserved_match_lengths_at_every_alignment() {
+    for offset in 0..8 {
+        // Each inline literal shifts the following distance-one token by one bit.
+        let literals = "000000000".repeat(offset);
+        for ones in [15, 16, 19, 70] {
+            let mut decoder = Decompressor::new();
+            let mut input = vec![0xe0, 0x24];
+            input.extend(pack_payload(&format!("{literals}1000100001{}0", "1".repeat(ones))));
+            assert!(matches!(
+                decoder.decompress(&input, &mut Vec::new()),
+                Err(ZgfxError::LengthTokenSizeTooLarge(count)) if count == ones
+            ));
+        }
+    }
+}
+
+// oracle: reference a linear history growing one byte at a time across the Lite ring boundary.
+#[test]
+fn overlapping_matches_wrap_at_every_alignment() {
+    let seed: Vec<_> = (0..=250u8).cycle().take(RDP8_LITE_HISTORY_SIZE).collect();
+    for offset in 0..8 {
+        let literals = "010101010".repeat(offset);
+        for distance in (1..=31).chain([RDP8_LITE_HISTORY_SIZE]) {
+            let code = if distance == RDP8_LITE_HISTORY_SIZE {
+                // The 14-bit distance range starts at 5792.
+                format!("101100{:014b}", distance - 5792)
+            } else {
+                format!("10001{distance:05b}")
+            };
+            for (length, suffix) in [
+                (3, "0"),
+                (7, "1011"),
+                (16, "11100000"),
+                (31, "11101111"),
+                (4096, "111111111110000000000000"),
+            ] {
+                let mut decoder = Rdp8Decompressor::new_lite();
+                let mut output = Vec::new();
+                decoder.decompress_payload(&seed, false, &mut output).unwrap();
+                let mut expected = seed.clone();
+                expected.extend(core::iter::repeat_n(0xaa, offset));
+                for _ in 0..length {
+                    expected.push(expected[expected.len() - distance]);
+                }
+                let data = pack_payload(&format!("{literals}{code}{suffix}"));
+                decoder.decompress_payload(&data, true, &mut output).unwrap();
+                assert_eq!(output, expected);
+            }
+        }
+    }
 }
 
 // oracle: mutant recording rejected raw bytes in the history or counting the header against the limit.
