@@ -1192,10 +1192,6 @@ impl Rdpdr {
     ///
     /// [MS-RDPEPC 3.2.5.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/
     fn handle_printer_cache_data(&mut self, pdu: PrinterCacheData) {
-        fn cache_name(name: &ironrdp_str::unframed::UnframedString) -> Option<std::borrow::Cow<'_, str>> {
-            name.to_native().ok().filter(|name| !name.contains('\0'))
-        }
-
         let Some(store) = self.printer_cache_store.clone() else {
             debug!("Ignoring printer cache data without a cache store");
             return;
@@ -1307,9 +1303,13 @@ impl Rdpdr {
                 })
             }
         };
-        match result {
+        return match result {
             Ok(()) => debug!(printer = %server_name, "Updated printer cache data"),
             Err(error) => warn!(%error, printer = %server_name, "Failed to update printer cache data"),
+        };
+
+        fn cache_name(name: &ironrdp_str::unframed::UnframedString) -> Option<std::borrow::Cow<'_, str>> {
+            name.to_native().ok().filter(|name| !name.contains('\0'))
         }
     }
 

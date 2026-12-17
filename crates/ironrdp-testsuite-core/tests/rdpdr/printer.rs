@@ -170,6 +170,7 @@ fn legacy_printer_helpers_get_distinct_ports_and_one_capability() {
     assert_eq!(dos_names, ["PRN1", "PRN2"]);
 }
 
+// oracle: property round-trip
 #[test]
 fn printer_cache_data_pdus_round_trip() {
     let pdus = [
@@ -218,6 +219,7 @@ fn printer_cache_data_pdus_round_trip() {
     assert_eq!(decode::<PrinterUsingXps>(&encode_vec(&xps).unwrap()).unwrap(), xps);
 }
 
+// oracle: mutant accepting a truncated name or an unknown event ID
 #[test]
 fn printer_cache_data_rejects_truncated_and_unknown_events() {
     let mut truncated = encode_vec(&PrinterCacheData::Delete(DeletePrinterCacheData {
@@ -235,6 +237,7 @@ fn printer_cache_data_rejects_truncated_and_unknown_events() {
     assert!(decode::<PrinterCacheData>(&unknown).is_err());
 }
 
+// oracle: mutant losing the latest configuration when reconnecting
 #[test]
 fn printer_cache_data_persists_and_replays_as_cached_fields() {
     let store = Arc::new(InMemoryRdpdrPrinterCacheStore::new());
@@ -332,6 +335,7 @@ fn printer_cache_data_persists_and_replays_as_cached_fields() {
     assert!(mismatched[0].cached_fields.is_empty());
 }
 
+// oracle: mutant announcing the original queue after a rename
 #[test]
 fn renamed_printer_is_announced_with_the_new_name_on_the_next_connection() {
     let store = Arc::new(InMemoryRdpdrPrinterCacheStore::new());
@@ -398,6 +402,7 @@ fn renamed_printer_is_announced_with_the_new_name_on_the_next_connection() {
     assert_eq!(store.load("Office").unwrap(), None);
 }
 
+// oracle: mutant replacing the announced name with an empty string
 #[test]
 fn rename_to_an_empty_name_is_ignored() {
     let store = Arc::new(InMemoryRdpdrPrinterCacheStore::new());
@@ -418,6 +423,7 @@ fn rename_to_an_empty_name_is_ignored() {
     assert_eq!(next[0].printer_name, "Office");
 }
 
+// oracle: spec MS-RDPEFS §3.1.5.2 via MS-RDPEPC §2.1
 #[test]
 fn malformed_printer_messages_fail_the_channel() {
     let mut rdpdr = Rdpdr::new(Box::new(NoopRdpdrBackend), "IronRDP".to_owned())
@@ -485,6 +491,7 @@ fn printer_announce_clears_the_ascii_flag() {
     assert_eq!(read_u32(device.device_data()), 0);
 }
 
+// oracle: mutant failing a valid cache event when no store is configured
 #[test]
 fn printer_cache_data_without_a_store_is_ignored() {
     let mut rdpdr = Rdpdr::new(Box::new(NoopRdpdrBackend), "IronRDP".to_owned())
@@ -618,6 +625,7 @@ fn printers_join_parallel_ports_after_logon_while_serial_ports_go_first() {
     assert_eq!(&encoded[parallel + 8..parallel + 16], b"LPT1\0\0\0\0");
 }
 
+// oracle: mutant matching a manual queue only by printer name
 #[test]
 fn add_cache_data_for_a_manual_queue_matches_the_redirected_port() {
     let store = Arc::new(InMemoryRdpdrPrinterCacheStore::new());
@@ -667,6 +675,7 @@ fn add_cache_data_for_a_manual_queue_matches_the_redirected_port() {
     assert_eq!(next[0].cached_fields, [2]);
 }
 
+// oracle: mutant replaying configuration for a different driver
 #[test]
 fn update_drops_a_cached_driver_the_session_does_not_announce() {
     let store = Arc::new(InMemoryRdpdrPrinterCacheStore::new());
@@ -707,6 +716,7 @@ fn update_drops_a_cached_driver_the_session_does_not_announce() {
     );
 }
 
+// oracle: mutant writing a terminator for an absent PnP name
 #[test]
 fn add_cache_data_omits_an_empty_pnp_name() {
     let add = PrinterCacheData::Add(AddPrinterCacheData {
@@ -726,17 +736,36 @@ fn add_cache_data_omits_an_empty_pnp_name() {
 // oracle: property round-trip
 proptest::proptest! {
     #[test]
-    fn printer_cache_preserves_wire_names(mut units in proptest::collection::vec(proptest::num::u16::ANY, 0..64), last in 1..=u16::MAX) {
-        units.push(last);
-        let mut wire = encode_vec(&PrinterCacheData::Delete(DeletePrinterCacheData {
-            printer_name: "P".repeat(units.len()).into(),
-        })).unwrap();
-        // Shared header, event ID, and byte count precede the UTF-16 name.
-        for (pair, unit) in wire[12..].chunks_exact_mut(2).zip(units) {
-            pair.copy_from_slice(&unit.to_le_bytes());
+    fn printer_cache_preserves_wire_names(
+        pnp in proptest::collection::vec(proptest::num::u16::ANY, 0..64),
+        driver in proptest::collection::vec(proptest::num::u16::ANY, 0..64),
+        queue in proptest::collection::vec(proptest::num::u16::ANY, 0..64),
+    ) {
+        use ironrdp_str::unframed::UnframedString;
+        let [pnp, driver, queue] = [pnp, driver, queue].map(UnframedString::from_wire_units);
+        for event in [
+            PrinterCacheData::Add(AddPrinterCacheData {
+                port_dos_name: "PRN1".to_owned(),
+                pnp_name: pnp,
+                driver_name: driver.clone(),
+                printer_name: queue.clone(),
+                config_data: vec![1],
+            }),
+            PrinterCacheData::Update(UpdatePrinterCacheData {
+                printer_name: queue.clone(),
+                config_data: vec![2],
+            }),
+            PrinterCacheData::Delete(DeletePrinterCacheData { printer_name: queue.clone() }),
+            PrinterCacheData::Rename(RenamePrinterCacheData {
+                old_printer_name: queue,
+                new_printer_name: driver,
+            }),
+        ] {
+            let wire = encode_vec(&event).unwrap();
+            let decoded = decode::<PrinterCacheData>(&wire).unwrap();
+            proptest::prop_assert_eq!(&decoded, &event);
+            proptest::prop_assert_eq!(encode_vec(&decoded).unwrap(), wire);
         }
-        let decoded = decode::<PrinterCacheData>(&wire).unwrap();
-        proptest::prop_assert_eq!(encode_vec(&decoded).unwrap(), wire);
     }
 }
 
@@ -760,30 +789,29 @@ fn invalid_printer_name_cannot_delete_the_replacement_character_queue() {
 
 // oracle: mutant. Matching by port or old queue must not admit a NUL-delimited identity.
 #[rstest::rstest]
-#[case::queue("Office\0other", "Driver", false)]
-#[case::driver("Office", "Driver\0other", false)]
-#[case::rename("Office\0other", "Driver", true)]
-fn embedded_null_cannot_change_a_cached_printer(#[case] name: &str, #[case] driver: &str, #[case] rename: bool) {
+#[case::queue(add_printer_event("Office\0other", "Driver"))]
+#[case::driver(add_printer_event("Office", "Driver\0other"))]
+#[case::rename(PrinterCacheData::Rename(RenamePrinterCacheData {
+    old_printer_name: "Office".into(),
+    new_printer_name: "Office\0other".into(),
+}))]
+fn embedded_null_cannot_change_a_cached_printer(#[case] event: PrinterCacheData) {
     let store = Arc::new(InMemoryRdpdrPrinterCacheStore::new());
     let mut rdpdr = Rdpdr::new(Box::new(NoopRdpdrBackend), "IronRDP".to_owned())
         .with_printer_cache_store(Arc::<InMemoryRdpdrPrinterCacheStore>::clone(&store))
         .with_redirected_printer(RdpdrPrinter::new(42, "Office".to_owned(), "Local Driver".to_owned()));
     announce_after_logon(&mut rdpdr);
     rdpdr.process(&device_reply(42, NtStatus::SUCCESS)).unwrap();
-    let event = if rename {
-        PrinterCacheData::Rename(RenamePrinterCacheData {
-            old_printer_name: "Office".into(),
-            new_printer_name: name.into(),
-        })
-    } else {
-        PrinterCacheData::Add(AddPrinterCacheData {
-            port_dos_name: "PRN1".to_owned(),
-            pnp_name: "".into(),
-            driver_name: driver.into(),
-            printer_name: name.into(),
-            config_data: vec![1],
-        })
-    };
     rdpdr.process(&encode_vec(&event).unwrap()).unwrap();
     assert!(store.load("Office").unwrap().is_none());
+}
+
+fn add_printer_event(name: &str, driver: &str) -> PrinterCacheData {
+    PrinterCacheData::Add(AddPrinterCacheData {
+        port_dos_name: "PRN1".to_owned(),
+        pnp_name: "".into(),
+        driver_name: driver.into(),
+        printer_name: name.into(),
+        config_data: vec![1],
+    })
 }
