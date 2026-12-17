@@ -1,9 +1,10 @@
-//! The client end of NOW-BROWSER's tab class: asks the server to leave the tab strip and toolbar to this window, follows
-//! every tab's state, and sends what the user does with the chrome as tab commands.
+//! The client end of NOW-BROWSER: asks the server to leave the tab strip and toolbar to this window, follows every
+//! tab's state, sends what the user does with the chrome as tab commands, and takes the questions pages ask.
 //!
 //! The client opens the channel with its capability set. A server that grants NOW_BROWSER_CAP_TAB_CLIENT_CHROME
 //! draws only the page; one that does not, or that never opens the channel, keeps drawing its own chrome, and the
-//! window then shows the remote desktop alone.
+//! window then shows the remote desktop alone. A server that grants prompt capabilities hands this window the
+//! questions of those kinds, which it answers; the others stay in the server's bottom bar.
 
 use std::sync::{Arc, Mutex};
 
@@ -14,7 +15,8 @@ use ironrdp_pdu::PduResult;
 use ironrdp_svc::ChannelFlags;
 use now_browser_pdu::now_proto_pdu::ironrdp_core as now_core;
 use now_browser_pdu::{
-    NowBrowserCapsetMsg, NowBrowserMessage, NowBrowserTabCaps, NowBrowserTabCommandMsg, NowBrowserTabStateMsg,
+    NowBrowserCapsetMsg, NowBrowserDecision, NowBrowserMessage, NowBrowserPromptAnswer, NowBrowserPromptCaps,
+    NowBrowserPromptReqMsg, NowBrowserPromptRspMsg, NowBrowserTabCaps, NowBrowserTabCommandMsg, NowBrowserTabStateMsg,
 };
 
 /// The four-byte size and the class, type and flags in front of every NOW-BROWSER message body.
@@ -31,27 +33,53 @@ pub enum Update {
     Closed(u32),
     /// Every tab follows anew: forget them all.
     Resync,
-    /// The channel closed: the server draws the chrome again.
+    /// A page asks a question, which the window answers with [`Link::answer`].
+    Prompt(Box<NowBrowserPromptReqMsg>),
+    /// The question with this request identifier is no longer asked.
+    PromptGone(u32),
+    /// The channel closed: the server draws the chrome again, and takes back the questions it handed over.
     Gone,
 }
 
 /// Where the processor hands what the server says.
 pub type Deliver = Arc<dyn Fn(Update) + Send + Sync>;
 
-/// The tab capabilities this window asks for.
-pub const CAPS: NowBrowserTabCaps = NowBrowserTabCaps::CLIENT_CHROME.union(NowBrowserTabCaps::STATE);
+/// The tab capabilities a window that draws the chrome asks for.
+pub const CHROME_CAPS: NowBrowserTabCaps = NowBrowserTabCaps::CLIENT_CHROME.union(NowBrowserTabCaps::STATE);
 
-/// The window's handle on the channel: it sends tab commands while the channel is open.
-#[derive(Clone, Default)]
+/// The prompt capabilities a window that answers questions asks for: the kinds the server hands over.
+pub const PROMPT_CAPS: NowBrowserPromptCaps = NowBrowserPromptCaps::PERMISSION.union(NowBrowserPromptCaps::JS_DIALOG);
+
+/// The window's handle on the channel: it sends tab commands and answers while the channel is open.
+#[derive(Clone)]
 pub struct Link {
     channel: Arc<Mutex<Option<u32>>>,
+    tab_caps: NowBrowserTabCaps,
+    prompt_caps: NowBrowserPromptCaps,
+}
+
+impl Default for Link {
+    fn default() -> Self {
+        Self::new(CHROME_CAPS, PROMPT_CAPS)
+    }
 }
 
 impl Link {
+    /// A link that asks the server for these capabilities.
+    pub fn new(tab_caps: NowBrowserTabCaps, prompt_caps: NowBrowserPromptCaps) -> Self {
+        Self {
+            channel: Arc::default(),
+            tab_caps,
+            prompt_caps,
+        }
+    }
+
     /// The processor the session registers, which hands what the server says to `deliver`.
-    pub fn processor(&self, deliver: Arc<dyn Fn(Update) + Send + Sync>) -> Processor {
+    pub fn processor(&self, deliver: Deliver) -> Processor {
         Processor {
             channel: Arc::clone(&self.channel),
+            tab_caps: self.tab_caps,
+            prompt_caps: self.prompt_caps,
             deliver,
             buffer: Vec::new(),
             asked: None,
@@ -60,11 +88,29 @@ impl Link {
 
     /// Sends `command` to the server, or drops it when the channel is closed.
     pub fn send(&self, input: &RdpInputSender, command: NowBrowserTabCommandMsg) {
+        self.send_message(input, NowBrowserMessage::TabCommand(command));
+    }
+
+    /// Answers the question with request identifier `request_id`, or drops the answer when the channel is closed.
+    pub fn answer(
+        &self,
+        input: &RdpInputSender,
+        request_id: u32,
+        decision: NowBrowserDecision,
+        answer: &NowBrowserPromptAnswer,
+    ) {
+        match NowBrowserPromptRspMsg::new(request_id, decision, answer) {
+            Ok(response) => self.send_message(input, NowBrowserMessage::PromptRsp(response)),
+            Err(error) => tracing::warn!(%error, request_id, "Prompt answer could not be encoded"),
+        }
+    }
+
+    fn send_message(&self, input: &RdpInputSender, message: NowBrowserMessage) {
         let Some(channel_id) = *self.channel.lock().expect("channel lock poisoned") else {
-            tracing::debug!("Tab command dropped: the browser channel is closed");
+            tracing::debug!("Browser channel message dropped: the channel is closed");
             return;
         };
-        let result = encode(&NowBrowserMessage::TabCommand(command))
+        let result = encode(&message)
             .and_then(|message| Ok(encode_dvc_messages(channel_id, vec![message], ChannelFlags::empty())?))
             .and_then(|messages| {
                 input
@@ -72,7 +118,10 @@ impl Link {
                     .map_err(|error| anyhow::anyhow!("{error}"))
             });
         if let Err(error) = result {
-            tracing::warn!(error = format!("{error:#}"), "Tab command could not be sent");
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "Browser channel message could not be sent"
+            );
         }
     }
 }
@@ -80,7 +129,9 @@ impl Link {
 /// The dynamic channel processor for NOW-BROWSER.
 pub struct Processor {
     channel: Arc<Mutex<Option<u32>>>,
-    deliver: Arc<dyn Fn(Update) + Send + Sync>,
+    tab_caps: NowBrowserTabCaps,
+    prompt_caps: NowBrowserPromptCaps,
+    deliver: Deliver,
     /// Bytes of a message split across DVC messages.
     buffer: Vec<u8>,
     /// The capabilities sent, until the server answers them.
@@ -105,7 +156,12 @@ impl Processor {
                         false
                     }
                 };
-                tracing::info!(server = %reply.client_name, tabs = ?reply.tab_caps(), "Browser channel negotiated");
+                tracing::info!(
+                    server = %reply.client_name,
+                    tabs = ?reply.tab_caps(),
+                    prompts = ?reply.prompt_caps(),
+                    "Browser channel negotiated"
+                );
                 (self.deliver)(Update::Chrome(granted));
                 Vec::new()
             }
@@ -115,6 +171,14 @@ impl Processor {
             }
             NowBrowserMessage::TabClosed(closed) => {
                 (self.deliver)(Update::Closed(closed.tab_id));
+                Vec::new()
+            }
+            NowBrowserMessage::PromptReq(request) => {
+                (self.deliver)(Update::Prompt(Box::new(request)));
+                Vec::new()
+            }
+            NowBrowserMessage::PromptCancel(cancel) => {
+                (self.deliver)(Update::PromptGone(cancel.request_id));
                 Vec::new()
             }
             NowBrowserMessage::Resync(_) => {
@@ -150,8 +214,9 @@ impl DvcProcessor for Processor {
     fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
         *self.channel.lock().expect("channel lock poisoned") = Some(channel_id);
         self.buffer.clear();
-        let capset =
-            NowBrowserCapsetMsg::new(concat!("Devolutions Browser ", env!("CARGO_PKG_VERSION"))).with_tab_caps(CAPS);
+        let capset = NowBrowserCapsetMsg::new(concat!("Devolutions Browser ", env!("CARGO_PKG_VERSION")))
+            .with_tab_caps(self.tab_caps)
+            .with_prompt_caps(self.prompt_caps);
         self.asked = Some(capset.clone());
         tracing::debug!(channel_id, "Browser channel opened");
         encode(&NowBrowserMessage::Capset(capset))
@@ -260,8 +325,12 @@ mod tests {
     }
 
     fn server_reply(caps: NowBrowserTabCaps) -> Vec<u8> {
-        let server = NowBrowserCapsetMsg::new("ironrdp-browser").with_tab_caps(caps);
-        let client = NowBrowserCapsetMsg::new("Devolutions Browser").with_tab_caps(CAPS);
+        let server = NowBrowserCapsetMsg::new("ironrdp-browser")
+            .with_tab_caps(caps)
+            .with_prompt_caps(PROMPT_CAPS);
+        let client = NowBrowserCapsetMsg::new("Devolutions Browser")
+            .with_tab_caps(CHROME_CAPS)
+            .with_prompt_caps(PROMPT_CAPS);
         let reply = client.negotiate(&server).expect("negotiate");
         now_core::encode_vec(&NowBrowserMessage::Capset(reply)).expect("encode")
     }
@@ -277,11 +346,8 @@ mod tests {
         let NowBrowserMessage::Capset(capset) = take_message(&mut sent).expect("decode").expect("whole") else {
             panic!("expected the capabilities first");
         };
-        assert_eq!(capset.tab_caps(), CAPS);
-        assert!(
-            capset.prompt_caps().is_empty(),
-            "prompts stay in the server's bottom bar"
-        );
+        assert_eq!(capset.tab_caps(), CHROME_CAPS);
+        assert_eq!(capset.prompt_caps(), PROMPT_CAPS);
         assert_eq!(*link.channel.lock().unwrap(), Some(9));
 
         processor
@@ -297,7 +363,7 @@ mod tests {
     fn processor_with_grant() -> (Link, Processor, Arc<Mutex<Vec<Update>>>) {
         let (link, mut processor, updates) = processor();
         processor.start(9).expect("start");
-        processor.process(9, &server_reply(CAPS)).expect("reply");
+        processor.process(9, &server_reply(CHROME_CAPS)).expect("reply");
         (link, processor, updates)
     }
 
@@ -320,6 +386,52 @@ mod tests {
         assert_eq!(
             updates.lock().unwrap().as_slice(),
             [Update::Chrome(true), Update::Tab(state), Update::Resync]
+        );
+    }
+
+    // oracle: NOW-BROWSER Prompt class: the client asks only for the prompt kinds it shows, and the server's
+    // NOW_BROWSER_PROMPT_REQ_MSG and NOW_BROWSER_PROMPT_CANCEL_MSG reach the window
+    // mutant: a window that leaves prompts to the server still asking for them, or a withdrawn question kept
+    #[test]
+    fn questions_reach_the_window_that_asked_for_them() {
+        let link = Link::new(NowBrowserTabCaps::STATE, NowBrowserPromptCaps::empty());
+        let mut processor = link.processor(Arc::new(|_| {}));
+        let mut sent = bytes(&processor.start(3).expect("start")[0]);
+        let NowBrowserMessage::Capset(capset) = take_message(&mut sent).expect("decode").expect("whole") else {
+            panic!("expected the capabilities first");
+        };
+        assert_eq!(capset.tab_caps(), NowBrowserTabCaps::STATE);
+        assert!(capset.prompt_caps().is_empty());
+
+        let (_link, mut processor, updates) = processor_with_grant();
+        let request = NowBrowserPromptReqMsg::new(
+            12,
+            now_browser_pdu::NowBrowserContext {
+                tab_id: 4,
+                document_id: 0,
+            },
+            now_browser_pdu::NowBrowserOrigin::new("https://example.com".to_owned(), "example.com".to_owned()),
+            "example.com says: Proceed?".to_owned(),
+            now_browser_pdu::NowBrowserPromptPayload::JsDialog {
+                dialog: now_browser_pdu::NowBrowserJsDialog::Confirm,
+                message: "Proceed?".to_owned(),
+                default_value: String::new(),
+            },
+        );
+        let cancel = now_browser_pdu::NowBrowserPromptCancelMsg {
+            request_id: 12,
+            reason: now_browser_pdu::NowBrowserCancelReason::NAVIGATION,
+        };
+        let mut bytes = now_core::encode_vec(&NowBrowserMessage::PromptReq(request.clone())).expect("encode");
+        bytes.extend(now_core::encode_vec(&NowBrowserMessage::PromptCancel(cancel)).expect("encode"));
+        processor.process(9, &bytes).expect("process");
+        assert_eq!(
+            updates.lock().unwrap().as_slice(),
+            [
+                Update::Chrome(true),
+                Update::Prompt(Box::new(request)),
+                Update::PromptGone(12)
+            ]
         );
     }
 }

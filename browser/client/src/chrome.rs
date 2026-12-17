@@ -195,6 +195,16 @@ impl Chrome {
             .find(|tab| tab.state.contains(NowBrowserTabFlags::ACTIVE))
     }
 
+    /// Whether the server named tab `id`.
+    pub fn knows_tab(&self, id: u32) -> bool {
+        self.tabs.contains_key(&id)
+    }
+
+    /// The active tab's identifier, once the server named one.
+    pub fn active_tab(&self) -> Option<u32> {
+        self.active().map(|tab| tab.context.tab_id)
+    }
+
     /// The active tab's title, for the window's.
     pub fn title(&self) -> Option<&str> {
         self.active()

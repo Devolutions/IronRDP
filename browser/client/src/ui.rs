@@ -2,10 +2,12 @@
 //!
 //! When the server agrees over the NOW-BROWSER channel, the window draws the tab strip and toolbar itself, as a layer
 //! above the remote desktop, which is then the page alone. Otherwise the server draws them into the remote desktop,
-//! and the window only shows the session. A status line floats over it while it is not connected.
+//! and the window only shows the session. A status line floats over it while it is not connected, and the questions
+//! pages ask float over the page in a card when the server hands them over.
 
 use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -26,6 +28,7 @@ use crate::chrome::{Chrome, KeyOutcome, Mode, chrome_key};
 use crate::keymap;
 use crate::launch::Host;
 use crate::now;
+use crate::prompts::{self, Card, Pick, Prompts};
 use crate::session::{self, Event, Pointer};
 
 /// The layers of the surface: the desktop, the chrome above it, and the server's pointer drawn over the desktop.
@@ -59,6 +62,8 @@ pub struct Options {
     pub share_location: bool,
     /// Offer to draw the chrome in the window.
     pub client_chrome: bool,
+    /// Offer to show the questions pages ask in the window.
+    pub client_prompts: bool,
 }
 
 thread_local! {
@@ -66,11 +71,13 @@ thread_local! {
     static WINDOW_CHROME: RefCell<Option<WindowChrome>> = const { RefCell::new(None) };
 }
 
-/// The chrome and the window whose title follows it.
+/// The chrome, the window whose title follows it, and the questions the window shows.
 struct WindowChrome {
     chrome: Chrome,
     window: Option<Window>,
     title: String,
+    prompts: Prompts,
+    card: Option<Card>,
 }
 
 fn with_chrome<R>(action: impl FnOnce(&mut WindowChrome) -> R) -> Option<R> {
@@ -222,6 +229,7 @@ impl State {
             self.place(surface, &mut chrome.chrome)?;
             self.request_desktop();
         }
+        self.refresh_prompt(chrome)?;
         self.retitle(chrome)
     }
 
@@ -262,6 +270,50 @@ impl State {
         for command in commands {
             self.link.send(input, command);
         }
+    }
+
+    /// Shows the active tab's first question below the chrome, or hides the card, giving the keyboard back to the page
+    /// once no question is left.
+    fn refresh_prompt(&self, window: &mut WindowChrome) -> rustolonia::Result<()> {
+        let WindowChrome {
+            chrome, prompts, card, ..
+        } = window;
+        let Some(card) = card else {
+            return Ok(());
+        };
+        let current = prompts.current(chrome.active_tab(), |tab| chrome.knows_tab(tab));
+        let top = f64::from(self.chrome_height) / self.metrics.scaling.max(0.1);
+        let hidden = current.is_none();
+        if card.show(current, top)?
+            && hidden
+            && let Some(surface) = &self.surface
+        {
+            surface.focus()?;
+        }
+        Ok(())
+    }
+
+    /// Answers the question the card shows as `pick` says, and shows the next one.
+    fn answer_prompt(&self, window: &mut WindowChrome, pick: Pick) -> rustolonia::Result<()> {
+        let Some(picked) = window
+            .card
+            .as_ref()
+            .map(|card| card.picked(pick))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(());
+        };
+        let (id, choice, text) = picked;
+        if let Some(request) = window.prompts.take(id) {
+            let (decision, answer) = prompts::answer(&request, choice, text);
+            tracing::info!(id, ?decision, "Answered a page's question");
+            match &self.input {
+                Some(input) => self.link.answer(input, id, decision, &answer),
+                None => tracing::debug!(id, "The answer has no session to go to"),
+            }
+        }
+        self.refresh_prompt(window)
     }
 
     fn place_pointer(&self, surface: &PixelSurface) -> rustolonia::Result<()> {
@@ -309,7 +361,22 @@ pub fn build(
     options: Options,
     connect: Connect,
 ) -> rustolonia::Result<()> {
-    let state = Arc::new(Mutex::new(State::default()));
+    let state = Arc::new(Mutex::new(State {
+        link: now::Link::new(
+            if options.client_chrome {
+                now::CHROME_CAPS
+            } else {
+                // Tab states still place questions over their tabs.
+                now_browser_pdu::NowBrowserTabCaps::STATE
+            },
+            if options.client_prompts {
+                now::PROMPT_CAPS
+            } else {
+                now_browser_pdu::NowBrowserPromptCaps::empty()
+            },
+        ),
+        ..State::default()
+    }));
     let mut chrome = Chrome::new(1280, 1.0).map_err(|error| {
         tracing::error!(error = format!("{error:#}"), "The chrome could not be drawn");
         rustolonia::Error::InvalidAsyncValue
@@ -317,10 +384,23 @@ pub fn build(
     if !options.client_chrome {
         chrome.set_mode(Mode::Server);
     }
+    let card = {
+        let state = Arc::clone(&state);
+        let picked: Rc<dyn Fn(Pick)> = Rc::new(move |pick| {
+            let state = state.lock().expect("window state lock poisoned");
+            if let Some(Err(error)) = with_chrome(|window| state.answer_prompt(window, pick)) {
+                tracing::warn!(%error, "The answer could not be sent");
+            }
+        });
+        Card::new(scope, picked)?
+    };
+    let card_root = card.root().clone();
     WINDOW_CHROME.set(Some(WindowChrome {
         chrome,
         window: None,
         title: title.to_owned(),
+        prompts: Prompts::default(),
+        card: Some(card),
     }));
     let status = TextBlock::new()?;
     status.set_text("Starting the browser…")?;
@@ -377,11 +457,27 @@ pub fn build(
                                 let mode = if granted { Mode::Client } else { Mode::Server };
                                 state.set_mode(&surface, window, mode)?;
                             }
-                            now::Update::Gone => state.set_mode(&surface, window, Mode::Server)?,
+                            now::Update::Gone => {
+                                // The server takes back the questions it handed over.
+                                window.prompts.clear();
+                                state.set_mode(&surface, window, Mode::Server)?;
+                            }
                             now::Update::Tab(tab) => window.chrome.tab(tab),
                             now::Update::Closed(id) => window.chrome.closed(id),
                             now::Update::Resync => window.chrome.forget_tabs(),
+                            now::Update::Prompt(request) => {
+                                tracing::info!(
+                                    id = request.request_id,
+                                    tab = request.context.tab_id,
+                                    "A page asks a question"
+                                );
+                                window.prompts.add(*request);
+                            }
+                            now::Update::PromptGone(id) => {
+                                window.prompts.take(id);
+                            }
                         }
+                        state.refresh_prompt(window)?;
                         state.draw(&surface, window)
                     })
                     .transpose()?;
@@ -479,7 +575,7 @@ pub fn build(
     {
         let mut state = state.lock().expect("window state lock poisoned");
         state.resizes = Some(resizes);
-        let chrome = options.client_chrome.then(|| {
+        let chrome = (options.client_chrome || options.client_prompts).then(|| {
             let messages = messages.clone();
             let deliver: now::Deliver = Arc::new(move |update| {
                 // Fails only once the window is gone.
@@ -614,6 +710,7 @@ pub fn build(
     let layers = Panel::new()?;
     layers.children()?.add(surface.control().clone())?;
     layers.children()?.add(banner)?;
+    layers.children()?.add(card_root)?;
     let window = Window::new()?;
     window.set_title(title)?;
     if let Some(icon) = icon {

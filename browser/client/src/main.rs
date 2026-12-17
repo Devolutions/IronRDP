@@ -11,6 +11,7 @@ mod devices;
 mod keymap;
 mod launch;
 mod now;
+mod prompts;
 mod session;
 mod ui;
 
@@ -62,6 +63,11 @@ struct Args {
     /// without the channel sees them.
     #[arg(long, env = "DEVOLUTIONS_BROWSER_CLIENT_CHROME", value_parser = BoolishValueParser::new(), default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set)]
     client_chrome: bool,
+    /// Show the questions pages ask (JavaScript dialogs and permission requests) in this window when the server hands
+    /// them over the NOW-BROWSER channel. On by default; `--client-prompts=false` leaves them to the server's bottom
+    /// bar.
+    #[arg(long, env = "DEVOLUTIONS_BROWSER_CLIENT_PROMPTS", value_parser = BoolishValueParser::new(), default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set)]
+    client_prompts: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -103,6 +109,7 @@ fn main() -> anyhow::Result<()> {
     let options = ui::Options {
         share_location: !args.allow_location.is_empty(),
         client_chrome: args.client_chrome,
+        client_prompts: args.client_prompts,
     };
     let icon = window_icon(&layout.root);
     rustolonia::App::load_from_env()?
