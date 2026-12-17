@@ -956,6 +956,8 @@ impl Model {
             ToolbarCommand::Forward => (id != 0).then_some(Action::Forward { id }),
             ToolbarCommand::Reload => (id != 0).then_some(Action::Reload { id }),
             ToolbarCommand::Stop => (id != 0).then_some(Action::Stop { id }),
+            // The browser's own chrome shows no sound, zoom or site information.
+            ToolbarCommand::ToggleMute(_) | ToolbarCommand::ResetZoom | ToolbarCommand::SiteInfo => None,
         })
     }
 
@@ -1030,6 +1032,7 @@ impl Model {
                     title: strip_title(&tab.title, &tab.url).to_owned(),
                     loading: tab.loading,
                     active: tab.id == self.active,
+                    ..TabState::default()
                 })
                 .collect(),
             can_add_tab: self.tabs.len() < MAX_TABS,
@@ -1038,6 +1041,7 @@ impl Model {
             url: self.active_url(),
             error: active.is_some_and(|tab| tab.error.is_some()),
             spinner: self.spinner,
+            ..Page::default()
         }
     }
 

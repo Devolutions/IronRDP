@@ -1,8 +1,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::cursor::CursorShape;
@@ -73,6 +73,10 @@ pub enum Event {
     PromptGone(u64),
     /// A tab's status text changed, such as the target of a hovered link; empty when it has none.
     StatusText(i32, String),
+    /// How far a tab's page loaded, in thousandths.
+    LoadProgress(i32, u16),
+    /// A tab's page entered or left fullscreen.
+    Fullscreen(i32, bool),
     /// How find in page goes in a tab.
     Found(i32, Found),
 }
@@ -109,14 +113,96 @@ struct Bridge {
     fatal: Rc<RefCell<Option<String>>>,
     downloads: Downloads,
     download_callbacks: Rc<RefCell<BTreeMap<u32, DownloadItemCallback>>>,
+    /// The downloads CEF reports paused.
+    paused_downloads: Rc<RefCell<BTreeSet<u32>>>,
     browser_downloads: Rc<RefCell<BTreeSet<u32>>>,
     geolocation_ready: Rc<Cell<bool>>,
     closing: Rc<Cell<bool>>,
     permissions: Rc<Permissions>,
     sound: AudioOutput,
+    /// The channels of the tab's playing audio stream, or 0 when it plays none.
+    audio_channels: Arc<AtomicUsize>,
     file_choosers: FileChoosers,
     save_downloads: SaveDownloads,
     prompts: Prompts,
+}
+
+/// What a tab shows beside its page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TabInfo {
+    /// The zoom the user chose, in percent.
+    pub zoom_percent: u32,
+    /// It plays sound.
+    pub audible: bool,
+    /// The user muted it.
+    pub muted: bool,
+    /// The connection its page loaded over, once CEF reports one.
+    pub ssl: Option<SslInfo>,
+}
+
+/// A page's connection, as CEF reports it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SslInfo {
+    pub secure: bool,
+    /// The certificate has errors.
+    pub cert_errors: bool,
+    /// The page loaded or ran content over HTTP.
+    pub mixed_content: bool,
+    /// Whom the certificate names, and who issued it.
+    pub subject: String,
+    pub issuer: String,
+}
+
+/// An edit command for a page, as its context menu offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edit {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    PastePlain,
+    SelectAll,
+    Delete,
+}
+
+/// The certificate status bits that are errors, not notes such as EV or revocation checking.
+fn cert_errors() -> i32 {
+    [
+        CertStatus::COMMON_NAME_INVALID,
+        CertStatus::DATE_INVALID,
+        CertStatus::AUTHORITY_INVALID,
+        CertStatus::REVOKED,
+        CertStatus::INVALID,
+        CertStatus::WEAK_SIGNATURE_ALGORITHM,
+        CertStatus::NON_UNIQUE_NAME,
+        CertStatus::WEAK_KEY,
+        CertStatus::PINNED_KEY_MISSING,
+        CertStatus::NAME_CONSTRAINT_VIOLATION,
+        CertStatus::VALIDITY_TOO_LONG,
+        CertStatus::CT_COMPLIANCE_FAILED,
+    ]
+    .iter()
+    .fold(0, |bits, status| bits | status.get_raw())
+}
+
+/// Zoom level `level`, in CEF's steps of 20%, in percent.
+pub fn zoom_percent(level: f64) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "levels are clamped to -5..=5"
+    )]
+    let percent = (100.0 * 1.2_f64.powf(level.clamp(-5.0, 5.0))).round() as u32;
+    percent
+}
+
+/// The zoom level for `percent`, 0 meaning 100%.
+pub fn zoom_level(percent: u32) -> f64 {
+    if percent == 0 {
+        return 0.0;
+    }
+    (f64::from(percent) / 100.0).log(1.2).clamp(-5.0, 5.0)
 }
 
 /// The questions pages asked and await an answer for, by identifier.
@@ -124,6 +210,22 @@ struct Bridge {
 struct Prompts {
     open: Rc<RefCell<BTreeMap<u64, OpenPrompt>>>,
     next: Rc<Cell<u64>>,
+    /// The websites and proxies, each with its realm, the user signed in to; asking again means the sign-in failed.
+    signed_in: Rc<RefCell<BTreeSet<String>>>,
+    /// Sign-in requests CEF made on its IO thread, which the UI thread turns into questions.
+    sign_ins: Arc<Mutex<Vec<SignIn>>>,
+}
+
+/// A website's or proxy's request for a user name and password, as CEF made it.
+struct SignIn {
+    tab: i32,
+    page: String,
+    proxy: bool,
+    host: String,
+    port: i32,
+    realm: String,
+    scheme: String,
+    callback: AuthCallback,
 }
 
 struct OpenPrompt {
@@ -142,6 +244,8 @@ enum PromptCallback {
         callback: PermissionPromptCallback,
         prompt: u64,
     },
+    /// A website or proxy asking for a user name and password, and the website or proxy and realm it signs in to.
+    Auth { callback: AuthCallback, key: String },
 }
 
 /// The origin of `url`, its scheme, host and port.
@@ -458,6 +562,15 @@ wrap_display_handler! {
         fn on_status_message(&self, _browser: Option<&mut Browser>, value: Option<&CefString>) {
             self.bridge.emit(Event::StatusText(self.bridge.tab, value.map(ToString::to_string).unwrap_or_default()));
         }
+        fn on_loading_progress_change(&self, _browser: Option<&mut Browser>, progress: f64) {
+            // CEF reports a fraction; the channel carries thousandths.
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to 0..=1000")]
+            let thousandths = (progress.clamp(0.0, 1.0) * 1000.0).round() as u16;
+            self.bridge.emit(Event::LoadProgress(self.bridge.tab, thousandths));
+        }
+        fn on_fullscreen_mode_change(&self, _browser: Option<&mut Browser>, fullscreen: i32) {
+            self.bridge.emit(Event::Fullscreen(self.bridge.tab, fullscreen != 0));
+        }
         fn on_cursor_change(
             &self,
             _browser: Option<&mut Browser>,
@@ -595,11 +708,21 @@ wrap_download_handler! {
                 let complete = item.is_complete() != 0;
                 let cancelled = item.is_canceled() != 0 || item.is_interrupted() != 0;
                 if self.bridge.save_downloads.ids.borrow().contains(&id) {
+                    if item.is_paused() != 0 && !complete && !cancelled {
+                        self.bridge.paused_downloads.borrow_mut().insert(id);
+                    } else {
+                        self.bridge.paused_downloads.borrow_mut().remove(&id);
+                    }
                     let received = item.received_bytes().max(0) as u64;
                     // CEF gives -1 when the site sends no size.
                     let total = u64::try_from(item.total_bytes()).ok();
                     self.bridge.save_download_updated(id, (received, total), complete, cancelled, callback);
                     return;
+                }
+                if item.is_paused() != 0 && !complete && !cancelled {
+                    self.bridge.paused_downloads.borrow_mut().insert(id);
+                } else {
+                    self.bridge.paused_downloads.borrow_mut().remove(&id);
                 }
                 self.bridge.downloads.set_total(id, u64::try_from(item.total_bytes()).ok());
                 self.bridge.downloads.progress(id, item.received_bytes().max(0) as u64, complete, cancelled);
@@ -794,7 +917,7 @@ wrap_jsdialog_handler! {
 }
 
 wrap_request_handler! {
-    struct RequestHandlerImpl { bridge: Bridge }
+    struct RequestHandlerImpl { bridge: Bridge, tab: i32, sign_ins: Arc<Mutex<Vec<SignIn>>> }
     impl RequestHandler {
         fn on_before_browse(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>,
                             request: Option<&mut Request>, _gesture: i32, _redirect: i32) -> i32 {
@@ -810,6 +933,31 @@ wrap_request_handler! {
         fn on_render_process_terminated(&self, _browser: Option<&mut Browser>, status: TerminationStatus,
                                         code: i32, _text: Option<&CefString>) {
             *self.bridge.fatal.borrow_mut() = Some(format!("CEF renderer terminated: {status:?} ({code})"));
+        }
+        // CEF calls this on its IO thread, where the bridge must not be touched: the UI thread asks the question.
+        fn auth_credentials(&self, _browser: Option<&mut Browser>, origin_url: Option<&CefString>, is_proxy: i32,
+                            host: Option<&CefString>, port: i32, realm: Option<&CefString>,
+                            scheme: Option<&CefString>, callback: Option<&mut AuthCallback>) -> i32 {
+            tracing::debug!(tab = self.tab, proxy = is_proxy, "CEF asks for sign-in");
+            let Some(callback) = callback else { return 0 };
+            let text = |value: Option<&CefString>| value.map(CefString::to_string).unwrap_or_default();
+            let sign_in = SignIn {
+                tab: self.tab,
+                page: origin_of(&text(origin_url)),
+                proxy: is_proxy != 0,
+                host: text(host),
+                port,
+                realm: text(realm),
+                scheme: text(scheme),
+                callback: callback.clone(),
+            };
+            match self.sign_ins.lock() {
+                Ok(mut sign_ins) => {
+                    sign_ins.push(sign_in);
+                    1
+                }
+                Err(_) => 0,
+            }
         }
         fn resource_request_handler(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>,
                                     _request: Option<&mut Request>, _navigation: i32, _download: i32,
@@ -1289,7 +1437,7 @@ impl Handlers {
             audio: bridge
                 .sound
                 .is_enabled()
-                .then(|| SoundCapture::new(bridge.tab, bridge.sound.clone(), Arc::new(AtomicUsize::new(0)))),
+                .then(|| SoundCapture::new(bridge.tab, bridge.sound.clone(), Arc::clone(&bridge.audio_channels))),
             render: PaintHandler::new(bridge.clone()),
             display: DisplayHandlerImpl::new(bridge.clone()),
             load: LoadHandlerImpl::new(bridge.clone()),
@@ -1298,7 +1446,7 @@ impl Handlers {
             dialog: DialogPolicy::new(bridge.clone()),
             print: PrintPolicy::new(bridge.clone()),
             jsdialog: JsDialogPolicy::new(bridge.clone()),
-            request: RequestHandlerImpl::new(bridge.clone()),
+            request: RequestHandlerImpl::new(bridge.clone(), bridge.tab, Arc::clone(&bridge.prompts.sign_ins)),
             context_menu: ContextMenuPolicy::new(),
             find: FindHandlerImpl::new(bridge.clone()),
             permission: MediaPolicy::new(
@@ -1364,6 +1512,9 @@ wrap_app! {
                 command.append_switch(Some(&"no-startup-window".into()));
                 command.append_switch(Some(&"disable-gpu".into()));
                 command.append_switch(Some(&"disable-gpu-compositing".into()));
+                // Otherwise Chrome's own sign-in dialog, which nobody sees, answers HTTP and proxy sign-in instead of
+                // the request handler.
+                command.append_switch(Some(&"disable-chrome-login-prompt".into()));
                 #[cfg(unix)]
                 command.append_switch(Some(&"disable-chrome-shutdown-signal-handlers".into()));
                 #[cfg(target_os = "macos")]
@@ -1404,6 +1555,11 @@ struct Tab {
     geolocation_ready: Rc<Cell<bool>>,
     pdf_printing: Rc<Cell<bool>>,
     user_zoom: Cell<f64>,
+    /// The user muted the tab.
+    muted: Cell<bool>,
+    /// The connection security of the page last loaded.
+    ssl: RefCell<Option<SslInfo>>,
+    audio_channels: Arc<AtomicUsize>,
     closing: Rc<Cell<bool>>,
     close_started: Cell<bool>,
 }
@@ -1415,6 +1571,7 @@ pub struct Engine {
     fatal: Rc<RefCell<Option<String>>>,
     downloads: Downloads,
     download_callbacks: Rc<RefCell<BTreeMap<u32, DownloadItemCallback>>>,
+    paused_downloads: Rc<RefCell<BTreeSet<u32>>>,
     file_choosers: FileChoosers,
     save_downloads: SaveDownloads,
     prompts: Prompts,
@@ -1524,6 +1681,7 @@ impl Engine {
             fatal: Rc::new(RefCell::new(None)),
             downloads,
             download_callbacks: Rc::new(RefCell::new(BTreeMap::new())),
+            paused_downloads: Rc::new(RefCell::new(BTreeSet::new())),
             file_choosers: FileChoosers::default(),
             prompts: Prompts::default(),
             save_downloads,
@@ -1555,6 +1713,7 @@ impl Engine {
         let browser_downloads = Rc::new(RefCell::new(BTreeSet::new()));
         let geolocation_ready = Rc::new(Cell::new(false));
         let closing = Rc::new(Cell::new(false));
+        let audio_channels = Arc::new(AtomicUsize::new(0));
         let bridge = Bridge {
             tab,
             size: Rc::clone(&size),
@@ -1565,11 +1724,13 @@ impl Engine {
             fatal: Rc::clone(&self.fatal),
             downloads: self.downloads.clone(),
             download_callbacks: Rc::clone(&self.download_callbacks),
+            paused_downloads: Rc::clone(&self.paused_downloads),
             browser_downloads: Rc::clone(&browser_downloads),
             geolocation_ready: Rc::clone(&geolocation_ready),
             closing: Rc::clone(&closing),
             permissions: Rc::clone(&self.permissions),
             sound: self.sound.clone(),
+            audio_channels: Arc::clone(&audio_channels),
             file_choosers: self.file_choosers.clone(),
             save_downloads: self.save_downloads.clone(),
             prompts: self.prompts.clone(),
@@ -1615,6 +1776,9 @@ impl Engine {
                 geolocation_ready,
                 pdf_printing: Rc::new(Cell::new(false)),
                 user_zoom: Cell::new(0.0),
+                muted: Cell::new(false),
+                ssl: RefCell::new(None),
+                audio_channels,
                 closing,
                 close_started: Cell::new(false),
             },
@@ -1647,7 +1811,7 @@ impl Engine {
         for (&id, tab) in &self.tabs {
             if let Some(host) = tab.browser.host() {
                 if self.sound.is_enabled() {
-                    host.set_audio_muted(i32::from(id != active));
+                    host.set_audio_muted(i32::from(id != active || tab.muted.get()));
                 }
                 host.was_hidden(i32::from(id != active));
                 host.set_focus(i32::from(id == active));
@@ -1724,13 +1888,20 @@ impl Engine {
                     let text = text.as_deref().unwrap_or(&default);
                     callback.cont(1, Some(&text.into()));
                 }
-                Answer::Deny | Answer::Dismiss => callback.cont(0, None),
+                Answer::Credentials { .. } | Answer::Deny | Answer::Dismiss => callback.cont(0, None),
             },
             PromptCallback::Permission { callback, .. } => callback.cont(match answer {
-                Answer::Allow(_) => PermissionRequestResult::ACCEPT,
+                Answer::Allow(_) | Answer::Credentials { .. } => PermissionRequestResult::ACCEPT,
                 Answer::Deny => PermissionRequestResult::DENY,
                 Answer::Dismiss => PermissionRequestResult::DISMISS,
             }),
+            PromptCallback::Auth { callback, key } => match answer {
+                Answer::Credentials { username, password } => {
+                    self.prompts.signed_in.borrow_mut().insert(key);
+                    callback.cont(Some(&username.as_str().into()), Some(&password.as_str().into()));
+                }
+                Answer::Allow(_) | Answer::Deny | Answer::Dismiss => callback.cancel(),
+            },
         }
     }
 
@@ -1804,6 +1975,22 @@ impl Engine {
     }
 
     /// Stops download `id`, which was going to the client's drives.
+    /// Pauses or resumes download `id`, saved or to the client's download drive.
+    pub fn pause_download(&self, id: u32, pause: bool) {
+        if let Some(callback) = self.download_callbacks.borrow().get(&id) {
+            if pause {
+                callback.pause();
+            } else {
+                callback.resume();
+            }
+        }
+    }
+
+    /// Whether CEF reports download `id` paused.
+    pub fn download_paused(&self, id: u32) -> bool {
+        self.paused_downloads.borrow().contains(&id)
+    }
+
     pub fn cancel_save_download(&self, id: u32) {
         if let Some(callback) = self.download_callbacks.borrow_mut().remove(&id) {
             callback.cancel();
@@ -1859,6 +2046,44 @@ impl Engine {
         Ok(())
     }
 
+    /// Asks the sign-ins CEF requested since the last turn, or refuses those of tabs that are gone.
+    fn ask_sign_ins(&self) {
+        let sign_ins = match self.prompts.sign_ins.lock() {
+            Ok(mut sign_ins) => std::mem::take(&mut *sign_ins),
+            Err(_) => return,
+        };
+        for sign_in in sign_ins {
+            let Some(entry) = self.tabs.get(&sign_in.tab) else {
+                sign_in.callback.cancel();
+                continue;
+            };
+            // A proxy is named by its host and port, as the page's origin is not what asks.
+            // UNTESTED: proxy sign-in; check a proxy answering 407 asks with the proxy flag and takes the answer.
+            let origin = if sign_in.proxy {
+                format!("http://{}:{}", sign_in.host, sign_in.port)
+            } else {
+                sign_in.page.clone()
+            };
+            let key = format!("{origin} {}", sign_in.realm);
+            let failed = self.prompts.signed_in.borrow_mut().remove(&key);
+            let kind = crate::prompt::Kind::HttpAuth {
+                realm: sign_in.realm,
+                scheme: sign_in.scheme,
+                proxy: sign_in.proxy,
+                failed,
+                insecure: !sign_in.page.starts_with("https://"),
+            };
+            self.tab_bridge(sign_in.tab, entry).ask(
+                origin,
+                kind,
+                PromptCallback::Auth {
+                    callback: sign_in.callback,
+                    key,
+                },
+            );
+        }
+    }
+
     /// A bridge for callbacks of tab `tab` that outlive its handlers' calls.
     fn tab_bridge(&self, tab: i32, entry: &Tab) -> Bridge {
         Bridge {
@@ -1871,11 +2096,13 @@ impl Engine {
             fatal: Rc::clone(&self.fatal),
             downloads: self.downloads.clone(),
             download_callbacks: Rc::clone(&self.download_callbacks),
+            paused_downloads: Rc::clone(&self.paused_downloads),
             browser_downloads: Rc::clone(&entry.browser_downloads),
             geolocation_ready: Rc::clone(&entry.geolocation_ready),
             closing: Rc::clone(&entry.closing),
             permissions: Rc::clone(&self.permissions),
             sound: self.sound.clone(),
+            audio_channels: Arc::clone(&entry.audio_channels),
             file_choosers: self.file_choosers.clone(),
             save_downloads: self.save_downloads.clone(),
             prompts: self.prompts.clone(),
@@ -2018,6 +2245,100 @@ impl Engine {
 
     pub fn refresh_tab_zoom(&self, tab: i32) {
         self.apply_tab_zoom(tab);
+    }
+
+    /// Sets tab `tab`'s zoom to `percent`, or back to 100% when 0.
+    pub fn set_zoom_percent(&self, tab: i32, percent: u32) {
+        let Some(entry) = self.tabs.get(&tab) else {
+            return;
+        };
+        entry.user_zoom.set(zoom_level(percent));
+        self.apply_tab_zoom(tab);
+    }
+
+    /// Mutes or unmutes tab `tab` for the user; a tab in the background stays muted either way.
+    pub fn set_muted(&self, tab: i32, muted: bool) {
+        let Some(entry) = self.tabs.get(&tab) else {
+            return;
+        };
+        entry.muted.set(muted);
+        if let Some(host) = entry.browser.host().filter(|_| self.sound.is_enabled()) {
+            host.set_audio_muted(i32::from(muted || tab != self.sound.active_tab()));
+        }
+    }
+
+    /// Leaves fullscreen in tab `tab`'s page.
+    pub fn exit_fullscreen(&self, tab: i32) {
+        if let Some(host) = self.tabs.get(&tab).and_then(|entry| entry.browser.host()) {
+            host.exit_fullscreen(1);
+        }
+    }
+
+    /// Carries out edit command `edit` in tab `tab`'s focused frame, as the page's context menu would.
+    pub fn edit(&self, tab: i32, edit: Edit) {
+        let Some(frame) = self
+            .tabs
+            .get(&tab)
+            .and_then(|entry| entry.browser.focused_frame().or_else(|| entry.browser.main_frame()))
+        else {
+            return;
+        };
+        match edit {
+            Edit::Undo => frame.undo(),
+            Edit::Redo => frame.redo(),
+            Edit::Cut => frame.cut(),
+            Edit::Copy => frame.copy(),
+            Edit::Paste => frame.paste(),
+            Edit::PastePlain => frame.paste_and_match_style(),
+            Edit::SelectAll => frame.select_all(),
+            Edit::Delete => frame.del(),
+        }
+    }
+
+    /// What tab `tab` shows beside its page: zoom, sound and connection security.
+    pub fn tab_info(&self, tab: i32) -> TabInfo {
+        let Some(entry) = self.tabs.get(&tab) else {
+            return TabInfo::default();
+        };
+        TabInfo {
+            zoom_percent: zoom_percent(entry.user_zoom.get()),
+            audible: self.audible(entry),
+            muted: entry.muted.get(),
+            ssl: entry.ssl.borrow().clone(),
+        }
+    }
+
+    /// Reads again the connection security of tab `tab`'s page, as it loaded or moved.
+    pub fn refresh_security(&self, tab: i32) {
+        let Some(entry) = self.tabs.get(&tab) else {
+            return;
+        };
+        let ssl = entry
+            .browser
+            .host()
+            .and_then(|host| host.visible_navigation_entry())
+            .filter(|entry| entry.is_valid() != 0)
+            .and_then(|entry| entry.sslstatus());
+        let security = ssl.map(|ssl| SslInfo {
+            secure: ssl.is_secure_connection() != 0,
+            cert_errors: ssl.cert_status().get_raw() & cert_errors() != 0,
+            mixed_content: ssl.content_status() != SslContentStatus::NORMAL_CONTENT,
+            subject: ssl
+                .x509_certificate()
+                .and_then(|cert| cert.subject())
+                .map(|subject| CefString::from(&subject.display_name()).to_string())
+                .unwrap_or_default(),
+            issuer: ssl
+                .x509_certificate()
+                .and_then(|cert| cert.issuer())
+                .map(|issuer| CefString::from(&issuer.display_name()).to_string())
+                .unwrap_or_default(),
+        });
+        *entry.ssl.borrow_mut() = security;
+    }
+
+    fn audible(&self, entry: &Tab) -> bool {
+        self.sound.is_enabled() && entry.audio_channels.load(Ordering::Acquire) != 0
     }
 
     fn active_tab_ids(&self) -> Vec<i32> {
@@ -2579,6 +2900,7 @@ impl Engine {
         if let Some(error) = self.fatal.borrow_mut().take() {
             anyhow::bail!("{error}");
         }
+        self.ask_sign_ins();
         let events: Vec<_> = self.events.borrow_mut().drain(..).collect();
         for event in &events {
             if let Event::Closed(tab) = event
@@ -2697,6 +3019,21 @@ fn disable_scripted_printing() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // oracle: CEF zoom levels are powers of 1.2, so level 1 is 120% and level -1 about 83%; Chromium's 110% step is
+    // level 0.5 rounded
+    // mutant: a linear mapping, or a percent of 0 not resetting
+    #[test]
+    fn zoom_levels_and_percents_convert_both_ways() {
+        assert_eq!(zoom_percent(0.0), 100);
+        assert_eq!(zoom_percent(1.0), 120);
+        assert_eq!(zoom_percent(-1.0), 83);
+        assert_eq!(zoom_percent(0.5), 110);
+        assert!(zoom_level(0).abs() < 1e-9);
+        assert!((zoom_level(144) - 2.0).abs() < 1e-9);
+        assert_eq!(zoom_percent(zoom_level(150)), 150);
+        assert_eq!(zoom_percent(zoom_level(5000)), zoom_percent(5.0), "clamped");
+    }
 
     // oracle: CDP Page.getNavigationHistory returns { currentIndex, entries: [{ id, ... }] } oldest first, and
     // Page.navigateToHistoryEntry takes the id of the entry to go to

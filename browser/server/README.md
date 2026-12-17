@@ -223,10 +223,15 @@ Windows repeat-flag delivery remains unverified with native CEF.
 
 Clients that open the NOW-BROWSER dynamic channel (`Devolutions::Now::Browser`) can draw the tab strip, toolbar and address field themselves, as Devolutions Browser does.
 A client asks with the tab class's `NOW_BROWSER_CAP_TAB_CLIENT_CHROME` capability, and the server grants it unless started with `--client-chrome=false`.
-The server then draws only the page into the whole remote desktop, sends every tab's state as it changes (`NOW_BROWSER_TAB_STATE_MSG` with the fields that changed, `NOW_BROWSER_TAB_CLOSED_MSG`), and acts on the client's tab commands: navigate, new tab, activate, close, back, forward, reload, stop and print.
+The server then draws only the page into the whole remote desktop, sends every tab's state as it changes (`NOW_BROWSER_TAB_STATE_MSG` with the fields that changed, `NOW_BROWSER_TAB_CLOSED_MSG`), and acts on the client's tab commands: navigate, new tab, activate, close, back, forward, reload (also bypassing the cache), stop, print, duplicate, mute, zoom, exit fullscreen and page edits.
+Tab states carry the load progress, the zoom the user chose, whether a tab plays sound or is muted, and the page's connection security with a summary of its certificate.
+Home, move, save page, pin and reload crashed tab are not offered: new tabs open blank, the strip has a fixed order, and a crashed renderer ends the session.
 Ctrl+L then reaches the page, as the client keeps the browser's shortcuts for its own chrome.
 The tab class also carries, with or without client chrome, each tab's status text (`NOW_BROWSER_TAB_STATUS_TEXT_MSG`, such as a hovered link's target), find in page (the find and stop-finding commands, answered by `NOW_BROWSER_TAB_FIND_RESULT_MSG`), and the history behind the back and forward buttons (`NOW_BROWSER_TAB_HISTORY_REQ_MSG` and `_RSP_MSG`, and the go-to-history-entry command).
-A client with the download class's `NOW_BROWSER_CAP_DOWNLOAD_STATE` gets the downloads as `NOW_BROWSER_DOWNLOAD_STATE_MSG` and `NOW_BROWSER_DOWNLOAD_REMOVED_MSG`, waiting while the file panel asks where to save, and may cancel or remove them; the bottom bar then leaves them out.
+With `NOW_BROWSER_CAP_TAB_FULLSCREEN`, `NOW_BROWSER_TAB_FULLSCREEN_MSG` reports a page entering or leaving fullscreen, so the client can go fullscreen with it and send exit fullscreen when the user leaves.
+A client with the download class's `NOW_BROWSER_CAP_DOWNLOAD_STATE` gets the downloads as `NOW_BROWSER_DOWNLOAD_STATE_MSG` and `NOW_BROWSER_DOWNLOAD_REMOVED_MSG`, waiting while the file panel asks where to save, and may pause, resume, cancel or remove them; the bottom bar then leaves them out.
+HTTP and proxy sign-in (Basic, Digest and the other schemes CEF asks about) goes to a client with the prompt class's `NOW_BROWSER_CAP_PROMPT_HTTP_AUTH`, which answers with a user name and password; a failed attempt asks again with the failed flag.
+Without such a client the server refuses the sign-in, as the bottom bar has no field for a password.
 A client that does not open the channel, that does not ask for the capability, or whose channel closes keeps the chrome the server draws, so mstsc and other RDP clients work as before.
 The bottom bar (downloads, saves, printing, passkey offers, the file panel, and prompts for clients that do not take them) stays in the remote desktop either way.
 The tab strip and toolbar come from the `devolutions-browser-chrome` crate in `browser/chrome`, which the server and Devolutions Browser share, so both draw the same chrome.

@@ -28,7 +28,7 @@ use crate::origin::{AllowedOrigin, OriginPolicy};
 use crate::print::runtime::Printers;
 use crate::private_clipboard::PrivateClipboard;
 use crate::prompt::Request;
-use crate::prompt_channel::{Outcome as PromptOutcome, PromptChannel};
+use crate::prompt_channel::{DownloadAction, Outcome as PromptOutcome, PromptChannel};
 use crate::pump::Pump;
 use crate::remote_devices::{RemoteAuthenticator, RemoteMedia};
 use crate::save::Saves;
@@ -755,9 +755,15 @@ struct Prompts {
 
 impl Prompts {
     /// Puts `request` to the client, or else keeps it for the bottom bar.
-    fn ask(&mut self, request: Request) {
+    fn ask(&mut self, engine: &native::Engine, request: Request) {
         let client = self.channel.offer(&request);
         if !client {
+            if needs_client(&request) {
+                // The bar has no field for a user name and password.
+                tracing::info!(id = request.id, "Sign-in refused: no client to ask");
+                engine.finish_prompt(request.id, &crate::prompt::Answer::Deny);
+                return;
+            }
             tracing::info!(id = request.id, "Prompt shown in the bottom bar");
         }
         self.pending.push((request, client));
@@ -799,9 +805,16 @@ impl Prompts {
                     }
                 }
                 PromptOutcome::Returned => {
-                    if let Some((_, client)) = self.pending.iter_mut().find(|(request, _)| request.id == id) {
+                    let Some(index) = self.pending.iter().position(|(request, _)| request.id == id) else {
+                        continue;
+                    };
+                    if needs_client(&self.pending[index].0) {
+                        tracing::info!(id, "Sign-in refused: the client gave it back");
+                        self.pending.remove(index);
+                        engine.finish_prompt(id, &crate::prompt::Answer::Deny);
+                    } else {
                         tracing::info!(id, "Prompt came back from the client to the bottom bar");
-                        *client = false;
+                        self.pending[index].1 = false;
                     }
                 }
             }
@@ -815,6 +828,11 @@ impl Prompts {
             .find(|(request, client)| !client && request.tab == active)
             .map(|(request, _)| (request.id, request.choice()))
     }
+}
+
+/// Whether only a client can answer `request`, as the bottom bar cannot.
+fn needs_client(request: &Request) -> bool {
+    matches!(request.kind, crate::prompt::Kind::HttpAuth { .. })
 }
 
 /// Printing pages on the client's printers.
@@ -1075,6 +1093,8 @@ fn run_browser(
         progress: None,
     };
     let mut popup_positions = BTreeMap::new();
+    // How far each loading tab got, in thousandths.
+    let mut load_progress: BTreeMap<i32, u16> = BTreeMap::new();
     let mut tab_cursors: BTreeMap<i32, CursorShape> = BTreeMap::new();
     let mut dirty = true;
     let start = Instant::now();
@@ -1232,6 +1252,7 @@ fn run_browser(
                 native::Event::Url(tab, url) => {
                     if model.tabs().iter().any(|entry| entry.id == tab) {
                         model.update_tab(tab, None, Some(&url), None, None)?;
+                        engine.refresh_security(tab);
                         dirty = true;
                     }
                 }
@@ -1246,6 +1267,12 @@ fn run_browser(
                         model.update_tab(tab, None, None, Some(loading), None)?;
                         model.set_history(tab, back, forward)?;
                         engine.refresh_tab_zoom(tab);
+                        engine.refresh_security(tab);
+                        if loading {
+                            load_progress.insert(tab, 0);
+                        } else {
+                            load_progress.remove(&tab);
+                        }
                         dirty = true;
                     }
                 }
@@ -1262,6 +1289,7 @@ fn run_browser(
                 }
                 native::Event::Closed(tab) => {
                     popup_positions.remove(&tab);
+                    load_progress.remove(&tab);
                     tab_cursors.remove(&tab);
                     let closed: Vec<u64> = prompts
                         .pending
@@ -1293,12 +1321,31 @@ fn run_browser(
                 }
                 native::Event::FileChooser(request) => choosers.opened.push(request),
                 native::Event::Prompt(request) => {
-                    prompts.ask(request);
+                    prompts.ask(engine, request);
                     dirty = true;
                 }
                 native::Event::PromptGone(id) => {
                     prompts.forget(id, now_browser_pdu::NowBrowserCancelReason::NAVIGATION);
                     dirty = true;
+                }
+                native::Event::LoadProgress(tab, thousandths) => {
+                    if let Some(progress) = load_progress.get_mut(&tab) {
+                        *progress = thousandths;
+                    }
+                }
+                native::Event::Fullscreen(tab, entered) => {
+                    tracing::info!(tab, entered, "Page fullscreen changed");
+                    let origin = model
+                        .tabs()
+                        .iter()
+                        .find(|entry| entry.id == tab)
+                        .map(|entry| url_origin(&entry.url))
+                        .unwrap_or_else(|| {
+                            now_browser_pdu::NowBrowserOrigin::new(now_browser_pdu::NowBrowserOrigin::OPAQUE, "")
+                        });
+                    if let Ok(tab) = u32::try_from(tab) {
+                        prompts.channel.fullscreen(tab, entered, origin);
+                    }
                 }
                 native::Event::StatusText(tab, text) => {
                     if let Ok(tab) = u32::try_from(tab) {
@@ -1414,6 +1461,28 @@ fn run_browser(
                         }
                         continue;
                     }
+                    TabStep::Zoom { id, percent } => {
+                        engine.set_zoom_percent(id, percent);
+                        continue;
+                    }
+                    TabStep::Mute { id, muted } => {
+                        engine.set_muted(id, muted);
+                        continue;
+                    }
+                    TabStep::ReloadBypassingCache { id } => {
+                        if let Some(browser) = engine.browser(id) {
+                            browser.reload_ignore_cache();
+                        }
+                        continue;
+                    }
+                    TabStep::ExitFullscreen { id } => {
+                        engine.exit_fullscreen(id);
+                        continue;
+                    }
+                    TabStep::Edit { id, edit } => {
+                        engine.edit(id, edit);
+                        continue;
+                    }
                     TabStep::Open(url) => {
                         let before = model.active_id();
                         perform(
@@ -1467,11 +1536,22 @@ fn run_browser(
         let shows_downloads = prompts.channel.shows_downloads();
         choosers.saves.saves.borrow_mut().set_downloads_listed(shows_downloads);
         if shows_downloads {
-            for id in prompts.channel.take_download_cancels() {
-                cancel_download(model, engine, &mut choosers, id)?;
+            for (id, action) in prompts.channel.take_download_actions() {
+                match action {
+                    DownloadAction::Cancel => cancel_download(model, engine, &mut choosers, id)?,
+                    DownloadAction::Pause(pause) => {
+                        tracing::info!(id, pause, "The client paused or resumed a download");
+                        engine.pause_download(id, pause);
+                    }
+                }
             }
             let mut downloads = choosers.saves.saves.borrow().downloads();
             downloads.extend(engine.listed_downloads());
+            for download in &mut downloads {
+                if download.progress == crate::download::Progress::Running && engine.download_paused(download.id) {
+                    download.progress = crate::download::Progress::Paused;
+                }
+            }
             prompts.channel.publish_downloads(&downloads);
         }
         dirty |= model.set_prompt(prompts.shown(model.active_id()))?;
@@ -1481,7 +1561,9 @@ fn run_browser(
             popup_positions.clear();
         }
         if prompts.channel.follows_tabs() {
-            prompts.channel.publish_tabs(&tab_states(model));
+            prompts.channel.publish_tabs(&tab_states(model, &|id| {
+                (engine.tab_info(id), load_progress.get(&id).copied())
+            }));
         }
         dirty |= model.animate(start.elapsed());
         // The chrome's own timers and animations change it without an event.
@@ -1579,6 +1661,25 @@ enum TabStep {
         id: i32,
         offset: i32,
     },
+    /// Zoom a tab's page to this percent, 0 meaning 100%.
+    Zoom {
+        id: i32,
+        percent: u32,
+    },
+    Mute {
+        id: i32,
+        muted: bool,
+    },
+    ReloadBypassingCache {
+        id: i32,
+    },
+    ExitFullscreen {
+        id: i32,
+    },
+    Edit {
+        id: i32,
+        edit: native::Edit,
+    },
 }
 
 /// The steps that carry out `command`. Commands the browser does not offer, and commands for tabs it does not have,
@@ -1599,7 +1700,24 @@ fn tab_steps(model: &Model, command: &now_browser_pdu::NowBrowserTabCommandMsg) 
         (Command::NEW_TAB, _) => Some(TabStep::Open(url)),
         (Command::BACK, Some(id)) => Some(TabStep::Act(Action::Back { id })),
         (Command::FORWARD, Some(id)) => Some(TabStep::Act(Action::Forward { id })),
+        (Command::RELOAD, Some(id)) if command.value == 1 => Some(TabStep::ReloadBypassingCache { id }),
         (Command::RELOAD, Some(id)) => Some(TabStep::Act(Action::Reload { id })),
+        (Command::SET_ZOOM, Some(id)) => Some(TabStep::Zoom {
+            id,
+            percent: command.value,
+        }),
+        (Command::SET_MUTED, Some(id)) => Some(TabStep::Mute {
+            id,
+            muted: command.value != 0,
+        }),
+        // A duplicate opens the tab's address in a new tab; its history stays behind.
+        (Command::DUPLICATE, Some(id)) => model
+            .tabs()
+            .iter()
+            .find(|tab| tab.id == id)
+            .map(|tab| TabStep::Open(Some(tab.url.clone()))),
+        (Command::EXIT_FULLSCREEN, Some(id)) => Some(TabStep::ExitFullscreen { id }),
+        (Command::EDIT, Some(id)) => edit_command(command.value).map(|edit| TabStep::Edit { id, edit }),
         (Command::STOP, Some(id)) => Some(TabStep::Act(Action::Stop { id })),
         (Command::ACTIVATE, Some(id)) => Some(TabStep::Act(Action::Activate { id })),
         (Command::CLOSE, Some(id)) => Some(TabStep::Act(Action::CloseTab { id })),
@@ -1626,6 +1744,78 @@ fn tab_steps(model: &Model, command: &now_browser_pdu::NowBrowserTabCommandMsg) 
         }
     };
     step.into_iter().collect()
+}
+
+/// The page edit an EDIT command's value names.
+fn edit_command(value: u32) -> Option<native::Edit> {
+    use native::Edit;
+
+    Some(match value {
+        1 => Edit::Undo,
+        2 => Edit::Redo,
+        3 => Edit::Cut,
+        4 => Edit::Copy,
+        5 => Edit::Paste,
+        6 => Edit::PastePlain,
+        7 => Edit::SelectAll,
+        8 => Edit::Delete,
+        _ => return None,
+    })
+}
+
+/// The origin of `url`, without its path or user name.
+fn url_origin(url: &str) -> now_browser_pdu::NowBrowserOrigin {
+    use now_browser_pdu::NowBrowserOrigin;
+
+    match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+            NowBrowserOrigin::new(format!("{scheme}://{host}"), host)
+        }
+        None => NowBrowserOrigin::new(NowBrowserOrigin::OPAQUE, url),
+    }
+}
+
+/// How secure the connection of a page at `url` is, and the summary a page information view shows.
+fn security(url: &str, ssl: Option<&native::SslInfo>) -> (now_browser_pdu::NowBrowserSecurity, String) {
+    use now_browser_pdu::NowBrowserSecurity;
+
+    if url.starts_with("about:") || url.starts_with("chrome:") || url.starts_with("devtools:") {
+        return (NowBrowserSecurity::INTERNAL, String::new());
+    }
+    if !url.starts_with("https://") {
+        return (
+            NowBrowserSecurity::NONE,
+            "Your connection to this site is not secure".to_owned(),
+        );
+    }
+    match ssl {
+        Some(ssl) if ssl.cert_errors => (
+            NowBrowserSecurity::DANGEROUS,
+            "The certificate of this site is not valid".to_owned(),
+        ),
+        Some(ssl) if !ssl.secure => (
+            NowBrowserSecurity::NONE,
+            "Your connection to this site is not secure".to_owned(),
+        ),
+        Some(ssl) if ssl.mixed_content => (
+            NowBrowserSecurity::WARNING,
+            "Parts of this page are not secure".to_owned(),
+        ),
+        Some(ssl) => {
+            let mut summary = "Connection is secure".to_owned();
+            if !ssl.subject.is_empty() {
+                summary.push_str(&format!(". Certificate issued to {}", ssl.subject));
+                if !ssl.issuer.is_empty() {
+                    summary.push_str(&format!(" by {}", ssl.issuer));
+                }
+            }
+            (NowBrowserSecurity::SECURE, summary)
+        }
+        // CEF refuses pages whose certificate has errors, so an HTTPS page it has not described yet is secure.
+        None => (NowBrowserSecurity::SECURE, String::new()),
+    }
 }
 
 /// The find result message of `found` in tab `tab`.
@@ -1683,10 +1873,14 @@ fn cancel_download(
 }
 
 /// Every tab's state, in strip order, as the client that follows tabs receives it.
-fn tab_states(model: &Model) -> Vec<now_browser_pdu::NowBrowserTabStateMsg> {
-    use now_browser_pdu::{
-        NowBrowserContext, NowBrowserOrigin, NowBrowserSecurity, NowBrowserTabFlags, NowBrowserTabStateMsg,
-    };
+///
+/// `extra` gives what the engine knows of a tab beside the model: its zoom, sound and connection, and how far it
+/// loaded when it is loading.
+fn tab_states(
+    model: &Model,
+    extra: &dyn Fn(i32) -> (native::TabInfo, Option<u16>),
+) -> Vec<now_browser_pdu::NowBrowserTabStateMsg> {
+    use now_browser_pdu::{NowBrowserContext, NowBrowserTabFlags, NowBrowserTabStateMsg};
 
     model
         .tabs()
@@ -1702,25 +1896,20 @@ fn tab_states(model: &Model) -> Vec<now_browser_pdu::NowBrowserTabStateMsg> {
             state.state.set(NowBrowserTabFlags::LOADING, tab.loading);
             state.state.set(NowBrowserTabFlags::CAN_GO_BACK, tab.can_go_back);
             state.state.set(NowBrowserTabFlags::CAN_GO_FORWARD, tab.can_go_forward);
+            let (info, progress) = extra(tab.id);
+            state.state.set(NowBrowserTabFlags::AUDIBLE, info.audible);
+            state.state.set(NowBrowserTabFlags::MUTED, info.muted);
             state.index = u32::try_from(index).unwrap_or(u32::MAX);
-            state.load_progress = if tab.loading { 0 } else { 1000 };
-            state.security = if tab.url.starts_with("https://") {
-                NowBrowserSecurity::SECURE
-            } else if tab.url.starts_with("about:") {
-                NowBrowserSecurity::INTERNAL
+            state.load_progress = if tab.loading {
+                u32::from(progress.unwrap_or(0).min(999))
             } else {
-                NowBrowserSecurity::NONE
+                1000
             };
+            state.zoom_percent = if info.zoom_percent == 0 { 100 } else { info.zoom_percent };
+            (state.security, state.security_summary) = security(&tab.url, info.ssl.as_ref());
             tab.title.clone_into(&mut state.title);
             tab.url.clone_into(&mut state.url);
-            state.origin = match tab.url.split_once("://") {
-                Some((scheme, rest)) => {
-                    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-                    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
-                    NowBrowserOrigin::new(format!("{scheme}://{host}"), host)
-                }
-                None => NowBrowserOrigin::new(NowBrowserOrigin::OPAQUE, tab.url.as_str()),
-            };
+            state.origin = url_origin(&tab.url);
             state
         })
         .collect()
@@ -2322,6 +2511,75 @@ mod tab_command_tests {
         assert!(tab_steps(&model, &Msg::new(tab, Command::GO_TO_HISTORY_ENTRY)).is_empty());
     }
 
+    // oracle: NOW_BROWSER_TAB_COMMAND_MSG: Set zoom carries a percent with 0 resetting, Set muted 1 or 0, Reload 1
+    // bypasses the cache, Duplicate opens the tab's address, Edit 1 undo to 8 delete; unknown edits do nothing
+    // mutant: mute inverted, a plain reload bypassing the cache, a duplicate of an empty tab, or edit values off by one
+    #[test]
+    fn page_commands_become_steps() {
+        use crate::native::Edit;
+
+        let mut model = Model::new(320, 240).unwrap();
+        let id = model.active_id();
+        model.update_tab(id, None, Some("http://a.test/x"), None, None).unwrap();
+        let tab = u32::try_from(id).unwrap();
+        let steps = |command, value| tab_steps(&model, &Msg::new(tab, command).with_value(value));
+        assert_eq!(steps(Command::SET_ZOOM, 150), [TabStep::Zoom { id, percent: 150 }]);
+        assert_eq!(steps(Command::SET_MUTED, 1), [TabStep::Mute { id, muted: true }]);
+        assert_eq!(steps(Command::SET_MUTED, 0), [TabStep::Mute { id, muted: false }]);
+        assert_eq!(steps(Command::RELOAD, 1), [TabStep::ReloadBypassingCache { id }]);
+        assert_eq!(steps(Command::RELOAD, 0), [TabStep::Act(Action::Reload { id })]);
+        assert_eq!(
+            steps(Command::DUPLICATE, 0),
+            [TabStep::Open(Some("http://a.test/x".to_owned()))]
+        );
+        assert_eq!(steps(Command::EXIT_FULLSCREEN, 0), [TabStep::ExitFullscreen { id }]);
+        assert_eq!(steps(Command::EDIT, 1), [TabStep::Edit { id, edit: Edit::Undo }]);
+        assert_eq!(
+            steps(Command::EDIT, 6),
+            [TabStep::Edit {
+                id,
+                edit: Edit::PastePlain
+            }]
+        );
+        assert_eq!(steps(Command::EDIT, 8), [TabStep::Edit { id, edit: Edit::Delete }]);
+        assert!(steps(Command::EDIT, 9).is_empty());
+        assert!(
+            steps(Command::SET_PINNED, 1).is_empty(),
+            "the browser does not pin tabs"
+        );
+    }
+
+    // oracle: NOW_BROWSER_TAB_STATE_MSG security values: 0 not secure, 1 secure, 2 mixed content, 3 certificate error,
+    // 4 internal page
+    // mutant: HTTP shown secure, a certificate error shown as a warning, or mixed content shown secure
+    #[test]
+    fn security_follows_the_connection() {
+        use crate::native::SslInfo;
+        use now_browser_pdu::NowBrowserSecurity as S;
+
+        let valid = SslInfo {
+            secure: true,
+            subject: "a.test".to_owned(),
+            issuer: "Test CA".to_owned(),
+            ..SslInfo::default()
+        };
+        assert_eq!(super::security("http://a.test/", Some(&valid)).0, S::NONE);
+        assert_eq!(super::security("about:blank", None).0, S::INTERNAL);
+        let (level, summary) = super::security("https://a.test/", Some(&valid));
+        assert_eq!(level, S::SECURE);
+        assert_eq!(summary, "Connection is secure. Certificate issued to a.test by Test CA");
+        let mixed = SslInfo {
+            mixed_content: true,
+            ..valid.clone()
+        };
+        assert_eq!(super::security("https://a.test/", Some(&mixed)).0, S::WARNING);
+        let broken = SslInfo {
+            cert_errors: true,
+            ..mixed
+        };
+        assert_eq!(super::security("https://a.test/", Some(&broken)).0, S::DANGEROUS);
+    }
+
     // oracle: NOW_BROWSER_TAB_STATE_MSG fields: the active and loading flags, strip index, url and origin
     // mutant: the active tab not flagged, or the origin keeping the path or user name
     #[test]
@@ -2333,7 +2591,15 @@ mod tab_command_tests {
             .unwrap();
         model.set_history(first, true, false).unwrap();
         let second = model.new_tab("about:blank").unwrap();
-        let states = tab_states(&model);
+        let states = tab_states(&model, &|id| {
+            let info = crate::native::TabInfo {
+                zoom_percent: if id == first { 125 } else { 0 },
+                audible: id == first,
+                muted: id == first,
+                ssl: None,
+            };
+            (info, (id == first).then_some(420))
+        });
         assert_eq!(states.len(), 2);
         let a = &states[0];
         assert_eq!(a.context.tab_id, u32::try_from(first).unwrap());
@@ -2342,7 +2608,13 @@ mod tab_command_tests {
         assert!(!a.state.contains(now_browser_pdu::NowBrowserTabFlags::ACTIVE));
         assert_eq!(a.origin.serialized, "https://a.test:8443");
         assert_eq!(a.security, now_browser_pdu::NowBrowserSecurity::SECURE);
+        assert_eq!((a.load_progress, a.zoom_percent), (420, 125));
+        assert!(
+            a.state
+                .contains(now_browser_pdu::NowBrowserTabFlags::AUDIBLE | now_browser_pdu::NowBrowserTabFlags::MUTED)
+        );
         let b = &states[1];
+        assert_eq!((b.load_progress, b.zoom_percent), (1000, 100));
         assert_eq!((b.context.tab_id, b.index), (u32::try_from(second).unwrap(), 1));
         assert!(b.state.contains(now_browser_pdu::NowBrowserTabFlags::ACTIVE));
         assert_eq!(b.security, now_browser_pdu::NowBrowserSecurity::INTERNAL);

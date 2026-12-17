@@ -9,6 +9,8 @@ pub enum Progress {
     /// It waits for the user to choose where it goes.
     Waiting,
     Running,
+    /// The user paused it.
+    Paused,
     Complete,
     Failed,
     Cancelled,

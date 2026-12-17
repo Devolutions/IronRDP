@@ -26,12 +26,13 @@ use now_browser_pdu::now_proto_pdu::ironrdp_core as now_core;
 use now_browser_pdu::{
     CLIENT_ALLOCATED_ID, NowBrowserCancelReason, NowBrowserCapsetMsg, NowBrowserContext, NowBrowserDecision,
     NowBrowserDownloadAction, NowBrowserDownloadCaps, NowBrowserDownloadRemovedMsg, NowBrowserDownloadState,
-    NowBrowserDownloadStateMsg, NowBrowserJsDialog, NowBrowserMessage, NowBrowserOrigin, NowBrowserPermission,
-    NowBrowserPermissionRequest, NowBrowserPromptAnswer, NowBrowserPromptCancelMsg, NowBrowserPromptCaps,
-    NowBrowserPromptKind, NowBrowserPromptPayload, NowBrowserPromptReqMsg, NowBrowserPromptRspMsg, NowBrowserResyncMsg,
-    NowBrowserScope, NowBrowserTabCaps, NowBrowserTabChanged, NowBrowserTabClosedMsg, NowBrowserTabCommand,
-    NowBrowserTabCommandMsg, NowBrowserTabFindResultMsg, NowBrowserTabHistoryReqMsg, NowBrowserTabHistoryRspMsg,
-    NowBrowserTabStateMsg, NowBrowserTabStatusTextMsg,
+    NowBrowserDownloadStateMsg, NowBrowserFullscreenFlags, NowBrowserJsDialog, NowBrowserMessage, NowBrowserOrigin,
+    NowBrowserPermission, NowBrowserPermissionRequest, NowBrowserPromptAnswer, NowBrowserPromptCancelMsg,
+    NowBrowserPromptCaps, NowBrowserPromptKind, NowBrowserPromptPayload, NowBrowserPromptReqMsg,
+    NowBrowserPromptRspMsg, NowBrowserResyncMsg, NowBrowserScope, NowBrowserTabCaps, NowBrowserTabChanged,
+    NowBrowserTabClosedMsg, NowBrowserTabCommand, NowBrowserTabCommandMsg, NowBrowserTabFindResultMsg,
+    NowBrowserTabFullscreenMsg, NowBrowserTabHistoryReqMsg, NowBrowserTabHistoryRspMsg, NowBrowserTabStateMsg,
+    NowBrowserTabStatusTextMsg,
 };
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Semaphore, oneshot};
@@ -47,9 +48,18 @@ const QUEUED_WRITES: usize = 32;
 
 /// The tab capabilities the server offers besides drawing the chrome: what the client may show of the tabs itself.
 const TAB_EXTRAS: NowBrowserTabCaps = NowBrowserTabCaps::STATE
+    .union(NowBrowserTabCaps::FULLSCREEN)
     .union(NowBrowserTabCaps::STATUS_TEXT)
     .union(NowBrowserTabCaps::FIND)
     .union(NowBrowserTabCaps::HISTORY);
+
+/// What the client asked to do with a download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DownloadAction {
+    Cancel,
+    /// Pause it, or resume it when `false`.
+    Pause(bool),
+}
 
 /// What became of a prompt handed to the client.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,7 +93,7 @@ struct Shared {
     /// History requests from a client that shows tabs' history, not yet answered.
     history_requests: Vec<NowBrowserTabHistoryReqMsg>,
     /// Downloads a client that shows downloads asked to cancel, not yet cancelled.
-    download_cancels: Vec<u32>,
+    download_actions: Vec<(u32, DownloadAction)>,
     sender: Option<UnboundedSender<ServerEvent>>,
     generation: u64,
     open: Option<Open>,
@@ -131,7 +141,7 @@ impl PromptChannel {
                 client_chrome,
                 tab_commands: Vec::new(),
                 history_requests: Vec::new(),
-                download_cancels: Vec::new(),
+                download_actions: Vec::new(),
                 sender: None,
                 generation: 0,
                 open: None,
@@ -164,6 +174,7 @@ impl PromptChannel {
         };
         let class = match request.kind {
             Kind::Permission { .. } => NowBrowserPromptCaps::PERMISSION,
+            Kind::HttpAuth { .. } => NowBrowserPromptCaps::HTTP_AUTH,
             _ => NowBrowserPromptCaps::JS_DIALOG,
         };
         if !open.caps.contains(class) {
@@ -243,8 +254,8 @@ impl PromptChannel {
     }
 
     /// The downloads the client asked to cancel since the last call.
-    pub(crate) fn take_download_cancels(&self) -> Vec<u32> {
-        core::mem::take(&mut self.lock().download_cancels)
+    pub(crate) fn take_download_actions(&self) -> Vec<(u32, DownloadAction)> {
+        core::mem::take(&mut self.lock().download_actions)
     }
 
     /// Brings the client's downloads up to `downloads`, every download the browser lists: those gone go as removed,
@@ -333,6 +344,27 @@ impl PromptChannel {
     }
 
     /// Sends `message` when the client negotiated `capability` of the tab class.
+    /// Tells the client that tab `tab`'s page entered or left fullscreen.
+    pub(crate) fn fullscreen(&self, tab: u32, entered: bool, origin: NowBrowserOrigin) {
+        let flags = if entered {
+            NowBrowserFullscreenFlags::ENTERED
+        } else {
+            NowBrowserFullscreenFlags::empty()
+        };
+        self.send_tab(
+            NowBrowserTabCaps::FULLSCREEN,
+            NowBrowserMessage::TabFullscreen(NowBrowserTabFullscreenMsg::new(
+                NowBrowserContext {
+                    tab_id: tab,
+                    // UNTESTED: documents are not numbered.
+                    document_id: 0,
+                },
+                flags,
+                origin,
+            )),
+        );
+    }
+
     fn send_tab(&self, capability: NowBrowserTabCaps, message: NowBrowserMessage) {
         let shared = self.lock();
         let (Some(sender), Some(open)) = (shared.sender.as_ref(), shared.open.as_ref()) else {
@@ -453,6 +485,7 @@ fn download_message(download: &Listed) -> NowBrowserDownloadStateMsg {
     message.state = match download.progress {
         Progress::Waiting => NowBrowserDownloadState::WAITING,
         Progress::Running => NowBrowserDownloadState::IN_PROGRESS,
+        Progress::Paused => NowBrowserDownloadState::PAUSED,
         Progress::Complete => NowBrowserDownloadState::COMPLETE,
         Progress::Failed => NowBrowserDownloadState::FAILED,
         Progress::Cancelled => NowBrowserDownloadState::CANCELLED,
@@ -502,14 +535,14 @@ impl Processor {
             outcomes,
             tab_commands,
             history_requests,
-            download_cancels,
+            download_actions,
             client_prompts,
             client_chrome,
         } = shared;
         match message {
             NowBrowserMessage::Capset(client) => {
                 let caps = if client_prompts {
-                    NowBrowserPromptCaps::PERMISSION | NowBrowserPromptCaps::JS_DIALOG
+                    NowBrowserPromptCaps::PERMISSION | NowBrowserPromptCaps::JS_DIALOG | NowBrowserPromptCaps::HTTP_AUTH
                 } else {
                     NowBrowserPromptCaps::empty()
                 };
@@ -585,12 +618,20 @@ impl Processor {
                 match (action.action, listed) {
                     (NowBrowserDownloadAction::CANCEL, Some(state))
                         if state == NowBrowserDownloadState::IN_PROGRESS
+                            || state == NowBrowserDownloadState::PAUSED
                             || state == NowBrowserDownloadState::WAITING =>
                     {
-                        download_cancels.push(action.download_id);
+                        download_actions.push((action.download_id, DownloadAction::Cancel));
+                    }
+                    (NowBrowserDownloadAction::PAUSE, Some(NowBrowserDownloadState::IN_PROGRESS)) => {
+                        download_actions.push((action.download_id, DownloadAction::Pause(true)));
+                    }
+                    (NowBrowserDownloadAction::RESUME, Some(NowBrowserDownloadState::PAUSED)) => {
+                        download_actions.push((action.download_id, DownloadAction::Pause(false)));
                     }
                     (NowBrowserDownloadAction::REMOVE, Some(state))
                         if state != NowBrowserDownloadState::IN_PROGRESS
+                            && state != NowBrowserDownloadState::PAUSED
                             && state != NowBrowserDownloadState::WAITING =>
                     {
                         // The next publication sends it as removed.
@@ -636,7 +677,7 @@ struct Handling<'a> {
     outcomes: &'a mut Vec<(u64, Outcome)>,
     tab_commands: &'a mut Vec<NowBrowserTabCommandMsg>,
     history_requests: &'a mut Vec<NowBrowserTabHistoryReqMsg>,
-    download_cancels: &'a mut Vec<u32>,
+    download_actions: &'a mut Vec<(u32, DownloadAction)>,
     client_prompts: bool,
     client_chrome: bool,
 }
@@ -681,7 +722,7 @@ impl DvcProcessor for Processor {
                 outcomes,
                 tab_commands,
                 history_requests,
-                download_cancels,
+                download_actions,
                 ..
             } = &mut *shared;
             let Some(open) = open
@@ -692,7 +733,7 @@ impl DvcProcessor for Processor {
             };
             let before = (
                 outcomes.len(),
-                tab_commands.len() + history_requests.len() + download_cancels.len(),
+                tab_commands.len() + history_requests.len() + download_actions.len(),
                 open.tab_caps,
                 open.resync,
                 open.removed.len(),
@@ -705,7 +746,7 @@ impl DvcProcessor for Processor {
                             outcomes: &mut *outcomes,
                             tab_commands: &mut *tab_commands,
                             history_requests: &mut *history_requests,
-                            download_cancels: &mut *download_cancels,
+                            download_actions: &mut *download_actions,
                             client_prompts: *client_prompts,
                             client_chrome: *client_chrome,
                         };
@@ -733,7 +774,7 @@ impl DvcProcessor for Processor {
             // The browser applies answers and commands, and switches chrome, at its next turn.
             (
                 outcomes.len(),
-                tab_commands.len() + history_requests.len() + download_cancels.len(),
+                tab_commands.len() + history_requests.len() + download_actions.len(),
                 open.tab_caps,
                 open.resync,
                 open.removed.len(),
@@ -815,6 +856,17 @@ fn request_message(request_id: u32, request: &Request) -> NowBrowserPromptReqMsg
                 })
                 .collect(),
         },
+        Kind::HttpAuth {
+            realm,
+            scheme,
+            proxy,
+            failed,
+            insecure,
+        } => NowBrowserPromptPayload::HttpAuth {
+            flags: u8::from(*proxy) | (u8::from(*failed) << 1) | (u8::from(*insecure) << 2),
+            realm: realm.clone(),
+            scheme: scheme.clone(),
+        },
     };
     NowBrowserPromptReqMsg::new(
         request_id,
@@ -848,6 +900,14 @@ fn outcome(response: &NowBrowserPromptRspMsg, kind: NowBrowserPromptKind) -> Out
         NowBrowserDecision::Dismiss => Answer::Dismiss,
         NowBrowserDecision::Allow => match response.answer(kind) {
             Ok(NowBrowserPromptAnswer::Text(text)) => Answer::Allow(Some(text)),
+            Ok(NowBrowserPromptAnswer::Credentials { username, password }) => {
+                Answer::Credentials { username, password }
+            }
+            // Signing in takes a user name and password.
+            Ok(_) if kind == NowBrowserPromptKind::HTTP_AUTH => {
+                tracing::warn!("Client signed in without credentials");
+                return Outcome::Returned;
+            }
             // The browser grants all the permissions of a request or none of them.
             Ok(NowBrowserPromptAnswer::Permission { answers, .. })
                 if answers.iter().any(|answer| *answer != NowBrowserDecision::Allow) =>
@@ -1069,6 +1129,52 @@ mod tests {
         );
     }
 
+    // oracle: NOW-BROWSER HTTP sign-in: flags 0x01 proxy, 0x02 failed, 0x04 not secure; the answer to ALLOW is a user
+    // name and password, which the browser signs in with
+    // mutant: flag bits swapped, the password dropped, or a sign-in allowed without credentials accepted
+    #[test]
+    fn sign_in_requests_carry_their_flags_and_answers_their_credentials() {
+        let request = Request {
+            id: 3,
+            tab: 2,
+            origin: "http://127.0.0.1:9139".to_owned(),
+            kind: Kind::HttpAuth {
+                realm: "Test realm".to_owned(),
+                scheme: "basic".to_owned(),
+                proxy: false,
+                failed: true,
+                insecure: true,
+            },
+        };
+        let message = request_message(5, &request);
+        assert_eq!(message.kind(), NowBrowserPromptKind::HTTP_AUTH);
+        assert!(
+            matches!(&message.payload, NowBrowserPromptPayload::HttpAuth { flags: 0x06, realm, scheme }
+                if realm == "Test realm" && scheme == "basic"),
+            "{:?}",
+            message.payload
+        );
+        let response = NowBrowserPromptRspMsg::new(
+            5,
+            NowBrowserDecision::Allow,
+            &NowBrowserPromptAnswer::Credentials {
+                username: "user".to_owned(),
+                password: "pass".to_owned(),
+            },
+        )
+        .expect("response");
+        assert_eq!(
+            outcome(&response, NowBrowserPromptKind::HTTP_AUTH),
+            Outcome::Answered(Answer::Credentials {
+                username: "user".to_owned(),
+                password: "pass".to_owned(),
+            })
+        );
+        let empty =
+            NowBrowserPromptRspMsg::new(5, NowBrowserDecision::Allow, &NowBrowserPromptAnswer::None).expect("response");
+        assert_eq!(outcome(&empty, NowBrowserPromptKind::HTTP_AUTH), Outcome::Returned);
+    }
+
     fn encoded(message: NowBrowserMessage) -> Vec<u8> {
         now_core::encode_vec(&message).expect("encode")
     }
@@ -1229,6 +1335,7 @@ mod tests {
             .with_tab_caps(
                 NowBrowserTabCaps::CLIENT_CHROME
                     | NowBrowserTabCaps::STATE
+                    | NowBrowserTabCaps::FULLSCREEN
                     | NowBrowserTabCaps::STATUS_TEXT
                     | NowBrowserTabCaps::FIND
                     | NowBrowserTabCaps::HISTORY,
@@ -1345,9 +1452,9 @@ mod tests {
 
     // oracle: NOW_BROWSER_DOWNLOAD_STATE_MSG goes out when a download is new or changed and
     // NOW_BROWSER_DOWNLOAD_REMOVED_MSG when it leaves the list; NOW_BROWSER_DOWNLOAD_ACTION_MSG cancel applies to a
-    // running or waiting download and remove to a finished one
-    // mutant: unchanged states resent every turn, a removed download listed again, a finished download cancelled, or a
-    // running one removed
+    // running, paused or waiting download, remove to a finished one, pause to a running one and resume to a paused one
+    // mutant: unchanged states resent every turn, a removed download listed again, a finished download cancelled, a
+    // running one removed, a paused download paused again, or a running one resumed
     #[test]
     fn downloads_go_out_as_differences_and_follow_the_clients_actions() {
         let (channel, mut processor, mut events) = open_channel_with(true, true);
@@ -1380,7 +1487,7 @@ mod tests {
         processor
             .process(7, &action(5, NowBrowserDownloadAction::CANCEL))
             .expect("unknown");
-        assert_eq!(channel.take_download_cancels(), [2]);
+        assert_eq!(channel.take_download_actions(), [(2, DownloadAction::Cancel)]);
 
         channel.publish_downloads(&[listed(1, Progress::Complete, 100), listed(2, Progress::Cancelled, 0)]);
         let sent = written(&mut events);
@@ -1396,7 +1503,7 @@ mod tests {
         processor
             .process(7, &action(2, NowBrowserDownloadAction::CANCEL))
             .expect("cancel");
-        assert!(channel.take_download_cancels().is_empty());
+        assert!(channel.take_download_actions().is_empty());
         channel.publish_downloads(&[listed(1, Progress::Complete, 100), listed(2, Progress::Cancelled, 0)]);
         channel.publish_downloads(&[listed(1, Progress::Complete, 100)]);
         let sent = written(&mut events);
@@ -1407,5 +1514,27 @@ mod tests {
         );
         channel.publish_downloads(&[listed(1, Progress::Complete, 100)]);
         assert!(written(&mut events).is_empty(), "a removed download stays off the list");
+
+        // PAUSE applies to a running download and RESUME to a paused one.
+        channel.publish_downloads(&[listed(3, Progress::Running, 5), listed(4, Progress::Paused, 7)]);
+        let sent = written(&mut events);
+        assert!(
+            sent.iter()
+                .any(|message| matches!(message, NowBrowserMessage::DownloadState(state)
+                if state.download_id == 4 && state.state == NowBrowserDownloadState::PAUSED)),
+            "{sent:?}"
+        );
+        for (id, what) in [
+            (3, NowBrowserDownloadAction::PAUSE),
+            (3, NowBrowserDownloadAction::RESUME),
+            (4, NowBrowserDownloadAction::RESUME),
+            (4, NowBrowserDownloadAction::PAUSE),
+        ] {
+            processor.process(7, &action(id, what)).expect("action");
+        }
+        assert_eq!(
+            channel.take_download_actions(),
+            [(3, DownloadAction::Pause(true)), (4, DownloadAction::Pause(false))]
+        );
     }
 }

@@ -1,7 +1,8 @@
-//! Questions a page asks the user: JavaScript dialogs and permission requests.
+//! Questions a page asks the user: JavaScript dialogs, permission requests and HTTP sign-in.
 //!
 //! The browser hands each one to a client that draws them itself over the NOW-BROWSER channel, or else shows it in
-//! the bottom bar of the remote desktop.
+//! the bottom bar of the remote desktop. HTTP sign-in needs a user name and password the bar has no field for, so
+//! only a client takes it; without one the browser refuses the sign-in, as it always did.
 
 /// A question a page asks, which the browser holds open until it is answered or withdrawn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +28,18 @@ pub enum Kind {
     LeavePage { reload: bool },
     /// A page asks for these permissions at once.
     Permission { permissions: Vec<Permission> },
+    /// A website or proxy asks for a user name and password; `origin` names it.
+    HttpAuth {
+        /// The website's description of what it protects. Untrusted.
+        realm: String,
+        /// Such as `Basic` or `Digest`.
+        scheme: String,
+        proxy: bool,
+        /// The last user name and password for the same website and realm were refused.
+        failed: bool,
+        /// Over HTTP, which sends them in the clear.
+        insecure: bool,
+    },
 }
 
 /// A permission a page may be granted after asking the user.
@@ -56,14 +69,32 @@ impl Permission {
 }
 
 /// How the user answered.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Answer {
     /// OK, Leave, or Allow; the text a JavaScript prompt returns, or its default text when `None`.
     Allow(Option<String>),
+    /// Sign in with these.
+    Credentials { username: String, password: String },
     /// Cancel, Stay, or Block.
     Deny,
     /// Closed without choosing, which leaves a permission to be asked again.
     Dismiss,
+}
+
+impl core::fmt::Debug for Answer {
+    // Answers are logged, but never a password.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Allow(text) => f.debug_tuple("Allow").field(text).finish(),
+            Self::Credentials { username, .. } => f
+                .debug_struct("Credentials")
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .finish(),
+            Self::Deny => f.write_str("Deny"),
+            Self::Dismiss => f.write_str("Dismiss"),
+        }
+    }
 }
 
 /// A question as the bottom bar shows it.
@@ -122,6 +153,15 @@ impl Request {
                     deny: Some("Block"),
                 }
             }
+            Kind::HttpAuth { proxy, .. } => PromptChoice {
+                text: if *proxy {
+                    format!("The proxy {site} requires a user name and password")
+                } else {
+                    format!("{site} requires a user name and password")
+                },
+                allow: "Sign in",
+                deny: Some("Cancel"),
+            },
         }
     }
 }
@@ -189,6 +229,29 @@ mod tests {
             "127.0.0.1:8080 wants to show notifications and know your location"
         );
         assert_eq!((choice.allow, choice.deny), ("Allow", Some("Block")));
+    }
+
+    // oracle: Chromium's sign-in dialog, which names the website or proxy, not the realm the website wrote, with
+    // Sign in and Cancel; credentials never reach a log
+    // mutant: the realm shown as the browser's own words, or the password in an answer's debug text
+    #[test]
+    fn sign_in_names_the_website_and_never_logs_the_password() {
+        let choice = request(Kind::HttpAuth {
+            realm: "Trust me".to_owned(),
+            scheme: "Basic".to_owned(),
+            proxy: false,
+            failed: false,
+            insecure: true,
+        })
+        .choice();
+        assert_eq!(choice.text, "127.0.0.1:8080 requires a user name and password");
+        assert_eq!((choice.allow, choice.deny), ("Sign in", Some("Cancel")));
+        let answer = Answer::Credentials {
+            username: "ada".to_owned(),
+            password: "hunter2".to_owned(),
+        };
+        let logged = format!("{answer:?}");
+        assert!(logged.contains("ada") && !logged.contains("hunter2"), "{logged}");
     }
 
     // oracle: HTML's beforeunload dialog shows no page text, only the browser's own

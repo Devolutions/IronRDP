@@ -70,6 +70,11 @@ impl AudioOutput {
         }
     }
 
+    /// The tab whose audio plays, when audio is enabled.
+    pub(crate) fn active_tab(&self) -> i32 {
+        self.shared.lock().expect("audio-output state poisoned").active_tab
+    }
+
     pub(crate) fn disconnected(&self) {
         if !self.enabled {
             return;
