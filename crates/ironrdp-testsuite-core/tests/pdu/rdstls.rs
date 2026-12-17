@@ -68,8 +68,8 @@ fn authentication_response_with_another_pdu_type_is_rejected() {
 fn password_authentication_request_is_encoded() {
     let request = RdstlsPasswordAuthenticationRequest {
         redirection_guid: b"G\0U\0".to_vec(),
-        username: "us".to_owned(),
-        domain: "d".to_owned(),
+        username: "us".into(),
+        domain: "d".into(),
         password: vec![0xDE, 0xAD, 0xBE],
     };
 
@@ -95,8 +95,8 @@ fn password_authentication_request_is_encoded() {
 fn empty_domain_is_sent_as_a_null_terminator() {
     let request = RdstlsPasswordAuthenticationRequest {
         redirection_guid: Vec::new(),
-        username: "u".to_owned(),
-        domain: String::new(),
+        username: "u".into(),
+        domain: "".into(),
         password: vec![0x01],
     };
 
@@ -117,8 +117,8 @@ fn any_password_authentication_request() -> impl Strategy<Value = RdstlsPassword
         .prop_map(
             |(redirection_guid, username, domain, password)| RdstlsPasswordAuthenticationRequest {
                 redirection_guid,
-                username,
-                domain,
+                username: username.into(),
+                domain: domain.into(),
                 password,
             },
         )
@@ -148,8 +148,8 @@ proptest! {
 fn password_authentication_request_debug_redacts_guid_and_password() {
     let request = RdstlsPasswordAuthenticationRequest {
         redirection_guid: b"guidsecret".to_vec(),
-        username: "Administrator".to_owned(),
-        domain: String::new(),
+        username: "Administrator".into(),
+        domain: "".into(),
         password: b"blobsecret".to_vec(),
     };
 
@@ -159,4 +159,30 @@ fn password_authentication_request_debug_redacts_guid_and_password() {
         assert!(!rendered.contains(&format!("{secret:?}")));
         assert!(!rendered.contains(&format!("{:?}", secret.to_vec())));
     }
+}
+
+// oracle: property round-trip of framed UTF-16 code units, including unpaired surrogates
+#[test]
+fn authentication_preserves_unpaired_surrogates() {
+    let bytes = b"\x01\0\x02\0\x01\0\x01\0G\x04\0\0\xd8\0\0\x04\0\0\xdc\0\0\x01\0P";
+    let request = decode::<RdstlsPasswordAuthenticationRequest>(bytes).unwrap();
+    assert!(request.username.to_native().is_err());
+    assert!(request.domain.to_native().is_err());
+    assert_eq!(encode_vec(&request).unwrap(), bytes);
+}
+
+// oracle: property normalize missing terminators to the counted NULs of MS-RDPBCGR §2.2.17.2
+#[test]
+fn authentication_normalizes_missing_terminators() {
+    let bytes = b"\x01\0\x02\0\x01\0\x01\0G\x02\0u\0\0\0\x01\0P";
+    let request = decode::<RdstlsPasswordAuthenticationRequest>(bytes).unwrap();
+    let expected = b"\x01\0\x02\0\x01\0\x01\0G\x04\0u\0\0\0\x02\0\0\0\x01\0P";
+    assert_eq!(encode_vec(&request).unwrap(), expected);
+}
+
+// oracle: spec MS-RDPBCGR §2.2.17.2
+#[test]
+fn authentication_rejects_incomplete_code_units() {
+    let bytes = b"\x01\0\x02\0\x01\0\x01\0G\x01\0u\x02\0\0\0\x01\0P";
+    assert!(decode::<RdstlsPasswordAuthenticationRequest>(bytes).is_err());
 }

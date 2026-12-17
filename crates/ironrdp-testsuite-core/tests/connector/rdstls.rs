@@ -133,8 +133,8 @@ fn capabilities_are_answered_with_the_redirection_credentials() {
         request,
         RdstlsPasswordAuthenticationRequest {
             redirection_guid: REDIRECTION_GUID.to_vec(),
-            username: "test".to_owned(),
-            domain: "CONTOSO".to_owned(),
+            username: "test".into(),
+            domain: "CONTOSO".into(),
             password: ENCRYPTED_PASSWORD.to_vec(),
         }
     );
