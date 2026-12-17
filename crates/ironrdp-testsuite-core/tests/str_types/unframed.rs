@@ -129,3 +129,13 @@ fn to_wire_units_from_native_encodes_correctly() {
     let units = s.to_wire_units();
     assert_eq!(units.as_ref(), &[0xD83Du16, 0xDE00u16]);
 }
+
+// oracle: regression. Scan aligned WCHARs only and ignore padding past the first null.
+#[test]
+fn bounded_null_scan_keeps_complete_opaque_units() {
+    let field = UnframedString::from_null_terminated_bytes(&[65, 0, 0, 0xd8, 0, 0, 66, 0]);
+    assert_eq!(field.to_wire_units().as_ref(), &[65, 0xd800]);
+    assert!(field.to_native().is_err());
+    let unterminated = UnframedString::from_null_terminated_bytes(&[65, 0, 66]);
+    assert_eq!(unterminated.to_native().unwrap(), "A");
+}

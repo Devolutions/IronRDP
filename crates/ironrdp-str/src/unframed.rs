@@ -46,6 +46,20 @@ impl UnframedString {
         Self(StringRepr::from_native(s.into()))
     }
 
+    /// Reads complete UTF-16LE units up to the first null in a bounded field.
+    ///
+    /// Accepts a missing terminator and ignores a final partial unit.
+    /// The enclosing protocol must bound the slice to the current field.
+    #[must_use]
+    pub fn from_null_terminated_bytes(bytes: &[u8]) -> Self {
+        let units = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .take_while(|unit| *unit != 0)
+            .collect();
+        Self(StringRepr::from_wire_units(units))
+    }
+
     /// Creates an `UnframedString` from raw UTF-16LE wire bytes.
     ///
     /// Returns `None` if `bytes` has odd length. Trailing null code units are stripped.

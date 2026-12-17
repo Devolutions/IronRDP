@@ -14,7 +14,8 @@ use ironrdp_core::{
     ensure_size,
 };
 use ironrdp_pdu::impl_pdu_borrowing;
-use ironrdp_pdu::utils::{CharacterSet, read_string_from_cursor, to_utf16_bytes};
+use ironrdp_pdu::utils::{CharacterSet, read_string_from_cursor};
+use ironrdp_str::unframed::UnframedString;
 
 use super::ClipboardFormatId;
 use crate::pdu::{ClipboardPduFlags, PartialHeader};
@@ -113,7 +114,7 @@ impl<'a> FormatDataResponse<'a> {
 
     /// Creates new format data response from string.
     pub fn new_unicode_string(value: &str) -> Self {
-        let mut encoded = to_utf16_bytes(value);
+        let mut encoded = UnframedString::from(value).into_wire();
         encoded.push(b'\0');
         encoded.push(b'\0');
 
@@ -160,8 +161,9 @@ impl<'a> FormatDataResponse<'a> {
 
     /// Reads inner data as unicode string
     pub fn to_unicode_string(&self) -> DecodeResult<String> {
-        let mut cursor = ReadCursor::new(&self.data);
-        read_string_from_cursor(&mut cursor, CharacterSet::Unicode, true)
+        UnframedString::from_null_terminated_bytes(&self.data)
+            .into_native()
+            .map_err(|_| ironrdp_core::invalid_field_err!("CF_UNICODETEXT", "invalid UTF-16 text"))
     }
 
     pub fn into_data(self) -> Cow<'a, [u8]> {
