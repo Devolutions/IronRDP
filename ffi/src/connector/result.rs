@@ -1,6 +1,7 @@
 #[diplomat::bridge]
 pub mod ffi {
     use diplomat_runtime::DiplomatWrite;
+    use ironrdp::pdu::rdp::server_redirection::{CbU32StringNullIncluded, redirection_text};
 
     use crate::connector::config::ffi::DesktopSize;
     use crate::error::ValueConsumedError;
@@ -194,15 +195,43 @@ pub mod ffi {
 
     fn write_optional(
         writeable: &mut DiplomatWrite,
-        value: Option<&ironrdp::pdu::rdp::server_redirection::CbU32StringNullIncluded>,
+        value: Option<&CbU32StringNullIncluded>,
     ) -> Result<(), Box<IronRdpError>> {
         use core::fmt::Write as _;
 
         if let Some(value) = value {
-            let text = ironrdp::pdu::rdp::server_redirection::redirection_text(value)
-                .map_err(|_| "invalid UTF-16 in redirection")?;
+            let text = redirection_text(value).map_err(|_| "invalid UTF-16 in redirection")?;
             writeable.write_str(&text).map_err(|_| "failed to write string")?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use diplomat_runtime::rust_interop::RustWriteVec;
+    use ironrdp::pdu::rdp::server_redirection::{CbU32StringNullIncluded, ServerRedirectionPdu};
+
+    use super::ffi::ServerRedirection;
+
+    // oracle: spec MS-RDPBCGR §2.2.13.1
+    // oracle: mutant replacing an invalid username or validating padding after the first null
+    #[test]
+    fn username_getter_validates_only_the_visible_text() {
+        for (units, succeeds, expected) in [
+            (None, true, b"".as_slice()),
+            (Some(vec![0xd800]), false, b""),
+            (Some(vec![0x41, 0, 0xd800]), true, b"A"),
+        ] {
+            let redirect = ServerRedirection(ServerRedirectionPdu {
+                username: units.map(CbU32StringNullIncluded::from_wire_units),
+                ..ServerRedirectionPdu::default()
+            });
+            let mut output = RustWriteVec::with_capacity(8);
+            // SAFETY: The getter only writes to this buffer and never swaps the DiplomatWrite.
+            let result = redirect.get_username(unsafe { output.borrow_mut() });
+            assert_eq!(result.is_ok(), succeeds);
+            assert_eq!(output.borrow().as_bytes(), expected);
+        }
     }
 }

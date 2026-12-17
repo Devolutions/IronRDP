@@ -323,7 +323,8 @@ fn rdstls_redirection_cannot_inherit_an_avd_certificate_from_a_previous_hop() {
     ));
 }
 
-// oracle: mutant validating the entire username or changing the destination before validation
+// oracle: spec MS-RDPBCGR §2.2.13.1
+// oracle: mutant validating padding after the first null or changing the destination before validation
 #[test]
 fn redirection_validates_only_the_visible_username() {
     let mut config = broker_config();

@@ -77,6 +77,9 @@ impl ServerRedirectionFlags {
 /// The RDP_SERVER_REDIRECTION_PACKET structure contains information to enable a client to reconnect to a session on a
 /// specified server.
 ///
+/// Use [`redirection_text`] to read a Unicode field up to its first null.
+/// [`CbU32StringNullIncluded::to_native`] validates the entire counted payload, including any padding after that null.
+///
 /// Each optional field is present on the wire exactly when it is `Some`: encoding derives the field-presence bits of
 /// `RedirFlags` from the fields and takes every other bit from [`Self::flags`].
 ///
@@ -198,27 +201,17 @@ impl Encode for ServerRedirectionPdu {
         dst.write_u32(self.session_id);
         dst.write_u32(self.wire_flags().bits());
 
-        if let Some(value) = &self.target_net_address {
-            terminated_field(value).encode(dst)?;
-        }
+        write_unicode_field(dst, self.target_net_address.as_ref())?;
         if let Some(value) = &self.load_balance_info {
             write_bytes_field(dst, value)?;
         }
-        if let Some(value) = &self.username {
-            terminated_field(value).encode(dst)?;
-        }
-        if let Some(value) = &self.domain {
-            terminated_field(value).encode(dst)?;
-        }
+        write_unicode_field(dst, self.username.as_ref())?;
+        write_unicode_field(dst, self.domain.as_ref())?;
         if let Some(value) = &self.password {
             write_bytes_field(dst, value)?;
         }
-        if let Some(value) = &self.target_fqdn {
-            terminated_field(value).encode(dst)?;
-        }
-        if let Some(value) = &self.target_netbios_name {
-            terminated_field(value).encode(dst)?;
-        }
+        write_unicode_field(dst, self.target_fqdn.as_ref())?;
+        write_unicode_field(dst, self.target_netbios_name.as_ref())?;
         if let Some(value) = &self.tsv_url {
             write_bytes_field(dst, value)?;
         }
@@ -634,6 +627,13 @@ pub fn decode_server_redirection(user_data: &[u8]) -> DecodeResult<Option<Box<Se
         crate::rdp::headers::ShareControlPdu::ServerRedirect(redirection) => Ok(Some(redirection)),
         _ => Ok(None),
     }
+}
+
+fn write_unicode_field(dst: &mut WriteCursor<'_>, field: Option<&CbU32StringNullIncluded>) -> EncodeResult<()> {
+    if let Some(value) = field {
+        terminated_field(value).encode(dst)?;
+    }
+    Ok(())
 }
 
 // Native strings can already include terminators.

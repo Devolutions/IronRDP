@@ -306,7 +306,8 @@ fn redirection_normalizes_unterminated_username() {
     );
 }
 
-// oracle: mutant validating the entire username before splitting at the first null
+// oracle: spec MS-RDPBCGR §2.2.13.1
+// oracle: mutant validating padding after the first null
 #[test]
 fn redirection_ignores_invalid_padding_when_reading_text() {
     use ironrdp_pdu::rdp::server_redirection::redirection_text;
@@ -325,13 +326,20 @@ fn redirection_rejects_partial_code_units() {
     assert!(decode::<ServerRedirectionPdu>(wire).is_err());
 }
 
-// oracle: mutant counting or writing trailing nulls in addition to the terminator
+// oracle: spec MS-RDPBCGR §2.2.13.1 and §2.2.13.1.1
 #[test]
 fn redirection_writes_one_terminator() {
-    let packet = |value: &str| ServerRedirectionPdu {
-        username: Some(value.into()),
-        target_net_addresses: Some(vec![value.into()]),
+    let pdu = ServerRedirectionPdu {
+        username: Some("A\0\0".into()),
+        target_net_addresses: Some(vec!["A\0\0".into()]),
         ..ServerRedirectionPdu::default()
     };
-    assert_eq!(encode_vec(&packet("A\0\0")).unwrap(), encode_vec(&packet("A")).unwrap());
+    let expected = [
+        b"\0\x04\x2c\0\0\0\0\0\x04\x08\0\0".as_slice(),
+        b"\x04\0\0\0A\0\0\0",
+        b"\x0c\0\0\0\x01\0\0\0\x04\0\0\0A\0\0\0",
+        &[0; 8],
+    ]
+    .concat();
+    assert_eq!(encode_vec(&pdu).unwrap(), expected);
 }
