@@ -24,7 +24,7 @@ pub mod ffi {
             Box::new(PreconnectionBlob(ironrdp::pdu::pcb::PreconnectionBlob {
                 version: ironrdp::pdu::pcb::PcbVersion::V2,
                 id,
-                v2_payload: Some(payload.to_owned()),
+                v2_payload: Some(payload.into()),
             }))
         }
 
