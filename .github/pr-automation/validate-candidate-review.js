@@ -1,7 +1,7 @@
 "use strict";
 
 const {
-  MAXIMUM_GITHUB_INTEGER, REPO_PATH, SHA, exactKeys, invalid, linesAreInRange, linesAreValidated,
+  MAXIMUM_GITHUB_INTEGER, REPO_PATH, REVIEW_PROSE_RULE, SHA, exactKeys, invalid, linesAreInRange, linesAreValidated,
   normalizeReviewProse, normalizeText, parseJson,
   unicodeLength,
 } = require("./validation");
@@ -16,7 +16,6 @@ const FINDING_PROPERTIES = CANDIDATE_PROPERTIES.findings.items.properties;
 const MAX_SUMMARY_LENGTH = CANDIDATE_PROPERTIES.summary.maxLength;
 const MAX_TITLE_LENGTH = FINDING_PROPERTIES.title.maxLength;
 const MAX_RATIONALE_LENGTH = FINDING_PROPERTIES.rationale.maxLength;
-const PROSE_REQUIREMENTS = "must be well-formed text with a letter or number and no forbidden controls";
 const FINDING_KEYS = [
   "id", "question", "severity", "path", "start_line", "end_line", "title", "rationale",
   "confidence", "references",
@@ -48,7 +47,7 @@ function normalizeCandidateReview(raw, {
 
   const summary = normalizeReviewProse(value.summary, MAX_SUMMARY_LENGTH);
   if (!summary) {
-    return invalid(`invalid candidate review summary, ${PROSE_REQUIREMENTS}, within ${MAX_SUMMARY_LENGTH} characters`);
+    return invalid(`invalid candidate review summary, must be ${REVIEW_PROSE_RULE}, within ${MAX_SUMMARY_LENGTH} characters`);
   }
 
   const paths = new Set(changedPaths);
@@ -61,9 +60,11 @@ function normalizeCandidateReview(raw, {
     const path = typeof finding.path === "string" ? finding.path : null;
     const title = normalizeReviewProse(finding.title, MAX_TITLE_LENGTH);
     const rationale = normalizeReviewProse(finding.rationale, MAX_RATIONALE_LENGTH);
-    if (!title) return invalid(`candidate finding title ${PROSE_REQUIREMENTS}, within ${MAX_TITLE_LENGTH} characters`);
+    if (!title) {
+      return invalid(`candidate finding title must be ${REVIEW_PROSE_RULE}, within ${MAX_TITLE_LENGTH} characters`);
+    }
     if (!rationale) {
-      return invalid(`candidate finding rationale ${PROSE_REQUIREMENTS}, within ${MAX_RATIONALE_LENGTH} characters`);
+      return invalid(`candidate finding rationale must be ${REVIEW_PROSE_RULE}, within ${MAX_RATIONALE_LENGTH} characters`);
     }
     if (!id || !FINDING_ID.test(id) || ids.has(id) ||
         typeof finding.question !== "boolean" || !SEVERITIES.has(finding.severity) ||

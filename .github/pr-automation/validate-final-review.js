@@ -1,7 +1,7 @@
 "use strict";
 
 const {
-  MAXIMUM_GITHUB_INTEGER, REPO_PATH, SHA, exactKeys, invalid, isBoundedArray, linesAreInRange,
+  MAXIMUM_GITHUB_INTEGER, REPO_PATH, REVIEW_PROSE_RULE, SHA, exactKeys, invalid, isBoundedArray, linesAreInRange,
   linesAreValidated, normalizeReviewProse, normalizeText, parseJson,
   unicodeLength,
 } = require("./validation");
@@ -41,7 +41,6 @@ const MAXIMUM_GUIDANCE_BYTES = 16 * 1024;
 
 const count = (value, noun) => `${value} ${noun}${value === 1 ? "" : "s"}`;
 
-const NORMALIZED_TEXT_RULE = "text with a letter or number and no forbidden controls";
 
 function referenceKey(reference) {
   return `${reference.reviewer}\0${reference.finding_id}`;
@@ -286,7 +285,7 @@ function diagnoseDispositions(entries, candidates) {
     [unknown, "naming a candidate the specialists did not report", "unknown"],
     [duplicated, "repeating a candidate an earlier entry already covered", "duplicate"],
     [unusableRationale,
-      `with a rationale that must be ${NORMALIZED_TEXT_RULE}, within ${MAXIMUM_DISPOSITION_RATIONALE_LENGTH} characters`,
+      `with a rationale that must be ${REVIEW_PROSE_RULE}, within ${MAXIMUM_DISPOSITION_RATIONALE_LENGTH} characters`,
       `with a blank, placeholder, forbidden-control, or over ${MAXIMUM_DISPOSITION_RATIONALE_LENGTH} character rationale`],
     [malformed, "not well formed for a known reviewer", "malformed"],
   ]) {
@@ -354,7 +353,7 @@ function normalizeFinding(finding, changedPaths, changedLines, dispositions, ref
   const title = normalizeReviewProse(finding.title, MAXIMUM_TITLE_LENGTH);
   const rationale = normalizeReviewProse(finding.rationale, MAXIMUM_RATIONALE_LENGTH);
   if (!title || !rationale) {
-    return rejected(`title and rationale must be ${NORMALIZED_TEXT_RULE}; character limits: title ${MAXIMUM_TITLE_LENGTH}, rationale ${MAXIMUM_RATIONALE_LENGTH}`);
+    return rejected(`title and rationale must be ${REVIEW_PROSE_RULE}; character limits: title ${MAXIMUM_TITLE_LENGTH}, rationale ${MAXIMUM_RATIONALE_LENGTH}`);
   }
 
   const sources = [];
@@ -415,7 +414,7 @@ function validateFinalReview(raw, {
   }
   const summary = normalizeReviewProse(value.summary, MAXIMUM_SUMMARY_LENGTH);
   if (!summary) {
-    return invalid(`invalid final review summary: summary must be ${NORMALIZED_TEXT_RULE}, within ${MAXIMUM_SUMMARY_LENGTH} characters. Replace placeholders in every title and rationale too`);
+    return invalid(`invalid final review summary: summary must be ${REVIEW_PROSE_RULE}, within ${MAXIMUM_SUMMARY_LENGTH} characters. Replace placeholders in every title and rationale too`);
   }
 
   const dispositions = diagnoseDispositions(value.candidate_dispositions, candidates);

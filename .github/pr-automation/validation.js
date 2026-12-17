@@ -7,6 +7,7 @@ const SHA = /^[0-9a-f]{40}$/;
 const REPO_PATH = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$)).+$/;
 const MAXIMUM_GITHUB_INTEGER = 2_147_483_647;
 const FORBIDDEN_TEXT_CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
+const REVIEW_PROSE_RULE = "well-formed text with a letter or number and no forbidden controls";
 
 function invalid(reason) {
   return { ok: false, status: "unavailable", reason };
@@ -68,7 +69,7 @@ function linesAreValidated(path, start, end, changedLines) {
 }
 
 module.exports = {
-  MAXIMUM_GITHUB_INTEGER, REPO_PATH, SHA,
+  MAXIMUM_GITHUB_INTEGER, REPO_PATH, REVIEW_PROSE_RULE, SHA,
   exactKeys, invalid, isBoundedArray, isPlainObject, linesAreInRange, linesAreValidated,
   hasForbiddenTextControl, normalizeReviewProse, normalizeText, parseJson, unicodeLength,
 };

@@ -701,6 +701,20 @@ function maximumFinalReview({ repeatedSources = false, escaped = false } = {}) {
   };
 }
 
+function reviewExceedingPublicationLimit() {
+  const review = maximumFinalReview();
+  review.summary = "a" + "'".repeat(999);
+  review.findings = review.findings.map((finding, index) => ({
+    ...finding,
+    path: `src/${String(index).padStart(3, "0")}${"'".repeat(293)}`,
+    start_line: null,
+    end_line: null,
+    title: "a" + "'".repeat(199),
+    rationale: "a" + "'".repeat(1199),
+  }));
+  return review;
+}
+
 function maximumSpecialistAggregate() {
   return {
     head_sha: SHA,
@@ -2523,16 +2537,7 @@ test("maximum schema outputs stay accepted through action and review validation"
 });
 
 test("final review validation bounds the escaped GitHub publication body", () => {
-  const output = maximumFinalReview();
-  output.summary = "a" + "'".repeat(999);
-  output.findings = output.findings.map((finding, index) => ({
-    ...finding,
-    path: `src/${String(index).padStart(3, "0")}${"'".repeat(293)}`,
-    start_line: null,
-    end_line: null,
-    title: "a" + "'".repeat(199),
-    rationale: "a" + "'".repeat(1199),
-  }));
+  const output = reviewExceedingPublicationLimit();
   const result = validateFinalReview(output, {
     expectedSha: SHA,
     changedPaths: output.findings.map((finding) => finding.path),
@@ -5117,16 +5122,7 @@ test("writer rejects tampered publication payloads before calling GitHub", async
       },
     },
   };
-  const oversized = maximumFinalReview();
-  oversized.summary = "a" + "'".repeat(999);
-  oversized.findings = oversized.findings.map((entry, index) => ({
-    ...entry,
-    path: `src/${String(index).padStart(3, "0")}${"'".repeat(293)}`,
-    start_line: null,
-    end_line: null,
-    title: "a" + "'".repeat(199),
-    rationale: "a" + "'".repeat(1199),
-  }));
+  const oversized = reviewExceedingPublicationLimit();
   const state = {
     ok: true, mode: "review", expectedSha: SHA, labelSets: [], addLabels: [],
     expectedReviewCount: null, forced: true, protocolRelated: false,
@@ -5598,7 +5594,7 @@ test("specialist repair feedback identifies the affected prose field and its lim
     const result = validateSpecialist(candidate, { metadata });
     assert.equal(result.ok, false);
     assert.match(result.reason, field);
-    assert.match(result.reason, /no forbidden controls/);
+    assert.match(result.reason, /well-formed text with a letter or number and no forbidden controls/);
     assert.match(result.reason, limit);
   }
 });
@@ -6252,7 +6248,7 @@ test("final review diagnostics explain text normalization the schema does not en
     // The constraint and both counts are what a repair needs, so they survive even though the
     // second coordinate does not fit beside them.
     assert.match(result.reason, /1 of 1 candidate has no valid disposition/);
-    assert.match(result.reason, /1 entry with a rationale that must be text with a letter or number and no forbidden controls, within 800 characters/);
+    assert.match(result.reason, /1 entry with a rationale that must be well-formed text with a letter or number and no forbidden controls, within 800 characters/);
     assertReasonSurvivesRuntime(result.reason);
   }
 
@@ -6268,7 +6264,7 @@ test("final review diagnostics explain text normalization the schema does not en
     { ...finalOutput([disposition(1)]), summary: "verified\u0000review" }, context,
   );
   assert.equal(summary.ok, false);
-  assert.match(summary.reason, /summary must be text with a letter or number and no forbidden controls, within 1000 characters/);
+  assert.match(summary.reason, /summary must be well-formed text with a letter or number and no forbidden controls, within 1000 characters/);
 
   const finding = (changes = {}) => ({
     question: false, severity: "high", path: "src/lib.rs", start_line: 4, end_line: 4,
@@ -6279,7 +6275,7 @@ test("final review diagnostics explain text normalization the schema does not en
   for (const changes of [{ title: " " }, { rationale: "x".repeat(1201) }, { rationale: "a\u0000b" }]) {
     const result = validateFinalReview(finalOutput(accepted, [finding(changes)]), context);
     assert.equal(result.ok, false, JSON.stringify(changes));
-    assert.match(result.reason, /invalid final review finding at index 0: title and rationale must be text with a letter or number and no forbidden controls/);
+    assert.match(result.reason, /invalid final review finding at index 0: title and rationale must be well-formed text with a letter or number and no forbidden controls/);
   }
   const bothInvalid = validateFinalReview(finalOutput(accepted, [
     finding({ title: " ", rationale: "a\u0000b" }),
@@ -6384,7 +6380,7 @@ test("final review diagnostics stay factual, bounded, and free of model text", (
   }
   assert.match(rejections[0].reason, /3 of 4 candidates have no valid disposition/);
   assert.match(rejections[0].reason, /aggregate findings skeptical 1, 2, 3/);
-  assert.match(rejections[2].reason, /1 entry with a rationale that must be text/);
+  assert.match(rejections[2].reason, /1 entry with a rationale that must be well-formed text/);
 
   // A stale aggregate is still terminal rather than repairable.
   assert.equal(caught(() => validateGeneral(finalOutput([disposition(1)]), {
