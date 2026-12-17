@@ -553,3 +553,26 @@ fn file_descriptor_rejects_embedded_nulls() {
     let file = ironrdp_cliprdr::pdu::FileDescriptor::new("safe\0other");
     assert!(ironrdp_core::encode_vec(&file).is_err());
 }
+
+// oracle: mutant read past the first null or drop the last complete unit of an unterminated field
+#[rstest::rstest]
+#[case::unterminated(260)]
+#[case::embedded_null(1)]
+fn clipboard_names_stop_at_the_first_null_or_field_end(#[case] units: usize) {
+    use ironrdp_cliprdr::pdu::{ClientTemporaryDirectory, FileDescriptor};
+
+    let mut name = [b'A', 0].repeat(260);
+    if let Some(byte) = name.get_mut(units * 2) {
+        *byte = 0;
+    }
+    let mut descriptor = vec![0; 72];
+    descriptor.extend_from_slice(&name);
+    let file = ironrdp_core::decode::<FileDescriptor>(&descriptor).unwrap();
+    assert_eq!(file.name, "A".repeat(units));
+
+    let mut directory = vec![0; 2];
+    directory.extend_from_slice(&520u32.to_le_bytes());
+    directory.extend_from_slice(&name);
+    let dir = ironrdp_core::decode::<ClientTemporaryDirectory<'_>>(&directory).unwrap();
+    assert_eq!(dir.temporary_directory_path().unwrap(), "A".repeat(units));
+}

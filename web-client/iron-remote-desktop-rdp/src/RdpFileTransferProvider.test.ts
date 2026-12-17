@@ -1749,3 +1749,25 @@ describe('download flow edge cases', () => {
         provider.dispose();
     });
 });
+
+it('keeps file handles aligned when an invalid upload entry precedes a valid file', async () => {
+    const { provider, session } = setupProvider();
+    const { completion } = provider.uploadFiles([
+        new File(['wrong'], 'bad\0name'),
+        new File(['large'], '\u{1f600}'.repeat(130)),
+        new File(['right'], 'good.txt'),
+    ]);
+    expect(session.invokeExtension).toHaveBeenCalledWith({
+        ident: 'initiate_file_copy',
+        value: [expect.objectContaining({ name: 'good.txt' })],
+    });
+    // @ts-expect-error - private callback driven by the WASM layer
+    provider.handleLock(7);
+    // @ts-expect-error - private callback driven by the WASM layer
+    provider.handleFileContentsRequest({ streamId: 1, index: 0, flags: 2, position: 0, size: 5, dataId: 7 });
+    await completion;
+    expect(session.invokeExtension).toHaveBeenCalledWith({
+        ident: 'submit_file_contents',
+        value: { stream_id: 1, is_error: false, data: new Uint8Array([114, 105, 103, 104, 116]) },
+    });
+});

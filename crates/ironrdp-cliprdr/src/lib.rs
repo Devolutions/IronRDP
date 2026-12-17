@@ -1634,7 +1634,7 @@ impl<R: Role> Cliprdr<R> {
     /// ## Validation
     ///
     /// Per [MS-RDPECLIP] 2.2.5.2.3.1, file names are validated against the following constraints:
-    /// - Maximum length: 259 characters (leaving room for null terminator in 260-character field)
+    /// - At most 259 UTF-16 units including the relative path and separator, with no embedded nulls
     /// - File name must not be empty
     ///
     /// Invalid file descriptors are logged and skipped; if all descriptors are invalid,
@@ -1677,8 +1677,8 @@ impl<R: Role> Cliprdr<R> {
                 if file.name.is_empty() {
                     warn!(name = %file.name, "Skipping file with empty name");
                     false
-                } else if !file.has_valid_wire_name() {
-                    warn!("Skipping file with an embedded null or oversized wire name");
+                } else if file.checked_wire_name().is_none() {
+                    warn!(name = ?file.name, path = ?file.relative_path, "Skipping file with an embedded null or oversized wire name");
                     false
                 } else if file_clip_no_file_paths && wire_is_absolute {
                     warn!(

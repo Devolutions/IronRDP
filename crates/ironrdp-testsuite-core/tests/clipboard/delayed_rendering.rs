@@ -336,8 +336,6 @@ fn file_copy_validation_counts_utf16_code_units() {
     let files = vec![
         FileDescriptor::new(valid_name.clone()),
         FileDescriptor::new(invalid_name),
-        FileDescriptor::new("bad\0name"),
-        FileDescriptor::new("b.txt").with_relative_path("bad\0path"),
         FileDescriptor::new("b.txt").with_relative_path(invalid_path),
     ];
 
@@ -388,4 +386,18 @@ fn initiate_file_copy_requires_stream_fileclip_enabled() {
         result.is_err(),
         "Should return Err when STREAM_FILECLIP_ENABLED is not negotiated"
     );
+}
+
+// oracle: spec MS-RDPECLIP §2.2.5.2.3.1 terminates cFileName at the first null.
+#[test]
+fn file_copy_skips_embedded_nulls() {
+    let mut cliprdr = new_ready_cliprdr();
+    let valid = FileDescriptor::new("valid.txt");
+    let files = vec![
+        FileDescriptor::new("bad\0name"),
+        FileDescriptor::new("b.txt").with_relative_path("bad\0path"),
+        valid.clone(),
+    ];
+    cliprdr.initiate_file_copy(files).unwrap();
+    assert_eq!(cliprdr.__test_local_file_list().as_ref().unwrap().files, [valid]);
 }

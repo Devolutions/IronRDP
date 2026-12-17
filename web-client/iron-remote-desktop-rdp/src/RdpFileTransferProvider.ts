@@ -725,7 +725,12 @@ export class RdpFileTransferProvider {
         this.retainedFiles = undefined;
 
         // Normalize: accept both plain File[] (backward compat) and DroppedFile[]
-        const dropped: DroppedFile[] = RdpFileTransferProvider.normalizeToDroppedFiles(files);
+        // Filter before building either metadata or handles, so wire indices also identify
+        // the right files on re-paste. The 260-WCHAR slot includes the terminating NUL.
+        const dropped = RdpFileTransferProvider.normalizeToDroppedFiles(files).filter(({ name, path }) => {
+            const wireName = path !== undefined && path.length > 0 ? path + '\\' + name : name;
+            return name.length > 0 && wireName.length < 260 && !wireName.includes('\0');
+        });
 
         // Generate unique transfer IDs for each entry in the batch
         const transferIds = new Map<number, number>();

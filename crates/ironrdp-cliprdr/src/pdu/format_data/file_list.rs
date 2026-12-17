@@ -7,8 +7,9 @@ use ironrdp_pdu::utils::{combine_u64, split_u64};
 use ironrdp_str::fixed::FixedString;
 use ironrdp_str::unframed::UnframedString;
 
-/// Maximum file name field size in bytes (260 UTF-16 code units * 2 bytes per code unit).
-const NAME_LENGTH: usize = FixedString::<260>::WIRE_SIZE;
+/// MS-RDPECLIP 2.2.5.2.3.1 counts the terminating WCHAR in cFileName.
+const NAME_WIRE_UNITS: usize = 260;
+const NAME_LENGTH: usize = FixedString::<NAME_WIRE_UNITS>::WIRE_SIZE;
 
 /// Defense-in-depth limit on the number of file descriptors in a single
 /// [`PackedFileList`]. This prevents memory exhaustion from crafted payloads
@@ -72,11 +73,8 @@ bitflags! {
 ///
 /// # Encoding constraints
 ///
-/// The wire `cFileName` field is 520 bytes (260 UTF-16 code units).
-/// [`Encode::encode`] will return an error if the reconstructed wire name
-/// (`relative_path` + `\` + `name`) exceeds this limit. Callers that
-/// construct descriptors directly (rather than via decode) must ensure
-/// the combined name fits.
+/// The wire field holds 259 UTF-16 code units and a terminating null.
+/// [Encode::encode] rejects embedded nulls and longer names, including the relative path and separator.
 ///
 /// [2.2.5.2.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeclip/a765d784-2b39-4b88-9faa-88f8666f9c35
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,13 +151,15 @@ impl FileDescriptor {
         path.encode_utf16()
             .chain((!path.is_empty()).then_some(u16::from(b'\\')))
             .chain(self.name.encode_utf16())
-            .take(NAME_LENGTH / 2)
+            .take(NAME_WIRE_UNITS)
     }
 
-    pub(crate) fn has_valid_wire_name(&self) -> bool {
-        self.wire_name()
-            .enumerate()
-            .all(|(index, unit)| unit != 0 && index + 1 < NAME_LENGTH / 2)
+    pub(crate) fn checked_wire_name(&self) -> Option<FixedString<NAME_WIRE_UNITS>> {
+        let units: Vec<_> = self.wire_name().collect();
+        if units.contains(&0) {
+            return None;
+        }
+        FixedString::from_wire_units(units).ok()
     }
 }
 
@@ -195,12 +195,9 @@ impl Encode for FileDescriptor {
         dst.write_u32(size_hi);
         dst.write_u32(size_lo);
 
-        if !self.has_valid_wire_name() {
-            return Err(ironrdp_core::invalid_field_err!("cFileName", "invalid or oversized file name", in: dst));
-        }
-        let name = FixedString::<260>::from_wire_units(self.wire_name().collect())
-            .map_err(|_| ironrdp_core::invalid_field_err!("cFileName", "file name exceeds 259 WCHARs", in: dst))?;
-        name.encode(dst)
+        self.checked_wire_name()
+            .ok_or_else(|| ironrdp_core::invalid_field_err!("cFileName", "invalid or oversized file name", in: dst))?
+            .encode(dst)
     }
 
     fn name(&self) -> &'static str {
