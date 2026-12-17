@@ -165,17 +165,6 @@ impl EncodedString {
 
 /// An opaque password or cookie.
 /// Only the consumer can decide whether to read it as text.
-///
-/// ```
-/// use ironrdp_str::encoded::{Encoding, SecretString};
-/// use zeroize::{Zeroize, ZeroizeOnDrop};
-///
-/// fn wiped_on_drop<T: ZeroizeOnDrop>() {}
-/// wiped_on_drop::<SecretString>();
-/// let mut secret = SecretString::from_wire(Encoding::Unicode, vec![65, 0]);
-/// secret.zeroize();
-/// assert!(secret.as_bytes().is_empty());
-/// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretString(EncodedString);
 

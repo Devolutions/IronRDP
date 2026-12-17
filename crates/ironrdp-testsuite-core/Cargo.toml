@@ -37,6 +37,7 @@ openh264 = { version = "0.9", optional = true, default-features = false, feature
 visibility = { version = "0.1", optional = true }
 
 [dev-dependencies]
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 anyhow = "1"
 async-trait = "0.1"
 expect-test.workspace = true

@@ -4309,6 +4309,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "visibility",
+ "zeroize",
 ]
 
 [[package]]

@@ -21,14 +21,14 @@ fn ansi_conversion_uses_the_declared_page() {
     assert_eq!(encoded, value);
 }
 
-// oracle: regression. Even numeric bytes must be absent from secret diagnostics.
+// oracle: mutant. Even numeric bytes must be absent from secret diagnostics.
 #[test]
 fn secret_debug_hides_wire_bytes() {
     let secret = SecretString::from_native(Encoding::Unicode, "hidden").unwrap();
     assert_eq!(format!("{secret:?}"), "SecretString([REDACTED])");
 }
 
-// oracle: regression. Reading text cannot consume or rewrite a cookie.
+// oracle: mutant. Reading text cannot consume or rewrite a cookie.
 #[test]
 fn reading_a_text_shaped_cookie_preserves_the_original() {
     let cookie = SecretString::from_wire(Encoding::Unicode, vec![65, 0]);
@@ -36,7 +36,7 @@ fn reading_a_text_shaped_cookie_preserves_the_original() {
     assert_eq!(cookie.as_bytes(), &[65, 0]);
 }
 
-// oracle: reference. U+1F600 encodes as surrogate pair D83D DE00 or four UTF-8 bytes.
+// oracle: reference Unicode Standard Table 3-5 and Table 3-6. U+1F600 encodes as surrogate pair D83D DE00 or four UTF-8 bytes.
 #[rstest::rstest]
 #[case::utf16(Encoding::Unicode, [0x3d, 0xd8, 0, 0xde])]
 #[case::utf8(Encoding::Ansi(65001), [0xf0, 0x9f, 0x98, 0x80])]
@@ -47,7 +47,7 @@ fn built_in_encodings_bypass_legacy_mappings(#[case] encoding: Encoding, #[case]
     assert_eq!(&**secret.to_native_with(|_, _| unreachable!()).unwrap(), text);
 }
 
-// oracle: regression. Invalid text stays available for opaque forwarding without substitution.
+// oracle: mutant. Invalid text stays available for opaque forwarding without substitution.
 #[rstest::rstest]
 #[case::surrogate(Encoding::Unicode, &[0, 0xd8], ConversionError::InvalidEncoding)]
 #[case::partial_unit(Encoding::Unicode, &[0], ConversionError::InvalidEncoding)]
@@ -68,7 +68,7 @@ fn failed_conversion_preserves_the_wire_payload(
     assert_eq!(value.as_bytes(), bytes);
 }
 
-// oracle: regression. A legacy page never silently falls back to UTF-8.
+// oracle: mutant. A legacy page never silently falls back to UTF-8.
 #[test]
 fn sending_legacy_text_requires_a_mapping() {
     assert_eq!(
@@ -77,7 +77,7 @@ fn sending_legacy_text_requires_a_mapping() {
     );
 }
 
-// oracle: regression. Neither input nor a custom conversion may introduce an embedded terminator.
+// oracle: mutant. Neither input nor a custom conversion may introduce an embedded terminator.
 #[test]
 fn mappings_cannot_introduce_a_terminator() {
     let page = Encoding::Ansi(1252);
@@ -94,4 +94,37 @@ fn mappings_cannot_introduce_a_terminator() {
         SecretString::from_native(page, "a\0b").unwrap_err(),
         ConversionError::EmbeddedNul
     );
+}
+
+// oracle: mutant. Removing explicit wiping leaves the original bytes accessible.
+#[test]
+fn explicit_wipe_clears_secret_storage() {
+    use zeroize::{Zeroize as _, ZeroizeOnDrop};
+
+    fn wiped_on_drop<T: ZeroizeOnDrop>() {}
+    wiped_on_drop::<SecretString>();
+    let mut secret = SecretString::from_wire(Encoding::Unicode, vec![65, 0]);
+    secret.zeroize();
+    assert!(secret.as_bytes().is_empty());
+}
+
+proptest::proptest! {
+    // oracle: property round-trip
+    #[test]
+    fn built_in_encodings_round_trip(text in "[^\\x00]{0,96}") {
+        for encoding in [Encoding::Unicode, Encoding::Ansi(65001)] {
+            let encoded = EncodedString::from_native(encoding, &text).unwrap();
+            proptest::prop_assert_eq!(encoded.to_native().unwrap(), text.as_str());
+        }
+    }
+
+    // oracle: reference Rust strict UTF-16 decoding over little-endian pairs.
+    #[test]
+    fn opaque_unicode_preserves_arbitrary_bytes(bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..128)) {
+        let units = bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect::<Vec<_>>();
+        let valid = bytes.len() % 2 == 0 && !units.contains(&0) && String::from_utf16(&units).is_ok();
+        let secret = SecretString::from_wire(Encoding::Unicode, bytes.clone());
+        proptest::prop_assert_eq!(secret.to_native().is_ok(), valid);
+        proptest::prop_assert_eq!(secret.as_bytes(), bytes.as_slice());
+    }
 }
