@@ -29,12 +29,12 @@ use ironrdp_dvc::DynamicChannelId;
 use ironrdp_error::ResultExt as _;
 #[cfg(feature = "usb")]
 use ironrdp_pdu::PduError;
-use ironrdp_pdu::codecs::rfx::Quant;
+use ironrdp_pdu::codecs::rfx::{OperatingMode, Quant};
 use ironrdp_pdu::gcc::ChannelName;
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::rdp::capability_sets::{
     BitmapCodecs, CapabilitySet, CmdFlags, Codec, CodecProperty, EntropyBits, GeneralExtraFlags,
-    LargePointerSupportFlags, RemoteFxContainer,
+    LargePointerSupportFlags, RemoteFxContainer, RfxICapFlags,
 };
 pub use ironrdp_pdu::rdp::client_info::Credentials;
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
@@ -197,6 +197,9 @@ const FINALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The budget also covers the server's own work in this phase, including a
 /// configured credential validator, so a validator that hangs is cut off here
 /// too.
+///
+/// An embedder overrides it with `with_negotiation_timeout` on
+/// [`RdpServer::builder`].
 ///
 /// `tests/server/negotiation_timeout.rs` in `ironrdp-testsuite-core` pins this
 /// value; change both together.
@@ -1020,6 +1023,9 @@ pub struct RdpServerOptions {
     /// The message limit of a dynamic channel whose processor sets none.
     /// Set with `with_max_dynamic_channel_message_size` on [`RdpServer::builder`].
     pub max_dynamic_channel_message_size: Option<usize>,
+    /// How long negotiation and authentication may take, or `None` for 60 s.
+    /// Set with `with_negotiation_timeout` on [`RdpServer::builder`].
+    pub negotiation_timeout: Option<Duration>,
 }
 
 impl RdpServerOptions {
@@ -1124,10 +1130,20 @@ fn graphics_pipeline_output(_display: &DisplayContext) -> ServerResult<Option<(u
 /// Picks the RemoteFX codec, its codec id and entropy coder out of the client's
 /// [2.2.7.2.10.1.1] Bitmap Codec (TS_BITMAPCODEC) list.
 ///
-/// `CODEC_GUID_REMOTEFX` wins over `CODEC_GUID_IMAGE_REMOTEFX` whatever the order of the
+/// `CODEC_GUID_IMAGE_REMOTEFX` wins over `CODEC_GUID_REMOTEFX` whatever the order of the
 /// client's list, so that the choice, and with it the surface command that carries the data,
 /// does not depend on that order. Each codec is a candidate only when the server enables it.
+/// Image mode makes every frame self-contained: Windows App's msrdc 1.2.7430, which offers both,
+/// disconnects on the second video-mode frame, and decodes image-mode frames as mstsc does.
 ///
+/// The operational mode follows the [2.2.1.1.1.1.1] TS_RFX_ICAP of the picked entropy coder, as [3.1.5.1] Processing
+/// the TS_RFX_CLNT_CAPS_CONTAINER Message requires: `CODEC_MODE` means image mode, its absence video mode. When several capabilities list that coder,
+/// any one with `CODEC_MODE` makes it image mode, whatever their order: image mode is the one mode every such
+/// decoder supports. [2.2.7.2.10.1.1] defines `CODEC_GUID_IMAGE_REMOTEFX` as RemoteFX in image mode, so that codec
+/// stays in image mode.
+///
+/// [2.2.1.1.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/02ff8a2d-ba59-430d-917e-48ee90a6bc76
+/// [3.1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/b253aeab-5120-4b05-8061-7c51e8e9750f
 /// [2.2.7.2.10.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/86507fed-a0ee-4242-b802-237534a8f65e
 #[cfg_attr(feature = "__test", visibility::make(pub))]
 fn pick_remotefx_codec(
@@ -1135,7 +1151,7 @@ fn pick_remotefx_codec(
     codecs: &[Codec],
     remote_fx: bool,
     image_remote_fx: bool,
-) -> Option<(EntropyBits, u8, RemoteFxCodec)> {
+) -> Option<(EntropyBits, u8, RemoteFxCodec, OperatingMode)> {
     let pick = |wanted: RemoteFxCodec| {
         codecs.iter().find_map(|codec| {
             let caps = match (&codec.property, wanted) {
@@ -1145,14 +1161,24 @@ fn pick_remotefx_codec(
                 }
                 _ => return None,
             };
-            let offered = caps.caps_data.0.0.iter().map(|icap| icap.entropy_bits);
-            pick_remotefx_entropy_coder(preferred, offered).map(|entropy_bits| (entropy_bits, codec.id, wanted))
+            let icaps = &caps.caps_data.0.0;
+            let entropy_bits = pick_remotefx_entropy_coder(preferred, icaps.iter().map(|icap| icap.entropy_bits))?;
+            let image_mode = wanted == RemoteFxCodec::ImageRemoteFx
+                || icaps
+                    .iter()
+                    .any(|icap| icap.entropy_bits == entropy_bits && icap.flags.contains(RfxICapFlags::CODEC_MODE));
+            let mode = if image_mode {
+                OperatingMode::IMAGE_MODE
+            } else {
+                OperatingMode::empty()
+            };
+            Some((entropy_bits, codec.id, wanted, mode))
         })
     };
 
     [
-        (RemoteFxCodec::RemoteFx, remote_fx),
         (RemoteFxCodec::ImageRemoteFx, image_remote_fx),
+        (RemoteFxCodec::RemoteFx, remote_fx),
     ]
     .into_iter()
     .filter(|&(_, enabled)| enabled)
@@ -2217,6 +2243,8 @@ struct PendingConnection {
     security: RdpServerSecurity,
     acceptor: Acceptor,
     credentials_handler: ServerCredentialsHandler,
+    /// The embedder's negotiation timeout, or `None` for [`NEGOTIATION_TIMEOUT`].
+    negotiation_timeout: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -2300,6 +2328,7 @@ impl PendingConnection {
             security,
             acceptor,
             credentials_handler,
+            negotiation_timeout: None,
         }
     }
 
@@ -2316,7 +2345,7 @@ impl PendingConnection {
     /// caller should abandon the connection quietly rather than treat it as a
     /// connection error (preserving the pre-existing `return Ok(())` behaviour).
     ///
-    /// Bounded by [`NEGOTIATION_TIMEOUT`].
+    /// Bounded by the server's negotiation timeout, [`NEGOTIATION_TIMEOUT`] by default.
     async fn negotiate_and_authenticate<S>(
         self,
         stream: S,
@@ -2325,16 +2354,12 @@ impl PendingConnection {
     where
         S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
     {
-        match tokio::time::timeout(
-            NEGOTIATION_TIMEOUT,
-            self.negotiate_and_authenticate_unbounded(stream, tls),
-        )
-        .await
-        {
+        let timeout = self.negotiation_timeout.unwrap_or(NEGOTIATION_TIMEOUT);
+        match tokio::time::timeout(timeout, self.negotiate_and_authenticate_unbounded(stream, tls)).await {
             Ok(result) => result,
             Err(_) => {
                 warn!(
-                    timeout = ?NEGOTIATION_TIMEOUT,
+                    ?timeout,
                     "Negotiation and authentication did not finish in time, dropping the connection"
                 );
                 Err(ServerError::io(
@@ -2357,6 +2382,7 @@ impl PendingConnection {
             security,
             mut acceptor,
             mut credentials_handler,
+            negotiation_timeout: _,
         } = self;
         let security = &security;
         let framed = TokioFramed::new(stream);
@@ -2544,6 +2570,7 @@ impl ConnectionDriver {
             gfx_handle: None,
             pointer_cache_size: 0,
             color_pointer_cache_size: 0,
+            max_pointer_size: 32,
         };
         Self::new(stage, display, None)
     }
@@ -2784,6 +2811,9 @@ const FINAL_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Up to [`MAX_CONCURRENT_CANDIDATES`] candidates negotiate at once, so a
 /// candidate that stalls its handshake holds one slot for this long, not the
 /// whole server.
+///
+/// `tests/server/negotiation_timeout.rs` in `ironrdp-testsuite-core` pins this
+/// value; change both together.
 const CANDIDATE_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How many candidates `run()`'s race negotiates at once under
@@ -3795,6 +3825,7 @@ impl RdpServer {
             gfx_handle,
             pointer_cache_size: 0,
             color_pointer_cache_size: 0,
+            max_pointer_size: 32,
         }
     }
 
@@ -4125,6 +4156,7 @@ impl RdpServer {
                 ..ServerCredentialsHandler::default()
             },
         );
+        pending.negotiation_timeout = self.opts.negotiation_timeout;
         pending.acceptor.set_credssp_backend(self.credssp_backend);
         refuse_logon_if_asked(&mut pending, self.connection_handler.as_ref(), peer);
         // The response that advertises the graphics pipeline goes out before any channel is attached, so only the
@@ -6391,13 +6423,6 @@ impl RdpServer {
                     surface_flags = c.flags;
                 }
                 CapabilitySet::BitmapCodecs(BitmapCodecs(codecs)) => {
-                    // FIXME: The encoder operates in image mode only.
-                    //
-                    // See [MS-RDPRFX] 3.1.1.1 "State Machine" for the
-                    // implementation of the video mode, which allows
-                    // skipping the header for each image.
-                    //
-                    // We should distinguish parameters for both modes.
                     if let Some(remotefx) = pick_remotefx_codec(
                         self.opts.remotefx_entropy_coder,
                         &codecs,
@@ -6481,6 +6506,7 @@ impl RdpServer {
         if omit_bitmap_compression_header {
             encoder.omit_bitmap_compression_header();
         }
+        conn.display.max_pointer_size = encoder.max_pointer_size();
         conn.display.pointer_cache_size = pointer_cache_size;
         conn.display.color_pointer_cache_size = color_pointer_cache_size;
 
@@ -7592,6 +7618,7 @@ mod preempt_tests {
                 udp_bind_addr: None,
                 max_static_channel_message_size: None,
                 max_dynamic_channel_message_size: None,
+                negotiation_timeout: None,
             },
             creds: None,
             credssp_backend: CredsspBackend::default(),

@@ -1263,6 +1263,9 @@ pub struct ConfigBuilder {
     rail_system_parameters: Option<Vec<ironrdp_rail::pdu::ClientSystemParameter>>,
 
     transport: TransportKind,
+    /// Negotiate TLS and CredSSP over a named pipe or Hyper-V socket instead of standard RDP security.
+    #[cfg(windows)]
+    local_transport_enhanced_security: bool,
     #[cfg(feature = "udp")]
     udp_transport_enabled: bool,
     #[cfg(feature = "udp")]
@@ -1993,6 +1996,23 @@ impl ConfigBuilder {
             }
         }
         self.transport = transport;
+        self
+    }
+
+    /// Negotiates TLS and CredSSP over a local transport (a named pipe or a Hyper-V socket), as over TCP.
+    ///
+    /// Local transports default to requesting only standard RDP security (no protocol flag in the
+    /// [2.2.1.1.1] RDP Negotiation Request), which Windows Sandbox and WSLg expect. A server that requires NLA
+    /// on its local endpoint too, such as one authenticating each connection with a generated password, needs
+    /// this; [`with_credssp`](Self::with_credssp) and [`with_tls`](Self::with_tls) then apply as they do over
+    /// TCP. Other transports always negotiate enhanced security, so [`build`](Self::build) rejects this option
+    /// with them.
+    ///
+    /// [2.2.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/902b090b-9cb3-4efc-92bf-ee13373371e3
+    #[cfg(windows)]
+    #[must_use]
+    pub fn with_local_transport_enhanced_security(mut self, enabled: bool) -> Self {
+        self.local_transport_enhanced_security = enabled;
         self
     }
 
@@ -3149,10 +3169,17 @@ impl ConfigBuilder {
         // TCP/gateway paths on enhanced security by default.
         // Check before consuming `self.transport` below.
         #[cfg(windows)]
-        let enable_standard_rdp_security = matches!(
+        let local_transport = matches!(
             &self.transport,
             TransportKind::NamedPipe { .. } | TransportKind::HvSocket { .. }
         );
+        #[cfg(windows)]
+        anyhow::ensure!(
+            local_transport || !self.local_transport_enhanced_security,
+            "local transport enhanced security applies only to a named pipe or Hyper-V socket transport"
+        );
+        #[cfg(windows)]
+        let enable_standard_rdp_security = local_transport && !self.local_transport_enhanced_security;
         #[cfg(not(windows))]
         let enable_standard_rdp_security = false;
 

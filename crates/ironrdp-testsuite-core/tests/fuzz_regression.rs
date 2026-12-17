@@ -285,6 +285,13 @@ fn rdpnano_ice_oracle_accepts_what_the_writers_normalize() {
     rdpnano_ice_parse(&servers);
 }
 
+// oracle: mutant no panic, dead keys typing nothing, and only held keys coming up, over the hand-built coverage seeds for French AltGr and dead keys and Swiss German lock keys and keypad
+// oracle: regression crates/ironrdp-testsuite-core/test_data/fuzz_regression/keyboard_layout_events/e1_release_with_both_prefixes.bin (the CI crash of an E1 key released with both prefix flags)
+#[test]
+fn check_keyboard_layout_events() {
+    check!(keyboard_layout_events);
+}
+
 // oracle: property round-trip, over the MS-RDPEWA 2.2.2.2 example response, bare and behind an S_OK HRESULT
 #[test]
 fn check_rdpewa_credentials() {

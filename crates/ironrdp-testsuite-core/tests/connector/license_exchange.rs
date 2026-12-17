@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ironrdp_connector::{
     ClientConnector, ClientConnectorState, Config, ConnectorResult, LicenseCache, LicenseExchangeState, LicenseRng,
@@ -15,6 +15,7 @@ use ironrdp_pdu::rdp::server_license::{
     ServerCertificate, ServerLicenseRequest,
 };
 use ironrdp_pdu::x224::X224;
+use ironrdp_str::prefixed::CbU32StringNullIncluded;
 use proptest::prelude::*;
 
 const USER_CHANNEL_ID: u16 = 1002;
@@ -52,7 +53,19 @@ impl LicenseCache for StoredLicense {
 }
 
 /// Enters the licensing exchange and answers a Server License Request.
-fn answer_license_request(mut connector: ClientConnector) -> (Vec<u8>, LicenseEncryptionData) {
+fn answer_license_request(connector: ClientConnector) -> (Vec<u8>, LicenseEncryptionData) {
+    let product_info = ProductInfo {
+        version: 0x60000,
+        company_name: "Microsoft Corporation".into(),
+        product_id: "A02".into(),
+    };
+    answer_license_request_for_product(connector, product_info)
+}
+
+fn answer_license_request_for_product(
+    mut connector: ClientConnector,
+    product_info: ProductInfo,
+) -> (Vec<u8>, LicenseEncryptionData) {
     // A Server License Request on the I/O channel, carrying a proprietary certificate with a 512-bit key.
     let server_license_request = {
         let license = LicensePdu::ServerLicenseRequest(ServerLicenseRequest {
@@ -66,11 +79,7 @@ fn answer_license_request(mut connector: ClientConnector) -> (Vec<u8>, LicenseEn
                 preamble_message_size: 0,
             },
             server_random: vec![0x44; RANDOM_NUMBER_SIZE],
-            product_info: ProductInfo {
-                version: 0x60000,
-                company_name: "Microsoft Corporation".to_owned(),
-                product_id: "A02".to_owned(),
-            },
+            product_info,
             server_certificate: Some(ServerCertificate {
                 issued_permanently: true,
                 certificate: CertificateType::Proprietary(ProprietaryCertificate {
@@ -207,4 +216,42 @@ fn each_connection_gets_new_values_from_the_default_rng() {
         first_encryption_data.premaster_secret,
         second_encryption_data.premaster_secret
     );
+}
+
+#[derive(Debug, Default)]
+struct RecordingCache(OnceLock<LicenseInformation>);
+
+impl LicenseCache for RecordingCache {
+    fn get_license(&self, license_info: LicenseInformation) -> ConnectorResult<Option<Vec<u8>>> {
+        self.0.get_or_init(|| license_info);
+        Ok(None)
+    }
+
+    fn store_license(&self, _license_info: LicenseInformation) -> ConnectorResult<()> {
+        Ok(())
+    }
+}
+
+// oracle: spec MS-RDPELE §2.2.2.1.1 and §2.2.2.6.1
+#[test]
+fn license_cache_lookup_preserves_product_code_units() {
+    let cache = Arc::new(RecordingCache::default());
+    let config = Config {
+        license_cache: Some(Arc::<RecordingCache>::clone(&cache)),
+        ..super::test_config()
+    };
+    let connector = ClientConnector::new(config, "127.0.0.1:12345".parse().unwrap());
+    let company = [0x0041, 0, 0xd800, 0x0042];
+    let product = [0xdc00, 0, 0x0043];
+    let product_info = ProductInfo {
+        version: 0x60000,
+        company_name: CbU32StringNullIncluded::from_wire_units(company.to_vec()),
+        product_id: CbU32StringNullIncluded::from_wire_units(product.to_vec()),
+    };
+
+    answer_license_request_for_product(connector, product_info);
+
+    let lookup = cache.0.get().expect("expected a license cache lookup");
+    assert_eq!(lookup.company_name.to_wire_units().as_ref(), company);
+    assert_eq!(lookup.product_id.to_wire_units().as_ref(), product);
 }

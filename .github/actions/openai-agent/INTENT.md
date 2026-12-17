@@ -46,7 +46,8 @@ Reasoning remains separate from tool-call accumulation.
 An omitted choice index is accepted only for a single-choice chunk, and one complete index-less tool-call envelope is accepted only when the response contains no indexed fragments.
 Every accepted stream carries a terminal finish reason so cleanly truncated responses are retried rather than accepted.
 After that terminal reason, the conventional `choices: []` usage-only tail is preserved unchanged.
-The only accepted nonempty tail is one choice with an empty delta and an omitted, null, or matching finish reason, which maintains compatibility with providers that include usage metadata there.
+A single choice with an empty delta and an omitted, null, or matching finish reason is accepted after completion.
+A usage chunk may also contain one choice that repeats the terminal finish reason with exactly `{"content":"","role":"assistant"}` as its delta.
 Every other nonempty post-finish tail remains a structural violation, even when its only keys carry empty or null text.
 Missing optional reasoning or usage metadata makes diagnostics incomplete but does not invalidate otherwise acceptable text.
 

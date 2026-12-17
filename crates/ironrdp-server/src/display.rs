@@ -399,6 +399,21 @@ pub struct DisplayContext {
     /// The `cache_index` of a [`ColorPointer`] sent as a Color Pointer Update must be less than this;
     /// one promoted to a Large Pointer Update is checked against [`Self::pointer_cache_size`].
     pub color_pointer_cache_size: u16,
+
+    /// The largest [`ColorPointer`] width and height, in pixels, that the server sends; a larger one is dropped. An
+    /// [`RGBAPointer`] gets the same limit while [`Self::pointer_cache_size`] is nonzero, and is dropped at any size
+    /// while it is 0.
+    ///
+    /// It is 384 when the client's MS-RDPBCGR [2.2.7.2.7] Large Pointer Capability Set has
+    /// `LARGE_POINTER_FLAG_384x384` and [`Self::pointer_cache_size`] is nonzero, as the Large Pointer Update needs
+    /// both; otherwise 96 with `LARGE_POINTER_FLAG_96x96` and 32 without. A [`LargePointer`] needs both as well.
+    ///
+    /// A [`ColorPointer`] within the Color Pointer Update ceiling (96 or 32) goes as a Color Pointer Update, so its
+    /// `cache_index` must also be less than [`Self::color_pointer_cache_size`]; while that is 0, only a larger one,
+    /// promoted to a Large Pointer Update, is sent.
+    ///
+    /// [2.2.7.2.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/4ef45f93-42a2-4989-9308-9e1fd5eedd3e
+    pub max_pointer_size: u16,
 }
 
 impl core::fmt::Debug for DisplayContext {
@@ -407,6 +422,7 @@ impl core::fmt::Debug for DisplayContext {
             .field("display_suppressed", &self.display_suppressed)
             .field("autodetect", &self.autodetect)
             .field("pointer_cache_size", &self.pointer_cache_size)
+            .field("max_pointer_size", &self.max_pointer_size)
             .field("color_pointer_cache_size", &self.color_pointer_cache_size)
             .finish_non_exhaustive()
     }

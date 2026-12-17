@@ -20,6 +20,7 @@ doctest = false
 # Internal (PRIVATE!) features used to aid testing.
 # Don't rely on these whatsoever. They may disappear at any time.
 __test = ["dep:visibility"]
+__bench = []
 
 [dependencies]
 bit_field = "0.10"

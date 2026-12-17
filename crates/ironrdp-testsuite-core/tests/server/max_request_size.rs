@@ -2,6 +2,7 @@ use core::num::{NonZeroU16, NonZeroUsize};
 
 use ironrdp_core::decode;
 use ironrdp_pdu::bitmap::BitmapUpdateData;
+use ironrdp_pdu::codecs::rfx::OperatingMode;
 use ironrdp_pdu::rdp::capability_sets::{
     CapabilitySet, CmdFlags, EntropyBits, LargePointerSupportFlags, MultifragmentUpdate,
 };
@@ -73,7 +74,12 @@ fn encoder(codec: Codec, width: u16, height: u16, max_request_size: u32) -> Upda
             CmdFlags::SET_SURFACE_BITS
         }
         Codec::RemoteFx => {
-            codecs.set_remotefx_codec(Some((EntropyBits::Rlgr3, 1, RemoteFxCodec::RemoteFx)));
+            codecs.set_remotefx_codec(Some((
+                EntropyBits::Rlgr3,
+                1,
+                RemoteFxCodec::RemoteFx,
+                OperatingMode::empty(),
+            )));
             CmdFlags::SET_SURFACE_BITS
         }
     };

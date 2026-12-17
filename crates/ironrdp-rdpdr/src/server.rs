@@ -897,10 +897,16 @@ impl RdpdrServer {
     /// Opens or creates a file on a client-redirected drive.
     ///
     /// `file_attributes` is fixed at none (the client applies its own defaults) and
-    /// `shared_access` at [`SharedAccess::all`] (don't lock out other opens). Neither
+    /// `shared_access` at read, write and delete sharing (don't lock out other opens).
+    /// [2.2.13] SMB2 CREATE Request defines only those three ShareAccess bits, and
+    /// [2.1.5.1] Server Requests an Open of a File fails an open with
+    /// `STATUS_INVALID_PARAMETER` when ShareAccess is not a valid value. Neither
     /// is caller-configurable yet: covering that would mean widening this method's
     /// signature or exposing the internal request-building path, and no embedder has
     /// needed it so far.
+    ///
+    /// [2.2.13]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/e8fb45c1-a03d-44ca-b7ae-47385cfd7997
+    /// [2.1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/8ada5fbe-db4e-49fd-aef6-20d54b748e40
     pub fn drive_create(
         &mut self,
         device_id: u32,
@@ -921,7 +927,9 @@ impl RdpdrServer {
             desired_access,
             allocation_size: 0,
             file_attributes: FileAttributes::empty(),
-            shared_access: SharedAccess::all(),
+            shared_access: SharedAccess::FILE_SHARE_READ
+                | SharedAccess::FILE_SHARE_WRITE
+                | SharedAccess::FILE_SHARE_DELETE,
             create_disposition,
             create_options,
             path,
