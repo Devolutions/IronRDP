@@ -3,7 +3,7 @@ use core::num::NonZeroU16;
 
 use ironrdp_acceptor::DesktopSize;
 use ironrdp_graphics::diff::{Rect, find_different_rects_sub};
-use ironrdp_pdu::codecs::rfx::Quant;
+use ironrdp_pdu::codecs::rfx::{OperatingMode, Quant};
 use ironrdp_pdu::encode_vec;
 use ironrdp_pdu::fast_path::UpdateCode;
 use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
@@ -34,7 +34,7 @@ use ironrdp_graphics::rdp6::BitmapEncodeError;
 #[cfg_attr(any(feature = "__test", feature = "__bench"), visibility::make(pub))]
 #[derive(Debug)]
 pub(crate) struct UpdateEncoderCodecs {
-    remotefx: Option<(EntropyBits, u8, RemoteFxCodec)>,
+    remotefx: Option<(EntropyBits, u8, RemoteFxCodec, OperatingMode)>,
     /// Quantization values for the RemoteFX encoder. Independent of
     /// `remotefx` (entropy coder + codec id, negotiated from the client's
     /// capabilities) because this is server-chosen, not client-negotiated:
@@ -64,9 +64,9 @@ impl UpdateEncoderCodecs {
         }
     }
 
-    /// Selects the RemoteFX codec the client listed, with its entropy coder and codec id.
+    /// Selects the RemoteFX codec the client listed, with its entropy coder, codec id and operational mode.
     #[cfg_attr(any(feature = "__test", feature = "__bench"), visibility::make(pub))]
-    pub(crate) fn set_remotefx_codec(&mut self, remotefx: Option<(EntropyBits, u8, RemoteFxCodec)>) {
+    pub(crate) fn set_remotefx_codec(&mut self, remotefx: Option<(EntropyBits, u8, RemoteFxCodec, OperatingMode)>) {
         self.remotefx = remotefx
     }
 
@@ -160,12 +160,19 @@ impl UpdateEncoder {
                 #[cfg(feature = "qoi")]
                 UpdateEncoderCodecs { qoi: Some(id), .. } => BitmapUpdater::Qoi(QoiHandler::new(id)),
                 UpdateEncoderCodecs {
-                    remotefx: Some((algo, id, codec)),
+                    remotefx: Some((algo, id, codec, mode)),
                     remotefx_quant,
                     ..
                 } => {
                     let command = codec.surface_bits_command(surface_flags);
-                    BitmapUpdater::RemoteFx(RemoteFxHandler::new(algo, remotefx_quant, id, desktop_size, command))
+                    BitmapUpdater::RemoteFx(RemoteFxHandler::new(
+                        algo,
+                        remotefx_quant,
+                        id,
+                        desktop_size,
+                        mode,
+                        command,
+                    ))
                 }
                 // NSCodec is the lowest-priority codec because it predates
                 // RemoteFX and produces larger output. It's relevant mainly
@@ -330,6 +337,18 @@ impl UpdateEncoder {
         }
     }
 
+    /// Sets the desktop size of the next updates.
+    ///
+    /// In RemoteFX video mode, the next frame carries the encode headers again with the new channel size, which
+    /// [2.2.2.2.4] TS_RFX_CONTEXT allows anywhere in a video-mode stream.
+    ///
+    /// [2.2.2.2.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/bde1ce78-5d9e-44c1-8a15-5843fa12270a
+    ///
+    /// # Panics
+    ///
+    /// Panics if an earlier bitmap encode was dropped before it completed, which leaves the
+    /// encoder without its bitmap updater.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn set_desktop_size(&mut self, size: DesktopSize) {
         self.desktop_size = size;
         self.bitmap_updater
@@ -973,7 +992,9 @@ enum SurfaceBitsCommand {
 struct RemoteFxHandler {
     remotefx: RfxEncoder,
     codec_id: u8,
-    desktop_size: Option<DesktopSize>,
+    desktop_size: DesktopSize,
+    /// Whether the next frame starts a stream, which the encode headers begin.
+    headers_due: bool,
     command: SurfaceBitsCommand,
     buffer: Vec<u8>,
 }
@@ -984,11 +1005,13 @@ impl RemoteFxHandler {
         quant: Quant,
         codec_id: u8,
         desktop_size: DesktopSize,
+        mode: OperatingMode,
         command: SurfaceBitsCommand,
     ) -> Self {
         Self {
-            remotefx: RfxEncoder::new(algo, quant),
-            desktop_size: Some(desktop_size),
+            remotefx: RfxEncoder::new(algo, quant, mode),
+            desktop_size,
+            headers_due: true,
             codec_id,
             command,
             buffer: Vec::new(),
@@ -996,7 +1019,8 @@ impl RemoteFxHandler {
     }
 
     fn set_desktop_size(&mut self, size: DesktopSize) {
-        self.desktop_size = Some(size);
+        self.desktop_size = size;
+        self.headers_due = true;
     }
 }
 
@@ -1008,7 +1032,15 @@ impl BitmapUpdateHandler for RemoteFxHandler {
         if self.buffer.len() < min_len {
             self.buffer.resize(min_len, 0);
         }
-        let desktop_size = self.desktop_size.take();
+        // Per [3.1.8.3.1], image mode precedes every frame with the encode headers, and video mode sends them
+        // at the start of the stream; here video mode also sends them after a resize changes the channel's
+        // size, as [2.2.2.2.4] lets them appear elsewhere in the stream. The frame index keeps counting,
+        // since the FrameIndex of MS-RDPRFX 3.1.1 counts frames over the encoding session.
+        //
+        // [3.1.8.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/028ed301-385c-4b17-84ec-0a158a22c1b2
+        // [2.2.2.2.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/bde1ce78-5d9e-44c1-8a15-5843fa12270a
+        let desktop_size = (self.headers_due || self.remotefx.is_image_mode()).then_some(self.desktop_size);
+        self.headers_due = false;
         let len = loop {
             match self.remotefx.encode(bitmap, self.buffer.as_mut_slice(), desktop_size) {
                 Err(e) => match e.kind() {
