@@ -361,6 +361,13 @@ impl DaemonOptions {
     }
 }
 
+/// The factory of the download-only `DL` device on this platform.
+#[cfg(windows)]
+type DownloadFactory = ironrdp_rdpdr_native::WindowsDownloadSinkFactory;
+/// The factory of the download-only `DL` device on this platform.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+type DownloadFactory = ironrdp_rdpdr_native::backend::NixRdpdrBackendFactory;
+
 /// The daemon's mutable state: the (single) current session, plus the shared log buffer.
 pub struct Daemon {
     state: Mutex<Option<Session>>,
@@ -387,10 +394,8 @@ pub struct Daemon {
     pointer_software_rendering: bool,
     #[cfg(windows)]
     rdpdr_backend_factory: Option<WindowsRdpdrBackendFactory>,
-    #[cfg(windows)]
-    download_backend_factory: Option<ironrdp_rdpdr_native::WindowsDownloadSinkFactory>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    download_backend_factory: Option<ironrdp_rdpdr_native::backend::NixRdpdrBackendFactory>,
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    download_backend_factory: Option<DownloadFactory>,
     /// Clipboard text, daemon-lifetime so it survives a reconnect. Read and written by
     /// `Request::ClipboardGet` / `Request::ClipboardSet`; read and written by the `CLIPRDR`
     /// backend built fresh for each session (see `crate::clipboard`).
@@ -810,10 +815,8 @@ struct PreparedConnect {
     rdpdr_factory: Option<WindowsRdpdrBackendFactory>,
     #[cfg(windows)]
     drive_selection: Option<ironrdp_rdpdr_native::LogicalDriveSelection>,
-    #[cfg(windows)]
-    download_factory: Option<ironrdp_rdpdr_native::WindowsDownloadSinkFactory>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    download_factory: Option<ironrdp_rdpdr_native::backend::NixRdpdrBackendFactory>,
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    download_factory: Option<DownloadFactory>,
 }
 
 impl Daemon {
@@ -4766,9 +4769,9 @@ mod tests {
         .expect("valid Windows download directory");
     }
 
-    // oracle: the daemon and agent READMEs, connections exposing `DL` reject other drive, printer, or port
-    // redirection on every platform with a download backend.
-    // mutant: the guard compiled only on Windows, so macOS and Linux log and ignore those requests.
+    // oracle: mutant (keeping `DL` the only redirected device is this daemon's isolation policy, which MS-RDPEFS
+    // leaves to the client): a guard that lets smartcard, printer, port or drive redirection through, or one
+    // compiled only on Windows, so macOS and Linux log and ignore those requests.
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     #[test]
     fn download_connections_reject_other_device_redirection() {
@@ -4791,9 +4794,11 @@ mod tests {
         printers.set_redirect_printers(true);
         let mut ports = properties.clone();
         ports.set_redirect_com_ports(true);
+        let mut smartcard = properties.clone();
+        smartcard.set_enable_smartcard(true);
         let mut drives = properties;
         drives.set_drives_to_redirect("*");
-        for requested in [printers, ports, drives] {
+        for requested in [smartcard, printers, ports, drives] {
             assert!(daemon.prepare_connect(requested).is_err());
         }
     }

@@ -9,6 +9,8 @@
 #![warn(clippy::fn_to_numeric_cast_any)]
 #![warn(clippy::ptr_cast_constness)]
 
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+mod download_policy;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod nix;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]

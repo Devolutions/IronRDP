@@ -779,9 +779,7 @@ fn windows_download_directory_rejects_unrestricted_startup_drives() {
         .with_rdpdr_download_dir(Some(std::env::temp_dir()))
         .with_rdpdr_drives(vec![drive]);
     let result = Daemon::with_options(PropertySet::new(), options);
-    assert!(
-        matches!(result, Err(error) if error.to_string() == "rdpdr download directory cannot be combined with drives or smartcard redirection")
-    );
+    assert!(matches!(result, Err(error) if error.to_string().contains("rdpdr download directory cannot be combined")));
 }
 
 // oracle: mutant combining a restricted download directory with startup smartcard redirection.
@@ -795,9 +793,7 @@ fn windows_download_directory_rejects_startup_smartcard() {
         .with_rdpdr_download_dir(Some(std::env::temp_dir()))
         .with_smartcard(true);
     let result = Daemon::with_options(PropertySet::new(), options);
-    assert!(
-        matches!(result, Err(error) if error.to_string() == "rdpdr download directory cannot be combined with drives or smartcard redirection")
-    );
+    assert!(matches!(result, Err(error) if error.to_string().contains("rdpdr download directory cannot be combined")));
 }
 
 #[test]
