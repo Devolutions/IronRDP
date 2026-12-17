@@ -1883,10 +1883,10 @@ fn device_create_request_round_trips() {
     assert_eq!(decoded.path, original.path);
 }
 
-// oracle: spec MS-RDPEFS §3.1.5.1
 #[rstest]
 #[case::surrogate(&[0, 0xd8, 0, 0])]
 #[case::embedded_nul(&[65, 0, 0, 0, 66, 0, 0, 0])]
+#[case::second_terminator(&[65, 0, 0, 0, 0, 0])]
 #[case::partial_unit(&[65, 0, 66])]
 fn malformed_create_path_fails_only_that_request(#[case] path: &[u8]) {
     let mut channel = acknowledged_drive();
@@ -3989,17 +3989,44 @@ fn odd_directory_name_length_consumes_the_partial_unit_without_reading_the_next_
     let FileInformationClass::Names(names) = entry else {
         panic!("expected names")
     };
+    // oracle: mutant the incomplete unit contributes a replacement character.
     assert_eq!(names.file_name.to_native().unwrap(), "A");
+}
+
+// oracle: mutant trailing padding retained or an interior NUL truncates the name.
+#[test]
+fn directory_file_name_strips_only_trailing_nuls() {
+    let mut wire = vec![0; 12];
+    wire[8] = 10;
+    wire.extend_from_slice(&[65, 0, 0, 0, 66, 0, 0, 0, 0, 0]);
+    let entry = FileInformationClass::decode(
+        FileInformationClassLevel::FILE_NAMES_INFORMATION,
+        wire.len(),
+        &mut ReadCursor::new(&wire),
+    )
+    .unwrap();
+    let FileInformationClass::Names(names) = entry else {
+        panic!("expected names");
+    };
+    assert_eq!(names.file_name.to_native().unwrap(), "A\0B");
 }
 
 proptest::proptest! {
     // oracle: property round-trip
     #[test]
     fn directory_file_names_round_trip_nonzero_units(units in proptest::collection::vec(1..=u16::MAX, 1..128)) {
-        let mut wire = vec![0; 8];
-        wire.extend_from_slice(&u32::try_from(units.len() * 2).unwrap().to_le_bytes());
-        wire.extend(units.into_iter().flat_map(u16::to_le_bytes));
-        let entry = FileInformationClass::decode(FileInformationClassLevel::FILE_NAMES_INFORMATION, wire.len(), &mut ReadCursor::new(&wire)).unwrap();
-        proptest::prop_assert_eq!(encode_to_vec(wire.len(), |dst| entry.encode(dst)), wire);
+        // Trailing NULs normalize away and have a separate test above.
+        for (class, header, offset) in [
+            (FileInformationClassLevel::FILE_NAMES_INFORMATION, 12, 8),
+            (FileInformationClassLevel::FILE_DIRECTORY_INFORMATION, 64, 60),
+            (FileInformationClassLevel::FILE_FULL_DIRECTORY_INFORMATION, 68, 60),
+            (FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION, 93, 60),
+        ] {
+            let mut wire = vec![0; header];
+            wire[offset] = u8::try_from(units.len() * 2).unwrap();
+            wire.extend(units.iter().copied().flat_map(u16::to_le_bytes));
+            let entry = FileInformationClass::decode(class, wire.len(), &mut ReadCursor::new(&wire)).unwrap();
+            proptest::prop_assert_eq!(encode_to_vec(wire.len(), |dst| entry.encode(dst)), wire);
+        }
     }
 }

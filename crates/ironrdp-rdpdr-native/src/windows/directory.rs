@@ -614,7 +614,7 @@ mod tests {
         }
     }
 
-    fn file_name(information: &FileInformationClass) -> String {
+    fn file_name(information: &FileInformationClass) -> std::borrow::Cow<'_, str> {
         match information {
             FileInformationClass::BothDirectory(information) => &information.file_name,
             FileInformationClass::FullDirectory(information) => &information.file_name,
@@ -624,7 +624,6 @@ mod tests {
         }
         .to_native()
         .unwrap()
-        .into_owned()
     }
 
     fn directory_create_request(path: &str) -> DeviceCreateRequest {

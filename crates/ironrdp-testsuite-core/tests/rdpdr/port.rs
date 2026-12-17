@@ -679,6 +679,7 @@ fn invalid_port_path_completes_create_without_calling_the_backend() {
     assert_eq!(responses.len(), 1);
     let wire = responses[0].encode_unframed_pdu().unwrap();
     assert_eq!(ntstatus_at(&wire, 12), NtStatus::OBJECT_NAME_INVALID);
+    // oracle: spec MS-RDPEFS §2.2.1.5.1
     assert_eq!(&wire[16..], &[0; 5]);
     assert!(recorded_requests(&channel).is_empty());
 }

@@ -2678,10 +2678,12 @@ pub struct DeviceCreateRequest {
 
 // Replacing an unpaired surrogate or truncating at an embedded NUL could select a different file.
 fn native_path(bytes: &[u8]) -> Option<String> {
-    UnframedString::from_utf16le_bytes(bytes)?
-        .into_native()
-        .ok()
-        .filter(|path| !path.contains('\0'))
+    // Check before constructing the string because it strips all trailing NULs.
+    let path = bytes.strip_suffix(&[0, 0]).unwrap_or(bytes);
+    if path.chunks_exact(2).any(|unit| unit == [0, 0]) {
+        return None;
+    }
+    UnframedString::from_utf16le_bytes(path)?.into_native().ok()
 }
 
 impl DeviceCreateRequest {
@@ -3878,8 +3880,10 @@ pub struct FileBothDirectoryInformation {
     pub file_name: UnframedString,
 }
 
-/// Consume the whole field even if the last UTF-16 code unit is incomplete.
+/// Consume the entire [FileName] field even if the last UTF-16 code unit is incomplete.
 /// Directory listings tolerate a trailing byte, but create requests must never open a truncated path.
+///
+/// [FileName]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/a289f7a8-83d2-4927-8c88-b2d328dde5a5
 fn decode_directory_name(src: &mut ReadCursor<'_>, byte_len: usize) -> DecodeResult<UnframedString> {
     ensure_size!(in: src, size: byte_len);
     UnframedString::decode(&mut ReadCursor::new(src.read_slice(byte_len)), byte_len / 2)
