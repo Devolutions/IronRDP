@@ -111,14 +111,7 @@ async fn alpha_pointer_uses_the_negotiated_update(
     #[case] expected: UpdateCode,
 ) {
     let height = 2;
-    let update = DisplayUpdate::RGBAPointer(RGBAPointer {
-        cache_index: 0,
-        width,
-        height,
-        hot_x: 0,
-        hot_y: 0,
-        data: [10, 20, 30, 255].repeat(usize::from(width) * usize::from(height)),
-    });
+    let update = alpha_pointer(width, height);
     assert_encoded_pointer_update(flags, update, expected, 32, width, height).await;
 }
 
@@ -139,15 +132,7 @@ async fn color_pointer_uses_the_negotiated_update(
     #[case] expected: UpdateCode,
 ) {
     let height = 2;
-    let update = DisplayUpdate::ColorPointer(ColorPointer {
-        cache_index: 0,
-        width,
-        height,
-        hot_x: 0,
-        hot_y: 0,
-        and_mask: vec![0; usize::from(width).div_ceil(16) * 2 * usize::from(height)],
-        xor_mask: vec![0xAA; (usize::from(width) * 3).next_multiple_of(2) * usize::from(height)],
-    });
+    let update = color_pointer(width, height);
     assert_encoded_pointer_update(flags, update, expected, 24, width, height).await;
 }
 
@@ -167,14 +152,7 @@ async fn alpha_pointer_exceeding_the_negotiated_ceiling_is_dropped(
     #[case] flags: LargePointerSupportFlags,
 ) {
     let mut encoder = test_encoder(pointer_cache_size, flags);
-    let mut updates = encoder.update(DisplayUpdate::RGBAPointer(RGBAPointer {
-        cache_index: 0,
-        width,
-        height,
-        hot_x: 0,
-        hot_y: 0,
-        data: [10, 20, 30, 255].repeat(usize::from(width) * usize::from(height)),
-    }));
+    let mut updates = encoder.update(alpha_pointer(width, height));
     assert!(updates.next().await.is_none());
 }
 
@@ -194,7 +172,13 @@ async fn color_pointer_exceeding_the_negotiated_ceiling_is_dropped(
     #[case] flags: LargePointerSupportFlags,
 ) {
     let mut encoder = test_encoder(pointer_cache_size, flags);
-    let mut updates = encoder.update(DisplayUpdate::ColorPointer(ColorPointer {
+    let mut updates = encoder.update(color_pointer(width, height));
+    assert!(updates.next().await.is_none());
+}
+
+/// A 24 bpp pointer whose masks fit its size.
+fn color_pointer(width: u16, height: u16) -> DisplayUpdate {
+    DisplayUpdate::ColorPointer(ColorPointer {
         cache_index: 0,
         width,
         height,
@@ -202,30 +186,18 @@ async fn color_pointer_exceeding_the_negotiated_ceiling_is_dropped(
         hot_y: 0,
         and_mask: vec![0; usize::from(width).div_ceil(16) * 2 * usize::from(height)],
         xor_mask: vec![0xAA; (usize::from(width) * 3).next_multiple_of(2) * usize::from(height)],
-    }));
-    assert!(updates.next().await.is_none());
-}
-
-fn square_color_pointer(side: u16) -> DisplayUpdate {
-    DisplayUpdate::ColorPointer(ColorPointer {
-        cache_index: 0,
-        width: side,
-        height: side,
-        hot_x: 0,
-        hot_y: 0,
-        and_mask: vec![0; usize::from(side).div_ceil(16) * 2 * usize::from(side)],
-        xor_mask: vec![0xAA; (usize::from(side) * 3).next_multiple_of(2) * usize::from(side)],
     })
 }
 
-fn square_alpha_pointer(side: u16) -> DisplayUpdate {
+/// An opaque 32 bpp pointer.
+fn alpha_pointer(width: u16, height: u16) -> DisplayUpdate {
     DisplayUpdate::RGBAPointer(RGBAPointer {
         cache_index: 0,
-        width: side,
-        height: side,
+        width,
+        height,
         hot_x: 0,
         hot_y: 0,
-        data: [10, 20, 30, 255].repeat(usize::from(side) * usize::from(side)),
+        data: [10, 20, 30, 255].repeat(usize::from(width) * usize::from(height)),
     })
 }
 
@@ -250,11 +222,11 @@ async fn max_pointer_size_is_the_largest_pointer_sent(
     let mut encoder = test_encoder(pointer_cache_size, flags);
     assert_eq!(encoder.max_pointer_size(), expected);
     for (side, sent) in [(expected, true), (expected + 1, false)] {
-        let color = encoder.update(square_color_pointer(side)).next().await.is_some();
+        let color = encoder.update(color_pointer(side, side)).next().await.is_some();
         assert_eq!(color, sent, "{side}x{side} ColorPointer");
         // An RGBAPointer needs the pointer cache at any size.
         if pointer_cache_size != 0 {
-            let alpha = encoder.update(square_alpha_pointer(side)).next().await.is_some();
+            let alpha = encoder.update(alpha_pointer(side, side)).next().await.is_some();
             assert_eq!(alpha, sent, "{side}x{side} RGBAPointer");
         }
     }

@@ -400,13 +400,13 @@ pub struct DisplayContext {
     /// one promoted to a Large Pointer Update is checked against [`Self::pointer_cache_size`].
     pub color_pointer_cache_size: u16,
 
-    /// The largest pointer width and height, in pixels, that the server sends; a larger [`ColorPointer`] or
-    /// [`RGBAPointer`] is dropped.
+    /// The largest [`ColorPointer`] width and height, in pixels, that the server sends; a larger one is dropped. An
+    /// [`RGBAPointer`] gets the same limit while [`Self::pointer_cache_size`] is nonzero, and is dropped at any size
+    /// while it is 0.
     ///
     /// It is 384 when the client's MS-RDPBCGR [2.2.7.2.7] Large Pointer Capability Set has
     /// `LARGE_POINTER_FLAG_384x384` and [`Self::pointer_cache_size`] is nonzero, as the Large Pointer Update needs
-    /// both; otherwise 96 with `LARGE_POINTER_FLAG_96x96` and 32 without. A [`LargePointer`] needs both as well, and
-    /// an [`RGBAPointer`] of any size is dropped while [`Self::pointer_cache_size`] is 0.
+    /// both; otherwise 96 with `LARGE_POINTER_FLAG_96x96` and 32 without. A [`LargePointer`] needs both as well.
     ///
     /// [2.2.7.2.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/4ef45f93-42a2-4989-9308-9e1fd5eedd3e
     pub max_pointer_size: u16,

@@ -223,10 +223,10 @@ impl UpdateEncoder {
         }
     }
 
-    /// The largest pointer width and height this encoder sends as a [`ColorPointer`] or [`RGBAPointer`]: 384 when
-    /// the client takes the Fast-Path Large Pointer Update (`LARGE_POINTER_FLAG_384x384` and a nonzero
-    /// `pointerCacheSize`), otherwise the Color/New Pointer Update ceiling, 96 with `LARGE_POINTER_FLAG_96x96` and
-    /// 32 without.
+    /// The largest pointer width and height this encoder sends as a [`ColorPointer`]: 384 when the client takes the
+    /// Fast-Path Large Pointer Update (`LARGE_POINTER_FLAG_384x384` and a nonzero `pointerCacheSize`), otherwise the
+    /// Color/New Pointer Update ceiling, 96 with `LARGE_POINTER_FLAG_96x96` and 32 without. An [`RGBAPointer`] gets
+    /// the same limit while `pointerCacheSize` is nonzero, and is dropped at any size while it is 0.
     #[cfg_attr(any(feature = "__test", feature = "__bench"), visibility::make(pub))]
     pub(crate) fn max_pointer_size(&self) -> u16 {
         if self.pointer_cache_size != 0 && self.large_pointer_update_supported() {
