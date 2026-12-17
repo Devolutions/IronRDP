@@ -118,17 +118,17 @@ pub mod ffi {
 
         /// Writes the target FQDN, or nothing when the PDU has none.
         pub fn get_target_fqdn(&self, writeable: &mut DiplomatWrite) -> Result<(), Box<IronRdpError>> {
-            write_optional(writeable, self.0.target_fqdn.as_deref())
+            write_optional(writeable, self.0.target_fqdn.as_ref())
         }
 
         /// Writes the target NetBIOS name, or nothing when the PDU has none.
         pub fn get_target_netbios_name(&self, writeable: &mut DiplomatWrite) -> Result<(), Box<IronRdpError>> {
-            write_optional(writeable, self.0.target_netbios_name.as_deref())
+            write_optional(writeable, self.0.target_netbios_name.as_ref())
         }
 
         /// Writes the target IP address, or nothing when the PDU has none.
         pub fn get_target_net_address(&self, writeable: &mut DiplomatWrite) -> Result<(), Box<IronRdpError>> {
-            write_optional(writeable, self.0.target_net_address.as_deref())
+            write_optional(writeable, self.0.target_net_address.as_ref())
         }
 
         #[diplomat::attr(auto, getter = "target_net_addresses_count")]
@@ -153,12 +153,12 @@ pub mod ffi {
 
         /// Writes the user name, or nothing when the PDU has none.
         pub fn get_username(&self, writeable: &mut DiplomatWrite) -> Result<(), Box<IronRdpError>> {
-            write_optional(writeable, self.0.username.as_deref())
+            write_optional(writeable, self.0.username.as_ref())
         }
 
         /// Writes the domain, or nothing when the PDU has none.
         pub fn get_domain(&self, writeable: &mut DiplomatWrite) -> Result<(), Box<IronRdpError>> {
-            write_optional(writeable, self.0.domain.as_deref())
+            write_optional(writeable, self.0.domain.as_ref())
         }
 
         /// A copy of the load-balancing information, empty when the PDU has none.
@@ -186,11 +186,17 @@ pub mod ffi {
         }
     }
 
-    fn write_optional(writeable: &mut DiplomatWrite, value: Option<&str>) -> Result<(), Box<IronRdpError>> {
+    fn write_optional(
+        writeable: &mut DiplomatWrite,
+        value: Option<&ironrdp::pdu::rdp::server_redirection::CbU32StringNullIncluded>,
+    ) -> Result<(), Box<IronRdpError>> {
         use core::fmt::Write as _;
 
         if let Some(value) = value {
-            writeable.write_str(value).map_err(|_| "failed to write string")?;
+            let text = value.to_native().map_err(|_| "invalid UTF-16 in redirection")?;
+            writeable
+                .write_str(text.split('\0').next().unwrap_or_default())
+                .map_err(|_| "failed to write string")?;
         }
         Ok(())
     }

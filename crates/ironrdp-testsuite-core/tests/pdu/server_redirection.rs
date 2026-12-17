@@ -31,22 +31,22 @@ fn decodes_the_annotated_enhanced_security_server_redirection_pdu() {
     assert_eq!(redirection.session_id, 2);
     assert_eq!(redirection.flags.bits(), 0x0000_0B1D);
     assert_eq!(
-        redirection.target_net_address.as_deref(),
-        Some("2001:4898:2b:2:9de7:4569:fb39:ef29")
+        redirection.target_net_address,
+        Some("2001:4898:2b:2:9de7:4569:fb39:ef29".into())
     );
-    assert_eq!(redirection.username.as_deref(), Some("administrator"));
-    assert_eq!(redirection.domain.as_deref(), Some("TS-STRESS1"));
+    assert_eq!(redirection.username, Some("administrator".into()));
+    assert_eq!(redirection.domain, Some("TS-STRESS1".into()));
     assert_eq!(redirection.password.as_deref(), Some(&ANNOTATED_PDU[PASSWORD_RANGE]));
     assert_eq!(
-        redirection.target_fqdn.as_deref(),
-        Some("jiazou-test2.ts-stress1.nttest.microsoft.com")
+        redirection.target_fqdn,
+        Some("jiazou-test2.ts-stress1.nttest.microsoft.com".into())
     );
-    assert_eq!(redirection.target_netbios_name.as_deref(), Some("JIAZOU-TEST2"));
+    assert_eq!(redirection.target_netbios_name, Some("JIAZOU-TEST2".into()));
     assert_eq!(
         redirection.target_net_addresses,
         Some(vec![
-            "2001:4898:2b:2:9de7:4569:fb39:ef29".to_owned(),
-            "157.59.240.144".to_owned()
+            "2001:4898:2b:2:9de7:4569:fb39:ef29".into(),
+            "157.59.240.144".into()
         ])
     );
     assert_eq!(redirection.load_balance_info, None);
@@ -101,8 +101,8 @@ fn standard_security_server_redirection_is_recognized_on_the_io_channel() {
         session_id: 3,
         flags: ServerRedirectionFlags::DONT_STORE_USERNAME,
         load_balance_info: Some(b"Cookie: msts=3640205228.15629.0000\r\n".to_vec()),
-        username: Some("user".to_owned()),
-        target_fqdn: Some("target.example.com".to_owned()),
+        username: Some("user".into()),
+        target_fqdn: Some("target.example.com".into()),
         ..ServerRedirectionPdu::default()
     };
     let encoded = encode_vec(&StandardSecurityServerRedirection {
@@ -284,4 +284,24 @@ fn server_redirection_length_past_the_padding_is_rejected() {
 fn server_redirection_without_its_counted_padding_is_accepted() {
     assert!(decode::<ServerRedirectionPdu>(&packet_with_length(12 + 8, 0)).is_ok());
     assert!(decode::<ServerRedirectionPdu>(&packet_with_length(12 + 8, 8)).is_ok());
+}
+
+// oracle: property round-trip
+#[test]
+fn redirection_preserves_unpaired_surrogates() {
+    // A username containing a lone high surrogate, followed by its terminator and the packet pad.
+    let wire = b"\0\x04\x1c\0\0\0\0\0\x04\0\0\0\x04\0\0\0\0\xd8\0\0\0\0\0\0\0\0\0\0";
+    let pdu = decode::<ServerRedirectionPdu>(wire).unwrap();
+    assert_eq!(encode_vec(&pdu).unwrap(), wire);
+}
+
+// oracle: property encoding restores a missing username terminator
+#[test]
+fn redirection_normalizes_unterminated_username() {
+    let wire = b"\0\x04\x1a\0\0\0\0\0\x04\0\0\0\x02\0\0\0A\0\0\0\0\0\0\0\0\0";
+    let pdu = decode::<ServerRedirectionPdu>(wire).unwrap();
+    assert_eq!(
+        encode_vec(&pdu).unwrap(),
+        b"\0\x04\x1c\0\0\0\0\0\x04\0\0\0\x04\0\0\0A\0\0\0\0\0\0\0\0\0\0\0"
+    );
 }

@@ -1075,7 +1075,7 @@ fn demand_active_user_data_does_not_decode_as_multitransport_request() {
 fn server_redirection() -> ServerRedirectionPdu {
     ServerRedirectionPdu {
         session_id: 4,
-        target_fqdn: Some("target.example.com".to_owned()),
+        target_fqdn: Some("target.example.com".into()),
         load_balance_info: Some(b"Cookie: msts=3640205228.15629.0000\r\n".to_vec()),
         ..ServerRedirectionPdu::default()
     }
@@ -1100,7 +1100,7 @@ fn server_redirection_during_capabilities_exchange_ends_the_connection_sequence(
         panic!("expected a redirection outcome");
     };
     assert_eq!(redirection.session_id, 4);
-    assert_eq!(redirection.target_fqdn.as_deref(), Some("target.example.com"));
+    assert_eq!(redirection.target_fqdn, Some("target.example.com".into()));
 }
 
 /// `LB_NOREDIRECT` marks the PDU as informational only ([MS-RDPBCGR] 2.2.13.1).

@@ -5,7 +5,7 @@
 use core::fmt;
 
 use ironrdp_connector::{ConnectorResult, Credentials, reason_err};
-use ironrdp_pdu::rdp::server_redirection::{ServerRedirectionFlags, ServerRedirectionPdu};
+use ironrdp_pdu::rdp::server_redirection::{CbU32StringNullIncluded, ServerRedirectionFlags, ServerRedirectionPdu};
 use tracing::{debug, info, warn};
 
 use crate::config::{Config, Destination, Transport};
@@ -171,17 +171,30 @@ pub(crate) fn apply_server_redirection(
         .map(routing_token)
         .transpose()?;
 
-    let names = [
-        redirection.target_fqdn.as_deref(),
-        redirection.target_netbios_name.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|name| !name.is_empty());
+    fn native(value: &CbU32StringNullIncluded) -> ConnectorResult<String> {
+        let text = value
+            .to_native()
+            .map_err(|_| reason_err!("Redirect", "invalid UTF-16 in redirection"))?;
+        Ok(text.split('\0').next().unwrap_or_default().to_owned())
+    }
+
+    let username = redirection.username.as_ref().map(native).transpose()?;
+    let domain = redirection.domain.as_ref().map(native).transpose()?;
+    let names = redirection
+        .target_fqdn
+        .iter()
+        .chain(&redirection.target_netbios_name)
+        .map(native)
+        .collect::<ConnectorResult<Vec<_>>>()?;
+    let names = names.iter().map(String::as_str).filter(|name| !name.is_empty());
     let addresses = redirection
         .target_net_address
         .iter()
         .chain(redirection.target_net_addresses.iter().flatten())
+        .map(native)
+        .collect::<ConnectorResult<Vec<_>>>()?;
+    let addresses = addresses
+        .iter()
         .map(String::as_str)
         .filter(|address| !address.is_empty());
 
@@ -249,14 +262,14 @@ pub(crate) fn apply_server_redirection(
         ));
     }
 
-    if let Some(username) = &redirection.username {
+    if let Some(username) = username {
         match &mut config.connector.credentials {
-            Credentials::UsernamePassword { username: current, .. } => current.clone_from(username),
+            Credentials::UsernamePassword { username: current, .. } => *current = username,
             Credentials::SmartCard { .. } => debug!("Keeping the smart card identity across the redirection"),
         }
     }
-    if let Some(domain) = &redirection.domain {
-        config.connector.domain = (!domain.is_empty()).then(|| domain.clone());
+    if let Some(domain) = domain {
+        config.connector.domain = (!domain.is_empty()).then_some(domain);
     }
     if redirection.flags.contains(ServerRedirectionFlags::SMARTCARD_LOGON) {
         debug!("The redirecting server allows a smart card logon on the target");

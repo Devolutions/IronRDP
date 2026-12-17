@@ -256,7 +256,7 @@ fn vmconnect_framebuffer_redirection_is_disabled_after_redirect_to_remote_host()
     assert!(config.vmconnect_framebuffer_redirection());
     let redirection = ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu {
         session_id: 1,
-        target_net_address: Some("192.0.2.1".to_owned()),
+        target_net_address: Some("192.0.2.1".into()),
         ..Default::default()
     };
 
@@ -2514,7 +2514,7 @@ fn server_redirection_is_rejected_over_hvsocket() {
     let mut config = parse_config_from_rdp(&wslg_launch_rdp(), &[]);
     let redirection = ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu {
         session_id: 1,
-        target_net_address: Some("192.0.2.1".to_owned()),
+        target_net_address: Some("192.0.2.1".into()),
         ..Default::default()
     };
 

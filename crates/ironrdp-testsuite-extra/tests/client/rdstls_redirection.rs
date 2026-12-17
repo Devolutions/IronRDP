@@ -39,9 +39,9 @@ fn rdstls_redirection() -> ServerRedirectionPdu {
     ServerRedirectionPdu {
         session_id: 7,
         flags: ServerRedirectionFlags::PASSWORD_IS_PK_ENCRYPTED,
-        target_fqdn: Some("target.invalid".to_owned()),
-        username: Some("target_user".to_owned()),
-        domain: Some("TARGET".to_owned()),
+        target_fqdn: Some("target.invalid".into()),
+        username: Some("target_user".into()),
+        domain: Some("TARGET".into()),
         password: Some(ENCRYPTED_PASSWORD.to_vec()),
         redirection_guid: Some(REDIRECTION_GUID.to_vec()),
         target_certificate: Some(TargetCertificateContainer::from_certificate_der(
@@ -156,7 +156,7 @@ fn reconnection_after_an_rdstls_redirection_goes_through_the_broker() {
 fn reconnection_after_two_redirections_goes_to_the_first_server() {
     let mut config = broker_config();
     let first = ServerRedirectionPdu {
-        target_fqdn: Some("second-broker.invalid".to_owned()),
+        target_fqdn: Some("second-broker.invalid".into()),
         ..ServerRedirectionPdu::default()
     };
     __test_apply_server_redirection(&mut config, &first).expect("apply first redirection");
@@ -284,7 +284,7 @@ fn rdstls_redirection_cannot_inherit_an_avd_certificate_from_a_previous_hop() {
         .build()
         .unwrap();
     let first = ServerRedirectionPdu {
-        target_fqdn: Some("first.invalid".to_owned()),
+        target_fqdn: Some("first.invalid".into()),
         target_certificate: Some(TargetCertificateContainer::from_certificate_der(
             REPORTED_CERTIFICATE.to_vec(),
         )),
