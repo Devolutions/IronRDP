@@ -67,10 +67,17 @@ A PR's configurations run serially in seeded order, with up to eight PRs in flig
 Only `preflight`, `run` and `resume` need `OPENROUTER_API_KEY` from a private secret source.
 Each can incur charges.
 Keep the same account policy throughout the comparison.
+The classifier, reviewers and local benchmark share the [GLM 5.4 price reference][price-reference] and [recorded ceilings][price-ceilings].
 An ordinary endpoint price above $1.20 per million input tokens, $4 per million output tokens or $0 in flat request fees disqualifies the route.
+The action sends the ceilings and eligible route tags only to `https://openrouter.ai/api/v1` and rejects other connections for capped requests.
+Tests verify the outgoing requests.
+The client relies on OpenRouter to enforce the limits on fallback routes and cannot independently verify each billed rate.
 These limits do not cap total spending.
 A successful account preflight exercises tools, continuation, JSON and repair for each distinct model and effort.
 It cannot establish the provider's internal reasoning budget.
+
+[price-reference]: pr-automation/benchmarks/profiles/z-ai--glm-5.4.json
+[price-ceilings]: pr-automation/benchmarks/profiles/rosters-v2.json
 
 ```sh
 node "$runner" preflight "$trial"
