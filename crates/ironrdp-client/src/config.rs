@@ -110,6 +110,8 @@ pub struct Config {
     pub(crate) udp_transport_enabled: bool,
     #[cfg(feature = "udp")]
     pub(crate) udp_offer_version: UdpVersion,
+    #[cfg(feature = "avd-directstream")]
+    pub(crate) direct_stream_gateway_fallback: bool,
     pub(crate) certificate_validation: ironrdp_tls::CertificateValidation,
     pub(crate) certificate_validation_callback: Option<ironrdp_tls::CertificateValidationCallback>,
     #[cfg(feature = "entra-auth")]
@@ -211,6 +213,14 @@ impl Config {
     #[cfg(feature = "udp")]
     pub fn udp_offer_version(&self) -> UdpVersion {
         self.udp_offer_version
+    }
+
+    /// Whether an Azure Virtual Desktop connection continues through the gateway when DirectStream fails.
+    ///
+    /// See [`ConfigBuilder::with_direct_stream_gateway_fallback`].
+    #[cfg(feature = "avd-directstream")]
+    pub fn direct_stream_gateway_fallback(&self) -> bool {
+        self.direct_stream_gateway_fallback
     }
 
     /// TLS peer-certificate validation policy.
@@ -384,6 +394,8 @@ impl fmt::Debug for Config {
         s.field("udp_transport_enabled", &self.udp_transport_enabled);
         #[cfg(feature = "udp")]
         s.field("udp_offer_version", &self.udp_offer_version);
+        #[cfg(feature = "avd-directstream")]
+        s.field("direct_stream_gateway_fallback", &self.direct_stream_gateway_fallback);
         s.field("certificate_validation", &self.certificate_validation);
         s.field(
             "certificate_validation_callback",
@@ -1270,6 +1282,8 @@ pub struct ConfigBuilder {
     udp_transport_enabled: bool,
     #[cfg(feature = "udp")]
     udp_offer_version: Option<UdpVersion>,
+    #[cfg(feature = "avd-directstream")]
+    direct_stream_gateway_fallback: Option<bool>,
     graphics_pipeline: Option<bool>,
     #[cfg(feature = "vmconnect")]
     vm_id: Option<String>,
@@ -2036,6 +2050,19 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_udp_offer_version(mut self, version: UdpVersion) -> Self {
         self.udp_offer_version = Some(version);
+        self
+    }
+
+    /// Continue an Azure Virtual Desktop connection through the gateway when DirectStream fails; on by default.
+    ///
+    /// Windows App does not fall back: when DirectStream fails, it ends the connection with a disconnect reason.
+    /// With `false`, the client does the same, and the connection fails with an error whose source is the
+    /// [`ConnectFailure`](ironrdp_directstream_tokio::ConnectFailure) that names the reason, when there is one.
+    /// DirectStream itself is turned on with the `.rdp` property `ironrdp_avd_directstream:i:1`.
+    #[cfg(feature = "avd-directstream")]
+    #[must_use]
+    pub fn with_direct_stream_gateway_fallback(mut self, enabled: bool) -> Self {
+        self.direct_stream_gateway_fallback = Some(enabled);
         self
     }
 
@@ -3513,6 +3540,8 @@ impl ConfigBuilder {
             udp_transport_enabled: self.udp_transport_enabled,
             #[cfg(feature = "udp")]
             udp_offer_version: self.udp_offer_version.unwrap_or(UdpVersion::V3),
+            #[cfg(feature = "avd-directstream")]
+            direct_stream_gateway_fallback: self.direct_stream_gateway_fallback.unwrap_or(true),
             certificate_validation,
             certificate_validation_callback: self.certificate_validation_callback,
             #[cfg(feature = "entra-auth")]

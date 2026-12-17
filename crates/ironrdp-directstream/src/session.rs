@@ -19,6 +19,28 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(15_000);
 /// Received data-channel messages the client buffers before it stops reading from the channel.
 pub const RECEIVE_QUEUE_CAPACITY: usize = 1500;
 
+/// Result code Windows App ends the session with when the connect budget runs out.
+pub const CONNECT_TIMEOUT_HRESULT: u32 = 0x8453_0002;
+
+/// Disconnect reason Windows App reports when its transport connection timer fires while the connection is still being
+/// set up.
+pub const CONNECTION_TIMEOUT_DISCONNECT_REASON: u32 = 0x204;
+
+/// Disconnect reason Windows App reports for a session result code it has no mapping for.
+pub const UNMAPPED_DISCONNECT_REASON: u32 = 1;
+
+/// Maps the result code a DirectStream session ended with to the disconnect reason Windows App reports.
+///
+/// `0x8453000N` maps to `(N << 8) | 0x0F` for `N` from 1 to `0x18` except 9, and every other code, a success code
+/// included, to [`UNMAPPED_DISCONNECT_REASON`].
+/// See `PROTOCOL.md`, "When the connection fails".
+pub fn disconnect_reason(hresult: u32) -> u32 {
+    match hresult.checked_sub(0x8453_0000) {
+        Some(n @ (1..=8 | 10..=0x18)) => (n << 8) | 0x0F,
+        _ => UNMAPPED_DISCONNECT_REASON,
+    }
+}
+
 /// Parameters of one DirectStream connection attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionConfig {
@@ -72,6 +94,21 @@ pub enum CloseReason {
     LoginFailed,
     /// The DirectStream stack ended the session with the given result code.
     SessionTerminated(u32),
+}
+
+impl CloseReason {
+    /// The disconnect reason Windows App reports for this ending, when it reports one.
+    ///
+    /// An exhausted connect budget reports the mapping of [`CONNECT_TIMEOUT_HRESULT`], and a terminated session the
+    /// mapping of its result code, both through [`disconnect_reason`].
+    /// The other endings were not traced to a reason.
+    pub fn disconnect_reason(self) -> Option<u32> {
+        match self {
+            Self::ConnectTimeout => Some(disconnect_reason(CONNECT_TIMEOUT_HRESULT)),
+            Self::SessionTerminated(code) => Some(disconnect_reason(code)),
+            Self::PeerCertificateMismatch | Self::PeerCertificateNotVerified | Self::LoginFailed => None,
+        }
+    }
 }
 
 /// Work the caller must perform for the session.

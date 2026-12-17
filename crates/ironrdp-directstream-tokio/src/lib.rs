@@ -9,8 +9,8 @@ mod rtp_channel;
 mod signaling;
 
 pub use connect::{
-    ConnectOptions, DirectStreamConnection, PendingAnswer, SessionAnswer, Signaling, StartSessionRequest,
-    connect_session,
+    ConnectFailure, ConnectOptions, DirectStreamConnection, PendingAnswer, SessionAnswer, Signaling,
+    StartSessionRequest, connect_session,
 };
 pub use data_channel::{DataChannel, open_data_channel};
 pub use dtls::{DatagramTransport, DtlsAssociation, DtlsIdentity, Role, SrtpKeys, establish};

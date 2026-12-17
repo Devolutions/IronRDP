@@ -14,13 +14,13 @@ use ironrdp_directstream::media::{MediaChannels, MediaFrameSink, PixelFormat, Vi
 use ironrdp_directstream::orchestration::DirectStreamParameters;
 use ironrdp_directstream::pin::CertificatePin;
 use ironrdp_directstream::sdp::{DataProtocol, DataProtocols, DataSsrcs};
-use ironrdp_directstream::session::{SessionConfig, TokenPurpose};
+use ironrdp_directstream::session::{CloseReason, SessionConfig, TokenPurpose};
 use ironrdp_directstream::srtp::{DtlsSide, SrtpProfile, SrtpSender};
 use ironrdp_directstream::xdata::{DATA_PAYLOAD_TYPE, RTX_PAYLOAD_TYPE, is_data_rtp};
 use ironrdp_directstream_tokio::{
-    ConnectOptions, DataChannel, DatagramTransport, DtlsAssociation, DtlsIdentity, PendingAnswer, Role, RtpDataParams,
-    SessionAnswer, Signaling, StartSessionRequest, VideoStream, connect_session, establish, open_data_channel,
-    open_rtp_data_channel, spawn_video_receiver,
+    ConnectFailure, ConnectOptions, DataChannel, DatagramTransport, DtlsAssociation, DtlsIdentity, PendingAnswer, Role,
+    RtpDataParams, SessionAnswer, Signaling, StartSessionRequest, VideoStream, connect_session, establish,
+    open_data_channel, open_rtp_data_channel, spawn_video_receiver,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UdpSocket;
@@ -674,9 +674,14 @@ async fn connect_session_gives_up_when_the_budget_runs_out() {
         .await
         .expect_err("no answer");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §When the connection fails
+    let failure = ConnectFailure::from_io_error(&error).expect("typed failure");
+    assert_eq!(failure, ConnectFailure::Closed(CloseReason::ConnectTimeout));
+    assert_eq!(failure.disconnect_reason(), Some(527));
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §Connection sequence
+// oracle: mutant connect budget failure reported when the connection timeout ran out first
 #[tokio::test]
 async fn connect_session_gives_up_when_the_connection_timeout_runs_out_before_the_budget() {
     let mut signaling = LoopbackSignaling::new(identity());
@@ -695,6 +700,10 @@ async fn connect_session_gives_up_when_the_connection_timeout_runs_out_before_th
 
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §When the connection fails
+    let failure = ConnectFailure::from_io_error(&error).expect("typed failure");
+    assert_eq!(failure, ConnectFailure::ConnectionTimeout);
+    assert_eq!(failure.disconnect_reason(), Some(516));
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §RTP data mode
@@ -768,4 +777,9 @@ async fn assert_login_times_out(signaling: &mut LoopbackSignaling) {
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert_eq!(started.elapsed(), Duration::from_secs(180));
     assert!(signaling.start.is_none(), "no session starts without a login");
+    // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §When the connection fails
+    // oracle: mutant login timeout returned as an untyped error
+    let failure = ConnectFailure::from_io_error(&error).expect("typed failure");
+    assert_eq!(failure, ConnectFailure::ConnectionTimeout);
+    assert_eq!(failure.disconnect_reason(), Some(516));
 }

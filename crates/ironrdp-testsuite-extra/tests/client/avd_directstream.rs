@@ -4,9 +4,9 @@ use std::io;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ironrdp_client::avd::AvdIceServer;
-use ironrdp_client::avd_directstream::{DirectStreamOffer, ice_server_configs};
+use ironrdp_client::avd_directstream::{DirectStreamOffer, DirectStreamPlan, ice_server_configs};
 use ironrdp_directstream::session::TokenPurpose;
-use ironrdp_directstream_tokio::{SessionAnswer, Signaling, StartSessionRequest};
+use ironrdp_directstream_tokio::{ConnectFailure, SessionAnswer, Signaling, StartSessionRequest};
 use picky::x509::Cert;
 use picky::x509::date::UtcDate;
 use serde_json::Value;
@@ -65,6 +65,7 @@ fn ice_servers_keep_stun_and_udp_turn() {
 #[derive(Default)]
 struct UnresponsiveCallingService {
     logins: usize,
+    session_starts: usize,
 }
 
 impl Signaling for UnresponsiveCallingService {
@@ -78,14 +79,13 @@ impl Signaling for UnresponsiveCallingService {
     }
 
     async fn start_session(&mut self, _request: StartSessionRequest<'_>) -> io::Result<SessionAnswer> {
+        self.session_starts += 1;
         Err(io::Error::other("no session without a login"))
     }
 }
 
-// oracle: mutant DirectStream login awaited without a deadline, which leaves the AVD connect waiting instead of
-// continuing through the gateway
-#[tokio::test(start_paused = true)]
-async fn unresponsive_calling_service_falls_back_to_the_gateway() {
+/// A DirectStream selection from a pinned orchestration response.
+fn direct_stream_plan() -> DirectStreamPlan {
     let response = serde_json::json!({
         "TransportCapabilities": {
             "DirectStream": {
@@ -97,19 +97,53 @@ async fn unresponsive_calling_service_falls_back_to_the_gateway() {
     })
     .to_string();
     let settings = serde_json::json!({ "clientMRI": "8:acs:client", "ic3Ring": "ring3" });
-    let plan = DirectStreamOffer::new()
+    DirectStreamOffer::new()
         .unwrap()
         .select(Some(&response), Some(&settings))
-        .expect("DirectStream selected");
+        .expect("DirectStream selected")
+}
+
+// oracle: mutant DirectStream login awaited without a deadline, which leaves the AVD connect waiting instead of
+// continuing through the gateway
+#[tokio::test(start_paused = true)]
+async fn unresponsive_calling_service_falls_back_to_the_gateway() {
     let mut calling_service = UnresponsiveCallingService::default();
 
     let outcome = tokio::time::timeout(
         Duration::from_secs(3600),
-        plan.connect_or_fall_back(&mut calling_service, &[]),
+        direct_stream_plan().connect_or_fall_back(&mut calling_service, &[], true),
     )
     .await
     .expect("the connect gives up on the login");
 
-    assert!(outcome.is_none(), "the gateway takes over");
+    assert!(
+        outcome.expect("no error with the fallback").is_none(),
+        "the gateway takes over"
+    );
     assert_eq!(calling_service.logins, 1);
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §When the connection fails, which ends the connection with reason 516 when its transport connection timer fires and does not switch to the gateway
+// oracle: mutant gateway fallback taken whatever the option; login timeout returned as an untyped error
+#[tokio::test(start_paused = true)]
+async fn without_the_fallback_an_unresponsive_calling_service_ends_the_connection_with_reason_516() {
+    let mut calling_service = UnresponsiveCallingService::default();
+    let started = tokio::time::Instant::now();
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(3600),
+        direct_stream_plan().connect_or_fall_back(&mut calling_service, &[], false),
+    )
+    .await
+    .expect("the connect gives up on the login");
+
+    let error = outcome.expect_err("the connection ends instead of continuing through the gateway");
+    let failure = core::error::Error::source(&error)
+        .and_then(|source| source.downcast_ref::<ConnectFailure>())
+        .expect("the error's source names the failure");
+    assert_eq!(*failure, ConnectFailure::ConnectionTimeout);
+    assert_eq!(failure.disconnect_reason(), Some(516));
+    assert_eq!(started.elapsed(), Duration::from_secs(180));
+    assert_eq!(calling_service.logins, 1);
+    assert_eq!(calling_service.session_starts, 0);
 }

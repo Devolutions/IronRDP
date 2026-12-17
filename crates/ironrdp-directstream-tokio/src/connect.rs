@@ -1,3 +1,4 @@
+use core::fmt;
 use core::time::Duration;
 use std::collections::VecDeque;
 use std::io;
@@ -8,7 +9,8 @@ use ironrdp_directstream::sdp::{
     DataAnswer, DataOffer, DataProtocol, DataProtocols, DataSsrcs, IceCandidate, SessionDescription, Setup,
 };
 use ironrdp_directstream::session::{
-    Action, ChannelEvent, ClientSession, CloseReason, InvalidState, SessionConfig, TokenPurpose,
+    Action, CONNECTION_TIMEOUT_DISCONNECT_REASON, ChannelEvent, ClientSession, CloseReason, InvalidState,
+    SessionConfig, TokenPurpose,
 };
 use ironrdp_rdpeudp_tokio::{
     IceCredentials, IceGatherConfig, IceGatheredCandidates, IceRole, IceServerConfig, RemoteIceDescription,
@@ -95,6 +97,79 @@ impl Default for ConnectOptions {
     }
 }
 
+/// Why [`connect_session`] gave up, carried by the [`io::Error`] it returns.
+///
+/// It names the endings for which Windows App reports a disconnect reason; read it back with
+/// [`ConnectFailure::from_io_error`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectFailure {
+    /// [`ConnectOptions::connection_timeout`] ran out, as Windows App's transport connection timer fires.
+    ConnectionTimeout,
+    /// The session state machine ended the connection.
+    Closed(CloseReason),
+}
+
+impl ConnectFailure {
+    /// The failure an error of [`connect_session`] carries, if any.
+    pub fn from_io_error(error: &io::Error) -> Option<Self> {
+        error.get_ref()?.downcast_ref::<Self>().copied()
+    }
+
+    /// The disconnect reason Windows App reports for this failure, when it reports one.
+    ///
+    /// The connection timeout reports [`CONNECTION_TIMEOUT_DISCONNECT_REASON`]; see [`CloseReason::disconnect_reason`]
+    /// for the others.
+    pub fn disconnect_reason(self) -> Option<u32> {
+        match self {
+            Self::ConnectionTimeout => Some(CONNECTION_TIMEOUT_DISCONNECT_REASON),
+            Self::Closed(reason) => reason.disconnect_reason(),
+        }
+    }
+
+    fn kind(self) -> io::ErrorKind {
+        match self {
+            Self::ConnectionTimeout | Self::Closed(CloseReason::ConnectTimeout) => io::ErrorKind::TimedOut,
+            Self::Closed(
+                CloseReason::PeerCertificateMismatch
+                | CloseReason::PeerCertificateNotVerified
+                | CloseReason::LoginFailed,
+            ) => io::ErrorKind::PermissionDenied,
+            Self::Closed(CloseReason::SessionTerminated(_)) => io::ErrorKind::ConnectionAborted,
+        }
+    }
+}
+
+impl fmt::Display for ConnectFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ConnectionTimeout => f.write_str("DirectStream connection did not complete in time")?,
+            Self::Closed(CloseReason::ConnectTimeout) => f.write_str("DirectStream connect budget exhausted")?,
+            Self::Closed(CloseReason::PeerCertificateMismatch) => {
+                f.write_str("DirectStream peer certificate does not match the pinned certificate")?
+            }
+            Self::Closed(CloseReason::PeerCertificateNotVerified) => {
+                f.write_str("DirectStream data channel opened before the peer certificate was verified")?
+            }
+            Self::Closed(CloseReason::LoginFailed) => f.write_str("DirectStream login failed")?,
+            Self::Closed(CloseReason::SessionTerminated(code)) => {
+                write!(f, "DirectStream session terminated with code {code:#010x}")?
+            }
+        }
+        match self.disconnect_reason() {
+            Some(reason) => write!(f, " (disconnect reason {reason})"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl core::error::Error for ConnectFailure {}
+
+impl From<ConnectFailure> for io::Error {
+    fn from(failure: ConnectFailure) -> Self {
+        Self::new(failure.kind(), failure)
+    }
+}
+
 /// An open DirectStream connection.
 #[derive(Debug)]
 pub struct DirectStreamConnection {
@@ -114,6 +189,8 @@ pub struct DirectStreamConnection {
 /// Everything from the token request to the open channel must complete within [`ConnectOptions::connection_timeout`],
 /// and everything from the session start to the open channel must also fit in the configured connect budget, so a
 /// signalling service that stops answering fails the connection rather than holding it.
+/// Those timeouts, and the endings of the session state machine, fail with an error carrying a [`ConnectFailure`],
+/// which says the disconnect reason Windows App reports for them.
 // UNTESTED: interoperability with a Microsoft session host; see `PROTOCOL.md` for what is not recovered.
 pub async fn connect_session<S: Signaling>(
     signaling: &mut S,
@@ -148,10 +225,12 @@ pub async fn connect_session<S: Signaling>(
                 avd_properties,
                 expected_peer_certificate,
             } => {
-                let deadline = session
+                let budget = session
                     .poll_timeout()
-                    .ok_or_else(|| io::Error::other("connect budget is not running"))?
-                    .min(connection_deadline.into_std());
+                    .ok_or_else(|| io::Error::other("connect budget is not running"))?;
+                // Whichever of the connection timeout and the connect budget runs out first ends the attempt.
+                let connection_timeout_first = connection_deadline.into_std() < budget;
+                let deadline = budget.min(connection_deadline.into_std());
                 let attempt = async {
                     let local = gather(&options).await?;
                     let local_ssrcs = options.data_protocols.rtp.then(RtpDataParams::random_local);
@@ -197,7 +276,7 @@ pub async fn connect_session<S: Signaling>(
                 let (ice, role, answer_fingerprint, video, data) =
                     match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), attempt).await {
                         Ok(result) => result?,
-                        Err(_) => return Err(close_error(timed_out(&mut session))),
+                        Err(_) => return Err(timed_out(&mut session, connection_timeout_first)),
                     };
 
                 let mut verify_peer = |der: &[u8]| -> io::Result<()> {
@@ -212,7 +291,7 @@ pub async fn connect_session<S: Signaling>(
                 let association = match establish(ice, role, identity, &mut verify_peer, deadline).await {
                     Ok(association) => association,
                     Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                        return Err(close_error(timed_out(&mut session)));
+                        return Err(timed_out(&mut session, connection_timeout_first));
                     }
                     Err(error) => return Err(error),
                 };
@@ -223,7 +302,7 @@ pub async fn connect_session<S: Signaling>(
                 .await
                 {
                     Ok(channel) => channel?,
-                    Err(_) => return Err(close_error(timed_out(&mut session))),
+                    Err(_) => return Err(timed_out(&mut session, connection_timeout_first)),
                 };
 
                 return match session
@@ -248,12 +327,9 @@ pub async fn connect_session<S: Signaling>(
 
 /// Runs a step of the login, failing it once the connection deadline passes.
 async fn before<T>(deadline: tokio::time::Instant, step: impl Future<Output = io::Result<T>>) -> io::Result<T> {
-    tokio::time::timeout_at(deadline, step).await.unwrap_or_else(|_| {
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "DirectStream login did not complete in time",
-        ))
-    })
+    tokio::time::timeout_at(deadline, step)
+        .await
+        .unwrap_or_else(|_| Err(ConnectFailure::ConnectionTimeout.into()))
 }
 
 /// How the data channel travels once DTLS is up.
@@ -420,32 +496,21 @@ fn remaining(deadline: Instant) -> Duration {
         .max(Duration::from_millis(1))
 }
 
-/// Ends the session for an exhausted connect budget and returns the reason.
-fn timed_out(session: &mut ClientSession) -> CloseReason {
+/// Returns the error for an exhausted deadline: the connection timeout's when it ran out first, and otherwise the
+/// connect budget's, ending the session.
+fn timed_out(session: &mut ClientSession, connection_timeout_first: bool) -> io::Error {
+    if connection_timeout_first {
+        return ConnectFailure::ConnectionTimeout.into();
+    }
     let deadline = session.poll_timeout().unwrap_or_else(Instant::now);
     match session.handle_timeout(deadline.max(Instant::now())).first() {
-        Some(Action::Terminate(reason)) => *reason,
-        _ => CloseReason::ConnectTimeout,
+        Some(Action::Terminate(reason)) => close_error(*reason),
+        _ => close_error(CloseReason::ConnectTimeout),
     }
 }
 
 fn close_error(reason: CloseReason) -> io::Error {
-    match reason {
-        CloseReason::ConnectTimeout => io::Error::new(io::ErrorKind::TimedOut, "DirectStream connect budget exhausted"),
-        CloseReason::PeerCertificateMismatch => io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "DirectStream peer certificate does not match the pinned certificate",
-        ),
-        CloseReason::PeerCertificateNotVerified => io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "DirectStream data channel opened before the peer certificate was verified",
-        ),
-        CloseReason::LoginFailed => io::Error::new(io::ErrorKind::PermissionDenied, "DirectStream login failed"),
-        CloseReason::SessionTerminated(code) => io::Error::new(
-            io::ErrorKind::ConnectionAborted,
-            format!("DirectStream session terminated with code {code:#010x}"),
-        ),
-    }
+    ConnectFailure::Closed(reason).into()
 }
 
 fn invalid_data(error: impl Into<Box<dyn core::error::Error + Send + Sync>>) -> io::Error {

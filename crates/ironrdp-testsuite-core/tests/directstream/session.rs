@@ -4,7 +4,8 @@ use std::time::Instant;
 use ironrdp_directstream::orchestration::DirectStreamParameters;
 use ironrdp_directstream::pin::CertificatePin;
 use ironrdp_directstream::session::{
-    Action, ChannelEvent, ClientSession, CloseReason, DEFAULT_CONNECT_TIMEOUT, SessionConfig, State, TokenPurpose,
+    Action, CONNECT_TIMEOUT_HRESULT, ChannelEvent, ClientSession, CloseReason, DEFAULT_CONNECT_TIMEOUT, SessionConfig,
+    State, TokenPurpose, UNMAPPED_DISCONNECT_REASON, disconnect_reason,
 };
 
 use super::SERVER_CERTIFICATE;
@@ -191,4 +192,58 @@ fn login_failure_and_termination_close() {
         session.state(),
         State::Closed(CloseReason::SessionTerminated(0x8007_0005))
     );
+}
+
+#[test]
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §When the connection fails
+// oracle: mutant 0x84530009 mapped like its neighbours
+fn session_result_codes_map_to_windows_app_disconnect_reasons() {
+    let table = [
+        (0x8453_0001, 0x010F),
+        (0x8453_0002, 0x020F),
+        (0x8453_0003, 0x030F),
+        (0x8453_0004, 0x040F),
+        (0x8453_0005, 0x050F),
+        (0x8453_0006, 0x060F),
+        (0x8453_0007, 0x070F),
+        (0x8453_0008, 0x080F),
+        (0x8453_000A, 0x0A0F),
+        (0x8453_000B, 0x0B0F),
+        (0x8453_000C, 0x0C0F),
+        (0x8453_000D, 0x0D0F),
+        (0x8453_000E, 0x0E0F),
+        (0x8453_000F, 0x0F0F),
+        (0x8453_0010, 0x100F),
+        (0x8453_0011, 0x110F),
+        (0x8453_0012, 0x120F),
+        (0x8453_0013, 0x130F),
+        (0x8453_0014, 0x140F),
+        (0x8453_0015, 0x150F),
+        (0x8453_0016, 0x160F),
+        (0x8453_0017, 0x170F),
+        (0x8453_0018, 0x180F),
+    ];
+    for (hresult, reason) in table {
+        assert_eq!(disconnect_reason(hresult), reason, "{hresult:#010x}");
+    }
+    assert_eq!(disconnect_reason(0x8453_0001), 271);
+    assert_eq!(disconnect_reason(0x8453_0018), 6159);
+
+    for unmapped in [0x8453_0009, 0x8453_0000, 0x8453_0019, 0x8007_0005, 0] {
+        assert_eq!(
+            disconnect_reason(unmapped),
+            UNMAPPED_DISCONNECT_REASON,
+            "{unmapped:#010x}"
+        );
+    }
+    assert_eq!(UNMAPPED_DISCONNECT_REASON, 1);
+
+    assert_eq!(CONNECT_TIMEOUT_HRESULT, 0x8453_0002);
+    assert_eq!(CloseReason::ConnectTimeout.disconnect_reason(), Some(527));
+    assert_eq!(
+        CloseReason::SessionTerminated(0x8453_0005).disconnect_reason(),
+        Some(0x050F)
+    );
+    assert_eq!(CloseReason::SessionTerminated(0x8007_0005).disconnect_reason(), Some(1));
+    assert_eq!(CloseReason::SessionTerminated(0).disconnect_reason(), Some(1));
 }

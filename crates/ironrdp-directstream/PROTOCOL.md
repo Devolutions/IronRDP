@@ -119,7 +119,7 @@ Earlier failures end the connection with other reasons:
 The table (`0x1809CEC00` to `0x1809CECB8`) maps `0x8453000N` to `(N << 8) | 0x0F` for `N` from 1 to `0x18` except 9, so `0x84530001` reads as 271, `0x84530002` as 527 and `0x84530018` as 6159.
 
 Whether `msrdc.exe` or the orchestration retries a failed connection without DirectStream was not checked.
-The IronRDP client falls back to the gateway whenever DirectStream fails to connect, which Windows App was not seen to do.
+The IronRDP client falls back to the gateway whenever DirectStream fails to connect, which Windows App was not seen to do, unless that fallback is turned off (see [What IronRDP implements](#what-ironrdp-implements)).
 
 ## DTLS and pinning
 
@@ -540,7 +540,13 @@ SRTP and SRTCP come from `ironrdp-srtp`, re-exported as `srtp`; besides the two 
 
 `ironrdp-directstream-tokio` signals through Trouter and the conversation service, connects ICE (with STUN and UDP TURN servers from orchestration), runs DTLS 1.2 through `dimpl` pinned to the orchestration certificate, and opens the data channel in the protocol the answer selects: the `main-channel` SCTP data channel or the RTP data mode.
 It offers both ` rtp sctp` and its RTP SSRCs; a tie goes to SCTP.
+Its connection errors carry a `ConnectFailure` with the disconnect reason Windows App reports: 516 when its 180-second connection timeout runs out, and 527 when the connect budget does.
+`ironrdp-directstream` exposes the table above as `session::disconnect_reason`, and `CloseReason::disconnect_reason` applies it to a terminated session, but no signalling event reports a session termination yet.
 `spawn_video_receiver` decrypts and depacketizes the video and hands access units to a caller-supplied decoder, whose frames reach `MediaChannels`.
+
+The IronRDP client falls back to the gateway when DirectStream fails, logging the disconnect reason, so that a session host the gateway still reaches connects.
+Windows App does not: it ends the connection with the disconnect reason.
+With `ConfigBuilder::with_direct_stream_gateway_fallback(false)` the IronRDP client does the same, and the connection fails with an error whose source is the `ConnectFailure`.
 
 ## Not recovered
 
