@@ -5,8 +5,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ironrdp_client::avd::AvdIceServer;
 use ironrdp_client::avd_directstream::{DirectStreamOffer, DirectStreamPlan, ice_server_configs};
+use ironrdp_client::config::{ConfigBuilder, Destination};
 use ironrdp_directstream::session::TokenPurpose;
 use ironrdp_directstream_tokio::{ConnectFailure, SessionAnswer, Signaling, StartSessionRequest};
+use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use picky::x509::Cert;
 use picky::x509::date::UtcDate;
 use serde_json::Value;
@@ -146,4 +148,65 @@ async fn without_the_fallback_an_unresponsive_calling_service_ends_the_connectio
     assert_eq!(started.elapsed(), Duration::from_secs(180));
     assert_eq!(calling_service.logins, 1);
     assert_eq!(calling_service.session_starts, 0);
+}
+
+/// A calling service that refuses the token, a failure for which Windows App reports no disconnect reason.
+struct TokenRefusingCallingService;
+
+impl Signaling for TokenRefusingCallingService {
+    async fn acquire_token(&mut self, _purpose: TokenPurpose) -> io::Result<String> {
+        Err(io::Error::other("token refused"))
+    }
+
+    async fn login(&mut self, _client_mri: Option<&str>, _token: &str, _ic3_ring: &str) -> io::Result<()> {
+        Err(io::Error::other("no login without a token"))
+    }
+
+    async fn start_session(&mut self, _request: StartSessionRequest<'_>) -> io::Result<SessionAnswer> {
+        Err(io::Error::other("no session without a token"))
+    }
+}
+
+// oracle: mutant a DirectStream failure without a disconnect reason continues through the gateway whatever the option;
+// the error of such a failure dropped from the connector error
+#[tokio::test]
+async fn without_the_fallback_a_failure_without_a_reason_ends_the_connection_with_its_own_error() {
+    let outcome = direct_stream_plan()
+        .connect_or_fall_back(&mut TokenRefusingCallingService, &[], false)
+        .await;
+
+    let error = outcome.expect_err("the connection ends instead of continuing through the gateway");
+    let source = core::error::Error::source(&error).expect("the error has a source");
+    assert!(source.downcast_ref::<ConnectFailure>().is_none());
+    let source = source.downcast_ref::<io::Error>().expect("the DirectStream error");
+    assert_eq!(source.to_string(), "token refused");
+}
+
+// oracle: mutant direct_stream_gateway_fallback defaulting to false; with_direct_stream_gateway_fallback ignored
+#[test]
+fn gateway_fallback_is_on_unless_the_builder_turns_it_off() {
+    let builder = || {
+        ConfigBuilder::new()
+            .with_destination(Destination::new("server.example:3389").unwrap())
+            .with_username("user")
+            .with_password("password")
+            .with_client_build(1)
+            .with_client_dir("C:\\")
+            .with_platform(MajorPlatformType::WINDOWS)
+            .with_client_name("client")
+    };
+
+    assert!(
+        builder()
+            .build()
+            .expect("valid configuration")
+            .direct_stream_gateway_fallback()
+    );
+    assert!(
+        !builder()
+            .with_direct_stream_gateway_fallback(false)
+            .build()
+            .expect("valid configuration")
+            .direct_stream_gateway_fallback()
+    );
 }

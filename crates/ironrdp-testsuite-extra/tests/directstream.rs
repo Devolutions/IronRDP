@@ -741,27 +741,36 @@ async fn connect_session_takes_the_rtp_mode_the_answer_selects() {
     assert_eq!(&received, b"pdu");
 }
 
-// oracle: mutant connect_session awaiting the token and the login without a deadline
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §Connection sequence, which arms the transport connection timer only once the token has arrived, so a missing token does not end with that timer's reason 516
+// oracle: mutant connect_session awaiting the token without a deadline; token timeout reported as the transport connection timer's
 #[tokio::test(start_paused = true)]
 async fn connect_session_gives_up_on_a_token_that_never_comes() {
     let mut signaling = LoopbackSignaling::new(identity());
     signaling.token_stalls = true;
 
-    assert_login_times_out(&mut signaling).await;
+    let error = connect_until_the_login_times_out(&mut signaling).await;
+
+    assert_eq!(ConnectFailure::from_io_error(&error), None);
 }
 
-// oracle: mutant connect_session awaiting the token and the login without a deadline
+// oracle: mutant connect_session awaiting the login without a deadline
 #[tokio::test(start_paused = true)]
 async fn connect_session_gives_up_on_a_login_that_never_completes() {
     let mut signaling = LoopbackSignaling::new(identity());
     signaling.login_stalls = true;
 
-    assert_login_times_out(&mut signaling).await;
+    let error = connect_until_the_login_times_out(&mut signaling).await;
+
+    // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §When the connection fails
+    // oracle: mutant login timeout returned as an untyped error
+    let failure = ConnectFailure::from_io_error(&error).expect("typed failure");
+    assert_eq!(failure, ConnectFailure::ConnectionTimeout);
+    assert_eq!(failure.disconnect_reason(), Some(516));
 }
 
-/// Connects with the default connection timeout and checks that the connection fails then, without starting a
-/// session.
-async fn assert_login_times_out(signaling: &mut LoopbackSignaling) {
+/// Connects with the default connection timeout, checks that the connection fails then without starting a session,
+/// and returns its error.
+async fn connect_until_the_login_times_out(signaling: &mut LoopbackSignaling) -> io::Error {
     let started = tokio::time::Instant::now();
 
     // An outer limit turns a connect that never gives up into a failure rather than a hang.
@@ -777,9 +786,5 @@ async fn assert_login_times_out(signaling: &mut LoopbackSignaling) {
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert_eq!(started.elapsed(), Duration::from_secs(180));
     assert!(signaling.start.is_none(), "no session starts without a login");
-    // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §When the connection fails
-    // oracle: mutant login timeout returned as an untyped error
-    let failure = ConnectFailure::from_io_error(&error).expect("typed failure");
-    assert_eq!(failure, ConnectFailure::ConnectionTimeout);
-    assert_eq!(failure.disconnect_reason(), Some(516));
+    error
 }

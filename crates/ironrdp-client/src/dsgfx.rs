@@ -374,6 +374,9 @@ impl DsGfxHandler for StreamPresenter {
             // A stopped stream kept the media channel and its sink, so it only presents their pictures again.
             Some(owner) if *owner == stream_id => {
                 debug!(?stream_id, media_channel = %channel, "DirectStream stream restarts on its media channel");
+                if let Some(stream) = self.shared.lock().streams.get_mut(&stream_id) {
+                    stream.running = true;
+                }
             }
             // Windows App refuses to open a media channel a second time, so the receiver of this stream fails to
             // start.
@@ -384,28 +387,26 @@ impl DsGfxHandler for StreamPresenter {
                     media_channel = %channel,
                     "Not starting a DirectStream stream whose media channel another stream opened"
                 );
-                return;
             }
             None => {
                 let sink = ChannelSink {
                     shared: Arc::clone(&self.shared),
                     stream_id,
                 };
-                let result = self
-                    .media
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .open(&channel, Box::new(sink));
-                if let Err(error) = result {
+                let mut media = self.media.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Err(error) = media.open(&channel, Box::new(sink)) {
                     warn!(%error, ?stream_id, "Unable to open the DirectStream media channel");
                     return;
                 }
+                // The receiver hands pictures to the sink under the media lock, so the stream runs before that lock
+                // is released and the first picture is kept.
+                if let Some(stream) = self.shared.lock().streams.get_mut(&stream_id) {
+                    stream.running = true;
+                }
+                drop(media);
                 debug!(?stream_id, media_channel = %channel, "Opened the DirectStream media channel");
                 self.open_channels.insert(channel, stream_id);
             }
-        }
-        if let Some(stream) = self.shared.lock().streams.get_mut(&stream_id) {
-            stream.running = true;
         }
     }
 

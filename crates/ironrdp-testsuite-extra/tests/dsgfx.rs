@@ -465,8 +465,10 @@ fn stream_destroy_closes_the_media_channel_and_forgets_the_stream() {
     );
 }
 
-/// Creates and starts `STREAM` at (0, 0) and then `OTHER_STREAM` at (10, 10), both on the default media channel and
-/// one pixel large, and sizes the virtual desktop to the image.
+/// Creates and starts `STREAM` at (0, 0) and then presents `OTHER_STREAM` at (10, 10), both on the default media channel
+/// and one pixel large, and sizes the virtual desktop to the image.
+///
+/// Only `STREAM` runs: `OTHER_STREAM` is refused its start, because `STREAM` already opened the media channel.
 fn show_two_streams_on_one_media_channel(harness: &mut Harness) {
     harness.process(&stream_create(STREAM));
     harness.process(&stream_start(STREAM, 0, 0, 1, 1));
@@ -534,6 +536,24 @@ fn stream_without_a_picture_in_time_ends_the_session_with_reason_527() {
     assert_eq!(error.initial_timeout_ms, 1_000);
     assert_eq!(error.disconnect_reason(), 527);
     assert_eq!(STREAM_TIMEOUT_DISCONNECT_REASON, 527);
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §How a stream gets its video, where nothing on the failing start of a second stream on an open media channel cancels its initial timeout, so with stream timeouts negotiated the session ends with code 527 (inferred there, not traced)
+// oracle: mutant a refused stream start clears the stream's initial timeout
+#[test]
+fn a_stream_refused_its_media_channel_still_times_out() {
+    let mut harness = Harness::with_confirmation(&caps_confirm_timeouts(1_000, 0, 0));
+    show_two_streams_on_one_media_channel(&mut harness);
+    let shown = Instant::now();
+    assert!(harness.deliver(dot([0, 0, 0, 0xFF])));
+
+    let error = harness
+        .channel
+        .check_timeouts(shown + Duration::from_millis(1_000))
+        .expect_err("the refused stream times out");
+
+    assert_eq!(error.stream_id.0, OTHER_STREAM);
+    assert_eq!(error.disconnect_reason(), 527);
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §DsGfx channel, Stream timeouts, which runs the initial timeout only until the stream's first decoded frame

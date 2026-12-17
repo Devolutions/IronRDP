@@ -33,7 +33,9 @@ pub const UNMAPPED_DISCONNECT_REASON: u32 = 1;
 ///
 /// `0x8453000N` maps to `(N << 8) | 0x0F` for `N` from 1 to `0x18` except 9, and every other code, a success code
 /// included, to [`UNMAPPED_DISCONNECT_REASON`].
-/// See `PROTOCOL.md`, "When the connection fails".
+/// See [When the connection fails] in `PROTOCOL.md`.
+///
+/// [When the connection fails]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-directstream/PROTOCOL.md#when-the-connection-fails
 pub fn disconnect_reason(hresult: u32) -> u32 {
     match hresult.checked_sub(0x8453_0000) {
         Some(n @ (1..=8 | 10..=0x18)) => (n << 8) | 0x0F,

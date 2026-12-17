@@ -81,7 +81,8 @@ pub struct ConnectOptions {
     /// It bounds the token and the login, which come before the connect budget starts, and the connect budget cannot
     /// outlast it.
     /// Windows App arms its timer once the token has arrived and leaves the token to its overall connection timeout;
-    /// IronRDP counts the token too, so that a token that never comes fails the connection.
+    /// IronRDP counts the token too, so that a token that never comes fails the connection, but without the timer's
+    /// [`ConnectFailure::ConnectionTimeout`].
     pub connection_timeout: Duration,
 }
 
@@ -103,7 +104,8 @@ impl Default for ConnectOptions {
 /// [`ConnectFailure::from_io_error`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectFailure {
-    /// [`ConnectOptions::connection_timeout`] ran out, as Windows App's transport connection timer fires.
+    /// [`ConnectOptions::connection_timeout`] ran out after the token arrived, as Windows App's transport connection
+    /// timer fires.
     ConnectionTimeout,
     /// The session state machine ended the connection.
     Closed(CloseReason),
@@ -205,7 +207,16 @@ pub async fn connect_session<S: Signaling>(
     while let Some(action) = actions.pop_front() {
         match action {
             Action::AcquireToken(purpose) => {
-                let token = before(connection_deadline, signaling.acquire_token(purpose)).await?;
+                // Windows App's transport connection timer starts only once the token has arrived, so a token that
+                // never comes does not end with that timer's failure.
+                let token = tokio::time::timeout_at(connection_deadline, signaling.acquire_token(purpose))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "DirectStream token did not arrive within the connection timeout",
+                        ))
+                    })?;
                 actions.extend(session.token_acquired(token).map_err(state_error)?);
             }
             Action::Login {
@@ -214,7 +225,10 @@ pub async fn connect_session<S: Signaling>(
                 ic3_ring,
             } => {
                 let login = signaling.login(client_mri.as_deref(), &token, &ic3_ring);
-                if let Err(error) = before(connection_deadline, login).await {
+                let login = tokio::time::timeout_at(connection_deadline, login)
+                    .await
+                    .unwrap_or_else(|_| Err(ConnectFailure::ConnectionTimeout.into()));
+                if let Err(error) = login {
                     let _ = session.login_failed();
                     return Err(error);
                 }
@@ -228,9 +242,10 @@ pub async fn connect_session<S: Signaling>(
                 let budget = session
                     .poll_timeout()
                     .ok_or_else(|| io::Error::other("connect budget is not running"))?;
+                let connection_deadline = connection_deadline.into_std();
                 // Whichever of the connection timeout and the connect budget runs out first ends the attempt.
-                let connection_timeout_first = connection_deadline.into_std() < budget;
-                let deadline = budget.min(connection_deadline.into_std());
+                let connection_timeout_first = connection_deadline < budget;
+                let deadline = budget.min(connection_deadline);
                 let attempt = async {
                     let local = gather(&options).await?;
                     let local_ssrcs = options.data_protocols.rtp.then(RtpDataParams::random_local);
@@ -323,13 +338,6 @@ pub async fn connect_session<S: Signaling>(
     Err(io::Error::other(
         "DirectStream session ended before its data channel opened",
     ))
-}
-
-/// Runs a step of the login, failing it once the connection deadline passes.
-async fn before<T>(deadline: tokio::time::Instant, step: impl Future<Output = io::Result<T>>) -> io::Result<T> {
-    tokio::time::timeout_at(deadline, step)
-        .await
-        .unwrap_or_else(|_| Err(ConnectFailure::ConnectionTimeout.into()))
 }
 
 /// How the data channel travels once DTLS is up.

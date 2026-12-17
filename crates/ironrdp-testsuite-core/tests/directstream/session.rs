@@ -196,7 +196,7 @@ fn login_failure_and_termination_close() {
 
 #[test]
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §When the connection fails
-// oracle: mutant 0x84530009 mapped like its neighbours
+// oracle: mutant 0x84530009 mapped like its neighbours; an ending with no traced reason given one
 fn session_result_codes_map_to_windows_app_disconnect_reasons() {
     let table = [
         (0x8453_0001, 0x010F),
@@ -246,4 +246,11 @@ fn session_result_codes_map_to_windows_app_disconnect_reasons() {
     );
     assert_eq!(CloseReason::SessionTerminated(0x8007_0005).disconnect_reason(), Some(1));
     assert_eq!(CloseReason::SessionTerminated(0).disconnect_reason(), Some(1));
+    for untraced in [
+        CloseReason::PeerCertificateMismatch,
+        CloseReason::PeerCertificateNotVerified,
+        CloseReason::LoginFailed,
+    ] {
+        assert_eq!(untraced.disconnect_reason(), None, "{untraced:?}");
+    }
 }

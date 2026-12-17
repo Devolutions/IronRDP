@@ -93,7 +93,7 @@ The DirectStream transport's connect method (`0x1803F5FE0`) acquires the token, 
 The connect budget runs inside it, from the login ("Logged in", `0x1803FBF60`, starts the session in `0x1803F8460`).
 The token is acquired before the timer is armed, so only the overall connection timeout bounds it (CoreFSM, `0x180378E90`: the `ConnectionTimeout` property, 900 seconds by default).
 
-IronRDP applies the 180 seconds from the token request on, so a token that never comes fails the connection as well.
+IronRDP applies the 180 seconds from the token request on, so a token that never comes fails the connection as well, but without reason 516, which only the timer reports.
 
 `ClientSession` reproduces steps 1 to 6 without I/O.
 It also refuses a data channel that opens before the peer certificate was checked against the pin, so a transport that skips the check cannot carry RDP.
