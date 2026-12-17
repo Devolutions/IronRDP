@@ -27,7 +27,17 @@ Every client message ends with a NUL terminator, which the length of the dynamic
 
 The client's JSON writer emits compact JSON (no whitespace) and formats numbers with `%.15f` before trimming trailing zeros and the decimal point, so integers appear as plain integers.
 It reads numbers as doubles and converts IDs with `GetNumberValueAsInteger`, so `7.0` reads as 7.
-A member that is missing, or present with another JSON type, reads as its default: zero for a number, an empty string, or no arguments.
+A member that is missing reads as its default: zero for a number, an empty string, or no arguments.
+A member of another JSON type is converted rather than ignored, by the JSON reader the plugin links (`JSON::Field`, `MsRdcWebRTCAddIn.dll` 3.1.2609.30001):
+
+- `GetNumberValueAsInteger` (`0x18001833E`, conversion at `0x18001907C`) truncates a number toward zero to an unsigned 64-bit integer, the way the MSVC `double` to `unsigned __int64` conversion does: `7.9` reads as 7, `-0.5` as 0, a negative number down to -2^63 as its two's complement (`-1` reads as `0xFFFFFFFFFFFFFFFF`), and a number below -2^63 or from 2^64 up as `0x8000000000000000`.
+  An infinite or NaN number reads as the default.
+- It reads a boolean as 1 or 0, and a string with `swscanf` and the format `%I64u` (`0x180019002`), so `"12"` reads as 12, `"12abc"` as 12, and a string `swscanf` cannot convert as the default.
+- `GetNumberValue` (`0x1800182FE`, conversion at `0x180018F6A`) reads a boolean as 1.0 or 0.0 and a string with `%lf`.
+- `GetBoolValue` (`0x180019134`) reads a string as true when it equals `true` without regard to case or equals `1`, and a number as true when it is not zero.
+- `GetStringValueAsUtf8` (`0x180018EFC`) reads any member that is not a string as an empty string.
+
+These conversions handle only fields tagged string (1), number (2) and boolean (3), so a member of any other JSON type, such as null, an object or an array, reads as the default.
 Receivers parse the JSON, so member order carries no meaning; IronRDP writes members in the order listed below.
 
 ### Request (server to client)
