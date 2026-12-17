@@ -47,7 +47,7 @@ From the bottom:
 | Multiplexer (`MuxDCT`) with optional sequencer | 97, 35 | Channels, ordering |
 
 IronRDP implements the RTP framing, the handshake, the keepalive, the multiplexer, the sequencer header with reordering by dependency, and the FIN handshake in `NanoConnection`.
-It decodes the rate controller handshake and implements the SRTP packet protection on its own (feature `srtp`).
+It decodes the rate controller handshake, and with the `srtp` feature `NanoConnection` can run over the SRTP filter when the caller supplies its keys.
 
 Two stacks were found in the client besides this table:
 
@@ -240,8 +240,7 @@ The library can export TLS keying material (`SECPKG_ATTR_KEYING_MATERIAL_INFO` t
 - `AuthenticationMode` is `HMACSha1`; GCM warns that RFC 7714 recommends no authentication tag.
 - Per-packet overhead is the tag length, plus 16 in GCM mode, plus 2 when a flag the filter always sets is on.
 
-These are the IV constructions of RFC 3711 and RFC 7714, so the `srtp` feature re-exports `ironrdp-srtp` rather than implementing them again.
-It keys `AES128_CM_HMAC_SHA1_80`, `AEAD_AES_128_GCM` and `AEAD_AES_256_GCM` from a master key and salt, with the 80-bit HMAC-SHA1 tag of `AES128_CM_HMAC_SHA1_80` in counter mode; the resequencing trailer below is not implemented.
+These are the IV constructions of RFC 3711 and RFC 7714, so the `srtp` feature re-exports `ironrdp-srtp` rather than implementing them again, and builds the filter's packet layout below on its packet transform (`SrtpPacketCipher`).
 
 ### SRTP packet layout
 
@@ -259,14 +258,16 @@ Sending a packet (`0x1802A49F0`) with the resequencing flag:
 2. The filter appends the packet's original RTP sequence number as 2 little-endian bytes after the payload (`0x1801201A4`), then writes the low 16 bits of the index into the header's sequence number field.
 3. It encrypts from byte 12 to the end of the packet, so the 2 trailing bytes are encrypted with the payload; the SSRC of the IV is the connection ID in the high 16 bits and the channel ID in the low 16 bits.
    The encrypted part starts at byte 12 whatever the header carries, so CSRCs or a header extension would be encrypted too.
-4. With `HMACSha1` it appends the first 10 bytes of the HMAC-SHA1 of the packet followed by a big-endian roll-over counter.
+4. With `HMACSha1` it hashes the packet, then a big-endian roll-over counter, and appends the first 10 bytes of the HMAC-SHA1, as RFC 3711 authenticates its roll-over counter; the counter itself is not sent, which `GetPacketOverheadBytes` confirms by counting no bytes for it.
    The roll-over counter is the index shifted right by 16, minus 1 when the low 16 bits of the index are 0, which differs from RFC 3711 for those packets.
+   The `SrtpContext` constructor (`0x1802A163C`) starts the send counter at 0, so the first packet authenticates the counter `0xFFFFFFFF`.
 
 Receiving a packet (`0x1802A3768`, checks in `0x1802A429C`):
 
-1. A datagram whose second byte is between 193 and 223 is treated as SRTCP, anything else as SRTP; a packet shorter than 12 bytes or than its tag is dropped ("Packet too short, dropping.", "Packet too short to contain authentication tag.").
-2. The index comes from the header's sequence number with the 16-bit roll-over estimate of RFC 3711, and a 64-packet replay window drops repeats ("Duplicate packet detected!").
-3. The tag is checked with the same roll-over counter rule ("Packet signature mismatch!"), then the packet is decrypted.
+1. A datagram of RTP version 2 whose second byte is between 193 and 223 is treated as SRTCP, anything else as SRTP; a packet shorter than 12 bytes or than its tag is dropped ("Packet too short, dropping.", "Packet too short to contain authentication tag.").
+2. The index comes from the header's sequence number with the 16-bit roll-over estimate of RFC 3711, which moves the estimate's reference before the tag is checked, and a 64-packet replay window drops repeats ("Duplicate packet detected!").
+   The window starts empty with a highest index of 0, so the packet of index 0 is accepted once.
+3. The tag is checked with the same roll-over counter rule ("Packet signature mismatch!"), then the packet is decrypted from byte 12 with the SSRC the header carries.
 4. With the resequencing flag, the last 2 bytes of the decrypted payload replace the header's sequence number, and the payload is passed up without them.
 
 So the protected packet is the RTP header carrying the sender's packet counter, the encrypted payload followed by the encrypted little-endian original sequence number, then the tag.
@@ -274,7 +275,15 @@ The layers above see the original sequence numbers, which may repeat or jump, wh
 
 `DCTFactory::GetWellKnownStackDescription` (`0x1801E4844`) also builds a stack of `ICEFilter`, a TLS filter with `Tls.UseSRTP` set to true, and further layers, but `Tls.UseSRTP` has no other reference in the library, so nothing derives the master keys from the DTLS handshake; the keys still come only from the stack description.
 
-It is not connected to `NanoConnection`, since no session supplies keys.
+IronRDP implements this layout in `srtp_filter` for `AES128_CM_HMAC_SHA1_80` (counter mode with `HMACSha1` and a 16-byte key), and `AEAD_AES_128_GCM` and `AEAD_AES_256_GCM` (GCM without `HMACSha1`), and `NanoConnection::with_srtp` runs a connection over it.
+It differs from the client in these points:
+
+- The null and f8 keystreams and counter mode without authentication have no profile, as the client refuses them too; GCM with an HMAC-SHA1 tag after the AEAD tag, and counter mode with another key length, which the client accepts, have none either.
+- The receiver moves its highest index and window only for a packet that authenticates, as RFC 3711 requires.
+- The sender stops once its 48-bit counter is used up, where the client's counter wraps and repeats keystream.
+- SRTCP is refused rather than unprotected, since `NanoConnection` drops RTCP anyway.
+
+The caller supplies the master keys and salts, the modes and the connection ID; no Windows App session was seen supplying them, so the filter was never run against a session host.
 
 ## Connection state machine
 

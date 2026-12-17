@@ -41,7 +41,9 @@ anyhow = "1"
 async-trait = "0.1"
 expect-test.workspace = true
 hex = "0.4"
+hmac = "0.12" # an HMAC-SHA1 independent of ironrdp-srtp for the authenticated roll-over counter
 secrecy = "0.10"
+sha1 = "0.10"
 ironrdp-cliprdr-format.path = "../ironrdp-cliprdr-format"
 ironrdp-cliprdr = { path = "../ironrdp-cliprdr", features = ["__test"] }
 ironrdp-acceptor = { path = "../ironrdp-acceptor", features = ["__test"] }

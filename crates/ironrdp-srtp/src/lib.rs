@@ -30,6 +30,10 @@ const GCM_SALT_LEN: usize = 12;
 const GCM_TAG_LEN: usize = 16;
 const FIXED_HEADER_LEN: usize = 12;
 const REPLAY_WINDOW_LEN: u64 = 64;
+/// Bound of the 48-bit SRTP packet index ([RFC 3711] section 3.3.1).
+///
+/// [RFC 3711]: https://www.rfc-editor.org/rfc/rfc3711#section-3.3.1
+const INDEX_LIMIT: u64 = 1 << 48;
 
 /// Most synchronization sources an [`SrtpReceiver`] or [`SrtcpReceiver`] tracks; packets of further sources are
 /// refused with [`SrtpError::TooManyStreams`].
@@ -117,6 +121,8 @@ pub enum SrtpError {
     Replay,
     /// The packet comes from a new source while [`MAX_STREAMS`] sources are tracked.
     TooManyStreams,
+    /// The packet index does not fit in the 48 bits of an SRTP index.
+    IndexOutOfRange,
 }
 
 impl fmt::Display for SrtpError {
@@ -128,6 +134,7 @@ impl fmt::Display for SrtpError {
             Self::Authentication => "SRTP authentication tag mismatch",
             Self::Replay => "SRTP packet replayed",
             Self::TooManyStreams => "SRTP packet from one source too many",
+            Self::IndexOutOfRange => "SRTP packet index exceeds 48 bits",
         })
     }
 }
@@ -372,8 +379,17 @@ impl SessionKeys {
         }
     }
 
-    /// Encrypts the payload after `header_len` and appends the tag.
-    fn protect(&self, packet: &mut Vec<u8>, header_len: usize, ssrc: u32, roc: u32, seq: u16) -> Result<(), SrtpError> {
+    /// Encrypts the payload after `header_len` with the keystream of packet index `roc || seq` and appends the tag.
+    ///
+    /// The HMAC-SHA1 tag of AES-CM authenticates the packet followed by `auth_roc`, which RFC 3711 sets to `roc`.
+    fn protect(
+        &self,
+        packet: &mut Vec<u8>,
+        header_len: usize,
+        ssrc: u32,
+        (roc, seq): (u32, u16),
+        auth_roc: u32,
+    ) -> Result<(), SrtpError> {
         match self {
             Self::Cm {
                 cipher_key,
@@ -383,7 +399,7 @@ impl SessionKeys {
                 cm_keystream(cipher_key, salt, ssrc, roc, seq, &mut packet[header_len..]);
                 let mut mac = <HmacSha1 as Mac>::new_from_slice(auth_key).map_err(|_| SrtpError::Authentication)?;
                 mac.update(packet);
-                mac.update(&roc.to_be_bytes());
+                mac.update(&auth_roc.to_be_bytes());
                 let tag = mac.finalize().into_bytes();
                 packet.extend_from_slice(&tag[..AUTH_TAG_LEN]);
             }
@@ -398,7 +414,16 @@ impl SessionKeys {
     }
 
     /// Checks the tag and decrypts the payload; `packet` is the RTP packet followed by the tag.
-    fn unprotect(&self, packet: &[u8], header_len: usize, ssrc: u32, roc: u32, seq: u16) -> Result<Vec<u8>, SrtpError> {
+    ///
+    /// The arguments are those of [`SessionKeys::protect`].
+    fn unprotect(
+        &self,
+        packet: &[u8],
+        header_len: usize,
+        ssrc: u32,
+        (roc, seq): (u32, u16),
+        auth_roc: u32,
+    ) -> Result<Vec<u8>, SrtpError> {
         let (protected, tag) = packet.split_at(packet.len() - self.tag_len());
         let mut out = protected.to_vec();
         match self {
@@ -409,7 +434,7 @@ impl SessionKeys {
             } => {
                 let mut mac = <HmacSha1 as Mac>::new_from_slice(auth_key).map_err(|_| SrtpError::Authentication)?;
                 mac.update(protected);
-                mac.update(&roc.to_be_bytes());
+                mac.update(&auth_roc.to_be_bytes());
                 mac.verify_truncated_left(tag).map_err(|_| SrtpError::Authentication)?;
                 cm_keystream(cipher_key, salt, ssrc, roc, seq, &mut out[header_len..]);
             }
@@ -724,7 +749,7 @@ impl SrtpReceiver {
             }
         }
 
-        let out = self.keys.unprotect(packet, header_len, ssrc, roc, seq)?;
+        let out = self.keys.unprotect(packet, header_len, ssrc, (roc, seq), roc)?;
 
         if 0 < delta {
             state.advance(roc, seq, delta);
@@ -827,9 +852,120 @@ impl SrtpSender {
             state.advance(roc, seq, delta);
         }
         let mut out = packet.to_vec();
-        self.keys.protect(&mut out, header_len, ssrc, roc, seq)?;
+        self.keys.protect(&mut out, header_len, ssrc, (roc, seq), roc)?;
         Ok(out)
     }
+}
+
+/// SRTP packet transform of one direction, without the rollover counter and replay state of [`SrtpSender`] and
+/// [`SrtpReceiver`].
+///
+/// The caller chooses the 48-bit packet index, the SSRC of the IV, where the encrypted part starts, and the rollover
+/// counter the HMAC-SHA1 tag of AES-CM authenticates after the packet ([RFC 3711] section 4.2).
+/// [RFC 3711] takes the packet's own SSRC, the end of the RTP header, and `index >> 16` for the authenticated
+/// rollover counter; a transport that numbers its packets another way, such as the Nano transport's SRTP filter,
+/// chooses each of them.
+/// An AEAD profile authenticates the part before the encrypted one as additional data and ignores the authenticated
+/// rollover counter.
+///
+/// [RFC 3711]: https://www.rfc-editor.org/rfc/rfc3711#section-4.2
+pub struct SrtpPacketCipher {
+    keys: SessionKeys,
+}
+
+impl fmt::Debug for SrtpPacketCipher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SrtpPacketCipher")
+            .field("tag_len", &self.keys.tag_len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SrtpPacketCipher {
+    /// Builds the transform of `profile` from a master key and master salt.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the key or salt does not have the length of the profile.
+    pub fn with_master_key(profile: SrtpProfile, master_key: &[u8], master_salt: &[u8]) -> Result<Self, SrtpError> {
+        SessionKeys::from_master_key(profile, master_key, master_salt, SRTP_LABELS).map(|keys| Self { keys })
+    }
+
+    /// Builds the transform of `profile` from session keys, skipping the key derivation; `auth_key` is empty for an
+    /// AEAD profile.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a key or the salt does not have the length of the profile.
+    pub fn with_session_keys(
+        profile: SrtpProfile,
+        cipher_key: &[u8],
+        salt: &[u8],
+        auth_key: &[u8],
+    ) -> Result<Self, SrtpError> {
+        SessionKeys::from_session_keys(profile, cipher_key, salt, auth_key).map(|keys| Self { keys })
+    }
+
+    /// Length of the tag a protected packet ends with: 10 bytes for AES-CM with HMAC-SHA1-80, 16 for AES-GCM.
+    pub fn tag_len(&self) -> usize {
+        self.keys.tag_len()
+    }
+
+    /// Encrypts `packet` from byte `encrypt_from` with the keystream of `ssrc` and `index`, and appends the tag.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`SrtpError::Truncated`] when the packet is shorter than `encrypt_from`, and with
+    /// [`SrtpError::IndexOutOfRange`] when `index` does not fit in 48 bits.
+    pub fn protect(
+        &self,
+        packet: &[u8],
+        encrypt_from: usize,
+        ssrc: u32,
+        index: u64,
+        auth_roc: u32,
+    ) -> Result<Vec<u8>, SrtpError> {
+        let index = split_packet_index(index)?;
+        if packet.len() < encrypt_from {
+            return Err(SrtpError::Truncated);
+        }
+        let mut out = packet.to_vec();
+        self.keys.protect(&mut out, encrypt_from, ssrc, index, auth_roc)?;
+        Ok(out)
+    }
+
+    /// Checks the tag of `packet` and decrypts it from byte `encrypt_from`, returning the packet without its tag.
+    ///
+    /// The arguments are those the sender passed to [`SrtpPacketCipher::protect`].
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`SrtpError::Truncated`] when the packet is shorter than `encrypt_from` and the tag, with
+    /// [`SrtpError::IndexOutOfRange`] when `index` does not fit in 48 bits, and with [`SrtpError::Authentication`] when
+    /// the tag does not match.
+    pub fn unprotect(
+        &self,
+        packet: &[u8],
+        encrypt_from: usize,
+        ssrc: u32,
+        index: u64,
+        auth_roc: u32,
+    ) -> Result<Vec<u8>, SrtpError> {
+        let index = split_packet_index(index)?;
+        if packet.len() < encrypt_from + self.keys.tag_len() {
+            return Err(SrtpError::Truncated);
+        }
+        self.keys.unprotect(packet, encrypt_from, ssrc, index, auth_roc)
+    }
+}
+
+/// Splits a 48-bit packet index into its rollover counter and sequence number.
+fn split_packet_index(index: u64) -> Result<(u32, u16), SrtpError> {
+    if INDEX_LIMIT <= index {
+        return Err(SrtpError::IndexOutOfRange);
+    }
+    let [_, _, r0, r1, r2, r3, s0, s1] = index.to_be_bytes();
+    Ok((u32::from_be_bytes([r0, r1, r2, r3]), u16::from_be_bytes([s0, s1])))
 }
 
 /// Send-side SRTCP context ([RFC 3711] section 3.4): protects RTCP compound packets with this endpoint's write keys.

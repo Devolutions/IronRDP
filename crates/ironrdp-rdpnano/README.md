@@ -11,7 +11,7 @@ The crate provides:
 - `RateController`, the URCP reliability layer: acknowledgements, acknowledgement vectors, ack-of-acks, loss detection and retransmission;
 - `BridgeConnection`, the UDP side of the TCP/UDP bridge: MTU prober, keepalive, URCP and an ordered byte stream, with DTLS left to the driver;
 - for the AVD side transport: `SmilesSender` and `SmilesReceiver`, the SMILES V3 rules of an aggregator with a single link; the stream framing of `side_stream`; the security cookie hash of the raw UDP filter; and `SideTransportConnection`, the raw UDP handshake, URCP and stream framing over one link;
-- with the `srtp` feature, a re-export of [`ironrdp-srtp`](../ironrdp-srtp) as `srtp`, whose master key constructors take the keys the SRTP filter reads;
+- with the `srtp` feature, a re-export of [`ironrdp-srtp`](../ironrdp-srtp) as `srtp`, and the SRTP filter (`srtp_filter`): its resequencing packet layout, replay window and roll-over counter rule, and `NanoConnection::with_srtp` to run a connection over it with keys the caller supplies;
 - the orchestration capability and server capability types, containment switch lookup and client heartbeat policy;
 - the headers of the rendezvous request and of the WebSocket upgrade to the gateway it returns.
 
