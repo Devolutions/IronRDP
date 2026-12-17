@@ -222,11 +222,11 @@ fn key_name_without_disabled_flag_is_accepted() {
 // oracle: property round-trip
 // oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1 (encode writes exactly the size it reports)
 proptest! {
-    // oracle: property round-trip. A zero unit ends a name, so generate nonzero units including surrogates.
+    // oracle: property round-trip
     #[test]
     fn time_zone_names_preserve_wire_units(
-        standard in proptest::collection::vec(1..=u16::MAX, 0..=32),
-        daylight in proptest::collection::vec(1..=u16::MAX, 0..=32),
+        standard in proptest::collection::vec(any::<u16>(), 0..=32),
+        daylight in proptest::collection::vec(any::<u16>(), 0..=32),
     ) {
         let zone = TimezoneInfo {
             standard_name: ironrdp_str::unframed::UnframedString::from_wire_units(standard),
@@ -257,7 +257,7 @@ proptest! {
     }
 }
 
-// oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1.1 allows all 32 WCHARs in both names.
+// oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1.1 defines StandardName and DaylightName as "An array of 32 Unicode characters."
 #[test]
 fn full_width_time_zone_names_preserve_unpaired_surrogates() {
     const NAME_BYTES: usize = 32 /* WCHARs per name */ * 2 /* bytes per WCHAR */;
@@ -276,7 +276,7 @@ fn full_width_time_zone_names_preserve_unpaired_surrogates() {
     assert_eq!(encode_vec(&zone).unwrap(), packet);
 }
 
-// oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1.1 limits each name to 32 WCHARs.
+// oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1.1 defines StandardName and DaylightName as "An array of 32 Unicode characters."
 #[rstest::rstest]
 #[case::standard(33, 0)]
 #[case::daylight(0, 33)]

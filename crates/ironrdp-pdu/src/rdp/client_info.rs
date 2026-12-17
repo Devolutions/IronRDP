@@ -593,7 +593,8 @@ impl Encode for ExtendedClientOptionalInfo {
         }
         if let Some(dynamic_time_zone) = &self.dynamic_time_zone {
             let key_name = &dynamic_time_zone.key_name;
-            if DYNAMIC_DST_TIME_ZONE_KEY_NAME_MAX_SIZE < key_name.wire_size() {
+            let key_name_size = key_name.wire_size();
+            if DYNAMIC_DST_TIME_ZONE_KEY_NAME_MAX_SIZE < key_name_size {
                 return Err(invalid_field_err!(
                     "cbDynamicDSTTimeZoneKeyName",
                     "time zone key name is too long",
@@ -603,7 +604,7 @@ impl Encode for ExtendedClientOptionalInfo {
 
             dst.write_u16(0); // reserved1
             dst.write_u16(0); // reserved2
-            dst.write_u16(cast_length!("cbDynamicDSTTimeZoneKeyName", key_name.wire_size(), in: dst)?);
+            dst.write_u16(cast_length!("cbDynamicDSTTimeZoneKeyName", key_name_size, in: dst)?);
             key_name.encode_into(dst)?;
             dst.write_u16(u16::from(dynamic_time_zone.daylight_time_disabled));
         }
@@ -760,18 +761,29 @@ pub struct DynamicTimeZone {
 pub struct TimezoneInfo {
     pub bias: i32,
     /// Preserves UTF-16 units on decode and rejects more than 32 WCHARs on encode.
+    #[cfg_attr(feature = "arbitrary", arbitrary(with = TimezoneInfo::arbitrary_name))]
     pub standard_name: UnframedString,
     pub standard_date: OptionalSystemTime,
     pub standard_bias: i32,
     /// Preserves UTF-16 units on decode and rejects more than 32 WCHARs on encode.
+    #[cfg_attr(feature = "arbitrary", arbitrary(with = TimezoneInfo::arbitrary_name))]
     pub daylight_name: UnframedString,
     pub daylight_date: OptionalSystemTime,
     pub daylight_bias: i32,
 }
 
 impl TimezoneInfo {
+    #[cfg(feature = "arbitrary")]
+    fn arbitrary_name(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<UnframedString> {
+        let mut units = u.arbitrary::<Vec<u16>>()?;
+        units.truncate(TIMEZONE_INFO_NAME_LEN / 2);
+        Ok(UnframedString::from_wire_units(units))
+    }
+
+    /// Writes a 32-WCHAR field from [2.2.1.11.1.1.1.1] Time Zone Information (TS_TIME_ZONE_INFORMATION).
+    ///
+    /// [2.2.1.11.1.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/526ed635-d7a9-4d3c-bbe1-4e3fb17585f4
     fn encode_name(dst: &mut WriteCursor<'_>, name: &UnframedString) -> EncodeResult<()> {
-        // MS-RDPBCGR 2.2.1.11.1.1.1.1 permits all 32 WCHARs to hold the name.
         let padding = TIMEZONE_INFO_NAME_LEN
             .checked_sub(name.wire_size())
             .ok_or_else(|| invalid_field_err!("name", "time zone name exceeds 32 WCHARs", in: dst))?;
