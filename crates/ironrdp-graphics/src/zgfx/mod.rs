@@ -14,7 +14,9 @@ use bitvec::bits;
 use bitvec::order::Msb0;
 use bitvec::slice::BitSlice;
 pub use compressor::Compressor;
-use ironrdp_bulk::rdp8::{RDP8_HISTORY_SIZE, Rdp8Decompressor, Rdp8Error};
+use ironrdp_bulk::rdp8::{
+    MAX_DECOMPRESSED_PER_SEGMENT, RDP8_HISTORY_SIZE, Rdp8Decompressor, Rdp8Error, Rdp8PayloadError,
+};
 pub use wrapper::{wrap_compressed, wrap_uncompressed};
 
 use self::circular_buffer::FixedCircularBuffer;
@@ -22,32 +24,6 @@ use self::control_messages::{BulkEncodedData, CompressionFlags, SegmentedDataPdu
 
 /// Sliding window size shared by compressor and decompressor.
 pub(crate) const HISTORY_SIZE: usize = RDP8_HISTORY_SIZE;
-
-/// Ceiling on the decompressed output of a single ZGFX segment.
-///
-/// This is a resource limit, not a wire requirement. A match-copy chain can
-/// expand a few bytes of input into unbounded output, so the decompressor needs
-/// some ceiling or a small hostile segment can exhaust memory. Left unbounded, a
-/// fuzz input reached a 1.5 GB peak.
-///
-/// MS-RDPEGFX 3.1.9.1.2 ("RDP 8.0 compressor limits") does supply a number: a
-/// compliant compressor MUST NOT produce any single segment representing more
-/// than 65,535 uncompressed bytes, whether sent as SINGLE or as one part of a
-/// MULTIPART stream. This crate's own compressor honors that bound: `wrapper.rs`
-/// panics if asked to wrap a compressed segment past it, and
-/// `compress_and_wrap_egfx`, the only production caller, falls back to
-/// uncompressed rather than risk exceeding it.
-///
-/// So 65,535 bounds every segment a conforming peer will ever send. 64 MiB is
-/// still used here, not that number, because this ceiling exists to catch
-/// non-conforming or hostile input, not to police conforming input: a decoder
-/// that hard-rejects at exactly the compressor-side limit has no margin for a
-/// peer implementation with a minor, benign spec deviation. 64 MiB sits far
-/// above any plausible frame while still bounding the damage, so it can only
-/// fire on an attack. Same footing as the compositor's total-byte budget: an
-/// explicit implementation limit, documented as ours rather than dressed up as
-/// a spec requirement.
-pub(crate) const MAX_DECOMPRESSED_PER_SEGMENT: usize = 64 * 1024 * 1024;
 
 /// Ceiling on the total decompressed output of a single multipart ZGFX message.
 ///
@@ -125,15 +101,13 @@ impl Decompressor {
     }
 
     fn handle_segment(&mut self, segment: &BulkEncodedData<'_>, output: &mut Vec<u8>) -> Result<usize, ZgfxError> {
-        if segment.compression_flags.contains(CompressionFlags::COMPRESSED) {
-            self.decompress_segment(segment.data, output)
-        } else {
-            self.decoder
-                .decompress_payload(segment.data, false, output)
-                .map_err(segment_error)
-        }
+        let compressed = segment.compression_flags.contains(CompressionFlags::COMPRESSED);
+        self.decoder
+            .decompress_payload(segment.data, compressed, output)
+            .map_err(segment_error)
     }
 
+    #[cfg(test)]
     fn decompress_segment(&mut self, data: &[u8], output: &mut Vec<u8>) -> Result<usize, ZgfxError> {
         self.decoder
             .decompress_payload(data, true, output)
@@ -141,7 +115,17 @@ impl Decompressor {
     }
 }
 
-fn segment_error(error: Rdp8Error) -> ZgfxError {
+fn segment_error(error: Rdp8PayloadError) -> ZgfxError {
+    let error = match error {
+        Rdp8PayloadError::ReservedMatchPrefix(bits) => return ZgfxError::LengthTokenSizeTooLarge(bits),
+        Rdp8PayloadError::SegmentSizeExceeded(decompressed) => {
+            return ZgfxError::SegmentDecompressedSizeExceedsLimit {
+                decompressed,
+                limit: MAX_DECOMPRESSED_PER_SEGMENT,
+            };
+        }
+        Rdp8PayloadError::Bitstream(error) => error,
+    };
     match error {
         Rdp8Error::InvalidTrailingBitCount(count) => ZgfxError::InvalidTrailingBitCount(count),
         Rdp8Error::TokenNotFound => ZgfxError::TokenBitsNotFound,
@@ -149,11 +133,6 @@ fn segment_error(error: Rdp8Error) -> ZgfxError {
         Rdp8Error::MatchDistanceOutOfRange(distance) => ZgfxError::MatchDistanceOutOfRange {
             distance,
             history_size: HISTORY_SIZE,
-        },
-        Rdp8Error::ReservedMatchPrefix(bits) => ZgfxError::LengthTokenSizeTooLarge(bits),
-        Rdp8Error::SegmentSizeExceeded(decompressed) => ZgfxError::SegmentDecompressedSizeExceedsLimit {
-            decompressed,
-            limit: MAX_DECOMPRESSED_PER_SEGMENT,
         },
         other => ZgfxError::IOError(io::Error::new(io::ErrorKind::InvalidData, other)),
     }
