@@ -140,11 +140,12 @@ function buildLedger(attempts = [], { rates = [], reconciledCosts = {} } = {}) {
   return ledger.map(({ reportedCost, ...entry }) => {
     const reconciled = entry.generationId && Object.hasOwn(reconciledCosts, entry.generationId)
       ? money(reconciledCosts[entry.generationId]) : null;
-    const billed = reconciled ?? reportedCost?.usd ?? null;
+    const billed = reconciled ?? (reportedCost?.complete ? reportedCost.usd : null);
     let charge = { kind: "unavailable", usd: null };
     if (entry.duplicateGeneration) charge = { kind: "already-counted", usd: null };
     else if (entry.noRequest) charge = { kind: "no-request", usd: 0 };
     else if (billed !== null) charge = { kind: "billed", usd: billed };
+    else if (reportedCost !== null) charge = { kind: "partial-observed", usd: reportedCost.usd };
     else charge = estimateCharge(entry, rates) ?? charge;
     return { ...entry, charge };
   });
@@ -170,8 +171,9 @@ function summarizeCost(ledger = []) {
   const unknownCharges = rows.length - billed.length - estimated.length;
   const billedUsd = sumOptional(billed.map((entry) => entry.charge.usd)).value;
   const estimatedUsd = sumOptional(estimated.map((entry) => entry.charge.usd)).value;
-  const knownUsd = billedUsd === null && estimatedUsd === null
-    ? null : (billedUsd ?? 0) + (estimatedUsd ?? 0);
+  const partialObservedUsd = sumOptional(rows.filter((entry) => entry.charge.kind === "partial-observed")
+    .map((entry) => entry.charge.usd)).value;
+  const knownUsd = sumOptional([billedUsd, estimatedUsd, partialObservedUsd]).value;
   const noCharges = ledger.length > 0 && rows.length === 0;
   const totalUsd = unknownCharges === 0 ? (noCharges ? 0 : knownUsd) : null;
   const kind = noCharges ? (ledger.some((entry) => entry.duplicateGeneration) ? "already-counted" : "no-request")
@@ -183,6 +185,7 @@ function summarizeCost(ledger = []) {
   }));
   return {
     kind, totalUsd, knownUsd, billedUsd, estimatedUsd, unknownCharges,
+    ...(partialObservedUsd === null ? {} : { partialObservedUsd }),
     billedCharges: billed.length,
     estimatedCharges: estimated.length,
     httpAttempts: http.length,

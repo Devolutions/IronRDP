@@ -113,7 +113,7 @@ test("report displays transmitted settings and counts runtime retries and repair
   const { renderBenchmarkReport } = require("./benchmark-report");
   const manifest = loadProfiles();
   const requested = { requestedModel: "z-ai/glm-5.3-flash", reasoningEffort: "high",
-    priceCap: manifest.priceCap, durationMs: 10 };
+    priceCap: manifest.priceCap, durationMs: 10, usageComplete: true };
   const report = buildBenchmarkReport({
     manifest,
     cases: [{ id: "a" }],
@@ -133,7 +133,9 @@ test("report displays transmitted settings and counts runtime retries and repair
   assert.equal(report.observedPolicy.observedHttpAttempts, 4);
   assert.equal(report.observedPolicy.missingOnWireSettings, 0);
   assert.equal(report.observedPolicy.modelEffortMismatches, 0);
-  assert.match(renderBenchmarkReport(report), /Scheduled outer wait 0\.00 s\. Observed outer wait unavailable/);
+  const markdown = renderBenchmarkReport(report);
+  assert.match(markdown, /Scheduled outer wait 0\.00 s\. Observed outer wait unavailable/);
+  assert.doesNotMatch(markdown, /Partial observed/);
 });
 
 // oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
@@ -204,7 +206,7 @@ test("a single fully billed profile cannot establish a frontier against unknown 
     inventory: { version: 1, defects: [{ id: "known", caseId: "a", severity: "high" }] },
     evaluations: [{ profileId: "R0", caseId: "a", status: "failed" }],
     attempts: [{ profileId: "R0", caseId: "a", outcome: "terminal",
-      diagnostics: { providerAttempts: [{ usage: { cost: 1 } }] } }],
+      diagnostics: { providerAttempts: [{ usage: { cost: 1 }, usageComplete: true }] } }],
   });
   assert.equal(report.priceAndQuality[0].paretoCostRecall, null);
 });
@@ -222,4 +224,20 @@ test("a primary evaluation blocked before classification counts as an operationa
   assert.equal(quality.operationalRecall, 0);
   assert.equal(quality.severeMisses, 1);
   assert.equal(quality.completedReviews, 0);
+});
+
+
+// oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
+test("the report shows a partial observed amount separately from the total", () => {
+  const { renderBenchmarkReport } = require("./benchmark-report");
+  const report = buildBenchmarkReport({
+    manifest: loadProfiles(),
+    attempts: [{ phase: "primary", outcome: "terminal", diagnostics: {
+      providerAttempts: [{ usage: { cost: 0.10 }, usageComplete: false }],
+    } }],
+  });
+  const markdown = renderBenchmarkReport(report);
+  assert.match(markdown, /Experiment spend unavailable/);
+  assert.match(markdown, /Billed component \| Estimated component \| Partial observed \| Unknown charges/);
+  assert.match(markdown, /\| primary \| — \| — \| — \| \$0\.100000 \| 1 \|/);
 });

@@ -21,6 +21,7 @@ function observedSeconds(metric) {
 const yesNo = (value) => value === true ? "yes" : value === false ? "no" : null;
 
 function renderBenchmarkReport(report) {
+  const hasPartialCharges = Number.isFinite(report.accounting.total.partialObservedUsd);
   const lines = [
     "# IronRDP review benchmark",
     "",
@@ -44,10 +45,12 @@ function renderBenchmarkReport(report) {
     "",
     "## Accounting by phase",
     "",
-    table(["Phase", "Total", "Billed component", "Estimated component", "Unknown charges",
+    table(["Phase", "Total", "Billed component", "Estimated component",
+      ...(hasPartialCharges ? ["Partial observed"] : []), "Unknown charges",
       "Recorded HTTP attempts", "Invocations with missing HTTP diagnostics", "Cost evidence"],
     Object.entries(report.accounting.byPhase).map(([phase, cost]) =>
-      [phase, usd(cost.totalUsd), usd(cost.billedUsd), usd(cost.estimatedUsd), cost.unknownCharges,
+      [phase, usd(cost.totalUsd), usd(cost.billedUsd), usd(cost.estimatedUsd),
+        ...(hasPartialCharges ? [usd(cost.partialObservedUsd)] : []), cost.unknownCharges,
         cost.httpAttempts, cost.potentiallyUnrecordedInvocations, cost.kind])),
     "",
     `Cumulative stage time ${observedSeconds(report.accounting.reliability.cumulativeStageMs)}. ` +

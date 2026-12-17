@@ -121,7 +121,7 @@ function block(row, unavailable) {
   if (row.phase !== "primary" || row.outcome !== "terminal") return;
   const status = row.diagnostics?.providerAttempts?.at(-1)?.status;
   if ([401, 402, 403].includes(status)) unavailable.add("*");
-  if ([400, 404].includes(status)) unavailable.add(row.model);
+  if (status === 404) unavailable.add(row.model);
 }
 
 async function execute(directory, apiKey) {

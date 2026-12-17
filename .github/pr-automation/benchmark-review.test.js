@@ -225,8 +225,11 @@ test("the frozen input hashes cover the executed action and its dependency lock"
   }
 });
 
-// oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
-test("a resumed evaluation that reuses classification has no measured wall time", async (t) => {
+function benchmarkCase(number) {
+  return { id: "pr-" + number, number, head: "a".repeat(40), semverStatus: "not-suspected" };
+}
+
+async function scheduledBenchmark(t, cases) {
   const { directory } = experiment(t);
   const { digest, read, save } = require("./benchmark-ledger");
   const { treeHash } = require("./benchmark-evidence");
@@ -239,26 +242,28 @@ test("a resumed evaluation that reuses classification has no measured wall time"
     delete require.cache[reviewPath];
     if (cachedReview) require.cache[reviewPath] = cachedReview;
   });
-
-  const item = { id: "pr-1", number: 1, head: "a".repeat(40), semverStatus: "not-suspected" };
-  t.mock.method(corpus, "loadCorpus", () => ({
-    cases: [item], selection: { version: 1 }, sha256: "fixture",
-  }));
+  t.mock.method(corpus, "loadCorpus", () => ({ cases, selection: { version: 1 }, sha256: "fixture" }));
   const { cli, identity } = require(reviewPath);
-  const workspace = path.join(directory, item.id);
-  const protocol = path.join(workspace, "review-sources/windows-protocols");
-  for (const file of ["pr-head", "pr-evidence"]) fs.mkdirSync(path.join(workspace, file), { recursive: true });
-  fs.mkdirSync(protocol, { recursive: true });
-  save(path.join(workspace, "pr-evidence/validation-context.json"), { changed_paths: [], changed_lines: {} });
-  const contextFile = path.join(workspace, "pr-automation-context.json");
-  save(contextFile, {});
-  prepareTrusted(workspace);
-
   const fixed = identity();
-  const manifest = { fixed, seed: "fixture", protocolHash: treeHash(protocol), cases: { [item.id]: {
-    head: treeHash(path.join(workspace, "pr-head")), evidence: treeHash(path.join(workspace, "pr-evidence")),
-    context: corpus.sha256(fs.readFileSync(contextFile)), deterministic: { reviewers: [] },
-  } } };
+  const manifest = { fixed, seed: "fixture", protocolHash: undefined, cases: {} };
+  for (const item of cases) {
+    const workspace = path.join(directory, item.id);
+    const protocol = path.join(workspace, "review-sources/windows-protocols");
+    for (const name of ["pr-head", "pr-evidence"]) fs.mkdirSync(path.join(workspace, name), { recursive: true });
+    fs.mkdirSync(protocol, { recursive: true });
+    save(path.join(workspace, "pr-evidence/validation-context.json"), { changed_paths: [], changed_lines: {} });
+    for (const name of ["changed-files.txt", "overlap-candidates.json", "pull-request.diff", "pull-request-context.json"]) {
+      fs.writeFileSync(path.join(workspace, "pr-evidence", name), "{}");
+    }
+    const contextFile = path.join(workspace, "pr-automation-context.json");
+    save(contextFile, {});
+    prepareTrusted(workspace);
+    manifest.protocolHash = treeHash(protocol);
+    manifest.cases[item.id] = {
+      head: treeHash(path.join(workspace, "pr-head")), evidence: treeHash(path.join(workspace, "pr-evidence")),
+      context: corpus.sha256(fs.readFileSync(contextFile)), deterministic: { reviewers: [] },
+    };
+  }
   const fingerprint = digest(manifest);
   save(path.join(directory, "experiment.json"), manifest);
   save(path.join(directory, "experiment.sha256"), fingerprint);
@@ -272,25 +277,64 @@ test("a resumed evaluation that reuses classification has no measured wall time"
   save(path.join(directory, "preflight.json"), plan);
   save(path.join(directory, "admission.json"), { plan: digest(plan), results });
 
-  const classifier = require("./agents/classifier.json");
-  for (const profile of fixed.profiles) {
+  async function recordClassification(item, profile, outcome) {
     const pair = profile.roles.classifier;
-    const config = { ...classifier, ...pair, provider: plan.providers[pair.model] };
+    const config = { ...require("./agents/classifier.json"), ...pair, provider: plan.providers[pair.model] };
     await stage({
       directory, caseId: item.id, profileId: profile.id, stage: "classifier", phase: "primary", ...pair,
       hash: digest([fingerprint, item.id, profile.id, config, undefined]),
-    }, () => ({ ok: false }));
+    }, () => outcome);
   }
-  t.mock.method(globalThis, "fetch", () => assert.fail("resumed classification invoked the provider"));
+
   t.mock.method(console, "log", () => {});
   const apiKey = process.env.OPENROUTER_API_KEY;
-  process.env.OPENROUTER_API_KEY = "offline";
   t.after(() => { if (apiKey !== undefined) process.env.OPENROUTER_API_KEY = apiKey; });
+  async function resume() {
+    process.env.OPENROUTER_API_KEY = "offline";
+    await cli(["resume", directory]);
+    return read(path.join(directory, "report.json"));
+  }
+  return { profiles: fixed.profiles, recordClassification, resume };
+}
 
-  await cli(["resume", directory]);
-  const { measuredFullRunWallMs, rosters } = read(path.join(directory, "report.json"));
+// oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
+test("a resumed evaluation that reuses a classifier invocation has no measured wall time", async (t) => {
+  const item = benchmarkCase(1);
+  const { profiles, recordClassification, resume } = await scheduledBenchmark(t, [item]);
+  for (const profile of profiles) {
+    await recordClassification(item, profile, { ok: false });
+  }
+  t.mock.method(globalThis, "fetch", () => assert.fail("resumed classification invoked the provider"));
+
+  const { measuredFullRunWallMs, rosters } = await resume();
   assert.equal(measuredFullRunWallMs, null);
   for (const { cases: [row] } of rosters) {
     assert.equal(row.measuredWallMs, null);
+  }
+});
+
+// oracle: regression Devolutions/IronRDP#2835 (review comment 4963546766)
+test("a context-length rejection does not block later primary requests on resume", async (t) => {
+  const cases = [benchmarkCase(1), benchmarkCase(2)];
+  const { profiles, recordClassification, resume } = await scheduledBenchmark(t, cases);
+  const target = profiles[0];
+  const model = target.roles.classifier.model;
+  const error = { code: "context_length_exceeded", message: "The conversation exceeds the context window." };
+  await recordClassification(cases[0], target, { ok: false, diagnostics: {
+    providerErrorCode: error.code, providerAttempts: [{ status: 400 }],
+  } });
+
+  const seenModels = [];
+  t.mock.method(globalThis, "fetch", async (_url, options) => {
+    seenModels.push(JSON.parse(options.body).model);
+    return new Response(JSON.stringify({ error }), { status: 400, headers: { "content-type": "application/json" } });
+  });
+
+  const { rosters } = await resume();
+  const sameModelProfiles = profiles.filter((profile) => profile.roles.classifier.model === model);
+  assert.equal(seenModels.filter((name) => name === model).length, cases.length * sameModelProfiles.length - 1);
+  for (const profile of sameModelProfiles) {
+    const roster = rosters.find(({ id }) => id === profile.id);
+    assert.deepEqual(roster.cases.map(({ status }) => status), ["failed", "failed"]);
   }
 });

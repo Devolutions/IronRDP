@@ -91,7 +91,8 @@ test("documented empty HTTP diagnostics and missing or interrupted diagnostics r
   ] } }]));
   assert.equal(partial.httpAttempts, 1);
   assert.equal(partial.potentiallyUnrecordedInvocations, 1);
-  assert.equal(partial.billedUsd, 0.04);
+  assert.equal(partial.billedUsd, null);
+  assert.equal(partial.partialObservedUsd, 0.04);
   assert.equal(partial.totalUsd, null);
   assert.deepEqual(partial.cumulativeHttpMs, { value: 11, complete: false });
 });
@@ -122,4 +123,22 @@ test("a complete generation charge supersedes a partial charge in either ledger 
     assert.equal(cost.totalUsd, 0.30, name);
     assert.equal(cost.billedCharges, 1, name);
   }
+});
+
+
+// oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
+test("a partial generation charge leaves the total unknown until reconciliation", () => {
+  const partial = { generationId: "gen", usage: { cost: 0.10 }, usageComplete: false };
+  const attempts = [{ outcome: "terminal", diagnostics: { providerAttempts: [partial, partial] } }];
+  const cost = summarizeCost(buildLedger(attempts));
+  assert.equal(cost.totalUsd, null);
+  assert.equal(cost.partialObservedUsd, 0.10);
+  assert.equal(cost.knownUsd, 0.10);
+  assert.equal(cost.billedUsd, null);
+  assert.equal(cost.unknownCharges, 1);
+
+  const reconciled = summarizeCost(buildLedger(attempts, { reconciledCosts: { gen: 0.30 } }));
+  assert.equal(reconciled.totalUsd, 0.30);
+  assert.equal(reconciled.knownUsd, 0.30);
+  assert.equal(reconciled.unknownCharges, 0);
 });
