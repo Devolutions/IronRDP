@@ -37,8 +37,8 @@ fn advertised_capabilities(redirects_printers: bool) -> Vec<u16> {
     let request = sent[0].encode_unframed_pdu().unwrap();
     assert_eq!(&request[..4], &[0x72, 0x44, 0x50, 0x53]); // RDPDR_CTYP_CORE, PAKID_CORE_SERVER_CAPABILITY
 
-    // numCapabilities (2 bytes) and Padding (2 bytes), then CAPABILITY_HEADERs of CapabilityType (2 bytes) and
-    // CapabilityLength (2 bytes), each length covering its header.
+    // numCapabilities (2 bytes) and Padding (2 bytes), then CAPABILITY_HEADER structures of CapabilityType
+    // (2 bytes) and CapabilityLength (2 bytes), each length covering its header.
     let count = u16::from_le_bytes([request[4], request[5]]);
     let mut offset = 8;
     let mut types = Vec::new();
