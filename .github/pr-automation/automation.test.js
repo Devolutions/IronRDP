@@ -1764,6 +1764,12 @@ test("review skills own methodology while stage prompts own pipeline contracts",
   assert.match(evidence, /issues: read/);
   assert.match(evidence, /pull-requests: read/);
   assert.match(evidence, /fetchReviewContext/);
+  assert.match(evidence, /id: protocol-sources\s+if: >-\s+contains\(fromJSON\(inputs\.specialist-reviewers\), 'protocol'\) \|\|\s+contains\(fromJSON\(inputs\.specialist-reviewers\), 'test'\)/);
+  assert.match(evidence, /id: upload-corpus\s+if: steps\.protocol-sources\.outcome == 'success'/);
+
+  const specialists = workflowJob(reviewWorkflow, "specialists");
+  assert.match(specialists, /name: Download protocol corpus\s+if: >-\s+matrix\.reviewer == 'protocol' \|\|\s+\(matrix\.reviewer == 'test' && needs\.evidence\.outputs\.openspecs-sha != ''\)/);
+  assert.match(specialists, /if: matrix\.reviewer == 'test'\s+run: mkdir -p review-sources\/windows-protocols/);
 });
 
 test("conditional specialist prompts carry the pipeline contract and their finding budget", () => {
@@ -1797,7 +1803,9 @@ test("conditional specialist prompts carry the pipeline contract and their findi
     assert.match(prompt, /Do not read or use output from any other specialist/);
     assert.match(prompt, /Set every `references` array to empty/);
     assert.match(prompt, new RegExp(config.methodology_files[0].replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")));
-    assert.deepEqual(config.allowed_roots, ["pr-head"]);
+    assert.deepEqual(config.allowed_roots, reviewer === "test"
+      ? ["pr-head", "review-sources/windows-protocols"]
+      : ["pr-head"]);
   }
 });
 

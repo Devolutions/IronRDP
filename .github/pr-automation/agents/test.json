@@ -11,7 +11,8 @@
     ".agents/skills/test-oracle-reviewer/SKILL.md"
   ],
   "allowed_roots": [
-    "pr-head"
+    "pr-head",
+    "review-sources/windows-protocols"
   ],
   "allowed_files": [
     "pr-automation-context.json",
