@@ -39,7 +39,7 @@ impl ClientTemporaryDirectory<'_> {
         if path.contains('\0') {
             return Err(invalid_field_err!("wszTempDir", "embedded null in temporary directory"));
         }
-        let path = FixedString::<260>::new(path)
+        let path = FixedString::<260>::from_wire_units(path.encode_utf16().take(260).collect())
             .map_err(|_| invalid_field_err!("wszTempDir", "temporary directory is too long"))?;
         let buffer = ironrdp_core::encode_vec(&path)?;
 

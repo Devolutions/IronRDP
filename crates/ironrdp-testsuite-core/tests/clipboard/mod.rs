@@ -536,7 +536,7 @@ fn file_list_pdu_ms() {
     assert_eq!(&encoded, input);
 }
 
-// oracle: MS-RDPECLIP 2.2.2.3 requires a terminated path within the 520-byte field.
+// oracle: spec MS-RDPECLIP §2.2.2.3 requires a terminated path within the 520-byte field.
 #[test]
 fn temporary_directory_reserves_a_terminator() {
     use ironrdp_cliprdr::pdu::ClientTemporaryDirectory;
@@ -547,7 +547,7 @@ fn temporary_directory_reserves_a_terminator() {
     assert!(ClientTemporaryDirectory::new("C:\\a\0b").is_err());
 }
 
-// oracle: regression. The receiver would truncate the name at the first embedded null.
+// oracle: spec MS-RDPECLIP §2.2.5.2.3.1. The receiver would truncate the name at the first embedded null.
 #[test]
 fn file_descriptor_rejects_embedded_nulls() {
     let file = ironrdp_cliprdr::pdu::FileDescriptor::new("safe\0other");

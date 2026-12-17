@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 use bitflags::bitflags;
 use ironrdp_core::{
     Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size,
@@ -147,6 +145,22 @@ impl FileDescriptor {
         + NAME_LENGTH /* cFileName */;
 
     const SIZE: usize = Self::FIXED_PART_SIZE;
+
+    // MS-RDPECLIP 2.2.5.2.3.1 reserves the final WCHAR for a terminator.
+    // Bound validation and allocation even for oversized paths supplied by the application.
+    fn wire_name(&self) -> impl Iterator<Item = u16> + '_ {
+        let path = self.relative_path.as_deref().unwrap_or_default();
+        path.encode_utf16()
+            .chain((!path.is_empty()).then_some(u16::from(b'\\')))
+            .chain(self.name.encode_utf16())
+            .take(NAME_LENGTH / 2)
+    }
+
+    pub(crate) fn has_valid_wire_name(&self) -> bool {
+        self.wire_name()
+            .enumerate()
+            .all(|(index, unit)| unit != 0 && index + 1 < NAME_LENGTH / 2)
+    }
 }
 
 impl Encode for FileDescriptor {
@@ -181,18 +195,11 @@ impl Encode for FileDescriptor {
         dst.write_u32(size_hi);
         dst.write_u32(size_lo);
 
-        // Reconstruct the wire fileName from relative_path and name.
-        // Per MS-RDPECLIP 3.1.1.2, file lists use relative paths like "temp\file1.txt".
-        let wire_name: Cow<'_, str> = match &self.relative_path {
-            Some(path) if !path.is_empty() => Cow::Owned(format!("{path}\\{}", self.name)),
-            _ => Cow::Borrowed(&self.name),
-        };
-
-        if wire_name.contains('\0') {
-            return Err(ironrdp_core::invalid_field_err!("cFileName", "embedded null in file name", in: dst));
+        if !self.has_valid_wire_name() {
+            return Err(ironrdp_core::invalid_field_err!("cFileName", "invalid or oversized file name", in: dst));
         }
-        let name = FixedString::<260>::new(wire_name.into_owned())
-            .map_err(|_| ironrdp_core::invalid_field_err!("cFileName", "encoded wire name exceeds NAME_LENGTH (520 bytes)", in: dst))?;
+        let name = FixedString::<260>::from_wire_units(self.wire_name().collect())
+            .map_err(|_| ironrdp_core::invalid_field_err!("cFileName", "file name exceeds 259 WCHARs", in: dst))?;
         name.encode(dst)
     }
 

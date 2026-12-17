@@ -1657,10 +1657,6 @@ impl<R: Role> Cliprdr<R> {
             ));
         }
 
-        // [MS-RDPECLIP] 2.2.5.2.3.1 - Validate file descriptors per spec requirements
-        // fileName field is 520 bytes = 260 Unicode characters (including null terminator)
-        const MAX_FILENAME_LEN: usize = 259;
-
         let file_clip_no_file_paths = self
             .capabilities
             .flags()
@@ -1670,16 +1666,6 @@ impl<R: Role> Cliprdr<R> {
         let validated_files: Vec<FileDescriptor> = files
             .into_iter()
             .filter(|file| {
-                // Compute the wire name length in UTF-16 code units without allocating,
-                // matching FileDescriptor::encode. The wire name is
-                // "relative_path\name" (or just "name" when there is no path).
-                let wire_len = match &file.relative_path {
-                    Some(path) if !path.is_empty() => {
-                        path.encode_utf16().count() + 1 /* backslash */ + file.name.encode_utf16().count()
-                    }
-                    _ => file.name.encode_utf16().count(),
-                };
-
                 // The wire name's absolute-path prefix comes from the first
                 // component, so check the relative_path (if present) or the
                 // name directly - no allocation needed.
@@ -1691,14 +1677,8 @@ impl<R: Role> Cliprdr<R> {
                 if file.name.is_empty() {
                     warn!(name = %file.name, "Skipping file with empty name");
                     false
-                } else if MAX_FILENAME_LEN < wire_len {
-                    warn!(
-                        name = %file.name,
-                        path = ?file.relative_path,
-                        wire_length = wire_len,
-                        max_length = MAX_FILENAME_LEN,
-                        "Skipping file with wire name exceeding maximum length"
-                    );
+                } else if !file.has_valid_wire_name() {
+                    warn!("Skipping file with an embedded null or oversized wire name");
                     false
                 } else if file_clip_no_file_paths && wire_is_absolute {
                     warn!(

@@ -336,6 +336,8 @@ fn file_copy_validation_counts_utf16_code_units() {
     let files = vec![
         FileDescriptor::new(valid_name.clone()),
         FileDescriptor::new(invalid_name),
+        FileDescriptor::new("bad\0name"),
+        FileDescriptor::new("b.txt").with_relative_path("bad\0path"),
         FileDescriptor::new("b.txt").with_relative_path(invalid_path),
     ];
 

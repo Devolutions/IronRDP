@@ -114,9 +114,8 @@ impl<'a> FormatDataResponse<'a> {
 
     /// Creates new format data response from string.
     pub fn new_unicode_string(value: &str) -> Self {
-        let mut encoded = UnframedString::from(value).into_wire();
-        encoded.push(b'\0');
-        encoded.push(b'\0');
+        let mut encoded = Vec::with_capacity(ironrdp_str::utf16_byte_len_with_null(value));
+        encoded.extend(value.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
 
         Self {
             is_error: false,
