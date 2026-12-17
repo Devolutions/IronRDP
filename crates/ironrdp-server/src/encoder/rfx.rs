@@ -42,6 +42,10 @@ impl RfxEncoder {
         }
     }
 
+    /// Whether every frame needs its encode headers: [3.1.8.3.1] has image mode send them before every frame and
+    /// video mode only at the start of the stream.
+    ///
+    /// [3.1.8.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/028ed301-385c-4b17-84ec-0a158a22c1b2
     pub(crate) fn is_image_mode(&self) -> bool {
         self.mode.contains(OperatingMode::IMAGE_MODE)
     }

@@ -339,6 +339,9 @@ impl UpdateEncoder {
 
     /// Sets the desktop size of the next updates.
     ///
+    /// In RemoteFX video mode, the next frame carries the encode headers again with the new channel size, which
+    /// MS-RDPRFX 2.2.2.2.4 TS_RFX_CONTEXT allows anywhere in a video-mode stream.
+    ///
     /// # Panics
     ///
     /// Panics if an earlier bitmap encode was dropped before it completed, which leaves the

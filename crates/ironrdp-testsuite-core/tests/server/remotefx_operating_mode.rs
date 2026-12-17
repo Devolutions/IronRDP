@@ -27,9 +27,11 @@ enum Header {
     Context(OperatingMode),
 }
 
-/// Checks a frame's encode headers against MS-RDPRFX §3.1.8.3.1 and returns its mode and channel size.
+/// Checks a frame's encode headers against MS-RDPRFX [3.1.8.3.1] and returns its mode and channel size.
 ///
 /// TS_RFX_SYNC comes first, followed by TS_RFX_CHANNELS, TS_RFX_CODEC_VERSIONS and TS_RFX_CONTEXT in any order.
+///
+/// [3.1.8.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/028ed301-385c-4b17-84ec-0a158a22c1b2
 fn read_headers(headers: &[Header]) -> Option<(OperatingMode, (i16, i16))> {
     let (first, rest) = headers.split_first()?;
     assert_eq!(
@@ -157,8 +159,9 @@ async fn remotefx_streams_in_video_mode() {
     );
 }
 
-// oracle: spec MS-RDPRFX §2.2.2.2.4 (in video mode the encode headers MAY be present elsewhere in the stream) and
-// §3.1.1 (FrameIndex counts every frame of the encoding session); the headers after a resize carry the new channel size
+// oracle: spec MS-RDPRFX §3.1.1 (FrameIndex counts every frame of the encoding session, so a resize does not restart it)
+// oracle: contract UpdateEncoder::set_desktop_size (in video mode the next frame carries the encode headers again,
+// with the new channel size)
 // mutant: the headers not sent after a resize, sent with the old size, or the frame index restarted at 0
 #[tokio::test]
 async fn video_mode_sends_the_encode_headers_again_after_a_resize() {
