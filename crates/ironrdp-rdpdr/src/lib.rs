@@ -1197,7 +1197,7 @@ impl Rdpdr {
             return;
         };
         // Lossy conversion can alias two distinct queue names and update the wrong cache entry.
-        let Ok(server_name) = pdu.printer_name().to_native() else {
+        let Some(server_name) = pdu.printer_name().to_native().ok().filter(|name| !name.contains('\0')) else {
             warn!("Ignoring printer cache data with an invalid queue name");
             return;
         };
@@ -1233,7 +1233,7 @@ impl Rdpdr {
 
         let result = match &pdu {
             PrinterCacheData::Add(pdu) if pdu.config_data.len() <= MAX_PRINTER_CACHE_DATA_BYTES => {
-                let Ok(driver_name) = pdu.driver_name.to_native() else {
+                let Some(driver_name) = pdu.driver_name.to_native().ok().filter(|name| !name.contains('\0')) else {
                     warn!("Ignoring printer cache data with an invalid driver name");
                     return;
                 };
@@ -1291,7 +1291,12 @@ impl Rdpdr {
                 return;
             }
             PrinterCacheData::Rename(pdu) => {
-                let Ok(new_name) = pdu.new_printer_name.to_native() else {
+                let Some(new_name) = pdu
+                    .new_printer_name
+                    .to_native()
+                    .ok()
+                    .filter(|name| !name.contains('\0'))
+                else {
                     warn!("Ignoring a rename to an invalid printer name");
                     return;
                 };

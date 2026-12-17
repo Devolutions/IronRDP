@@ -723,7 +723,7 @@ fn add_cache_data_omits_an_empty_pnp_name() {
     assert_eq!(decode::<PrinterCacheData>(&encoded).unwrap(), add);
 }
 
-// oracle: regression. A cache delete must not turn a malformed name into another queue's identity.
+// oracle: property round-trip
 #[test]
 fn printer_cache_preserves_an_unpaired_surrogate() {
     let mut wire = encode_vec(&PrinterCacheData::Delete(DeletePrinterCacheData {
@@ -736,7 +736,7 @@ fn printer_cache_preserves_an_unpaired_surrogate() {
     assert_eq!(encode_vec(&decoded).unwrap(), wire);
 }
 
-// oracle: regression. Lossy decoding aliases a lone surrogate to a queue named U+FFFD.
+// oracle: mutant. Lossy decoding aliases a lone surrogate to a queue named U+FFFD.
 #[test]
 fn invalid_printer_name_cannot_delete_the_replacement_character_queue() {
     let store = Arc::new(InMemoryRdpdrPrinterCacheStore::new());
