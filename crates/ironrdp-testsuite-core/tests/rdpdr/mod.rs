@@ -1769,7 +1769,7 @@ proptest::proptest! {
     // oracle: property round-trip
     #[test]
     fn volume_fields_preserve_units(units in proptest::collection::vec(0..=u16::MAX, 0..100)) {
-        // UnframedString normalizes trailing terminators. Interior NULs remain data.
+        // Counted strings normalize trailing NULs but preserve interior ones.
         proptest::prop_assume!(units.last() != Some(&0));
         let bytes: Vec<_> = units.iter().copied().flat_map(u16::to_le_bytes).collect();
         let mut request = vec![0; 36];
@@ -1781,12 +1781,16 @@ proptest::proptest! {
             some_device_io_request(MajorFunction::SetVolumeInformation, MinorFunction::from(0)),
             &mut ReadCursor::new(&request),
         ).unwrap();
-        proptest::prop_assert_eq!(decoded.volume_label.into_wire_units(), units);
+        proptest::prop_assert_eq!(&decoded.volume_label.into_wire_units(), &units);
 
         for (class, header, offset, terminator) in [
             (FileSystemInformationClassLevel::FILE_FS_VOLUME_INFORMATION, 21, 16, 2),
             (FileSystemInformationClassLevel::FILE_FS_ATTRIBUTE_INFORMATION, 16, 12, 0),
         ] {
+            // Only the query-volume label ends at the first NUL.
+            if terminator != 0 && units.contains(&0) {
+                continue;
+            }
             let mut wire = vec![0; header];
             wire.extend_from_slice(&bytes);
             wire.resize(wire.len() + terminator, 0);
