@@ -20,7 +20,7 @@ toml = "1.1"
 
 [dev-dependencies]
 criterion = "0.8"
-ironrdp-graphics.path = "../ironrdp-graphics"
+ironrdp-graphics = { path = "../ironrdp-graphics", features = ["__bench"] }
 ironrdp-pdu.path = "../ironrdp-pdu"
 ironrdp-server = { path = "../ironrdp-server", features = ["__bench"] }
 
