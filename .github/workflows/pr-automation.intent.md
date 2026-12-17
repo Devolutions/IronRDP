@@ -27,8 +27,8 @@ Public benchmark scores do not establish classification accuracy on their own.
 Lower cost does not justify missed required specialist routing.
 Verify account and provider-policy eligibility before execution; public catalog availability and pricing do not establish access.
 
-Every classifier request, including repair and retry attempts, must enforce provider-specific input and output unit-price ceilings no greater than the recorded GLM 5.4 reference.
-Use ordinary uncached rates and applicable context tiers, preserve provider access and privacy restrictions, and fail explicitly when no permitted endpoint satisfies the constraints.
+Use GLM 5.4 pricing as a reference when selecting classifier models.
+Preserve provider access and privacy restrictions and fail explicitly when no permitted endpoint supports the request.
 
 ## Reviewer pipeline
 
