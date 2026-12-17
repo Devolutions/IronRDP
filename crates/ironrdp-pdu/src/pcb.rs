@@ -37,9 +37,11 @@ pub struct PreconnectionBlob {
     /// can be obfuscated.
     pub id: u32,
     /// Opaque V2 payload, including any unpaired UTF-16 surrogates.
-    /// A zero character count denotes an absent payload (MS-RDPEPS 3.1.5.2).
+    /// A zero character count denotes an absent payload ([MS-RDPEPS 3.1.5.2]).
     /// Unterminated input is accepted, but sending a present payload always adds a counted terminator.
     /// A full 65535-unit unterminated array therefore cannot be re-encoded.
+    ///
+    /// [MS-RDPEPS 3.1.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeps/
     pub v2_payload: Option<CchString>,
 }
 
@@ -97,14 +99,12 @@ impl<'de> Decode<'de> for PreconnectionBlob {
             } else {
                 // MS-RDPEPS 2.2.1.2 defines a counted array, so accept peers that omit the
                 // final null while retaining every unit inside the declared count.
-                let mut cursor = ReadCursor::new(field);
-                Some(CchString::decode_owned(&mut cursor).or_else(|err| {
-                    let content = &field[2..2 + count * 2];
-                    if content.ends_with(&[0, 0]) {
-                        return Err(err);
-                    }
-                    CchString::from_utf16le_bytes(content).ok_or(err)
-                })?)
+                let content = &field[2..2 + count * 2];
+                if content.ends_with(&[0, 0]) {
+                    Some(CchString::decode_owned(&mut ReadCursor::new(field))?)
+                } else {
+                    CchString::from_utf16le_bytes(content)
+                }
             }
         } else {
             src.advance(remaining_size);

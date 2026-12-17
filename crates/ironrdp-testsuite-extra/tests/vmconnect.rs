@@ -21,6 +21,7 @@ const ENHANCED_PCB: &[u8] = &[
     0x65, 0x00, 0x3D, 0x00, 0x31, 0x00, 0x00, 0x00,
 ];
 
+// oracle: property round-trip. Compare the decoded payload with the selected VM ID and mode.
 #[test]
 fn pcb_v2_serialization_selects_console_mode() {
     for (mode, expected) in [
@@ -44,6 +45,7 @@ fn enhanced_payload_and_wire_size_match_vmconnect() {
     assert_eq!(bytes, ENHANCED_PCB);
 }
 
+// oracle: property round-trip. Compare the decoded payload with the selected VM ID and mode.
 #[test]
 fn pcb_v2_supports_long_unicode_payloads() {
     let payload = format!("{};名字=虚拟机💻", "a".repeat(64));

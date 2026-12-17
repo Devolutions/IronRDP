@@ -16,6 +16,7 @@ encode_decode_test! {
             0xeb, 0x99, 0xc6, 0xee, // -> RDP_PRECONNECTION_PDU_V1::Id = 0xEEC699EB = 4005992939
         ];
 
+    // oracle: spec MS-RDPEPS §2.2.1.2, cchPCB counts the UTF-16 units in wszPCB.
     v2:
         PreconnectionBlob {
             version: PcbVersion::V2,
@@ -32,6 +33,7 @@ encode_decode_test! {
             0x00, // -> RDP_PRECONNECTION_PDU_V2::wszPCB -> "TestVM\0"
         ];
 
+    // oracle: spec MS-RDPEPS §2.2.1.2, cchPCB counts the UTF-16 units in wszPCB.
     v2_jwt:
         PreconnectionBlob {
             version: PcbVersion::V2,
@@ -176,7 +178,7 @@ fn pcb_v2_string_too_big() {
     .assert_debug_eq(&e);
 }
 
-// oracle: regression. PreconnectionBlob accepts opaque units even when they cannot be read as text.
+// oracle: property round-trip
 #[test]
 fn opaque_payload_preserves_unpaired_surrogate() {
     let wire = b"\x16\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\x02\0\0\xd8\0\0";
@@ -193,7 +195,7 @@ fn zero_count_omits_the_payload() {
     assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), wire);
 }
 
-// oracle: regression. PreconnectionBlob accepts a bare array but writes the counted terminator of CchString.
+// oracle: mutant. Dropping the last nonzero unit or emitting an uncounted terminator changes these bytes.
 #[test]
 fn unterminated_payload_gains_a_counted_terminator() {
     let wire = b"\x14\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\x01\0A\0";
@@ -202,7 +204,21 @@ fn unterminated_payload_gains_a_counted_terminator() {
     assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), expected);
 }
 
-// oracle: property round-trip. A counted terminator follows the payload, even if its last unit is null.
+// oracle: property. Adding a terminator to u16::MAX content units exceeds the count field.
+#[test]
+fn maximum_unterminated_payload_is_decode_only() {
+    let mut wire = (18 + 2 * u32::from(u16::MAX)).to_le_bytes().to_vec();
+    wire.extend_from_slice(b"\0\0\0\0\x02\0\0\0\0\0\0\0\xff\xff");
+    wire.resize(18 + 2 * usize::from(u16::MAX), 1);
+    let pcb = ironrdp_core::decode::<PreconnectionBlob>(&wire).unwrap();
+    assert_eq!(
+        pcb.v2_payload.as_ref().unwrap().to_wire_units().len(),
+        usize::from(u16::MAX)
+    );
+    assert!(ironrdp_core::encode_vec(&pcb).is_err());
+}
+
+// oracle: property round-trip. A bare array normalizes to the same bytes as its terminated form.
 proptest::proptest! {
     #[test]
     fn counted_payload_preserves_all_units(units in proptest::collection::vec(proptest::num::u16::ANY, 0..128)) {
@@ -213,6 +229,13 @@ proptest::proptest! {
         wire.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
         wire.extend_from_slice(&[0, 0]);
         let pcb = ironrdp_core::decode::<PreconnectionBlob>(&wire).unwrap();
-        proptest::prop_assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), wire);
+        proptest::prop_assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), &wire[..]);
+        if units.last().is_some_and(|unit| *unit != 0) {
+            let mut bare = wire[..wire.len()-2].to_vec();
+            bare[..4].copy_from_slice(&(18 + 2 * u32::from(count-1)).to_le_bytes());
+            bare[16..18].copy_from_slice(&(count-1).to_le_bytes());
+            let pcb = ironrdp_core::decode::<PreconnectionBlob>(&bare).unwrap();
+            proptest::prop_assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), wire);
+        }
     }
 }
