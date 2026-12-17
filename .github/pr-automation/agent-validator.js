@@ -222,6 +222,8 @@ const finalIdentity = (finding) => {
   const title = normalizeReviewProse(finding?.title, MAX_TITLE_LENGTH);
   return title ? title.toLowerCase() : null;
 };
+const finalRationale = (finding) =>
+  normalizeReviewProse(finding?.rationale, MAX_RATIONALE_LENGTH)?.toLowerCase() ?? "";
 
 function preservedCandidateFindings(candidate, history, reviewer) {
   if (history.length === 0) return "";
@@ -261,35 +263,116 @@ function acceptedKeys(review, candidates) {
     .filter((key) => candidates.has(key)));
 }
 
-// A placeholder title must change. Match those findings by the remaining prose,
-// reserving separate slots for findings whose titles already identify them.
-function preservesPlaceholders(review, baseline) {
-  const findings = baseline?.findings;
-  if (!Array.isArray(findings) || findings.length > FINAL_LIMITS.maxItems) return true;
-  const titled = findings.filter((finding) => normalizeText(finding?.title, MAX_TITLE_LENGTH));
-  const placeholders = titled.filter((finding) => !finalIdentity(finding));
-  if (placeholders.length === 0) return true;
-
-  const current = Array.isArray(review?.findings) ? review.findings : [];
-  if (current.length < titled.length) return false;
-  const rationale = (finding) => normalizeReviewProse(finding?.rationale, MAX_RATIONALE_LENGTH)?.toLowerCase();
-
-  // Duplicate titles and rationales can overlap. Reassign an earlier match
-  // when needed so that the order of the repaired findings cannot matter.
+function hasDistinctSlots(masks) {
   const owners = new Map();
-  function match(finding, seen) {
-    const title = finalIdentity(finding);
-    const reason = rationale(finding);
-    return current.some((entry, index) => {
-      if (seen.has(index)) return false;
-      if (title ? finalIdentity(entry) !== title : reason && rationale(entry) !== reason) return false;
-      seen.add(index);
-      if (owners.has(index) && !match(owners.get(index), seen)) return false;
-      owners.set(index, finding);
+  function match(index, seen) {
+    for (let slots = masks[index]; slots; slots &= slots - 1) {
+      const slot = slots & -slots;
+      if (seen.has(slot)) continue;
+      seen.add(slot);
+      if (owners.has(slot) && !match(owners.get(slot), seen)) continue;
+      owners.set(slot, index);
       return true;
-    });
+    }
+    return false;
   }
-  return titled.every((finding) => match(finding, new Set()));
+  return masks.every((_, index) => match(index, new Set()));
+}
+
+// The schema limits a review to 20 findings, so masks track occupied findings and title occurrences.
+// Each choice pairs findings with the same title and rationale with the occurrences of that title
+// left after reserving earlier findings. Test both constraints against the same assignment.
+function matchesPlaceholders(choices) {
+  for (const kind of ["findings", "titles"]) {
+    const masks = choices.map((options) => options.reduce((slots, option) => slots | option[kind], 0));
+    if (!hasDistinctSlots(masks)) return false;
+  }
+  choices.sort((left, right) => left.length - right.length);
+  const failed = new Set();
+  function match(index, occupiedFindings, occupiedTitles) {
+    if (index === choices.length) return true;
+    const state = `${occupiedFindings}:${occupiedTitles}`;
+    if (failed.has(state)) return false;
+    for (const choice of choices[index]) {
+      const findings = choice.findings & ~occupiedFindings;
+      const titles = choice.titles & ~occupiedTitles;
+      if (!findings || !titles) continue;
+      // Identical findings are interchangeable. The earliest eligible occurrence leaves all later
+      // occurrences open for placeholders with higher reservations of the same title.
+      if (match(index + 1, occupiedFindings | (findings & -findings),
+        occupiedTitles | (titles & -titles))) return true;
+    }
+    failed.add(state);
+    return false;
+  }
+  return match(0, 0, 0);
+}
+
+// Match coexisting placeholders to distinct replacements. A placeholder reserves the titled
+// findings from each attempt where the same rationale and occurrence were present. Without
+// usable rationale, only coexisting placeholders establish separate findings.
+function preservesPlaceholders(review, history) {
+  const baselines = [];
+  for (const baseline of history) {
+    if (!Array.isArray(baseline?.findings) || baseline.findings.length > FINAL_LIMITS.maxItems) continue;
+    const placeholders = findingCounts(baseline, (finding) =>
+      normalizeText(finding?.title, MAX_TITLE_LENGTH) && !finalIdentity(finding)
+        ? finalRationale(finding) : null);
+    if (placeholders.size > 0) baselines.push({ titles: findingCounts(baseline, finalIdentity), placeholders });
+  }
+  if (baselines.length === 0) return true;
+
+  const findings = Array.isArray(review?.findings) ? review.findings : [];
+  if (findings.length > FINAL_LIMITS.maxItems) return false;
+  if (findings.length >= 32) throw terminal("repair placeholder matching cannot represent this review size");
+  const current = new Map();
+  let currentCount = 0;
+  for (const [index, finding] of findings.entries()) {
+    const title = finalIdentity(finding);
+    if (!title) continue;
+    if (!current.has(title)) current.set(title, { count: 0, rationales: new Map() });
+    const entry = current.get(title);
+    const rationale = finalRationale(finding);
+    entry.count += 1;
+    currentCount += 1;
+    entry.rationales.set(rationale, (entry.rationales.get(rationale) ?? 0) | (1 << index));
+  }
+
+  function match(placeholderCounts) {
+    const count = [...placeholderCounts.values()].reduce((total, copies) => total + copies, 0);
+    if (count > currentCount) return false;
+    const choices = [];
+    for (const [rationale, copies] of placeholderCounts) {
+      for (let occurrence = 1; occurrence <= copies; occurrence++) {
+        const observed = baselines.filter((earlier) => (earlier.placeholders.get(rationale) ?? 0) >= occurrence);
+        const eligible = [];
+        let titleOffset = 0;
+        for (const [title, entry] of current) {
+          const reserved = Math.max(...observed.map((earlier) => earlier.titles.get(title) ?? 0));
+          if (reserved < entry.count) {
+            const titles = ((1 << entry.count) - (1 << reserved)) << titleOffset;
+            for (const [currentRationale, matches] of entry.rationales) {
+              if (!rationale || currentRationale === rationale) eligible.push({ findings: matches, titles });
+            }
+          }
+          titleOffset += entry.count;
+        }
+        choices.push(eligible);
+      }
+    }
+    return matchesPlaceholders(choices);
+  }
+
+  // Usable rationales identify replacements across the whole history. Missing rationales only
+  // require separate slots alongside the findings they coexisted with in an individual attempt.
+  const usable = new Map();
+  for (const baseline of baselines) {
+    if ([...baseline.titles].some(([title, count]) => (current.get(title)?.count ?? 0) < count)) return false;
+    for (const [rationale, count] of baseline.placeholders) {
+      if (rationale) usable.set(rationale, Math.max(count, usable.get(rationale) ?? 0));
+    }
+  }
+  return match(usable) && baselines.every(({ placeholders }) => !placeholders.has("") || match(placeholders));
 }
 
 function preservedFinalFindings(review, history, candidates) {
@@ -300,7 +383,7 @@ function preservedFinalFindings(review, history, candidates) {
   if (withdrawn) {
     return "repair must not reject a candidate it previously accepted or refined; correct the finding instead";
   }
-  if (history.some((baseline) => !preservesPlaceholders(review, baseline))) {
+  if (!preservesPlaceholders(review, history)) {
     return "repair must replace placeholder titles and keep each finding with its usable rationale";
   }
   const dropped = droppedFindings(review, history, {

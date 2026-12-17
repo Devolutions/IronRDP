@@ -5603,6 +5603,102 @@ test("repair can replace a placeholder title without losing a general-only findi
   assert.deepEqual(validateGeneral(corrected, options), { ok: true });
 });
 
+test("repair keeps a placeholder that coexisted with both titled findings", () => {
+  // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+  const first = finalReview().findings[0];
+  const second = { ...first, sources: [], title: "Missing length check" };
+  const placeholder = { ...first, sources: [], title: "..." };
+  const initial = finalReview({ findings: [first, placeholder] });
+  const rejected = finalReview({ findings: [second, placeholder] });
+  const collapsed = finalReview({ findings: [first, second] });
+  const options = { metadata: validatorFixture().general(), candidates: [initial, rejected] };
+
+  assert.equal(validateGeneral(collapsed, options).ok, false);
+  const restored = finalReview({ findings: [{ ...placeholder, title: second.title }, second, first] });
+  assert.deepEqual(validateGeneral(restored, options), { ok: true });
+});
+
+test("repair can keep a replacement title from an earlier rejected attempt", () => {
+  // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+  const first = finalReview().findings[0];
+  const placeholder = { ...first, sources: [], title: "..." };
+  const replacement = { ...placeholder, title: "Missing length check" };
+  const initial = finalReview({ findings: [first, placeholder] });
+  const rejected = finalReview({ summary: "...", findings: [first, replacement] });
+  const corrected = finalReview({ findings: [replacement, first] });
+  const metadata = validatorFixture().general();
+
+  assert.deepEqual(validateGeneral(corrected, { metadata, candidates: [initial, rejected] }), { ok: true });
+});
+
+test("repair preserves the number of coexisting placeholders with the same rationale", () => {
+  // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+  const first = finalReview().findings[0];
+  const placeholder = { ...first, sources: [], title: "..." };
+  const second = { ...placeholder, title: "Missing length check" };
+  const third = { ...placeholder, title: "Incorrect offset" };
+  const opened = finalReview({ findings: [first, placeholder, placeholder] });
+  const bothRemain = finalReview({ findings: [second, placeholder, placeholder] });
+  const oneReplaced = finalReview({ findings: [second, placeholder] });
+  const corrected = finalReview({ findings: [third, second, first] });
+  const metadata = validatorFixture().general();
+
+  assert.equal(validateGeneral(corrected, { metadata, candidates: [opened, bothRemain] }).ok, false);
+  assert.deepEqual(validateGeneral(corrected, { metadata, candidates: [opened, oneReplaced] }), { ok: true });
+});
+
+for (const [description, rationale] of [
+  ["different usable rationales", "Incorrect offset"],
+  ["one missing rationale", "..."],
+]) {
+  test(`repair keeps separate slots for coexisting placeholders with ${description}`, () => {
+    // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+    const first = finalReview().findings[0];
+    const placeholder = { ...first, sources: [], title: "..." };
+    const otherPlaceholder = { ...placeholder, rationale };
+    const second = { ...placeholder, title: "Missing length check" };
+    const opened = finalReview({ findings: [first, placeholder, otherPlaceholder] });
+    const rejected = finalReview({ findings: [second, placeholder, otherPlaceholder] });
+    const duplicate = { ...placeholder, title: first.title, rationale: "Incorrect offset" };
+    const collapsed = finalReview({ findings: [first, duplicate, second] });
+    const metadata = validatorFixture().general();
+
+    assert.equal(validateGeneral(collapsed, { metadata, candidates: [opened, rejected] }).ok, false);
+  });
+}
+
+test("a placeholder cannot take the only slot for a coexisting usable rationale", () => {
+  // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+  const first = finalReview().findings[0];
+  const second = { ...first, sources: [], title: "Missing length check" };
+  const wildcard = { ...second, title: "...", rationale: "..." };
+  const specific = { ...second, title: "...", rationale: "Incorrect offset" };
+  const opened = finalReview({ findings: [first, wildcard, specific] });
+  const rejected = finalReview({ findings: [second, wildcard] });
+  const replacement = { ...specific, title: "Offset calculation" };
+  const options = { metadata: validatorFixture().general(), candidates: [opened, rejected] };
+
+  assert.equal(validateGeneral(finalReview({ findings: [first, second, replacement] }), options).ok, false);
+  const correctedSecond = { ...second, rationale: specific.rationale };
+  assert.deepEqual(validateGeneral(finalReview({ findings: [replacement, correctedSecond, first] }), options),
+    { ok: true });
+});
+
+test("repair keeps distinct slots for usable rationales observed in different attempts", () => {
+  // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+  const first = finalReview().findings[0];
+  const second = { ...first, sources: [], title: "Incorrect offset", rationale: "Offset wraps" };
+  const repeated = { ...second, title: "...", rationale: "Unchecked length" };
+  const opened = finalReview({ findings: [first, repeated, { ...first, title: "...", sources: [] }] });
+  const rejected = finalReview({ findings: [second, repeated, { ...second, title: "..." }] });
+  const firstCopy = { ...repeated, title: first.title };
+  const secondCopy = { ...repeated, title: second.title };
+  const collapsed = finalReview({ findings: [first, second, firstCopy, secondCopy] });
+  const metadata = validatorFixture().general();
+
+  assert.equal(validateGeneral(collapsed, { metadata, candidates: [opened, rejected] }).ok, false);
+});
+
 test("output repair may correct a finding but never drop one", () => {
   const fixture = validatorFixture();
   const metadata = fixture.specialist();
