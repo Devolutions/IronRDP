@@ -5,17 +5,18 @@ use std::borrow::Cow;
 use ironrdp_core::{Decode as _, Encode as _, ReadCursor, decode, decode_cursor, encode_vec};
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_pdu::Action;
-use ironrdp_pdu::gcc::{EncryptionLevel, EncryptionMethod};
+use ironrdp_pdu::gcc::{ChannelName, ChannelOptions, EncryptionLevel, EncryptionMethod};
 use ironrdp_pdu::input::MousePdu;
 use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, FastPathInputHeader, KeyboardFlags};
 use ironrdp_pdu::input::mouse::PointerFlags;
 use ironrdp_pdu::mcs::{SendDataIndication, SendDataRequest};
+use ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu;
 use ironrdp_pdu::rdp::server_redirection::StandardSecurityServerRedirection;
 use ironrdp_pdu::x224::X224;
 use ironrdp_rdpsec::{SecurityError, SharedSecurity};
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput, encode_fastpath_input};
-use ironrdp_svc::StaticChannelSet;
+use ironrdp_svc::{StaticChannelSet, SvcClientProcessor, SvcMessage, SvcProcessor, SvcProcessorMessages};
 
 fn mouse_move(x: u16, y: u16) -> FastPathInputEvent {
     FastPathInputEvent::MouseEvent(MousePdu {
@@ -234,6 +235,71 @@ fn standard_security_protects_redraw_and_shutdown() {
         let X224(request) = decode::<X224<SendDataRequest<'_>>>(frame).unwrap();
         assert_eq!(&request.user_data[..4], &[0x08, 0, 0, 0]);
     }
+}
+
+#[derive(Debug)]
+struct TestSvcChannel;
+
+ironrdp_svc::impl_as_any!(TestSvcChannel);
+
+impl SvcProcessor for TestSvcChannel {
+    fn channel_name(&self) -> ChannelName {
+        ChannelName::from_utf8("testsvc").expect("valid static channel name")
+    }
+
+    fn channel_options(&self) -> ChannelOptions {
+        ChannelOptions::empty()
+    }
+
+    fn process(&mut self, _payload: &[u8]) -> ironrdp_pdu::PduResult<Vec<SvcMessage>> {
+        Ok(Vec::new())
+    }
+}
+
+impl SvcClientProcessor for TestSvcChannel {}
+
+// oracle: spec MS-RDPBCGR §2.2.15.2 and §5.3.8
+#[test]
+fn standard_security_protects_multitransport_and_svc_encoders() {
+    let mut channels = StaticChannelSet::new();
+    channels.insert(TestSvcChannel);
+    channels.attach_channel_id(core::any::TypeId::of::<TestSvcChannel>(), 1004);
+    let stage = ActiveStageBuilder {
+        static_channels: channels.with_rdp_security(Some(security())),
+        user_channel_id: 1001,
+        io_channel_id: 1003,
+        message_channel_id: Some(1005),
+        share_id: 1,
+        compression_type: None,
+        enable_server_pointer: false,
+        pointer_software_rendering: false,
+    }
+    .build();
+
+    let mt = stage
+        .encode_multitransport_response(&MultitransportResponsePdu::success(42))
+        .expect("encrypt multitransport response");
+    let X224(mt_req) = decode::<X224<SendDataRequest<'_>>>(&mt).expect("decode multitransport request");
+    assert_eq!(mt_req.channel_id, 1005);
+    // SEC_TRANSPORT_RSP (0x0004) | SEC_ENCRYPT (0x0008) = 0x000c.
+    assert_eq!(&mt_req.user_data[..4], &[0x0c, 0, 0, 0]);
+
+    let svc_typed = stage
+        .process_svc_processor_messages(SvcProcessorMessages::<TestSvcChannel>::new(vec![SvcMessage::from(
+            vec![1, 2, 3, 4],
+        )]))
+        .expect("encrypt typed SVC message");
+    let X224(typed_req) = decode::<X224<SendDataRequest<'_>>>(&svc_typed).expect("decode typed SVC request");
+    assert_eq!(typed_req.channel_id, 1004);
+    assert_eq!(&typed_req.user_data[..4], &[0x08, 0, 0, 0]);
+
+    let name = ChannelName::from_utf8("testsvc").expect("valid static channel name");
+    let svc_named = stage
+        .process_svc_messages_by_name(&name, vec![SvcMessage::from(vec![5, 6, 7, 8])])
+        .expect("encrypt named SVC message");
+    let X224(named_req) = decode::<X224<SendDataRequest<'_>>>(&svc_named).expect("decode named SVC request");
+    assert_eq!(named_req.channel_id, 1004);
+    assert_eq!(&named_req.user_data[..4], &[0x08, 0, 0, 0]);
 }
 
 // oracle: mutant accepting double protection, advancing on rejection or reusing a partially consumed batch.

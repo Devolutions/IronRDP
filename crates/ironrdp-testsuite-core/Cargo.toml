@@ -105,6 +105,7 @@ ironrdp-session = { path = "../ironrdp-session", features = ["qoi", "qoiz-zrip",
 ironrdp-cfg.path = "../ironrdp-cfg"
 ironrdp-propertyset.path = "../ironrdp-propertyset"
 ironrdp-rdpfile.path = "../ironrdp-rdpfile"
+md5 = { package = "md-5", version = "0.10" }
 png = "0.18"
 pretty_assertions = "1.4"
 proptest.workspace = true

@@ -309,3 +309,35 @@ fn check_keyboard_layout_events() {
 fn check_rdpewa_credentials() {
     check!(rdpewa_credentials);
 }
+
+// oracle: spec MS-RDPBCGR §5.3.4.1, §5.3.6 and §5.3.8
+#[test]
+fn rdpsec_oracle_handles_frames_certificates_and_mutations() {
+    use ironrdp_fuzzing::oracles::rdpsec;
+
+    let samples: [&[u8]; 6] = [
+        &[],
+        &[0x00, 0x02],
+        &[0x03, 0, 0, 9, 0x02, 0xf0, 0x80, 0x21, 0x80],
+        &[
+            0x80, 0x0d, 0x47, 0x97, 0x3a, 0x18, 0x36, 0x02, 0xec, 0x18, 0x95, 0x4f, 0xb4,
+        ],
+        &[0x04, 0x09, 0x20, 0x00, 0x08, 0x0a, 0x00, 0x14, 0x00],
+        &[0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00],
+    ];
+
+    let mut stream = Vec::new();
+    for (index, sample) in samples.iter().enumerate() {
+        rdpsec(sample);
+        for op in 0u8..6 {
+            let selector = op * 7 + u8::try_from(index % 7).expect("index fits in u8");
+            stream.push(selector);
+            stream.extend_from_slice(&u16::try_from(sample.len()).expect("sample fits in u16").to_be_bytes());
+            stream.extend_from_slice(sample);
+        }
+        for cut in 0..sample.len() {
+            rdpsec(&sample[..cut]);
+        }
+    }
+    rdpsec(&stream);
+}
