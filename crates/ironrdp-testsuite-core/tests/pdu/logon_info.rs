@@ -144,8 +144,8 @@ fn logon_names_preserve_unpaired_surrogates() {
     })
     .unwrap();
     let mut v2 = encode_vec(&LogonInfoVersion2 { logon_info: info }).unwrap();
-    v1[4..6].copy_from_slice(&0xd800_u16.to_le_bytes());
-    v2[VERSION_2_FIXED_SIZE..VERSION_2_FIXED_SIZE + 2].copy_from_slice(&0xd800_u16.to_le_bytes());
+    v1[4..6].copy_from_slice(&0xd800u16.to_le_bytes());
+    v2[VERSION_2_FIXED_SIZE..VERSION_2_FIXED_SIZE + 2].copy_from_slice(&0xd800u16.to_le_bytes());
     assert_eq!(encode_vec(&decode::<LogonInfoVersion1>(&v1).unwrap()).unwrap(), v1);
     assert_eq!(encode_vec(&decode::<LogonInfoVersion2>(&v2).unwrap()).unwrap(), v2);
 }
