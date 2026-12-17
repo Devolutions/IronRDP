@@ -636,7 +636,8 @@ pub fn decode_server_redirection(user_data: &[u8]) -> DecodeResult<Option<Server
     }
 }
 
-// Native strings can already include terminators. Match the normalization of decoded fields.
+// Native strings can already include terminators.
+// Match the normalization of decoded fields.
 fn terminated_field(value: &CbU32StringNullIncluded) -> std::borrow::Cow<'_, CbU32StringNullIncluded> {
     let units = value.to_wire_units();
     if units.last() == Some(&0) {
@@ -677,7 +678,8 @@ pub fn redirection_text(value: &CbU32StringNullIncluded) -> Result<String, ironr
 }
 
 fn read_unicode_field(src: &mut ReadCursor<'_>, field: &'static str) -> DecodeResult<CbU32StringNullIncluded> {
-    // Accept missing terminators as before. Encoding always includes one counted terminator.
+    // Accept missing terminators as before.
+    // Encoding always includes one counted terminator.
     CbU32StringNullIncluded::from_utf16le_bytes(read_bytes_field(src)?)
         .ok_or_else(|| invalid_field_err!(field, "odd Unicode string length", in: src))
 }

@@ -2558,7 +2558,7 @@ fn web_sign_in_redirection_writes_redirectwebsignin(#[case] enabled: bool) {
     assert_eq!(config.properties().redirect_web_sign_in(), Some(enabled));
 }
 
-// oracle: input a redirected username does not replace a smart card identity
+// oracle: mutant validating an unused username with smart card credentials
 #[test]
 fn smart_card_redirection_ignores_the_username() {
     use ironrdp_pdu::rdp::server_redirection::{CbU32StringNullIncluded, ServerRedirectionPdu};

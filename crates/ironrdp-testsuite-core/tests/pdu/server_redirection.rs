@@ -295,7 +295,7 @@ fn redirection_preserves_unpaired_surrogates() {
     assert_eq!(encode_vec(&pdu).unwrap(), wire);
 }
 
-// oracle: property encoding restores a missing username terminator
+// oracle: spec MS-RDPBCGR §2.2.13.1
 #[test]
 fn redirection_normalizes_unterminated_username() {
     let wire = b"\0\x04\x1a\0\0\0\0\0\x04\0\0\0\x02\0\0\0A\0\0\0\0\0\0\0\0\0";
@@ -306,7 +306,7 @@ fn redirection_normalizes_unterminated_username() {
     );
 }
 
-// oracle: input only the text before the first null is visible to the client
+// oracle: mutant validating the entire username before splitting at the first null
 #[test]
 fn redirection_ignores_invalid_padding_when_reading_text() {
     use ironrdp_pdu::rdp::server_redirection::redirection_text;
@@ -314,17 +314,18 @@ fn redirection_ignores_invalid_padding_when_reading_text() {
     let wire = b"\0\x04\x20\0\0\0\0\0\x04\0\0\0\x08\0\0\0A\0\0\0\0\xd8\0\0\0\0\0\0\0\0\0\0";
     let pdu = decode::<ServerRedirectionPdu>(wire).unwrap();
     assert_eq!(redirection_text(pdu.username.as_ref().unwrap()).unwrap(), "A");
+    // oracle: property round-trip
     assert_eq!(encode_vec(&pdu).unwrap(), wire);
 }
 
-// oracle: spec MS-RDPBCGR 2.2.13.1
+// oracle: spec MS-RDPBCGR §2.2.13.1
 #[test]
 fn redirection_rejects_partial_code_units() {
     let wire = b"\0\x04\x17\0\0\0\0\0\x04\0\0\0\x03\0\0\0A\0\0";
     assert!(decode::<ServerRedirectionPdu>(wire).is_err());
 }
 
-// oracle: property redundant trailing nulls do not affect the encoded packet
+// oracle: mutant counting or writing trailing nulls in addition to the terminator
 #[test]
 fn redirection_writes_one_terminator() {
     let packet = |value: &str| ServerRedirectionPdu {

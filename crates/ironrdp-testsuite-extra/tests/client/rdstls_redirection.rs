@@ -265,15 +265,12 @@ fn remote_credential_guard_does_not_silently_discard_rdstls_redirection() {
     assert!(__test_build_connector(&config, None).is_err());
 }
 
-// oracle: spec MS-RDPBCGR §5.4.5.3.1
-// The target certificate comes from the Server Redirection Packet for the RDSTLS connection.
-#[test]
-fn rdstls_redirection_cannot_inherit_an_avd_certificate_from_a_previous_hop() {
+fn gateway_config() -> Config {
     let mut properties = ironrdp_propertyset::PropertySet::new();
     properties.insert("gatewaybrokeringtype", 1i64);
     properties.insert("gatewayhostname", "gateway.invalid:443");
     properties.insert("gatewayusagemethod", 1i64);
-    let mut config = ConfigBuilder::new()
+    ConfigBuilder::new()
         .with_property_set(&properties)
         .unwrap()
         .with_destination(Destination::from_parts("broker.invalid", 3389))
@@ -284,11 +281,29 @@ fn rdstls_redirection_cannot_inherit_an_avd_certificate_from_a_previous_hop() {
         .with_client_name("client")
         .with_platform(MajorPlatformType::WINDOWS)
         .build()
-        .unwrap();
+        .unwrap()
+}
+
+// oracle: mutant converting an unused fallback after a gateway target has been selected
+#[test]
+fn gateway_redirection_ignores_malformed_fallback_names() {
+    let mut config = gateway_config();
+    let redirect = ServerRedirectionPdu {
+        target_fqdn: Some("first.invalid".into()),
+        target_netbios_name: Some(CbU32StringNullIncluded::from_wire_units(vec![0xd800])),
+        ..ServerRedirectionPdu::default()
+    };
+    __test_apply_server_redirection(&mut config, &redirect).unwrap();
+    assert_eq!(config.destination().name(), "first.invalid");
+}
+
+// oracle: spec MS-RDPBCGR §5.4.5.3.1
+// The target certificate comes from the Server Redirection Packet for the RDSTLS connection.
+#[test]
+fn rdstls_redirection_cannot_inherit_an_avd_certificate_from_a_previous_hop() {
+    let mut config = gateway_config();
     let first = ServerRedirectionPdu {
         target_fqdn: Some("first.invalid".into()),
-        // The gateway uses only the first target, so malformed fallback names are irrelevant.
-        target_netbios_name: Some(CbU32StringNullIncluded::from_wire_units(vec![0xd800])),
         target_certificate: Some(TargetCertificateContainer::from_certificate_der(
             REPORTED_CERTIFICATE.to_vec(),
         )),
@@ -308,7 +323,7 @@ fn rdstls_redirection_cannot_inherit_an_avd_certificate_from_a_previous_hop() {
     ));
 }
 
-// oracle: input invalid username text must leave the broker configuration intact
+// oracle: mutant validating the entire username or changing the destination before validation
 #[test]
 fn redirection_validates_only_the_visible_username() {
     let mut config = broker_config();
