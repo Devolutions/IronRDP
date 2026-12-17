@@ -229,14 +229,6 @@ pub struct ConnectionResult {
 }
 
 impl ConnectionResult {
-    /// Returns the shared RC4 streams, or `None` for enhanced security or unencrypted connections.
-    ///
-    /// After opting in with [`ClientConnector::with_rc4_encryption`], pass this to
-    /// `ActiveStageBuilder::build_with_rdp_security` before sending session traffic.
-    pub fn rdp_security(&self) -> Option<SharedSecurity> {
-        self.activation_factory.rdp_security.clone()
-    }
-
     /// Whether both peers advertised Soft-Sync support for multitransport.
     pub fn multitransport_soft_sync(&self) -> bool {
         self.activation_factory.multitransport_soft_sync()
@@ -569,7 +561,7 @@ impl ClientConnector {
     /// Standard RDP Security and the server selects it.
     ///
     /// This does not require encryption or authenticate the server.
-    /// Pass [`ConnectionResult::rdp_security`] to `ActiveStageBuilder::build_with_rdp_security`.
+    /// Move [`ConnectionResult::static_channels`] into `ActiveStageBuilder` to preserve the negotiated cipher streams.
     #[must_use]
     pub fn with_rc4_encryption(mut self) -> Self {
         self.offer_rc4 = true;
@@ -2507,7 +2499,7 @@ impl Sequence for ClientConnector {
                                     user_channel_id: connection_activation.user_channel_id(),
                                     message_channel_id: self.message_channel_id,
                                     share_id,
-                                    static_channels,
+                                    static_channels: static_channels.with_rdp_security(self.rdp_security.clone()),
                                     desktop_size,
                                     input_flags,
                                     enable_server_pointer,

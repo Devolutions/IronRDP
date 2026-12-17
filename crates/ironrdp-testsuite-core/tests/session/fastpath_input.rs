@@ -75,7 +75,7 @@ fn a_large_batch_splits_at_the_event_limit() {
 
 fn stage(rdp_security: Option<SharedSecurity>) -> ActiveStage {
     ActiveStageBuilder {
-        static_channels: StaticChannelSet::new(),
+        static_channels: StaticChannelSet::new().with_rdp_security(rdp_security),
         user_channel_id: 1001,
         io_channel_id: 1003,
         message_channel_id: None,
@@ -84,7 +84,7 @@ fn stage(rdp_security: Option<SharedSecurity>) -> ActiveStage {
         enable_server_pointer: true,
         pointer_software_rendering: false,
     }
-    .build_with_rdp_security(rdp_security)
+    .build()
 }
 
 fn security() -> SharedSecurity {

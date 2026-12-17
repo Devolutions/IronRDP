@@ -20,6 +20,8 @@ use ironrdp_pdu::gcc::{ChannelDef, ChannelName, ChannelOptions};
 use ironrdp_pdu::rdp::vc::ChannelControlFlags;
 use ironrdp_pdu::x224::X224;
 use ironrdp_pdu::{PduResult, decode_err, mcs};
+#[cfg(feature = "rdpsec")]
+use ironrdp_rdpsec::SharedSecurity;
 
 // Re-export ironrdp_pdu crate for convenience
 #[rustfmt::skip] // Do not re-order this pub use.
@@ -720,6 +722,8 @@ pub struct StaticChannelSet {
     maximum_chunk_size: usize,
     /// The message limit of a channel whose processor sets none.
     max_message_size: Option<usize>,
+    #[cfg(feature = "rdpsec")]
+    rdp_security: Option<SharedSecurity>,
 }
 
 impl StaticChannelSet {
@@ -732,7 +736,22 @@ impl StaticChannelSet {
             next_dynamic_key: 0,
             maximum_chunk_size: CHANNEL_CHUNK_LENGTH,
             max_message_size: None,
+            #[cfg(feature = "rdpsec")]
+            rdp_security: None,
         }
+    }
+
+    /// Carries the connection's cipher streams to the session even when no static channels were joined.
+    #[cfg(feature = "rdpsec")]
+    pub fn with_rdp_security(mut self, security: Option<SharedSecurity>) -> Self {
+        self.rdp_security = security;
+        self
+    }
+
+    /// Transfers the negotiated cipher streams to the active session.
+    #[cfg(feature = "rdpsec")]
+    pub fn take_rdp_security(&mut self) -> Option<SharedSecurity> {
+        self.rdp_security.take()
     }
 
     /// Bounds the messages of each static channel whose processor sets no limit of its own, in the channels already in

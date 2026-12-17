@@ -353,7 +353,6 @@ fn reactivation_retains_the_negotiated_checksum_and_security_context() {
     let ClientConnectorState::Connected { result } = connector.state else {
         panic!("expected a finalized connection");
     };
-    let rdp_security = result.rdp_security();
     let stage = ActiveStageBuilder {
         static_channels: result.static_channels,
         user_channel_id: result.user_channel_id,
@@ -364,7 +363,7 @@ fn reactivation_retains_the_negotiated_checksum_and_security_context() {
         enable_server_pointer: result.enable_server_pointer,
         pointer_software_rendering: result.pointer_software_rendering,
     }
-    .build_with_rdp_security(rdp_security);
+    .build();
     let redraw = stage.request_full_redraw(800, 600, true, false).unwrap();
     let X224(request) = decode::<X224<SendDataRequest<'_>>>(&redraw[0]).unwrap();
     assert_eq!(&request.user_data[..4], &[8, 8, 0, 0]);

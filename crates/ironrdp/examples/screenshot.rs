@@ -481,7 +481,6 @@ fn active_stage(
     no_graphics_timeout: Duration,
     after_first_graphics: Duration,
 ) -> anyhow::Result<()> {
-    let rdp_security = connection_result.rdp_security();
     let mut active_stage = ActiveStageBuilder {
         static_channels: connection_result.static_channels,
         user_channel_id: connection_result.user_channel_id,
@@ -492,7 +491,7 @@ fn active_stage(
         enable_server_pointer: connection_result.enable_server_pointer,
         pointer_software_rendering: connection_result.pointer_software_rendering,
     }
-    .build_with_rdp_security(rdp_security);
+    .build();
     capture_frames(
         &mut framed,
         no_graphics_timeout,

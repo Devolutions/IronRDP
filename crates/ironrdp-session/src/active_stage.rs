@@ -70,6 +70,7 @@ pub struct ActiveStage {
 /// All fields are required; they are typically taken straight from `ironrdp-connector`’s
 /// `ConnectionResult` once the connection sequence is finalized.
 pub struct ActiveStageBuilder {
+    /// Move the connection's channel set here even when empty: it carries any negotiated RC4 streams.
     pub static_channels: StaticChannelSet,
     pub user_channel_id: u16,
     pub io_channel_id: u16,
@@ -84,18 +85,10 @@ pub struct ActiveStageBuilder {
 }
 
 impl ActiveStageBuilder {
-    /// Builds a session for enhanced security or unencrypted Standard RDP Security.
+    /// Continues the connection's negotiated security without resetting its packet counters.
     pub fn build(self) -> ActiveStage {
-        self.build_with_rdp_security(None)
-    }
-
-    /// Continues the cipher streams returned by `ConnectionResult::rdp_security()`.
-    ///
-    /// Use this instead of [`Self::build`] when the connector offered RC4.
-    /// Passing `None` is equivalent to calling [`Self::build`].
-    pub fn build_with_rdp_security(self, rdp_security: Option<SharedSecurity>) -> ActiveStage {
         let Self {
-            static_channels,
+            mut static_channels,
             user_channel_id,
             io_channel_id,
             message_channel_id,
@@ -105,6 +98,7 @@ impl ActiveStageBuilder {
             pointer_software_rendering,
         } = self;
 
+        let rdp_security = static_channels.take_rdp_security();
         let x224_processor = x224::Processor::new(
             static_channels,
             user_channel_id,

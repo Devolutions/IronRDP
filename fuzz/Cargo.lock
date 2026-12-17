@@ -1112,6 +1112,7 @@ dependencies = [
  "bitflags",
  "ironrdp-core",
  "ironrdp-pdu",
+ "ironrdp-rdpsec",
 ]
 
 [[package]]
