@@ -3,6 +3,7 @@ use ironrdp_pdu::rdp::rdstls::{
     RDSTLS_VERSION_1, RdstlsAuthenticationResponse, RdstlsCapabilities, RdstlsPasswordAuthenticationRequest,
     RdstlsResultCode,
 };
+use ironrdp_str::prefixed::CbStringNullIncluded;
 use proptest::prelude::*;
 
 /// RDSTLS Capabilities PDU advertising version 1 only.
@@ -107,18 +108,25 @@ fn empty_domain_is_sent_as_a_null_terminator() {
     assert_eq!(&encoded[domain_offset..domain_offset + 4], &[0x02, 0x00, 0x00, 0x00]);
 }
 
+fn any_name() -> impl Strategy<Value = CbStringNullIncluded> {
+    prop_oneof![
+        "[^\0]{0,64}".prop_map(CbStringNullIncluded::new),
+        proptest::collection::vec(1..=u16::MAX, 0..64).prop_map(CbStringNullIncluded::from_wire_units),
+    ]
+}
+
 fn any_password_authentication_request() -> impl Strategy<Value = RdstlsPasswordAuthenticationRequest> {
     (
         proptest::collection::vec(any::<u8>(), 0..64),
-        "[^\0]{0,64}",
-        "[^\0]{0,16}",
+        any_name(),
+        any_name(),
         proptest::collection::vec(any::<u8>(), 1..512),
     )
         .prop_map(
             |(redirection_guid, username, domain, password)| RdstlsPasswordAuthenticationRequest {
                 redirection_guid,
-                username: username.into(),
-                domain: domain.into(),
+                username,
+                domain,
                 password,
             },
         )
@@ -161,28 +169,56 @@ fn password_authentication_request_debug_redacts_guid_and_password() {
     }
 }
 
-// oracle: property round-trip of framed UTF-16 code units, including unpaired surrogates
+fn authentication_bytes(username: &[u8], domain: &[u8]) -> Vec<u8> {
+    [
+        b"\x01\0\x02\0\x01\0".as_slice(), // Version, PDU type and data type
+        b"\x01\0G",                       // RedirectionGuidLength and RedirectionGuid
+        username,
+        domain,
+        b"\x01\0P", // PasswordLength and Password
+    ]
+    .concat()
+}
+
+// oracle: property round-trip
 #[test]
 fn authentication_preserves_unpaired_surrogates() {
-    let bytes = b"\x01\0\x02\0\x01\0\x01\0G\x04\0\0\xd8\0\0\x04\0\0\xdc\0\0\x01\0P";
-    let request = decode::<RdstlsPasswordAuthenticationRequest>(bytes).unwrap();
+    // The user name contains a lone high surrogate and the domain contains a lone low surrogate.
+    let bytes = authentication_bytes(&[4, 0, 0, 0xd8, 0, 0], &[4, 0, 0, 0xdc, 0, 0]);
+    let request = decode::<RdstlsPasswordAuthenticationRequest>(&bytes).unwrap();
     assert!(request.username.to_native().is_err());
     assert!(request.domain.to_native().is_err());
     assert_eq!(encode_vec(&request).unwrap(), bytes);
 }
 
-// oracle: property normalize missing terminators to the counted NULs of MS-RDPBCGR §2.2.17.2
-#[test]
-fn authentication_normalizes_missing_terminators() {
-    let bytes = b"\x01\0\x02\0\x01\0\x01\0G\x02\0u\0\0\0\x01\0P";
-    let request = decode::<RdstlsPasswordAuthenticationRequest>(bytes).unwrap();
-    let expected = b"\x01\0\x02\0\x01\0\x01\0G\x04\0u\0\0\0\x02\0\0\0\x01\0P";
+// oracle: spec MS-RDPBCGR §2.2.17.2
+#[rstest::rstest]
+#[case::missing(&[2, 0, b'u', 0], &[0, 0])]
+#[case::redundant(&[6, 0, b'u', 0, 0, 0, 0, 0], &[4, 0, 0, 0, 0, 0])]
+fn authentication_normalizes_terminators(#[case] username: &[u8], #[case] domain: &[u8]) {
+    // Accept noncanonical inputs for compatibility, then emit one counted terminator per field.
+    let bytes = authentication_bytes(username, domain);
+    let request = decode::<RdstlsPasswordAuthenticationRequest>(&bytes).unwrap();
+    let expected = authentication_bytes(&[4, 0, b'u', 0, 0, 0], &[2, 0, 0, 0]);
     assert_eq!(encode_vec(&request).unwrap(), expected);
 }
 
 // oracle: spec MS-RDPBCGR §2.2.17.2
 #[test]
 fn authentication_rejects_incomplete_code_units() {
-    let bytes = b"\x01\0\x02\0\x01\0\x01\0G\x01\0u\x02\0\0\0\x01\0P";
-    assert!(decode::<RdstlsPasswordAuthenticationRequest>(bytes).is_err());
+    let bytes = authentication_bytes(&[1, 0, b'u'], &[2, 0, 0, 0]);
+    assert!(decode::<RdstlsPasswordAuthenticationRequest>(&bytes).is_err());
+}
+
+// oracle: spec MS-RDPBCGR §2.2.17.2
+#[test]
+fn authentication_cannot_encode_a_name_whose_terminator_overflows_the_prefix() {
+    // The largest even byte count fits on input but leaves no room for a counted terminator.
+    let length = u16::MAX - 1;
+    let mut name = length.to_le_bytes().to_vec();
+    name.extend_from_slice(&[0, 0xd8].repeat(usize::from(length) / 2));
+    let bytes = authentication_bytes(&name, &[2, 0, 0, 0]);
+    let request = decode::<RdstlsPasswordAuthenticationRequest>(&bytes).unwrap();
+    assert_eq!(request.username.utf16_len(), usize::from(length) / 2);
+    assert!(encode_vec(&request).is_err());
 }

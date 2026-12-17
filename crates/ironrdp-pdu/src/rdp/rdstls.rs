@@ -83,9 +83,11 @@ impl<'de> Decode<'de> for RdstlsCapabilities {
 pub struct RdstlsPasswordAuthenticationRequest {
     /// `RedirectionGuid` of the Server Redirection Packet, as received.
     pub redirection_guid: Vec<u8>,
-    /// User name; the encoder adds the null terminator, so an empty name is sent as a lone terminator.
+    /// User name in UTF-16 code units, validated only when converted to text.
+    /// For compatibility, decoding accepts missing or redundant trailing NULs within the declared length.
+    /// Encoding adds one counted NUL and fails if the resulting byte count exceeds the 16-bit prefix.
     pub username: CbStringNullIncluded,
-    /// Domain; the encoder adds the null terminator, so an empty domain is sent as a lone terminator.
+    /// Domain with the same termination and conversion rules as the [user name](Self::username).
     pub domain: CbStringNullIncluded,
     /// Encrypted password blob of the Server Redirection Packet, as received.
     pub password: Vec<u8>,
