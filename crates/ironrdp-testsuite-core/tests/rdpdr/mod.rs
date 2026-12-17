@@ -2892,6 +2892,31 @@ fn drive_create_completion_round_trips_response_data() {
     );
 }
 
+// oracle: spec MS-SMB2 §2.2.13 - ShareAccess defines only FILE_SHARE_READ, FILE_SHARE_WRITE and FILE_SHARE_DELETE
+// (0x1, 0x2 and 0x4).
+// oracle: spec MS-FSA §2.1.5.1 - an open whose ShareAccess is not a valid value MUST fail with
+// STATUS_INVALID_PARAMETER, which a Windows client returned for every open while every bit was sent.
+// oracle: spec MS-RDPEFS §2.2.1.4.1 - SharedAccess follows the 24-byte DR_DEVICE_IOREQUEST, DesiredAccess,
+// AllocationSize and FileAttributes in DR_CREATE_REQ.
+// oracle: mutant sending every bit, as SharedAccess::all() does.
+#[test]
+fn drive_create_sends_only_the_defined_share_access_bits() {
+    let mut server = RdpdrServer::new(Box::new(TrackingServerBackend::default()));
+    handshake_to_active(&mut server);
+
+    let sent = server
+        .drive_create(
+            1,
+            "\\file.txt",
+            DesiredAccess::FILE_READ_DATA_OR_FILE_LIST_DIRECTORY,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .unwrap();
+    let bytes = sent[0].encode_unframed_pdu().unwrap();
+    assert_eq!(bytes[40..44], 0x0000_0007u32.to_le_bytes());
+}
+
 #[test]
 fn drive_close_completion_round_trips() {
     let mut server = RdpdrServer::new(Box::new(TrackingServerBackend::default()));
@@ -3394,10 +3419,8 @@ fn request_on_the_wire(message: &RdpdrServerMessage, completion_id: u32) -> Serv
             desired_access: desired_access.clone(),
             allocation_size: 0,
             file_attributes: FileAttributes::empty(),
-            // oracle: spec MS-SMB2 §2.2.13 - ShareAccess defines only FILE_SHARE_READ, FILE_SHARE_WRITE and
-            // FILE_SHARE_DELETE (0x1, 0x2 and 0x4); NtCreateFile fails with STATUS_INVALID_PARAMETER when another
-            // bit is set. The wire value is spelled out so a constant with the wrong bit cannot pass.
-            // mutant: sending every bit, as SharedAccess::all() does, makes Windows clients refuse every open.
+            // oracle: spec MS-SMB2 §2.2.13 - FILE_SHARE_READ, FILE_SHARE_WRITE and FILE_SHARE_DELETE are 0x1, 0x2
+            // and 0x4; the drive_create documentation enables all three.
             shared_access: SharedAccess::from_bits_retain(0x0000_0007),
             create_disposition: *create_disposition,
             create_options: create_options.clone(),
