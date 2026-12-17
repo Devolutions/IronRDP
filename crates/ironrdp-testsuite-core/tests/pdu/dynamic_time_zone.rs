@@ -242,20 +242,33 @@ proptest! {
     }
 }
 
-// oracle: MS-RDPBCGR 2.2.1.11.1.1.1.1 defines 32 WCHARs without reserving a terminator.
+// oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1.1 allows all 32 WCHARs in both names.
 #[test]
-fn full_width_time_zone_name_preserves_unpaired_surrogate() {
-    let mut packet = [0; 172];
-    packet[66..68].copy_from_slice(&0xd800u16.to_le_bytes());
+fn full_width_time_zone_names_preserve_unpaired_surrogates() {
+    const NAME_BYTES: usize = 32 * 2;
+    const STANDARD: usize = 4; // Bias
+    const DAYLIGHT: usize = STANDARD + NAME_BYTES + 16 /* StandardDate */ + 4 /* StandardBias */;
+    const PACKET_SIZE: usize = DAYLIGHT + NAME_BYTES + 16 /* DaylightDate */ + 4 /* DaylightBias */;
+    let mut packet = [0; PACKET_SIZE];
+    for (offset, letter) in [(STANDARD, b'S'), (DAYLIGHT, b'D')] {
+        let name = &mut packet[offset..offset + NAME_BYTES];
+        for unit in name.chunks_exact_mut(2) {
+            unit[0] = letter;
+        }
+        name[NAME_BYTES - 2..].copy_from_slice(&0xd800u16.to_le_bytes());
+    }
     let zone: TimezoneInfo = decode(&packet).unwrap();
     assert_eq!(encode_vec(&zone).unwrap(), packet);
 }
 
-// oracle: MS-RDPBCGR 2.2.1.11.1.1.1.1 limits each time zone name to 32 WCHARs.
-#[test]
-fn oversized_time_zone_names_are_not_silently_truncated() {
+// oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1.1 limits each name to 32 WCHARs.
+#[rstest::rstest]
+#[case::standard(33, 0)]
+#[case::daylight(0, 33)]
+fn oversized_time_zone_names_are_not_silently_truncated(#[case] standard: usize, #[case] daylight: usize) {
     let zone = TimezoneInfo {
-        daylight_name: "a".repeat(33).into(),
+        standard_name: "s".repeat(standard).into(),
+        daylight_name: "d".repeat(daylight).into(),
         ..TimezoneInfo::default()
     };
     assert!(encode_vec(&zone).is_err());

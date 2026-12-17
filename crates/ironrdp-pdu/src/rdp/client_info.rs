@@ -694,14 +694,13 @@ impl<'de> Decode<'de> for ExtendedClientOptionalInfo {
             return Ok(optional_data);
         }
         let key_name_size = usize::from(src.read_u16());
-        if DYNAMIC_DST_TIME_ZONE_KEY_NAME_MAX_SIZE < key_name_size || key_name_size % 2 != 0 {
+        if DYNAMIC_DST_TIME_ZONE_KEY_NAME_MAX_SIZE < key_name_size {
             return Err(invalid_field_err!(
                 "cbDynamicDSTTimeZoneKeyName",
                 "invalid time zone key name size",
                 in: src
             ));
         }
-        ensure_size!(in: src, size: key_name_size);
         let key_name = UnframedString::decode_from_byte_len(src, key_name_size)?;
 
         // The flag is mandatory after the key name, but clients that omit it are tolerated, as FreeRDP does.
@@ -760,9 +759,11 @@ pub struct DynamicTimeZone {
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct TimezoneInfo {
     pub bias: i32,
+    /// Preserves UTF-16 units on decode and rejects more than 32 WCHARs on encode.
     pub standard_name: UnframedString,
     pub standard_date: OptionalSystemTime,
     pub standard_bias: i32,
+    /// Preserves UTF-16 units on decode and rejects more than 32 WCHARs on encode.
     pub daylight_name: UnframedString,
     pub daylight_date: OptionalSystemTime,
     pub daylight_bias: i32,
