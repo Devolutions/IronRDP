@@ -72,6 +72,7 @@ fn keyboard_type_unrecognized_value_round_trips() {
 ///
 /// Computing the padding as `IME_FILE_NAME_SIZE - written` underflowed at 32 or
 /// more UTF-16 code units, and the resulting count reached `write_padding`.
+// oracle: spec MS-RDPBCGR §2.2.7.1.6
 #[test]
 fn over_long_ime_file_name_is_truncated_to_the_field() {
     let mut input = INPUT.clone();
@@ -92,6 +93,7 @@ fn over_long_ime_file_name_is_truncated_to_the_field() {
 /// 64 non-zero bytes decode to a 32-code-unit name, which is one more than the
 /// slot can re-encode. Such a name arrives from a peer, so the round trip has to
 /// terminate rather than panic.
+// oracle: regression a full-width peer name must still decode
 #[test]
 fn ime_file_name_filling_the_field_survives_a_round_trip() {
     let mut buffer = INPUT_BUFFER;
@@ -104,5 +106,7 @@ fn ime_file_name_filling_the_field_survives_a_round_trip() {
     assert_eq!(decoded.keyboard_ime_filename.utf16_len(), 32);
 
     let re_encoded = encode_vec(&decoded).unwrap();
-    assert_eq!(re_encoded.len(), INPUT_BUFFER.len());
+    // oracle: spec MS-RDPBCGR §2.2.7.1.6 reserves a terminator on output.
+    buffer[82..84].fill(0);
+    assert_eq!(re_encoded, buffer);
 }

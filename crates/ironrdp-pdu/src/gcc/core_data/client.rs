@@ -109,11 +109,11 @@ impl Encode for ClientCoreData {
         dst.write_u16(self.sec_access_sequence.as_u16());
         dst.write_u32(self.keyboard_layout);
         dst.write_u32(self.client_build);
-        write_fixed_name(dst, &self.client_name, CLIENT_NAME_SIZE);
+        super::super::write_fixed_name(dst, &self.client_name, CLIENT_NAME_SIZE);
         dst.write_u32(self.keyboard_type.0);
         dst.write_u32(self.keyboard_subtype);
         dst.write_u32(self.keyboard_functional_keys_count);
-        write_fixed_name(dst, &self.ime_file_name, IME_FILE_NAME_SIZE);
+        super::super::write_fixed_name(dst, &self.ime_file_name, IME_FILE_NAME_SIZE);
 
         self.optional_data.encode(dst)
     }
@@ -125,21 +125,6 @@ impl Encode for ClientCoreData {
     fn size(&self) -> usize {
         Self::FIXED_PART_SIZE + self.optional_data.size()
     }
-}
-
-/// Accept full-width names from peers, but reserve a terminator on output.
-/// Keep lone surrogates intact and only back up when the cut would split a pair.
-pub(crate) fn write_fixed_name(dst: &mut WriteCursor<'_>, name: &UnframedString, byte_width: usize) {
-    let units = name.to_wire_units();
-    let capacity = byte_width / 2;
-    let mut end = units.len().min(capacity - 1);
-    if matches!(units.get(end), Some(0xDC00..=0xDFFF)) && matches!(units[..end].last(), Some(0xD800..=0xDBFF)) {
-        end -= 1;
-    }
-    for &unit in &units[..end] {
-        dst.write_u16(unit);
-    }
-    write_padding!(dst, byte_width - end * 2);
 }
 
 impl<'de> Decode<'de> for ClientCoreData {

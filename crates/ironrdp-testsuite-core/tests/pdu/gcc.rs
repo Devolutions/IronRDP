@@ -478,7 +478,7 @@ fn names_are_not_cut_inside_a_surrogate_pair() {
 }
 
 // oracle: reference str::encode_utf16 models the cut at 15 and 31 units (MS-RDPBCGR §2.2.1.3.2)
-// oracle: spec RFC 2781 §2.2 (no field ends in an unpaired high surrogate)
+// oracle: spec RFC 2781 §2.2 (a cut through valid text must not leave an unpaired high surrogate)
 proptest! {
     #[test]
     fn names_keep_their_longest_well_formed_prefix((client_name, ime_file_name) in (names(), names())) {
@@ -1362,25 +1362,27 @@ fn gcc_names_preserve_unpaired_surrogates() {
     assert_eq!(encode_vec(&decoded).unwrap(), wire);
 }
 
-// oracle: input accept the entire field even when the peer omits the terminator
-// oracle: spec MS-RDPBCGR §2.2.1.3.2 requires a terminator on output
+// oracle: regression full-width peer names remain readable, including lone surrogates at the cut
 #[test]
 fn gcc_names_accept_full_width_and_restore_the_terminator() {
-    for (offset, units) in [
-        (CLIENT_NAME_OFFSET, CLIENT_NAME_UNITS),
-        (IME_FILE_NAME_OFFSET, IME_FILE_NAME_UNITS),
-    ] {
-        let mut wire = encode_vec(&*CLIENT_CORE_DATA_WITHOUT_OPTIONAL_FIELDS).unwrap();
-        let end = offset + (units + 1) * 2;
-        wire[offset..end].fill(0x41);
-        let decoded: ClientCoreData = decode(&wire).unwrap();
-        let name = if offset == CLIENT_NAME_OFFSET {
-            &decoded.client_name
-        } else {
-            &decoded.ime_file_name
-        };
-        assert_eq!(name.to_native().unwrap(), "\u{4141}".repeat(units + 1));
-        wire[end - 2..end].fill(0);
-        assert_eq!(encode_vec(&decoded).unwrap(), wire);
-    }
+    let mut wire = encode_vec(&*CLIENT_CORE_DATA_WITHOUT_OPTIONAL_FIELDS).unwrap();
+    let client_end = CLIENT_NAME_OFFSET + (CLIENT_NAME_UNITS + 1) * 2;
+    let ime_end = IME_FILE_NAME_OFFSET + (IME_FILE_NAME_UNITS + 1) * 2;
+    wire[CLIENT_NAME_OFFSET..client_end].fill(0x41);
+    wire[IME_FILE_NAME_OFFSET..ime_end].fill(0x42);
+    wire[client_end - 4..client_end - 2].copy_from_slice(&0xd800u16.to_le_bytes());
+
+    let decoded: ClientCoreData = decode(&wire).unwrap();
+    let mut client = [0x4141; CLIENT_NAME_UNITS + 1];
+    client[CLIENT_NAME_UNITS - 1] = 0xd800;
+    assert_eq!(decoded.client_name.to_wire_units().as_ref(), client);
+    assert_eq!(
+        decoded.ime_file_name.to_wire_units().as_ref(),
+        [0x4242; IME_FILE_NAME_UNITS + 1]
+    );
+
+    // oracle: spec MS-RDPBCGR §2.2.1.3.2 requires a terminator on output.
+    wire[client_end - 2..client_end].fill(0);
+    wire[ime_end - 2..ime_end].fill(0);
+    assert_eq!(encode_vec(&decoded).unwrap(), wire);
 }
