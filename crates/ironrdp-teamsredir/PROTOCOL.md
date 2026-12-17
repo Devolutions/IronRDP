@@ -185,7 +185,7 @@ No timer was found that retires an element whose video stopped arriving.
 Evidence in `MsRdcWebRTCAddIn.dll` 3.1.2609.30001 (image base `0x180000000`):
 
 - The `MediaElement` dispatcher at `0x180C235FA` compares `rpcArgs[0]` of `createMediaElement` (`L"rpcArgs[0]"` at `0x180E4B424`) with `L"video"` (`0x180E55CCA`) and records the result in the element.
-- For `notifyVisibilityChanged` (`L"notifyVisibilityChanged"` at `0x180E5239E`, compared at `0x180C23786`) it reads `rpcArgs[0]` as a boolean and, for video elements only, reads `L"rpcArgs[1]"` (`0x180E4C57E`, at `0x180C23CA0`) as a string, converts it with `wcstoull(…, 10)`, and stores it before calling the video sink update at `0x180C39658`.
+- For `notifyVisibilityChanged` (`L"notifyVisibilityChanged"` at `0x180E5239E`, compared at `0x180C23786`) it reads `rpcArgs[0]` with `JSON::Field::GetBoolValue(L"rpcArgs[0]", false)` (call at `0x180C23BA0`), so a missing or unconvertible value reads as false, and, for video elements only, reads `L"rpcArgs[1]"` (`0x180E4C57E`, at `0x180C23CA0`) as a string, converts it with `wcstoull(…, 10)`, and stores it before calling the video sink update at `0x180C39658`.
 - That update copies the ID into the `RtcVideoRendererSink`, logging `RtcVideoRendererSink::SetVisible - renderHintId changed` (`0x180F0B830`).
 - `RtcVideoRendererSink::CreateBitmapRenderer` (`0x180CAF7B8`, log string at `0x180F0BBC7`) returns without a renderer when the ID is 0, and otherwise calls slot 3 of the render service, `GetMappedRenderer(mappingId, callback, &renderer)`.
 - The service GUID `{e4cc08cb-942e-4b19-8504-bd5a89a747f5}` is at `0x180D1C060`, loaded at `0x180BFEACC`.

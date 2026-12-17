@@ -594,6 +594,21 @@ fn visibility_change_without_a_mapping_unbinds_the_element() {
     assert_eq!(renderer.count(), reports);
 }
 
+// oracle: reference MsRdcWebRTCAddIn.dll 3.1.2609.30001 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Video element placement (rpcArgs[0] is read with GetBoolValue, whose default is false)
+#[test]
+fn visibility_change_without_a_readable_flag_hides_the_element() {
+    let tracked = VideoGeometry::new();
+    let renderer = Arc::new(RecordedElements::default());
+    let (mut backend, _messages) = placing_backend(&tracked, &renderer);
+    call_element(&mut backend, method::CREATE_MEDIA_ELEMENT, vec![json!("video")]);
+    call_element(&mut backend, method::NOTIFY_VISIBILITY_CHANGED, vec![json!(true)]);
+    assert!(renderer.last(ELEMENT_ID).visible);
+
+    call_element(&mut backend, method::NOTIFY_VISIBILITY_CHANGED, vec![json!(null)]);
+
+    assert!(!renderer.last(ELEMENT_ID).visible);
+}
+
 // oracle: reference MsRdcWebRTCAddIn.dll 3.1.2609.30001 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Video element placement (clipRectMode is clipRegion, and notifyClipRectChanged completes without its arguments being read)
 #[test]
 fn placing_backend_reports_clip_regions_and_accepts_clip_notifications() {

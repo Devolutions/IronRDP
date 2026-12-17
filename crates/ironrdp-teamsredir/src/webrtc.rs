@@ -528,7 +528,7 @@ impl SessionInfo {
 pub struct VisibilityChange {
     /// `rpcArgs[0]`, a boolean, converted as Windows App's `GetBoolValue` does: a string is true when it is `1` or
     /// `true` in any case, and a number when it is not zero.
-    /// `None` when it is missing, null, an array or an object.
+    /// `None` when it is missing, null, an array or an object, which Windows App reads as false.
     pub visible: Option<bool>,
     /// `rpcArgs[1]`, the geometry mapping ID written as a decimal string; `None` when it is missing, not a string of
     /// decimal digits, or zero, which Windows App treats as no mapping.

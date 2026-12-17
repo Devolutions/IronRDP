@@ -948,7 +948,7 @@ impl WebRtcBackend {
                             element.state.visible = change
                                 .visible
                                 .or_else(|| json::member_bool(args, "visible"))
-                                .unwrap_or(true);
+                                .unwrap_or(false);
                             // Windows App binds the mapping on every call to a video element, so a call without one
                             // unbinds it.
                             if element.video {
