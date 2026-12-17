@@ -1766,6 +1766,28 @@ fn client_drive_query_directory_response_round_trips_empty_buffer() {
 }
 
 #[test]
+fn volume_label_preserves_a_lone_surrogate() {
+    let mut wire = [0; 25];
+    wire[0] = 21; // Length of FileFsVolumeInformation
+    wire[16] = 4; // VolumeLabelLength includes the terminator.
+    wire[21..23].copy_from_slice(&0xd800u16.to_le_bytes());
+    let decoded = ClientDriveQueryVolumeInformationResponse::decode_for_class(
+        FileSystemInformationClassLevel::FILE_FS_VOLUME_INFORMATION,
+        some_device_io_response(),
+        &mut ReadCursor::new(&wire),
+    )
+    .unwrap();
+    let Some(FileSystemInformationClass::FileFsVolumeInformation(info)) = &decoded.buffer else {
+        panic!("expected volume information");
+    };
+    // oracle: reference std::char::decode_utf16
+    assert!(info.volume_label.to_native().is_err());
+    // oracle: property round-trip
+    let encoded = encode_to_vec(decoded.size(), |dst| decoded.encode(dst));
+    assert_eq!(&encoded[12..], wire);
+}
+
+#[test]
 fn client_drive_query_volume_information_response_round_trips() {
     let original = ClientDriveQueryVolumeInformationResponse {
         device_io_reply: some_device_io_response(),

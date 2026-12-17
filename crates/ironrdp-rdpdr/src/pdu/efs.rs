@@ -6047,19 +6047,6 @@ mod tests {
         assert!(decoded.path.is_empty());
     }
 
-    // oracle: property round-trip
-    #[test]
-    fn volume_label_preserves_a_lone_surrogate() {
-        let mut wire = [0; 21];
-        wire[12] = 4; // VolumeLabelLength includes the terminator.
-        wire[17..19].copy_from_slice(&0xd800u16.to_le_bytes());
-        let decoded = FileFsVolumeInformation::decode(&mut ReadCursor::new(&wire)).unwrap();
-        assert!(decoded.volume_label.to_native().is_err());
-        let mut encoded = vec![0; decoded.size()];
-        decoded.encode(&mut WriteCursor::new(&mut encoded)).unwrap();
-        assert_eq!(encoded, wire);
-    }
-
     #[test]
     fn volume_information_label_uses_the_rdpdr_layout() {
         let volume = FileFsVolumeInformation {
