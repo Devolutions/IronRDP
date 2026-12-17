@@ -222,10 +222,11 @@ impl State {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct RendererState {
     streams: Vec<StreamState>,
-    /// Chromium starts renderers at rate 0 and sets the rate once playback should advance.
+    /// Windows App plays each initialization on a new Media Foundation media engine, which plays at rate 1 until the
+    /// server sets another.
     rate: f64,
     started: bool,
     /// A flush happened since the last start, so the next start completes a seek.
@@ -317,6 +318,20 @@ impl RendererState {
             }
         } else {
             engine.pause(id, now);
+        }
+    }
+}
+
+impl Default for RendererState {
+    fn default() -> Self {
+        Self {
+            streams: Vec::new(),
+            rate: 1.0,
+            started: false,
+            seeking: false,
+            ended_streams: Vec::new(),
+            ended_sent: false,
+            last_time_update: None,
         }
     }
 }
@@ -590,21 +605,18 @@ impl MmrHandler for MmrMediaHandler {
     ) -> bool {
         let mut state = lock(&self.state);
         let State { engine, renderers, .. } = &mut *state;
+        // Windows App plays each initialization on a new local renderer, which keeps nothing of the previous one's clock,
+        // rate, volume or ended streams.
+        engine.close(renderer);
         engine.open(renderer);
         let renderer_state = renderers.entry(renderer).or_default();
-        renderer_state.streams.clear();
-        // Windows App plays each initialization with a new local renderer, so the end of the previous one's streams is
-        // not the end of this one's.
-        renderer_state.ended_sent = false;
-        renderer_state.ended_streams.clear();
+        *renderer_state = RendererState::default();
         let tracks = [
             (StreamKind::Audio, audio.map(audio_format)),
             (StreamKind::Video, video.map(video_format)),
         ];
         for (kind, format) in tracks {
             let Some(format) = format else {
-                // No more frames come for a stream an earlier initialization had.
-                engine.remove_stream(renderer, stream_id(kind));
                 continue;
             };
             let added = match format {
@@ -799,10 +811,12 @@ impl MmrHandler for MmrMediaHandler {
 #[doc(hidden)]
 pub mod __test {
     use std::collections::BTreeMap;
+    use std::time::Instant;
 
     use ironrdp_mmr::client::RendererId;
 
     use super::{MmrMediaHandler, lock};
+    use crate::clock::MediaTime;
     use crate::engine::StreamId;
 
     /// A renderer the handler plays.
@@ -812,6 +826,14 @@ pub mod __test {
         pub streams: Vec<StreamId>,
         /// The streams whose end the engine reported since the last flush.
         pub ended: Vec<StreamId>,
+        /// Whether the server started playback.
+        pub started: bool,
+        /// The playback rate the server set.
+        pub rate: f64,
+        /// The engine's clock position, and whether it runs.
+        pub clock: Option<(MediaTime, bool)>,
+        /// The engine's volume, and whether it is muted.
+        pub volume: Option<(f32, bool)>,
     }
 
     /// What a handler keeps.
@@ -841,6 +863,13 @@ pub mod __test {
                     let kept = KeptRenderer {
                         streams: renderer.streams.iter().map(|stream| stream.id).collect(),
                         ended: renderer.ended_streams.clone(),
+                        started: renderer.started,
+                        rate: renderer.rate,
+                        clock: state
+                            .engine
+                            .position(*id, Instant::now())
+                            .map(|position| (position, state.engine.is_running(*id))),
+                        volume: state.engine.volume(*id),
                     };
                     (*id, kept)
                 })

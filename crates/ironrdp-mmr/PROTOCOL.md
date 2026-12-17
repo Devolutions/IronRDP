@@ -305,9 +305,14 @@ The audio element's `SET_ATTRIBUTE` names the attribute in an `AttributeNameValu
 No message removes a source or a renderer, so the processor keeps at most 64 sources and 8 renderers per source.
 Past either limit, it forgets the source or the source's renderer created longest ago, and tells the handler which renderers it forgot.
 
-`RPC_R_INITIALIZE` to a renderer that was initialized before drops its demuxer streams and replaces its local renderer with a new one from the renderer factory (`RendererMessageHandler::HandleInitialization`, `0x180015AE0`).
+Each `RPC_R_INITIALIZE` drops the renderer's demuxer streams, detaches the previous local renderer from its callbacks, and replaces it with a new one from the renderer factory (`RendererMessageHandler::HandleInitialization`, `0x180015AE0`).
+The new local renderer (`media::RendererWin`) creates a new Media Foundation media engine with no creation flags and sets its source without playing it (`RendererWin::CreateMediaEngine`, `0x180099CA0`), so it starts paused at time 0, with the media engine's default rate and volume, unmuted and not looping.
+The renderer's message handler keeps no position, rate, volume or loop setting, and applies none to the new renderer: it hands it only the new streams, its callback bridge, and the object the source gave it when the renderer was acquired (`RendererMessageHandler::CheckInitCompletion`, `0x1800170C0`; `SourceMessageHandler::HandleRendererAcquisition`, `0x18001BD20`).
+`RPC_R_STARTPLAYINGFROM`, `RPC_R_SETPLAYBACKRATE`, `RPC_R_SETVOLUME` and `RPC_R_SETLOOP` go to the current local renderer (`RendererWin::StartPlayingFrom` sets the time, then plays), and are dropped before the first initialization (`0x1800156B0`).
 
-*IronRDP:* a new initialization reads its streams afresh and forgets which streams ended, so `RPC_RC_ONENDED` is sent again once the new streams end; the playback rate and clock carry over.
+*IronRDP:* each initialization replaces the engine's renderer with a new one, paused at time 0, at rate 1 and full volume, unmuted, the defaults of the HTML media element the media engine implements.
+It forgets whether playback started, the rate and volume the server set, and which streams ended, so `RPC_RC_ONENDED` is sent again once the new streams end.
+It places the new renderer again from the renderer mappings and layer groups.
 
 The client ignores `RPC_ACQUIRE_CDM` and `RPC_R_SETCDM`.
 

@@ -1627,6 +1627,144 @@ fn a_renderer_initialized_again_reports_the_end_of_its_new_streams() {
     assert_eq!((first, second), (1, 1));
 }
 
+// oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (each RPC_R_INITIALIZE plays on a new local renderer, paused at time 0, and the handler applies no earlier start to it)
+#[test]
+fn a_renderer_initialized_again_stays_at_zero_until_started() {
+    let renderer = RendererId {
+        source_id: 7,
+        handle: 5,
+    };
+    let engine = MediaEngine::new(Arc::new(H264Backend)).with_inline_decoding();
+    let (mut handler, player) =
+        ironrdp_rdpev_native::mmr::mmr_handler(engine, ("IronRDP".to_owned(), "1.0".to_owned()));
+    let mut out = Outbox::default();
+    let time_updates = |requests: Vec<ClientRequest>| -> Vec<i64> {
+        requests
+            .into_iter()
+            .filter_map(|request| match request {
+                ClientRequest::TimeUpdate { time_usec, .. } => Some(time_usec),
+                _ => None,
+            })
+            .collect()
+    };
+    handler.renderer_created(renderer);
+    assert!(handler.initialize_renderer(renderer, None, Some(&h264_config()), &mut out));
+    handler.set_playback_rate(renderer, 1.0, &mut out);
+    handler.start_playing_from(renderer, Some(5_000_000), &mut out);
+    let first_poll = Instant::now();
+    assert_eq!(time_updates(player.poll(first_poll, 10, 10).requests).len(), 1);
+
+    assert!(handler.initialize_renderer(renderer, None, Some(&h264_config()), &mut out));
+    let before_start = time_updates(player.poll(first_poll + Duration::from_secs(1), 10, 10).requests);
+    let started = Instant::now();
+    handler.start_playing_from(renderer, None, &mut out);
+    let polled = Instant::now();
+    let after_start = time_updates(player.poll(polled, 10, 10).requests);
+
+    // The clock starts between `started` and `polled`, so it ran for at most the time between them.
+    let elapsed = i64::try_from((polled - started).as_micros()).unwrap();
+    assert_eq!(before_start, Vec::<i64>::new());
+    assert!(
+        matches!(after_start[..], [time_usec] if 0 <= time_usec && time_usec <= elapsed),
+        "{after_start:?} after {elapsed} us"
+    );
+}
+
+// oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (each RPC_R_INITIALIZE plays on a new media engine at its default rate, and the handler applies no earlier rate to it)
+#[test]
+fn a_renderer_initialized_again_plays_at_rate_one_until_the_server_sets_another() {
+    let renderer = RendererId {
+        source_id: 7,
+        handle: 5,
+    };
+    let engine = MediaEngine::new(Arc::new(H264Backend)).with_inline_decoding();
+    let (mut handler, player) =
+        ironrdp_rdpev_native::mmr::mmr_handler(engine, ("IronRDP".to_owned(), "1.0".to_owned()));
+    let mut out = Outbox::default();
+    handler.renderer_created(renderer);
+    assert!(handler.initialize_renderer(renderer, None, Some(&h264_config()), &mut out));
+    handler.set_playback_rate(renderer, 2.0, &mut out);
+    handler.start_playing_from(renderer, Some(0), &mut out);
+
+    assert!(handler.initialize_renderer(renderer, None, Some(&h264_config()), &mut out));
+    let started = Instant::now();
+    handler.start_playing_from(renderer, Some(0), &mut out);
+    let after = Instant::now();
+    let position = player
+        .poll(started + Duration::from_secs(1), 10, 10)
+        .requests
+        .into_iter()
+        .find_map(|request| match request {
+            ClientRequest::TimeUpdate { time_usec, .. } => Some(time_usec),
+            _ => None,
+        });
+
+    // The clock starts between `started` and `after`, so a second later it ran for a second, less at most the time
+    // between them, rounded up to the microsecond the position is truncated to.
+    let late = i64::try_from((after - started).as_micros()).unwrap() + 1;
+    assert!(
+        position.is_some_and(|time_usec| 1_000_000 - late <= time_usec && time_usec <= 1_000_000),
+        "{position:?}, started up to {late} us late"
+    );
+}
+
+/// An audio output that records the volumes it is given.
+struct VolumeOutput(Arc<Mutex<Vec<f32>>>);
+
+impl AudioOutput for VolumeOutput {
+    fn play(&mut self, _block: &PcmBlock) {}
+
+    fn set_volume(&mut self, volume: f32) {
+        self.0.lock().unwrap().push(volume);
+    }
+
+    fn flush(&mut self) {}
+}
+
+// oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (each RPC_R_INITIALIZE plays on a new media engine at its default volume, and the handler applies no earlier volume to it)
+#[test]
+fn a_renderer_initialized_again_plays_its_audio_at_full_volume() {
+    let renderer = RendererId {
+        source_id: 7,
+        handle: 5,
+    };
+    let volumes = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&volumes);
+    let engine = MediaEngine::new(Arc::new(H264Backend))
+        .with_audio(Arc::new(move || -> Box<dyn AudioOutput> {
+            Box::new(VolumeOutput(Arc::clone(&recorded)))
+        }))
+        .with_inline_decoding();
+    let (mut handler, player) =
+        ironrdp_rdpev_native::mmr::mmr_handler(engine, ("IronRDP".to_owned(), "1.0".to_owned()));
+    let mut out = Outbox::default();
+    let pcm = AudioDecoderConfig {
+        codec: Some(MmrAudioCodec::PCM),
+        sample_format: Some(2),
+        channel_layout: Some(2),
+        samples_per_second: Some(48_000),
+        ..AudioDecoderConfig::default()
+    };
+    handler.renderer_created(renderer);
+    assert!(handler.initialize_renderer(renderer, Some(&pcm), None, &mut out));
+    handler.set_volume(renderer, 0.25);
+
+    assert!(handler.initialize_renderer(renderer, Some(&pcm), None, &mut out));
+    let frame = MediaFrame {
+        version: 0,
+        buffer: DecoderBuffer {
+            timestamp_usec: Some(0),
+            ..DecoderBuffer::default()
+        },
+        data: vec![0x01, 0x00, 0x02, 0x00],
+    };
+    handler.media_frame(renderer, StreamKind::Audio, frame, &mut out);
+    handler.start_playing_from(renderer, Some(0), &mut out);
+    player.poll(Instant::now(), 10, 10);
+
+    assert_eq!(*volumes.lock().unwrap(), [1.0]);
+}
+
 // oracle: regression a mapping without a source was dropped with the last initialized renderer of its handle while a renderer whose initialization failed still had the handle, so that renderer, once initialized again, was not placed
 #[test]
 fn a_mapping_without_a_source_stays_for_a_renderer_whose_initialization_failed() {
