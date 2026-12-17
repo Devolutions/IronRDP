@@ -528,10 +528,19 @@ fn quantize_component_ccq(coefficients: &mut [i16], quant: &ComponentCodecQuant,
 /// the wire format. Switching this to a signed-delta encoding would break
 /// wire compatibility with mstsc/FreeRDP — do not "fix" the saturating_sub.
 ///
-/// The zero-DAS SRL path uses `clamp_i16(curr_shifted - prev_shifted)`. SRL
-/// stream values are i16 by wire-format definition, so wider precision is
-/// not available without a spec extension. The clamp is the wire-format
-/// boundary, not a precision compromise.
+/// The LL3 raw path sends `(curr - prev) >> curr_bit_pos`.
+/// The first pass quantizes LL3 toward negative infinity (MS-RDPEGFX 3.1.8.1.3 "Extra Quantization"), so the previous
+/// pass is at or below the coefficient whatever its sign.
+/// The decoder always adds the LL3 bits (MS-RDPEGFX 3.3.8.2.1.2 "Performing the Upgrade Progressive Passes").
+/// Magnitudes would move a negative LL3 coefficient the wrong way.
+///
+/// The zero-DAS SRL path uses `clamp_i16(curr_shifted - prev_shifted)`, with both shifts rounding toward zero as the
+/// first pass does for these bands (MS-RDPEGFX 3.1.8.1.3).
+/// The decoder rebuilds the coefficient as the SRL value shifted left, and a shift that floors puts a negative value
+/// one step too low, which can also exceed the magnitude the SRL width allows (MS-RDPEGFX 3.1.8.1.5.2 "Unary
+/// Encoding").
+/// SRL stream values are i16 by wire-format definition, so wider precision is not available without a spec extension.
+/// The clamp is the wire-format boundary, not a precision compromise.
 pub fn encode_upgrade_pass(
     coefficients: &[i16],
     prev_coefficients: &[i16],
@@ -561,11 +570,27 @@ pub fn encode_upgrade_pass(
             let is_ll3 = band_idx == NUM_BANDS - 1;
 
             if !is_ll3 && sign[coeff_idx] == SIGN_ZERO {
-                // Zero-DAS: compute the refined value and encode via SRL
-                let curr_shifted = i32::from(coefficients[coeff_idx]) >> i32::from(curr_bit_pos);
-                let prev_shifted = i32::from(prev_coefficients[coeff_idx]) >> i32::from(curr_bit_pos);
+                // Zero-DAS: compute the refined value and encode via SRL.
+                // The shift rounds toward zero, as the first pass does outside LL3.
+                let shift_toward_zero = |value: i16| {
+                    let value = i32::from(value);
+                    if value < 0 {
+                        -((-value) >> i32::from(curr_bit_pos))
+                    } else {
+                        value >> i32::from(curr_bit_pos)
+                    }
+                };
+                let curr_shifted = shift_toward_zero(coefficients[coeff_idx]);
+                let prev_shifted = shift_toward_zero(prev_coefficients[coeff_idx]);
                 let delta = clamp_i16(curr_shifted - prev_shifted);
                 band_srl_values.push(delta);
+            } else if is_ll3 {
+                // LL3: the previous pass floored the coefficient, so what remains is never negative.
+                // The decoder adds it.
+                let remaining = i32::from(coefficients[coeff_idx]) - i32::from(prev_coefficients[coeff_idx]);
+                let raw_mag = u32::try_from(remaining >> i32::from(curr_bit_pos)).unwrap_or(0);
+
+                raw_writer.write_bits(raw_mag, u32::from(num_bits));
             } else {
                 // Non-zero DAS: compute raw magnitude bits
                 let curr_abs = i32::from(coefficients[coeff_idx]).unsigned_abs();
