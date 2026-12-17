@@ -596,6 +596,15 @@ impl MmrHandler for MmrMediaHandler {
         }
     }
 
+    fn initialization_started(&mut self, renderer: RendererId) {
+        let mut state = lock(&self.state);
+        // Windows App detaches the previous local renderer from its callbacks and replaces it with a new one at once, so
+        // nothing of what played reaches the server until the new one reports.
+        state.engine.close(renderer);
+        state.engine.open(renderer);
+        state.renderers.insert(renderer, RendererState::default());
+    }
+
     fn initialize_renderer(
         &mut self,
         renderer: RendererId,

@@ -316,6 +316,7 @@ From `RPC_R_INITIALIZE` until its streams have reported, the requests go to the 
 *IronRDP:* each initialization replaces the engine's renderer with a new one, paused at time 0, at rate 1 and full volume, unmuted, the defaults of the HTML media element the media engine implements.
 It forgets whether playback started, the rate and volume the server set, and which streams ended, so `RPC_RC_ONENDED` is sent again once the new streams end.
 It places the new renderer again from the renderer mappings and layer groups.
+The processor tells the handler as soon as `RPC_R_INITIALIZE` arrives, and the handler replaces the engine renderer then, so nothing the previous one played is reported while the streams report.
 The processor passes those five requests to the handler only while the renderer's latest initialization succeeded, and answers nothing otherwise.
 It also drops them from `RPC_R_INITIALIZE` until the initialization completes, as the handler has no renderer for them yet.
 

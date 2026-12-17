@@ -2064,6 +2064,39 @@ fn a_flush_drops_the_frames_held_only_when_it_carries_a_count(
     assert_eq!(placed(&poll.updates), shown);
 }
 
+// oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (RPC_R_INITIALIZE detaches the previous local renderer from its callbacks at once)
+#[test]
+fn a_renderer_initialized_again_reports_nothing_until_its_streams_report() {
+    let (mut channel, player) = ironrdp_client::__test_mmr_channels(Arc::new(H264Backend))();
+    channel.start(1).unwrap();
+    let [initialize, stream_initialized] = initialize_writes();
+    for write in acquire_writes()
+        .into_iter()
+        .chain([initialize.clone(), stream_initialized])
+    {
+        channel.process(1, &write).unwrap();
+    }
+    channel
+        .process(1, &renderer_write(RpcProc::R_SETPLAYBACKRATE, RpcValue::Double(1.0)))
+        .unwrap();
+    channel
+        .process(1, &renderer_write(RpcProc::R_STARTPLAYINGFROM, RpcValue::Integer64(0)))
+        .unwrap();
+    let started_at = Instant::now();
+    let playing = player.poll(started_at, 10, 10).requests;
+    assert!(
+        playing
+            .iter()
+            .any(|request| matches!(request, ClientRequest::TimeUpdate { .. })),
+        "{playing:?}"
+    );
+
+    channel.process(1, &initialize).unwrap();
+    let initializing = player.poll(started_at + Duration::from_secs(1), 10, 10).requests;
+
+    assert!(initializing.is_empty(), "{initializing:?}");
+}
+
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Playback (on a failure, the client reports an error)
 #[test]
 fn a_failed_read_is_reported_as_a_playback_error() {

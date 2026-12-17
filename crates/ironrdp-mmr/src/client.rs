@@ -157,6 +157,12 @@ pub trait MmrHandler: Send {
     /// Messages for it are ignored from now on, so whatever plays it can go.
     fn renderer_released(&mut self, _renderer: RendererId) {}
 
+    /// The server initializes the renderer (`RPC_R_INITIALIZE`), whose streams report before
+    /// [`Self::initialize_renderer`].
+    ///
+    /// Nothing the renderer played so far is reported any more.
+    fn initialization_started(&mut self, _renderer: RendererId) {}
+
     /// Every stream of the renderer reported its configuration; returns whether the local renderer is ready.
     ///
     /// The processor sends the result in `RPC_R_INITIALIZE_CALLBACK`.
@@ -551,6 +557,7 @@ impl MmrClient {
                     warn!(?renderer, "Ignoring RPC_R_INITIALIZE without arguments");
                     return;
                 };
+                self.handler.initialization_started(renderer);
                 state.demuxers.clear();
                 let streams = [
                     (StreamKind::Audio, init.audio_demuxer_handle),
