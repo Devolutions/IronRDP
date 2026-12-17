@@ -38,6 +38,10 @@ const MAX_DOWNLOAD_MESSAGE_SIZE: usize = 4 /* SharedHeader */
     + MAX_WRITE_LENGTH;
 
 /// A pinned directory for the download-only RDPDR device.
+///
+/// Its backends accept a [2.2.1.4.1] Device Create Request only for a new file directly in the directory.
+///
+/// [2.2.1.4.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/5f71f6d2-d9ff-40c2-bdb5-a739447d3c3e
 #[derive(Clone, Debug)]
 pub struct WindowsDownloadSinkFactory {
     root: Arc<DownloadRoot>,
@@ -47,6 +51,9 @@ impl WindowsDownloadSinkFactory {
     /// Opens and pins an existing absolute drive-letter directory without following reparse points.
     ///
     /// Untrusted local processes must not be able to modify the directory or create hard links to its files.
+    /// The directory receives the files that [2.2.1.4.1] Device Create Requests make.
+    ///
+    /// [2.2.1.4.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/5f71f6d2-d9ff-40c2-bdb5-a739447d3c3e
     pub fn new(directory: &Path) -> io::Result<Self> {
         let root = RootDirectory::open(directory).map_err(io::Error::other)?;
         let directory = root.pin_for_downloads().map_err(io::Error::other)?;
@@ -80,6 +87,12 @@ impl RdpdrBackendFactory for WindowsDownloadSinkFactory {
 }
 
 /// A download-only Windows RDPDR backend.
+///
+/// It creates new files for a [2.2.1.4.1] Device Create Request and writes them for a [2.2.1.4.4] Device Write
+/// Request, at most 1 MiB at a time; reads, listings and other device I/O get `STATUS_ACCESS_DENIED`.
+///
+/// [2.2.1.4.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/5f71f6d2-d9ff-40c2-bdb5-a739447d3c3e
+/// [2.2.1.4.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/2e25f0aa-a4ce-4ff3-ad62-ab6098280a3a
 #[derive(Debug)]
 pub struct WindowsDownloadSink {
     root: Arc<DownloadRoot>,
@@ -187,10 +200,10 @@ impl WindowsDownloadSink {
                         .close_file(handle, file.published)
                         .map_or_else(|status| status, |_| NtStatus::SUCCESS)
                 }
-                None => NtStatus::INVALID_HANDLE,
+                None => NtStatus::UNSUCCESSFUL,
             }
         } else {
-            NtStatus::INVALID_HANDLE
+            NtStatus::UNSUCCESSFUL
         };
         Ok(vec![SvcMessage::from(RdpdrPdu::DeviceCloseResponse(
             DeviceCloseResponse {
@@ -359,7 +372,7 @@ impl WindowsDownloadSink {
     fn set_information_inner(&mut self, request: &ServerDriveSetInformationRequest) -> Result<(), NtStatus> {
         let file_id = request.device_io_request.file_id;
         let handle = self.writable(request.device_io_request.device_id, file_id)?;
-        let file = self.open_files.get(file_id).ok_or(NtStatus::INVALID_HANDLE)?;
+        let file = self.open_files.get(file_id).ok_or(NtStatus::UNSUCCESSFUL)?;
         if !file.may_delete {
             return Err(NtStatus::ACCESS_DENIED);
         }
@@ -395,11 +408,17 @@ impl WindowsDownloadSink {
         Ok(handle)
     }
 
+    /// The open download `file_id` names.
+    ///
+    /// [3.1.5.2] Processing Packet Errors: a FileId that no Device Create Response returned, or one already
+    /// closed, SHOULD get STATUS_UNSUCCESSFUL.
+    ///
+    /// [3.1.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/9925f2e4-8d5a-4777-a41a-7ba6ef6e8bff
     fn file(&self, device_id: u32, file_id: u32) -> Result<&DownloadFile, NtStatus> {
         if !self.active || device_id != DEVICE_ID {
-            return Err(NtStatus::INVALID_HANDLE);
+            return Err(NtStatus::UNSUCCESSFUL);
         }
-        self.open_files.get(file_id).ok_or(NtStatus::INVALID_HANDLE)
+        self.open_files.get(file_id).ok_or(NtStatus::UNSUCCESSFUL)
     }
 }
 

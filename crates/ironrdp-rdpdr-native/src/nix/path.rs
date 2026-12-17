@@ -184,6 +184,14 @@ impl RelativePath {
         Ok(Self { components })
     }
 
+    /// The only component of a path that names a file directly in the shared directory, or `None` for any other path.
+    pub(crate) fn flat_name(&self) -> Option<&str> {
+        match self.components.as_slice() {
+            [name] => Some(name),
+            _ => None,
+        }
+    }
+
     /// The final component, or `None` for the shared directory itself.
     pub(crate) fn file_name(&self) -> Option<&str> {
         self.components.last().map(String::as_str)
