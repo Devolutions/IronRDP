@@ -1058,6 +1058,7 @@ dependencies = [
  "arbitrary",
  "bytemuck",
  "ironrdp-core",
+ "zeroize",
 ]
 
 [[package]]
