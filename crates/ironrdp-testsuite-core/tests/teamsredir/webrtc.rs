@@ -226,17 +226,49 @@ fn requests_decode_with_or_without_a_nul_terminator(#[case] message: &[u8]) {
     assert!(request.args.is_empty());
 }
 
-// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Framing (a member of another JSON type reads as its default)
+// oracle: reference MsRdcWebRTCAddIn.dll 3.1.2609.30001 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Framing (a member of another JSON type reads as its default)
 #[test]
 fn envelope_members_of_the_wrong_type_read_as_their_defaults() {
     let request: RpcRequest =
-        decode(&br#"{"rpcCallId":"7","rpcObjectType":3,"rpcObjectId":true,"rpcName":["stop"],"rpcArgs":{"a":1}}"#[..])
+        decode(&br#"{"rpcCallId":null,"rpcObjectType":3,"rpcObjectId":[2],"rpcName":true,"rpcArgs":{"a":1}}"#[..])
             .expect("decode request");
 
     assert_eq!(request.call_id, 0);
     assert_eq!(request.target, ObjectRef::new("", 0));
     assert_eq!(request.name, "");
     assert!(request.args.is_empty());
+}
+
+/// The `rpcCallId` of a request whose `rpcCallId` member is written as `call_id`.
+fn call_id(call_id: &str) -> u64 {
+    let message =
+        format!(r#"{{"rpcCallId":{call_id},"rpcObjectType":"MediaStreamTrack","rpcObjectId":2,"rpcName":"stop"}}"#);
+    decode::<RpcRequest>(message.as_bytes())
+        .expect("decode request")
+        .call_id
+}
+
+// oracle: reference MsRdcWebRTCAddIn.dll 3.1.2609.30001 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Framing (GetNumberValueAsInteger)
+#[rstest]
+#[case::fraction_truncates("7.9", 7)]
+#[case::negative_fraction_truncates_to_zero("-0.5", 0)]
+#[case::negative_integer_wraps("-1", u64::MAX)]
+#[case::negative_fraction_truncates_then_wraps("-1.5", u64::MAX)]
+#[case::lowest_in_range("-9223372036854775808", 0x8000_0000_0000_0000)]
+#[case::above_two_pow_63("1e19", 10_000_000_000_000_000_000)]
+#[case::two_pow_64("18446744073709551616", 0x8000_0000_0000_0000)]
+#[case::minus_two_pow_64("-18446744073709551616", 0x8000_0000_0000_0000)]
+#[case::true_reads_as_one("true", 1)]
+#[case::false_reads_as_zero("false", 0)]
+#[case::string_of_digits(r#""12""#, 12)]
+#[case::string_starting_with_digits(r#""12abc""#, 12)]
+#[case::string_without_digits(r#""abc""#, 0)]
+#[case::empty_string(r#""""#, 0)]
+#[case::null("null", 0)]
+#[case::object(r#"{"a":7}"#, 0)]
+#[case::array("[7]", 0)]
+fn ids_convert_as_windows_app_reads_them(#[case] written: &str, #[case] expected: u64) {
+    assert_eq!(call_id(written), expected);
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Framing (numbers are read as doubles)
@@ -349,6 +381,12 @@ fn visibility_change(message: &str) -> VisibilityChange {
 #[case::without_a_mapping("[true]", Some(true), None)]
 #[case::zero_means_no_mapping(r#"[true,"0"]"#, Some(true), None)]
 #[case::text_without_digits_converts_to_zero(r#"[true,"none"]"#, Some(true), None)]
+#[case::string_true_in_any_case(r#"["TRUE","7"]"#, Some(true), Some(7))]
+#[case::string_one(r#"["1","7"]"#, Some(true), Some(7))]
+#[case::other_string(r#"["yes","7"]"#, Some(false), Some(7))]
+#[case::nonzero_number(r#"[0.5,"7"]"#, Some(true), Some(7))]
+#[case::zero_number(r#"[0,"7"]"#, Some(false), Some(7))]
+#[case::null_reads_as_the_default(r#"[null,"7"]"#, None, Some(7))]
 fn visibility_change_carries_the_render_hint_of_the_geometry_mapping(
     #[case] args: &str,
     #[case] visible: Option<bool>,
@@ -391,6 +429,30 @@ fn json_value() -> impl Strategy<Value = Value> {
 
 fn json_object() -> impl Strategy<Value = Map<String, Value>> {
     prop::collection::btree_map("[a-z]{1,8}", json_value(), 0..4).prop_map(|members| members.into_iter().collect())
+}
+
+// oracle: reference MsRdcWebRTCAddIn.dll 3.1.2609.30001 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Framing (GetNumberValueAsInteger)
+#[test]
+fn ids_in_the_signed_range_truncate_toward_zero_and_wrap() {
+    // 2^63: a zero mantissa with the biased exponent 1023 + 63.
+    const TWO_POW_63: f64 = f64::from_bits(1086 << 52);
+
+    proptest!(|(number in -TWO_POW_63..TWO_POW_63)| {
+        // From -2^63 up to 2^63 the MSVC conversion truncates toward zero and keeps the two's complement.
+        // The JSON parser may round the written text to a neighboring double, so the expected value starts from the
+        // double it reads.
+        let written = json!(number).to_string();
+        let read = written.parse::<Value>().expect("parse number").as_f64().expect("number");
+        prop_assume!(read < TWO_POW_63);
+        #[expect(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            reason = "the number is in the signed range, where the cast truncates toward zero"
+        )]
+        let truncated = read as i64;
+
+        prop_assert_eq!(call_id(&written), truncated.cast_unsigned());
+    });
 }
 
 proptest! {
