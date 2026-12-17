@@ -406,6 +406,11 @@ pub struct Config {
     /// If true, client microphone capture is enabled and `INFO_AUDIOCAPTURE` is set
     /// in the [`ClientInfoPdu`](ironrdp_pdu::rdp::ClientInfoPdu).
     pub enable_audio_capture: bool,
+    /// If true, the client redirects several local audio endpoints over the `RDPAUDIO_*` dynamic channels,
+    /// and [`ClientInfoFlags::MULTIPLE_AUDIO_DEVICES`](ironrdp_pdu::rdp::client_info::ClientInfoFlags::MULTIPLE_AUDIO_DEVICES)
+    /// is set in the [`ClientInfoPdu`](ironrdp_pdu::rdp::ClientInfoPdu), as Windows App does when its
+    /// `RedirectMultipleAudioDevices` setting is on.
+    pub redirect_multiple_audio_devices: bool,
     /// Where audio playback goes. When set, this takes precedence over the legacy `enable_audio_playback`.
     ///
     /// `None` derives the mode from `enable_audio_playback`.

@@ -1241,6 +1241,7 @@ mod tests {
             autologon: false,
             enable_audio_playback: false,
             enable_audio_capture: false,
+            redirect_multiple_audio_devices: false,
             audio_playback_mode: None,
             license_cache: None,
             compression_type: None,

@@ -1,5 +1,5 @@
 use ironrdp_core::{Encode as _, decode, encode_vec};
-use ironrdp_pdu::rdp::client_info::ClientInfo;
+use ironrdp_pdu::rdp::client_info::{ClientInfo, ClientInfoFlags};
 use ironrdp_pdu::rdp::headers::ShareDataPdu;
 use ironrdp_testsuite_core::capsets::*;
 use ironrdp_testsuite_core::client_info::*;
@@ -592,6 +592,19 @@ fn client_info_with_undefined_flag_bits_decodes_and_retains_them() {
 
     let reencoded = encode_vec(&client_info).unwrap();
     assert_eq!(reencoded, buffer);
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdpaudio/PROTOCOL.md §Overview
+#[test]
+fn client_info_bit_26_decodes_as_multiple_audio_devices_and_reencodes() {
+    let mut buffer = CLIENT_INFO_BUFFER_UNICODE.to_vec();
+    let flags = u32::from_le_bytes(buffer[4..8].try_into().unwrap()) | 0x0400_0000;
+    buffer[4..8].copy_from_slice(&flags.to_le_bytes());
+
+    let client_info: ClientInfo = decode(buffer.as_slice()).unwrap();
+
+    assert!(client_info.flags.contains(ClientInfoFlags::MULTIPLE_AUDIO_DEVICES));
+    assert_eq!(encode_vec(&client_info).unwrap(), buffer);
 }
 
 #[test]
