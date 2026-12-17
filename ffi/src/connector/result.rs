@@ -117,16 +117,19 @@ pub mod ffi {
         }
 
         /// Writes the target FQDN, or nothing when the PDU has none.
+        /// Returns an error for invalid UTF-16 before the first null.
         pub fn get_target_fqdn(&self, writeable: &mut DiplomatWrite) -> Result<(), Box<IronRdpError>> {
             write_optional(writeable, self.0.target_fqdn.as_ref())
         }
 
         /// Writes the target NetBIOS name, or nothing when the PDU has none.
+        /// Returns an error for invalid UTF-16 before the first null.
         pub fn get_target_netbios_name(&self, writeable: &mut DiplomatWrite) -> Result<(), Box<IronRdpError>> {
             write_optional(writeable, self.0.target_netbios_name.as_ref())
         }
 
         /// Writes the target IP address, or nothing when the PDU has none.
+        /// Returns an error for invalid UTF-16 before the first null.
         pub fn get_target_net_address(&self, writeable: &mut DiplomatWrite) -> Result<(), Box<IronRdpError>> {
             write_optional(writeable, self.0.target_net_address.as_ref())
         }
@@ -137,6 +140,7 @@ pub mod ffi {
         }
 
         /// Writes the IP address at `index` of the `TargetNetAddresses` field.
+        /// Returns an error for invalid UTF-16 before the first null.
         pub fn get_target_net_addresses_at(
             &self,
             index: usize,
@@ -152,11 +156,13 @@ pub mod ffi {
         }
 
         /// Writes the user name, or nothing when the PDU has none.
+        /// Returns an error for invalid UTF-16 before the first null.
         pub fn get_username(&self, writeable: &mut DiplomatWrite) -> Result<(), Box<IronRdpError>> {
             write_optional(writeable, self.0.username.as_ref())
         }
 
         /// Writes the domain, or nothing when the PDU has none.
+        /// Returns an error for invalid UTF-16 before the first null.
         pub fn get_domain(&self, writeable: &mut DiplomatWrite) -> Result<(), Box<IronRdpError>> {
             write_optional(writeable, self.0.domain.as_ref())
         }

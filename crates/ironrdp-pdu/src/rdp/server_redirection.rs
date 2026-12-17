@@ -605,7 +605,7 @@ impl EnhancedSecurityServerRedirectionBody {
 /// Both the Enhanced Security variant, behind a Share Control Header of type `PDUTYPE_SERVER_REDIR_PKT`, and the
 /// Standard Security variant, behind a Basic Security Header carrying `SEC_REDIRECTION_PKT`, are recognized.
 /// Returns `Ok(None)` for any other PDU.
-pub fn decode_server_redirection(user_data: &[u8]) -> DecodeResult<Option<ServerRedirectionPdu>> {
+pub fn decode_server_redirection(user_data: &[u8]) -> DecodeResult<Option<Box<ServerRedirectionPdu>>> {
     // PDU type of a Share Control Header, in the second 16-bit word.
     const PDUTYPE_SERVER_REDIR_PKT: u16 = 0x000A;
     const PDU_TYPE_MASK: u16 = 0x000F;
@@ -623,7 +623,7 @@ pub fn decode_server_redirection(user_data: &[u8]) -> DecodeResult<Option<Server
             return Ok(None);
         }
         let pdu: StandardSecurityServerRedirection = ironrdp_core::decode(user_data)?;
-        return Ok(Some(pdu.redirection));
+        return Ok(Some(Box::new(pdu.redirection)));
     }
 
     if second & PDU_TYPE_MASK != PDUTYPE_SERVER_REDIR_PKT {
@@ -631,7 +631,7 @@ pub fn decode_server_redirection(user_data: &[u8]) -> DecodeResult<Option<Server
     }
     let header: crate::rdp::headers::ShareControlHeader = ironrdp_core::decode(user_data)?;
     match header.share_control_pdu {
-        crate::rdp::headers::ShareControlPdu::ServerRedirect(redirection) => Ok(Some(*redirection)),
+        crate::rdp::headers::ShareControlPdu::ServerRedirect(redirection) => Ok(Some(redirection)),
         _ => Ok(None),
     }
 }
@@ -671,6 +671,9 @@ fn read_bytes_field<'de>(src: &mut ReadCursor<'de>) -> DecodeResult<&'de [u8]> {
 /// Converts the text before the first null, ignoring any padding after it.
 ///
 /// Returns an error if that prefix contains an unpaired surrogate.
+/// See [2.2.13.1] Server Redirection Packet (RDP_SERVER_REDIRECTION_PACKET).
+///
+/// [2.2.13.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
 pub fn redirection_text(value: &CbU32StringNullIncluded) -> Result<String, ironrdp_str::InvalidUtf16> {
     let units = value.to_wire_units();
     let end = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());

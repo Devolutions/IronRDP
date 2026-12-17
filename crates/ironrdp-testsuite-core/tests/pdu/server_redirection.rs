@@ -18,7 +18,7 @@ const PASSWORD_RANGE: core::ops::Range<usize> = 0xAB..0xAB + 120;
 
 fn annotated_redirection() -> ServerRedirectionPdu {
     let ctx = decode_send_data_indication(ANNOTATED_PDU).expect("Send Data Indication");
-    decode_server_redirection(ctx.user_data)
+    *decode_server_redirection(ctx.user_data)
         .expect("valid Server Redirection PDU")
         .expect("a Server Redirection PDU")
 }
@@ -69,7 +69,7 @@ fn enhanced_security_server_redirection_with_freerdp_pdu_version_is_decoded() {
         .expect("valid Server Redirection PDU")
         .expect("a Server Redirection PDU");
 
-    assert_eq!(redirection, annotated_redirection());
+    assert_eq!(*redirection, annotated_redirection());
 }
 
 // oracle: spec MS-RDPBCGR §4.6
@@ -118,7 +118,7 @@ fn standard_security_server_redirection_is_recognized_on_the_io_channel() {
         flags: ServerRedirectionFlags::from_bits_retain(0x0000_0126),
         ..redirection
     };
-    assert_eq!(decode_server_redirection(&encoded).unwrap(), Some(expected));
+    assert_eq!(decode_server_redirection(&encoded).unwrap(), Some(Box::new(expected)));
 }
 
 // oracle: spec MS-RDPBCGR §2.2.8.1.1.1.1

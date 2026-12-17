@@ -263,7 +263,7 @@ pub fn decode_io_channel(ctx: SendDataIndicationCtx<'_>) -> DecodeResult<IoChann
     }
 
     if let Some(redirection) = decode_server_redirection(ctx.user_data)? {
-        return Ok(IoChannelPdu::ServerRedirection(Box::new(redirection)));
+        return Ok(IoChannelPdu::ServerRedirection(redirection));
     }
 
     let ctx = decode_share_control(ctx)?;
