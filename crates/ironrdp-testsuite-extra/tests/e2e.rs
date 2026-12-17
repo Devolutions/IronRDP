@@ -1232,10 +1232,12 @@ async fn a_refresh_rect_of_many_areas_has_the_desktop_drawn_once() {
     .await;
 }
 
-/// Refresh Rect PDUs sent back to back are answered with one redraw at once and one for all the others, not one each.
+/// With the redraw pacing on, Refresh Rect PDUs sent back to back are answered with one redraw at once and one for all
+/// the others, not one each.
 /// Two redraws is the least: A loaded runner that pauses between writes for longer than the redraw interval may split
 /// the others further, but only a pause after every write would give each request its own redraw.
-// oracle: mutant answering each Refresh Rect PDU with its own redraw
+// oracle: mutant answering each Refresh Rect PDU with its own redraw, or a server that leaves out the interval
+// `enable_redraw_pacing` set
 #[tokio::test]
 async fn refresh_rects_in_a_burst_are_joined_into_few_redraws() {
     const BURST: usize = 20;
@@ -1245,9 +1247,20 @@ async fn refresh_rects_in_a_burst_are_joined_into_few_redraws() {
         right: 63,
         bottom: 63,
     };
-    client_server(
+    client_server_with_display(
+        |rx| TestDisplay {
+            rx,
+            offers_display_control: true,
+        },
+        None,
         default_client_config(),
-        move |mut stage, _, mut framed, display_tx| async move {
+        Vec::new(),
+        TestServerOptions {
+            redraw_interval: Some(server::DEFAULT_REDRAW_INTERVAL),
+            ..Default::default()
+        },
+        |connector| connector,
+        move |mut stage, _, mut framed, display_tx, _| async move {
             let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
             display_tx
                 .send(DisplayUpdate::Bitmap(incompressible_frame(
@@ -5115,6 +5128,7 @@ struct TestServerOptions {
     dynamic_channel_factory: Option<Box<dyn server::DynamicChannelFactory>>,
     usb_factory: Option<Box<dyn DeviceFactory>>,
     sound_factory: Option<Box<dyn SoundServerFactory>>,
+    redraw_interval: Option<Duration>,
 }
 
 async fn client_server_with_display<D, DF, F, Fut, C>(
@@ -5175,6 +5189,9 @@ async fn client_server_with_display<D, DF, F, Fut, C>(
     server_builder = server_builder.with_usb_factory(server_options.usb_factory);
     server_builder = server_builder.with_sound_factory(server_options.sound_factory);
     let mut server = server_builder.build();
+    if let Some(interval) = server_options.redraw_interval {
+        server.enable_redraw_pacing(interval);
+    }
     server.set_credentials(Some(server::Credentials {
         username: USERNAME.into(),
         password: PASSWORD.into(),

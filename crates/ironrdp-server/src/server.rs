@@ -140,8 +140,9 @@ fn client_max_request_size(server_max_request_size: u32, capabilities: &[Capabil
 
 const AUTO_RECONNECT_COOKIE_UPDATE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
-/// The redraw interval a server starts with; see [`RdpServer::set_redraw_interval`].
-const DEFAULT_REDRAW_INTERVAL: Duration = Duration::from_millis(300);
+/// A redraw interval for [`RdpServer::enable_redraw_pacing`]: A client that asks without pause gets about three redraws
+/// a second, and a request that waits is answered within a third of a second.
+pub const DEFAULT_REDRAW_INTERVAL: Duration = Duration::from_millis(300);
 
 /// How often the server drives [`CliprdrServer::drive_timeouts`].
 ///
@@ -1561,7 +1562,7 @@ pub struct RdpServer {
     /// Whether each connection runs auto-detect; see [`Self::enable_autodetect`].
     autodetect_enabled: bool,
     heartbeat: Option<HeartbeatConfig>,
-    /// See [`Self::set_redraw_interval`].
+    /// See [`Self::enable_redraw_pacing`].
     redraw_interval: Option<Duration>,
     /// Shared, not owned outright: under [`ConnectionPolicy::Preempt`] the live
     /// connection (which borrows `self` for the whole race) and a candidate's
@@ -3149,7 +3150,7 @@ impl RdpServer {
             connection_peer_addr: None,
             autodetect_enabled: false,
             heartbeat: None,
-            redraw_interval: Some(DEFAULT_REDRAW_INTERVAL),
+            redraw_interval: None,
             connection_handler: connection_handler.map(|h| Rc::new(RefCell::new(h))),
             recently_evicted: None,
             auto_reconnect_cookie: None,
@@ -3687,7 +3688,7 @@ impl RdpServer {
         self.heartbeat = Some(config);
     }
 
-    /// Sets the least time from one redraw a client asks for to the next, or turns the pacing off with `None`.
+    /// Spaces the redraws a client asks for by at least `interval`, such as [`DEFAULT_REDRAW_INTERVAL`].
     ///
     /// A client asks for a redraw with a Refresh Rect PDU ([MS-RDPBCGR] 2.2.11.2.1 Refresh Rect PDU Data) or a Suppress
     /// Output PDU ([MS-RDPBCGR] 2.2.11.3.1 Suppress Output PDU Data) that resumes display updates.
@@ -3697,12 +3698,12 @@ impl RdpServer {
     /// A client sending requests as fast as it reads the answers would keep either one encoding the desktop.
     /// A request within the interval of the last redraw waits for its end, joined with the others into the rectangle
     /// that bounds them; see [`TimerConfig::redraw_interval`].
-    /// The default is 300 ms.
+    /// Without this call, each request is answered at once.
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
     /// [`TimerConfig::redraw_interval`]: ironrdp_server_session::TimerConfig::redraw_interval
-    pub fn set_redraw_interval(&mut self, interval: Option<Duration>) {
-        self.redraw_interval = interval;
+    pub fn enable_redraw_pacing(&mut self, interval: Duration) {
+        self.redraw_interval = Some(interval);
     }
 
     /// Builds this connection's channel backends into `acceptor` and returns the
@@ -5790,7 +5791,8 @@ impl RdpServer {
         let mut cliprdr_interval = tokio::time::interval(CLIPRDR_DRIVE_TIMEOUTS_INTERVAL);
         cliprdr_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         cliprdr_interval.tick().await;
-        // The session owns the heartbeat and cookie timers and spaces the redraws the client asks for.
+        // The session owns the heartbeat and cookie timers, and spaces the redraws the client asks for when the pacing
+        // is on.
         // Each timer skips the ticks it misses rather than bursting after a stalled write.
         // The heartbeat starts one period from now, and a cookie rotation that is already running keeps its deadline
         // across a Deactivation-Reactivation Sequence.
