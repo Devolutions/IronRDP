@@ -36,7 +36,10 @@ pub struct PreconnectionBlob {
     /// as simple as a process ID, it is often client-specific or server-specific and
     /// can be obfuscated.
     pub id: u32,
-    /// Opaque V2 payload. A zero character count denotes an absent payload.
+    /// Opaque V2 payload, including any unpaired UTF-16 surrogates.
+    /// A zero character count denotes an absent payload (MS-RDPEPS 3.1.5.2).
+    /// Unterminated input is accepted, but sending a present payload always adds a counted terminator.
+    /// A full 65535-unit unterminated array therefore cannot be re-encoded.
     pub v2_payload: Option<CchString>,
 }
 
@@ -77,9 +80,9 @@ impl<'de> Decode<'de> for PreconnectionBlob {
 
         ensure_size!(in: src, size: remaining_size);
 
-        let v2_payload = if remaining_size >= 2 {
+        let v2_payload = if 2 <= remaining_size {
             let count = usize::from(src.peek_u16());
-            if count * 2 > remaining_size - 2 {
+            if remaining_size - 2 < count * 2 {
                 return Err(invalid_field_err(
                     Self::NAME,
                     "cchPCB",
@@ -89,15 +92,19 @@ impl<'de> Decode<'de> for PreconnectionBlob {
             }
 
             let field = src.read_slice(remaining_size);
-            let content = &field[2..2 + count * 2];
-            // MS-RDPEPS §2.2.1.2 permits an absent array. Accept unterminated arrays
-            // from peers, but always include the terminator when writing a string.
-            if content.is_empty() {
+            if count == 0 {
                 None
-            } else if content.ends_with(&[0, 0]) {
-                Some(CchString::decode_owned(&mut ReadCursor::new(field))?)
             } else {
-                CchString::from_utf16le_bytes(content)
+                // MS-RDPEPS 2.2.1.2 defines a counted array, so accept peers that omit the
+                // final null while retaining every unit inside the declared count.
+                let mut cursor = ReadCursor::new(field);
+                Some(CchString::decode_owned(&mut cursor).or_else(|err| {
+                    let content = &field[2..2 + count * 2];
+                    if content.ends_with(&[0, 0]) {
+                        return Err(err);
+                    }
+                    CchString::from_utf16le_bytes(content).ok_or(err)
+                })?)
             }
         } else {
             src.advance(remaining_size);

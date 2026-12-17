@@ -176,7 +176,7 @@ fn pcb_v2_string_too_big() {
     .assert_debug_eq(&e);
 }
 
-// oracle: property round-trip
+// oracle: regression. PreconnectionBlob accepts opaque units even when they cannot be read as text.
 #[test]
 fn opaque_payload_preserves_unpaired_surrogate() {
     let wire = b"\x16\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\x02\0\0\xd8\0\0";
@@ -184,7 +184,7 @@ fn opaque_payload_preserves_unpaired_surrogate() {
     assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), wire);
 }
 
-// oracle: spec MS-RDPEPS §2.2.1.2
+// oracle: spec MS-RDPEPS §3.1.5.2 requires cbSize 18 and no wszPCB for cchPCB zero.
 #[test]
 fn zero_count_omits_the_payload() {
     let wire = b"\x12\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\0\0";
@@ -193,11 +193,26 @@ fn zero_count_omits_the_payload() {
     assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), wire);
 }
 
-// oracle: mutant discard the final code unit when the peer omits the terminator.
+// oracle: regression. PreconnectionBlob accepts a bare array but writes the counted terminator of CchString.
 #[test]
 fn unterminated_payload_gains_a_counted_terminator() {
     let wire = b"\x14\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\x01\0A\0";
     let pcb = ironrdp_core::decode::<PreconnectionBlob>(wire).unwrap();
     let expected = b"\x16\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\x02\0A\0\0\0";
     assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), expected);
+}
+
+// oracle: property round-trip. A counted terminator follows the payload, even if its last unit is null.
+proptest::proptest! {
+    #[test]
+    fn counted_payload_preserves_all_units(units in proptest::collection::vec(proptest::num::u16::ANY, 0..128)) {
+        let count = u16::try_from(units.len() + 1).unwrap();
+        let mut wire = (18 + 2 * u32::from(count)).to_le_bytes().to_vec();
+        wire.extend_from_slice(b"\0\0\0\0\x02\0\0\0\0\0\0\0");
+        wire.extend_from_slice(&count.to_le_bytes());
+        wire.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
+        wire.extend_from_slice(&[0, 0]);
+        let pcb = ironrdp_core::decode::<PreconnectionBlob>(&wire).unwrap();
+        proptest::prop_assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), wire);
+    }
 }
