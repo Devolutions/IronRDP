@@ -147,7 +147,7 @@ test("preflight exercises three tools, continuation, JSON and repair through the
   const { planProbes } = require("./benchmark-preflight");
   const { digest } = require("./benchmark-ledger");
   const { directory: workspace } = experiment(t);
-  const { pairs, manifest } = planProbes();
+  const { pairs, providers } = planProbes();
   const pair = pairs[0];
   const token = digest(["read-file", pair]).slice(0, 16);
   const calls = [];
@@ -165,13 +165,14 @@ test("preflight exercises three tools, continuation, JSON and repair through the
     return new Response("data: " + JSON.stringify(data) + "\n\ndata: [DONE]\n\n",
       { headers: { "content-type": "text/event-stream" } });
   });
-  const attempt = await probe({ workspace, apiKey: "offline" }, pair, manifest.priceCap);
+  const attempt = await probe({ workspace, apiKey: "offline" }, pair, providers[pair.model]);
   assert.equal(attempt.ok, true, JSON.stringify(attempt.diagnostics));
   assert.equal(calls.length, 5);
   assert.equal(calls[3].response_format.type, "json_object");
   assert.ok(calls[3].messages.some((message) => message.role === "tool" && message.content.includes(token)));
   for (const call of calls) {
-    assert.deepEqual(call.provider, { max_price: { prompt: 1.2, completion: 4, request: 0 }, require_parameters: true });
+    assert.deepEqual(call.provider, providers[pair.model]);
+    assert.ok(call.provider.only.length);
     assert.equal(call.reasoning_effort, pair.reasoning_effort);
   }
 });
@@ -274,7 +275,7 @@ test("a resumed evaluation that reuses classification has no measured wall time"
   const classifier = require("./agents/classifier.json");
   for (const profile of fixed.profiles) {
     const pair = profile.roles.classifier;
-    const config = { ...classifier, ...pair, provider: { max_price: fixed.priceCap, require_parameters: true } };
+    const config = { ...classifier, ...pair, provider: plan.providers[pair.model] };
     await stage({
       directory, caseId: item.id, profileId: profile.id, stage: "classifier", phase: "primary", ...pair,
       hash: digest([fingerprint, item.id, profile.id, config, undefined]),

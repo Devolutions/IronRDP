@@ -13,7 +13,7 @@ function verify(candidate, { metadata, repairAttempt }) {
   return { ok: true };
 }
 
-async function probe(context, pair, priceCap) {
+async function probe(context, pair, provider) {
   const { invoke } = require("./benchmark-action");
   const { digest, save } = require("./benchmark-ledger");
   const { workspace } = context;
@@ -51,7 +51,7 @@ async function probe(context, pair, priceCap) {
     }
   }
   const result = await invoke({ ...context, Client: ObservedClient }, {
-    id: "probe", ...pair, provider: { max_price: priceCap, require_parameters: true },
+    id: "probe", ...pair, provider,
     prompt_file: "task.md", schema_file: "answer.json", allowed_files: [], allowed_roots: ["fixture"],
     max_turns: 8, max_tool_calls: 3, max_output_repair_attempts: 2, max_request_retries: 4,
     stage_timeout_ms: 300000,

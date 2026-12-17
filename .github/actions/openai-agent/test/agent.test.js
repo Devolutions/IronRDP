@@ -173,6 +173,7 @@ test("SDK requests preserve trusted controls through tools, finalization, repair
   const provider = {
     max_price: { prompt: 1.2, completion: 4, request: 0 },
     require_parameters: true,
+    only: ["example/variant/us", "second"],
   };
   const toolStream = (id) => new Response(
     "data: " + JSON.stringify({
@@ -238,6 +239,8 @@ test("direct callers cannot send malformed controls or route a capped request to
     [{ provider, reasoning_effort: false }, "https://openrouter.ai/api/v1", /invalid reasoning effort/],
     [{ reasoning_effort: null }, "https://openrouter.ai/api/v1", /invalid reasoning effort/],
     [{ reasoning_effort: "medium" }, "https://openrouter.ai/api/v1", /invalid reasoning effort/],
+    ...[[], ["bad slug"], ["ok", "ok"], ["/region"], ["a".repeat(129)], Array.from({ length: 129 }, (_, i) => "p" + i)]
+      .map((only) => [{ provider: { ...provider, only } }, "https://openrouter.ai/api/v1", /invalid provider price constraints/]),
     [{ provider: null }, "https://openrouter.ai/api/v1", /invalid provider price constraints/],
     [{ provider: { ...provider, order: ["unapproved"] } }, "https://openrouter.ai/api/v1",
       /invalid provider price constraints/],

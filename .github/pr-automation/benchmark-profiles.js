@@ -144,6 +144,18 @@ function qualifyPublicEndpoints(catalogEntry, model, cap = CEILING) {
   });
 }
 
+function qualifiedProvider(catalog, model, cap = CEILING) {
+  const eligible = qualifyPublicEndpoints(catalog, model, cap);
+  const rejected = catalog.endpoints.filter((endpoint) => !eligible.includes(endpoint));
+  // OpenRouter matches slug prefixes. A provider or variant may also select a
+  // more specific route with an ineligible rate, even under the price cap.
+  const tags = eligible.map(({ tag }) => tag).filter((tag) =>
+    !rejected.some((endpoint) => endpoint.tag === tag || endpoint.tag?.startsWith(tag + "/")));
+  const only = [...new Set(tags)].sort();
+  if (!only.length) throw new Error("No unambiguous qualifying endpoints for " + model);
+  return { max_price: cap, require_parameters: true, only };
+}
+
 function isDiscounted(endpoint, pricing) {
   return (pricing.discount !== undefined && catalogRate(pricing.discount) !== 0) ||
     /(?:^|\/)(?:batch|flex|free|spot|promo)(?:\/|$)/i.test(endpoint.tag) ||
@@ -166,6 +178,6 @@ function loadModelEvidence() {
 }
 
 module.exports = {
-  ROLES, loadModelEvidence, loadProfiles, loadPublicCatalog, profilePairs, qualifyPublicEndpoints, validateAssignment, validatePriceCap,
+  ROLES, loadModelEvidence, loadProfiles, loadPublicCatalog, profilePairs, qualifiedProvider, qualifyPublicEndpoints, validateAssignment, validatePriceCap,
   validateProfiles,
 };

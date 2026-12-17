@@ -32,6 +32,10 @@ const PROVIDER_SCHEMA = {
       properties: { prompt: PRICE_SCHEMA, completion: PRICE_SCHEMA, request: PRICE_SCHEMA },
     },
     require_parameters: { const: true },
+    only: {
+      type: "array", minItems: 1, maxItems: 128, uniqueItems: true,
+      items: { type: "string", maxLength: 128, pattern: "^[a-z0-9][a-z0-9._-]*(/[a-z0-9][a-z0-9._-]*){0,3}$" },
+    },
   },
 };
 
@@ -98,7 +102,10 @@ function requestControls(config, baseURL) {
   const { prompt, completion, request } = config.provider.max_price;
   return {
     reasoning_effort,
-    provider: { max_price: { prompt, completion, request }, require_parameters: true },
+    provider: {
+      max_price: { prompt, completion, request }, require_parameters: true,
+      ...(config.provider.only === undefined ? {} : { only: [...config.provider.only] }),
+    },
   };
 }
 

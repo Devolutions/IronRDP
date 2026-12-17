@@ -20,7 +20,9 @@ function verify(source, directory = DIRECTORY) {
 }
 
 function writeJson(directory, filename, value) {
-  const bytes = JSON.stringify(value, null, 2) + "\n";
+  const bytes = filename === "pool.json"
+    ? "[\n" + value.map((row) => "  " + JSON.stringify(row)).join(",\n") + "\n]\n"
+    : JSON.stringify(value, null, 2) + "\n";
   fs.writeFileSync(path.join(directory, filename), bytes, { flag: "wx" });
   return hashJson(value);
 }

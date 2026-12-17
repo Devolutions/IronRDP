@@ -8,7 +8,28 @@
       "completion": 4,
       "request": 0
     },
-    "require_parameters": true
+    "require_parameters": true,
+    "only": [
+      "baseten/fp4",
+      "baseten/fp4/us",
+      "cloudflare",
+      "cohere/nvfp4",
+      "coreweave/nvfp4",
+      "decart/fp4",
+      "digitalocean",
+      "doubleword/nvfp4",
+      "doubleword/nvfp4/eu",
+      "inference-net/fp4",
+      "inference-net/us",
+      "ionstream/nvfp4",
+      "makora/fp4",
+      "modelrun/fp4",
+      "pearl-research/fp4",
+      "reka",
+      "sail-research/us",
+      "wafer/fp4",
+      "wafer/us"
+    ]
   },
   "prompt_file": ".github/pr-automation/prompts/protocol-reviewer.md",
   "schema_file": ".github/pr-automation/schemas/candidate-review.json",

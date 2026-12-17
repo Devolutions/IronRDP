@@ -6,6 +6,10 @@ R0 delivered the most confirmed bugs, including five of seven high-severity bugs
 The one-bug gap to three challengers is too small to establish general superiority.
 All five missed two high-severity defects and no configuration exercised intent review.
 
+The measured requests used `max_price` and `require_parameters`, without a list of eligible endpoint tags.
+Provider names alone cannot confirm which pricing variant served each request.
+New runs also restrict routing to qualifying tags from the catalog and require fresh preflight.
+
 ## Results
 
 | Roster | Reviews | Corrected reference hits / 16 | Known bugs / 29 | Recall | Precision | High misses | Unsupported | Suggestions | USD observed | Unknown charges |
@@ -124,6 +128,8 @@ The account controls provider eligibility.
 Accepting a requested effort does not establish the provider's internal reasoning budget.
 
 The primary run took 6,637.407 seconds from the first recorded invocation to the last completion.
+The archived comparison retains that measurement.
+Regenerating the report marks full-run timing unavailable because the original ledger lacks the execution identifiers needed to rule out resumed work.
 It made 555 stage invocations and 10,299 HTTP attempts, including 25 request retries and 269 output repairs.
 No stage required an outer recovery invocation.
 Observed primary charges were $53.5273974 for 10,275 attempts.

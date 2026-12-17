@@ -57,3 +57,25 @@ test("ordinary route eligibility checks every context tier and flat fee componen
   ].map((endpoint) => ({ ...endpoint, supported_parameters }));
   assert.deepEqual(qualifyPublicEndpoints({ id: model, endpoints }, model).map(({ tag }) => tag), ["ordinary"]);
 });
+
+// oracle: intent .github/workflows/review-pipeline.intent.md §Model selection
+// oracle: reference https://openrouter.ai/docs/guides/routing/provider-selection#base-slug-matching
+test("paid routes cannot select a disqualified sibling via a broad provider slug", () => {
+  const { qualifiedProvider } = require("./benchmark-profiles");
+  const model = "example/model";
+  const endpoint = (tag, pricing = {}) => ({
+    tag, pricing: { prompt: "0.000001", completion: "0.000002", ...pricing },
+    supported_parameters: ["reasoning_effort", "tools", "tool_choice", "response_format", "structured_outputs"],
+  });
+  const endpoints = [
+    endpoint("shared"), endpoint("shared/fp4"), endpoint("shared/fp4/us", { discount: 0.3 }),
+    endpoint("tiered", { overrides: [{ min_prompt_tokens: 10000, completion: "0.00001" }] }),
+  ];
+  const catalog = { id: model, endpoints };
+  assert.throws(() => qualifiedProvider(catalog, model), /qualifying/);
+  endpoints.push(endpoint("shared/fp8"), endpoint("other"));
+  assert.deepEqual(qualifiedProvider(catalog, model), {
+    max_price: { prompt: 1.2, completion: 4, request: 0 }, require_parameters: true,
+    only: ["other", "shared/fp8"],
+  });
+});

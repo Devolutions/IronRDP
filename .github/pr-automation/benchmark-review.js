@@ -23,7 +23,7 @@ function identity() {
     ".github/pr-automation/fetch-pr-evidence.sh", ".github/pr-automation/prepare-review-sources.sh",
     ".github/pr-automation/evidence-diff-attributes",
   ])].sort();
-  return { ...plan.manifest, plan: digest(plan), corpus: corpus.sha256,
+  return { ...plan.manifest, providers: plan.providers, plan: digest(plan), corpus: corpus.sha256,
     inputs: Object.fromEntries(runtime.map((name) => [name, sha256(fs.readFileSync(path.join(source, name)))])),
     quotas: QUOTAS, node: process.version, concurrency: 8, recovery: {
       maxInvocations: 3, initialWaitMs: 15000, factor: 2, jitter: 0.25, maxTotalWaitMs: 600000,
@@ -156,7 +156,7 @@ async function execute(directory, apiKey) {
         async function run(name, inputs, upstream) {
           const pair = profile.roles[name];
           const config = { ...read(path.join(__dirname, "agents", name + ".json")), ...pair,
-            provider: { max_price: fixed.priceCap, require_parameters: true } };
+            provider: fixed.providers[pair.model] };
           const attempt = await stage({ directory, ...ids, stage: name, phase: "primary", ...pair,
             allowed: () => !unavailable.has("*") && !unavailable.has(pair.model),
             hash: digest([fingerprint, item.id, profile.id, config, upstream]) },

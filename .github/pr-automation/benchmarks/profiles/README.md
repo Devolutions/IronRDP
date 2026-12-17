@@ -2,7 +2,8 @@
 
 `rosters-v2.json` fixes five complete assignments across the ten production review roles.
 R0 records the [#2818 roster](https://github.com/Devolutions/IronRDP/pull/2818) with explicit high effort on every role.
-The initial grid in `rosters-v1.json` remains a record of the proposed comparison.
+The proposed R1–R4 assignments used DeepSeek V4.1 Flash 1214 for every DeepSeek role and Muse Ember 1.1 for every GLM 5.3 role.
+The substitutions left R0 and all requested efforts unchanged.
 The account catalog omitted DeepSeek V4.1 Flash 1214 and Muse Ember 1.1, and both returned HTTP 404 during preflight.
 The new grid uses the same `deepseek/deepseek-v4.1-flash` as R0 in place of 1214 and GLM 5.3 in place of Ember.
 R1 allocates low effort to classification and Rust style while requesting max for protocol and final verification.
@@ -36,6 +37,10 @@ Each capture includes the catalog source, requested ID, advertised endpoint snap
 The GLM 5.4 record supports the fixed price ceiling and the excluded DeepSeek Pro model has no executable profile.
 The public endpoint prices are per token except `request`, which is per call.
 The ordinary-rate check excludes promotional discounts and opt-in flex, batch, and spot routes and checks advertised pricing overrides.
+The runner freezes the qualifying route tags for each model and sends them in `provider.only` during preflight and evaluation.
+A tag is excluded if it would also match a disqualified variant in the catalog.
+When refreshing the catalog, update the matching lists in the production agent configurations and repeat account preflight.
+Account restrictions still apply, and the static snapshot cannot detect later changes to discounts or tiers.
 The trial applies the ceiling of $1.20 per million input tokens, $4.00 per million output tokens and $0 per request in flat fees using the enforced OpenRouter routing parameters. [OpenRouter routing documentation](https://openrouter.ai/docs/guides/routing/provider-selection)
 
 An endpoint appearing in the capture does not establish account access, a particular effort mapping, or correct structured output after tool calls.

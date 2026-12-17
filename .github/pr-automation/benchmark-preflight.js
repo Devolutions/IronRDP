@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { digest, read, save, stage } = require("./benchmark-ledger");
-const { loadProfiles, loadPublicCatalog, profilePairs, qualifyPublicEndpoints } = require("./benchmark-profiles");
+const { loadProfiles, loadPublicCatalog, profilePairs, qualifiedProvider } = require("./benchmark-profiles");
 const { probe } = require("./benchmark-probe");
 
 function fingerprint() {
@@ -18,12 +18,11 @@ function planProbes() {
   const manifest = loadProfiles();
   const catalog = loadPublicCatalog(manifest);
   const pairs = profilePairs(manifest);
+  const providers = {};
   for (const { model } of pairs) {
-    if (!qualifyPublicEndpoints(catalog[model], model, manifest.priceCap).length) {
-      throw Error("No documented qualifying endpoints for " + model);
-    }
+    providers[model] ??= qualifiedProvider(catalog[model], model, manifest.priceCap);
   }
-  return { runtime: fingerprint(), catalog: digest(catalog), manifest, pairs };
+  return { runtime: fingerprint(), catalog: digest(catalog), manifest, pairs, providers };
 }
 
 async function preflight(directory, apiKey, Client) {
@@ -42,7 +41,7 @@ async function preflight(directory, apiKey, Client) {
         ...pair, hash: digest(plan) };
       const entry = await stage({ directory, ...input }, async () => {
         const workspace = fs.mkdtempSync(path.join(directory, "probe-"));
-        return probe({ workspace, apiKey, Client }, pair, plan.manifest.priceCap);
+        return probe({ workspace, apiKey, Client }, pair, plan.providers[model]);
       });
       const status = entry.diagnostics?.providerAttempts?.at(-1)?.status;
       if (!entry.ok && entry.outcome === "terminal") {
