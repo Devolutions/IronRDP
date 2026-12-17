@@ -19,18 +19,11 @@ const SAFE_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const DEFAULT_REASONING_EFFORT = "high";
 const REASONING_EFFORTS = ["low", DEFAULT_REASONING_EFFORT, "max"];
 const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
-const PRICE_SCHEMA = { type: "number", minimum: 0, maximum: Number.MAX_SAFE_INTEGER };
 const PROVIDER_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["max_price", "require_parameters"],
+  required: ["require_parameters"],
   properties: {
-    max_price: {
-      type: "object",
-      additionalProperties: false,
-      required: ["prompt", "completion", "request"],
-      properties: { prompt: PRICE_SCHEMA, completion: PRICE_SCHEMA, request: PRICE_SCHEMA },
-    },
     require_parameters: { const: true },
     only: {
       type: "array", minItems: 1, maxItems: 128, uniqueItems: true,
@@ -93,17 +86,16 @@ function requestControls(config, baseURL) {
   if (!REASONING_EFFORTS.includes(reasoning_effort)) fail("invalid reasoning effort");
 
   if (config.provider === undefined) return { reasoning_effort };
-  if (!validateProvider(config.provider)) fail("invalid provider price constraints");
-  // UNTESTED: OpenRouter must enforce the ceilings across permitted fallback routes.
-  // Verify the routing contract and live endpoint prices before allowing another connection.
+  if (!validateProvider(config.provider)) fail("invalid provider routing settings");
+  // UNTESTED: OpenRouter must filter routes by parameter support so it does not drop requested options.
+  // Verify the provider's routing contract before allowing another connection.
   if (baseURL !== OPENROUTER_BASE_URL && baseURL !== OPENROUTER_BASE_URL + "/") {
-    fail("provider connection cannot enforce price constraints");
+    fail("provider connection cannot require parameter support");
   }
-  const { prompt, completion, request } = config.provider.max_price;
   return {
     reasoning_effort,
     provider: {
-      max_price: { prompt, completion, request }, require_parameters: true,
+      require_parameters: true,
       ...(config.provider.only === undefined ? {} : { only: [...config.provider.only] }),
     },
   };
