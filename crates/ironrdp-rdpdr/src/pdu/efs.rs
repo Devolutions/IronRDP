@@ -12,6 +12,7 @@ use ironrdp_core::{
 };
 use ironrdp_pdu::utils::{CharacterSet, decode_string, encoded_str_len, from_utf16_bytes, write_string_to_cursor};
 use ironrdp_pdu::{PduError, read_padding, write_padding};
+use ironrdp_str::unframed::UnframedString;
 use tracing::error;
 
 use super::esc::rpce;
@@ -3852,7 +3853,7 @@ pub struct FileBothDirectoryInformation {
     // reserved: u8: MUST NOT be added,
     // see https://github.com/FreeRDP/FreeRDP/blob/511444a65e7aa2f537c5e531fa68157a50c1bd4d/channels/drive/client/drive_file.c#L907
     pub short_name: [u8; 24], // 24 bytes
-    pub file_name: String,
+    pub file_name: UnframedString,
 }
 
 impl FileBothDirectoryInformation {
@@ -3880,7 +3881,7 @@ impl FileBothDirectoryInformation {
             ea_size: 0,
             short_name_length: 0,
             short_name: [0; 24],
-            file_name,
+            file_name: file_name.into(),
         }
     }
 
@@ -3898,13 +3899,13 @@ impl FileBothDirectoryInformation {
         dst.write_u32(cast_length!(
             "FileBothDirectoryInformation::encode",
             "file_name_length",
-            encoded_str_len(&self.file_name, CharacterSet::Unicode, false), in: dst)?);
+            self.file_name.wire_size(), in: dst)?);
         dst.write_u32(self.ea_size);
         dst.write_i8(self.short_name_length);
         // reserved u8 MUST NOT be added,
         // see https://github.com/FreeRDP/FreeRDP/blob/511444a65e7aa2f537c5e531fa68157a50c1bd4d/channels/drive/client/drive_file.c#L907
         dst.write_slice(&self.short_name);
-        write_string_to_cursor(dst, &self.file_name, CharacterSet::Unicode, false)?;
+        self.file_name.encode_into(dst)?;
         Ok(())
     }
 
@@ -3939,7 +3940,10 @@ impl FileBothDirectoryInformation {
         let mut short_name = [0u8; 24];
         short_name.copy_from_slice(src.read_slice(24));
         ensure_size!(ctx: "FileBothDirectoryInformation", in: src, size: file_name_length);
-        let file_name = decode_string(src.read_slice(file_name_length), CharacterSet::Unicode, false)?;
+        let file_name = UnframedString::decode(
+            &mut ReadCursor::new(src.read_slice(file_name_length)),
+            file_name_length / 2,
+        )?;
 
         Ok(Self {
             next_entry_offset,
@@ -3972,7 +3976,7 @@ impl FileBothDirectoryInformation {
         + 4 // EaSize
         + 1 // ShortNameLength
         + 24 // ShortName
-        + encoded_str_len(&self.file_name, CharacterSet::Unicode, false)
+        + self.file_name.wire_size()
     }
 }
 
@@ -3991,7 +3995,7 @@ pub struct FileFullDirectoryInformation {
     pub allocation_size: i64,
     pub file_attributes: FileAttributes,
     pub ea_size: u32,
-    pub file_name: String,
+    pub file_name: UnframedString,
 }
 
 impl FileFullDirectoryInformation {
@@ -4017,7 +4021,7 @@ impl FileFullDirectoryInformation {
             allocation_size: file_size,
             file_attributes,
             ea_size: 0,
-            file_name,
+            file_name: file_name.into(),
         }
     }
 
@@ -4035,9 +4039,9 @@ impl FileFullDirectoryInformation {
         dst.write_u32(cast_length!(
             "FileFullDirectoryInformation::encode",
             "file_name_length",
-            encoded_str_len(&self.file_name, CharacterSet::Unicode, false), in: dst)?);
+            self.file_name.wire_size(), in: dst)?);
         dst.write_u32(self.ea_size);
-        write_string_to_cursor(dst, &self.file_name, CharacterSet::Unicode, false)?;
+        self.file_name.encode_into(dst)?;
         Ok(())
     }
 
@@ -4066,7 +4070,10 @@ impl FileFullDirectoryInformation {
         let file_name_length = cast_length!("FileFullDirectoryInformation", "file_name_length", src.read_u32())?;
         let ea_size = src.read_u32();
         ensure_size!(ctx: "FileFullDirectoryInformation", in: src, size: file_name_length);
-        let file_name = decode_string(src.read_slice(file_name_length), CharacterSet::Unicode, false)?;
+        let file_name = UnframedString::decode(
+            &mut ReadCursor::new(src.read_slice(file_name_length)),
+            file_name_length / 2,
+        )?;
 
         Ok(Self {
             next_entry_offset,
@@ -4095,7 +4102,7 @@ impl FileFullDirectoryInformation {
         + 4 // FileAttributes
         + 4 // FileNameLength
         + 4 // EaSize
-        + encoded_str_len(&self.file_name, CharacterSet::Unicode, false)
+        + self.file_name.wire_size()
     }
 }
 
@@ -4106,7 +4113,7 @@ impl FileFullDirectoryInformation {
 pub struct FileNamesInformation {
     pub next_entry_offset: u32,
     pub file_index: u32,
-    pub file_name: String,
+    pub file_name: UnframedString,
 }
 
 impl FileNamesInformation {
@@ -4116,7 +4123,7 @@ impl FileNamesInformation {
         Self {
             next_entry_offset: 0,
             file_index: 0,
-            file_name,
+            file_name: file_name.into(),
         }
     }
 
@@ -4127,8 +4134,8 @@ impl FileNamesInformation {
         dst.write_u32(cast_length!(
             "FileNamesInformation::encode",
             "file_name_length",
-            encoded_str_len(&self.file_name, CharacterSet::Unicode, false), in: dst)?);
-        write_string_to_cursor(dst, &self.file_name, CharacterSet::Unicode, false)?;
+            self.file_name.wire_size(), in: dst)?);
+        self.file_name.encode_into(dst)?;
         Ok(())
     }
 
@@ -4141,7 +4148,10 @@ impl FileNamesInformation {
         let file_index = src.read_u32();
         let file_name_length = cast_length!("FileNamesInformation", "file_name_length", src.read_u32())?;
         ensure_size!(ctx: "FileNamesInformation", in: src, size: file_name_length);
-        let file_name = decode_string(src.read_slice(file_name_length), CharacterSet::Unicode, false)?;
+        let file_name = UnframedString::decode(
+            &mut ReadCursor::new(src.read_slice(file_name_length)),
+            file_name_length / 2,
+        )?;
 
         Ok(Self {
             next_entry_offset,
@@ -4154,7 +4164,7 @@ impl FileNamesInformation {
         4 // NextEntryOffset
         + 4 // FileIndex
         + 4 // FileNameLength
-        + encoded_str_len(&self.file_name, CharacterSet::Unicode, false)
+        + self.file_name.wire_size()
     }
 }
 
@@ -4172,7 +4182,7 @@ pub struct FileDirectoryInformation {
     pub end_of_file: i64,
     pub allocation_size: i64,
     pub file_attributes: FileAttributes,
-    pub file_name: String,
+    pub file_name: UnframedString,
 }
 
 impl FileDirectoryInformation {
@@ -4197,7 +4207,7 @@ impl FileDirectoryInformation {
             end_of_file: file_size,
             allocation_size: file_size,
             file_attributes,
-            file_name,
+            file_name: file_name.into(),
         }
     }
 
@@ -4215,8 +4225,8 @@ impl FileDirectoryInformation {
         dst.write_u32(cast_length!(
             "FileDirectoryInformation::encode",
             "file_name_length",
-            encoded_str_len(&self.file_name, CharacterSet::Unicode, false), in: dst)?);
-        write_string_to_cursor(dst, &self.file_name, CharacterSet::Unicode, false)?;
+            self.file_name.wire_size(), in: dst)?);
+        self.file_name.encode_into(dst)?;
         Ok(())
     }
 
@@ -4243,7 +4253,10 @@ impl FileDirectoryInformation {
         let file_attributes = FileAttributes::from_bits_retain(src.read_u32());
         let file_name_length = cast_length!("FileDirectoryInformation", "file_name_length", src.read_u32())?;
         ensure_size!(ctx: "FileDirectoryInformation", in: src, size: file_name_length);
-        let file_name = decode_string(src.read_slice(file_name_length), CharacterSet::Unicode, false)?;
+        let file_name = UnframedString::decode(
+            &mut ReadCursor::new(src.read_slice(file_name_length)),
+            file_name_length / 2,
+        )?;
 
         Ok(Self {
             next_entry_offset,
@@ -4270,7 +4283,7 @@ impl FileDirectoryInformation {
         + 8 // AllocationSize
         + 4 // FileAttributes
         + 4 // FileNameLength
-        + encoded_str_len(&self.file_name, CharacterSet::Unicode, false)
+        + self.file_name.wire_size()
     }
 }
 

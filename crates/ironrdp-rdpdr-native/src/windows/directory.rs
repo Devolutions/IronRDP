@@ -8,6 +8,7 @@ use ironrdp_rdpdr::pdu::efs::{
     FileInformationClassLevel, FileNamesInformation, NtStatus, ServerDriveNotifyChangeDirectoryRequest,
     ServerDriveQueryDirectoryRequest,
 };
+use ironrdp_str::unframed::UnframedString;
 use ironrdp_svc::SvcMessage;
 use windows::Wdk::Storage::FileSystem::{
     FileBothDirectoryInformation as NativeFileBothDirectoryInformation,
@@ -234,19 +235,10 @@ fn read_file_attributes(buffer: &[u8], offset: usize) -> Result<ironrdp_rdpdr::p
     )?))
 }
 
-fn read_file_name(buffer: &[u8], offset: usize, length_offset: usize) -> Result<String, NtStatus> {
+fn read_file_name(buffer: &[u8], offset: usize, length_offset: usize) -> Result<UnframedString, NtStatus> {
     let length = usize::try_from(read_u32(buffer, length_offset)?).map_err(|_| NtStatus::UNSUCCESSFUL)?;
-    if length % size_of::<u16>() != 0 {
-        return Err(NtStatus::UNSUCCESSFUL);
-    }
-
     let bytes = read_bytes(buffer, offset, length)?;
-    let units = bytes
-        .chunks_exact(size_of::<u16>())
-        .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
-        .collect::<Vec<_>>();
-
-    String::from_utf16(&units).map_err(|_| NtStatus::UNSUCCESSFUL)
+    UnframedString::from_utf16le_bytes(bytes).ok_or(NtStatus::UNSUCCESSFUL)
 }
 
 fn read_i64(buffer: &[u8], offset: usize) -> Result<i64, NtStatus> {
@@ -608,7 +600,7 @@ mod tests {
         }
     }
 
-    fn file_name(information: &FileInformationClass) -> &str {
+    fn file_name(information: &FileInformationClass) -> String {
         match information {
             FileInformationClass::BothDirectory(information) => &information.file_name,
             FileInformationClass::FullDirectory(information) => &information.file_name,
@@ -616,6 +608,9 @@ mod tests {
             FileInformationClass::Directory(information) => &information.file_name,
             _ => panic!("expected a directory information class"),
         }
+        .to_native()
+        .unwrap()
+        .into_owned()
     }
 
     fn directory_create_request(path: &str) -> DeviceCreateRequest {

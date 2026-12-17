@@ -3913,3 +3913,16 @@ fn dropping_the_server_while_a_panic_unwinds_leaves_the_backend_alone() {
     assert!(unwound.is_err());
     assert!(channel_events.lock().unwrap().is_empty());
 }
+
+// oracle: regression. A directory listing may contain names that cannot be converted to native text.
+#[test]
+fn directory_entry_preserves_an_unpaired_surrogate() {
+    let wire = b"\0\0\0\0\0\0\0\0\x02\0\0\0\0\xd8";
+    let entry = FileInformationClass::decode(
+        FileInformationClassLevel::FILE_NAMES_INFORMATION,
+        wire.len(),
+        &mut ReadCursor::new(wire),
+    )
+    .unwrap();
+    assert_eq!(encode_to_vec(wire.len(), |dst| entry.encode(dst)), wire);
+}
