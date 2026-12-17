@@ -89,6 +89,11 @@ impl fmt::Debug for RedirectionHop {
 ///
 /// The transport, TLS and CredSSP settings are kept: the target is authenticated with the same credentials, with the
 /// user name and domain replaced when the PDU carries them.
+///
+/// Validate only names the connection uses so an ignored smart card username or an unused gateway
+/// fallback cannot block a valid redirect.
+/// Validate the selected text before changing the destination or credentials so a rejected redirect
+/// leaves the broker configuration intact.
 pub(crate) fn apply_server_redirection(
     config: &mut Config,
     redirection: &ServerRedirectionPdu,

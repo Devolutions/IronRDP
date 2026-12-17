@@ -214,24 +214,33 @@ mod tests {
 
     use super::ffi::ServerRedirection;
 
-    // oracle: spec MS-RDPBCGR §2.2.13.1
-    // oracle: mutant replacing an invalid username or validating padding after the first null
+    fn read_username(units: Option<Vec<u16>>) -> (bool, Vec<u8>) {
+        let redirect = ServerRedirection(ServerRedirectionPdu {
+            username: units.map(CbU32StringNullIncluded::from_wire_units),
+            ..ServerRedirectionPdu::default()
+        });
+        let mut output = RustWriteVec::with_capacity(8);
+        // SAFETY: The getter only writes to this buffer and never swaps the DiplomatWrite.
+        let result = redirect.get_username(unsafe { output.borrow_mut() });
+        (result.is_ok(), output.borrow().as_bytes().to_vec())
+    }
+
+    // oracle: mutant rejecting an absent username or writing a placeholder
     #[test]
-    fn username_getter_validates_only_the_visible_text() {
-        for (units, succeeds, expected) in [
-            (None, true, b"".as_slice()),
-            (Some(vec![0xd800]), false, b""),
-            (Some(vec![0x41, 0, 0xd800]), true, b"A"),
-        ] {
-            let redirect = ServerRedirection(ServerRedirectionPdu {
-                username: units.map(CbU32StringNullIncluded::from_wire_units),
-                ..ServerRedirectionPdu::default()
-            });
-            let mut output = RustWriteVec::with_capacity(8);
-            // SAFETY: The getter only writes to this buffer and never swaps the DiplomatWrite.
-            let result = redirect.get_username(unsafe { output.borrow_mut() });
-            assert_eq!(result.is_ok(), succeeds);
-            assert_eq!(output.borrow().as_bytes(), expected);
-        }
+    fn absent_username_writes_nothing() {
+        assert_eq!(read_username(None), (true, Vec::new()));
+    }
+
+    // oracle: mutant replacing an unpaired surrogate or writing output on failure
+    #[test]
+    fn invalid_username_fails_without_output() {
+        assert_eq!(read_username(Some(vec![0xd800])), (false, Vec::new()));
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.13.1
+    // oracle: mutant validating padding after the first null
+    #[test]
+    fn username_getter_returns_the_visible_prefix() {
+        assert_eq!(read_username(Some(vec![0x41, 0, 0xd800])), (true, b"A".to_vec()));
     }
 }

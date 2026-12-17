@@ -681,7 +681,7 @@ pub fn redirection_text(value: &CbU32StringNullIncluded) -> Result<String, ironr
 }
 
 fn read_unicode_field(src: &mut ReadCursor<'_>, field: &'static str) -> DecodeResult<CbU32StringNullIncluded> {
-    // Accept missing terminators as before.
+    // The counted string decoder requires a terminator, but redirection also accepts unterminated fields.
     // Encoding always includes one counted terminator.
     CbU32StringNullIncluded::from_utf16le_bytes(read_bytes_field(src)?)
         .ok_or_else(|| invalid_field_err!(field, "odd Unicode string length", in: src))

@@ -295,11 +295,12 @@ fn redirection_preserves_unpaired_surrogates() {
     assert_eq!(encode_vec(&pdu).unwrap(), wire);
 }
 
-// oracle: spec MS-RDPBCGR §2.2.13.1
+// oracle: reference Devolutions/IronRDP@8dd528207:crates/ironrdp-pdu/src/utils.rs accepts unterminated strings.
 #[test]
 fn redirection_normalizes_unterminated_username() {
     let wire = b"\0\x04\x1a\0\0\0\0\0\x04\0\0\0\x02\0\0\0A\0\0\0\0\0\0\0\0\0";
     let pdu = decode::<ServerRedirectionPdu>(wire).unwrap();
+    // oracle: spec MS-RDPBCGR §2.2.13.1
     assert_eq!(
         encode_vec(&pdu).unwrap(),
         b"\0\x04\x1c\0\0\0\0\0\x04\0\0\0\x04\0\0\0A\0\0\0\0\0\0\0\0\0\0\0"
@@ -342,4 +343,20 @@ fn redirection_writes_one_terminator() {
     ]
     .concat();
     assert_eq!(encode_vec(&pdu).unwrap(), expected);
+}
+
+proptest::proptest! {
+    // oracle: property round-trip
+    #[test]
+    fn redirection_round_trips_raw_username_units(units in proptest::collection::vec(proptest::num::u16::ANY, 0..128)) {
+        use ironrdp_pdu::rdp::server_redirection::CbU32StringNullIncluded;
+
+        let packet = ServerRedirectionPdu {
+            flags: ServerRedirectionFlags::USERNAME,
+            username: Some(CbU32StringNullIncluded::from_wire_units(units)),
+            ..ServerRedirectionPdu::default()
+        };
+        let wire = encode_vec(&packet).unwrap();
+        proptest::prop_assert_eq!(decode::<ServerRedirectionPdu>(&wire).unwrap(), packet);
+    }
 }
