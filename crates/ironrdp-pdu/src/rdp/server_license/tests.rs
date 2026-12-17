@@ -355,16 +355,16 @@ fn debug_output_withholds_keying_material_and_licenses() {
         LicenseInformation {
             version: 393216,
             scope: "microsoft.com",
-            company_name: "Microsoft Corporation",
-            product_id: "A02",
+            company_name: PrefixedString(Native("Microsoft Corporation")),
+            product_id: PrefixedString(Native("A02")),
             license_info: <1000 bytes withheld>,
         }
     "#]]
     .assert_debug_eq(&LicenseInformation {
         version: 0x0006_0000,
         scope: "microsoft.com".to_owned(),
-        company_name: "Microsoft Corporation".to_owned(),
-        product_id: "A02".to_owned(),
+        company_name: "Microsoft Corporation".into(),
+        product_id: "A02".into(),
         license_info: bytes(1000),
     });
 
@@ -386,8 +386,8 @@ fn debug_output_withholds_keying_material_and_licenses() {
             server_random: <32 bytes withheld>,
             product_info: ProductInfo {
                 version: 393216,
-                company_name: "Microsoft Corporation",
-                product_id: "A02",
+                company_name: PrefixedString(Native("Microsoft Corporation")),
+                product_id: PrefixedString(Native("A02")),
             },
             server_certificate: Some(
                 ServerCertificate {
@@ -415,8 +415,8 @@ fn debug_output_withholds_keying_material_and_licenses() {
         server_random: bytes(32),
         product_info: ProductInfo {
             version: 0x0006_0000,
-            company_name: "Microsoft Corporation".to_owned(),
-            product_id: "A02".to_owned(),
+            company_name: "Microsoft Corporation".into(),
+            product_id: "A02".into(),
         },
         server_certificate: Some(ServerCertificate {
             issued_permanently: true,

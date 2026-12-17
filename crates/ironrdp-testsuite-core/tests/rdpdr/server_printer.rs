@@ -3,10 +3,10 @@
 use ironrdp_core::{decode, encode_vec};
 use ironrdp_rdpdr::pdu::RdpdrPdu;
 use ironrdp_rdpdr::pdu::efs::{
-    CreateDisposition, CreateOptions, DesiredAccess,
-    ClientDeviceListAnnounce, ClientDeviceListRemove, ClientNameRequest, ClientNameRequestUnicodeFlag, DeviceAnnounceHeader, Devices,
-    RDPDR_PRINTER_ANNOUNCE_FLAG_ASCII, RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER,
-    RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT, VERSION_MINOR_RDP51, VersionAndIdPdu, VersionAndIdPduKind,
+    ClientDeviceListAnnounce, ClientDeviceListRemove, ClientNameRequest, ClientNameRequestUnicodeFlag,
+    CreateDisposition, CreateOptions, DesiredAccess, DeviceAnnounceHeader, Devices, RDPDR_PRINTER_ANNOUNCE_FLAG_ASCII,
+    RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER, RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT, VERSION_MINOR_RDP51,
+    VersionAndIdPdu, VersionAndIdPduKind,
 };
 use ironrdp_rdpdr::server::{RdpdrServer, RdpdrServerMessage};
 use ironrdp_svc::SvcProcessor as _;
@@ -309,7 +309,7 @@ fn failed_create_completion_needs_its_information_only_for_a_drive() {
 // oracle: spec MS-RDPEPC 3.2.5.1.2: DR_PRN_USING_XPS marks the printer, not one job, as being in XPS mode, and no
 // message clears the mark; 3.3.5.1.2: the server sends it when it chooses XPS for the printer.
 // oracle: mutant forgetting the mode between jobs, sending the switch for every XPS job, or keeping the mode for a
-// printer announced again.
+// printer announced again, with or without a removal first.
 #[test]
 fn a_printer_stays_in_xps_mode_until_it_is_announced_again() {
     let mut server = printer_server();
@@ -330,4 +330,8 @@ fn a_printer_stays_in_xps_mode_until_it_is_announced_again() {
     announce_printer(&mut server);
     assert_eq!(create(&mut server, false).unwrap(), 1);
     assert_eq!(create(&mut server, true).unwrap(), 2);
+
+    // Announced again without a removal first, the id names a new printer too.
+    announce_printer(&mut server);
+    assert_eq!(create(&mut server, false).unwrap(), 1);
 }

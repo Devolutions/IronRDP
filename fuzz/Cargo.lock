@@ -758,6 +758,7 @@ dependencies = [
  "hmac",
  "ironrdp-core",
  "ironrdp-error",
+ "ironrdp-str",
  "md-5",
  "num-bigint",
  "num-derive",
@@ -810,6 +811,7 @@ dependencies = [
  "ironrdp-core",
  "ironrdp-error",
  "ironrdp-pdu",
+ "ironrdp-str",
  "ironrdp-svc",
  "tracing",
 ]
@@ -1054,6 +1056,7 @@ dependencies = [
 name = "ironrdp-str"
 version = "0.2.1"
 dependencies = [
+ "arbitrary",
  "bytemuck",
  "ironrdp-core",
 ]
