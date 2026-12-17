@@ -373,7 +373,7 @@ fn visibility_change(message: &str) -> VisibilityChange {
     VisibilityChange::from_args(&request.args)
 }
 
-// oracle: reference MsRdcWebRTCAddIn.dll 3.1.2609.30001 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Video element placement (the reader of each argument, and the flag's default of false) and §Framing (GetBoolValue's conversion of strings and numbers, and GetNumberValueAsInteger's of strings)
+// oracle: reference MsRdcWebRTCAddIn.dll 3.1.2609.30001 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Video element placement (GetBoolValue with a default of false for the flag, and wcstoull for the mapping ID) and §Framing (GetBoolValue's conversion of strings and numbers)
 #[rstest]
 #[case::shown_with_a_mapping(r#"[true,"4096"]"#, Some(true), Some(4096))]
 #[case::hidden_with_a_mapping(r#"[false,"7"]"#, Some(false), Some(7))]
@@ -387,6 +387,7 @@ fn visibility_change(message: &str) -> VisibilityChange {
 #[case::nonzero_number(r#"[0.5,"7"]"#, Some(true), Some(7))]
 #[case::zero_number(r#"[0,"7"]"#, Some(false), Some(7))]
 #[case::null_reads_as_the_default(r#"[null,"7"]"#, None, Some(7))]
+#[case::missing_flag_reads_as_the_default("[]", None, None)]
 fn visibility_change_carries_the_render_hint_of_the_geometry_mapping(
     #[case] args: &str,
     #[case] visible: Option<bool>,
