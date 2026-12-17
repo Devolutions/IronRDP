@@ -3278,7 +3278,7 @@ fn demand_active_uses_rdp_source_descriptor() {
     let ShareControlPdu::ServerDemandActive(demand_active) = decode_share_control(indication).unwrap().pdu else {
         panic!("expected a Server Demand Active PDU");
     };
-    assert_eq!(demand_active.pdu.source_descriptor, "RDP");
+    assert_eq!(demand_active.pdu.source_descriptor, b"RDP\0");
 }
 
 // oracle: regression Devolutions/IronRDP#1325 (stepping an acceptor after a failed step panicked instead of returning

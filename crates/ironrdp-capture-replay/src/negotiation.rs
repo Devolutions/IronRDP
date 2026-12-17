@@ -195,7 +195,7 @@ mod tests {
             share_id: 0x1122_3344,
             share_control_pdu: ShareControlPdu::ServerDemandActive(ServerDemandActive {
                 pdu: DemandActive {
-                    source_descriptor: "test".to_owned(),
+                    source_descriptor: b"test\0".to_vec(),
                     capability_sets: vec![CapabilitySet::Bitmap(Bitmap {
                         pref_bits_per_pix: 32,
                         desktop_width: 1_920,

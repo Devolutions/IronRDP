@@ -1,4 +1,5 @@
 use ironrdp_core::{Encode as _, decode, encode_vec};
+use ironrdp_pdu::rdp::capability_sets::DemandActive;
 use ironrdp_pdu::rdp::client_info::ClientInfo;
 use ironrdp_pdu::rdp::headers::ShareDataPdu;
 use ironrdp_testsuite_core::capsets::*;
@@ -891,4 +892,15 @@ fn raw_buffer_status_info_pdu_encodes_to_the_wire_layout() {
         0x03, 0x04, 0x00, 0x00, // statusCode: TS_STATUS_BRINGING_SESSION_ONLINE
     ];
     assert_eq!(encode_vec(&header).unwrap(), expected);
+}
+
+// oracle: spec MS-RDPBCGR §2.2.1.13.1.1 and §2.2.1.13.2.1 delimit sourceDescriptor by byte count
+#[rstest::rstest]
+#[case::empty(b"\0\0\x04\0\0\0\0\0")]
+#[case::unterminated(b"\x03\0\x04\0RDP\0\0\0\0")]
+#[case::non_utf8(b"\x02\0\x04\0\xff\0\0\0\0\0")]
+#[case::trailing_zeroes(b"\x03\0\x04\0A\0\0\0\0\0\0")]
+fn source_descriptor_round_trips_as_bytes(#[case] wire: &[u8]) {
+    let pdu = decode::<DemandActive>(wire).unwrap();
+    assert_eq!(encode_vec(&pdu).unwrap(), wire);
 }

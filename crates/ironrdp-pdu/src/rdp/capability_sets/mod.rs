@@ -5,8 +5,6 @@ use ironrdp_core::{
 use num_derive::FromPrimitive;
 use num_traits::FromPrimitive as _;
 
-use crate::utils;
-
 mod bitmap;
 mod bitmap_cache;
 mod bitmap_codecs;
@@ -61,8 +59,6 @@ const SESSION_ID_FIELD_SIZE: usize = 4;
 const CAPABILITY_SET_TYPE_FIELD_SIZE: usize = 2;
 const CAPABILITY_SET_LENGTH_FIELD_SIZE: usize = 2;
 const ORIGINATOR_ID_FIELD_SIZE: usize = 2;
-
-const NULL_TERMINATOR: &str = "\0";
 
 /// [2.2.1.13.1] Server Demand Active PDU
 ///
@@ -166,7 +162,8 @@ impl<'de> Decode<'de> for ClientConfirmActive {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct DemandActive {
-    pub source_descriptor: String,
+    /// Exact bytes of the source descriptor, including any trailing zeroes supplied by the sender.
+    pub source_descriptor: Vec<u8>,
     pub capability_sets: Vec<CapabilitySet>,
 }
 
@@ -186,10 +183,10 @@ impl Encode for DemandActive {
 
         dst.write_u16(cast_length!(
             "sourceDescLen",
-            self.source_descriptor.len() + NULL_TERMINATOR.len(), in: dst)?);
+            self.source_descriptor.len(), in: dst)?);
         dst.write_u16(cast_length!("combinedLen", combined_length, in: dst)?);
-        dst.write_slice(self.source_descriptor.as_ref());
-        dst.write_slice(NULL_TERMINATOR.as_bytes());
+        dst.write_slice(&self.source_descriptor);
+
         dst.write_u16(cast_length!("len", self.capability_sets.len(), in: dst)?);
         write_padding!(dst, 2);
 
@@ -207,7 +204,6 @@ impl Encode for DemandActive {
     fn size(&self) -> usize {
         Self::FIXED_PART_SIZE
             + self.source_descriptor.len()
-            + 1
             + NUMBER_CAPABILITIES_FIELD_SIZE
             + PADDING_SIZE
             + self.capability_sets.iter().map(Encode::size).sum::<usize>()
@@ -223,11 +219,7 @@ impl<'de> Decode<'de> for DemandActive {
         let _combined_capabilities_length = usize::from(src.read_u16());
 
         ensure_size!(in: src, size: source_descriptor_length);
-        let source_descriptor = utils::decode_string(
-            src.read_slice(source_descriptor_length),
-            utils::CharacterSet::Ansi,
-            false,
-        )?;
+        let source_descriptor = src.read_slice(source_descriptor_length).to_vec();
 
         ensure_size!(in: src, size: 2 + 2);
         let capability_sets_count = usize::from(src.read_u16());
