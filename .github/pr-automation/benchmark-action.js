@@ -15,6 +15,14 @@ const automation = ".github/pr-automation/";
 const aggregateFile = "validated-specialist-findings.json";
 const validationFile = "pr-evidence/validation-context.json";
 
+function actionRuntimeFiles() {
+  const action = ".github/actions/openai-agent";
+  const src = action + "/src";
+  return [action + "/package.json", action + "/package-lock.json",
+    ...fs.readdirSync(path.join(source, src)).filter((file) => file.endsWith(".js"))
+      .map((file) => src + "/" + file)].sort();
+}
+
 function trustedFiles() {
   const files = new Set();
   for (const file of fs.readdirSync(__dirname)) {
@@ -148,4 +156,4 @@ async function evaluate({ item, workspace, protocolSha, deterministic, run }) {
     final: final.value, candidateDispositions: general.value.candidate_dispositions };
 }
 
-module.exports = { evaluate, invoke, prepareTrusted, recordRouteBlock, source, trustedFiles };
+module.exports = { actionRuntimeFiles, evaluate, invoke, prepareTrusted, recordRouteBlock, source, trustedFiles };

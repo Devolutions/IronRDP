@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { randomBytes } = require("node:crypto");
 const { attempts, digest, read, save, stage } = require("./benchmark-ledger");
-const { evaluate, invoke, recordRouteBlock, source, trustedFiles } = require("./benchmark-action");
+const { actionRuntimeFiles, evaluate, invoke, recordRouteBlock, source, trustedFiles } = require("./benchmark-action");
 const { protocolSources, treeHash } = require("./benchmark-evidence");
 const { planProbes, preflight } = require("./benchmark-preflight");
 const { loadCorpus, loadInventory, QUOTAS, sha256, git } = require("./benchmark-corpus");
@@ -12,11 +12,7 @@ const { loadCorpus, loadInventory, QUOTAS, sha256, git } = require("./benchmark-
 function identity() {
   const plan = planProbes();
   const corpus = loadCorpus();
-  const action = ".github/actions/openai-agent/";
-  const runtime = [...new Set([...trustedFiles(),
-    action + "package.json", action + "package-lock.json",
-    ...fs.readdirSync(path.join(source, action, "src")).filter((name) => name.endsWith(".js"))
-      .map((name) => action + "src/" + name),
+  const runtime = [...new Set([...trustedFiles(), ...actionRuntimeFiles(),
     ...fs.readdirSync(__dirname).filter((file) =>
       /^(?:benchmark-.*|deterministic-analysis|review-pipeline|resolve-state)\.js$/.test(file) &&
       !file.endsWith(".test.js") && !file.startsWith("benchmark-corpus-")).map((name) => ".github/pr-automation/" + name),

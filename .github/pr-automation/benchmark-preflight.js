@@ -3,14 +3,13 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { attempts, digest, read, save, stage } = require("./benchmark-ledger");
-const { recordRouteBlock } = require("./benchmark-action");
+const { actionRuntimeFiles, recordRouteBlock, source } = require("./benchmark-action");
 const { loadProfiles, loadPublicCatalog, profilePairs, qualifiedProvider } = require("./benchmark-profiles");
 const { probe } = require("./benchmark-probe");
 
 function fingerprint() {
-  const src = path.join(__dirname, "../actions/openai-agent/src");
-  const files = [...fs.readdirSync(src).filter((file) => file.endsWith(".js")).map((file) => path.join(src, file)),
-    path.join(src, "../package-lock.json"), __filename, require.resolve("./benchmark-probe"),
+  const files = [...actionRuntimeFiles().map((file) => path.join(source, file)),
+    __filename, require.resolve("./benchmark-probe"),
     require.resolve("./benchmark-action"), require.resolve("./benchmark-ledger"), require.resolve("./benchmark-profiles")];
   return digest(files.map((file) => [path.basename(file), fs.readFileSync(file, "utf8")]));
 }
