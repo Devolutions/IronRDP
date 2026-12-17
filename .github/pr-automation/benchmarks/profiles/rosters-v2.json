@@ -145,7 +145,7 @@
     {
       "id": "R2",
       "name": "broad-deepseek",
-      "hypothesis": "Tests one DeepSeek 1214 roster across all roles, at max effort for protocol, skeptical discovery and verification.",
+      "hypothesis": "Tests one DeepSeek V4.1 Flash roster across all roles, at max effort for protocol, skeptical discovery and verification.",
       "roles": {
         "classifier": {
           "model": "deepseek/deepseek-v4.1-flash",

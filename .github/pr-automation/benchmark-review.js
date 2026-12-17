@@ -5,7 +5,7 @@ const path = require("node:path");
 const { randomBytes } = require("node:crypto");
 const { attempts, digest, read, save, stage } = require("./benchmark-ledger");
 const { evaluate, invoke, source, trustedFiles } = require("./benchmark-action");
-const { prepareCase, protocolSources, treeHash } = require("./benchmark-evidence");
+const { protocolSources, treeHash } = require("./benchmark-evidence");
 const { planProbes, preflight } = require("./benchmark-preflight");
 const { loadCorpus, QUOTAS, sha256, git } = require("./benchmark-corpus");
 
@@ -15,7 +15,7 @@ function identity() {
   const runtime = [...new Set([...trustedFiles(),
     ...fs.readdirSync(__dirname).filter((file) =>
       /^(?:benchmark-.*|deterministic-analysis|review-pipeline|resolve-state)\.js$/.test(file) &&
-      !file.endsWith(".test.js")).map((name) => ".github/pr-automation/" + name),
+      !file.endsWith(".test.js") && !file.startsWith("benchmark-corpus-")).map((name) => ".github/pr-automation/" + name),
     ".github/pr-automation/fetch-pr-evidence.sh", ".github/pr-automation/prepare-review-sources.sh",
     ".github/pr-automation/evidence-diff-attributes",
   ])].sort();
@@ -31,7 +31,7 @@ function schedule(manifest, item) {
   return [...manifest.fixed.profiles].sort((a, b) => order(a).localeCompare(order(b), "en"));
 }
 
-function freeze(directory, references) {
+async function freeze(directory, references) {
   const file = path.join(directory, "experiment.json");
   if (fs.existsSync(file)) throw Error("An experiment is already frozen here");
   const fixed = identity();
@@ -40,21 +40,35 @@ function freeze(directory, references) {
   const manifest = { fixed, protocolSha, protocolHash: treeHash(references),
     runtimeCommit: git(source, ["rev-parse", "HEAD"]).toString().trim(),
     seed: randomBytes(32).toString("hex"), created: new Date().toISOString(), cases: {} };
-  for (const item of loadCorpus().cases) {
-    const workspace = path.join(directory, item.id);
-    const cache = path.join(directory, item.id + ".prepared.json");
-    const key = digest([item, manifest.protocolHash, fixed.inputs, fixed.corpus]);
-    if (fs.existsSync(cache)) {
-      const prior = read(cache);
-      if (prior.key !== key || digest(prior.result) !== prior.hash) throw Error("Incompatible prepared case");
-      manifest.cases[item.id] = prior.result;
-    } else {
-      const result = prepareCase(item, workspace, references);
-      save(cache, { key, result, hash: digest(result) });
-      manifest.cases[item.id] = result;
+  const queue = [...loadCorpus().cases];
+  const { Worker } = require("node:worker_threads");
+  async function prepare() {
+    while (queue.length) {
+      const item = queue.shift();
+      const workspace = path.join(directory, item.id);
+      const cache = path.join(directory, item.id + ".prepared.json");
+      const key = digest([item, manifest.protocolHash, fixed.inputs, fixed.corpus]);
+      if (fs.existsSync(cache)) {
+        const prior = read(cache);
+        if (prior.key !== key || digest(prior.result) !== prior.hash) throw Error("Incompatible prepared case");
+        manifest.cases[item.id] = prior.result;
+      } else {
+        const result = await new Promise((resolve, reject) => {
+          const worker = new Worker(require.resolve("./benchmark-evidence"), {
+            workerData: { item, workspace, references },
+          });
+          worker.once("message", resolve);
+          worker.once("error", reject);
+          worker.once("exit", () => reject(Error("Case preparation stopped before returning evidence")));
+        });
+        save(cache, { key, result, hash: digest(result) });
+        manifest.cases[item.id] = result;
+      }
+      console.log("verified", item.id, item.size.label);
     }
-    console.log("verified", item.id, item.size.label);
   }
+  await Promise.all(Array.from({ length: 4 }, prepare));
+  manifest.cases = Object.fromEntries(Object.entries(manifest.cases).sort(([a], [b]) => a.localeCompare(b, "en")));
   save(file, manifest);
   save(path.join(directory, "experiment.sha256"), digest(manifest));
 }
@@ -86,7 +100,12 @@ function admitted(directory, fixed) {
   const receipt = read(path.join(directory, "admission.json"));
   const rows = attempts(directory).filter((row) => row.phase === "preflight" && row.ok);
   const probes = planProbes();
-  if (receipt.plan !== digest(probes) || receipt.plan !== fixed.plan ||
+  const recorded = read(path.join(directory, "preflight.json"));
+  // Roster descriptions can be edited without changing a model request.
+  const effective = (plan) => digest({ ...plan, manifest: { ...plan.manifest,
+    profiles: plan.manifest.profiles.map(({ id, roles }) => ({ id, roles })) } });
+  if (receipt.plan !== digest(recorded) || effective(recorded) !== effective(probes) ||
+      digest(probes) !== fixed.plan ||
       probes.pairs.length !== rows.length || !probes.pairs.every((pair) =>
         rows.some((row) => row.model === pair.model && row.reasoning_effort === pair.reasoning_effort &&
           receipt.results.some(({ id, resultHash }) => id === row.id && resultHash === row.resultHash)))) {

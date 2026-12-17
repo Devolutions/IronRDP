@@ -20,7 +20,10 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 export GIT_CONFIG_NOSYSTEM=1
 export GIT_CONFIG_GLOBAL=/dev/null
 
+index_format=()
 if [ "$#" -eq 3 ]; then
+  # Local cache contents must not determine how many object ID digits appear in evidence.
+  index_format=(--full-index)
   # A historical replay already has the verified objects in a fresh repository.
   git -C pr-head config --local core.hooksPath /dev/null
   git -C pr-head update-ref refs/remotes/origin/pull-request-head "$head_sha"
@@ -53,7 +56,7 @@ rm -rf pr-head/.github/copilot-instructions.md pr-head/.github/instructions
 mkdir -p pr-evidence
 git -C pr-head diff --no-color --find-renames --name-status \
   origin/pull-request-base...origin/pull-request-head > pr-evidence/changed-files.txt
-git -C pr-head diff --no-color --find-renames --unified=3 \
+git -C pr-head diff --no-color --find-renames --unified=3 "${index_format[@]}" \
   origin/pull-request-base...origin/pull-request-head > pr-evidence/pull-request.diff
 
 # Partial diffs cannot support complete classification or review.

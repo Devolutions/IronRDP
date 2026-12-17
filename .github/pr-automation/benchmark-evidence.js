@@ -110,3 +110,9 @@ function prepareCase(item, workspace, references) {
 }
 
 module.exports = { treeHash, prepareCase, protocolSources };
+
+if (require.main === module) {
+  const { parentPort, workerData } = require("node:worker_threads");
+  const { item, workspace, references } = workerData;
+  parentPort.postMessage(prepareCase(item, workspace, references));
+}
