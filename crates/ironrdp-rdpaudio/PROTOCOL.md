@@ -18,7 +18,9 @@ Windows App registers the channels only when the `RedirectMultipleAudioDevices` 
 - `RDPAUDIO_INPUT_DATA` when microphone redirection is on (`audiocapturemode:i:1`).
 
 The setting does not remove the legacy channels: Windows App creates its `AUDIO_PLAYBACK_DVC` and `AUDIO_PLAYBACK_LOSSY_DVC` listeners whatever its value.
-With the setting on, it also sets bit `0x04000000` in the `flags` of the Client Info PDU, a bit [MS-RDPBCGR] 2.2.1.11.1.1 does not define, which tells the server the client handles these channels.
+With the setting on, it also sets bit `0x04000000` in the `flags` of the Client Info PDU, a bit [MS-RDPBCGR] 2.2.1.11.1.1 does not define.
+The Client Info builder of `rdclientax.dll` (`0x1803AC100`) sets it (`bts r12d, 1Ah` at `0x1803AC9E0`) when the core property `RedirectMultipleAudioDevices` is true, between the code that sets `INFO_AUDIOCAPTURE` (bit 21, `0x1803AC944`) and the code that sets `INFO_VIDEO_DISABLE` (bit 22, `0x1803ACA75`).
+The binary has no name for the bit, and no server binary was read, so that the bit tells the server the client handles these channels is inferred from the setting that sets it.
 Which channels carry a stream is the server's choice.
 
 It enumerates the endpoints once, when the session starts, with `IMMDeviceEnumerator::EnumAudioEndpoints` for active endpoints, and does not report endpoints that appear or disappear later.
