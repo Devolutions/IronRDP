@@ -742,7 +742,7 @@ fn invalid_printer_name_cannot_delete_the_replacement_character_queue() {
     let store = Arc::new(InMemoryRdpdrPrinterCacheStore::new());
     let queue = "\u{fffd}";
     let mut rdpdr = Rdpdr::new(Box::new(NoopRdpdrBackend), "IronRDP".to_owned())
-        .with_printer_cache_store(store.clone())
+        .with_printer_cache_store(Arc::<InMemoryRdpdrPrinterCacheStore>::clone(&store))
         .with_redirected_printer(RdpdrPrinter::new(42, queue.to_owned(), "Local Driver".to_owned()));
     let _ = announce_after_logon(&mut rdpdr);
     rdpdr.process(&device_reply(42, NtStatus::SUCCESS)).unwrap();
