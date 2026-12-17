@@ -4,6 +4,7 @@ use ironrdp_core::{
 };
 use ironrdp_str::unframed::UnframedString;
 
+const TERMINATOR_SIZE: usize = 2;
 const DOMAIN_NAME_SIZE_FIELD_SIZE: usize = 4;
 const DOMAIN_NAME_SIZE_V1: usize = 52;
 const USER_NAME_SIZE_FIELD_SIZE: usize = 4;
@@ -171,9 +172,14 @@ impl<'de> Decode<'de> for LogonInfoVersion2 {
 
         read_padding!(src, LOGON_INFO_V2_PADDING_SIZE);
 
-        let domain_name = UnframedString::decode_from_byte_len(src, domain_name_size)?;
-
-        let user_name = UnframedString::decode_from_byte_len(src, user_name_size)?;
+        // Count the full field when advancing, even if a peer sends a partial final WCHAR.
+        // Otherwise an odd cbDomain would shift the first byte of the username.
+        let mut read_name = |len: usize| {
+            ensure_size!(in: src, size: len);
+            UnframedString::decode(&mut ReadCursor::new(src.read_slice(len)), len / 2)
+        };
+        let domain_name = read_name(domain_name_size)?;
+        let user_name = read_name(user_name_size)?;
 
         Ok(Self {
             logon_info: LogonInfo {
@@ -196,6 +202,9 @@ pub struct LogonInfo {
 impl LogonInfo {
     /// Returns `cbDomain` and `cbUserName`, which count UTF-16 bytes and the null terminator.
     fn encoded_name_sizes(&self) -> (usize, usize) {
-        (self.domain_name.wire_size() + 2, self.user_name.wire_size() + 2)
+        (
+            self.domain_name.wire_size() + TERMINATOR_SIZE,
+            self.user_name.wire_size() + TERMINATOR_SIZE,
+        )
     }
 }

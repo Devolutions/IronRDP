@@ -6841,8 +6841,8 @@ fn logon_notification(info: &SaveSessionInfoPdu) -> Option<(InfoType, Option<(St
     let logon = match &info.info_data {
         InfoData::LogonInfoV1(LogonInfoVersion1 { logon_info })
         | InfoData::LogonInfoV2(LogonInfoVersion2 { logon_info }) => Some((
-            logon_info.user_name.to_native().unwrap().into_owned(),
-            logon_info.domain_name.to_native().unwrap().into_owned(),
+            logon_info.user_name.to_native().ok()?.into_owned(),
+            logon_info.domain_name.to_native().ok()?.into_owned(),
         )),
         InfoData::PlainNotify => None,
         InfoData::LogonExtended(_) => return None,
