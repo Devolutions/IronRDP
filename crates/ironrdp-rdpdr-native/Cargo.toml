@@ -27,6 +27,7 @@ tracing = { version = "0.1", features = ["log"] }
 rstest.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+ironrdp-str = { path = "../ironrdp-str", version = "0.2.1" }
 ironrdp-core = { path = "../ironrdp-core", version = "0.3" }
 ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11.1" } # public
 ironrdp-rdpdr = { path = "../ironrdp-rdpdr", version = "0.9.1" } # public

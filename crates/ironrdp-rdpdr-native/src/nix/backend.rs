@@ -807,7 +807,7 @@ pub(crate) fn query_volume_information(
                                             | FileSystemAttributes::FILE_CASE_PRESERVED_NAMES
                                             | FileSystemAttributes::FILE_UNICODE_ON_DISK,
                                         max_component_name_len: 260,
-                                        file_system_name: "FAT32".to_owned(),
+                                        file_system_name: "FAT32".into(),
                                     },
                                 )),
                             },
@@ -828,7 +828,7 @@ pub(crate) fn query_volume_information(
                                             u32::from_le_bytes([b0, b1, b2, b3])
                                         },
                                         supports_objects: Boolean::False,
-                                        volume_label: "IRON_RDP".to_owned(),
+                                        volume_label: "IRON_RDP".into(),
                                     },
                                 )),
                             },

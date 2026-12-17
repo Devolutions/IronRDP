@@ -9,6 +9,7 @@ use ironrdp_rdpdr::pdu::efs::{
     FileFsSizeInformation, FileFsVolumeInformation, FileSystemAttributes, FileSystemInformationClass,
     FileSystemInformationClassLevel, NtStatus, ServerDriveQueryVolumeInformationRequest,
 };
+use ironrdp_str::unframed::UnframedString;
 use ironrdp_svc::SvcMessage;
 use tracing::debug;
 use windows::Wdk::Storage::FileSystem::{
@@ -127,8 +128,16 @@ fn volume_information(buffer: &[u8]) -> Result<FileFsVolumeInformation, NtStatus
     let label_length = read_u32(buffer, 12)?;
     let supports_objects = read_u8(buffer, 16)?;
 
-    let volume_label = read_utf16(buffer, label_offset, label_length)?;
-    let volume_label = volume_label.strip_suffix('\0').unwrap_or(&volume_label);
+    let mut volume_label = read_utf16(buffer, label_offset, label_length)?.into_wire_units();
+    if volume_label.last() == Some(&0) {
+        volume_label.pop();
+    }
+    // Count surrogate pairs once and retain unmatched units verbatim.
+    let end = char::decode_utf16(volume_label.iter().copied())
+        .take(32)
+        .map(|ch| ch.map_or(1, char::len_utf16))
+        .sum();
+    volume_label.truncate(end);
 
     Ok(FileFsVolumeInformation {
         volume_creation_time: creation_time,
@@ -136,7 +145,7 @@ fn volume_information(buffer: &[u8]) -> Result<FileFsVolumeInformation, NtStatus
         supports_objects: Boolean::from(supports_objects),
         // MS-FSCC limits the redirected volume label to 32 characters even
         // when the local file system reports a longer name.
-        volume_label: volume_label.chars().take(32).collect(),
+        volume_label: UnframedString::from_wire_units(volume_label),
     })
 }
 
@@ -190,19 +199,11 @@ fn read_array<const N: usize>(buffer: &[u8], offset: usize) -> Result<[u8; N], N
         .map_err(|_| NtStatus::UNSUCCESSFUL)
 }
 
-fn read_utf16(buffer: &[u8], offset: usize, byte_length: u32) -> Result<String, NtStatus> {
+fn read_utf16(buffer: &[u8], offset: usize, byte_length: u32) -> Result<UnframedString, NtStatus> {
     let byte_length = usize::try_from(byte_length).map_err(|_| NtStatus::UNSUCCESSFUL)?;
-    if byte_length % size_of::<u16>() != 0 {
-        return Err(NtStatus::UNSUCCESSFUL);
-    }
-
     let end = offset.checked_add(byte_length).ok_or(NtStatus::UNSUCCESSFUL)?;
     let bytes = buffer.get(offset..end).ok_or(NtStatus::UNSUCCESSFUL)?;
-    let utf16 = bytes
-        .chunks_exact(size_of::<u16>())
-        .map(|code_unit| u16::from_le_bytes([code_unit[0], code_unit[1]]))
-        .collect::<Vec<_>>();
-    Ok(String::from_utf16_lossy(&utf16))
+    UnframedString::from_utf16le_bytes(bytes).ok_or(NtStatus::UNSUCCESSFUL)
 }
 
 #[cfg(test)]
@@ -243,7 +244,7 @@ mod tests {
 
         let information = volume_information(&buffer).expect("valid native volume information");
 
-        assert_eq!(information.volume_label, "a".repeat(32));
+        assert_eq!(information.volume_label.to_native().unwrap(), "a".repeat(32));
     }
 
     #[test]
@@ -255,6 +256,6 @@ mod tests {
 
         let information = volume_information(&buffer).expect("valid terminated native volume information");
 
-        assert_eq!(information.volume_label, "C");
+        assert_eq!(information.volume_label.to_native().unwrap(), "C");
     }
 }
