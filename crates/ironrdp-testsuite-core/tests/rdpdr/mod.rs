@@ -3394,7 +3394,12 @@ fn request_on_the_wire(message: &RdpdrServerMessage, completion_id: u32) -> Serv
             desired_access: desired_access.clone(),
             allocation_size: 0,
             file_attributes: FileAttributes::empty(),
-            shared_access: SharedAccess::all(),
+            // oracle: spec MS-SMB2 §2.2.13 - ShareAccess defines only FILE_SHARE_READ, FILE_SHARE_WRITE and
+            // FILE_SHARE_DELETE; NtCreateFile fails with STATUS_INVALID_PARAMETER when another bit is set.
+            // mutant: sending every bit, as SharedAccess::all() does, makes Windows clients refuse every open.
+            shared_access: SharedAccess::FILE_SHARE_READ
+                | SharedAccess::FILE_SHARE_WRITE
+                | SharedAccess::FILE_SHARE_DELETE,
             create_disposition: *create_disposition,
             create_options: create_options.clone(),
             path: path.clone(),
