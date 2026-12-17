@@ -18,6 +18,9 @@ static AGENT: LazyLock<PathBuf> = LazyLock::new(|| {
     }
 
     assert!(std::env::var_os("CI").is_none(), "CI must set IRONRDP_AGENT_EXE");
+    // A focused local run builds only the Agent with its default features and profile.
+    // To match CI's workspace build, use `cargo xtask check tests --group workspace` or set
+    // IRONRDP_AGENT_EXE to the absolute path of that build's binary.
     escargot::CargoBuild::new()
         .manifest_path(concat!(env!("CARGO_MANIFEST_DIR"), "/../ironrdp-agent/Cargo.toml"))
         .bin("ironrdp-agent")
@@ -180,8 +183,9 @@ fn with_background_daemon(test: impl FnOnce(&Agent) + core::panic::UnwindSafe) {
     let result = std::panic::catch_unwind(|| test(&agent));
     // Stop over IPC directly so a broken CLI cannot strand the detached child or overwrite diagnostics.
     let endpoint = transport::endpoint_from_string(agent.endpoint.clone());
-    // UNTESTED: A detached daemon must honor IPC shutdown because the launcher retains no process handle.
-    // When changing shutdown, check that a failed assertion leaves no daemon running at the test endpoint.
+    // UNTESTED: The detached daemon must exit after closing its listener. Without a process handle,
+    // the suite cannot reap a stranded daemon. When changing shutdown, force an assertion failure
+    // and check the process list for a daemon using the test's private endpoint.
     let cleanup = runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(10), async {
             // Several scenarios deliberately leave no daemon to stop.
@@ -208,6 +212,7 @@ fn with_background_daemon(test: impl FnOnce(&Agent) + core::panic::UnwindSafe) {
         }
         std::panic::resume_unwind(error);
     }
+    // oracle: mutant a detached daemon keeps its listener open after DaemonStop
     assert!(cleanup.is_ok(), "detached daemon did not shut down at {endpoint}");
 }
 

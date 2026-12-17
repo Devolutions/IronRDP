@@ -400,67 +400,6 @@ pub fn tests_run_base(sh: &Shell) -> anyhow::Result<()> {
     tests_run_activex(sh)
 }
 
-mod agent_executable {
-    use anyhow::Context as _;
-
-    // Read Cargo's actual executable path, including any configured target directory or target triple.
-    pub(super) fn from_cargo_messages(messages: &str) -> anyhow::Result<String> {
-        use tinyjson::JsonValue;
-
-        let mut agent = None;
-        // External tools, including procedural macros, can also write to Cargo's stdout.
-        for line in messages.lines().filter(|line| line.starts_with('{')) {
-            let Ok(JsonValue::Object(message)) = line.parse::<JsonValue>() else {
-                continue;
-            };
-            if !matches!(message.get("reason"), Some(JsonValue::String(reason)) if reason == "compiler-artifact") {
-                continue;
-            }
-            let (Some(JsonValue::Object(target)), Some(JsonValue::Object(profile))) =
-                (message.get("target"), message.get("profile"))
-            else {
-                continue;
-            };
-            let Some(JsonValue::Array(kinds)) = target.get("kind") else {
-                continue;
-            };
-            if matches!(target.get("name"), Some(JsonValue::String(name)) if name == "ironrdp-agent")
-                && matches!(kinds.as_slice(), [JsonValue::String(kind)] if kind == "bin")
-                && matches!(profile.get("test"), Some(JsonValue::Boolean(false)))
-            {
-                let path = message
-                    .get("executable")
-                    .and_then(JsonValue::get::<String>)
-                    .context("missing ironrdp-agent executable path")?;
-                anyhow::ensure!(
-                    agent.is_none(),
-                    "multiple ironrdp-agent executables in workspace test build"
-                );
-                agent = Some(path.clone());
-            }
-        }
-        agent.context("workspace test build did not produce ironrdp-agent")
-    }
-
-    #[test]
-    fn finds_the_prebuilt_agent_in_the_configured_target_directory() -> anyhow::Result<()> {
-        // oracle: spec The Cargo Book, External tools §Artifact messages.
-        let messages = r#"a message from a procedural macro
-{"unrelated":true}
-{"reason":"compiler-artifact"}
-{"reason":"compiler-artifact","target":{"name":"ironrdp-agent","kind":["bin"]},"profile":{"test":true},"executable":"deps/test"}
-{"reason":"compiler-artifact","target":{"name":"another-tool","kind":["bin"]},"profile":{"test":false},"executable":"another-tool"}
-{"reason":"build-finished","success":true}"#;
-        assert!(from_cargo_messages(messages).is_err());
-        let agent = r#"{"reason":"compiler-artifact","target":{"name":"ironrdp-agent","kind":["bin"]},"profile":{"test":false},"fresh":true,"executable":"custom path/ironrdp-agent"}"#;
-        assert_eq!(
-            from_cargo_messages(&format!("{agent}\n{messages}"))?,
-            "custom path/ironrdp-agent"
-        );
-        Ok(())
-    }
-}
-
 pub fn tests_run_workspace(sh: &Shell) -> anyhow::Result<()> {
     let _s = Section::new("TESTS-RUN-WORKSPACE");
     // Discover the binary in the same feature graph that will run the tests.
@@ -468,7 +407,10 @@ pub fn tests_run_workspace(sh: &Shell) -> anyhow::Result<()> {
         .args(["--no-run", "--message-format=json-render-diagnostics"])
         .read()?;
     workspace_tests(sh)
-        .env("IRONRDP_AGENT_EXE", agent_executable::from_cargo_messages(&messages)?)
+        .env(
+            "IRONRDP_AGENT_EXE",
+            crate::agent_executable::from_cargo_messages(&messages)?,
+        )
         .run()?;
     println!("All good!");
     Ok(())
