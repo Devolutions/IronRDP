@@ -247,6 +247,7 @@ export function submitFileContents(params: { stream_id: number; is_error: boolea
     return new Extension('submit_file_contents', params as unknown);
 }
 
+/** Throws before advertising the batch if a path is rooted or a name cannot fit the clipboard field. */
 export function initiateFileCopy(files: FileInfo[]): Extension {
     validateFileOffer(files);
     return new Extension('initiate_file_copy', files as unknown);

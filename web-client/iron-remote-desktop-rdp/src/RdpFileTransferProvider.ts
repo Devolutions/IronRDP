@@ -705,6 +705,7 @@ export class RdpFileTransferProvider {
      *
      * @param files - Array of File objects to upload
      * @returns Handle with synchronous transferIds and async completion
+     * @throws If a path is rooted or a name cannot fit the clipboard field, the entire batch is rejected.
      *
      * @example
      * ```typescript

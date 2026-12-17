@@ -86,11 +86,18 @@ export interface FileContentsResponse {
 export function validateFileOffer(files: readonly Pick<FileInfo, 'name' | 'path'>[]): void {
     files.forEach(({ name, path = '' }, index) => {
         // The Web API accepts relative paths only, regardless of the negotiated capabilities.
-        const prefix = path.length > 0 ? path : name;
-        const absolute = prefix.startsWith('/') || prefix.startsWith('\\\\') || /^[A-Za-z]:/.test(prefix);
+        const rooted = (part: string): boolean =>
+            part.startsWith('/') || part.startsWith('\\') || /^[A-Za-z]:/.test(part);
         // cFileName reserves one of 260 UTF-16 units for NUL.
         const length = name.length + (path.length > 0 ? path.length + 1 : 0);
-        if (absolute || name.length === 0 || length >= 260 || name.includes('\0') || path.includes('\0')) {
+        if (
+            rooted(name) ||
+            rooted(path) ||
+            name.length === 0 ||
+            length >= 260 ||
+            name.includes('\0') ||
+            path.includes('\0')
+        ) {
             throw new Error('Invalid clipboard file at index ' + index);
         }
     });

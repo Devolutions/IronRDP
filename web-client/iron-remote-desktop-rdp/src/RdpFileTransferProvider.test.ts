@@ -1750,17 +1750,16 @@ describe('download flow edge cases', () => {
     });
 });
 
-it('serves the offered file after a clipboard lock', async () => {
+it('keeps serving the active file after rejecting an invalid replacement', async () => {
     const { provider, session } = setupProvider();
     const { completion } = provider.uploadFiles([new File(['right'], 'good.txt')]);
     expect(session.invokeExtension).toHaveBeenCalledWith({
         ident: 'initiate_file_copy',
         value: [expect.objectContaining({ name: 'good.txt' })],
     });
+    expect(() => provider.uploadFiles([new File(['wrong'], '\\rooted')])).toThrow('Invalid clipboard file at index 0');
     // @ts-expect-error - private callback driven by the WASM layer
-    provider.handleLock(7);
-    // @ts-expect-error - private callback driven by the WASM layer
-    provider.handleFileContentsRequest({ streamId: 1, index: 0, flags: 2, position: 0, size: 5, dataId: 7 });
+    provider.handleFileContentsRequest({ streamId: 1, index: 0, flags: 2, position: 0, size: 5 });
     await completion;
     expect(session.invokeExtension).toHaveBeenCalledWith({
         ident: 'submit_file_contents',
@@ -1778,3 +1777,10 @@ it.each(['bad\0name', '\u{1f600}'.repeat(130), 'C:notes.txt', '/file', '\\\\serv
         expect(session.invokeExtension).not.toHaveBeenCalled();
     },
 );
+
+it('rejects a rooted directory path before advertising files', () => {
+    const { provider, session } = setupProvider();
+    const entry = { file: null, name: 'dir', path: '\\rooted', size: 0, lastModified: 0, isDirectory: true };
+    expect(() => provider.uploadFiles([entry])).toThrow('Invalid clipboard file at index 0');
+    expect(session.invokeExtension).not.toHaveBeenCalled();
+});

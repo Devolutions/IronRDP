@@ -560,7 +560,7 @@ fn clipboard_names_keep_all_unterminated_units() {
     assert_clipboard_names(&[b'A', 0].repeat(260), &"A".repeat(260));
 }
 
-// oracle: mutant reads past the first null
+// oracle: spec MS-RDPECLIP 2.2.2.3 and 2.2.5.2.3.1 require null-terminated fields.
 #[test]
 fn clipboard_names_stop_at_the_first_null() {
     let mut name = [b'A', 0].repeat(260);
@@ -580,4 +580,11 @@ fn assert_clipboard_names(name: &[u8], expected: &str) {
     directory.extend_from_slice(name);
     let dir = ironrdp_core::decode::<ClientTemporaryDirectory<'_>>(&directory).unwrap();
     assert_eq!(dir.temporary_directory_path().unwrap(), expected);
+}
+
+// oracle: mutant. Scanning beyond the aligned terminator would include the lone surrogate.
+#[test]
+fn unicode_clipboard_text_ignores_invalid_units_after_the_terminator() {
+    let response = ironrdp_cliprdr::pdu::FormatDataResponse::new_data(vec![65, 0, 0, 0, 0, 0xd8]);
+    assert_eq!(response.to_unicode_string().unwrap(), "A");
 }
