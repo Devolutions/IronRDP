@@ -93,11 +93,6 @@ pub(crate) fn apply_server_redirection(
     config: &mut Config,
     redirection: &ServerRedirectionPdu,
 ) -> ConnectorResult<String> {
-    fn native(value: &CbU32StringNullIncluded) -> ConnectorResult<String> {
-        ironrdp_pdu::rdp::server_redirection::redirection_text(value)
-            .map_err(|_| reason_err!("Redirect", "invalid UTF-16 in redirection"))
-    }
-
     #[cfg(windows)]
     if matches!(config.transport, Transport::NamedPipe { .. }) {
         return Err(reason_err!(
@@ -176,25 +171,16 @@ pub(crate) fn apply_server_redirection(
         .map(routing_token)
         .transpose()?;
 
-    let username = redirection.username.as_ref().map(native).transpose()?;
-    let domain = redirection.domain.as_ref().map(native).transpose()?;
     let names = redirection
         .target_fqdn
         .iter()
         .chain(&redirection.target_netbios_name)
-        .map(native)
-        .collect::<ConnectorResult<Vec<_>>>()?;
-    let names = names.iter().map(String::as_str).filter(|name| !name.is_empty());
+        .map(|name| (name, true));
     let addresses = redirection
         .target_net_address
         .iter()
         .chain(redirection.target_net_addresses.iter().flatten())
-        .map(native)
-        .collect::<ConnectorResult<Vec<_>>>()?;
-    let addresses = addresses
-        .iter()
-        .map(String::as_str)
-        .filter(|address| !address.is_empty());
+        .map(|address| (address, false));
 
     // The transport resolves the name itself behind a gateway or an RDCleanPath proxy, whose access policies are
     // usually written against server names, so names come first there as they do in FreeRDP. A direct connection
@@ -204,15 +190,26 @@ pub(crate) fn apply_server_redirection(
     // and through a gateway.
     let is_direct = matches!(config.transport, Transport::Direct);
     let names_first = config.use_redirection_server_name || !is_direct;
-    let ordered: Vec<&str> = if names_first {
-        names.clone().chain(addresses.clone()).collect()
+    let ordered: Vec<_> = if names_first {
+        names.chain(addresses).collect()
     } else {
-        addresses.clone().chain(names.clone()).collect()
+        addresses.chain(names).collect()
     };
     let mut connect_hosts: Vec<String> = Vec::new();
-    for host in ordered {
-        if !connect_hosts.iter().any(|known| known.eq_ignore_ascii_case(host)) {
-            connect_hosts.push(host.to_owned());
+    let mut server_name = None;
+    for (field, is_name) in ordered {
+        let host = native(field)?;
+        if host.is_empty() {
+            continue;
+        }
+        if is_name && server_name.is_none() && is_direct {
+            server_name = Some(host.clone());
+        }
+        if !connect_hosts.iter().any(|known| known.eq_ignore_ascii_case(&host)) {
+            connect_hosts.push(host);
+        }
+        if !is_direct {
+            break;
         }
     }
 
@@ -222,7 +219,7 @@ pub(crate) fn apply_server_redirection(
         // load-balancing information ([MS-RDPBCGR] 1.3.8).
         None => config.destination.clone(),
         // TLS and CredSSP authenticate the target by name when there is one, even when connecting to an address.
-        Some(first) if is_direct => Destination::from_parts(names.clone().next().unwrap_or(first.as_str()), port),
+        Some(first) if is_direct => Destination::from_parts(server_name.as_deref().unwrap_or(first.as_str()), port),
         Some(first) => Destination::from_parts(first.clone(), port),
     };
     if is_direct {
@@ -260,9 +257,10 @@ pub(crate) fn apply_server_redirection(
         ));
     }
 
-    if let Some(username) = username {
+    let domain = redirection.domain.as_ref().map(native).transpose()?;
+    if let Some(username) = &redirection.username {
         match &mut config.connector.credentials {
-            Credentials::UsernamePassword { username: current, .. } => *current = username,
+            Credentials::UsernamePassword { username: current, .. } => *current = native(username)?,
             Credentials::SmartCard { .. } => debug!("Keeping the smart card identity across the redirection"),
         }
     }
@@ -294,6 +292,12 @@ pub(crate) fn apply_server_redirection(
     });
 
     return Ok(config.destination.to_string());
+
+    /// Reads a redirection field only when the selected connection uses it.
+    fn native(value: &CbU32StringNullIncluded) -> ConnectorResult<String> {
+        ironrdp_pdu::rdp::server_redirection::redirection_text(value)
+            .map_err(|_| reason_err!("Redirect", "invalid UTF-16 in redirection"))
+    }
 
     /// Converts the opaque load-balancing information into an X.224 routing token, without its CR+LF terminator.
     fn routing_token(load_balance_info: &[u8]) -> ConnectorResult<String> {

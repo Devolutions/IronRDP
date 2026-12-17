@@ -199,25 +199,25 @@ impl Encode for ServerRedirectionPdu {
         dst.write_u32(self.wire_flags().bits());
 
         if let Some(value) = &self.target_net_address {
-            value.encode(dst)?;
+            terminated_field(value).encode(dst)?;
         }
         if let Some(value) = &self.load_balance_info {
             write_bytes_field(dst, value)?;
         }
         if let Some(value) = &self.username {
-            value.encode(dst)?;
+            terminated_field(value).encode(dst)?;
         }
         if let Some(value) = &self.domain {
-            value.encode(dst)?;
+            terminated_field(value).encode(dst)?;
         }
         if let Some(value) = &self.password {
             write_bytes_field(dst, value)?;
         }
         if let Some(value) = &self.target_fqdn {
-            value.encode(dst)?;
+            terminated_field(value).encode(dst)?;
         }
         if let Some(value) = &self.target_netbios_name {
-            value.encode(dst)?;
+            terminated_field(value).encode(dst)?;
         }
         if let Some(value) = &self.tsv_url {
             write_bytes_field(dst, value)?;
@@ -239,7 +239,7 @@ impl Encode for ServerRedirectionPdu {
             )?);
             dst.write_u32(cast_length!("addressCount", addresses.len(), in: dst)?);
             for address in addresses {
-                address.encode(dst)?;
+                terminated_field(address).encode(dst)?;
             }
         }
 
@@ -253,7 +253,8 @@ impl Encode for ServerRedirectionPdu {
     }
 
     fn size(&self) -> usize {
-        let unicode = |value: &Option<CbU32StringNullIncluded>| value.as_ref().map_or(0, Encode::size);
+        let unicode =
+            |value: &Option<CbU32StringNullIncluded>| value.as_ref().map_or(0, |text| terminated_field(text).size());
         let bytes = |value: &Option<Vec<u8>>| value.as_ref().map_or(0, |value| 4 /* Length */ + value.len());
 
         Self::FIXED_PART_SIZE
@@ -635,11 +636,21 @@ pub fn decode_server_redirection(user_data: &[u8]) -> DecodeResult<Option<Server
     }
 }
 
+// Native strings can already include terminators. Match the normalization of decoded fields.
+fn terminated_field(value: &CbU32StringNullIncluded) -> std::borrow::Cow<'_, CbU32StringNullIncluded> {
+    let units = value.to_wire_units();
+    if units.last() == Some(&0) {
+        std::borrow::Cow::Owned(CbU32StringNullIncluded::from_wire_units(units.into_owned()))
+    } else {
+        std::borrow::Cow::Borrowed(value)
+    }
+}
+
 fn target_net_addresses_size(addresses: &[CbU32StringNullIncluded]) -> usize {
     4 /* addressCount */
         + addresses
             .iter()
-            .map(Encode::size)
+            .map(|address| terminated_field(address).size())
             .sum::<usize>()
 }
 

@@ -309,10 +309,28 @@ fn redirection_normalizes_unterminated_username() {
 // oracle: input only the text before the first null is visible to the client
 #[test]
 fn redirection_ignores_invalid_padding_when_reading_text() {
-    use ironrdp_pdu::rdp::server_redirection::{CbU32StringNullIncluded, redirection_text};
+    use ironrdp_pdu::rdp::server_redirection::redirection_text;
 
-    let name = CbU32StringNullIncluded::from_wire_units(vec![0x41, 0, 0xd800]);
-    assert_eq!(redirection_text(&name).unwrap(), "A");
-    let invalid = CbU32StringNullIncluded::from_wire_units(vec![0xd800, 0, 0x41]);
-    assert!(redirection_text(&invalid).is_err());
+    let wire = b"\0\x04\x20\0\0\0\0\0\x04\0\0\0\x08\0\0\0A\0\0\0\0\xd8\0\0\0\0\0\0\0\0\0\0";
+    let pdu = decode::<ServerRedirectionPdu>(wire).unwrap();
+    assert_eq!(redirection_text(pdu.username.as_ref().unwrap()).unwrap(), "A");
+    assert_eq!(encode_vec(&pdu).unwrap(), wire);
+}
+
+// oracle: spec MS-RDPBCGR 2.2.13.1
+#[test]
+fn redirection_rejects_partial_code_units() {
+    let wire = b"\0\x04\x17\0\0\0\0\0\x04\0\0\0\x03\0\0\0A\0\0";
+    assert!(decode::<ServerRedirectionPdu>(wire).is_err());
+}
+
+// oracle: property redundant trailing nulls do not affect the encoded packet
+#[test]
+fn redirection_writes_one_terminator() {
+    let packet = |value: &str| ServerRedirectionPdu {
+        username: Some(value.into()),
+        target_net_addresses: Some(vec![value.into()]),
+        ..ServerRedirectionPdu::default()
+    };
+    assert_eq!(encode_vec(&packet("A\0\0")).unwrap(), encode_vec(&packet("A")).unwrap());
 }

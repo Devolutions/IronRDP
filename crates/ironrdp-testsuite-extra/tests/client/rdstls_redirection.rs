@@ -13,7 +13,9 @@ use ironrdp_pdu::rdp::ClientInfoPdu;
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_pdu::rdp::client_info::ClientInfoFlags;
 use ironrdp_pdu::rdp::rdstls::{RDSTLS_VERSION_1, RdstlsCapabilities, RdstlsPasswordAuthenticationRequest};
-use ironrdp_pdu::rdp::server_redirection::{ServerRedirectionFlags, ServerRedirectionPdu, TargetCertificateContainer};
+use ironrdp_pdu::rdp::server_redirection::{
+    CbU32StringNullIncluded, ServerRedirectionFlags, ServerRedirectionPdu, TargetCertificateContainer,
+};
 use ironrdp_pdu::x224::X224;
 
 const REDIRECTION_GUID: &[u8] = b"{\0G\0}\0";
@@ -285,6 +287,8 @@ fn rdstls_redirection_cannot_inherit_an_avd_certificate_from_a_previous_hop() {
         .unwrap();
     let first = ServerRedirectionPdu {
         target_fqdn: Some("first.invalid".into()),
+        // The gateway uses only the first target, so malformed fallback names are irrelevant.
+        target_netbios_name: Some(CbU32StringNullIncluded::from_wire_units(vec![0xd800])),
         target_certificate: Some(TargetCertificateContainer::from_certificate_der(
             REPORTED_CERTIFICATE.to_vec(),
         )),
@@ -302,4 +306,26 @@ fn rdstls_redirection_cannot_inherit_an_avd_certificate_from_a_previous_hop() {
         &config.connector().credentials,
         Credentials::UsernamePassword { username, .. } if username == "broker_user"
     ));
+}
+
+// oracle: input invalid username text must leave the broker configuration intact
+#[test]
+fn redirection_validates_only_the_visible_username() {
+    let mut config = broker_config();
+    let mut redirect = ServerRedirectionPdu {
+        username: Some(CbU32StringNullIncluded::from_wire_units(vec![0xd800, 0, 65])),
+        target_fqdn: Some("target.invalid".into()),
+        ..ServerRedirectionPdu::default()
+    };
+    assert!(__test_apply_server_redirection(&mut config, &redirect).is_err());
+    assert_eq!(config.destination().name(), "broker.invalid");
+    assert!(
+        matches!(&config.connector().credentials, Credentials::UsernamePassword { username, .. } if username == "broker_user")
+    );
+
+    redirect.username = Some(CbU32StringNullIncluded::from_wire_units(vec![65, 0, 0xd800]));
+    __test_apply_server_redirection(&mut config, &redirect).unwrap();
+    assert!(
+        matches!(&config.connector().credentials, Credentials::UsernamePassword { username, .. } if username == "A")
+    );
 }
