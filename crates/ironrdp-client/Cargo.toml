@@ -104,7 +104,7 @@ rdsext = ["dep:ironrdp-rdsext", "dep:ironrdp-rdsext-native"]
 tsmf = ["dep:ironrdp-rdpev", "dep:ironrdp-rdpev-native"]
 # Azure Virtual Desktop multimedia redirection (com.microsoft.rdc.dvc.mmr.1), registered only when enabled in the
 # configuration and when the platform has media decoders (Media Foundation on Windows).
-mmr = ["dep:ironrdp-mmr", "dep:ironrdp-rdpev", "dep:ironrdp-rdpev-native", "ironrdp-rdpev-native/mmr"]
+mmr = ["dep:ironrdp-mmr", "dep:ironrdp-rdpev-native", "ironrdp-rdpev-native/mmr"]
 cloud = [
     "dep:base64",
     "dep:picky",

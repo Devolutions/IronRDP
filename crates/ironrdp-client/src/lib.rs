@@ -174,7 +174,22 @@ pub fn __test_queue_tsmf_events(
 pub fn __test_mmr_channels(
     backend: std::sync::Arc<dyn ironrdp_rdpev_native::engine::DecoderBackend>,
 ) -> impl FnMut() -> (Box<dyn ironrdp_dvc::DvcProcessor>, ironrdp_rdpev_native::mmr::MmrPlayer) {
-    media_redirection::__test_mmr_channels(backend)
+    let mut channels = media_redirection::mmr::channels(backend, None);
+    move || {
+        let channel = channels();
+        let player = channel.player.clone();
+        (Box::new(channel), player)
+    }
+}
+
+/// Returns the IDs in the set of open multimedia redirection channels that the session loop polls, as the processor
+/// of one opening of the channel keeps it with the others, or `None` when `channel` is not such a processor.
+#[cfg(all(feature = "__test", feature = "mmr"))]
+#[doc(hidden)]
+pub fn __test_mmr_open_channels(channel: &dyn ironrdp_dvc::DvcProcessor) -> Option<Vec<u32>> {
+    let channel = ironrdp_core::AsAny::as_any(channel).downcast_ref::<media_redirection::mmr::MmrChannel>()?;
+    let open = channel.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(open.iter().copied().collect())
 }
 
 /// Runs the session loop's media step for one multimedia redirection channel on a 10 by 10 desktop: shows what is due
@@ -188,7 +203,8 @@ pub fn __test_mmr_present(
     now: std::time::Instant,
     dvc_batch: &mut Option<ironrdp_dvc::DvcMessageBatch>,
 ) -> Option<bool> {
-    media_redirection::__test_mmr_present(channel, now, dvc_batch)
+    let channel = ironrdp_core::AsAny::as_any_mut(channel).downcast_mut::<media_redirection::mmr::MmrChannel>()?;
+    Some(media_redirection::mmr::present(channel, now, 10, 10, dvc_batch).1)
 }
 
 #[cfg(feature = "__test")]

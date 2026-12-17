@@ -86,43 +86,40 @@ type Codecs = (Vec<MmrAudioCodec>, Vec<MmrVideoCodec>);
 /// Each handler has its own renderers, mappings and layer groups, as Windows App gives each connection of the channel
 /// its own message handler, so closing one channel leaves the others playing.
 /// The handlers share the client names, and the codecs found at the first `SINK_INIT`, since checking them can start a
-/// decoder for each: give them engines on the same backend, all with an audio output or all without.
-#[derive(Debug, Clone)]
+/// decoder for each.
+/// Every handler's engine comes from the one factory, so the codecs found for one opening hold for the others.
+#[derive(Clone)]
 pub struct MmrHandlers {
     app: (String, String),
+    engine: Arc<dyn Fn() -> MediaEngine<RendererId> + Send + Sync>,
     codecs: Arc<Mutex<Option<Codecs>>>,
 }
 
+impl core::fmt::Debug for MmrHandlers {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MmrHandlers")
+            .field("app", &self.app)
+            .field("codecs", &self.codecs)
+            .finish_non_exhaustive()
+    }
+}
+
 impl MmrHandlers {
-    /// `client` names the client application and its version in the capabilities.
-    pub fn new(client: (String, String)) -> Self {
+    /// `client` names the client application and its version in the capabilities, and `engine` creates the engine of
+    /// each opening.
+    ///
+    /// Audio codecs are advertised only when the engines have an audio output.
+    pub fn new(client: (String, String), engine: impl Fn() -> MediaEngine<RendererId> + Send + Sync + 'static) -> Self {
         Self {
             app: client,
+            engine: Arc::new(engine),
             codecs: Arc::default(),
         }
     }
 
-    /// Creates the handler of an opening of the channel on `engine`, and the player that polls it.
-    ///
-    /// Audio codecs are advertised only when the engine has an audio output.
-    pub fn handler(&self, engine: MediaEngine<RendererId>) -> (MmrMediaHandler, MmrPlayer) {
-        let state = Arc::new(Mutex::new(State {
-            engine,
-            app: self.app.clone(),
-            acquired: BTreeSet::new(),
-            renderers: BTreeMap::new(),
-            layer_groups: BTreeMap::new(),
-            mappings: BTreeMap::new(),
-            unscoped_mappings: BTreeMap::new(),
-            codecs: Arc::clone(&self.codecs),
-            replaced: BTreeSet::new(),
-        }));
-        (
-            MmrMediaHandler {
-                state: Arc::clone(&state),
-            },
-            MmrPlayer { state },
-        )
+    /// Creates the handler of an opening of the channel on a new engine, and the player that polls it.
+    pub fn handler(&self) -> (MmrMediaHandler, MmrPlayer) {
+        handler(self.app.clone(), (self.engine)(), Arc::clone(&self.codecs))
     }
 }
 
@@ -130,8 +127,34 @@ impl MmrHandlers {
 ///
 /// `client` names the client application and its version in the capabilities.
 /// Audio codecs are advertised only when the engine has an audio output.
+/// Each handler checks the codecs at its own `SINK_INIT`; for a channel that opens more than once, [`MmrHandlers`]
+/// checks them once for every opening.
 pub fn mmr_handler(engine: MediaEngine<RendererId>, client: (String, String)) -> (MmrMediaHandler, MmrPlayer) {
-    MmrHandlers::new(client).handler(engine)
+    handler(client, engine, Arc::default())
+}
+
+fn handler(
+    app: (String, String),
+    engine: MediaEngine<RendererId>,
+    codecs: Arc<Mutex<Option<Codecs>>>,
+) -> (MmrMediaHandler, MmrPlayer) {
+    let state = Arc::new(Mutex::new(State {
+        engine,
+        app,
+        acquired: BTreeSet::new(),
+        renderers: BTreeMap::new(),
+        layer_groups: BTreeMap::new(),
+        mappings: BTreeMap::new(),
+        unscoped_mappings: BTreeMap::new(),
+        codecs,
+        replaced: BTreeSet::new(),
+    }));
+    (
+        MmrMediaHandler {
+            state: Arc::clone(&state),
+        },
+        MmrPlayer { state },
+    )
 }
 
 impl MmrPlayer {
@@ -629,6 +652,8 @@ impl MmrHandler for MmrMediaHandler {
         let State { engine, renderers, .. } = &mut *state;
         // Windows App plays each initialization on a new local renderer, which keeps nothing of the previous one's clock,
         // rate, volume or ended streams.
+        // The processor has already done this in `initialization_started`; it is repeated for a handler driven without
+        // the processor, which calls only this method.
         engine.close(renderer);
         engine.open(renderer);
         let renderer_state = renderers.entry(renderer).or_default();

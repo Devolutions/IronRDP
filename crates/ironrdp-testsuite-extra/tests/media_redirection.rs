@@ -1216,14 +1216,13 @@ fn the_codecs_are_checked_once_for_every_session_start() {
 #[test]
 fn the_codecs_are_checked_once_for_every_opening_of_the_channel() {
     let checks = Arc::new(Mutex::new(0));
-    let handlers = ironrdp_rdpev_native::mmr::MmrHandlers::new(("IronRDP".to_owned(), "1.0".to_owned()));
-    let opening = || {
-        let engine = MediaEngine::new(Arc::new(CountingBackend {
-            checks: Arc::clone(&checks),
-        }));
-        handlers.handler(engine).0
-    };
-    let (mut first_opening, mut second_opening) = (opening(), opening());
+    let backend = Arc::new(CountingBackend {
+        checks: Arc::clone(&checks),
+    });
+    let handlers = ironrdp_rdpev_native::mmr::MmrHandlers::new(("IronRDP".to_owned(), "1.0".to_owned()), move || {
+        MediaEngine::new(Arc::clone(&backend) as Arc<dyn DecoderBackend>)
+    });
+    let (mut first_opening, mut second_opening) = (handlers.handler().0, handlers.handler().0);
 
     let first = first_opening.sink_init(None, None);
     let second = second_opening.sink_init(None, None);
@@ -1513,7 +1512,8 @@ fn a_mapping_without_a_source_ends_with_the_last_renderer_of_its_handle() {
     assert_eq!(placed(&poll.updates), []);
 }
 
-// oracle: regression a renderer acquired again under the handle of a playing renderer kept the old renderer's running clock, so it reported playback positions before it started
+// Before the fix, a renderer acquired again under the handle of a playing renderer kept the old renderer's running clock, so it reported playback positions before it started
+// oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (an RPC_ACQUIRE_RENDERER for a handle the source already has replaces its renderer message handler with one that has no local renderer until its RPC_R_INITIALIZE)
 #[test]
 fn a_renderer_acquired_in_place_of_a_playing_one_reports_nothing_before_it_starts() {
     let renderer = RendererId {
@@ -1531,7 +1531,8 @@ fn a_renderer_acquired_in_place_of_a_playing_one_reports_nothing_before_it_start
     assert_eq!(poll.requests, []);
 }
 
-// oracle: regression an initialization without audio left the audio stream of the renderer's previous initialization playing
+// Before the fix, an initialization without audio left the audio stream of the renderer's previous initialization playing
+// oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (each RPC_R_INITIALIZE drops the renderer's demuxer streams and hands the new local renderer only the new ones)
 #[test]
 fn an_initialization_without_audio_stops_the_previous_audio() {
     let renderer = RendererId {
@@ -1575,7 +1576,8 @@ fn an_initialization_without_audio_stops_the_previous_audio() {
     assert_eq!(*heard.lock().unwrap(), []);
 }
 
-// oracle: regression a renderer initialized again without a flush reported no end for the streams of the new initialization, since the end of the previous one's was already sent
+// Before the fix, a renderer initialized again without a flush reported no end for the streams of the new initialization, since the end of the previous one's was already sent
+// oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (each RPC_R_INITIALIZE replaces the local renderer, which keeps nothing of the previous one's ended streams)
 #[test]
 fn a_renderer_initialized_again_reports_the_end_of_its_new_streams() {
     let renderer = RendererId {
@@ -1765,7 +1767,8 @@ fn a_renderer_initialized_again_plays_its_audio_at_full_volume() {
     assert_eq!(*volumes.lock().unwrap(), [1.0]);
 }
 
-// oracle: regression a mapping without a source was dropped with the last initialized renderer of its handle while a renderer whose initialization failed still had the handle, so that renderer, once initialized again, was not placed
+// Before the fix, a mapping without a source was dropped with the last initialized renderer of its handle while a renderer whose initialization failed still had the handle, so that renderer, once initialized again, was not placed
+// oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Overlay (mapping creation does not look at the renderer's initialization, so a renderer whose initialization failed is placed once initialized again)
 #[test]
 fn a_mapping_without_a_source_stays_for_a_renderer_whose_initialization_failed() {
     let failed = RendererId {
@@ -1811,6 +1814,29 @@ fn mmr_write(message: &MmrMessage) -> Vec<u8> {
     let mut write = encode_vec(&FramePrefix { length }).unwrap();
     write.extend_from_slice(&encoded);
     write
+}
+
+// oracle: mutant an opening's channel left in the set after it closes; an opening's channel not added when it starts; each opening keeps a set of its own
+#[test]
+fn the_session_loop_sees_every_open_multimedia_redirection_channel() {
+    let mut channels = ironrdp_client::__test_mmr_channels(Arc::new(H264Backend));
+    let (mut first, _) = channels();
+    let (mut second, _) = channels();
+    let open = |channel: &dyn ironrdp_dvc::DvcProcessor| {
+        ironrdp_client::__test_mmr_open_channels(channel).expect("an MMR channel")
+    };
+
+    first.start(3).unwrap();
+    second.start(5).unwrap();
+    assert_eq!(open(&*first), [3, 5]);
+    assert_eq!(open(&*second), [3, 5]);
+
+    first.close(3);
+    assert_eq!(open(&*second), [5]);
+
+    first.start(7).unwrap();
+    second.close(5);
+    assert_eq!(open(&*second), [7]);
 }
 
 // oracle: regression closing one opening of the multimedia redirection channel released the renderers of another, as all the openings shared one handler, while Windows App 2.0.1747.0 gives each connection of the channel its own message handler (crates/ironrdp-mmr/PROTOCOL.md §Loading)
