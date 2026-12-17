@@ -1881,6 +1881,17 @@ fn device_create_request_round_trips() {
         panic!("expected ServerCreateDriveRequest");
     };
     assert_eq!(decoded.path, original.path);
+
+    // oracle: mutant. Lossy conversion could open a different file named with U+FFFD.
+    let mut malformed = encoded;
+    malformed[56..58].copy_from_slice(&0xd800u16.to_le_bytes());
+    assert!(
+        ServerDriveIoRequest::decode(
+            some_device_io_request(MajorFunction::Create, MinorFunction::from(0)),
+            &mut ReadCursor::new(&malformed[20..]),
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -3914,15 +3925,25 @@ fn dropping_the_server_while_a_panic_unwinds_leaves_the_backend_alone() {
     assert!(channel_events.lock().unwrap().is_empty());
 }
 
-// oracle: regression. A directory listing may contain names that cannot be converted to native text.
+// oracle: property round-trip
 #[test]
-fn directory_entry_preserves_an_unpaired_surrogate() {
-    let wire = b"\0\0\0\0\0\0\0\0\x02\0\0\0\0\xd8";
-    let entry = FileInformationClass::decode(
-        FileInformationClassLevel::FILE_NAMES_INFORMATION,
-        wire.len(),
-        &mut ReadCursor::new(wire),
-    )
-    .unwrap();
-    assert_eq!(encode_to_vec(wire.len(), |dst| entry.encode(dst)), wire);
+fn directory_entries_preserve_surrogates_and_consume_the_declared_name() {
+    for (class, header, offset) in [
+        (FileInformationClassLevel::FILE_NAMES_INFORMATION, 12, 8),
+        (FileInformationClassLevel::FILE_DIRECTORY_INFORMATION, 64, 60),
+        (FileInformationClassLevel::FILE_FULL_DIRECTORY_INFORMATION, 68, 60),
+        (FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION, 93, 60),
+    ] {
+        let mut wire = vec![0; header];
+        wire[offset] = 2;
+        wire.extend_from_slice(&0xd800u16.to_le_bytes());
+        let entry = FileInformationClass::decode(class.clone(), wire.len(), &mut ReadCursor::new(&wire)).unwrap();
+        assert_eq!(encode_to_vec(wire.len(), |dst| entry.encode(dst)), wire);
+
+        wire[offset] = 3;
+        wire.extend_from_slice(&[0xff, 0xaa, 0xbb]);
+        let mut src = ReadCursor::new(&wire);
+        FileInformationClass::decode(class, wire.len() - 2, &mut src).unwrap();
+        assert_eq!(src.remaining(), &[0xaa, 0xbb]);
+    }
 }

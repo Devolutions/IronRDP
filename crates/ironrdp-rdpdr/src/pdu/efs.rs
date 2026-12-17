@@ -10,7 +10,7 @@ use ironrdp_core::{
     DecodeError, DecodeResult, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size, ensure_size,
     invalid_field_err, invalid_field_err_with_source, unsupported_value_err,
 };
-use ironrdp_pdu::utils::{CharacterSet, decode_string, encoded_str_len, from_utf16_bytes, write_string_to_cursor};
+use ironrdp_pdu::utils::{CharacterSet, decode_string, encoded_str_len, write_string_to_cursor};
 use ironrdp_pdu::{PduError, read_padding, write_padding};
 use ironrdp_str::unframed::UnframedString;
 use tracing::error;
@@ -2690,9 +2690,14 @@ impl DeviceCreateRequest {
         let path_length: usize = cast_length!("DeviceCreateRequest", "path_length", src.read_u32(), in: src)?;
 
         ensure_size!(ctx: "DeviceCreateRequest", in: src, size: path_length);
-        let path = from_utf16_bytes(src.read_slice(path_length))
-            .trim_end_matches('\0')
-            .into();
+        // Backends open this path as native text. Substitution could select a different file.
+        let mut path = UnframedString::decode_from_byte_len(src, path_length)?
+            .into_native()
+            .map_err(|_| invalid_field_err!("DeviceCreateRequest", "path", "invalid UTF-16"))?;
+        path.truncate(path.trim_end_matches('\0').len());
+        if path.contains('\0') {
+            return Err(invalid_field_err!("DeviceCreateRequest", "path", "embedded null"));
+        }
 
         Ok(Self {
             device_io_request: dev_io_req,
@@ -2715,8 +2720,7 @@ impl DeviceCreateRequest {
         dst.write_u32(self.shared_access.bits());
         dst.write_u32(self.create_disposition.into());
         dst.write_u32(self.create_options.bits());
-        // Round-trips through decode's from_utf16_bytes(..).trim_end_matches('\0'), so the
-        // written PathLength must include the null terminator decode expects to trim.
+        // PathLength includes the terminator.
         dst.write_u32(cast_length!(
             "DeviceCreateRequest",
             "path_length",

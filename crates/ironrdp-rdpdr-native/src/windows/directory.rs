@@ -322,8 +322,15 @@ mod tests {
             }
             buffer[name_offset..].copy_from_slice(&name_bytes);
 
-            let information = parse_information(information_class, &buffer).expect("valid native directory response");
+            let information =
+                parse_information(information_class.clone(), &buffer).expect("valid native directory response");
             assert_eq!(file_name(&information), name);
+            buffer[name_offset..name_offset + 2].copy_from_slice(&0xd800u16.to_le_bytes());
+            let parsed = parse_information(information_class.clone(), &buffer).unwrap();
+            assert_eq!(wire_name(&parsed).clone().into_wire(), buffer[name_offset..]);
+            let length_offset = if name_offset == 12 { 8 } else { 60 };
+            buffer[length_offset] = 1;
+            assert!(parse_information(information_class, &buffer).is_err());
         }
     }
 
@@ -600,7 +607,7 @@ mod tests {
         }
     }
 
-    fn file_name(information: &FileInformationClass) -> String {
+    fn wire_name(information: &FileInformationClass) -> &UnframedString {
         match information {
             FileInformationClass::BothDirectory(information) => &information.file_name,
             FileInformationClass::FullDirectory(information) => &information.file_name,
@@ -608,9 +615,10 @@ mod tests {
             FileInformationClass::Directory(information) => &information.file_name,
             _ => panic!("expected a directory information class"),
         }
-        .to_native()
-        .unwrap()
-        .into_owned()
+    }
+
+    fn file_name(information: &FileInformationClass) -> String {
+        wire_name(information).to_native().unwrap().into_owned()
     }
 
     fn directory_create_request(path: &str) -> DeviceCreateRequest {
