@@ -87,7 +87,9 @@ fn check_mmr_channel_process() {
 // `seed-reinitialized.bin` initializes a renderer again after starting it at another rate and volume.
 // `seed-uninitialized.bin` sends playback requests to a renderer before its first initialization, after a failed one, and
 // while one waits for its stream.
-// oracle: regression crates/ironrdp-testsuite-core/test_data/fuzz_regression/mmr_handler_process, a stream end counted twice, an audio stream kept playing after an initialization without audio, a replaced renderer's streams kept playing, the streams of a previous initialization still counted as ended, a mapping without a source dropped while a renderer whose initialization failed had its handle, the clock, rate and volume of a previous initialization kept by the next, and playback requests passed for a renderer without a successful initialization
+// `seed-flush-counts.bin` flushes a playing renderer without a count, with one count each, then with both.
+// `seed-reinitializing.bin` initializes a playing renderer again and polls before and after its stream reports.
+// oracle: regression crates/ironrdp-testsuite-core/test_data/fuzz_regression/mmr_handler_process, a stream end counted twice, an audio stream kept playing after an initialization without audio, a replaced renderer's streams kept playing, the streams of a previous initialization still counted as ended, a mapping without a source dropped while a renderer whose initialization failed had its handle, the clock, rate and volume of a previous initialization kept by the next, playback requests passed for a renderer without a successful initialization, a flush without a count answered, and a renderer's previous playback reported while it initializes again
 #[test]
 fn check_mmr_handler_process() {
     check!(mmr_handler_process);

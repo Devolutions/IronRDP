@@ -1051,6 +1051,8 @@ pub fn mmr_channel_process(input: &[u8]) {
 /// one `MmrHandlers` as the client's do.
 /// Operation 17 repeats the next record up to 1021 times, adding the repetition's index to its source, handle and
 /// value, so that one record reaches the processor's and the handler's limits.
+/// A flush (operation 7) leaves out its audio count when the auxiliary byte has bit 0 set, and its video count when it
+/// has bit 1 set.
 /// Each handler plays on an engine that decodes inline, with a backend that takes H.264 video and Opus audio and
 /// decodes each sample to a 2x2 picture or to PCM, and with a silent audio output, so that 16-bit PCM plays too.
 /// After each operation it checks, for both openings, that:
@@ -1065,7 +1067,10 @@ pub fn mmr_channel_process(input: &[u8]) {
 ///   other one;
 /// - the processor passes a flush, start, rate, volume or loop request only for a renderer whose latest
 ///   initialization succeeded, and the handler asks for nothing about a renderer its processor does not keep or whose
-///   latest initialization did not succeed.
+///   latest initialization did not succeed, nor about one from an `RPC_R_INITIALIZE` until that initialization
+///   succeeds;
+/// - the processor answers a flush only for a renderer whose latest initialization succeeded, and only when the flush
+///   carries a count.
 ///
 /// Once a channel closes, its handler keeps nothing.
 pub fn mmr_handler_process(input: &[u8]) {
@@ -1314,6 +1319,11 @@ pub fn mmr_handler_process(input: &[u8]) {
             self.handler.renderer_released(renderer);
         }
 
+        fn initialization_started(&mut self, renderer: RendererId) {
+            self.seen().initialized.remove(&renderer);
+            self.handler.initialization_started(renderer);
+        }
+
         fn initialize_renderer(
             &mut self,
             renderer: RendererId,
@@ -1557,8 +1567,10 @@ pub fn mmr_handler_process(input: &[u8]) {
                 7 => Some(renderer_rpc(
                     RpcProc::R_FLUSHUNTIL,
                     RpcValue::RendererFlushUntil(RendererFlushUntil {
-                        audio_count: Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
-                        video_count: Some(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])),
+                        audio_count: (aux & 1 == 0)
+                            .then(|| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+                        video_count: (aux & 2 == 0)
+                            .then(|| u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])),
                         callback_handle: Some(handle),
                     }),
                 )),
@@ -1620,11 +1632,29 @@ pub fn mmr_handler_process(input: &[u8]) {
                 // A repetition of a repetition repeats nothing.
                 _ => None,
             };
+            // Windows App answers a flush only with a local renderer, and only when the flush carries a count.
+            let flush_answered = (record[0] % OPERATIONS == 7).then(|| {
+                let renderer = RendererId {
+                    source_id: source,
+                    handle,
+                };
+                let initialized = seen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .initialized
+                    .contains(&renderer);
+                initialized && aux & 3 != 3
+            });
             if let Some(Ok(encoded)) = message.map(|message| encode_vec(&message)) {
                 let length = u32::try_from(encoded.len()).expect("a message of a few bytes");
                 let mut write = encode_vec(&FramePrefix { length }).expect("a length prefix");
                 write.extend_from_slice(&encoded);
-                let _ = client.process(channel_id, &write);
+                let answered = client
+                    .process(channel_id, &write)
+                    .is_ok_and(|written| !written.is_empty());
+                if let Some(expected) = flush_answered {
+                    assert_eq!(answered, expected, "the answer to a flush with auxiliary byte {aux}");
+                }
             }
             for opening in &openings {
                 opening
