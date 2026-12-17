@@ -2,12 +2,12 @@
 
 use std::borrow::Cow;
 
-use ironrdp_core::{Decode as _, ReadCursor, decode, decode_cursor, encode_vec};
+use ironrdp_core::{Decode as _, Encode as _, ReadCursor, decode, decode_cursor, encode_vec};
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_pdu::Action;
 use ironrdp_pdu::gcc::{EncryptionLevel, EncryptionMethod};
 use ironrdp_pdu::input::MousePdu;
-use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags};
+use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, FastPathInputHeader, KeyboardFlags};
 use ironrdp_pdu::input::mouse::PointerFlags;
 use ironrdp_pdu::mcs::{SendDataIndication, SendDataRequest};
 use ironrdp_pdu::rdp::server_redirection::StandardSecurityServerRedirection;
@@ -154,6 +154,49 @@ fn extended_input_count_can_push_the_frame_past_the_short_length_limit() {
     assert_eq!(&frames[0][..4], &[0, 0x80, 129, 19]);
     let protected = security().encrypt_frame(&frames[0], 1003, None).unwrap();
     assert_eq!(&protected[..3], &[0x80, 0x80, 137]);
+}
+
+// oracle: spec MS-RDPBCGR §2.2.8.1.2
+#[test]
+fn input_header_size_matches_wire_fields_through_the_specified_length_range() {
+    for num_events in [15, 16] {
+        let event_count_length = usize::from(num_events == 16);
+        let max_data_length = 16_383 - 1 /* fpInputHeader */ - 2 /* long length */ - event_count_length;
+
+        for data_length in 0..=max_data_length {
+            let header = FastPathInputHeader {
+                flags: ironrdp_pdu::fast_path::EncryptionFlags::empty(),
+                data_length,
+                num_events,
+            };
+            let total_length = 1 + event_count_length + 1 + data_length;
+            let length_field_length = if total_length <= 127 { 1 } else { 2 };
+            let expected_header_length = 1 + event_count_length + length_field_length;
+            let encoded = encode_vec(&header).unwrap();
+
+            assert_eq!(
+                header.size(),
+                expected_header_length,
+                "num_events={num_events}, data_length={data_length}"
+            );
+            assert_eq!(
+                encoded.len(),
+                expected_header_length,
+                "num_events={num_events}, data_length={data_length}"
+            );
+
+            let advertised_length = if encoded[1] & 0x80 == 0 {
+                usize::from(encoded[1])
+            } else {
+                (usize::from(encoded[1] & 0x7f) << 8) | usize::from(encoded[2])
+            };
+            assert_eq!(
+                advertised_length,
+                encoded.len() + data_length,
+                "num_events={num_events}, data_length={data_length}"
+            );
+        }
+    }
 }
 
 // oracle: spec MS-RDPBCGR §2.2.8.1.2 and §5.3.6.1

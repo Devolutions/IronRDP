@@ -1,5 +1,8 @@
+use ironrdp_core::encode_vec;
 use ironrdp_pdu::Action;
 use ironrdp_pdu::gcc::{EncryptionLevel, EncryptionMethod};
+use ironrdp_pdu::mcs::{DisconnectProviderUltimatum, DisconnectReason};
+use ironrdp_pdu::x224::X224;
 use ironrdp_rdpsec::{SecurityError, SharedSecurity};
 use rc4::{KeyInit as _, Rc4, StreamCipher as _};
 use rstest::rstest;
@@ -9,7 +12,7 @@ fn security(method: EncryptionMethod) -> SharedSecurity {
 }
 
 // oracle: spec MS-RDPBCGR §5.3.6.1
-// oracle: reference Python hashlib and RC4, fast-path Synchronize with the first signature bit flipped.
+// oracle: reference crates/ironrdp-testsuite-core/tests/rdpsec_vectors.py
 // oracle: mutant allowing reuse of a clone after authentication failed.
 #[test]
 fn incorrect_mac_invalidates_every_handle() {
@@ -40,7 +43,7 @@ fn rejects_unsupported_server_selections(#[case] method: EncryptionMethod, #[cas
     assert_eq!(result.unwrap_err(), SecurityError::UnsupportedMethod);
 }
 
-// oracle: reference Python hashlib and independent RC4, consecutive client signatures and ciphertexts.
+// oracle: reference crates/ironrdp-testsuite-core/tests/rdpsec_vectors.py
 #[rstest]
 #[case::rc4_40(
     EncryptionMethod::BIT_40,
@@ -72,7 +75,7 @@ fn consecutive_client_packets_match_reference(
 }
 
 // oracle: spec MS-RDPBCGR §5.3.7.1
-// oracle: reference Python RC4, last and first encrypted Synchronize events across the key change.
+// oracle: reference crates/ironrdp-testsuite-core/tests/rdpsec_vectors.py
 #[rstest]
 #[case::rc4_40(EncryptionMethod::BIT_40, 0xc1, 0xa7)]
 #[case::rc4_56(EncryptionMethod::BIT_56, 0xb3, 0x02)]
@@ -88,7 +91,7 @@ fn client_changes_keys_after_4096_sends(#[case] method: EncryptionMethod, #[case
 }
 
 // oracle: spec MS-RDPBCGR §5.3.6.1.1 and §5.3.7.1
-// oracle: reference Python hashlib and independent RC4, server key, Synchronize MAC and packets 4097 and 4098.
+// oracle: reference crates/ironrdp-testsuite-core/tests/rdpsec_vectors.py
 #[rstest]
 #[case::rc4_40(
     EncryptionMethod::BIT_40,
@@ -134,4 +137,18 @@ fn server_key_changes_without_resetting_the_salted_count(
     }
     receive(&hex::decode(first).unwrap());
     receive(&hex::decode(second).unwrap());
+}
+
+// oracle: spec MS-RDPBCGR §2.2.2.3
+#[test]
+fn disconnect_ultimatum_is_unchanged_by_decryption() {
+    let frame = encode_vec(&X224(DisconnectProviderUltimatum {
+        reason: DisconnectReason::UserRequested,
+    }))
+    .unwrap();
+    let (plain, byte_count) = security(EncryptionMethod::BIT_128)
+        .decrypt_frame(Action::X224, &frame, None, None)
+        .unwrap();
+    assert_eq!(plain.as_ref(), frame);
+    assert_eq!(byte_count, frame.len());
 }
