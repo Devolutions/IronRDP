@@ -84,6 +84,10 @@ class AgentFailure extends Error {
 function providerFailure(error) {
   const status = Number(error?.status);
   if (status === 401) return failure("provider credential rejected", "provider-credential");
+  // OpenRouter reserves credit for active requests until their costs settle.
+  if (status === 402 && error.error?.metadata?.reason === "in_flight_budget_exhausted") {
+    return failure("provider rate limit reached", "provider-rate-limit", true);
+  }
   if (status === 402) return failure("provider quota exhausted", "provider-quota");
   if (status === 403) return failure("provider access forbidden", "provider-access");
   if (status === 408) return failure("provider request timed out", "provider-timeout", true);

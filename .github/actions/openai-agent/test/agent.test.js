@@ -2684,6 +2684,9 @@ test("real SDK shares retries between status and body failures", async () => {
 test("real SDK does not retry policy-terminal responses", async () => {
   for (const [status, body, category] of [
     [401, {}, "provider-credential"],
+    [402, {}, "provider-quota"],
+    [402, { error: { metadata: { limit_source: "openrouter_credits" } } }, "provider-quota"],
+    [402, { error: { metadata: { limit_source: "openrouter_key_limit" } } }, "provider-quota"],
     [403, {}, "provider-access"],
     [400, {}, "provider-request"],
     [429, { error: { code: "insufficient_quota" } }, "provider-quota"],
@@ -2718,7 +2721,14 @@ test("real SDK does not retry policy-terminal responses", async () => {
 });
 
 test("real SDK retries transient responses despite negative provider hints", async () => {
-  for (const status of [408, 409, 429, 503]) {
+  const temporary = { code: "temporarily_limited" };
+  const inFlight = {
+    code: 402,
+    metadata: { reason: "in_flight_budget_exhausted", limit_source: "openrouter_in_flight_budget" },
+  };
+  for (const [status, error] of [
+    [402, inFlight], [408, temporary], [409, temporary], [429, temporary], [503, temporary],
+  ]) {
     const metrics = new RuntimeMetrics();
     const delays = [];
     let calls = 0;
@@ -2728,11 +2738,11 @@ test("real SDK retries transient responses despite negative provider hints", asy
     }, metrics, async () => {
       calls++;
       if (calls === 1) {
-        return new Response(JSON.stringify({ error: { code: "temporarily_limited" } }), {
+        return new Response(JSON.stringify({ error }), {
           status,
           headers: {
             "content-type": "application/json",
-            "retry-after-ms": "0",
+            "retry-after": "2",
             "x-should-retry": "false",
           },
         });
@@ -2752,7 +2762,7 @@ test("real SDK retries transient responses despite negative provider hints", asy
     });
     assert.equal(result.turnCount, 1);
     assert.equal(calls, 2);
-    assert.deepEqual(delays, [0]);
+    assert.deepEqual(delays, [2000]);
     assert.equal(metrics.snapshot().requestRetryCount, 1);
   }
 });
