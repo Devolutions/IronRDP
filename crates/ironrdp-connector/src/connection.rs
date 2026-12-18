@@ -839,7 +839,8 @@ impl ClientConnector {
 
     /// Authenticate CredSSP with `provider` instead of sspi, for example with the operating system's SSPI.
     ///
-    /// [`CredsspSequence::init_for_connector`](crate::credssp::CredsspSequence::init_for_connector) uses it.
+    /// [`CredsspSequence::init_for_connector`](crate::credssp::CredsspSequence::init_for_connector) uses it, and so
+    /// does any front end that runs CredSSP outside the connector's state machine.
     /// It excludes Remote Credential Guard, whose delegated logon sspi builds from its own Kerberos context.
     #[must_use]
     pub fn with_credssp_security_provider(
@@ -848,6 +849,11 @@ impl ClientConnector {
     ) -> Self {
         self.credssp_security_provider = Some(provider);
         self
+    }
+
+    /// The provider set by [`Self::with_credssp_security_provider`], if any.
+    pub fn credssp_security_provider(&self) -> Option<&dyn crate::credssp::CredsspSecurityProvider> {
+        self.credssp_security_provider.as_deref()
     }
 
     /// Send the password cookie of a Server Redirection PDU in the Client Info PDU.

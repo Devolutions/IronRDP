@@ -1,14 +1,18 @@
 use core::time::Duration;
+use std::sync::Arc;
 
 use ironrdp::pdu::pcb::{PcbVersion, PreconnectionBlob};
 use ironrdp_connector::ClientConnector;
 use ironrdp_core::decode;
 use ironrdp_tokio::TokioFramed;
+use ironrdp_tokio::reqwest::ReqwestNetworkClient;
 use ironrdp_vmconnect::{
-    Mode, PCB_TRANSMIT_DEADLINE, encode_preconnection_blob, encode_preconnection_blob_payload,
+    Mode, PCB_TRANSMIT_DEADLINE, encode_preconnection_blob, encode_preconnection_blob_payload, pcb_sent_via_proxy,
     preconnection_blob_payload, prepare_connector, send_preconnection_blob,
 };
 use tokio::io::AsyncReadExt as _;
+
+use crate::credssp_provider::RecordingProvider;
 
 const VM_ID: &str = "efd1efab-c750-4262-b1bb-af0f7733bdd6";
 const ENHANCED_PCB: &[u8] = &[
@@ -150,6 +154,32 @@ async fn vmconnect_reports_kerberos_host_authentication() {
         .unwrap();
 
     assert!(connector.__test_kerberos_authenticated());
+}
+
+// oracle: the documentation of `ClientConnector::with_credssp_security_provider`: CredSSP authenticates with the
+// provider instead of sspi, including in front ends that run CredSSP outside the connector's state machine.
+#[tokio::test]
+async fn vmconnect_authenticates_with_the_connectors_security_provider() {
+    let provider = Arc::new(RecordingProvider::default());
+    let mut connector = ClientConnector::new(crate::e2e::default_client_config(), "127.0.0.1:2179".parse().unwrap())
+        .with_credssp_security_provider(Arc::<RecordingProvider>::clone(&provider));
+    // The peer is gone, so an exchange that bypassed the provider would fail its first write instead of waiting.
+    let (client, _) = tokio::io::duplex(4096);
+    let mut framed = TokioFramed::new(client);
+
+    let result = ironrdp_vmconnect::connect_front(
+        pcb_sent_via_proxy(),
+        &mut framed,
+        &mut connector,
+        &mut ReqwestNetworkClient::new(),
+        "server.example.com".to_owned().into(),
+        &[0x42; 32],
+        None,
+    )
+    .await;
+
+    assert!(result.is_err(), "the provider stops the exchange");
+    assert!(provider.initialize_thread().is_some());
 }
 
 // Pre-X.224 CredSSP runs ordinary NLA, which would delegate the password before either
