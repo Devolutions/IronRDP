@@ -49,9 +49,9 @@ pub fn fmt(sh: &Shell) -> anyhow::Result<()> {
         anyhow::bail!("Bad formatting, please run 'cargo +stable fmt --all'");
     }
 
-    for (path, opening) in SORTED_FEATURE_ARRAYS {
+    for (path, key) in SORTED_FEATURE_ARRAYS {
         let manifest = sh.read_file(path)?;
-        check_sorted_array(&manifest, opening).with_context(|| format!("{path}: `{opening}`"))?;
+        check_sorted_array(&manifest, key).with_context(|| format!("{path}: `{key}`"))?;
     }
 
     println!("All good!");
@@ -64,17 +64,18 @@ pub fn fmt(sh: &Shell) -> anyhow::Result<()> {
 /// Each keeps one entry per line in sorted order, so that two pull requests adding different features change
 /// different lines instead of both appending after the same last entry.
 const SORTED_FEATURE_ARRAYS: &[(&str, &str)] = &[
-    ("crates/ironrdp-client/Cargo.toml", "all = ["),
-    (
-        "crates/ironrdp-testsuite-extra/Cargo.toml",
-        r#"ironrdp-client = { path = "../ironrdp-client", features = ["#,
-    ),
+    ("crates/ironrdp-client/Cargo.toml", "all = "),
+    ("crates/ironrdp-testsuite-extra/Cargo.toml", "ironrdp-client = "),
 ];
 
-/// Checks that the array opened by the line `opening` has one quoted entry per line, in sorted order.
-fn check_sorted_array(manifest: &str, opening: &str) -> anyhow::Result<()> {
-    let mut lines = manifest.lines().skip_while(|line| *line != opening);
-    lines.next().context("array not found on a line of its own")?;
+/// Checks that the array opened by the first line starting with `key` has one quoted entry per line, in sorted order.
+fn check_sorted_array(manifest: &str, key: &str) -> anyhow::Result<()> {
+    let mut lines = manifest.lines().skip_while(|line| !line.starts_with(key));
+    let opening = lines.next().context("key not found at the start of a line")?;
+
+    if !opening.ends_with('[') {
+        anyhow::bail!("expected the line to end with `[` and the entries to follow, found `{opening}`");
+    }
 
     let mut previous: Option<&str> = None;
 
@@ -601,7 +602,15 @@ mod tests {
         let manifest =
             "dep = { path = \"../dep\", features = [\n    \"__test\",\n    \"nano\",\n    \"nano-side\",\n] }\n";
 
-        assert!(check_sorted_array(manifest, "dep = { path = \"../dep\", features = [").is_ok());
+        assert!(check_sorted_array(manifest, "dep = ").is_ok());
+    }
+
+    // oracle: mutant every entry on the opening line, the form two pull requests both rewrite, is accepted
+    #[test]
+    fn rejects_entries_on_the_opening_line() {
+        let manifest = "dep = { path = \"../dep\", features = [\"nano\", \"sound\"] }\nother = \"1\"\n";
+
+        assert!(check_sorted_array(manifest, "dep = ").is_err());
     }
 
     // oracle: mutant an entry appended after the last one instead of at its sorted place is accepted
@@ -609,7 +618,7 @@ mod tests {
     fn rejects_an_entry_out_of_order() {
         let manifest = "all = [\n    \"clipboard\",\n    \"sound\",\n    \"rdpdr\",\n]\n";
 
-        assert!(check_sorted_array(manifest, "all = [").is_err());
+        assert!(check_sorted_array(manifest, "all = ").is_err());
     }
 
     // oracle: mutant two entries sharing a line, which two pull requests both rewrite, are accepted
@@ -617,6 +626,6 @@ mod tests {
     fn rejects_two_entries_on_one_line() {
         let manifest = "all = [\n    \"clipboard\", \"rdpdr\",\n    \"sound\",\n]\n";
 
-        assert!(check_sorted_array(manifest, "all = [").is_err());
+        assert!(check_sorted_array(manifest, "all = ").is_err());
     }
 }
