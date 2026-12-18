@@ -14,7 +14,7 @@ use md5::{Digest as _, Md5};
 use proptest::prelude::*;
 use rc4::{KeyInit as _, Rc4, StreamCipher as _};
 use rstest::rstest;
-use sha1::{Digest as _, Sha1};
+use sha1::Sha1;
 
 const PAD1: [u8; 40] = [0x36; 40];
 const PAD2: [u8; 48] = [0x5c; 48];
