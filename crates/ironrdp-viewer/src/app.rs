@@ -599,6 +599,9 @@ impl RpcApp {
             WindowEvent::Resized(size) => {
                 // The window opens at `initial_window_size`, and a minimized one has no client area, so neither is a
                 // size the user chose.
+                //
+                // UNTESTED: winit reports `Resized` only for a live window; keep `size_chosen` set here and read by
+                // `send_resize_event` and `update_rpc_frame`, so a desktop follows only a window the user sized.
                 if size.width != 0 && size.height != 0 && size != self.initial_window_size {
                     self.size_chosen = true;
                 }
