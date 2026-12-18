@@ -904,6 +904,7 @@ impl Rdpdr {
                     }
                     src.advance(CLOSE_REQUEST_PADDING_SIZE);
                 }
+                let device_id = dev_io_req.device_id;
                 let req = ServerDriveIoRequest::decode_or_unsupported(dev_io_req, src).map_err(|e| decode_err!(e))?;
                 // Directory control requests with an undescribed minor function have no defined body,
                 // so their decoding consumes everything and this check never rejects them.
@@ -915,7 +916,7 @@ impl Rdpdr {
                     Err(unsupported) => {
                         let response = Self::unsupported_drive_io_response(unsupported);
                         return Ok(match &mut self.backend {
-                            Some(backend) => backend.queue_drive_rejection(response),
+                            Some(backend) => backend.queue_drive_rejection(device_id, response),
                             None => vec![response],
                         });
                     }

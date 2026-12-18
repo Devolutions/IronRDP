@@ -123,9 +123,9 @@ impl RdpdrBackend for WasmRdpdrBackend {
         }
     }
 
-    fn queue_drive_rejection(&mut self, message: SvcMessage) -> Vec<SvcMessage> {
+    fn queue_drive_rejection(&mut self, device_id: u32, message: SvcMessage) -> Vec<SvcMessage> {
         match &mut self.drive {
-            Some(drive) => drive.queue_rejection(message),
+            Some(drive) => drive.queue_rejection(device_id, message),
             None => vec![message],
         }
     }

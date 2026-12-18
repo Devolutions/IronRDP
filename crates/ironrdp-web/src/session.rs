@@ -4264,6 +4264,11 @@ mod tests {
         create.extend_from_slice(&0xd800u16.to_le_bytes());
         // oracle: mutant a locally rejected create or removal overtakes an earlier read.
         assert!(rdpdr.process(&create).unwrap().is_empty());
+        // A later read and queued rejection on another drive must not delay removal of 1000.
+        drive_backend(rdpdr).unwrap().handle(read_on(1001, 3)).unwrap();
+        create[4..8].copy_from_slice(&1001u32.to_le_bytes());
+        create[12..16].copy_from_slice(&4u32.to_le_bytes());
+        assert!(rdpdr.process(&create).unwrap().is_empty());
         assert!(answer_announce(rdpdr, 1000, NtStatus::ACCESS_DENIED).is_empty());
         // oracle: intent crates/ironrdp-web/INTENT.md §removal
         assert!(change_drive(rdpdr, DriveChange::Add(thesis(1000))).is_empty());

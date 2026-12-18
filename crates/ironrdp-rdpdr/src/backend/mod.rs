@@ -89,7 +89,7 @@ pub trait RdpdrBackend: AsAny + fmt::Debug + Send {
 
     /// Orders a channel-generated filesystem rejection with pending drive completions.
     /// Synchronous backends can return it immediately. The rejected path never reaches the backend.
-    fn queue_drive_rejection(&mut self, message: SvcMessage) -> Vec<SvcMessage> {
+    fn queue_drive_rejection(&mut self, _device_id: u32, message: SvcMessage) -> Vec<SvcMessage> {
         vec![message]
     }
 

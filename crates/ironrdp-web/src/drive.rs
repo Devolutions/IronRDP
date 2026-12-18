@@ -526,6 +526,8 @@ pub(crate) struct WasmDriveBackend {
     ready: BTreeMap<u64, Vec<SvcMessage>>,
     /// Rejected device IDs reserved until the indicated completion batch goes out.
     removals: HashMap<u32, u64>,
+    /// Last outstanding completion per drive, so a removal waits only for that drive.
+    last_reply: HashMap<u32, u64>,
     /// The sequence number of the IRP being handled, and whether it was deferred.
     current_seq: u64,
     deferred: bool,
@@ -615,6 +617,7 @@ impl WasmDriveBackend {
             next_out: 0,
             ready: BTreeMap::new(),
             removals: HashMap::new(),
+            last_reply: HashMap::new(),
             current_seq: 0,
             deferred: false,
             listings: HashMap::new(),
@@ -692,7 +695,7 @@ impl WasmDriveBackend {
             .map(|io| notify_response(io, NtStatus::CANCELLED))
             .collect();
         if !watches.is_empty() {
-            let place = self.take_place();
+            let place = self.take_place(device_id);
             self.ready.insert(place, watches);
         }
         self.listings.retain(|(device, _), _| *device != device_id);
@@ -743,6 +746,7 @@ impl WasmDriveBackend {
         self.pending.clear();
         self.ready.clear();
         self.removals.clear();
+        self.last_reply.clear();
         self.next_out = self.next_seq;
         self.listings.clear();
         self.files.clear();
@@ -910,7 +914,23 @@ impl WasmDriveBackend {
     /// notification that waits for a change holds nothing up: its answer goes
     /// out with the completion of the IRP that made the change.
     pub(crate) fn handle(&mut self, req: ServerDriveIoRequest) -> PduResult<Vec<SvcMessage>> {
-        self.current_seq = self.take_place();
+        let device_id = match &req {
+            ServerDriveIoRequest::ServerCreateDriveRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::DeviceCloseRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::DeviceReadRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::DeviceWriteRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::ServerDriveQueryInformationRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::ServerDriveQueryDirectoryRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::ServerDriveQueryVolumeInformationRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::ServerDriveSetInformationRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::DeviceFlushBuffersRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::ServerDriveLockControlRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::ServerDriveNotifyChangeDirectoryRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::DeviceControlRequest(req) => req.header.device_id,
+            ServerDriveIoRequest::ServerDriveQuerySecurityRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::ServerDriveSetSecurityRequest(req) => req.device_io_request.device_id,
+        };
+        self.current_seq = self.take_place(device_id);
         self.deferred = false;
         let out = self.handle_irp(req)?;
         if !self.deferred {
@@ -920,8 +940,8 @@ impl WasmDriveBackend {
     }
 
     /// A locally rejected IRP must wait for earlier JavaScript replies too.
-    pub(crate) fn queue_rejection(&mut self, message: SvcMessage) -> Vec<SvcMessage> {
-        let place = self.take_place();
+    pub(crate) fn queue_rejection(&mut self, device_id: u32, message: SvcMessage) -> Vec<SvcMessage> {
+        let place = self.take_place(device_id);
         self.ready.insert(place, vec![message]);
         self.flush()
     }
@@ -929,18 +949,19 @@ impl WasmDriveBackend {
     /// After [`Self::release`], every remaining reply for this drive is already queued.
     /// Append the removal to the last such batch without waiting for later pending reads.
     pub(crate) fn queue_removal(&mut self, device_id: u32, message: SvcMessage) -> Vec<SvcMessage> {
-        let Some(mut last) = self.ready.last_entry() else {
+        let Some(place) = self.last_reply.remove(&device_id) else {
             return vec![message];
         };
-        self.removals.insert(device_id, *last.key());
-        last.get_mut().push(message);
+        self.removals.insert(device_id, place);
+        self.ready.entry(place).or_default().push(message);
         Vec::new()
     }
 
     /// Takes the next place in the completion order.
-    fn take_place(&mut self) -> u64 {
+    fn take_place(&mut self, device_id: u32) -> u64 {
         let place = self.next_seq;
         self.next_seq += 1;
+        self.last_reply.insert(device_id, place);
         place
     }
 
@@ -952,6 +973,7 @@ impl WasmDriveBackend {
             self.next_out += 1;
         }
         self.removals.retain(|_, place| *place >= self.next_out);
+        self.last_reply.retain(|_, place| *place >= self.next_out);
         out
     }
 
@@ -1962,7 +1984,7 @@ mod tests {
             information: Information::empty(),
         }));
         let mut browser = crate::rdpdr::WasmRdpdrBackend::new(None, Vec::new(), Some(backend));
-        assert!(browser.queue_drive_rejection(rejection).is_empty());
+        assert!(browser.queue_drive_rejection(100, rejection).is_empty());
         let backend = browser.drive_mut().unwrap();
         // A change notification waits for a change and holds nothing up.
         backend
