@@ -521,7 +521,6 @@ fn deliver(from: &mut NanoConnection, to: &mut NanoConnection) {
     }
 }
 
-// oracle: contract NanoConnection as documented in crates/ironrdp-rdpnano/PROTOCOL.md §SRTP packet layout (the connection drops RTCP before the filter, protected or not, without checking its tag)
 // oracle: mutant RTCP handed to the SRTP filter on a protected connection
 #[test]
 fn protected_connection_drops_rtcp_before_the_filter() {
