@@ -3039,3 +3039,21 @@ pub fn srtp(data: &[u8]) {
         }
     }
 }
+
+/// Decodes MS-RDPEWA messages from untrusted bytes: a request as the client does, and a `GET_CREDENTIALS` response as
+/// the server does, checking that a credential list that decodes survives an encode and decode unchanged.
+pub fn rdpewa_credentials(data: &[u8]) {
+    use ironrdp_rdpewa::{CredentialMetadata, RdpewaRequest, RdpewaResponse};
+
+    let _ = RdpewaRequest::decode(data);
+    if let Ok(response) = RdpewaResponse::decode(data) {
+        let _ = CredentialMetadata::decode_list(&response.payload);
+    }
+    if let Ok(credentials) = CredentialMetadata::decode_list(data) {
+        let payload = CredentialMetadata::encode_list(&credentials).expect("a decoded credential list encodes");
+        assert_eq!(
+            CredentialMetadata::decode_list(&payload).expect("an encoded credential list decodes"),
+            credentials
+        );
+    }
+}

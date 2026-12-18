@@ -291,3 +291,9 @@ fn rdpnano_ice_oracle_accepts_what_the_writers_normalize() {
 fn check_keyboard_layout_events() {
     check!(keyboard_layout_events);
 }
+
+// oracle: property round-trip, over the MS-RDPEWA 2.2.2.2 example response, bare and behind an S_OK HRESULT
+#[test]
+fn check_rdpewa_credentials() {
+    check!(rdpewa_credentials);
+}
