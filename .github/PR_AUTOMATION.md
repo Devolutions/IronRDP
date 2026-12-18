@@ -220,6 +220,9 @@ Final publication rechecks the current head before mutation.
 ## Protocol corpus
 
 The protocol specialist reads the Microsoft Open Specifications as inert data under `review-sources/windows-protocols`.
+The test specialist reads the same corpus to verify expected behavior tied to a specification, including when the test specialist is selected independently.
+If the corpus is unavailable, the test specialist can still review the tests and flag expectations it could not verify.
+The test specialist's workflow summary records the downloaded corpus commit or reports reduced coverage when the corpus is unavailable.
 The workflow fetches the latest `awakecoding/openspecs` master without credentials and copies only allowlisted regular Markdown files.
 It excludes skills, instruction files, symlinks, submodules, executables, and workflow metadata.
 
