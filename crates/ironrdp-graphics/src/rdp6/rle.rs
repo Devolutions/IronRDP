@@ -8,11 +8,11 @@ use ironrdp_core::WriteCursor;
 /// special mode segment, which repeats last decoded byte in scanline 32 + raw_bytes_count times
 const MAX_DECODED_SEGMENT_SIZE: usize = 47;
 
-/// Minimum repeat count for an RLE run in an [MS-RDPEGDI] 2.2.2.5.1.2 segment.
+/// Minimum repeat count for an RLE run in an MS-RDPEGDI [2.2.2.5.1.2] "RDP 6.0 RLE Segment (RDP6_RLE_SEGMENT)".
 ///
-/// Control-byte run nibbles `1` and `2` are reserved for special 16+ and 32+ byte long-run
-/// segments, so a run appended to raw bytes must repeat at least 3 times (at least 4 identical
-/// values including the preceding raw byte).
+/// Control-byte run nibbles `1` and `2` are reserved for special 16+ and 32+ byte long-run segments, so a run appended to raw bytes must repeat at least 3 times (at least 4 identical values including the preceding raw byte).
+///
+/// [2.2.2.5.1.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi/f7e4c717-669e-4f31-8b34-e8f5ab2e107e
 const MIN_RLE_RUN_LENGTH: usize = 3;
 
 #[derive(Debug)]
@@ -337,11 +337,11 @@ impl RlePlaneEncoder {
 
         if run > 0 {
             match run {
-                short @ 1..=MIN_RLE_RUN_LENGTH => {
-                    written += self.encode_segment(&[last; MIN_RLE_RUN_LENGTH][..short], 0, dst)?;
+                1..=MIN_RLE_RUN_LENGTH => {
+                    written += self.encode_segment(&[last; MIN_RLE_RUN_LENGTH][..run], 0, dst)?;
                 }
-                long => {
-                    written += self.encode_segment(&[last], long - 1, dst)?;
+                _ => {
+                    written += self.encode_segment(&[last], run - 1, dst)?;
                 }
             }
         }
