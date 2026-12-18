@@ -8838,7 +8838,8 @@ mod tests {
         runtime.block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let peer = listener.local_addr().unwrap();
-            let replacement = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target_host = "127.0.0.1";
+            let replacement = tokio::net::TcpListener::bind((target_host, 0)).await.unwrap();
             let target_peer = replacement.local_addr().unwrap();
             let mut config = test_config_builder()
                 .with_destination(crate::config::Destination::from_parts("127.0.0.2", target_peer.port()))
@@ -8860,8 +8861,8 @@ mod tests {
             );
             assert_eq!(config.destination().name(), "127.0.0.2");
             let target = ServerRedirectionPdu {
-                target_net_address: Some(target_peer.ip().to_string()),
-                target_fqdn: Some("127.0.0.3".to_owned()),
+                target_net_address: Some(target_host.into()),
+                target_fqdn: Some("127.0.0.3".into()),
                 ..Default::default()
             };
             crate::redirection::apply_server_redirection(&mut config, &target).unwrap();
