@@ -991,6 +991,7 @@ dependencies = [
  "base64",
  "ironrdp-core",
  "ironrdp-rdpeudp",
+ "ironrdp-srtp",
  "sha2",
  "tracing",
 ]

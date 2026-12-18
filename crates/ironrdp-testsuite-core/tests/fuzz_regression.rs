@@ -136,6 +136,18 @@ fn check_srtp() {
     check!(srtp);
 }
 
+// The seeds are hand-built, not crash reproductions.
+// `seed-round-trips-and-handshake.bin` holds a round trip for each profile, the second one with sequence number 0xFFFF,
+// a forged datagram between them, and a connection handshake request sent in the clear then protected.
+// `seed-srtcp-receive.bin` drives the SRTCP receive path.
+// oracle: property round-trip (a receiver restores, in order, every packet its sender protected, and refuses it the
+// second time, on the SRTP and the SRTCP path); reference rdpnanoTransport.dll
+// 3.2611.21002 as recorded in crates/ironrdp-rdpnano/PROTOCOL.md §SRTP packet layout (the 64-packet replay window)
+#[test]
+fn check_rdpnano_srtp() {
+    check!(rdpnano_srtp);
+}
+
 // oracle: spec crates/ironrdp-fuzzing/src/oracles/mod.rs §nscodec_decode (no panic, four bytes per pixel on success; hand-built coverage seeds for a raw 2x2 stream and a subsampled 3x3 stream, not crash reproductions)
 #[test]
 fn check_nscodec_decode() {

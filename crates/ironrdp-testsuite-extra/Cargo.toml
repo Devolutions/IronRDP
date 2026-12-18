@@ -67,7 +67,7 @@ ironrdp-rdpemt = { path = "../ironrdp-rdpemt", features = ["std"] }
 ironrdp-rdpeudp = { path = "../ironrdp-rdpeudp", features = ["std"] }
 ironrdp-rdpeudp-tokio.path = "../ironrdp-rdpeudp-tokio"
 ironrdp-rdpnano.path = "../ironrdp-rdpnano"
-ironrdp-rdpnano-tokio = { path = "../ironrdp-rdpnano-tokio", features = ["dtls"] }
+ironrdp-rdpnano-tokio = { path = "../ironrdp-rdpnano-tokio", features = ["dtls", "srtp"] }
 ironrdp-rdpeusb.path = "../ironrdp-rdpeusb"
 ironrdp-rdptwain.path = "../ironrdp-rdptwain"
 ironrdp-rdptwain-native = { path = "../ironrdp-rdptwain-native", features = ["__test"] }
