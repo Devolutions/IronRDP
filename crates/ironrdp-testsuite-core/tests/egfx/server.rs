@@ -2342,6 +2342,213 @@ fn test_close_reopen_clears_stale_frame_window_and_output() {
     );
 }
 
+fn avc420_server(width: u16, height: u16) -> (GraphicsPipelineServer, u16) {
+    let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
+    let caps = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V8_1 {
+        flags: CapabilitiesV81Flags::AVC420_ENABLED,
+    }]));
+    server.process(0, &encode_pdu(&caps)).unwrap();
+    let surface = server.create_surface(width, height).unwrap();
+    server.drain_output();
+    (server, surface)
+}
+
+// oracle: mutant try_send_avc420_frame skips region validation, queuing invalid regions or panicking on QP 64
+#[rstest]
+#[case::out_of_bounds_width(Avc420Region::new(0, 0, 40, 16, 22, 100))]
+#[case::empty_rect(Avc420Region::new(4, 0, 4, 16, 22, 100))]
+#[case::inverted_rect(Avc420Region::new(16, 0, 4, 16, 22, 100))]
+// oracle: spec MS-RDPEGFX §2.2.4.4.2 and ITU-H.264 §§7.4.2.1.1/7.4.3 (8-bit QP 0..=51)
+#[case::qp_above_max(Avc420Region::new(0, 0, 32, 32, 52, 100))]
+// oracle: spec MS-RDPEGFX §2.2.4.4.2 and ITU-H.264 §§7.4.2.1.1/7.4.3 (8-bit QP 0..=51; QP 64 also overflows the 6-bit field)
+#[case::qp_64(Avc420Region::new(0, 0, 32, 32, 64, 100))]
+// oracle: spec MS-RDPEGFX §2.2.4.4.2 (quality 0..=100)
+#[case::quality_above_max(Avc420Region::new(0, 0, 32, 32, 22, 101))]
+fn try_send_avc420_frame_rejects_invalid_and_out_of_bounds_regions(#[case] region: Avc420Region) {
+    let (mut server, surface) = avc420_server(32, 32);
+
+    assert_eq!(
+        server.try_send_avc420_frame(surface, &[0, 0, 0, 1, 0x65], &[region], 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: spec MS-RDPEGFX §2.2.4.4.2 and ITU-H.264 §§7.4.2.1.1/7.4.3 (8-bit QP 0..=51)
+#[test]
+fn try_send_avc420_frame_accepts_max_qp() {
+    let (mut server, surface) = avc420_server(32, 32);
+    let max_qp_region = Avc420Region::new(0, 0, 32, 32, 51, 100);
+
+    server
+        .try_send_avc420_frame(surface, &[0, 0, 0, 1, 0x65], &[max_qp_region], 0)
+        .expect("QP 51 is the valid maximum for 8-bit H.264");
+    assert!(server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 1);
+}
+
+// oracle: mutant rejecting empty regions breaks callers relying on full-surface fallback
+#[test]
+fn try_send_avc420_frame_preserves_empty_regions_full_surface_fallback() {
+    let (mut server, surface) = avc420_server(32, 24);
+
+    server
+        .try_send_avc420_frame(surface, &[0, 0, 0, 1, 0x65], &[], 16)
+        .expect("empty AVC420 regions fall back to full surface");
+
+    let pdus = decode_drained_pdus(&mut server);
+    assert!(matches!(
+        &pdus[1],
+        GfxPdu::WireToSurface1(pdu)
+            if pdu.codec_id == Codec1Type::Avc420
+                && pdu.destination_rectangle == ExclusiveRectangle { left: 0, top: 0, right: 32, bottom: 24 }
+    ));
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Avc444RegionSeam {
+    Avc444Stream1,
+    Avc444Stream2,
+    Avc444v2Stream1,
+    Avc444v2Stream2,
+}
+
+fn avc444_server(width: u16, height: u16) -> (GraphicsPipelineServer, u16) {
+    let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
+    let caps = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V10_4 {
+        flags: CapabilitiesV104Flags::empty(),
+    }]));
+    server.process(0, &encode_pdu(&caps)).unwrap();
+    let surface = server.create_surface(width, height).unwrap();
+    server.drain_output();
+    (server, surface)
+}
+
+fn submit_avc444_regions(
+    server: &mut GraphicsPipelineServer,
+    surface: u16,
+    seam: Avc444RegionSeam,
+    regions: &[Avc420Region],
+) -> Result<u32, FrameSubmissionError> {
+    let valid = [Avc420Region::full_frame(32, 32, 22)];
+    let nal = [0, 0, 0, 1, 0x65];
+    match seam {
+        Avc444RegionSeam::Avc444Stream1 => server.try_send_avc444_frame(surface, &nal, regions, None, None, 0),
+        Avc444RegionSeam::Avc444Stream2 => {
+            server.try_send_avc444_frame(surface, &nal, &valid, Some(&nal), Some(regions), 0)
+        }
+        Avc444RegionSeam::Avc444v2Stream1 => {
+            server.try_send_avc444v2_frame(surface, Encoding::LUMA, &nal, regions, None, None, 0)
+        }
+        Avc444RegionSeam::Avc444v2Stream2 => server.try_send_avc444v2_frame(
+            surface,
+            Encoding::LUMA_AND_CHROMA,
+            &nal,
+            &valid,
+            Some(&nal),
+            Some(regions),
+            0,
+        ),
+    }
+}
+
+// oracle: mutant AVC444 and AVC444v2 skip region validation, queuing invalid regions or panicking on QP 64
+#[rstest]
+#[case::out_of_bounds_width(Avc420Region::new(0, 0, 40, 16, 22, 100))]
+#[case::empty_rect(Avc420Region::new(4, 0, 4, 16, 22, 100))]
+#[case::inverted_rect(Avc420Region::new(16, 0, 4, 16, 22, 100))]
+// oracle: spec MS-RDPEGFX §2.2.4.4.2 and ITU-H.264 §§7.4.2.1.1/7.4.3 (8-bit QP 0..=51)
+#[case::qp_above_max(Avc420Region::new(0, 0, 32, 32, 52, 100))]
+// oracle: spec MS-RDPEGFX §2.2.4.4.2 and ITU-H.264 §§7.4.2.1.1/7.4.3 (8-bit QP 0..=51; QP 64 also overflows the 6-bit field)
+#[case::qp_64(Avc420Region::new(0, 0, 32, 32, 64, 100))]
+// oracle: spec MS-RDPEGFX §2.2.4.4.2 (quality 0..=100)
+#[case::quality_above_max(Avc420Region::new(0, 0, 32, 32, 22, 101))]
+fn try_send_avc444_frames_reject_invalid_and_out_of_bounds_regions(
+    #[case] bad_region: Avc420Region,
+    #[values(
+        Avc444RegionSeam::Avc444Stream1,
+        Avc444RegionSeam::Avc444Stream2,
+        Avc444RegionSeam::Avc444v2Stream1,
+        Avc444RegionSeam::Avc444v2Stream2
+    )]
+    seam: Avc444RegionSeam,
+) {
+    let (mut server, surface) = avc444_server(32, 32);
+
+    assert_eq!(
+        submit_avc444_regions(&mut server, surface, seam, &[bad_region]),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: mutant accepting empty AVC444 region lists queues a frame clients paint nothing for
+#[rstest]
+fn try_send_avc444_frames_reject_empty_region_lists(
+    #[values(
+        Avc444RegionSeam::Avc444Stream1,
+        Avc444RegionSeam::Avc444Stream2,
+        Avc444RegionSeam::Avc444v2Stream1,
+        Avc444RegionSeam::Avc444v2Stream2
+    )]
+    seam: Avc444RegionSeam,
+) {
+    let (mut server, surface) = avc444_server(32, 32);
+
+    assert_eq!(
+        submit_avc444_regions(&mut server, surface, seam, &[]),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: mutant half-specified chroma arguments silently downgrade to luma-only instead of rejecting
+#[rstest]
+#[case::data_without_regions(true, false)]
+#[case::regions_without_data(false, true)]
+fn try_send_avc444_frame_rejects_half_specified_chroma(#[case] has_data: bool, #[case] has_regions: bool) {
+    let (mut server, surface) = avc444_server(32, 32);
+    let nal = [0, 0, 0, 1, 0x65];
+    let regions = [Avc420Region::full_frame(32, 32, 22)];
+
+    assert_eq!(
+        server.try_send_avc444_frame(
+            surface,
+            &nal,
+            &regions,
+            has_data.then_some(&nal[..]),
+            has_regions.then_some(&regions[..]),
+            0,
+        ),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: spec MS-RDPEGFX §2.2.4.4.2 and ITU-H.264 §§7.4.2.1.1/7.4.3 (8-bit QP 0..=51)
+#[rstest]
+fn try_send_avc444_frames_accept_max_qp(
+    #[values(
+        Avc444RegionSeam::Avc444Stream1,
+        Avc444RegionSeam::Avc444Stream2,
+        Avc444RegionSeam::Avc444v2Stream1,
+        Avc444RegionSeam::Avc444v2Stream2
+    )]
+    seam: Avc444RegionSeam,
+) {
+    let (mut server, surface) = avc444_server(32, 32);
+    let max_qp_region = Avc420Region::new(0, 0, 32, 32, 51, 100);
+
+    submit_avc444_regions(&mut server, surface, seam, &[max_qp_region])
+        .expect("QP 51 is the valid maximum for 8-bit H.264");
+    assert!(server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 1);
+}
+
 fn avc420_alpha_server(
     client_caps: CapabilitySet,
     width: u16,
