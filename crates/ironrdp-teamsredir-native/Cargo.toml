@@ -28,7 +28,7 @@ webview = ["dep:webview2-com", "dep:windows", "dep:windows-core"]
 
 [dependencies]
 ironrdp-dvc = { version = "0.10", path = "../ironrdp-dvc" } # public
-ironrdp-pdu = { version = "0.11", path = "../ironrdp-pdu" } # public
+ironrdp-pdu = { version = "0.12", path = "../ironrdp-pdu" } # public
 ironrdp-svc = { version = "0.10", path = "../ironrdp-svc" } # public
 ironrdp-teamsredir = { version = "0.1.0", path = "../ironrdp-teamsredir" } # public
 tracing = { version = "0.1", features = ["log"] }

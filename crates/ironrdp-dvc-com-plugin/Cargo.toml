@@ -20,7 +20,7 @@ test = false
 
 [target.'cfg(windows)'.dependencies]
 ironrdp-core = { path = "../ironrdp-core", version = "0.3" }
-ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11.1" } # public (PduResult type)
+ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.12.0" } # public (PduResult type)
 ironrdp-dvc = { path = "../ironrdp-dvc", version = "0.10.1" } # public
 ironrdp-svc = { path = "../ironrdp-svc", version = "0.10.1" } # public (SvcMessage type)
 tracing = { version = "0.1", features = ["log"] }

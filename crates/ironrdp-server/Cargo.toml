@@ -60,8 +60,8 @@ ironrdp-connector = { path = "../ironrdp-connector", version = "0.13.0" } # publ
 ironrdp-core = { path = "../ironrdp-core", version = "0.3" }
 ironrdp-egfx = { path = "../ironrdp-egfx", version = "0.5", optional = true }
 ironrdp-error = { path = "../ironrdp-error", version = "0.2", features = ["std"] } # public
-ironrdp-nscodec = { path = "../ironrdp-nscodec", version = "0.4", optional = true, features = ["encoder"] }
-ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11" } # public
+ironrdp-nscodec = { path = "../ironrdp-nscodec", version = "0.5", optional = true, features = ["encoder"] }
+ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.12" } # public
 ironrdp-svc = { path = "../ironrdp-svc", version = "0.10" } # public
 ironrdp-server-session = { path = "../ironrdp-server-session", version = "0.1.0" } # public
 ironrdp-cliprdr = { path = "../ironrdp-cliprdr", version = "0.9" } # public
@@ -70,7 +70,7 @@ ironrdp-echo = { path = "../ironrdp-echo", version = "0.6" } # public
 ironrdp-dvc = { path = "../ironrdp-dvc", version = "0.10" } # public
 ironrdp-tokio = { path = "../ironrdp-tokio", version = "0.13.0", features = ["reqwest"] }
 ironrdp-acceptor = { path = "../ironrdp-acceptor", version = "0.13.0" } # public
-ironrdp-graphics = { path = "../ironrdp-graphics", version = "0.11.2" } # public
+ironrdp-graphics = { path = "../ironrdp-graphics", version = "0.12.0" } # public
 ironrdp-rdpdr = { path = "../ironrdp-rdpdr", version = "0.9" } # public
 ironrdp-rdpsnd = { path = "../ironrdp-rdpsnd", version = "0.11" } # public
 ironrdp-rdpei = { path = "../ironrdp-rdpei", version = "0.3" } # public

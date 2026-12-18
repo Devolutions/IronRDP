@@ -23,7 +23,7 @@ rdpsec = ["dep:ironrdp-rdpsec"]
 
 [dependencies]
 ironrdp-core = { path = "../ironrdp-core", version = "0.3" } # public
-ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11.1", features = ["alloc", "std"] } # public
+ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.12.0", features = ["alloc", "std"] } # public
 ironrdp-rdpsec = { path = "../ironrdp-rdpsec", version = "0.1", optional = true } # public
 bitflags = "2.11"
 

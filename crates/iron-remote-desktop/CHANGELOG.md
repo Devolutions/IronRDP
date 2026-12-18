@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.8.2](https://github.com/Devolutions/IronRDP/compare/iron-remote-desktop-v0.8.1...iron-remote-desktop-v0.8.2)] - 2026-12-18
+
+### <!-- 7 -->Build
+
+- Require `tracing-subscriber` 0.3.16 or later, the oldest version that provides what this crate uses ([#2732](https://github.com/Devolutions/IronRDP/issues/2732)) ([37ef112236](https://github.com/Devolutions/IronRDP/commit/37ef112236697d6a90c415aaa7dcf0f87c9306a6))
+
+
+
 ## [[0.8.1](https://github.com/Devolutions/IronRDP/compare/iron-remote-desktop-v0.8.0...iron-remote-desktop-v0.8.1)] - 2026-10-27
 
 ### <!-- 1 -->Features
