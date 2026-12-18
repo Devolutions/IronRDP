@@ -24,7 +24,9 @@ const SERVER_CLIENT_HASH_MAGIC: &[u8] = b"CredSSP Server-To-Client Binding Hash\
 /// credentials.
 /// The provider authenticates the user and protects those messages, for example with the operating system's SSPI.
 /// A provider that needs a KDC reaches it itself, so the exchange never sends a request to the caller's network client.
+/// Its calls may block the calling thread meanwhile, which [`CredsspSequence::uses_security_provider`] tells drivers.
 ///
+/// [`CredsspSequence::uses_security_provider`]: super::CredsspSequence::uses_security_provider
 /// [\[MS-CSSP\] 3.1.5 Processing Events and Sequencing Rules]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-cssp/385a7489-d46b-464c-b224-f7340e308a5c
 pub trait CredsspSecurityProvider: Send + Sync + fmt::Debug + RefUnwindSafe {
     /// Starts the client security context of one CredSSP exchange.

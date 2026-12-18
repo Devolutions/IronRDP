@@ -13,6 +13,7 @@ mod clipboard_completion;
 mod cliprdr_native;
 #[cfg(windows)]
 mod credssp_backend;
+mod credssp_provider;
 mod daemon_teams_video;
 mod directstream;
 mod dsgfx;

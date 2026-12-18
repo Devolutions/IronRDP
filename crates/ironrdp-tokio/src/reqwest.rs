@@ -17,6 +17,17 @@ impl NetworkClient for ReqwestNetworkClient {
     async fn send(&mut self, network_request: &sspi::generator::NetworkRequest) -> ConnectorResult<Vec<u8>> {
         ReqwestNetworkClient::send_request(self, network_request).await
     }
+
+    /// Runs `f` on Tokio's blocking thread pool, which a current-thread runtime also provides.
+    async fn run_blocking<F, T>(&mut self, f: F) -> ConnectorResult<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        tokio::task::spawn_blocking(f)
+            .await
+            .map_err(|e| custom_err!("blocking task", e))
+    }
 }
 
 impl ReqwestNetworkClient {

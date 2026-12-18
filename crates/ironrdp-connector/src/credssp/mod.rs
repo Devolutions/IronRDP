@@ -267,6 +267,14 @@ impl CredsspSequence {
         self.is_finished() && self.kerberos == Some(true)
     }
 
+    /// Whether a [`CredsspSecurityProvider`] authenticates this exchange instead of sspi.
+    ///
+    /// [`Self::process_ts_request`] then completes without network requests, but the provider may block the calling
+    /// thread while it reaches a KDC or a smart card, so an asynchronous driver runs it where blocking is acceptable.
+    pub fn uses_security_provider(&self) -> bool {
+        matches!(self.client, Client::Provider(_))
+    }
+
     #[cfg(all(feature = "__test", feature = "remote-guard"))]
     #[doc(hidden)]
     pub fn __test_is_finished(&self) -> bool {
