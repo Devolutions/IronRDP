@@ -1,6 +1,19 @@
 #![allow(clippy::needless_lifetimes)] // Diplomat requires lifetimes
 pub mod network;
 
+/// The backend CredSSP authenticates with unless `ClientConnector::set_sspi_backend` selects another.
+pub(crate) fn default_sspi_backend() -> ffi::SspiBackend {
+    if cfg!(all(windows, feature = "native-sspi")) {
+        ffi::SspiBackend::Windows
+    } else {
+        ffi::SspiBackend::Sspi
+    }
+}
+
+pub(crate) fn windows_sspi_unavailable() -> ironrdp::connector::ConnectorError {
+    ironrdp::connector::general_err!("the Windows SSPI requires a Windows build with the native-sspi feature")
+}
+
 #[diplomat::bridge]
 pub mod ffi {
 
@@ -62,6 +75,18 @@ pub mod ffi {
         Kerberos,
     }
 
+    /// The implementation of the security packages that CredSSP authenticates with.
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum SspiBackend {
+        /// The sspi crate, available on every platform.
+        Sspi,
+        /// The Windows SSPI, available in Windows builds with the `native-sspi` feature.
+        ///
+        /// Windows locates the KDC itself, so the KDC of a [`KerberosConfig`] is ignored and the exchange makes no
+        /// network requests. A smart card must be a device whose minidriver publishes its certificate.
+        Windows,
+    }
+
     #[diplomat::opaque_mut]
     pub struct CredsspSequence(pub ironrdp::connector::credssp::CredsspSequence);
 
@@ -102,6 +127,7 @@ pub mod ffi {
             package: CredsspPackage,
             kerberos_config: Option<&KerberosConfig>,
         ) -> Result<Box<CredsspSequenceInitResult>, Box<IronRdpError>> {
+            let sspi_backend = connector.3;
             let Some(connector) = connector.0.as_ref() else {
                 return Err(ValueConsumedError::for_item("connector").into());
             };
@@ -109,6 +135,7 @@ pub mod ffi {
             match connector.state {
                 ClientConnectorState::Credssp { selected_protocol } => Self::init_with_selected_protocol(
                     connector,
+                    sspi_backend,
                     server_name,
                     server_public_key,
                     selected_protocol,
@@ -131,6 +158,7 @@ pub mod ffi {
             package: CredsspPackage,
             kerberos_config: Option<&KerberosConfig>,
         ) -> Result<Box<CredsspSequenceInitResult>, Box<IronRdpError>> {
+            let sspi_backend = connector.3;
             let Some(connector) = connector.0.as_ref() else {
                 return Err(ValueConsumedError::for_item("connector").into());
             };
@@ -139,6 +167,7 @@ pub mod ffi {
                 .ok_or_else(|| ironrdp::connector::general_err!("invalid security protocol"))?;
             Self::init_with_selected_protocol(
                 connector,
+                sspi_backend,
                 server_name,
                 server_public_key,
                 selected_protocol,
@@ -149,6 +178,7 @@ pub mod ffi {
 
         fn init_with_selected_protocol(
             connector: &ironrdp::connector::ClientConnector,
+            sspi_backend: SspiBackend,
             server_name: &str,
             server_public_key: &[u8],
             selected_protocol: ironrdp::pdu::nego::SecurityProtocol,
@@ -171,14 +201,34 @@ pub mod ffi {
                 CredsspPackage::Negotiate => CredsspAuth::Negotiate(kerberos_config),
                 CredsspPackage::Kerberos => CredsspAuth::Kerberos(kerberos_config),
             };
-            let (credssp_sequence, ts_request) = ironrdp::connector::credssp::CredsspSequence::init(
-                connector.config.credentials.clone(),
-                connector.config.domain.as_deref(),
-                selected_protocol,
-                server_name.into(),
-                server_public_key.to_owned(),
-                auth,
-            )?;
+            let credentials = connector.config.credentials.clone();
+            let domain = connector.config.domain.as_deref();
+            let server_name = server_name.into();
+            let server_public_key = server_public_key.to_owned();
+            let (credssp_sequence, ts_request) = match sspi_backend {
+                SspiBackend::Sspi => ironrdp::connector::credssp::CredsspSequence::init(
+                    credentials,
+                    domain,
+                    selected_protocol,
+                    server_name,
+                    server_public_key,
+                    auth,
+                )?,
+                // UNTESTED: the FFI tests build without `native-sspi`, so nothing checks that this arm authenticates
+                // through Windows; check with a .NET connection from a build with the feature when changing it.
+                #[cfg(all(windows, feature = "native-sspi"))]
+                SspiBackend::Windows => ironrdp::connector::credssp::CredsspSequence::init_with_provider(
+                    credentials,
+                    domain,
+                    selected_protocol,
+                    server_name,
+                    server_public_key,
+                    auth,
+                    &ironrdp_sspi_native::WindowsSspi,
+                )?,
+                #[cfg(not(all(windows, feature = "native-sspi")))]
+                SspiBackend::Windows => return Err(super::windows_sspi_unavailable().into()),
+            };
 
             Ok(Box::new(CredsspSequenceInitResult {
                 credssp_sequence: Some(Box::new(CredsspSequence(credssp_sequence))),

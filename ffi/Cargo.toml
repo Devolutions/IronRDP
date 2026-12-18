@@ -11,6 +11,10 @@ doc = false
 test = false
 doctest = false
 
+[features]
+# Authenticate CredSSP with the Windows SSPI by default on Windows; see `SspiBackend`.
+native-sspi = ["dep:ironrdp-sspi-native"]
+
 [dependencies]
 diplomat = { git = "https://github.com/Devolutions/diplomat", tag = "0.17.0-devo.3" }
 diplomat-runtime = { git = "https://github.com/Devolutions/diplomat", tag = "0.17.0-devo.3" }
@@ -35,6 +39,9 @@ ironrdp-rdpdr-native.path = "../crates/ironrdp-rdpdr-native"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-foundation = { version = "0.2", features = ["NSThread"] }
+
+[target.'cfg(windows)'.dependencies]
+ironrdp-sspi-native = { path = "../crates/ironrdp-sspi-native", optional = true }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"
