@@ -85,11 +85,7 @@ impl EncodedString {
             return Err(ConversionError::EmbeddedNul);
         }
         let bytes = match encoding {
-            Encoding::Unicode => {
-                let mut bytes = Vec::with_capacity(crate::utf16_byte_len(text));
-                bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
-                bytes
-            }
+            Encoding::Unicode => crate::repr::encode_utf16le(text),
             Encoding::Ansi(65001) => text.as_bytes().to_vec(),
             Encoding::Ansi(page) => {
                 let mut bytes = encode(page, text).ok_or(ConversionError::InvalidEncoding)?;

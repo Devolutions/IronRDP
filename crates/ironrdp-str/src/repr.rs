@@ -12,6 +12,14 @@ use core::fmt;
 
 use crate::InvalidUtf16;
 
+pub(crate) fn encode_utf16le(text: &str) -> Vec<u8> {
+    // UNTESTED: Reallocation can leave secret bytes in freed memory.
+    // Keep the initial capacity large enough for every UTF-16 unit, including surrogate pairs.
+    let mut bytes = Vec::with_capacity(crate::utf16_byte_len(text));
+    bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    bytes
+}
+
 // ── StringRepr ────────────────────────────────────────────────────────────────
 
 /// The internal representation of an RDP string field value.
@@ -102,17 +110,8 @@ impl StringRepr {
     /// For `Native`, or on big-endian targets, this encodes to UTF-16LE and allocates.
     pub(crate) fn as_wire_bytes(&self) -> Cow<'_, [u8]> {
         match self {
-            Self::Wire(units) => {
-                #[cfg(target_endian = "little")]
-                {
-                    Cow::Borrowed(bytemuck::cast_slice(units.as_slice()))
-                }
-                #[cfg(not(target_endian = "little"))]
-                {
-                    Cow::Owned(units.iter().flat_map(|u| u.to_le_bytes()).collect())
-                }
-            }
-            Self::Native(s) => Cow::Owned(s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()),
+            Self::Wire(units) => crate::utf16_units_to_le_bytes(units),
+            Self::Native(s) => Cow::Owned(encode_utf16le(s)),
         }
     }
 
