@@ -12,10 +12,10 @@ use windows::Win32::Security::Authentication::Identity::{
     AcquireCredentialsHandleW, CompleteAuthToken, DecryptMessage, DeleteSecurityContext, EncryptMessage,
     FreeContextBuffer, FreeCredentialsHandle, ISC_REQ_ALLOCATE_MEMORY, ISC_REQ_FLAGS, ISC_RET_CONFIDENTIALITY,
     ISC_RET_INTEGRITY, InitializeSecurityContextW, MakeSignature, QueryContextAttributesW, SEC_WINNT_AUTH_IDENTITY_EXW,
-    SEC_WINNT_AUTH_IDENTITY_VERSION, SECBUFFER_DATA, SECBUFFER_EMPTY, SECBUFFER_PADDING, SECBUFFER_STREAM,
-    SECBUFFER_TOKEN, SECBUFFER_VERSION, SECPKG_ATTR_NEGOTIATION_INFO, SECPKG_ATTR_SIZES, SECPKG_CRED_OUTBOUND,
-    SECURITY_NATIVE_DREP, SecBuffer, SecBufferDesc, SecPkgContext_NegotiationInfoW, SecPkgContext_Sizes,
-    VerifySignature,
+    SEC_WINNT_AUTH_IDENTITY_VERSION, SECBUFFER_CHANNEL_BINDINGS, SECBUFFER_DATA, SECBUFFER_EMPTY, SECBUFFER_PADDING,
+    SECBUFFER_STREAM, SECBUFFER_TOKEN, SECBUFFER_VERSION, SECPKG_ATTR_NEGOTIATION_INFO, SECPKG_ATTR_SIZES,
+    SECPKG_CRED_OUTBOUND, SECURITY_NATIVE_DREP, SecBuffer, SecBufferDesc, SecPkgContext_NegotiationInfoW,
+    SecPkgContext_Sizes, VerifySignature,
 };
 use windows::Win32::Security::Credentials::{
     CERT_CREDENTIAL_INFO, CertCredential, CredFree, CredMarshalCredentialW, SecHandle,
@@ -112,6 +112,8 @@ pub struct ClientContext {
     requirements: ClientRequestFlags,
     /// The service principal name, null-terminated.
     target_name: Option<Vec<u16>>,
+    /// The `SEC_CHANNEL_BINDINGS` structure of every `InitializeSecurityContextW` call.
+    channel_bindings: Option<Vec<u8>>,
     established: Option<Established>,
 }
 
@@ -171,8 +173,28 @@ impl ClientContext {
             package,
             requirements: requirements - ClientRequestFlags::ALLOCATE_MEMORY,
             target_name: target_name.map(|name| name.encode_utf16().chain(core::iter::once(0)).collect()),
+            channel_bindings: None,
             established: None,
         })
+    }
+
+    /// Binds the tokens to the channel they are sent on, such as a TLS connection.
+    ///
+    /// `application_data` is the channel binding with its unique prefix, such as [`tls-server-end-point:`] followed by
+    /// the certificate hash.
+    /// It fails after the first [`initialize`](Self::initialize) call, because Kerberos sends the binding in its first
+    /// token.
+    ///
+    /// [`tls-server-end-point:`]: https://www.rfc-editor.org/rfc/rfc5929#section-4
+    pub fn set_channel_binding(&mut self, application_data: &[u8]) -> sspi::Result<()> {
+        if self.context.is_some() {
+            return Err(Error::new(
+                ErrorKind::OutOfSequence,
+                "Windows security context has already produced a token without this channel binding",
+            ));
+        }
+        self.channel_bindings = Some(sec_channel_bindings(application_data)?);
+        Ok(())
     }
 
     /// Processes the server's token, or `None` before the first one.
@@ -184,13 +206,20 @@ impl ClientContext {
             ));
         }
         let mut input_token = input.unwrap_or_default().to_vec();
-        let mut input_buffers = [
-            buffer(SECBUFFER_TOKEN, &mut input_token)?,
-            SecBuffer {
+        let mut input_buffers = Vec::with_capacity(3);
+        if input.is_some() {
+            input_buffers.push(buffer(SECBUFFER_TOKEN, &mut input_token)?);
+            input_buffers.push(SecBuffer {
                 BufferType: SECBUFFER_EMPTY,
                 ..SecBuffer::default()
-            },
-        ];
+            });
+        }
+        // UNTESTED: the first call passes the binding too, because Kerberos sends it in its first token, while NTLM sends
+        // it in its second.
+        // When changing this, sign in with Kerberos to a gateway that enforces Extended Protection for Authentication.
+        if let Some(channel_bindings) = &mut self.channel_bindings {
+            input_buffers.push(buffer(SECBUFFER_CHANNEL_BINDINGS, channel_bindings)?);
+        }
         let input_desc = descriptor(&mut input_buffers);
         let mut output_buffer = SecBuffer {
             BufferType: SECBUFFER_TOKEN,
@@ -212,7 +241,7 @@ impl ClientContext {
                 ISC_REQ_FLAGS(self.requirements.bits()) | ISC_REQ_ALLOCATE_MEMORY,
                 0,
                 SECURITY_NATIVE_DREP,
-                input.is_some().then_some(&input_desc),
+                (input_desc.cBuffers != 0).then_some(&input_desc),
                 0,
                 Some(&mut new_context),
                 Some(&mut output_desc),
@@ -519,6 +548,29 @@ impl AuthData {
             PackageList: self.package_list.as_mut_ptr(),
         })
     }
+}
+
+/// Builds the [`SEC_CHANNEL_BINDINGS`] structure of `application_data`, without initiator and acceptor addresses.
+///
+/// [`SEC_CHANNEL_BINDINGS`]: https://learn.microsoft.com/en-us/windows/win32/api/sspi/ns-sspi-sec_channel_bindings
+fn sec_channel_bindings(application_data: &[u8]) -> sspi::Result<Vec<u8>> {
+    const FIXED_PART_SIZE: u32 = 4 /* dwInitiatorAddrType */
+        + 4 /* cbInitiatorLength */
+        + 4 /* dwInitiatorOffset */
+        + 4 /* dwAcceptorAddrType */
+        + 4 /* cbAcceptorLength */
+        + 4 /* dwAcceptorOffset */
+        + 4 /* cbApplicationDataLength */
+        + 4 /* dwApplicationDataOffset */;
+
+    let length = u32::try_from(application_data.len())
+        .map_err(|_| Error::new(ErrorKind::InvalidParameter, "channel binding is too long"))?;
+    let mut bindings: Vec<u8> = [0, 0, 0, 0, 0, 0, length, FIXED_PART_SIZE]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    bindings.extend_from_slice(application_data);
+    Ok(bindings)
 }
 
 /// Returns the user name that names the certificate credential `certificate`.
