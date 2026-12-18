@@ -2317,12 +2317,12 @@ fn test_close_reopen_clears_stale_frame_window_and_output() {
     );
 }
 
-// oracle: spec MS-RDPEGFX §2.2.4.3 and §3.3.5.1 (AVC420 and Alpha in one ARgb frame consume one slot).
+// oracle: spec MS-RDPEGFX §2.2.3.7, §2.2.4.3, and §3.3.5.1 (V10.4+ allows AVC420 and Alpha in one ARgb frame consuming one slot).
 #[test]
 fn avc420_with_alpha_sends_color_and_opacity_in_one_frame() {
     let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
-    let caps = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V8_1 {
-        flags: CapabilitiesV81Flags::AVC420_ENABLED,
+    let caps = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V10_4 {
+        flags: CapabilitiesV104Flags::empty(),
     }]));
     server.process(0, &encode_pdu(&caps)).unwrap();
     let surface = server.create_surface_with_format(32, 32, PixelFormat::ARgb).unwrap();
@@ -2363,6 +2363,57 @@ fn avc420_with_alpha_sends_color_and_opacity_in_one_frame() {
     assert!(matches!(pdus[3], GfxPdu::EndFrame(_)));
 }
 
+// oracle: spec MS-RDPEGFX §2.2.3.7 (mixed AVC420 frames require V10.4+ without AVC_DISABLED).
+// oracle: mutant older capability sets accept mixed AVC420+Alpha frames or consume a frame slot.
+#[rstest]
+#[case::v8_1(
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::AVC420_ENABLED },
+    FrameSubmissionError::InvalidFrame
+)]
+#[case::v10(
+    CapabilitySet::V10 { flags: CapabilitiesV10Flags::empty() },
+    FrameSubmissionError::InvalidFrame
+)]
+#[case::v10_3(
+    CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::empty() },
+    FrameSubmissionError::InvalidFrame
+)]
+#[case::v10_4_avc_disabled(
+    CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::AVC_DISABLED },
+    FrameSubmissionError::Avc420Unsupported
+)]
+fn avc420_with_alpha_requires_mixed_frame_support(
+    #[case] client_caps: CapabilitySet,
+    #[case] expected: FrameSubmissionError,
+) {
+    let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
+    let caps = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[client_caps]));
+    server.process(0, &encode_pdu(&caps)).unwrap();
+    let surface = server.create_surface_with_format(32, 32, PixelFormat::ARgb).unwrap();
+    server.drain_output();
+
+    let regions = [Avc420Region::full_frame(32, 32, 22)];
+    let alpha_rect = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 16,
+        bottom: 16,
+    };
+    assert_eq!(
+        server.try_send_avc420_frame_with_alpha(
+            surface,
+            &[0, 0, 0, 1, 0x65],
+            &regions,
+            &[0xFF; 16 * 16],
+            alpha_rect,
+            0,
+        ),
+        Err(expected)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
 // oracle: spec MS-RDPEGFX §2.2.4.3 and §2.2.1.4 (alpha length/bounds must match and XRGB has no alpha).
 // oracle: mutant a rejected alpha plane still queues the AVC420 color update or consumes a frame slot.
 #[rstest]
@@ -2377,8 +2428,8 @@ fn invalid_avc420_alpha_is_rejected_before_queuing_color(
     #[case] count: usize,
 ) {
     let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
-    let caps = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V8_1 {
-        flags: CapabilitiesV81Flags::AVC420_ENABLED,
+    let caps = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V10_4 {
+        flags: CapabilitiesV104Flags::empty(),
     }]));
     server.process(0, &encode_pdu(&caps)).unwrap();
     let surface = server.create_surface_with_format(32, 32, format).unwrap();
@@ -2397,6 +2448,75 @@ fn invalid_avc420_alpha_is_rejected_before_queuing_color(
     );
     assert!(!server.has_pending_output());
     assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: spec MS-RDPEGFX §2.2.4.4.2 (AVC420 region bounds, QP 0..=51, quality 0..=100).
+// oracle: mutant QP 64 panics encode_avc420_bitmap_stream after consuming a frame slot, or invalid regions are queued.
+#[rstest]
+#[case::empty_region(Avc420Region::new(4, 0, 4, 16, 22, 100))]
+#[case::inverted_region(Avc420Region::new(16, 0, 4, 16, 22, 100))]
+#[case::out_of_bounds_region(Avc420Region::new(0, 0, 40, 16, 22, 100))]
+#[case::qp_above_max(Avc420Region::new(0, 0, 32, 32, 52, 100))]
+#[case::qp_64(Avc420Region::new(0, 0, 32, 32, 64, 100))]
+#[case::quality_above_max(Avc420Region::new(0, 0, 32, 32, 22, 101))]
+fn invalid_avc420_regions_are_rejected_before_queuing_frame(#[case] region: Avc420Region) {
+    let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
+    let caps = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V10_4 {
+        flags: CapabilitiesV104Flags::empty(),
+    }]));
+    server.process(0, &encode_pdu(&caps)).unwrap();
+    let surface = server.create_surface_with_format(32, 32, PixelFormat::ARgb).unwrap();
+    server.drain_output();
+
+    let alpha_rect = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 16,
+        bottom: 16,
+    };
+    assert_eq!(
+        server.try_send_avc420_frame_with_alpha(
+            surface,
+            &[0, 0, 0, 1, 0x65],
+            &[region],
+            &[0xFF; 16 * 16],
+            alpha_rect,
+            0,
+        ),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: preserves try_send_avc420_frame empty-region convention (full-surface destination rect).
+#[test]
+fn avc420_with_alpha_preserves_empty_regions_full_surface_fallback() {
+    let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
+    let caps = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V10_4 {
+        flags: CapabilitiesV104Flags::empty(),
+    }]));
+    server.process(0, &encode_pdu(&caps)).unwrap();
+    let surface = server.create_surface_with_format(32, 24, PixelFormat::ARgb).unwrap();
+    server.drain_output();
+
+    let alpha_rect = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 8,
+        bottom: 8,
+    };
+    server
+        .try_send_avc420_frame_with_alpha(surface, &[0, 0, 0, 1, 0x65], &[], &[0xFF; 8 * 8], alpha_rect, 16)
+        .expect("empty AVC420 regions fall back to full surface");
+
+    let pdus = decode_drained_pdus(&mut server);
+    assert!(matches!(
+        &pdus[1],
+        GfxPdu::WireToSurface1(pdu)
+            if pdu.codec_id == Codec1Type::Avc420
+                && pdu.destination_rectangle == ExclusiveRectangle { left: 0, top: 0, right: 32, bottom: 24 }
+    ));
 }
 
 #[test]

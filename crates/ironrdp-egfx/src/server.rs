@@ -2184,9 +2184,11 @@ impl GraphicsPipelineServer {
     /// Queue an H.264 AVC420 frame and an opacity plane in the same logical frame.
     ///
     /// Bundling `RDPGFX_CODECID_ALPHA` after `RDPGFX_CODECID_AVC420` inside one `StartFrame..EndFrame` initializes a mapped [`PixelFormat::ARgb`] surface's opacity atomically without an extra frame slot; later `AVC420` frames preserve that alpha channel ([MS-RDPEGFX] 2.2.4.3 and [MS-RDPEGFX 3.3.5.1] "Processing an RDPGFX_WIRE_TO_SURFACE_PDU_1 Message").
-    /// Invalid rectangles, mismatched alpha lengths, out-of-bounds regions, and non-`ARgb` surfaces reject the entire frame before queuing any PDUs.
+    /// Requires a negotiated capability set that promises AVC420 alongside other codecs in one frame ([MS-RDPEGFX 2.2.3.7] "RDPGFX_CAPSET_VERSION104", V10.4 and later without `AVC_DISABLED`).
+    /// Invalid rectangles, out-of-range AVC quantization parameters or quality values, mismatched alpha lengths, out-of-bounds regions, and non-`ARgb` surfaces reject the entire frame before queuing any PDUs.
     ///
     /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
+    /// [MS-RDPEGFX 2.2.3.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/be5ea8da-44db-478d-b55c-d42d82f11d26
     /// [MS-RDPEGFX 3.3.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/3fdfcd8d-ec4f-4b7a-8e0d-0385a840ec81
     pub fn try_send_avc420_frame_with_alpha(
         &mut self,
@@ -2206,8 +2208,24 @@ impl GraphicsPipelineServer {
         if area != alpha.len() {
             return Err(FrameSubmissionError::InvalidFrame);
         }
-        let surface = self.prepare_submission(surface_id, false)?;
-        if surface.pixel_format != PixelFormat::ARgb || !Self::rect_fits_surface(&surface, &alpha_region) {
+        if regions.iter().any(|region| {
+            !(region.left < region.right && region.top < region.bottom)
+                || MAX_AVC_QP < region.quantization_parameter
+                || MAX_AVC_QUALITY < region.quality
+        }) {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+        let surface = self.prepare_with(surface_id, |server| {
+            server.require_avc(false)?;
+            if !server.codec_caps.avc420_in_mixed_frames {
+                return Err(FrameSubmissionError::InvalidFrame);
+            }
+            Ok(())
+        })?;
+        if surface.pixel_format != PixelFormat::ARgb
+            || !Self::rect_fits_surface(&surface, &alpha_region)
+            || (!regions.is_empty() && Self::avc_regions_refusal(&surface, regions).is_some())
+        {
             return Err(FrameSubmissionError::InvalidFrame);
         }
 
