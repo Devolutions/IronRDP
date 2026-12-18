@@ -276,8 +276,8 @@ impl Session {
         } else {
             None
         };
-        let mut video: Option<xmf::Encoder> = None;
-        for mut frame in frames {
+        let mut video = None;
+        while let Some(mut frame) = next_frame(&frames, video.as_mut())? {
             if let Some(metadata) = &mut metadata {
                 let timestamp = frame
                     .time
@@ -358,6 +358,18 @@ impl Session {
         let end = file.stream_position()?;
         file.set_len(end)
     }
+}
+
+fn next_frame(frames: &std_mpsc::Receiver<Sample>, encoder: Option<&mut xmf::Encoder>) -> io::Result<Option<Sample>> {
+    if let Some(encoder) = encoder {
+        match frames.recv_timeout(encoder.timeout()) {
+            Ok(frame) => return Ok(Some(frame)),
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+            Err(std_mpsc::RecvTimeoutError::Timeout) => encoder.flush_pending()?,
+        }
+    }
+    // Once the pending update is encoded, there is no deadline until another frame arrives.
+    Ok(frames.recv().ok())
 }
 
 fn write_bitmap(path: &Path, frame: &Sample) -> io::Result<()> {

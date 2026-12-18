@@ -85,7 +85,7 @@ Screen content itself may be sensitive; use a trusted output directory or pipe a
 | `VideoRecordingFrameRate` | `VT_I4` or `VT_UI4`, clamped to 0 through 30 frames per second. Zero uses the encoder default. Both numeric properties read as `VT_I4`. |
 | `RecordingError` | Read-only `VT_I4` HRESULT for asynchronous capture failures; zero if clear. |
 
-Video requires an architecture-matched Cadeau `xmf.dll` with recorder and bip-buffer exports.
+Video requires an architecture-matched Cadeau `xmf.dll` with recorder and bip-buffer exports, including `XmfRecorder_GetTimeout` and `XmfRecorder_Timeout`.
 Set `MSRDPEX_XMF_DLL` to its absolute path or place it beside `ironrdpax.dll`.
 Enabling video fails if the encoder is unavailable; mirroring and bitmap dumps do not require it.
 The packaging script does not distribute XMF.
@@ -95,6 +95,7 @@ Each video segment is `recording-N.webm` starting at zero; a resize starts anoth
 `recording.json` contains `sessionId`, `startTime`, `duration` and `files` entries with `fileName`, `startTime` and `duration`.
 Start times are Unix timestamps in seconds; durations are elapsed seconds.
 The encoder writes streaming WebM directly, without a final remux.
+When the desktop goes idle, the worker writes the last pending frame at the encoder's deadline without waiting for another update or for recording to stop.
 Pipe mode sends raw WebM to `\\.\pipe\<name>` instead of writing video files or a manifest.
 Listen before enabling video and accept a new connection for each segment.
 Bitmap dumps write full top-down 32-bit `frame_NNNN.bmp` images and `frame_meta.psv` independently of video.

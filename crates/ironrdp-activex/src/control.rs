@@ -28215,6 +28215,40 @@ try {
         std::fs::remove_dir_all(folder).unwrap();
     }
 
+    // oracle: regression #2872, an idle desktop must not leave the last update pending until stop.
+    #[tokio::test]
+    #[ignore = "requires MSRDPEX_XMF_DLL pointing to a matching Cadeau xmf.dll"]
+    async fn msrdpex_webm_streams_the_last_update_while_idle() {
+        use tokio::io::AsyncReadExt as _;
+        use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
+
+        let control = windows_core::ComObject::new(Control::new());
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        let instance: msrdpex::IMsRdpExInstance = control.to_interface();
+        let name = format!("ironrdpax-idle-{:?}", GUID::new().unwrap());
+        // Read the entire first write so a partial read cannot masquerade as the next frame.
+        let mut server = ServerOptions::new()
+            .pipe_mode(PipeMode::Message)
+            .create(format!(r"\\.\pipe\{name}"))
+            .unwrap();
+        let mut pipe = variant_bstr(name);
+        unsafe { extended.put_Property(BSTR::from("RecordingPipeName").as_ptr(), &mut pipe) }.unwrap();
+        free_owned_bstr_variant(&mut pipe);
+        unsafe { instance.SetVideoRecordingEnabled(true) }.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            control.present_frame(full_frame_update(320, 240, 0));
+            server.connect().await.unwrap();
+            let mut bytes = [0; 8192];
+            let first = server.read(&mut bytes).await.unwrap();
+            assert!(bytes[..first].starts_with(b"\x1a\x45\xdf\xa3"));
+            control.present_frame(full_frame_update(320, 240, 0xff_ffff));
+            assert_ne!(server.read(&mut bytes).await.unwrap(), 0);
+        })
+        .await
+        .expect("the live pipe must receive the second frame without another paint");
+        unsafe { instance.SetVideoRecordingEnabled(false) }.unwrap();
+    }
+
     // oracle: regression #2872, a stalled pipe must surface a timeout rather than a successful stop.
     #[test]
     #[ignore = "requires MSRDPEX_XMF_DLL pointing to a matching Cadeau xmf.dll"]

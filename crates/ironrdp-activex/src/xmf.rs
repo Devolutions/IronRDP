@@ -4,6 +4,7 @@ use core::ffi::c_void;
 use core::{mem, ptr, slice};
 use std::io::{self, Write as _};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{
@@ -66,6 +67,7 @@ exports! {
     set_quality: c"XmfRecorder_SetVideoQuality" => unsafe extern "C" fn(Handle, u32),
     set_fps: c"XmfRecorder_SetFrameRate" => unsafe extern "C" fn(Handle, u32),
     update: c"XmfRecorder_UpdateFrame" => unsafe extern "C" fn(Handle, *mut u8, u32, u32, u32, u32, u32),
+    get_timeout: c"XmfRecorder_GetTimeout" => unsafe extern "C" fn(Handle) -> u32,
     timeout: c"XmfRecorder_Timeout" => unsafe extern "C" fn(Handle),
     new_buffer: c"XmfBipBuffer_New" => unsafe extern "C" fn(usize) -> Handle,
     free_buffer: c"XmfBipBuffer_Free" => unsafe extern "C" fn(Handle),
@@ -126,9 +128,18 @@ impl Encoder {
         self.drain()
     }
 
-    pub(super) fn finish(mut self) -> io::Result<()> {
+    pub(super) fn timeout(&self) -> Duration {
+        let millis = unsafe { (self.api.get_timeout)(self.context) };
+        Duration::from_millis(u64::from(millis))
+    }
+
+    pub(super) fn flush_pending(&mut self) -> io::Result<()> {
         unsafe { (self.api.timeout)(self.context) };
-        self.drain()?;
+        self.drain()
+    }
+
+    pub(super) fn finish(mut self) -> io::Result<()> {
+        self.flush_pending()?;
         unsafe { (self.api.uninit)(self.context) };
         self.initialized = false;
         self.drain()?;
