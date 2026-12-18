@@ -161,7 +161,7 @@ impl RailTray {
         let mut data = notify_icon_data(self.hwnd, local_id, &state, icon.as_deref());
         let message = if adding { NIM_ADD } else { NIM_MODIFY };
         if adding {
-            data.uFlags |= NIF_MESSAGE;
+            data.uFlags = NIF_MESSAGE | data.uFlags;
             data.uCallbackMessage = if NOTIFYICON_VERSION_4 <= version {
                 TRAY_CALLBACK_MESSAGE_V4
             } else {
@@ -243,42 +243,41 @@ fn notify_icon_data(hwnd: HWND, local_id: u32, state: &NotifyIconState, icon: Op
         uID: local_id,
         ..Default::default()
     };
+    // NOTIFYICONDATAW is packed on x86, so its fields must be accessed by value.
+    let mut flags = data.uFlags;
     if let Some(icon) = icon {
-        data.uFlags |= NIF_ICON;
+        flags |= NIF_ICON;
         data.hIcon = icon.handle();
     }
     if let Some(tooltip) = &state.tooltip {
-        data.uFlags |= NIF_TIP | NIF_SHOWTIP;
-        copy_truncated(&mut data.szTip, tooltip);
+        flags |= NIF_TIP | NIF_SHOWTIP;
+        data.szTip = truncated_utf16(tooltip);
     }
     if let Some(info_tip) = &state.info_tip {
-        data.uFlags |= NIF_INFO;
-        copy_truncated(&mut data.szInfo, &info_tip.text);
-        copy_truncated(&mut data.szInfoTitle, &info_tip.title);
+        flags |= NIF_INFO;
+        data.szInfo = truncated_utf16(&info_tip.text);
+        data.szInfoTitle = truncated_utf16(&info_tip.title);
         data.Anonymous.uTimeout = info_tip.timeout;
         data.dwInfoFlags = NOTIFY_ICON_INFOTIP_FLAGS(info_tip.info_flags);
     }
     if let Some(icon_state) = state.state {
-        data.uFlags |= NIF_STATE;
+        flags |= NIF_STATE;
         data.dwStateMask = NIS_HIDDEN;
         if icon_state & 1 != 0 {
             data.dwState = NIS_HIDDEN;
         }
     }
+    data.uFlags = flags;
     data
 }
 
 /// Copies `value` into a fixed UTF-16 buffer, truncating it and keeping the terminator.
-fn copy_truncated(buffer: &mut [u16], value: &str) {
-    let capacity = buffer.len().saturating_sub(1);
-    let mut length = 0;
-    for (slot, unit) in buffer.iter_mut().zip(value.encode_utf16().take(capacity)) {
+fn truncated_utf16<const N: usize>(value: &str) -> [u16; N] {
+    let mut buffer = [0; N];
+    for (slot, unit) in buffer.iter_mut().zip(value.encode_utf16().take(N.saturating_sub(1))) {
         *slot = unit;
-        length += 1;
     }
-    if let Some(terminator) = buffer.get_mut(length) {
-        *terminator = 0;
-    }
+    buffer
 }
 
 fn notify(message: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) -> bool {
@@ -312,7 +311,7 @@ unsafe extern "system" fn tray_window_proc(hwnd: HWND, message: u32, wparam: WPA
     match catch_unwind(AssertUnwindSafe(|| unsafe {
         if message == WM_NCCREATE {
             let create = &*(lparam.0 as *const CREATESTRUCTW);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as crate::WindowLongPtr);
         }
         let context = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayContext;
         if !context.is_null() && handle_tray_message(&*context, message, wparam, lparam) {
@@ -412,8 +411,7 @@ mod tests {
     // oracle: reference Win32 NOTIFYICONDATAW szTip is a NUL-terminated fixed buffer
     #[test]
     fn long_tooltips_are_truncated_with_a_terminator() {
-        let mut buffer = [0xffffu16; 4];
-        copy_truncated(&mut buffer, "abcdef");
+        let buffer = truncated_utf16::<4>("abcdef");
 
         assert_eq!(buffer, [u16::from(b'a'), u16::from(b'b'), u16::from(b'c'), 0]);
     }

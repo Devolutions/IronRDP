@@ -4111,7 +4111,8 @@ async fn tcp_connect_destination(config: &Config) -> ConnectorResult<TcpStream> 
         .map(|hop| hop.connect_hosts.as_slice())
         .filter(|hosts| !hosts.is_empty());
     let Some(hosts) = hosts else {
-        return connect_tcp(&config.destination.to_string(), config.tcp_connect_attempt_timeout)
+        let destination = config.initial_tcp_destination.as_ref().unwrap_or(&config.destination);
+        return connect_tcp(&destination.to_string(), config.tcp_connect_attempt_timeout)
             .await
             .map_err(|e| ironrdp_connector::custom_err!("TCP connect", e));
     };
@@ -8836,6 +8837,53 @@ mod tests {
         assert!(clone.auto_reconnect_cookie_available());
         sender.session_status.set_auto_reconnect_cookie_available(false);
         assert!(!clone.auto_reconnect_cookie_available());
+    }
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2872#issuecomment-7844040574
+    #[test]
+    fn token_only_redirect_preserves_the_tcp_route_and_server_identity() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer = listener.local_addr().unwrap();
+            let target_host = "127.0.0.1";
+            let replacement = tokio::net::TcpListener::bind((target_host, 0)).await.unwrap();
+            let target_peer = replacement.local_addr().unwrap();
+            let mut config = test_config_builder()
+                .with_destination(crate::config::Destination::from_parts("127.0.0.2", target_peer.port()))
+                .with_initial_tcp_destination(crate::config::Destination::new(peer.to_string()).unwrap())
+                .build()
+                .unwrap();
+            assert_eq!(
+                tcp_connect_destination(&config).await.unwrap().peer_addr().unwrap(),
+                peer
+            );
+            let redirect = ServerRedirectionPdu {
+                load_balance_info: Some(b"routing-token\r\n".to_vec()),
+                ..Default::default()
+            };
+            crate::redirection::apply_server_redirection(&mut config, &redirect).unwrap();
+            assert_eq!(
+                tcp_connect_destination(&config).await.unwrap().peer_addr().unwrap(),
+                peer
+            );
+            assert_eq!(config.destination().name(), "127.0.0.2");
+            let target = ServerRedirectionPdu {
+                target_net_address: Some(target_host.into()),
+                target_fqdn: Some("127.0.0.3".into()),
+                ..Default::default()
+            };
+            crate::redirection::apply_server_redirection(&mut config, &target).unwrap();
+            crate::redirection::apply_server_redirection(&mut config, &redirect).unwrap();
+            assert_eq!(
+                tcp_connect_destination(&config).await.unwrap().peer_addr().unwrap(),
+                target_peer
+            );
+            assert_eq!(config.destination().name(), "127.0.0.3");
+        });
     }
 
     #[test]

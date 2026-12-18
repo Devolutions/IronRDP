@@ -232,12 +232,18 @@ use self::session_events::{NetworkStatusTracker, REMOTE_APP_WINDOW_DISPLAYED, Se
 mod authentication;
 #[path = "extended_properties.rs"]
 mod extended_properties;
+#[path = "msrdpex.rs"]
+mod msrdpex;
 #[path = "rdp_properties.rs"]
 mod rdp_properties;
+#[path = "recording.rs"]
+mod recording;
 #[path = "usb_devices.rs"]
 mod usb_devices;
 #[path = "vmconnect.rs"]
 mod vmconnect;
+#[path = "xmf.rs"]
+mod xmf;
 
 use self::usb_devices::{DeviceCollection, UsbCatalog, advanced_get_redirect_devices, advanced_put_redirect_devices};
 
@@ -6601,7 +6607,7 @@ unsafe extern "system" fn projected_rail_window_proc(
     match catch_unwind(AssertUnwindSafe(|| unsafe {
         if message == WM_NCCREATE {
             let create = &*(lparam.0 as *const CREATESTRUCTW);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as crate::WindowLongPtr);
         }
         let context = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ProjectedRailWindowContext;
         if !context.is_null() && handle_projected_rail_window_message(hwnd, &*context, message, wparam, lparam) {
@@ -7134,13 +7140,17 @@ impl RailWindowManager {
         }
         if order.owner_window_id.is_some() {
             unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner.map_or(0, |owner| owner.0 as isize));
+                SetWindowLongPtrW(
+                    hwnd,
+                    GWLP_HWNDPARENT,
+                    owner.map_or(0, |owner| owner.0 as crate::WindowLongPtr),
+                );
             }
         }
         if style_changed {
             unsafe {
-                SetWindowLongPtrW(hwnd, GWL_STYLE, server_style.0 as isize);
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, server_extended_style.0 as isize);
+                SetWindowLongPtrW(hwnd, GWL_STYLE, server_style.0 as crate::WindowLongPtr);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, server_extended_style.0 as crate::WindowLongPtr);
             }
         }
         if let Some(show_state) = order.show_state {
@@ -7186,7 +7196,7 @@ impl RailWindowManager {
             .filter(|window| window.owner_window_id == Some(owner_window_id))
         {
             unsafe {
-                SetWindowLongPtrW(window.hwnd, GWLP_HWNDPARENT, owner.0 as isize);
+                SetWindowLongPtrW(window.hwnd, GWLP_HWNDPARENT, owner.0 as crate::WindowLongPtr);
             }
         }
     }
@@ -9092,6 +9102,8 @@ fn validated_unicode_text_snapshot(data: &[u8]) -> Result<Option<Vec<u8>>> {
     IMsRdpClientNonScriptable8,
     IMsRdpPreferredRedirectionInfo,
     IMsRdpExtendedSettings,
+    msrdpex::IMsRdpExInstance,
+    msrdpex::IMsRdpExFrameSource,
     windows::Win32::System::Ole::IProvideClassInfo2,
     windows::Win32::System::Ole::IQuickActivate,
     windows::Win32::System::Ole::IPersistPropertyBag,
@@ -9099,6 +9111,7 @@ fn validated_unicode_text_snapshot(data: &[u8]) -> Result<Option<Vec<u8>>> {
 )]
 pub(crate) struct Control {
     class_id: GUID,
+    capture: msrdpex::Capture,
     settings: RefCell<Settings>,
     compatibility: Rc<RefCell<CompatibilitySettings>>,
     remote_application: RefCell<RemoteApplicationConfiguration>,
@@ -9563,6 +9576,7 @@ impl Control {
         ));
         Self {
             class_id,
+            capture: msrdpex::Capture::default(),
             settings: RefCell::new(Settings::default()),
             compatibility,
             remote_application: RefCell::new(RemoteApplicationConfiguration::default()),
@@ -12415,6 +12429,7 @@ impl Control {
                     );
                     if self.state.get() == ConnectionState::Connecting {
                         self.state.set(ConnectionState::Connected);
+                        msrdpex::start_jiggler(self);
                         if let Some(rpc) = &self.rpc {
                             rpc.session_connected();
                         }
@@ -12602,8 +12617,7 @@ impl Control {
                     self.clipboard_state.connected.set(false);
                     self.remote_size.set(None);
                     self.active_monitor_topology.borrow_mut().take();
-                    self.clear_frame();
-                    self.rail_windows.borrow_mut().stop();
+                    self.clear_session_output();
                     self.fire_event(DISPID_ON_FATAL_ERROR, &[FATAL_ERROR_UNKNOWN]);
                     self.fire_event(DISPID_ON_DISCONNECTED, &[disconnect.event_reason]);
                     self.show_connection_failure_dialog();
@@ -12621,8 +12635,7 @@ impl Control {
                     self.clipboard_state.connected.set(false);
                     self.remote_size.set(None);
                     self.active_monitor_topology.borrow_mut().take();
-                    self.clear_frame();
-                    self.rail_windows.borrow_mut().stop();
+                    self.clear_session_output();
                     self.fire_event(DISPID_ON_DISCONNECTED, &[disconnect.event_reason]);
                 }
                 WorkerEvent::StaticChannelData { channel_name, data, .. } => {
@@ -12654,8 +12667,7 @@ impl Control {
                     self.remote_size.set(None);
                     self.active_monitor_topology.borrow_mut().take();
                     self.configured_monitor_topology.borrow_mut().take();
-                    self.clear_frame();
-                    self.rail_windows.borrow_mut().stop();
+                    self.clear_session_output();
                     self.state.set(ConnectionState::Disconnected);
                     self.native_mstsc_preflight.set(NativeMstscPreflight::Idle);
                     self.compatibility.borrow_mut().connection_settings_sealed = false;
@@ -13004,26 +13016,12 @@ impl Control {
                 "no active RDP session",
             );
         }
-        let Some(sender) = self.input_sender.borrow().as_ref().cloned() else {
+        if self.send_input_operations(&mut core::iter::once(operation)).is_err() {
             return ironrdp_agent::ipc::Response::typed_error(
                 ironrdp_agent::ipc::AgentErrorCategory::Unavailable,
                 "session input channel is unavailable",
             );
-        };
-        let permit = match sender.try_reserve() {
-            Ok(permit) => permit,
-            Err(_) => {
-                return ironrdp_agent::ipc::Response::typed_error(
-                    ironrdp_agent::ipc::AgentErrorCategory::Unavailable,
-                    "session input channel is unavailable",
-                );
-            }
-        };
-        let fast_path = self.input_database.borrow_mut().apply([operation]);
-        if fast_path.is_empty() {
-            return ironrdp_agent::ipc::Response::ok();
         }
-        permit.send(RdpInputEvent::FastPath(fast_path));
         ironrdp_agent::ipc::Response::ok()
     }
 
@@ -13249,6 +13247,11 @@ impl Control {
             && !compatibility.extended.remote_guard_mode.is_enabled())
         .then_some(compatibility.max_reconnect_attempts);
         let extended = compatibility.extended.clone();
+        if !extended.server_identity.is_empty()
+            && (!matches!(transport, ActiveXTransport::Direct) || vmconnect.enabled())
+        {
+            return Err(Error::new(E_NOTIMPL, "UserSpecifiedServerName requires direct TCP"));
+        }
         let usb_redirection = compatibility.usb_catalog.borrow().configuration();
         // An explicit device scale factor takes effect only alongside a valid desktop scale factor
         // ([MS-RDPBCGR] 2.2.1.3.2), so it implies the default of 100.
@@ -13390,7 +13393,13 @@ impl Control {
                 ironrdp_agent::ipc::Response::Err(error) => Error::new(E_FAIL, error.message),
                 ironrdp_agent::ipc::Response::Ok(_) => Error::from_hresult(E_FAIL),
             })?;
-        let builder = ConfigBuilder::new()
+        let (builder, destination) = if extended.server_identity.is_empty() {
+            (ConfigBuilder::new(), destination)
+        } else {
+            let identity = Destination::from_parts(extended.server_identity.clone(), destination.port());
+            (ConfigBuilder::new().with_initial_tcp_destination(destination), identity)
+        };
+        let builder = builder
             .with_udp_transport(udp_transport)
             .with_destination(destination)
             .with_domain(settings.domain.clone())
@@ -14892,6 +14901,7 @@ impl Control {
         self.next_frame_sequence.set(sequence);
         let dirty_region = update.region.clone();
         *self.frame.borrow_mut() = Some(frame);
+        msrdpex::capture_frame(self, false);
         self.refresh_pointer();
         let layout_generation = self.presentation_layout_generation.get();
         if layout_generation != 0 && self.traced_frame_layout_generation.replace(layout_generation) != layout_generation
@@ -14912,14 +14922,22 @@ impl Control {
         self.rail_windows.borrow().invalidate_presentation();
     }
 
+    fn clear_session_output(&self) {
+        self.capture.end_session();
+        self.clear_frame();
+        self.rail_windows.borrow_mut().stop();
+    }
+
     fn clear_frame(&self) {
+        msrdpex::stop_jiggler(self);
+        self.presentation_surface.borrow_mut().take();
+        self.capture.clear_frame();
         self.pointer_warp.set(None);
         self.replace_pointer(crate::cursor::Pointer::Default);
         self.screen_updates_suspended.set(false);
         self.suspended_frame.borrow_mut().take();
         let had_frame = self.frame.borrow_mut().take().is_some();
         self.refresh_pointer();
-        self.presentation_surface.borrow_mut().take();
         self.presentation_backbuffer.borrow_mut().take();
         if !had_frame {
             return;
@@ -15093,14 +15111,21 @@ impl Control {
         }))
     }
 
-    fn apply_input(&self, operations: impl IntoIterator<Item = Operation>) {
+    fn apply_input_state(&self, operations: impl IntoIterator<Item = Operation>) -> Option<RdpInputEvent> {
+        let previous = self.input_database.borrow().mouse_position();
         let fast_path = self.input_database.borrow_mut().apply(operations);
-        if fast_path.is_empty() {
-            return;
+        let position = self.input_database.borrow().mouse_position();
+        if previous != position {
+            msrdpex::update_capture_position(self, i32::from(position.x), i32::from(position.y));
         }
+        (!fast_path.is_empty()).then_some(RdpInputEvent::FastPath(fast_path))
+    }
 
-        if let Some(sender) = self.input_sender.borrow().as_ref() {
-            send_input_event(sender, RdpInputEvent::FastPath(fast_path));
+    fn apply_input(&self, operations: impl IntoIterator<Item = Operation>) {
+        if let Some(event) = self.apply_input_state(operations)
+            && let Some(sender) = self.input_sender.borrow().as_ref()
+        {
+            send_input_event(sender, event);
         }
     }
 
@@ -15242,10 +15267,10 @@ impl Control {
     /// still delivered.
     fn suppress_mouse_for_touch(&self) -> bool {
         // `MI_WP_SIGNATURE` in the message extra info marks mouse input promoted from touch or pen.
-        const MI_WP_SIGNATURE: isize = 0xFF51_5700;
-        const SIGNATURE_MASK: isize = 0xFFFF_FF00;
+        const MI_WP_SIGNATURE: u32 = 0xFF51_5700;
+        const SIGNATURE_MASK: u32 = 0xFFFF_FF00;
 
-        let promoted = unsafe { GetMessageExtraInfo() }.0 & SIGNATURE_MASK == MI_WP_SIGNATURE;
+        let promoted = unsafe { GetMessageExtraInfo() }.0 as u32 & SIGNATURE_MASK == MI_WP_SIGNATURE;
         // A pointer on the mouse route produces promoted messages that have to pass.
         let routes = self.pointer_routes.borrow();
         promoted
@@ -15552,11 +15577,9 @@ impl Control {
             .cloned()
             .ok_or_else(|| Error::from_hresult(E_UNEXPECTED))?;
         let permit = sender.try_reserve().map_err(|_| Error::from_hresult(E_UNEXPECTED))?;
-        let fast_path = self.input_database.borrow_mut().apply(operations);
-        if fast_path.is_empty() {
-            return Ok(());
+        if let Some(event) = self.apply_input_state(operations) {
+            permit.send(event);
         }
-        permit.send(RdpInputEvent::FastPath(fast_path));
         Ok(())
     }
 
@@ -15666,6 +15689,7 @@ impl Control {
     fn replace_pointer(&self, pointer: crate::cursor::Pointer) {
         let previous = self.pointer.replace(pointer);
         self.refresh_pointer();
+        msrdpex::capture_frame(self, true);
         drop(previous);
     }
 
@@ -15699,6 +15723,7 @@ impl Control {
     }
 
     fn move_native_pointer(&self, x: u16, y: u16) -> bool {
+        msrdpex::update_capture_position(self, i32::from(x), i32::from(y));
         let mut current = POINT::default();
         // Server warps must not pull the pointer out of another application or the local chrome.
         if self.state.get() != ConnectionState::Connected
@@ -16194,6 +16219,7 @@ impl Drop for Control {
             rpc.stop();
         }
         let _ = self.stop_connection();
+        self.capture.end_session();
         self.compatibility.borrow_mut().advanced_compat.set_session(None);
         self.stop_clipboard_redirection();
         if let Err(error) = self.destroy_connection_bar() {
@@ -17474,7 +17500,7 @@ impl IMsRdpClientNonScriptable7_Impl for Control_Impl {
 impl IMsRdpClientNonScriptable8_Impl for Control_Impl {
     unsafe fn get_CorrelationId(&self, correlation_id: *mut GUID) -> Result<()> {
         trace_host_call("IMsRdpClientNonScriptable8::get_CorrelationId");
-        write_out(correlation_id, CLSID_IRONRDP_ACTIVEX)
+        write_out(correlation_id, self.capture.id()?)
     }
 
     unsafe fn StartWorkspaceExtension(
@@ -17541,7 +17567,13 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
                 return Ok(());
             }
         }
-        if name.eq_ignore_ascii_case("KerbCertificateLogon") || name.eq_ignore_ascii_case("PasswordContainsSCardPin") {
+        if let Some(result) = msrdpex::put_capture_property(self, &name, value) {
+            return result;
+        }
+        if name.eq_ignore_ascii_case("KerbCertificateLogon")
+            || name.eq_ignore_ascii_case("KerbCertificateLogonEnabled")
+            || name.eq_ignore_ascii_case("PasswordContainsSCardPin")
+        {
             if value.is_null() {
                 return Err(Error::from_hresult(E_POINTER));
             }
@@ -17554,7 +17586,7 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
             };
             let mut compatibility = self.compatibility.borrow_mut();
             active_x_connection_settings_mutable(self.state.get(), &compatibility)?;
-            if name.eq_ignore_ascii_case("KerbCertificateLogon") {
+            if !name.eq_ignore_ascii_case("PasswordContainsSCardPin") {
                 compatibility.kerb_certificate_logon = enabled;
             } else {
                 compatibility.password_contains_scard_pin = enabled;
@@ -17831,10 +17863,19 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
 
     unsafe fn get_Property(&self, name: Bstr, value: *mut VARIANT) -> Result<()> {
         trace_host_call("IMsRdpExtendedSettings::get_Property");
+        if value.is_null() {
+            return Err(Error::from_hresult(E_POINTER));
+        }
         let name = string_from_bstr(name)?;
-        if name.eq_ignore_ascii_case("KerbCertificateLogon") || name.eq_ignore_ascii_case("PasswordContainsSCardPin") {
+        if let Some(result) = msrdpex::get_capture_property(self, &name, value) {
+            return result;
+        }
+        if name.eq_ignore_ascii_case("KerbCertificateLogon")
+            || name.eq_ignore_ascii_case("KerbCertificateLogonEnabled")
+            || name.eq_ignore_ascii_case("PasswordContainsSCardPin")
+        {
             let compatibility = self.compatibility.borrow();
-            let enabled = if name.eq_ignore_ascii_case("KerbCertificateLogon") {
+            let enabled = if !name.eq_ignore_ascii_case("PasswordContainsSCardPin") {
                 compatibility.kerb_certificate_logon
             } else {
                 compatibility.password_contains_scard_pin
@@ -20185,7 +20226,7 @@ unsafe extern "system" fn renderer_window_proc(hwnd: HWND, message: u32, wparam:
                 return LRESULT(0);
             }
             unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as crate::WindowLongPtr);
             }
             LRESULT(1)
         }
@@ -20300,7 +20341,7 @@ unsafe extern "system" fn connection_bar_window_proc(
                 return LRESULT(0);
             }
             unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as crate::WindowLongPtr);
             }
             LRESULT(1)
         }
@@ -20404,7 +20445,7 @@ unsafe extern "system" fn connection_health_window_proc(
                 return LRESULT(0);
             }
             unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as crate::WindowLongPtr);
             }
             LRESULT(1)
         }
@@ -20465,6 +20506,13 @@ unsafe extern "system" fn connection_health_window_proc(
 
 unsafe extern "system" fn dispatcher_window_proc(hwnd: HWND, message: u32, _wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match message {
+        WM_TIMER if _wparam.0 == msrdpex::JIGGLER_TIMER => {
+            if let Some(owner) = unsafe { control_from_window(hwnd).as_ref() } {
+                let _keep_alive: IUnknown = owner.to_interface();
+                msrdpex::jiggle(owner);
+            }
+            LRESULT(0)
+        }
         WM_DESTROY_CONTROL_WINDOW => destroy_control_window_on_owner_thread(hwnd),
         WM_NCCREATE => {
             if lparam.0 == 0 || unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } != 0 {
@@ -20475,7 +20523,7 @@ unsafe extern "system" fn dispatcher_window_proc(hwnd: HWND, message: u32, _wpar
                 return LRESULT(0);
             }
             unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as crate::WindowLongPtr);
             }
             LRESULT(1)
         }
@@ -26216,9 +26264,16 @@ try {
         assert_eq!(size_of::<IMsRdpClientNonScriptable7_Vtbl>(), 70 * pointer_size);
         assert_eq!(size_of::<IMsRdpClientNonScriptable8_Vtbl>(), 73 * pointer_size);
 
+        // oracle: spec IMsRdpClientNonScriptable8::CorrelationId §Property value (session GUID, not the CLSID).
+        // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/RdpInstance.cpp (GetSessionId).
+        // The two interfaces identify the same instance (Devolutions/IronRDP#2872, BREAKING CHANGE).
         let mut correlation_id = GUID::zeroed();
         unsafe { non_scriptable8.get_CorrelationId(&mut correlation_id) }.expect("stable correlation identifier");
-        assert_eq!(correlation_id, CLSID_IRONRDP_ACTIVEX);
+        let instance = control.cast::<msrdpex::IMsRdpExInstance>().unwrap();
+        let mut session_id = GUID::zeroed();
+        unsafe { instance.GetSessionId(&mut session_id) }.unwrap();
+        assert_eq!(correlation_id, session_id);
+        assert_ne!(correlation_id, CLSID_IRONRDP_ACTIVEX);
 
         let mut clipboard = ptr::dangling_mut::<c_void>();
         unsafe { non_scriptable.get_Clipboard(&mut clipboard) }.expect("clipboard capability object");
@@ -27788,10 +27843,616 @@ try {
                 }),
             },
         };
-        let error = unsafe { extended.get_Property(BSTR::from("EnableMouseJiggler").as_ptr(), &mut unsupported) }
+        // oracle: spec Microsoft Learn "Common HRESULT values" §listing-of-common-hresult-values (E_NOTIMPL).
+        let error = unsafe { extended.get_Property(BSTR::from("ConnectToChildSession").as_ptr(), &mut unsupported) }
             .expect_err("unsupported extended setting");
         assert_eq!(error.code(), E_NOTIMPL);
         assert_eq!(variant_header(&unsupported).vt, VT_EMPTY);
+    }
+
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/RdpSettings.cpp (quality and frame rate limits).
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/OutputMirror.c (frame version, BMP and metadata).
+    #[test]
+    fn msrdpex_capture_retains_sparse_updates_and_stops_on_request() {
+        let control = windows_core::ComObject::new(Control::new());
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        let instance = extended.cast::<msrdpex::IMsRdpExInstance>().unwrap();
+        let source = extended.cast::<msrdpex::IMsRdpExFrameSource>().unwrap();
+        let put = |name: &str, mut value: VARIANT| {
+            let result = unsafe { extended.put_Property(BSTR::from(name).as_ptr(), &mut value) };
+            free_owned_bstr_variant(&mut value);
+            result
+        };
+        let get = |name: &str| {
+            let mut value = VARIANT::default();
+            unsafe { extended.get_Property(BSTR::from(name).as_ptr(), &mut value) }?;
+            Ok::<_, Error>(value)
+        };
+        let mut session_id = GUID::zeroed();
+        unsafe { instance.GetSessionId(&mut session_id) }.unwrap();
+        let id = format!("{session_id:?}");
+        let folder = std::env::temp_dir().join(&id);
+        put("RecordingSessionId", variant_bstr("../elsewhere".to_owned())).unwrap_err();
+        put(
+            "RecordingPath",
+            variant_bstr(std::env::temp_dir().to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        put("VideoRecordingQuality", variant_i32(15)).unwrap();
+        put("VideoRecordingFrameRate", variant_i32(60)).unwrap();
+        assert_eq!(
+            variant_i32_value(&get("VideoRecordingQuality").unwrap(), ptr::null_mut()).unwrap(),
+            10
+        );
+        assert_eq!(
+            variant_i32_value(&get("VideoRecordingFrameRate").unwrap(), ptr::null_mut()).unwrap(),
+            30
+        );
+        put("DumpBitmapUpdates", variant_bool_value(true)).unwrap();
+        assert!(variant_bool(&get("OutputMirrorEnabled").unwrap(), ptr::null_mut()).unwrap());
+        control.present_frame(full_frame_update(2, 1, 0x0011_2233));
+        control.present_frame(
+            FrameUpdate::new(
+                vec![0x0044_5566],
+                2,
+                1,
+                InclusiveRectangle {
+                    left: 1,
+                    right: 1,
+                    top: 0,
+                    bottom: 0,
+                },
+            )
+            .unwrap(),
+        );
+        let mut data = ptr::null_mut();
+        let mut stride = 0;
+        let bitmap = |data: &mut *mut u8, stride: &mut u32| unsafe {
+            instance.GetShadowBitmap(
+                ptr::null_mut(),
+                ptr::null_mut(),
+                data,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                stride,
+            )
+        };
+        assert_eq!(unsafe { source.GetFrameVersion() }, 2);
+        assert!(bitmap(&mut data, &mut stride));
+        unsafe { instance.LockShadowBitmap() };
+        assert!(bitmap(&mut data, &mut stride));
+        assert_eq!(stride, 8);
+        let pixels = unsafe { slice::from_raw_parts(data, 8) }.to_vec();
+        unsafe { instance.UnlockShadowBitmap() };
+        unsafe { instance.SetDumpBitmapUpdates(false) }.unwrap();
+        control.present_frame(full_frame_update(1, 1, 0));
+        control.clear_frame();
+        assert!(!bitmap(&mut data, &mut stride));
+        assert_eq!(pixels, &[0x33, 0x22, 0x11, 0, 0x66, 0x55, 0x44, 0]);
+        let bmp = std::fs::read(folder.join("frame_0001.bmp")).unwrap();
+        assert_eq!(&bmp[..2], b"BM");
+        assert_eq!(&bmp[54..], pixels);
+        assert!(!folder.join("frame_0002.bmp").exists());
+        assert_eq!(
+            std::fs::read_to_string(folder.join("frame_meta.psv"))
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2872#discussion_r4980010024
+    #[test]
+    fn msrdpex_disconnect_disarms_capture_before_the_next_session() {
+        let control = windows_core::ComObject::new(Control::new());
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        let instance: msrdpex::IMsRdpExInstance = control.to_interface();
+        let source: msrdpex::IMsRdpExFrameSource = control.to_interface();
+        let mut id = GUID::zeroed();
+        unsafe { instance.GetSessionId(&mut id) }.unwrap();
+        let folder = std::env::temp_dir().join(format!("{id:?}"));
+        let mut path = variant_bstr(std::env::temp_dir().to_string_lossy().into_owned());
+        unsafe { extended.put_Property(BSTR::from("RecordingPath").as_ptr(), &mut path) }.unwrap();
+        free_owned_bstr_variant(&mut path);
+        unsafe { instance.SetDumpBitmapUpdates(true) }.unwrap();
+        control.clear_frame();
+        control.state.set(ConnectionState::Connected);
+        control.present_frame(full_frame_update(2, 2, 0));
+        let version = unsafe { source.GetFrameVersion() };
+        let generation = control.connection_generation.get();
+        control.events.events.lock().unwrap().extend([
+            WorkerEvent::Disconnected {
+                generation,
+                disconnect: DisconnectInfo::api_initiated(),
+            },
+            WorkerEvent::Stopped { generation },
+        ]);
+        control.dispatch_pending_events();
+        let (mut dumping, mut mirroring) = (true, true);
+        unsafe { instance.GetDumpBitmapUpdates(&mut dumping) }.unwrap();
+        unsafe { instance.GetOutputMirrorEnabled(&mut mirroring) }.unwrap();
+        control.state.set(ConnectionState::Connected);
+        control.present_frame(full_frame_update(2, 2, 0x00ff_ffff));
+        control.clear_session_output();
+        let first = folder.join("frame_0000.bmp").exists();
+        let second = folder.join("frame_0001.bmp").exists();
+        std::fs::remove_dir_all(folder).unwrap();
+        assert!(first);
+        assert!(!dumping && !mirroring);
+        assert!(!second);
+        assert_eq!(unsafe { source.GetFrameVersion() }, version);
+        unsafe { instance.SetOutputMirrorEnabled(false) }.unwrap();
+    }
+
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:include/MsRdpEx/RdpInstance.h (capture thread contract).
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/OutputMirrorCapture.cpp (private mirror cast).
+    #[test]
+    fn msrdpex_background_reader_sees_committed_shadow_and_no_private_objects() {
+        let control = windows_core::ComObject::new(Control::new());
+        let instance: msrdpex::IMsRdpExInstance = control.to_interface();
+        let source: msrdpex::IMsRdpExFrameSource = control.to_interface();
+        let mut private = ptr::dangling_mut();
+        assert_eq!(
+            unsafe { instance.GetOutputMirrorObject(&mut private) }
+                .unwrap_err()
+                .code(),
+            E_NOTIMPL
+        );
+        assert!(private.is_null());
+        let mut client = ptr::null_mut();
+        unsafe { instance.GetRdpClient(&mut client) }.unwrap();
+        assert_eq!(
+            unsafe { IUnknown::from_raw(client) },
+            instance.cast::<IUnknown>().unwrap()
+        );
+        unsafe { instance.SetOutputMirrorEnabled(true) }.unwrap();
+        control.present_frame(full_frame_update(4, 2, 0x0012_3456));
+        let raw_instance = instance.as_raw() as usize;
+        let raw_source = source.as_raw() as usize;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                // The apartment owns both references until the scoped reader exits.
+                let instance =
+                    ManuallyDrop::new(unsafe { msrdpex::IMsRdpExInstance::from_raw(raw_instance as *mut c_void) });
+                let source =
+                    ManuallyDrop::new(unsafe { msrdpex::IMsRdpExFrameSource::from_raw(raw_source as *mut c_void) });
+                let mut data = ptr::null_mut();
+                let mut width = 0;
+                let mut height = 0;
+                let mut step = 0;
+                unsafe {
+                    let mut bitmap = || {
+                        instance.GetShadowBitmap(
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            &mut data,
+                            &mut width,
+                            &mut height,
+                            &mut step,
+                        )
+                    };
+                    assert!(bitmap());
+                    instance.LockShadowBitmap();
+                    let ok = bitmap();
+                    let pixel = if ok && !data.is_null() {
+                        u32::from_le_bytes(data.cast::<[u8; 4]>().read())
+                    } else {
+                        0
+                    };
+                    let version = source.GetFrameVersion();
+                    instance.UnlockShadowBitmap();
+                    assert!(ok);
+                    assert_eq!((width, height, step, pixel, version), (4, 2, 16, 0x0012_3456, 1));
+                }
+            });
+        });
+        unsafe { instance.SetOutputMirrorEnabled(false) }.unwrap();
+        control.present_frame(full_frame_update(1, 1, 0));
+        assert_eq!(unsafe { source.GetFrameVersion() }, 1);
+    }
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2872#discussion_r4980010038
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/OutputMirror.c uses a recursive critical section.
+    #[test]
+    fn msrdpex_nested_reader_keeps_its_bitmap_without_blocking_the_apartment() {
+        let control = windows_core::ComObject::new(Control::new());
+        let instance: msrdpex::IMsRdpExInstance = control.to_interface();
+        let source: msrdpex::IMsRdpExFrameSource = control.to_interface();
+        unsafe { instance.SetOutputMirrorEnabled(true) }.unwrap();
+        control.present_frame(full_frame_update(1, 1, 0x0012_3456));
+        let raw = instance.as_raw() as usize;
+        let raw_source = source.as_raw() as usize;
+        let (locked, ready) = std_mpsc::channel();
+        let (finished, updated) = std_mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                // The apartment retains both interfaces until the reader exits.
+                let reader = ManuallyDrop::new(unsafe { msrdpex::IMsRdpExInstance::from_raw(raw as *mut c_void) });
+                let source =
+                    ManuallyDrop::new(unsafe { msrdpex::IMsRdpExFrameSource::from_raw(raw_source as *mut c_void) });
+                let bitmap = || unsafe {
+                    let mut data = ptr::null_mut();
+                    reader
+                        .GetShadowBitmap(
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            &mut data,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                        )
+                        .then_some(data)
+                        .filter(|data| !data.is_null())
+                };
+                assert!(bitmap().is_some());
+                unsafe {
+                    reader.LockShadowBitmap();
+                    reader.LockShadowBitmap();
+                    reader.UnlockShadowBitmap();
+                }
+                let borrowed = bitmap().unwrap();
+                locked.send(()).unwrap();
+                let progress = updated.recv_timeout(Duration::from_secs(3));
+                let held = bitmap();
+                let pixel = held.map(|data| unsafe { data.cast::<[u8; 4]>().read() });
+                let version = unsafe { source.GetFrameVersion() };
+                unsafe { reader.UnlockShadowBitmap() };
+                progress.expect("the apartment must not wait for the last unlock");
+                assert_eq!(held, Some(borrowed));
+                assert_eq!(pixel, Some([0x56, 0x34, 0x12, 0]));
+                assert_eq!(version, 1);
+                assert_eq!(unsafe { source.GetFrameVersion() }, 3);
+                assert!(bitmap().is_none());
+            });
+            ready.recv().unwrap();
+            unsafe { instance.UnlockShadowBitmap() };
+            control.present_frame(full_frame_update(2, 2, 0x00ff_ffff));
+            control.present_frame(full_frame_update(2, 2, 0));
+            assert_eq!(unsafe { source.GetFrameVersion() }, 3);
+            unsafe { instance.SetOutputMirrorEnabled(false) }.unwrap();
+            let _ = finished.send(());
+        });
+    }
+
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/CursorOverlay.c (hotspot and pixel restoration).
+    #[test]
+    fn msrdpex_cursor_overlay_restores_the_underlying_desktop_when_hidden() {
+        let control = windows_core::ComObject::new(Control::new());
+        let instance: msrdpex::IMsRdpExInstance = control.to_interface();
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        unsafe { instance.SetOutputMirrorEnabled(true) }.unwrap();
+        control.present_frame(full_frame_update(4, 2, 0));
+        let cursor = crate::cursor::OwnedCursor::new(&DecodedPointer {
+            width: 2,
+            height: 2,
+            hotspot_x: 1,
+            hotspot_y: 0,
+            bitmap_data: vec![255; 16],
+        })
+        .unwrap();
+        control.replace_pointer(crate::cursor::Pointer::Custom(cursor));
+        unsafe { instance.SetLastMousePosition(2, 0) };
+        let pixels = || unsafe {
+            let mut data = ptr::null_mut();
+            let mut bitmap = || {
+                instance.GetShadowBitmap(
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut data,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            assert!(bitmap());
+            instance.LockShadowBitmap();
+            let ok = bitmap();
+            let row = (ok && !data.is_null()).then(|| data.cast::<[u8; 16]>().read());
+            instance.UnlockShadowBitmap();
+            row.unwrap()
+        };
+        assert_eq!(pixels(), [0; 16]);
+        let mut enabled = variant_bool_value(true);
+        unsafe { extended.put_Property(BSTR::from("VideoRecordingCursor").as_ptr(), &mut enabled) }.unwrap();
+        let row = pixels();
+        assert_eq!(&row[..4], &[0; 4]);
+        assert_eq!(&row[4..7], &[255; 3]);
+        control.replace_pointer(crate::cursor::Pointer::Hidden);
+        assert_eq!(pixels(), [0; 16]);
+    }
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2872#discussion_r4979362310
+    #[test]
+    fn msrdpex_rpc_mouse_moves_update_the_cursor_only_when_queued() {
+        use ironrdp_agent::ipc::Response;
+
+        let control = windows_core::ComObject::new(Control::new());
+        let instance: msrdpex::IMsRdpExInstance = control.to_interface();
+        let source: msrdpex::IMsRdpExFrameSource = control.to_interface();
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        let (sender, _receiver) = RdpInputSender::channel(1);
+        control.input_sender.replace(Some(sender));
+        control.state.set(ConnectionState::Connected);
+        unsafe { instance.SetOutputMirrorEnabled(true) }.unwrap();
+        let mut enabled = variant_bool_value(true);
+        unsafe { extended.put_Property(BSTR::from("VideoRecordingCursor").as_ptr(), &mut enabled) }.unwrap();
+        control.present_frame(full_frame_update(64, 64, 0));
+        let cursor = || {
+            let (mut x, mut y) = (0, 0);
+            unsafe { instance.GetLastMousePosition(&mut x, &mut y) };
+            (x, y, unsafe { source.GetFrameVersion() })
+        };
+        let version = unsafe { source.GetFrameVersion() };
+        let move_to = |x, y| control.rpc_input(Operation::MouseMove(MousePosition { x, y }));
+        assert!(matches!(move_to(12, 20), Response::Ok(_)));
+        assert_eq!(cursor(), (12, 20, version + 1));
+        assert!(matches!(move_to(30, 40), Response::Err(_)));
+        assert_eq!(cursor(), (12, 20, version + 1));
+    }
+
+    // oracle: spec Win32 CreateFileW §Parameters (CREATE_NEW preserves the file and sets ERROR_FILE_EXISTS).
+    #[test]
+    fn msrdpex_output_collision_is_reported_and_keeps_the_mirror() {
+        use windows::Win32::Foundation::ERROR_FILE_EXISTS;
+
+        let control = windows_core::ComObject::new(Control::new());
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        let instance: msrdpex::IMsRdpExInstance = control.to_interface();
+        let mut id = GUID::zeroed();
+        unsafe { instance.GetSessionId(&mut id) }.unwrap();
+        let folder = std::env::temp_dir().join(format!("{id:?}"));
+        std::fs::create_dir(&folder).unwrap();
+        let existing = folder.join("frame_meta.psv");
+        std::fs::write(&existing, "previous recording").unwrap();
+        let mut path = variant_bstr(std::env::temp_dir().to_string_lossy().into_owned());
+        unsafe { extended.put_Property(BSTR::from("RecordingPath").as_ptr(), &mut path) }.unwrap();
+        free_owned_bstr_variant(&mut path);
+        unsafe { instance.SetDumpBitmapUpdates(true) }.unwrap();
+        control.present_frame(full_frame_update(2, 2, 0));
+        let collision = HRESULT::from_win32(ERROR_FILE_EXISTS.0);
+        let error = unsafe { instance.SetDumpBitmapUpdates(false) }.unwrap_err();
+        assert_eq!(error.code(), collision);
+        let mut dumping = true;
+        unsafe { instance.GetDumpBitmapUpdates(&mut dumping) }.unwrap();
+        assert!(!dumping);
+        let mut status = VARIANT::default();
+        unsafe { extended.get_Property(BSTR::from("RecordingError").as_ptr(), &mut status) }.unwrap();
+        assert_eq!(variant_i32_value(&status, ptr::null_mut()).unwrap(), collision.0);
+        assert_eq!(std::fs::read_to_string(existing).unwrap(), "previous recording");
+        let mut mirror = false;
+        unsafe { instance.GetOutputMirrorEnabled(&mut mirror) }.unwrap();
+        assert!(mirror);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/RdpSettings.cpp (extended input and connection options).
+    // oracle: spec IMsTscNonScriptable::ClearTextPassword property (write-only).
+    // oracle: spec IMsRdpClientTransportSettings2::GatewayPassword property (write-only).
+    #[test]
+    fn msrdpex_connection_options_are_typed_and_secrets_never_round_trip() {
+        let control = windows_core::ComObject::new(Control::new());
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        let mut identity = variant_bstr("desktop.example.test".to_owned());
+        let key = BSTR::from("UserSpecifiedServerName");
+        unsafe { extended.put_Property(key.as_ptr(), &mut identity) }.unwrap();
+        free_owned_bstr_variant(&mut identity);
+        let mut invalid = variant_bstr("desktop.example.test:3390".to_owned());
+        assert_eq!(
+            unsafe { extended.put_Property(key.as_ptr(), &mut invalid) }
+                .unwrap_err()
+                .code(),
+            E_INVALIDARG
+        );
+        free_owned_bstr_variant(&mut invalid);
+        unsafe { extended.get_Property(key.as_ptr(), &mut identity) }.unwrap();
+        assert_eq!(variant_bstr_value(&identity).unwrap(), "desktop.example.test");
+        free_owned_bstr_variant(&mut identity);
+        for name in ["ClearTextPassword", "GatewayPassword"] {
+            let mut input = variant_bstr("fixture".to_owned());
+            unsafe { extended.put_Property(BSTR::from(name).as_ptr(), &mut input) }.unwrap();
+            free_owned_bstr_variant(&mut input);
+            let mut result = variant_i32(42);
+            let error = unsafe { extended.get_Property(BSTR::from(name).as_ptr(), &mut result) }.unwrap_err();
+            assert_eq!(error.code(), E_NOTIMPL);
+            assert_eq!(variant_header(&result).vt, VT_EMPTY);
+            assert_eq!(control.modern_rdp_property(name).unwrap_err().code(), E_ACCESSDENIED);
+        }
+        let mut enabled = variant_bool_value(true);
+        for name in ["EnableMouseJiggler", "AllowBackgroundInput", "EnableRelativeMouse"] {
+            unsafe { extended.put_Property(BSTR::from(name).as_ptr(), &mut enabled) }.unwrap();
+        }
+        assert_ne!(control.compatibility.borrow().allow_background_input, 0);
+        assert!(control.compatibility.borrow().input_policy.relative_mouse_allowed);
+        let mut invalid = variant_i32(2);
+        assert_eq!(
+            unsafe { extended.put_Property(BSTR::from("MouseJigglerMethod").as_ptr(), &mut invalid) }
+                .unwrap_err()
+                .code(),
+            E_INVALIDARG
+        );
+        control.state.set(ConnectionState::Connected);
+        assert_eq!(
+            unsafe { extended.put_Property(BSTR::from("EnableMouseJiggler").as_ptr(), &mut enabled) }
+                .unwrap_err()
+                .code(),
+            E_UNEXPECTED
+        );
+    }
+
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/OutputMirror.c (segment names and pipe mode).
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/RecordingManifest.c (session and files).
+    // oracle: spec RFC 8794 §11.2.1 (EBML element ID).
+    // oracle: spec WebM Container Guidelines §demuxer-and-muxer-guidelines (DocType).
+    #[test]
+    #[ignore = "requires MSRDPEX_XMF_DLL pointing to a matching Cadeau xmf.dll"]
+    fn msrdpex_webm_rotates_on_resize_and_streams_without_a_manifest() {
+        use tokio::io::AsyncReadExt as _;
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        let control = windows_core::ComObject::new(Control::new());
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        let instance: msrdpex::IMsRdpExInstance = control.to_interface();
+        let set_string = |key: &str, text: String| {
+            let mut value = variant_bstr(text);
+            unsafe { extended.put_Property(BSTR::from(key).as_ptr(), &mut value) }.unwrap();
+            free_owned_bstr_variant(&mut value);
+        };
+        let mut id = GUID::zeroed();
+        unsafe { instance.GetSessionId(&mut id) }.unwrap();
+        let folder = std::env::temp_dir().join(format!("{id:?}"));
+        set_string("RecordingPath", std::env::temp_dir().to_string_lossy().into_owned());
+        unsafe { instance.SetVideoRecordingEnabled(true) }.unwrap();
+        control.present_frame(full_frame_update(320, 240, 0xff_00_00));
+        control.present_frame(full_frame_update(640, 480, 0x00_ff_00));
+        unsafe { instance.SetVideoRecordingEnabled(false) }.unwrap();
+        let manifest = std::fs::read_to_string(folder.join("recording.json")).unwrap();
+        assert!(manifest.contains(&format!(r#""sessionId":"{id:?}""#)));
+        for name in ["recording-0.webm", "recording-1.webm"] {
+            assert!(manifest.contains(name));
+            let bytes = std::fs::read(folder.join(name)).unwrap();
+            assert!(bytes.starts_with(b"\x1a\x45\xdf\xa3"));
+            assert!(bytes.windows(4).any(|chunk| chunk == b"webm"));
+        }
+        control.clear_frame();
+        let pipe = format!("ironrdpax-test-{id:?}");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut server = {
+            let _guard = runtime.enter();
+            ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(format!(r"\\.\pipe\{pipe}"))
+                .unwrap()
+        };
+        let receive = runtime.spawn(async move {
+            server.connect().await.unwrap();
+            let mut bytes = Vec::new();
+            server.read_to_end(&mut bytes).await.unwrap();
+            bytes
+        });
+        set_string("RecordingPipeName", pipe);
+        unsafe { instance.SetVideoRecordingEnabled(true) }.unwrap();
+        control.present_frame(full_frame_update(320, 240, 0x00_00_ff));
+        unsafe { instance.SetVideoRecordingEnabled(false) }.unwrap();
+        let bytes = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), receive).await })
+            .unwrap()
+            .unwrap();
+        assert!(bytes.starts_with(b"\x1a\x45\xdf\xa3"));
+        assert_eq!(
+            std::fs::read_to_string(folder.join("recording.json")).unwrap(),
+            manifest
+        );
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2872#discussion_r4979362431
+    #[tokio::test]
+    #[ignore = "requires MSRDPEX_XMF_DLL pointing to a matching Cadeau xmf.dll"]
+    async fn msrdpex_webm_streams_the_last_update_while_idle() {
+        use tokio::io::AsyncReadExt as _;
+        use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
+
+        let control = windows_core::ComObject::new(Control::new());
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        let instance: msrdpex::IMsRdpExInstance = control.to_interface();
+        let name = format!("ironrdpax-idle-{:?}", GUID::new().unwrap());
+        // Read the entire first write so a partial read cannot masquerade as the next frame.
+        let mut server = ServerOptions::new()
+            .pipe_mode(PipeMode::Message)
+            .create(format!(r"\\.\pipe\{name}"))
+            .unwrap();
+        let mut pipe = variant_bstr(name);
+        unsafe { extended.put_Property(BSTR::from("RecordingPipeName").as_ptr(), &mut pipe) }.unwrap();
+        free_owned_bstr_variant(&mut pipe);
+        unsafe { instance.SetVideoRecordingEnabled(true) }.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            control.present_frame(full_frame_update(320, 240, 0));
+            server.connect().await.unwrap();
+            let mut bytes = [0; 8192];
+            let first = server.read(&mut bytes).await.unwrap();
+            assert!(bytes[..first].starts_with(b"\x1a\x45\xdf\xa3"));
+            control.present_frame(full_frame_update(320, 240, 0xff_ffff));
+            assert_ne!(server.read(&mut bytes).await.unwrap(), 0);
+        })
+        .await
+        .expect("the live pipe must receive the second frame without another paint");
+        unsafe { instance.SetVideoRecordingEnabled(false) }.unwrap();
+    }
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2872#issuecomment-7844040574
+    #[test]
+    #[ignore = "requires MSRDPEX_XMF_DLL pointing to a matching Cadeau xmf.dll"]
+    fn msrdpex_stalled_webm_pipe_reports_recording_timeout() {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        use windows::Win32::Foundation::ERROR_TIMEOUT;
+
+        let control = windows_core::ComObject::new(Control::new());
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        let instance: msrdpex::IMsRdpExInstance = control.to_interface();
+        let name = format!("ironrdpax-stalled-{:?}", GUID::new().unwrap());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _server = {
+            let _guard = runtime.enter();
+            ServerOptions::new()
+                .in_buffer_size(4096)
+                .create(format!(r"\\.\pipe\{name}"))
+                .unwrap()
+        };
+        let mut pipe = variant_bstr(name);
+        unsafe { extended.put_Property(BSTR::from("RecordingPipeName").as_ptr(), &mut pipe) }.unwrap();
+        free_owned_bstr_variant(&mut pipe);
+        unsafe { instance.SetVideoRecordingEnabled(true) }.unwrap();
+        // Noise keeps the encoded frame larger than the pipe even at low quality.
+        let pixels = (0..640 * 480u32).map(|i| i.wrapping_mul(0x9e37_79b9)).collect();
+        control.present_frame(FrameUpdate::full(pixels, 640, 480).unwrap());
+        let timeout = HRESULT::from_win32(ERROR_TIMEOUT.0);
+        let error = unsafe { instance.SetVideoRecordingEnabled(false) }.unwrap_err();
+        assert_eq!(error.code(), timeout);
+        let mut status = VARIANT::default();
+        unsafe { extended.get_Property(BSTR::from("RecordingError").as_ptr(), &mut status) }.unwrap();
+        assert_eq!(variant_i32_value(&status, ptr::null_mut()).unwrap(), timeout.0);
+    }
+
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/ApiHooks.cpp (one-pixel round trip or F15 down/up).
+    #[test]
+    fn msrdpex_jiggler_sends_balanced_input() {
+        use ironrdp_pdu::input::fast_path::FastPathInputEvent;
+        let control = Control::new();
+        let (sender, mut receiver) = RdpInputSender::channel(2);
+        control.input_sender.replace(Some(sender));
+        control.compatibility.borrow_mut().extended.mouse_jiggler = true;
+        msrdpex::jiggle(&control);
+        assert!(receiver.try_recv().is_err());
+        control.state.set(ConnectionState::Connected);
+        msrdpex::jiggle(&control);
+        let RdpInputEvent::FastPath(events) = receiver.try_recv().unwrap() else {
+            panic!("expected input")
+        };
+        assert!(
+            matches!(events.as_slice(), [FastPathInputEvent::MouseEvent(a), FastPathInputEvent::MouseEvent(b)]
+            if (a.x_position, a.y_position) == (1, 1) && (b.x_position, b.y_position) == (0, 0))
+        );
+        control.compatibility.borrow_mut().extended.jiggler_method = 1;
+        msrdpex::jiggle(&control);
+        let RdpInputEvent::FastPath(events) = receiver.try_recv().unwrap() else {
+            panic!("expected input")
+        };
+        assert_eq!(events.len(), 2);
+        assert!(
+            !control
+                .input_database
+                .borrow()
+                .is_key_pressed(Scancode::from_u8(false, 0x66))
+        );
     }
 
     #[test]
@@ -28700,7 +29361,10 @@ try {
             window_size: None,
         });
         let owner = manager.windows.get(&7).expect("projected owner window").hwnd;
-        assert_eq!(unsafe { GetWindowLongPtrW(child, GWLP_HWNDPARENT) }, owner.0 as isize);
+        assert_eq!(
+            unsafe { GetWindowLongPtrW(child, GWLP_HWNDPARENT) },
+            owner.0 as crate::WindowLongPtr
+        );
         manager.stop();
     }
 

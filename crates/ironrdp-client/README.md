@@ -12,6 +12,12 @@ Unlike Windows App, it does not bound name resolution, TCP connects or the gatew
 The error's source is an `rdp::ConnectionTimeout` carrying 264, the disconnect reason Windows App reports; an embedder that wants that reason reads it from the source.
 `ConfigBuilder::with_connection_timeout` changes the timeout, and `PROTOCOL.md`, next to this README in the repository, records the Windows App behavior it follows.
 
+By default, direct TCP connections dial the server named by `ConfigBuilder::with_destination`.
+Use `ConfigBuilder::with_initial_tcp_destination` to dial a different host and port without changing the server name TLS and CredSSP authenticate.
+A token-only redirect keeps the current route and identity.
+A redirect with replacement hosts changes the route and uses the target name for authentication when supplied.
+Automatic reconnect keeps that route unless a one-use RDSTLS password requires returning to the original broker.
+
 The optional `udp` feature enables reliable RDP-UDP2 multitransport for direct enhanced-security connections.
 Opt in with `ConfigBuilder::with_udp_transport(true)`.
 
