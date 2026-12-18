@@ -11603,7 +11603,7 @@ async fn a_silent_redirection_target_fails_at_the_full_connection_timeout() {
                         redirection_handle
                             .redirect(ServerRedirectionPdu {
                                 session_id: 1,
-                                target_net_address: Some("127.0.0.1".to_owned()),
+                                target_net_address: Some("127.0.0.1".into()),
                                 ..ServerRedirectionPdu::default()
                             })
                             .expect("the server is running");
