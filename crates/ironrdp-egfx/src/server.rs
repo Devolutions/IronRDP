@@ -2278,7 +2278,8 @@ impl GraphicsPipelineServer {
     /// Queue an H.264 AVC444 frame for transmission with a typed rejection.
     ///
     /// AVC444 uses two streams: luma (Y) and chroma (UV).
-    /// Pass both `chroma_data` and `chroma_regions` for luma-and-chroma, or `None` for both for luma-only transmission.
+    /// Pass both `chroma_data` and `chroma_regions` for luma-and-chroma,
+    /// or `None` for both for luma-only transmission.
     /// Rejects half-specified chroma pairs, empty region lists, and empty, inverted, or out-of-bounds regions.
     /// Rejects QP or quality values outside [MS-RDPEGFX 2.2.4.4.2] "RDPGFX_AVC420_QUANT_QUALITY".
     ///
@@ -2292,12 +2293,10 @@ impl GraphicsPipelineServer {
         chroma_regions: Option<&[Avc420Region]>,
         timestamp_ms: u32,
     ) -> Result<u32, FrameSubmissionError> {
-        let (encoding, stream2_data, stream2_regions) = match (chroma_data, chroma_regions) {
-            (Some(chroma_data), Some(chroma_regions)) => {
-                (Encoding::LUMA_AND_CHROMA, Some(chroma_data), Some(chroma_regions))
-            }
-            (None, None) => (Encoding::LUMA, None, None),
-            _ => return Err(FrameSubmissionError::InvalidFrame),
+        let encoding = if chroma_data.is_some() || chroma_regions.is_some() {
+            Encoding::LUMA_AND_CHROMA
+        } else {
+            Encoding::LUMA
         };
 
         self.try_send_avc444_frame_with_encoding(
@@ -2306,8 +2305,8 @@ impl GraphicsPipelineServer {
             encoding,
             luma_data,
             luma_regions,
-            stream2_data,
-            stream2_regions,
+            chroma_data,
+            chroma_regions,
             timestamp_ms,
         )
     }
@@ -2421,17 +2420,15 @@ impl GraphicsPipelineServer {
         if !Self::avc444_stream_shape_is_valid(encoding, stream2.is_some()) {
             return Err(FrameSubmissionError::InvalidFrame);
         }
-        let stream2_regions = stream2.map_or(&[][..], |(regions, _)| regions);
         if stream1_regions.is_empty()
-            || stream2.is_some_and(|(regions, _)| regions.is_empty())
             || !Self::avc_regions_args_valid(stream1_regions)
-            || !Self::avc_regions_args_valid(stream2_regions)
+            || stream2.is_some_and(|(regions, _)| regions.is_empty() || !Self::avc_regions_args_valid(regions))
         {
             return Err(FrameSubmissionError::InvalidFrame);
         }
         let surface = self.prepare_submission(surface_id, true)?;
         if !Self::avc_regions_fit_surface(&surface, stream1_regions)
-            || !Self::avc_regions_fit_surface(&surface, stream2_regions)
+            || stream2.is_some_and(|(regions, _)| !Self::avc_regions_fit_surface(&surface, regions))
         {
             return Err(FrameSubmissionError::InvalidFrame);
         }
