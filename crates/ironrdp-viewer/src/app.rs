@@ -74,6 +74,9 @@ pub struct RpcApp {
     resize_timeout: Option<Instant>,
     /// Where the last frame compared with the window came from; a new origin may bring another desktop size.
     rpc_frame_origin: Option<FrameOrigin>,
+    /// Whether the user gave the window a size of its own. Until then, a session keeps the desktop size its client
+    /// configured: a resize without a session is dropped and a new desktop is not compared with the window.
+    size_chosen: bool,
     /// What the server's RDPEI channel accepts; touch is emulated as mouse input otherwise.
     rdpei_input_state: RdpeiInputState,
     touch_frames: TouchFrameBuilder,
@@ -232,6 +235,7 @@ impl RpcApp {
             last_size: None,
             resize_timeout: None,
             rpc_frame_origin: None,
+            size_chosen: false,
             rdpei_input_state: RdpeiInputState::default(),
             touch_frames: TouchFrameBuilder::new(RDPEI_MAX_TOUCH_CONTACTS),
             mouse_touch: None,
@@ -451,7 +455,7 @@ impl RpcApp {
             InputTarget::Rpc(daemon) => match daemon.try_resize(width, height, scale_factor) {
                 Ok(()) => self.last_size = None,
                 Err(ResizeError::Full) => self.resize_timeout = Some(Instant::now() + Duration::from_millis(10)),
-                Err(ResizeError::NoSession) => {
+                Err(ResizeError::NoSession) if self.size_chosen => {
                     trace!(width, height, "Deferring resize until a session is available");
                 }
                 Err(error) => {
@@ -485,6 +489,7 @@ impl RpcApp {
         {
             self.rpc_frame_origin = Some(origin);
             if let Some(size) = resize_for_new_session(
+                self.size_chosen,
                 self.last_size,
                 window.inner_size(),
                 PhysicalSize::new(width.get(), height.get()),
@@ -592,6 +597,11 @@ impl RpcApp {
 
         match event {
             WindowEvent::Resized(size) => {
+                // The window opens at `initial_window_size`, and a minimized one has no client area, so neither is a
+                // size the user chose.
+                if size.width != 0 && size.height != 0 && size != self.initial_window_size {
+                    self.size_chosen = true;
+                }
                 self.last_size = Some(size);
                 self.resize_timeout = Some(Instant::now() + Duration::from_secs(1));
             }
@@ -1653,26 +1663,30 @@ mod win32 {
     }
 }
 
-/// The size to send when a new session's first frame arrives: the window's, when it differs from the frame and no resize
-/// is already pending.
+/// The size to send when a new desktop's first frame arrives: the window's, when the user chose it, it differs from the
+/// frame and no resize is already pending.
 ///
-/// A minimized window has no client area and gets none; the restored window's `Resized` event sends its size.
+/// Until the user sizes the window, a desktop keeps the size its client configured. A minimized window has no client
+/// area and gets none; the restored window's `Resized` event sends its size.
 fn resize_for_new_session(
+    size_chosen: bool,
     pending: Option<PhysicalSize<u32>>,
     window: PhysicalSize<u32>,
     frame: PhysicalSize<u32>,
 ) -> Option<PhysicalSize<u32>> {
     let has_area = window.width != 0 && window.height != 0;
-    (pending.is_none() && has_area && window != frame).then_some(window)
+    (size_chosen && pending.is_none() && has_area && window != frame).then_some(window)
 }
 
 #[cfg(feature = "__test")]
 #[doc(hidden)]
 pub fn test_resize_for_new_session(
+    size_chosen: bool,
     pending: Option<(u32, u32)>,
     window: (u32, u32),
     frame: (u32, u32),
 ) -> Option<(u32, u32)> {
     let size = |(width, height)| PhysicalSize::new(width, height);
-    resize_for_new_session(pending.map(size), size(window), size(frame)).map(|size| (size.width, size.height))
+    resize_for_new_session(size_chosen, pending.map(size), size(window), size(frame))
+        .map(|size| (size.width, size.height))
 }

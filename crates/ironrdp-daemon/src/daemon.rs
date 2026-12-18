@@ -549,6 +549,8 @@ struct Live {
     /// Number of `Connected` events in this session: the first logon, then each fresh logon after an automatic
     /// reconnect whose cookie the server rejected, which can bring another desktop size.
     logons: u64,
+    /// The logon that drew `frame`: a frame kept from before a fresh logon still belongs to the desktop before it.
+    frame_logon: u64,
     /// Monotonically incremented each time `cursor` changes in this session.
     cursor_generation: u64,
     /// Most recent remote pointer appearance for frontends that render the cursor independently.
@@ -740,7 +742,7 @@ impl RailLedger {
 pub struct FrameOrigin {
     /// Number of the session, unique within the daemon; see [`StatusInfo::session_id`].
     pub session_id: u64,
-    /// Number of the logon within the session, from 1.
+    /// Number of the logon within the session that drew the frame, from 1.
     pub logon: u64,
 }
 
@@ -804,6 +806,7 @@ impl Live {
         };
         self.frame = Some(frame);
         self.frame_number = self.frame_number.saturating_add(1);
+        self.frame_logon = self.logons;
     }
 
     fn set_cursor(&mut self, cursor: PointerState) -> bool {
@@ -976,7 +979,7 @@ impl Daemon {
             let live = session.live.lock().expect("session live state poisoned");
             let origin = FrameOrigin {
                 session_id: session.id,
-                logon: live.logons,
+                logon: live.frame_logon,
             };
             live.frame.clone().map(|frame| (frame, origin))
         })
@@ -1462,6 +1465,7 @@ impl Daemon {
             frame: None,
             frame_number: 0,
             logons: 0,
+            frame_logon: 0,
             cursor_generation: 0,
             cursor: PointerState::Default,
             cursor_closed: false,
@@ -3490,6 +3494,7 @@ mod tests {
             frame: None,
             frame_number: 0,
             logons: 0,
+            frame_logon: 0,
             cursor_generation: 0,
             cursor: PointerState::Default,
             cursor_closed: false,
@@ -3564,12 +3569,20 @@ mod tests {
     }
 
     // oracle: mutant a fresh logon after a rejected automatic reconnect keeping the frame origin of the logon before
-    // it, or an accepted reconnect, which returns to the same desktop, giving a new one
+    // it, an accepted reconnect, which returns to the same desktop, giving a new one, or a frame kept from before a
+    // fresh logon reported as the new desktop's
     #[tokio::test]
     async fn frame_origin_changes_with_a_fresh_logon_only() {
         use ironrdp_client::rdp::RdpOutputEvent;
 
         let (daemon, live) = session_at_frame(1);
+        let present = || {
+            live.lock().expect("session live state poisoned").present(Frame {
+                width: 2,
+                height: 2,
+                pixels: vec![0; 4],
+            });
+        };
         let origin = |events: Vec<RdpOutputEvent>| {
             let (daemon, live) = (&daemon, &live);
             async move {
@@ -3577,7 +3590,13 @@ mod tests {
                 daemon.current_frame_with_origin().expect("a frame").1.logon
             }
         };
-        assert_eq!(origin(vec![RdpOutputEvent::Connected]).await, 1);
+        assert_eq!(
+            origin(vec![RdpOutputEvent::Connected]).await,
+            0,
+            "the frame predates the logon"
+        );
+        present();
+        assert_eq!(daemon.current_frame_with_origin().expect("a frame").1.logon, 1);
         let (response, _decision) = tokio::sync::oneshot::channel();
         let reconnecting = RdpOutputEvent::AutoReconnecting {
             disconnect_reason: 0,
@@ -3586,6 +3605,8 @@ mod tests {
             response,
         };
         assert_eq!(origin(vec![reconnecting, RdpOutputEvent::AutoReconnected]).await, 1);
+        present();
+        assert_eq!(daemon.current_frame_with_origin().expect("a frame").1.logon, 1);
         let (response, _decision) = tokio::sync::oneshot::channel();
         let reconnecting = RdpOutputEvent::AutoReconnecting {
             disconnect_reason: 0,
@@ -3593,8 +3614,11 @@ mod tests {
             maximum_attempts: 3,
             response,
         };
-        // The client sends `Connected` instead of `AutoReconnected` when the server rejected the cookie.
-        assert_eq!(origin(vec![reconnecting, RdpOutputEvent::Connected]).await, 2);
+        // The client sends `Connected` instead of `AutoReconnected` when the server rejected the cookie. Until the new
+        // desktop draws, the frame kept from before is still the old desktop's.
+        assert_eq!(origin(vec![reconnecting, RdpOutputEvent::Connected]).await, 1);
+        present();
+        assert_eq!(daemon.current_frame_with_origin().expect("a frame").1.logon, 2);
     }
 
     #[test]
