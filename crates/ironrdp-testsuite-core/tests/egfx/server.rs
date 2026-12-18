@@ -1744,6 +1744,146 @@ fn a_planar_region_is_sent_at_its_rectangle(#[case] client_caps: CapabilitySet) 
     }
 }
 
+// oracle: spec MS-RDPEGFX §2.2.2.5, §3.3.5.5, and §3.3.5.1 (copy, Planar regions, and optional Alpha share one logical frame).
+#[test]
+fn planar_update_combines_copy_planar_regions_and_alpha_in_one_frame() {
+    let (mut server, _) = planar_server();
+    let surface = server.create_surface_with_format(16, 12, PixelFormat::ARgb).unwrap();
+    server.drain_output();
+
+    let copy_src = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 8,
+        bottom: 6,
+    };
+    let copy_dst = Point { x: 4, y: 2 };
+    let alpha = vec![0x00, 0x40, 0x80, 0xC0, 0xE0, 0xFF];
+    let second_region = ExclusiveRectangle {
+        left: 8,
+        top: 6,
+        right: 11,
+        bottom: 8,
+    };
+
+    let frame_id = server
+        .try_send_planar_update(
+            surface,
+            Some((copy_src.clone(), copy_dst.clone())),
+            vec![
+                PlanarRegion {
+                    destination: PLANAR_REGION,
+                    bitmap_data: planar_stream_3x2(),
+                    alpha: Some(alpha.clone()),
+                },
+                PlanarRegion {
+                    destination: second_region.clone(),
+                    bitmap_data: planar_stream_3x2(),
+                    alpha: None,
+                },
+            ],
+            55,
+        )
+        .expect("queue combined Planar update");
+
+    assert_eq!(server.frames_in_flight(), 1);
+    match decode_drained_pdus(&mut server).as_slice() {
+        [
+            GfxPdu::StartFrame(start),
+            GfxPdu::SurfaceToSurface(copy),
+            GfxPdu::WireToSurface1(first_color),
+            GfxPdu::WireToSurface1(first_alpha),
+            GfxPdu::WireToSurface1(second_color),
+            GfxPdu::EndFrame(end),
+        ] => {
+            assert_eq!(start.frame_id, frame_id);
+            assert_eq!(end.frame_id, frame_id);
+            assert_eq!(copy.source_surface_id, surface);
+            assert_eq!(copy.destination_surface_id, surface);
+            assert_eq!(copy.source_rectangle, copy_src);
+            assert_eq!(copy.destination_points, vec![copy_dst]);
+            assert_eq!(first_color.surface_id, surface);
+            assert_eq!(first_color.codec_id, Codec1Type::Planar);
+            assert_eq!(first_color.pixel_format, PixelFormat::ARgb);
+            assert_eq!(first_color.destination_rectangle, PLANAR_REGION);
+            assert_eq!(first_color.bitmap_data, planar_stream_3x2());
+            assert_eq!(first_alpha.surface_id, surface);
+            assert_eq!(first_alpha.codec_id, Codec1Type::Alpha);
+            assert_eq!(first_alpha.pixel_format, PixelFormat::ARgb);
+            assert_eq!(first_alpha.destination_rectangle, PLANAR_REGION);
+            assert_eq!(first_alpha.bitmap_data, ironrdp_graphics::alpha::encode(&alpha));
+            assert_eq!(second_color.surface_id, surface);
+            assert_eq!(second_color.codec_id, Codec1Type::Planar);
+            assert_eq!(second_color.destination_rectangle, second_region);
+            assert_eq!(second_color.bitmap_data, planar_stream_3x2());
+        }
+        pdus => panic!("expected StartFrame, SurfaceToSurface, Planar, Alpha, Planar, EndFrame; got {pdus:?}"),
+    }
+}
+
+// oracle: spec MS-RDPEGFX §2.2.1.1 and §2.2.2.5 (empty updates and invalid or out-of-bounds copies are invalid).
+// oracle: mutant a rejected copy queues nothing and consumes no frame slot.
+#[rstest]
+#[case::empty_update(None, Vec::new())]
+#[case::empty_copy_source(
+    Some((ExclusiveRectangle { left: 2, top: 0, right: 2, bottom: 2 }, Point { x: 0, y: 0 })),
+    Vec::new()
+)]
+#[case::inverted_copy_source(
+    Some((ExclusiveRectangle { left: 4, top: 0, right: 2, bottom: 2 }, Point { x: 0, y: 0 })),
+    Vec::new()
+)]
+#[case::copy_dst_above_i16_max(
+    Some((ExclusiveRectangle { left: 0, top: 0, right: 2, bottom: 2 }, Point { x: i16::MAX.unsigned_abs() + 1, y: 0 })),
+    Vec::new()
+)]
+#[case::copy_past_right_edge(
+    Some((ExclusiveRectangle { left: 0, top: 0, right: 4, bottom: 2 }, Point { x: 6, y: 0 })),
+    Vec::new()
+)]
+fn planar_update_rejects_empty_and_invalid_copy_without_queuing(
+    #[case] copy: Option<(ExclusiveRectangle, Point)>,
+    #[case] regions: Vec<PlanarRegion>,
+) {
+    let (mut server, _) = planar_server();
+    let surface = server.create_surface_with_format(8, 5, PixelFormat::ARgb).unwrap();
+    server.drain_output();
+
+    assert_eq!(
+        server.try_send_planar_update(surface, copy, regions, 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: mutant validating copy arguments after prepare_with lets backpressure mask InvalidFrame.
+#[test]
+fn planar_update_rejects_argument_invalid_copy_before_backpressure() {
+    let (mut server, surface) = planar_server();
+    server.set_max_frames_in_flight(1);
+    server
+        .try_send_planar_region(surface, planar_stream_3x2(), PLANAR_REGION, 0)
+        .expect("fill the single frame slot");
+    server.drain_output();
+    assert!(server.should_backpressure());
+
+    let inverted_copy = Some((
+        ExclusiveRectangle {
+            left: 4,
+            top: 0,
+            right: 2,
+            bottom: 2,
+        },
+        Point { x: 0, y: 0 },
+    ));
+    assert_eq!(
+        server.try_send_planar_update(surface, inverted_copy, Vec::new(), 1),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+}
+
 // oracle: spec MS-RDPEGFX §2.2.4.3 (the decoded alpha pixel count must equal the bitmap area).
 // oracle: spec MS-RDPEGFX §2.2.1.4 (XRGB has no valid alpha).
 // oracle: mutant a rejected opacity plane queues the color update or consumes a frame slot.
@@ -2993,6 +3133,60 @@ fn uncompressed_region_is_placed_at_its_rectangle() {
     assert_eq!(wire.destination_rectangle, region);
     assert_eq!(wire.bitmap_data, pixels);
     assert_eq!(server.frames_in_flight(), 1);
+}
+
+#[test]
+fn bgra_region_sends_uncompressed_color_and_extracted_alpha_in_one_frame() {
+    // oracle: spec MS-RDPEGFX §2.2.1.3 (RDPGFX_COLOR32 stores alpha in byte 3) and §3.3.5.1 (Alpha follows Uncompressed in one frame).
+    let (mut server, _) = mixed_frame_server(CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::SMALL_CACHE,
+    });
+    let surface_id = server
+        .create_surface_with_format(16, 16, PixelFormat::ARgb)
+        .expect("create ARGB surface");
+    server.drain_output();
+
+    let region = ExclusiveRectangle {
+        left: 2,
+        top: 1,
+        right: 4,
+        bottom: 3,
+    };
+    let bgra = [
+        0x10, 0x20, 0x30, 0x00, // pixel (0, 0): alpha 0x00
+        0x11, 0x21, 0x31, 0x55, // pixel (1, 0): alpha 0x55
+        0x12, 0x22, 0x32, 0xAA, // pixel (0, 1): alpha 0xAA
+        0x13, 0x23, 0x33, 0xFF, // pixel (1, 1): alpha 0xFF
+    ];
+    let expected_alpha = [0x00, 0x55, 0xAA, 0xFF];
+
+    let frame_id = server
+        .try_send_bgra_region(surface_id, &bgra, region.clone(), 19)
+        .expect("queue BGRA region");
+
+    assert_eq!(server.frames_in_flight(), 1);
+    match decode_drained_pdus(&mut server).as_slice() {
+        [
+            GfxPdu::StartFrame(start),
+            GfxPdu::WireToSurface1(color),
+            GfxPdu::WireToSurface1(alpha),
+            GfxPdu::EndFrame(end),
+        ] => {
+            assert_eq!(start.frame_id, frame_id);
+            assert_eq!(end.frame_id, frame_id);
+            assert_eq!(color.surface_id, surface_id);
+            assert_eq!(color.codec_id, Codec1Type::Uncompressed);
+            assert_eq!(color.pixel_format, PixelFormat::ARgb);
+            assert_eq!(color.destination_rectangle, region);
+            assert_eq!(color.bitmap_data, bgra);
+            assert_eq!(alpha.surface_id, surface_id);
+            assert_eq!(alpha.codec_id, Codec1Type::Alpha);
+            assert_eq!(alpha.pixel_format, PixelFormat::ARgb);
+            assert_eq!(alpha.destination_rectangle, region);
+            assert_eq!(alpha.bitmap_data, ironrdp_graphics::alpha::encode(&expected_alpha));
+        }
+        pdus => panic!("expected StartFrame, Uncompressed, Alpha, EndFrame; got {pdus:?}"),
+    }
 }
 
 #[test]
@@ -4973,6 +5167,36 @@ fn surface_mapped_to_a_window_is_announced_with_its_window_and_size() {
     );
 }
 
+// oracle: spec MS-RDPEGFX §1.5.1 Client Implementation Requirements and §2.2.2.23 RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU
+#[rstest]
+#[case::v10_5(CapabilitySet::V10_5 { flags: CapabilitiesV104Flags::empty() })]
+#[case::v10_6(CapabilitySet::V10_6 { flags: CapabilitiesV104Flags::empty() })]
+#[case::v10_6_err(CapabilitySet::V10_6Err { flags: CapabilitiesV104Flags::empty() })]
+#[case::v10_7(CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::empty() })]
+fn scaled_window_mapping_sends_a_frame_for_supported_capabilities(#[case] caps: CapabilitySet) {
+    let (mut server, surface) = mixed_frame_server(caps);
+
+    assert!(server.map_surface_to_scaled_window(surface, 0x1_0000_0007, 128, 96));
+    assert_eq!(server.frames_in_flight(), 1);
+
+    match decode_drained_pdus(&mut server).as_slice() {
+        [
+            GfxPdu::StartFrame(start),
+            GfxPdu::MapSurfaceToScaledWindow(map),
+            GfxPdu::EndFrame(end),
+        ] => {
+            assert_eq!(end.frame_id, start.frame_id);
+            assert_eq!(map.surface_id, surface);
+            assert_eq!(map.window_id, 0x1_0000_0007);
+            assert_eq!(map.mapped_width, 64);
+            assert_eq!(map.mapped_height, 64);
+            assert_eq!(map.target_width, 128);
+            assert_eq!(map.target_height, 96);
+        }
+        pdus => panic!("expected StartFrame, MapSurfaceToScaledWindow, EndFrame; got {pdus:?}"),
+    }
+}
+
 // oracle: spec MS-RDPEGFX §1.5.1 Client Implementation Requirements and §2.2.3.10 SCALEDMAP_DISABLE
 #[rstest]
 #[case::older_client(CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::empty() })]
@@ -4981,6 +5205,47 @@ fn scaled_window_mapping_requires_client_support(#[case] caps: CapabilitySet) {
     let (mut server, surface) = mixed_frame_server(caps);
     assert!(!server.map_surface_to_scaled_window(surface, 7, 128, 96));
     assert!(server.drain_output().is_empty());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: mutant queuing a scaled mapping with zero target dimensions or an unknown surface
+#[rstest]
+#[case::zero_width(0, 0, 96)]
+#[case::zero_height(0, 128, 0)]
+#[case::unknown_surface(99, 128, 96)]
+fn scaled_window_mapping_rejects_empty_target_and_unknown_surface(
+    #[case] surface_id: u16,
+    #[case] target_width: u32,
+    #[case] target_height: u32,
+) {
+    let (mut server, _) = mixed_frame_server(CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::empty(),
+    });
+    assert!(!server.map_surface_to_scaled_window(surface_id, 7, target_width, target_height));
+    assert!(server.drain_output().is_empty());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: mutant queuing a scaled mapping frame while backpressured or closed
+#[test]
+fn scaled_window_mapping_rejects_backpressure_and_closed_channel() {
+    let (mut server, surface) = mixed_frame_server(CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::empty(),
+    });
+    server.set_max_frames_in_flight(1);
+    assert!(server.map_surface_to_scaled_window(surface, 7, 128, 96));
+    server.drain_output();
+    assert!(server.should_backpressure());
+
+    assert!(!server.map_surface_to_scaled_window(surface, 7, 128, 96));
+    assert!(server.drain_output().is_empty());
+    assert_eq!(server.frames_in_flight(), 1);
+
+    server.close(0);
+    assert!(!server.is_ready());
+    assert!(!server.map_surface_to_scaled_window(surface, 7, 128, 96));
+    assert!(server.drain_output().is_empty());
+    assert_eq!(server.frames_in_flight(), 0);
 }
 
 #[test]
