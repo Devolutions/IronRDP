@@ -70,7 +70,9 @@ internal static class ConnectionHelpers
         while (true)
         {
             ClientState clientState;
-            using (var generator = credsspSequence.ProcessTsRequest(tsRequest))
+            // UNTESTED: the Windows SSPI authenticates inside ProcessTsRequest and may wait for a KDC or a smart card, so
+            // it runs on the thread pool; calling it directly would block the caller's synchronization context.
+            using (var generator = await Task.Run(() => credsspSequence.ProcessTsRequest(tsRequest), cancellationToken))
             {
                 clientState = await Connection.ResolveGenerator(generator, cancellationToken, kdcProxyClient);
             }
