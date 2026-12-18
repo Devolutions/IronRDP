@@ -2214,8 +2214,11 @@ fn print_rail_windows(list: &RailWindowList) {
     println!("generation: {}", list.generation);
     for window in &list.windows {
         let title = window.title.as_deref().unwrap_or("");
+        // Window titles come from the remote peer.
+        // `escape_debug` keeps printable Unicode readable while escaping terminal control sequences and newlines.
+        let escaped_title = title.escape_debug();
         println!(
-            "0x{:08x}{} z={} owner={} {} {},{} {}x{}{}{title}",
+            "0x{:08x}{} z={} owner={} {} {},{} {}x{}{}{escaped_title}",
             window.window_id,
             if window.active { " active" } else { "" },
             window.z_index.map_or_else(|| "-".to_owned(), |z| z.to_string()),

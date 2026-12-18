@@ -795,6 +795,62 @@ fn rail_windows_prints_human_json_and_ndjson_formats() {
     assert_eq!(records[1]["window_id"], 2);
 }
 
+// oracle: mutant a `rail windows` human formatter that prints server-controlled ESC or newline bytes verbatim
+#[test]
+fn rail_windows_escapes_control_characters_in_human_output_only() {
+    use ironrdp_rpc::ipc::{Payload, RailWindowInfo, RailWindowList, Request, Response};
+
+    let raw_title = "App\x1b]52;c;YQ==\x07\n0x00000099 forged";
+    let reply = || {
+        Response::Ok(Payload::RailWindows(RailWindowList {
+            generation: 1,
+            windows: vec![RailWindowInfo {
+                window_id: 1,
+                owner_window_id: None,
+                title: Some(raw_title.to_owned()),
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 50,
+                visible: true,
+                z_index: Some(0),
+                active: true,
+            }],
+        }))
+    };
+
+    let human = answer_one_request(
+        "rail-windows-escape-human",
+        &["rail", "windows"],
+        Request::RailWindows,
+        reply(),
+    );
+    assert!(human.status.success(), "{}", String::from_utf8_lossy(&human.stderr));
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(!human_stdout.contains('\x1b'));
+    assert_eq!(
+        human_stdout.lines().collect::<Vec<_>>(),
+        [
+            "generation: 1",
+            "0x00000001 active z=0 owner=- visible 0,0 100x50 App\\u{1b}]52;c;YQ==\\u{7}\\n0x00000099 forged",
+        ]
+    );
+
+    let json_output = answer_one_request(
+        "rail-windows-escape-json",
+        &["rail", "--format", "json", "windows"],
+        Request::RailWindows,
+        reply(),
+    );
+    assert!(
+        json_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_output.stderr)
+    );
+    let document: serde_json::Value = serde_json::from_slice(&json_output.stdout).expect("rail windows JSON");
+    assert_eq!(document["windows"][0]["title"], raw_title);
+}
+
 // oracle: mutant a `rail window` CLI that misparses hex IDs, negative coordinates, or SC_* codes
 #[rstest]
 #[case::activate(
