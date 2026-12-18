@@ -13,7 +13,7 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use ironrdp_mstsgu::test_support::{GatewayTransport, evaluate_consent_message};
 use ironrdp_mstsgu::{GwConnectTarget, GwErrorKind, GwExtendedAuthentication, GwSessionAuthentication};
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 type TestBody = BoxBody<Bytes, Infallible>;
 
@@ -587,6 +587,75 @@ async fn reauthentication_uses_a_fresh_tunnel_and_preserves_the_data_transport()
 }
 
 #[tokio::test]
+async fn the_tunnel_keeps_sending_while_the_reader_is_behind() {
+    // oracle: mutant tunnel task waits on a full inbound channel while the reader waits on the outbound one
+    // An RDP session answers a burst of server PDUs, such as auto-detect requests, one by one.
+    // It reads the next PDU only after its answers are written, so the tunnel must keep forwarding them while inbound data waits for the reader.
+    const BURST: usize = 10;
+    const ANSWERS_PER_PDU: usize = 8;
+    let (out_client, out_server) = tokio::io::duplex(1 << 16);
+    let (in_client, in_server) = tokio::io::duplex(1 << 16);
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel(2);
+    let (answers_tx, mut answers_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    out_tx
+        .send(Bytes::from(out_response([
+            packet(2, &handshake_response(0)),
+            packet(5, &tunnel_response(0, &[])),
+            packet(7, &control_response(0)),
+            packet(9, &control_response(0)),
+        ])))
+        .await
+        .expect("send tunnel setup");
+    let out_server = tokio::spawn(mock_streaming_out_server(out_server, out_rx));
+    let in_server = tokio::spawn(mock_draining_in_server(in_server, answers_tx));
+
+    let transport = GatewayTransport::connect(out_client, in_client)
+        .await
+        .expect("connect transport");
+    let mut client = transport
+        .connect_tunnel(test_target(), "client.test", 3389, None)
+        .await
+        .expect("connect tunnel");
+
+    let mut burst = Vec::new();
+    for i in 0..BURST {
+        burst.extend(data_packet(format!("pdu{i}").as_bytes()));
+    }
+    out_tx.send(Bytes::from(burst)).await.expect("send burst");
+    // Let the tunnel fill its inbound queue before the session starts answering.
+    tokio::time::sleep(core::time::Duration::from_millis(100)).await;
+
+    let session = async {
+        for i in 0..BURST {
+            let mut pdu = [0; 4];
+            client.read_exact(&mut pdu).await.expect("read PDU");
+            assert_eq!(pdu.as_slice(), format!("pdu{i}").as_bytes(), "PDUs arrive in order");
+            for _ in 0..ANSWERS_PER_PDU {
+                client.write_all(b"answer").await.expect("write answer");
+                client.flush().await.expect("flush answer");
+            }
+        }
+    };
+    tokio::time::timeout(core::time::Duration::from_secs(5), session)
+        .await
+        .expect("the tunnel deadlocked with answers and inbound data both waiting");
+
+    for _ in 0..BURST * ANSWERS_PER_PDU {
+        let answer = tokio::time::timeout(core::time::Duration::from_secs(5), answers_rx.recv())
+            .await
+            .expect("answer reached the gateway")
+            .expect("answer");
+        assert_eq!(answer, b"answer");
+    }
+
+    drop(out_tx);
+    drop(client);
+    out_server.await.expect("serve OUT");
+    in_server.abort();
+}
+
+#[tokio::test]
 async fn failed_reauthentication_preserves_the_data_transport() {
     let reauth_tunnel_context = 0x8877_6655_4433_2211;
     let (initial_out_client, initial_out_server) = tokio::io::duplex(4096);
@@ -962,6 +1031,45 @@ async fn mock_in_server(
         .serve_connection(TokioIo::new(stream), service)
         .await
         .expect("serve IN");
+}
+
+/// An IN server that accepts the tunnel setup and then hands every data packet's payload to `received`.
+async fn mock_draining_in_server(
+    stream: tokio::io::DuplexStream,
+    received: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+) {
+    let service = service_fn(move |mut request: Request<hyper::body::Incoming>| {
+        let received = received.clone();
+        async move {
+            assert_eq!(request.method(), "RDG_IN_DATA");
+            if request.headers().get("content-type").is_none() {
+                return Ok::<_, Infallible>(response(StatusCode::OK, Bytes::new()));
+            }
+            let mut buffered = Vec::new();
+            while let Some(frame) = request.body_mut().frame().await {
+                let Ok(data) = frame.expect("IN request frame").into_data() else {
+                    continue;
+                };
+                buffered.extend_from_slice(&data);
+                while 8 <= buffered.len() {
+                    let length =
+                        usize::try_from(u32::from_le_bytes([buffered[4], buffered[5], buffered[6], buffered[7]]))
+                            .expect("packet length");
+                    if buffered.len() < length {
+                        break;
+                    }
+                    let packet: Vec<u8> = buffered.drain(..length).collect();
+                    if packet_type(&packet) == 10 {
+                        let _ = received.send(packet[10..].to_vec());
+                    }
+                }
+            }
+            Ok::<_, Infallible>(response(StatusCode::OK, Bytes::new()))
+        }
+    });
+    let _ = http1::Builder::new()
+        .serve_connection(TokioIo::new(stream), service)
+        .await;
 }
 
 fn response(status: StatusCode, body: Bytes) -> Response<TestBody> {
