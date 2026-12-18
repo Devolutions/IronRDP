@@ -1255,12 +1255,14 @@ mod tests {
         assert!(get_property(&control, "ServerSupportsEdgeActions", &mut value).is_none());
     }
 
-    /// Oracle: software-only renderer and mstscax 10.0.26100 type and read errors.
     #[test]
     fn hardware_mode_does_not_claim_acceleration() {
         let control = Control::new();
+        // oracle: spec Microsoft Learn "Common HRESULT values" §listing-of-common-hresult-values (E_NOTIMPL).
+        // The software renderer cannot enable acceleration (Devolutions/IronRDP#2872, BREAKING CHANGE).
         let error = put(&control, "EnableHardwareMode", variant_bool_value(true)).unwrap_err();
         assert_eq!(error.code(), E_NOTIMPL);
+        // oracle: reference mstscax.dll 10.0.26100 write-only Boolean behavior (Devolutions/IronRDP#2614).
         control.state.set(ConnectionState::Connected);
         put(&control, "EnableHardwareMode", variant_bool_value(false)).expect("accepted while connected");
         let error = put(&control, "EnableHardwareMode", variant_i32(1)).expect_err("not a Boolean");

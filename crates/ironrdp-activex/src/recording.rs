@@ -454,7 +454,7 @@ mod tests {
 
     use super::*;
 
-    // oracle: regression #2872, the last write must complete before the recorder reports success.
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2872#issuecomment-7844040574
     #[test]
     fn msrdpex_pipe_waits_for_a_slow_reader_before_finishing() {
         let runtime = tokio::runtime::Builder::new_current_thread()

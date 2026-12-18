@@ -8828,8 +8828,8 @@ mod tests {
         assert!(!clone.auto_reconnect_cookie_available());
     }
 
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2872#issuecomment-7844040574
     #[test]
-    // oracle: regression #2872, UserSpecifiedServerName changes the identity, not the TCP peer.
     fn token_only_redirect_preserves_the_tcp_route_and_server_identity() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

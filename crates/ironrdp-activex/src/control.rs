@@ -26264,6 +26264,9 @@ try {
         assert_eq!(size_of::<IMsRdpClientNonScriptable7_Vtbl>(), 70 * pointer_size);
         assert_eq!(size_of::<IMsRdpClientNonScriptable8_Vtbl>(), 73 * pointer_size);
 
+        // oracle: spec IMsRdpClientNonScriptable8::CorrelationId §Property value (session GUID, not the CLSID).
+        // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/RdpInstance.cpp (GetSessionId).
+        // The two interfaces identify the same instance (Devolutions/IronRDP#2872, BREAKING CHANGE).
         let mut correlation_id = GUID::zeroed();
         unsafe { non_scriptable8.get_CorrelationId(&mut correlation_id) }.expect("stable correlation identifier");
         let instance = control.cast::<msrdpex::IMsRdpExInstance>().unwrap();
@@ -27840,14 +27843,16 @@ try {
                 }),
             },
         };
+        // oracle: spec Microsoft Learn "Common HRESULT values" §listing-of-common-hresult-values (E_NOTIMPL).
         let error = unsafe { extended.get_Property(BSTR::from("ConnectToChildSession").as_ptr(), &mut unsupported) }
             .expect_err("unsupported extended setting");
         assert_eq!(error.code(), E_NOTIMPL);
         assert_eq!(variant_header(&unsupported).vt, VT_EMPTY);
     }
 
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/RdpSettings.cpp (quality and frame rate limits).
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/OutputMirror.c (frame version, BMP and metadata).
     #[test]
-    // oracle: MsRdpEx RdpInstance.h, RdpSettings.cpp and OutputMirror.c.
     fn msrdpex_capture_retains_sparse_updates_and_stops_on_request() {
         let control = windows_core::ComObject::new(Control::new());
         let extended: IMsRdpExtendedSettings = control.to_interface();
@@ -27913,6 +27918,7 @@ try {
             )
         };
         assert_eq!(unsafe { source.GetFrameVersion() }, 2);
+        assert!(bitmap(&mut data, &mut stride));
         unsafe { instance.LockShadowBitmap() };
         assert!(bitmap(&mut data, &mut stride));
         assert_eq!(stride, 8);
@@ -27980,8 +27986,9 @@ try {
         unsafe { instance.SetOutputMirrorEnabled(false) }.unwrap();
     }
 
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:include/MsRdpEx/RdpInstance.h (capture thread contract).
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/OutputMirrorCapture.cpp (private mirror cast).
     #[test]
-    // oracle: MsRdpEx RdpInstance.h allows one capture thread to borrow a DIB until Unlock.
     fn msrdpex_background_reader_sees_committed_shadow_and_no_private_objects() {
         let control = windows_core::ComObject::new(Control::new());
         let instance: msrdpex::IMsRdpExInstance = control.to_interface();
@@ -28016,15 +28023,19 @@ try {
                 let mut height = 0;
                 let mut step = 0;
                 unsafe {
+                    let mut bitmap = || {
+                        instance.GetShadowBitmap(
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            &mut data,
+                            &mut width,
+                            &mut height,
+                            &mut step,
+                        )
+                    };
+                    assert!(bitmap());
                     instance.LockShadowBitmap();
-                    let ok = instance.GetShadowBitmap(
-                        ptr::null_mut(),
-                        ptr::null_mut(),
-                        &mut data,
-                        &mut width,
-                        &mut height,
-                        &mut step,
-                    );
+                    let ok = bitmap();
                     let pixel = if ok && !data.is_null() {
                         u32::from_le_bytes(data.cast::<[u8; 4]>().read())
                     } else {
@@ -28105,8 +28116,8 @@ try {
         });
     }
 
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/CursorOverlay.c (hotspot and pixel restoration).
     #[test]
-    // oracle: MsRdpEx VideoRecordingCursor and the Win32 ICONINFO hotspot.
     fn msrdpex_cursor_overlay_restores_the_underlying_desktop_when_hidden() {
         let control = windows_core::ComObject::new(Control::new());
         let instance: msrdpex::IMsRdpExInstance = control.to_interface();
@@ -28125,15 +28136,19 @@ try {
         unsafe { instance.SetLastMousePosition(2, 0) };
         let pixels = || unsafe {
             let mut data = ptr::null_mut();
+            let mut bitmap = || {
+                instance.GetShadowBitmap(
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut data,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            assert!(bitmap());
             instance.LockShadowBitmap();
-            let ok = instance.GetShadowBitmap(
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut data,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-            );
+            let ok = bitmap();
             let row = (ok && !data.is_null()).then(|| data.cast::<[u8; 16]>().read());
             instance.UnlockShadowBitmap();
             row.unwrap()
@@ -28148,7 +28163,7 @@ try {
         assert_eq!(pixels(), [0; 16]);
     }
 
-    // oracle: regression #2872, only accepted RPC moves may change the captured pointer.
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2872#discussion_r4979362310
     #[test]
     fn msrdpex_rpc_mouse_moves_update_the_cursor_only_when_queued() {
         use ironrdp_agent::ipc::Response;
@@ -28177,9 +28192,11 @@ try {
         assert_eq!(cursor(), (12, 20, version + 1));
     }
 
+    // oracle: spec Win32 CreateFileW §Parameters (CREATE_NEW preserves the file and sets ERROR_FILE_EXISTS).
     #[test]
-    // oracle: a failed output must not clobber a prior session or leave the host believing recording succeeded.
     fn msrdpex_output_collision_is_reported_and_keeps_the_mirror() {
+        use windows::Win32::Foundation::ERROR_FILE_EXISTS;
+
         let control = windows_core::ComObject::new(Control::new());
         let extended: IMsRdpExtendedSettings = control.to_interface();
         let instance: msrdpex::IMsRdpExInstance = control.to_interface();
@@ -28194,13 +28211,15 @@ try {
         free_owned_bstr_variant(&mut path);
         unsafe { instance.SetDumpBitmapUpdates(true) }.unwrap();
         control.present_frame(full_frame_update(2, 2, 0));
-        unsafe { instance.SetDumpBitmapUpdates(false) }.unwrap_err();
+        let collision = HRESULT::from_win32(ERROR_FILE_EXISTS.0);
+        let error = unsafe { instance.SetDumpBitmapUpdates(false) }.unwrap_err();
+        assert_eq!(error.code(), collision);
         let mut dumping = true;
         unsafe { instance.GetDumpBitmapUpdates(&mut dumping) }.unwrap();
         assert!(!dumping);
         let mut status = VARIANT::default();
         unsafe { extended.get_Property(BSTR::from("RecordingError").as_ptr(), &mut status) }.unwrap();
-        assert!(variant_i32_value(&status, ptr::null_mut()).unwrap() < 0);
+        assert_eq!(variant_i32_value(&status, ptr::null_mut()).unwrap(), collision.0);
         assert_eq!(std::fs::read_to_string(existing).unwrap(), "previous recording");
         let mut mirror = false;
         unsafe { instance.GetOutputMirrorEnabled(&mut mirror) }.unwrap();
@@ -28208,8 +28227,10 @@ try {
         std::fs::remove_dir_all(folder).unwrap();
     }
 
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/RdpSettings.cpp (extended input and connection options).
+    // oracle: spec IMsTscNonScriptable::ClearTextPassword property (write-only).
+    // oracle: spec IMsRdpClientTransportSettings2::GatewayPassword property (write-only).
     #[test]
-    // oracle: MsRdpEx extended input properties and the ActiveX write-only password contract.
     fn msrdpex_connection_options_are_typed_and_secrets_never_round_trip() {
         let control = windows_core::ComObject::new(Control::new());
         let extended: IMsRdpExtendedSettings = control.to_interface();
@@ -28260,9 +28281,12 @@ try {
         );
     }
 
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/OutputMirror.c (segment names and pipe mode).
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/RecordingManifest.c (session and files).
+    // oracle: spec RFC 8794 §11.2.1 (EBML element ID).
+    // oracle: spec WebM Container Guidelines §demuxer-and-muxer-guidelines (DocType).
     #[test]
     #[ignore = "requires MSRDPEX_XMF_DLL pointing to a matching Cadeau xmf.dll"]
-    // oracle: MsRdpEx OutputMirror.c, RecordingManifest.c and the WebM EBML header.
     fn msrdpex_webm_rotates_on_resize_and_streams_without_a_manifest() {
         use tokio::io::AsyncReadExt as _;
         use tokio::net::windows::named_pipe::ServerOptions;
@@ -28327,7 +28351,7 @@ try {
         std::fs::remove_dir_all(folder).unwrap();
     }
 
-    // oracle: regression #2872, an idle desktop must not leave the last update pending until stop.
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2872#discussion_r4979362431
     #[tokio::test]
     #[ignore = "requires MSRDPEX_XMF_DLL pointing to a matching Cadeau xmf.dll"]
     async fn msrdpex_webm_streams_the_last_update_while_idle() {
@@ -28361,7 +28385,7 @@ try {
         unsafe { instance.SetVideoRecordingEnabled(false) }.unwrap();
     }
 
-    // oracle: regression #2872, a stalled pipe must surface a timeout rather than a successful stop.
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2872#issuecomment-7844040574
     #[test]
     #[ignore = "requires MSRDPEX_XMF_DLL pointing to a matching Cadeau xmf.dll"]
     fn msrdpex_stalled_webm_pipe_reports_recording_timeout() {
@@ -28398,8 +28422,8 @@ try {
         assert_eq!(variant_i32_value(&status, ptr::null_mut()).unwrap(), timeout.0);
     }
 
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/ApiHooks.cpp (one-pixel round trip or F15 down/up).
     #[test]
-    // oracle: MsRdpEx ApiHooks.cpp sends a move and return or a balanced F15 pair only during a session.
     fn msrdpex_jiggler_sends_balanced_input() {
         use ironrdp_pdu::input::fast_path::FastPathInputEvent;
         let control = Control::new();
