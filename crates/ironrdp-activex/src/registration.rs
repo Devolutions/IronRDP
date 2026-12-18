@@ -111,7 +111,7 @@ fn delete_tree_if_present(parent: HKEY, path: &str) -> Result<()> {
     registry_result(result)
 }
 
-fn module_path() -> Result<String> {
+pub(crate) fn module_path() -> Result<String> {
     let mut module = HMODULE::default();
     unsafe {
         GetModuleHandleExW(

@@ -145,6 +145,7 @@ pub struct Config {
     pub(crate) input_keepalive_interval: Option<Duration>,
     pub(crate) fake_events_interval: Option<Duration>,
     pub(crate) tcp_connect_attempt_timeout: Option<Duration>,
+    pub(crate) initial_tcp_destination: Option<Destination>,
     pub(crate) connection_timeout: Duration,
     pub(crate) channels: ChannelConfig,
     pub(crate) administrative_session: bool,
@@ -1324,6 +1325,7 @@ pub struct ConfigBuilder {
     input_keepalive_interval: Option<Duration>,
     fake_events_interval: Option<Duration>,
     tcp_connect_attempt_timeout: Option<Duration>,
+    initial_tcp_destination: Option<Destination>,
     connection_timeout: Option<Duration>,
     channels: ChannelConfig,
     #[cfg(any(feature = "sound", feature = "rdpdr"))]
@@ -2241,6 +2243,14 @@ impl ConfigBuilder {
         self.fake_events_interval = Some(interval);
         self.properties
             .set_fake_events_interval(u32::try_from(interval.as_secs() / 60).unwrap_or(u32::MAX));
+        self
+    }
+
+    /// Dial this address for direct TCP connections before server redirection.
+    /// TLS and CredSSP still authenticate the server named by [`Self::with_destination`].
+    #[must_use]
+    pub fn with_initial_tcp_destination(mut self, destination: Destination) -> Self {
+        self.initial_tcp_destination = Some(destination);
         self
     }
 
@@ -3604,6 +3614,7 @@ impl ConfigBuilder {
             input_keepalive_interval: self.input_keepalive_interval,
             fake_events_interval: self.fake_events_interval,
             tcp_connect_attempt_timeout: self.tcp_connect_attempt_timeout,
+            initial_tcp_destination: self.initial_tcp_destination,
             connection_timeout: self.connection_timeout.unwrap_or(DEFAULT_CONNECTION_TIMEOUT),
             channels: self.channels,
             #[cfg(feature = "w365")]

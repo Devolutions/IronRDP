@@ -27,6 +27,100 @@ rather than a false success result. A small set of mstsc-compatible status and l
 provided where the published control accepts the operation without starting an unavailable feature,
 and AdvancedSettings members that mstscax itself treats as deprecated no-ops return `S_FALSE` as it does.
 
+## Build for MsRdpEx
+
+Use a Windows build host with the MSVC x86, x64 and ARM64 tools, Windows SDK, CMake and NASM.
+From the workspace root, install the Rust targets once, then run the packaging script:
+
+```powershell
+rustup target add i686-pc-windows-msvc x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+.\crates\ironrdp-activex\build-runtimes.ps1
+```
+
+The script builds the locked release profile and stages `target\ironrdp-activex\runtimes\<RID>\native\ironrdpax.dll` for `win-x86`, `win-x64` and `win-arm64`.
+Pass the `target\ironrdp-activex` directory to the MsRdpEx packager, not an individual DLL.
+Use `-OutputDirectory <root>` to change that directory or `-RuntimeIdentifier win-x64` to build one target.
+Pin the IronRDP revision for reproducible packaging; the embedded file version identifies the Cargo version, not the revision.
+Use the architecture matching the host process and load the public COM factory directly, without hooking the control.
+
+## MsRdpEx options
+
+The host parses extended `.rdp` lines and forwards trusted options through `IMsRdpExtendedSettings::Property`, not `IRemoteDesktopClientSettings::ApplySettings`.
+Set connection options before `Connect`.
+Names are case-insensitive.
+
+| Property | Type and behavior |
+| --- | --- |
+| `UserSpecifiedServerName` | `VT_BSTR` DNS name or IP without port for TLS and CredSSP. Direct TCP still connects to `Server`; an empty string restores its identity. Other transports and VMConnect reject an override. |
+| `KDCProxyURL` | `VT_BSTR` HTTPS URL without credentials, query or fragment. Empty clears it. |
+| `DisableUDPTransport` | `VT_BOOL`, true disables UDP negotiation. |
+| `DisableCredentialsDelegation`, `RestrictedLogon`, `RedirectedAuthentication` | `VT_BOOL`; require Restricted Admin or Remote Credential Guard when disabling delegation. The two modes are mutually exclusive. |
+| `KerbCertificateLogon`, `KerbCertificateLogonEnabled` | Aliases. Set `PasswordContainsSCardPin` to the same value; see [Smart-card sign-in](#smart-card-sign-in). |
+| `ClearTextPassword`, `GatewayPassword` | Testing only: write-only `VT_BSTR` inputs to the existing credential setters. Reads return `E_NOTIMPL`. Never put passwords or PINs in files or logs. |
+| `NegotiateSecurityLayer` | `VT_BOOL`; false is supported only with a VMConnect PCB. |
+| `AllowBackgroundInput` | `VT_BOOL`, accepts host input without focus. |
+| `EnableRelativeMouse` | `VT_BOOL`, alias for `AllowRelativeMouseMode`, which enables the Ctrl+Alt+backslash toggle when negotiated. |
+| `EnableMouseJiggler` | `VT_BOOL`, off by default. Sends remote input directly while connected, without moving the local pointer or changing the focus policy. |
+| `MouseJigglerInterval`, `MouseJigglerMethod` | `VT_I4` or `VT_UI4` in, `VT_I4` out. Interval is 1 to 2,147,483 seconds (default 60). Method 0 moves one pixel and back; 1 sends F15 down and up. |
+
+`ConnectToChildSession`, `IgnoreAuthenticationLevel` and `EnableHardwareMode=true` return `E_NOTIMPL`.
+Use the normal `AuthenticationLevel` policy for certificate validation.
+
+### Recording and output mirror
+
+Capture is off by default.
+Configure the destination before enabling an output, then set `VideoRecordingEnabled` or `DumpBitmapUpdates` to true.
+Both enable `OutputMirrorEnabled`; set only that property for in-memory capture.
+All three switches and `VideoRecordingCursor` are `VT_BOOL`.
+Enabling cursor capture composites the remote pointer into the shadow and recordings, not the displayed desktop.
+Only presented desktop frames are captured, not host chrome, credential dialogs or separate RemoteApp surfaces.
+Screen content itself may be sensitive; use a trusted output directory or pipe and obtain consent before recording.
+
+| Property | Type and behavior |
+| --- | --- |
+| `RecordingPath` | `VT_BSTR` absolute root directory. Empty selects `%LOCALAPPDATA%\MsRdpEx\recordings`. |
+| `RecordingSessionId` | `VT_BSTR` hyphenated GUID without braces. Empty selects the control's `GetSessionId` GUID. |
+| `RecordingPipeName` | `VT_BSTR` bare local pipe name. Empty selects files. |
+| `VideoRecordingQuality` | `VT_I4` or `VT_UI4`, clamped as unsigned to 1 through 10, default 5. |
+| `VideoRecordingFrameRate` | `VT_I4` or `VT_UI4`, clamped to 0 through 30 frames per second. Zero uses the encoder default. Both numeric properties read as `VT_I4`. |
+| `RecordingError` | Read-only `VT_I4` HRESULT for asynchronous capture failures; zero if clear. |
+
+Video requires an architecture-matched Cadeau `xmf.dll` with recorder and bip-buffer exports.
+Set `MSRDPEX_XMF_DLL` to its absolute path or place it beside `ironrdpax.dll`.
+Enabling video fails if the encoder is unavailable; mirroring and bitmap dumps do not require it.
+The packaging script does not distribute XMF.
+
+Files go under `<RecordingPath>\<RecordingSessionId>`.
+Each video segment is `recording-N.webm` starting at zero; a resize starts another segment.
+`recording.json` contains `sessionId`, `startTime`, `duration` and `files` entries with `fileName`, `startTime` and `duration`.
+Start times are Unix timestamps in seconds; durations are elapsed seconds.
+The encoder writes streaming WebM directly, without a final remux.
+Pipe mode sends raw WebM to `\\.\pipe\<name>` instead of writing video files or a manifest.
+Listen before enabling video and accept a new connection for each segment.
+Bitmap dumps write full top-down 32-bit `frame_NNNN.bmp` images and `frame_meta.psv` independently of video.
+Use a fresh GUID for a new recording; existing output files are not replaced.
+
+Set each output switch to false to stop and finalize it, or disconnect to finalize both.
+Changing an output switch closes the current segment.
+Stop both before changing destination or encoding settings, or before disabling the mirror.
+The worker queues two frames; under load it skips excess video frames but reports an error rather than silently omitting bitmap dumps.
+Check the setter HRESULT and `RecordingError`; pipe writes time out after two seconds.
+An output failure stops both outputs but keeps the mirror enabled.
+Turn the failed output off and select a fresh session ID before retrying disk output.
+
+### Native frame access
+
+Query the control for `IMsRdpExInstance` (`94CDA65A-EFDF-4453-B8B2-2493A12D31C7`, `MsRdpEx\RdpInstance.h`) and `IMsRdpExFrameSource` (`6B1E2C7A-9F4D-4B8E-A3C5-2D7F0E91B4A6`, one `uint32_t __stdcall GetFrameVersion()` after `IUnknown`).
+The version advances after each committed shadow update.
+`GetSessionId` matches `IMsRdpClientNonScriptable8::CorrelationId` for the lifetime of the instance.
+`GetRdpClient` returns an owned COM reference, both window getters return the same renderer HWND, and `GetLastMousePosition` uses remote desktop pixels.
+Private object pointers, window attachment, shell containers and WTS plugin handoff are unsupported.
+
+Acquire and release the interfaces on the owning apartment.
+One background reader may check the version and probe `GetShadowBitmap`, which returns false without a frame.
+Call `LockShadowBitmap`, call `GetShadowBitmap` again, copy the top-down BGRX pixels using the returned byte stride, then always call `UnlockShadowBitmap` on the same thread.
+Do not retain the borrowed HDC, HBITMAP or data pointer, reenter the control or wait for the apartment while locked.
+
 ## Local agent RPC
 
 Set `IRONRDP_ACTIVEX_RPC=1` in the ActiveX host process before creating the control to expose the
@@ -1023,7 +1117,7 @@ AdvancedSettings `PluginDlls` accepts the same local absolute paths, separated b
 A bare DLL must export `VirtualChannelGetInstance`; `dll:{CLSID}` calls that DLL's `DllGetClassObject` and class factory, never registry-based COM activation.
 Relative DLL names, UNC paths, malformed class IDs, and duplicate registrations are rejected.
 The loader supports up to 16 registrations and waits for plugin termination before reconnecting.
-MsRdpEx's separate `SetWTSPluginObject` handoff remains the embedding host's responsibility; its session GUID must already identify a plugin object in that DLL.
+`IMsRdpExInstance::SetWTSPluginObject` returns `E_NOTIMPL` and leaves the reference with its caller.
 Registry add-in discovery and static `VirtualChannelEntry` hosting are not implemented.
 
 The DVC loader owns each plugin's COM objects on dedicated worker threads and bridges channel data
@@ -1119,7 +1213,7 @@ A name IronRDP does not support returns `E_NOTIMPL`, and its getter clears the o
 | `DisableAutoReconnectComponent` | Supported at any time: `true` turns automatic reconnection off, whatever `EnableAutoReconnect` says. |
 | `IsCollabScenario` | Not supported. |
 | `EnableZoom` | Not supported. |
-| `EnableHardwareMode` | Accepts a Boolean at any time and returns `E_FAIL` for other types; reading it returns `E_UNEXPECTED`, as in mstscax. IronRDP always presents and decodes graphics in software. |
+| `EnableHardwareMode` | Software only: false succeeds, true returns `E_NOTIMPL`, other types return `E_FAIL`, and reads return `E_UNEXPECTED`. |
 | `RequestUseNewOutputPresenter` | Not supported. |
 | `DisableH264HardwareDecode` | Not supported. |
 | `CorrelationId` | Not supported. |

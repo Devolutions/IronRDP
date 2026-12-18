@@ -1267,6 +1267,7 @@ impl InputExtendedProperty {
         [
             ("AllowAxToContainerEvents", Self::AllowAxToContainerEvents),
             ("AllowRelativeMouseMode", Self::AllowRelativeMouseMode),
+            ("EnableRelativeMouse", Self::AllowRelativeMouseMode),
             ("AllowSasSequenceTransmission", Self::AllowSasSequenceTransmission),
             ("DisableFullScreenHotkey", Self::DisableFullScreenHotkey),
             ("IgnoreClientSideMouseInput", Self::IgnoreClientSideMouseInput),
