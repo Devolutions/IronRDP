@@ -2120,16 +2120,22 @@ impl RdpClient {
                     }
                 }
                 Ok(RdpControlFlow::TransportFailure(error)) => {
-                    if self
-                        .try_auto_reconnect(
-                            auto_reconnect_policy,
-                            &mut reconnect_attempt,
-                            auto_reconnect_cookie.as_ref(),
-                        )
-                        .await
-                    {
-                        continue;
-                    }
+                    let error = match transport_failure_end(error) {
+                        Ok(error) => {
+                            if self
+                                .try_auto_reconnect(
+                                    auto_reconnect_policy,
+                                    &mut reconnect_attempt,
+                                    auto_reconnect_cookie.as_ref(),
+                                )
+                                .await
+                            {
+                                continue;
+                            }
+                            error
+                        }
+                        Err(error) => error,
+                    };
                     if !self.send_output_event(RdpOutputEvent::Terminated(Err(error))).await {
                         self.emit_user_initiated_termination();
                     }
@@ -2255,21 +2261,78 @@ impl AutoReconnectPolicy {
     }
 }
 
-fn is_transport_read_error(error: &io::Error) -> bool {
-    !error
-        .get_ref()
-        .is_some_and(|source| source.is::<ironrdp_core::DecodeError>())
+/// Why reading from the server failed, which decides how the session ends.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ReadFailure {
+    /// The transport failed, so the session reconnects when it can.
+    Transport,
+    /// The calling service ended the DirectStream session.
+    ///
+    /// Windows App does not reconnect it, and ends the connection with the mapped disconnect reason; see
+    /// [When the connection fails].
+    ///
+    /// [When the connection fails]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-directstream/PROTOCOL.md#when-the-connection-fails
+    #[cfg(feature = "avd-directstream")]
+    Terminated(ironrdp_directstream_tokio::SessionTerminated),
+    /// The server sent something the client cannot decode.
+    Protocol,
 }
 
-fn is_transport_session_error(error: &(dyn core::error::Error + 'static)) -> bool {
-    let mut source = Some(error);
-    while let Some(error) = source {
-        if let Some(error) = error.downcast_ref::<io::Error>() {
-            return is_transport_read_error(error);
+impl ReadFailure {
+    pub(crate) fn of(error: &io::Error) -> Self {
+        let Some(source) = error.get_ref() else {
+            return Self::Transport;
+        };
+        #[cfg(feature = "avd-directstream")]
+        if let Some(terminated) = ironrdp_directstream_tokio::SessionTerminated::from_io_error(error) {
+            return Self::Terminated(terminated);
         }
-        source = error.source();
+        if source.is::<ironrdp_core::DecodeError>() {
+            Self::Protocol
+        } else {
+            Self::Transport
+        }
     }
-    false
+
+    /// The failure of the first I/O error in the chain of `error`; without one, the failure is the protocol's.
+    pub(crate) fn in_chain(error: &(dyn core::error::Error + 'static)) -> Self {
+        let mut source = Some(error);
+        while let Some(error) = source {
+            if let Some(error) = error.downcast_ref::<io::Error>() {
+                return Self::of(error);
+            }
+            source = error.source();
+        }
+        Self::Protocol
+    }
+
+    /// The error the session ends with after `error`, raised while it did `context`.
+    ///
+    /// It is `Ok` when the session reconnects, if it can.
+    pub(crate) fn end<E>(self, context: &'static str, error: E) -> Result<SessionError, SessionError>
+    where
+        E: core::error::Error + Send + Sync + 'static,
+    {
+        match self {
+            Self::Transport => Ok(ironrdp_session::custom_err!(context, error)),
+            #[cfg(feature = "avd-directstream")]
+            Self::Terminated(terminated) => Err(ironrdp_session::custom_err!("DirectStream session", terminated)),
+            Self::Protocol => Err(ironrdp_session::custom_err!(context, error)),
+        }
+    }
+}
+
+/// The error the session ends with after a transport failure `error`, such as a failed write: `Ok` when it reconnects,
+/// if it can.
+///
+/// A write fails like a read once the calling service ended the DirectStream session, and then ends the session with
+/// the termination as its source, without reconnecting.
+pub(crate) fn transport_failure_end(error: SessionError) -> Result<SessionError, SessionError> {
+    #[cfg(feature = "avd-directstream")]
+    if let ReadFailure::Terminated(terminated) = ReadFailure::in_chain(&error) {
+        return Err(ironrdp_session::custom_err!("DirectStream session", terminated));
+    }
+    Ok(error)
 }
 
 async fn cancelable_operation<T>(
@@ -6049,12 +6112,11 @@ async fn active_session(
                         {
                             break 'outer GracefulDisconnectReason::UserInitiated;
                         }
-                        Err(error) if is_transport_read_error(&error) => {
-                            return Ok(RdpControlFlow::TransportFailure(
-                                ironrdp_session::custom_err!("read frame", error),
-                            ));
+                        Err(error) => {
+                            return ReadFailure::of(&error)
+                                .end("read frame", error)
+                                .map(RdpControlFlow::TransportFailure);
                         }
-                        Err(error) => return Err(ironrdp_session::custom_err!("read frame", error)),
                     };
                     trace!(?action, frame_length = payload.len(), "Frame received");
                     let mut outputs =
@@ -7282,17 +7344,10 @@ async fn active_session(
                         };
                         let written = match written {
                             Ok(written) => written,
-                            Err(error) if is_transport_session_error(&error) => {
-                                return Ok(RdpControlFlow::TransportFailure(ironrdp_session::custom_err!(
-                                    "read deactivation-reactivation sequence step",
-                                    error
-                                )));
-                            }
                             Err(error) => {
-                                return Err(ironrdp_session::custom_err!(
-                                    "read deactivation-reactivation sequence step",
-                                    error
-                                ));
+                                return ReadFailure::in_chain(&error)
+                                    .end("read deactivation-reactivation sequence step", error)
+                                    .map(RdpControlFlow::TransportFailure);
                             }
                         };
                         if written.size().is_some() {
@@ -8654,27 +8709,32 @@ mod tests {
         assert_eq!(AutoReconnectPolicy::new(0).next_attempt(0, true), None);
     }
 
+    // oracle: mutant decode error classified as a transport failure; error chain not followed past its first error
     #[test]
     fn protocol_decode_errors_do_not_trigger_auto_reconnect() {
         let decode_error = ironrdp_pdu::find_size(&[0x01]).expect_err("invalid fast-path action must fail");
         let protocol_error = io::Error::other(decode_error);
 
-        assert!(!is_transport_read_error(&protocol_error));
-        assert!(is_transport_read_error(&io::Error::from(
-            io::ErrorKind::ConnectionReset
-        )));
+        assert!(matches!(ReadFailure::of(&protocol_error), ReadFailure::Protocol));
+        assert!(matches!(
+            ReadFailure::of(&io::Error::from(io::ErrorKind::ConnectionReset)),
+            ReadFailure::Transport
+        ));
 
         let transport_error = ironrdp_session::custom_err!(
             "read activation",
             ironrdp_connector::custom_err!("read frame", io::Error::from(io::ErrorKind::ConnectionReset))
         );
-        assert!(is_transport_session_error(&transport_error));
+        assert!(matches!(
+            ReadFailure::in_chain(&transport_error),
+            ReadFailure::Transport
+        ));
 
         let protocol_error = ironrdp_session::custom_err!(
             "read activation",
             ironrdp_connector::custom_err!("read frame", protocol_error)
         );
-        assert!(!is_transport_session_error(&protocol_error));
+        assert!(matches!(ReadFailure::in_chain(&protocol_error), ReadFailure::Protocol));
     }
 
     #[test]

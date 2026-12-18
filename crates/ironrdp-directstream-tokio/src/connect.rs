@@ -22,6 +22,7 @@ use crate::data_channel::{DataChannel, open_data_channel};
 use crate::dtls::{DtlsAssociation, DtlsIdentity, Role, establish};
 use crate::media::VideoStream;
 use crate::rtp_channel::{RtpDataParams, open_rtp_data_channel};
+use crate::termination::SessionTermination;
 
 /// What the client sends the signalling service when it starts the session.
 #[derive(Debug, Clone, Copy)]
@@ -61,6 +62,16 @@ pub trait Signaling {
         &mut self,
         request: StartSessionRequest<'_>,
     ) -> impl Future<Output = io::Result<SessionAnswer>> + Send;
+
+    /// Reports the session's result code once the signalling service ends the session.
+    ///
+    /// [`connect_session`] asks for it after the login, when it starts the session, and hands it to the connection.
+    /// The termination keeps the connection that reports the end open, so ask for it after the login and keep it for as
+    /// long as the session runs; see [`SessionTermination`].
+    /// Signalling that cannot learn of an end returns [`SessionTermination::never`], as the default does.
+    fn termination(&self) -> SessionTermination {
+        SessionTermination::never()
+    }
 }
 
 /// Network options of a connection.
@@ -179,6 +190,10 @@ pub struct DirectStreamConnection {
     pub channel: DataChannel,
     /// The application sharing video stream the answer offered, when it offered one.
     pub video: Option<VideoStream>,
+    /// Reports when the signalling service ends the session after the data channel opened.
+    ///
+    /// [`crate::SessionChannel`] fails the data channel's reads with it.
+    pub termination: SessionTermination,
 }
 
 /// Connects a DirectStream session and returns its open data channel.
@@ -191,8 +206,9 @@ pub struct DirectStreamConnection {
 /// Everything from the token request to the open channel must complete within [`ConnectOptions::connection_timeout`],
 /// and everything from the session start to the open channel must also fit in the configured connect budget, so a
 /// signalling service that stops answering fails the connection rather than holding it.
-/// Those timeouts, and the endings of the session state machine, fail with an error carrying a [`ConnectFailure`],
-/// which says the disconnect reason Windows App reports for them.
+/// When the signalling service ends the session before the data channel opened, the connection fails too.
+/// Those timeouts and ends, and the endings of the session state machine, fail with an error carrying a
+/// [`ConnectFailure`], which says the disconnect reason Windows App reports for them.
 /// A token that does not arrive within the connection timeout is the exception: it fails with an
 /// [`io::ErrorKind::TimedOut`] error without a [`ConnectFailure`], since Windows App's timer starts only once the token
 /// has arrived.
@@ -242,95 +258,119 @@ pub async fn connect_session<S: Signaling>(
                 avd_properties,
                 expected_peer_certificate,
             } => {
-                let budget = session
-                    .poll_timeout()
-                    .ok_or_else(|| io::Error::other("connect budget is not running"))?;
-                let connection_deadline = connection_deadline.into_std();
-                // Whichever of the connection timeout and the connect budget runs out first ends the attempt.
-                let connection_timeout_first = connection_deadline < budget;
-                let deadline = budget.min(connection_deadline);
-                let attempt = async {
-                    let local = gather(&options).await?;
-                    let local_ssrcs = options.data_protocols.rtp.then(RtpDataParams::random_local);
-                    let offer = build_offer(&local, identity, Setup::ActPass, options.data_protocols, local_ssrcs);
-                    let request = StartSessionRequest {
-                        target_id: &target_id,
-                        avd_properties: avd_properties.as_deref(),
-                        offer: &offer,
-                    };
-                    let answer = signaling.start_session(request).await?;
-                    let answer = DataAnswer::from_sdp(&answer.sdp).map_err(invalid_data)?;
-                    if let Some(pin) = &expected_peer_certificate
-                        && pin.fingerprint() != answer.fingerprint
-                    {
-                        return Err(close_error(CloseReason::PeerCertificateMismatch));
-                    }
-                    let role = match answer.setup.offerer_role() {
-                        Some(Setup::Active) => Role::Active,
-                        _ => Role::Passive,
-                    };
-                    let video = answer.video.as_ref().and_then(VideoStream::from_section);
-                    let protocol = answer
-                        .selected_protocol(options.data_protocols, options.preferred_data_protocol)
-                        .map_err(invalid_data)?;
-                    let data = match (protocol, local_ssrcs) {
-                        (DataProtocol::Rtp, Some(local)) => DataParams::Rtp(RtpDataParams {
+                // The signalling service can end the session from here on; until the data channel opens, that ends the
+                // connection attempt.
+                let mut termination = signaling.termination();
+                let connect = async {
+                    let budget = session
+                        .poll_timeout()
+                        .ok_or_else(|| io::Error::other("connect budget is not running"))?;
+                    let connection_deadline = connection_deadline.into_std();
+                    // Whichever of the connection timeout and the connect budget runs out first ends the attempt.
+                    let connection_timeout_first = connection_deadline < budget;
+                    let deadline = budget.min(connection_deadline);
+                    let attempt = async {
+                        let local = gather(&options).await?;
+                        let local_ssrcs = options.data_protocols.rtp.then(RtpDataParams::random_local);
+                        let offer = build_offer(&local, identity, Setup::ActPass, options.data_protocols, local_ssrcs);
+                        let request = StartSessionRequest {
+                            target_id: &target_id,
+                            avd_properties: avd_properties.as_deref(),
+                            offer: &offer,
+                        };
+                        let answer = signaling.start_session(request).await?;
+                        let answer = DataAnswer::from_sdp(&answer.sdp).map_err(invalid_data)?;
+                        if let Some(pin) = &expected_peer_certificate
+                            && pin.fingerprint() != answer.fingerprint
+                        {
+                            return Err(close_error(CloseReason::PeerCertificateMismatch));
+                        }
+                        let role = match answer.setup.offerer_role() {
+                            Some(Setup::Active) => Role::Active,
+                            _ => Role::Passive,
+                        };
+                        let video = answer.video.as_ref().and_then(VideoStream::from_section);
+                        let protocol = answer
+                            .selected_protocol(options.data_protocols, options.preferred_data_protocol)
+                            .map_err(invalid_data)?;
+                        let data = match (protocol, local_ssrcs) {
+                            (DataProtocol::Rtp, Some(local)) => DataParams::Rtp(RtpDataParams {
+                                local,
+                                remote: answer.ssrcs,
+                            }),
+                            _ => DataParams::Sctp,
+                        };
+                        let ice = connect_ice(
                             local,
-                            remote: answer.ssrcs,
-                        }),
-                        _ => DataParams::Sctp,
+                            remote_description(&answer),
+                            IceRole::Controlling,
+                            remaining(deadline),
+                        )
+                        .await
+                        .map_err(io::Error::other)?;
+                        debug!(peer = ?ice.peer_addr(), ?role, ?protocol, "DirectStream ICE connected");
+                        Ok((ice, role, answer.fingerprint, video, data))
                     };
-                    let ice = connect_ice(
-                        local,
-                        remote_description(&answer),
-                        IceRole::Controlling,
-                        remaining(deadline),
+                    let (ice, role, answer_fingerprint, video, data) =
+                        match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), attempt).await {
+                            Ok(result) => result?,
+                            Err(_) => return Err(timed_out(&mut session, connection_timeout_first)),
+                        };
+
+                    let mut verify_peer = |der: &[u8]| -> io::Result<()> {
+                        if Fingerprint::of_certificate(der) != answer_fingerprint {
+                            return Err(close_error(CloseReason::PeerCertificateMismatch));
+                        }
+                        match session.peer_certificate(der).map_err(state_error)?.first() {
+                            Some(Action::Terminate(reason)) => Err(close_error(*reason)),
+                            _ => Ok(()),
+                        }
+                    };
+                    let association = match establish(ice, role, identity, &mut verify_peer, deadline).await {
+                        Ok(association) => association,
+                        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                            return Err(timed_out(&mut session, connection_timeout_first));
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    let channel = match tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(deadline),
+                        open_channel(association, data),
                     )
                     .await
-                    .map_err(io::Error::other)?;
-                    debug!(peer = ?ice.peer_addr(), ?role, ?protocol, "DirectStream ICE connected");
-                    Ok((ice, role, answer.fingerprint, video, data))
-                };
-                let (ice, role, answer_fingerprint, video, data) =
-                    match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), attempt).await {
-                        Ok(result) => result?,
+                    {
+                        Ok(channel) => channel?,
                         Err(_) => return Err(timed_out(&mut session, connection_timeout_first)),
                     };
 
-                let mut verify_peer = |der: &[u8]| -> io::Result<()> {
-                    if Fingerprint::of_certificate(der) != answer_fingerprint {
-                        return Err(close_error(CloseReason::PeerCertificateMismatch));
-                    }
-                    match session.peer_certificate(der).map_err(state_error)?.first() {
+                    match session
+                        .channel_event(ChannelEvent::Opened)
+                        .map_err(state_error)?
+                        .first()
+                    {
+                        Some(Action::Connected) => Ok((channel, video)),
                         Some(Action::Terminate(reason)) => Err(close_error(*reason)),
-                        _ => Ok(()),
+                        _ => Err(io::Error::other("data channel opened without a connection")),
                     }
                 };
-                let association = match establish(ice, role, identity, &mut verify_peer, deadline).await {
-                    Ok(association) => association,
-                    Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                        return Err(timed_out(&mut session, connection_timeout_first));
+                return tokio::select! {
+                    biased;
+                    code = termination.wait() => {
+                        debug!(
+                            code = format_args!("{code:#010x}"),
+                            "Signalling ended the session while connecting"
+                        );
+                        session.session_terminated(code);
+                        Err(close_error(CloseReason::SessionTerminated(code)))
                     }
-                    Err(error) => return Err(error),
-                };
-                let channel = match tokio::time::timeout_at(
-                    tokio::time::Instant::from_std(deadline),
-                    open_channel(association, data),
-                )
-                .await
-                {
-                    Ok(channel) => channel?,
-                    Err(_) => return Err(timed_out(&mut session, connection_timeout_first)),
-                };
-
-                return match session
-                    .channel_event(ChannelEvent::Opened)
-                    .map_err(state_error)?
-                    .first()
-                {
-                    Some(Action::Connected) => Ok(DirectStreamConnection { channel, video }),
-                    Some(Action::Terminate(reason)) => Err(close_error(*reason)),
-                    _ => Err(io::Error::other("data channel opened without a connection")),
+                    connected = connect => {
+                        let (channel, video) = connected?;
+                        Ok(DirectStreamConnection {
+                            channel,
+                            video,
+                            termination,
+                        })
+                    }
                 };
             }
             Action::UpdateToken { .. } | Action::Connected => {}

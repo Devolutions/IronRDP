@@ -15,9 +15,10 @@
 )]
 
 use core::time::Duration;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::Context as _;
+use futures_util::future::{FutureExt as _, Shared, TryFutureExt as _};
 use ironrdp_connector::ConnectorError;
 use ironrdp_directstream::orchestration::{
     self, ClientCapabilities, ClientSettings, DirectStreamParameters, ServerCapabilities,
@@ -143,7 +144,7 @@ pub struct DirectStreamPlan {
 }
 
 /// Acquires the calling service token; called again when the stack asks for a refresh.
-pub(crate) type Ic3TokenAcquirer = Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<String>> + Send + Sync>;
+pub type Ic3TokenAcquirer = Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<String>> + Send + Sync>;
 
 impl DirectStreamPlan {
     /// Signals the session through `signaling` and opens its data channel.
@@ -196,13 +197,7 @@ impl DirectStreamPlan {
 
 /// The calling service signalling, over TLS-validated WebSocket connections.
 pub(crate) fn ic3_signaling(http: reqwest::Client, acquire_token: Ic3TokenAcquirer, user_agent: &str) -> Ic3Signaling {
-    let tokens: TokenSource = Box::new(move |purpose: TokenPurpose| {
-        let acquire_token = Arc::clone(&acquire_token);
-        Box::pin(async move {
-            debug!(?purpose, "Acquiring the DirectStream calling service token");
-            acquire_token().await.map_err(std::io::Error::other)
-        })
-    });
+    let tokens = ic3_token_source(acquire_token);
     let connector: StreamConnector = Box::new(|host: String, port: u16| {
         Box::pin(async move {
             let socket = TcpStream::connect((host.as_str(), port)).await?;
@@ -217,6 +212,43 @@ pub(crate) fn ic3_signaling(http: reqwest::Client, acquire_token: Ic3TokenAcquir
         })
     });
     Ic3Signaling::new(Ic3Config::windows_app_defaults(user_agent), http, connector, tokens)
+}
+
+/// A token acquisition that every request for a token made while it runs shares.
+type TokenAcquisition = Shared<BoxFuture<'static, Result<String, Arc<anyhow::Error>>>>;
+
+/// The calling service token source of the signalling, which runs one acquisition at a time.
+///
+/// The signalling gives up on a request after a timeout and asks again, but an acquisition goes on, on a blocking
+/// thread, after its request was given up; a request made while one runs waits for that one instead of starting
+/// another.
+pub fn ic3_token_source(acquire_token: Ic3TokenAcquirer) -> TokenSource {
+    let running: Arc<Mutex<Option<TokenAcquisition>>> = Arc::default();
+    Box::new(move |purpose: TokenPurpose| {
+        let acquisition = {
+            let mut running = running.lock().unwrap_or_else(PoisonError::into_inner);
+            match running.as_ref() {
+                Some(acquisition) if acquisition.peek().is_none() => {
+                    debug!(
+                        ?purpose,
+                        "Waiting for the running DirectStream calling service token acquisition"
+                    );
+                    acquisition.clone()
+                }
+                _ => {
+                    debug!(?purpose, "Acquiring the DirectStream calling service token");
+                    let acquisition = acquire_token().map_err(Arc::new).boxed().shared();
+                    *running = Some(acquisition.clone());
+                    acquisition
+                }
+            }
+        };
+        Box::pin(async move {
+            acquisition
+                .await
+                .map_err(|error| std::io::Error::other(format!("{error:#}")))
+        })
+    })
 }
 
 /// Maps the orchestration's ICE servers; servers with neither STUN nor UDP TURN URLs are skipped.

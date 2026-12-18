@@ -88,7 +88,7 @@ ironrdp-tokio.path = "../ironrdp-tokio"
 ironrdp-tls = { path = "../ironrdp-tls", features = ["rustls"] }
 ironrdp-usb.path = "../ironrdp-usb"
 ironrdp-vmconnect = { path = "../ironrdp-vmconnect", features = ["__test"] }
-futures-util = "0.3"
+futures-util = { version = "0.3", features = ["sink"] }
 picky = "=7.0.0-rc.31"
 proptest.workspace = true
 rcgen = "0.14"
