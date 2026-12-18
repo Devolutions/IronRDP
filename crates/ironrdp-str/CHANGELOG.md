@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.2.2](https://github.com/Devolutions/IronRDP/compare/ironrdp-str-v0.2.1...ironrdp-str-v0.2.2)] - 2026-12-18
+
+### <!-- 1 -->Features
+
+- Add the `arbitrary` feature, which implements `Arbitrary` for the typed strings by generating UTF-16 code units directly, unpaired surrogates included, within each field width, prefix capacity and MULTI_SZ termination ([#2798](https://github.com/Devolutions/IronRDP/issues/2798)) ([bda9cb15c1](https://github.com/Devolutions/IronRDP/commit/bda9cb15c1abbf80df2ea3a902c63917b43754c9))
+
+
+
 ## [[0.2.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-str-v0.2.0...ironrdp-str-v0.2.1)] - 2026-10-27
 
 ### <!-- 7 -->Build

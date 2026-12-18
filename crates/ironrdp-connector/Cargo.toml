@@ -27,7 +27,7 @@ remote-guard = ["dep:ironrdp-dvc", "dep:ironrdp-rdpear", "dep:secrecy", "sspi/dn
 ironrdp-svc = { path = "../ironrdp-svc", version = "0.10", features = ["rdpsec"] } # public
 ironrdp-core = { path = "../ironrdp-core", version = "0.3" } # public
 ironrdp-error = { path = "../ironrdp-error", version = "0.2" } # public
-ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11", features = ["std"] } # public
+ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.12", features = ["std"] } # public
 ironrdp-rdpsec = { path = "../ironrdp-rdpsec", version = "0.1" }
 sspi = { version = "0.24", features = ["scard"] } # public
 ironrdp-dvc = { path = "../ironrdp-dvc", version = "0.10", optional = true } # public

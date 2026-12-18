@@ -214,12 +214,12 @@ all = [
 [dependencies]
 # Protocols (core features always on)
 ironrdp-core = { path = "../ironrdp-core", version = "0.3", features = ["alloc"] }
-ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11" } # public
+ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.12" } # public
 ironrdp-svc = { path = "../ironrdp-svc", version = "0.10" } # public
 ironrdp-dvc = { path = "../ironrdp-dvc", version = "0.10" } # public
 ironrdp-connector = { path = "../ironrdp-connector", version = "0.13.0" } # public
 ironrdp-session = { path = "../ironrdp-session", version = "0.14.1" } # public
-ironrdp-graphics = { path = "../ironrdp-graphics", version = "0.11.2" } # public
+ironrdp-graphics = { path = "../ironrdp-graphics", version = "0.12.0" } # public
 ironrdp-displaycontrol = { path = "../ironrdp-displaycontrol", version = "0.11" }
 ironrdp-echo = { path = "../ironrdp-echo", version = "0.6" }
 ironrdp-egfx = { path = "../ironrdp-egfx", version = "0.5" } # public
@@ -230,7 +230,7 @@ ironrdp-tls = { path = "../ironrdp-tls", version = "0.3" } # public
 ironrdp-tokio = { path = "../ironrdp-tokio", version = "0.13.0", features = ["reqwest"] }
 ironrdp-rdcleanpath = { path = "../ironrdp-rdcleanpath", version = "0.3" }
 ironrdp-vmconnect = { path = "../ironrdp-vmconnect", version = "0.2.0", optional = true }
-ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.4" } # public
+ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.5" } # public
 ironrdp-propertyset = { path = "../ironrdp-propertyset", version = "0.1" } # public
 ironrdp-rail = { path = "../ironrdp-rail", version = "0.3" } # public
 ironrdp-rdpemsc = { path = "../ironrdp-rdpemsc", version = "0.1.0" }
@@ -257,7 +257,7 @@ ironrdp-rdptwain = { path = "../ironrdp-rdptwain", version = "0.1.0", optional =
 # Optional backend crates (activated by features above)
 ironrdp-rdpsnd-native = { path = "../ironrdp-rdpsnd-native", version = "0.9", optional = true } # public
 ironrdp-cliprdr-native = { path = "../ironrdp-cliprdr-native", version = "0.9", optional = true }
-ironrdp-mstsgu = { path = "../ironrdp-mstsgu", version = "0.1.1", optional = true } # public
+ironrdp-mstsgu = { path = "../ironrdp-mstsgu", version = "0.1.2", optional = true } # public
 ironrdp-rdpnano = { path = "../ironrdp-rdpnano", version = "0.1.0", optional = true }
 ironrdp-rdpnano-tokio = { path = "../ironrdp-rdpnano-tokio", version = "0.1.0", optional = true }
 ironrdp-directstream = { path = "../ironrdp-directstream", version = "0.1.0", optional = true } # public

@@ -6,6 +6,50 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.12.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-pdu-v0.11.1...ironrdp-pdu-v0.12.0)] - 2026-12-18
+
+### <!-- 0 -->Security
+
+- [**breaking**] `Credentials` and `PasswordCookie` derive `Zeroize` and `ZeroizeOnDrop`, so a client password is wiped when it drops, and Client Info decodes its Password field into a `Zeroizing<String>`; `zeroize` becomes a public dependency ([#2722](https://github.com/Devolutions/IronRDP/issues/2722)) ([482bf8dfc0](https://github.com/Devolutions/IronRDP/commit/482bf8dfc07f221c7be992b8dd860316bb865623))
+
+- [**breaking**] `BasicSecurityHeaderFlags::LICENSE_ENCRYPT_CS` changes from `0x0100` to `0x0200`, the value MS-RDPBCGR 2.2.8.1.1.2.1 assigns; licensing converts proprietary RSA keys to big-endian DER integers and sends fixed-width ciphertext with the required padding; add `RsaPublicKey::encrypt_client_random` for Standard RDP Security clients ([#2105](https://github.com/Devolutions/IronRDP/issues/2105)) ([0b6e29b62a](https://github.com/Devolutions/IronRDP/commit/0b6e29b62ab7f2fdd06ca5bfcc0eb067a1a4b307))
+
+### <!-- 1 -->Features
+
+- Add `DynamicTimeZone` and encode and decode the Extended Info Packet fields after `autoReconnectCookie`; `cbAutoReconnectCookie` is written as 0 when there is no cookie ([#2716](https://github.com/Devolutions/IronRDP/issues/2716)) ([088d9747aa](https://github.com/Devolutions/IronRDP/commit/088d9747aa074eed9cd0c73d9c9e6c65ab4ee473))
+
+- Add `ConferenceCreateResponse::user_id`, so a decoded response can be rebuilt with changed GCC blocks ([#2803](https://github.com/Devolutions/IronRDP/issues/2803)) ([27f9c72809](https://github.com/Devolutions/IronRDP/commit/27f9c728097748541fff2bf8b8940ab827c55260))
+
+- Name the Client Info flag Windows App sets when it redirects multiple audio devices `ClientInfoFlags::MULTIPLE_AUDIO_DEVICES` ([#2856](https://github.com/Devolutions/IronRDP/issues/2856)) ([d14eb16788](https://github.com/Devolutions/IronRDP/commit/d14eb16788384a785c5c13ca8fd1834a4bd0693b))
+
+- Add `ClientCacheLimits::SAVE_BITMAP_SIZE`, `SAVE_BITMAP_X_GRANULARITY`, `SAVE_BITMAP_Y_GRANULARITY` and `DESKTOP_SAVE_SIZE`, which the Order Capability Set advertises ([#2757](https://github.com/Devolutions/IronRDP/issues/2757)) ([7304e2216d](https://github.com/Devolutions/IronRDP/commit/7304e2216dd216b5b50ed01237a214aabb7f6dcb))
+
+- Make `ErrorInfo::as_u32` public ([#2744](https://github.com/Devolutions/IronRDP/issues/2744)) ([7244c251a0](https://github.com/Devolutions/IronRDP/commit/7244c251a03396bdc94a29c8714974ed2b5ec2a9))
+
+### <!-- 4 -->Bug Fixes
+
+- [**breaking**] Unknown Set Error Info codes decode as `ErrorInfo::Unknown` and encode unchanged instead of failing; `ErrorInfo` converts from `u32` with `From` instead of `FromPrimitive`, and 0x1C, which Windows sends when it disconnects a locked session, is named `ProtocolIndependentCode::SessionLocked` ([#2728](https://github.com/Devolutions/IronRDP/issues/2728)) ([987c65e07c](https://github.com/Devolutions/IronRDP/commit/987c65e07ca439d935ee9033a585d56f4c877644))
+
+- [**breaking**] The company name and product ID of `ProductInfo` and `LicenseInformation` are `CbU32StringNullIncluded`, preserving unpaired surrogates and embedded NULs, and their lengths count UTF-16 bytes, so a non-ASCII name no longer overstates its length ([#2790](https://github.com/Devolutions/IronRDP/issues/2790)) ([ed6481e018](https://github.com/Devolutions/IronRDP/commit/ed6481e01861d738d0dc0f4b4a283cf46d8293ad)) ([#2799](https://github.com/Devolutions/IronRDP/issues/2799)) ([8dd528207f](https://github.com/Devolutions/IronRDP/commit/8dd528207f778e45f680215afcff4432eaf28510))
+
+- [**breaking**] The target names, addresses, username and domain of `ServerRedirectionPdu` are `CbU32StringNullIncluded`, odd byte lengths are rejected, and `IoChannelPdu::ServerRedirection` and `ShareControlPdu::ServerRedirect` box the PDU ([#2821](https://github.com/Devolutions/IronRDP/issues/2821)) ([50d8b04758](https://github.com/Devolutions/IronRDP/commit/50d8b047583ae66841e104e42e1395b1ab0c40d6))
+
+- [**breaking**] The user and domain names of `LogonInfoVersion1` and `LogonInfoVersion2` are `UnframedString`, so an unpaired surrogate no longer prevents reading the session ID ([#2822](https://github.com/Devolutions/IronRDP/issues/2822)) ([8215c34833](https://github.com/Devolutions/IronRDP/commit/8215c348332036eca4f25adfa535bc64be63ae79))
+
+- [**breaking**] The V2 payload of `PreconnectionBlob` is a `CchString`, accepting zero counts and unterminated arrays within `cbSize` ([#2823](https://github.com/Devolutions/IronRDP/issues/2823)) ([2e30213448](https://github.com/Devolutions/IronRDP/commit/2e302134484f9fdadac49a9a93a03e3ad7f3bb2c))
+
+- `ConferenceCreateRequest` counts the length prefix of `userData` in the `connectPDU` length, so servers that check it, such as WALLIX Bastion, accept the request ([#2777](https://github.com/Devolutions/IronRDP/issues/2777)) ([6e77d5bccc](https://github.com/Devolutions/IronRDP/commit/6e77d5bccc9c4822f4c1101f7e78e1d4ad4a9f65))
+
+- Fast-path input sizing accounts for the extended event count when choosing the length encoding ([#2105](https://github.com/Devolutions/IronRDP/issues/2105)) ([0b6e29b62a](https://github.com/Devolutions/IronRDP/commit/0b6e29b62ab7f2fdd06ca5bfcc0eb067a1a4b307))
+
+- The Cache Bitmap Revision 3 decoder skips the extended bitmap header when the `TS_BITMAP_DATA_EX` flags say it is present ([#2757](https://github.com/Devolutions/IronRDP/issues/2757)) ([7304e2216d](https://github.com/Devolutions/IronRDP/commit/7304e2216dd216b5b50ed01237a214aabb7f6dcb))
+
+### <!-- 7 -->Build
+
+- Update `pkcs1` to 0.8 ([#2793](https://github.com/Devolutions/IronRDP/issues/2793)) ([064c8e2c36](https://github.com/Devolutions/IronRDP/commit/064c8e2c36d6a01a345b34b84cf8f654356105e4))
+
+
+
 ## [[0.11.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-pdu-v0.11.0...ironrdp-pdu-v0.11.1)] - 2026-12-11
 
 ### <!-- 0 -->Security

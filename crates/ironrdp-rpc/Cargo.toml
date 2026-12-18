@@ -19,8 +19,8 @@ __test = []
 
 [dependencies]
 ironrdp-core = { path = "../ironrdp-core", version = "0.3", features = ["alloc"] } # public
-ironrdp-input = { path = "../ironrdp-input", version = "0.9" } # public
-ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11.1" }
+ironrdp-input = { path = "../ironrdp-input", version = "0.10" } # public
+ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.12.0" }
 ironrdp-propertyset = { path = "../ironrdp-propertyset", version = "0.1" } # public
 tokio = { version = "1", features = ["net", "io-util"] }
 anyhow = "1"
