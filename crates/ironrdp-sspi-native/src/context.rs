@@ -100,8 +100,10 @@ pub struct InitializeStep {
 /// The client side of a Windows SSPI security context, as `InitializeSecurityContextW` drives it.
 ///
 /// The context owns its credentials and security context handles and releases them when dropped.
+/// [`initialize`](Self::initialize) may wait for a KDC, a smart card, or another handshake of the same identity, so an
+/// asynchronous caller runs it where blocking is acceptable.
 pub struct ClientContext {
-    credentials: SecHandle,
+    credentials: Credentials,
     context: Option<SecHandle>,
     /// INVARIANT: every `AcquireCredentialsHandleW`, `InitializeSecurityContextW`, and `CompleteAuthToken` call for
     /// this identity runs while holding this lock, one of [`HANDSHAKE_LOCKS`].
@@ -111,6 +113,13 @@ pub struct ClientContext {
     /// The service principal name, null-terminated.
     target_name: Option<Vec<u16>>,
     established: Option<Established>,
+}
+
+/// The credentials of a [`ClientContext`], which its first `initialize` call acquires.
+enum Credentials {
+    /// Acquiring the handle takes the handshake lock, so it waits for the first `initialize` call.
+    Pending(AuthData),
+    Acquired(SecHandle),
 }
 
 #[derive(Clone, Copy)]
@@ -138,8 +147,10 @@ impl fmt::Debug for ClientContext {
 }
 
 impl ClientContext {
-    /// Acquires `identity`'s credentials for `package`.
+    /// Prepares `identity`'s credentials for `package`.
     ///
+    /// It makes no SSPI call, so it never waits for another handshake; the first [`initialize`](Self::initialize) call
+    /// acquires the credentials.
     /// `target_name` is the service principal name of the server, such as `TERMSRV/server.example.com`.
     /// `requirements` are the `ISC_REQ_*` flags of every `InitializeSecurityContextW` call.
     pub fn new(
@@ -148,36 +159,13 @@ impl ClientContext {
         target_name: Option<&str>,
         requirements: ClientRequestFlags,
     ) -> sspi::Result<Self> {
-        let mut auth_data = AuthData::new(identity, package)?;
+        // UNTESTED: `new` makes no SSPI call, so it never waits for another handshake of the same identity.
+        // Asynchronous drivers construct contexts on their executor, so an SSPI call added here belongs in `initialize`.
+        let auth_data = AuthData::new(identity, package)?;
         let handshake_lock = auth_data.handshake_lock();
-        let auth_identity = auth_data.identity()?;
-        let package_name = match package {
-            Package::Ntlm => w!("NTLM"),
-            Package::Negotiate | Package::Kerberos => w!("Negotiate"),
-        };
-        let mut credentials = SecHandle::default();
-        let acquired = {
-            let _handshake = handshake_lock.lock().unwrap_or_else(PoisonError::into_inner);
-            // SAFETY: `auth_identity` points into `auth_data`, which outlives the call, and `credentials` is writable.
-            unsafe {
-                AcquireCredentialsHandleW(
-                    None,
-                    package_name,
-                    SECPKG_CRED_OUTBOUND,
-                    None,
-                    Some(ptr::from_ref(&auth_identity).cast()),
-                    None,
-                    None,
-                    &mut credentials,
-                    None,
-                )
-            }
-        };
-        acquired.map_err(|error| windows_error("acquire Windows credentials", error.code()))?;
-        debug!(?package, "Acquired Windows SSPI credentials");
 
         Ok(Self {
-            credentials,
+            credentials: Credentials::Pending(auth_data),
             context: None,
             handshake_lock,
             package,
@@ -212,12 +200,13 @@ impl ClientContext {
         let mut attributes = 0;
         let mut new_context = self.context.unwrap_or_default();
         let handshake = self.handshake_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let credentials = self.acquired_credentials()?;
 
         // SAFETY: the handles are valid, every descriptor points to buffers that live through the call, and SSPI
         // allocates the output token because of ISC_REQ_ALLOCATE_MEMORY.
         let status = unsafe {
             InitializeSecurityContextW(
-                Some(&self.credentials),
+                Some(&credentials),
                 self.context.as_ref().map(ptr::from_ref),
                 self.target_name.as_ref().map(|name| name.as_ptr()),
                 ISC_REQ_FLAGS(self.requirements.bits()) | ISC_REQ_ALLOCATE_MEMORY,
@@ -365,6 +354,40 @@ impl ClientContext {
         }
     }
 
+    /// The credentials handle, acquired on first use.
+    ///
+    /// The caller holds the handshake lock.
+    fn acquired_credentials(&mut self) -> sspi::Result<SecHandle> {
+        let auth_data = match &mut self.credentials {
+            Credentials::Acquired(credentials) => return Ok(*credentials),
+            Credentials::Pending(auth_data) => auth_data,
+        };
+        let auth_identity = auth_data.identity()?;
+        let package_name = match self.package {
+            Package::Ntlm => w!("NTLM"),
+            Package::Negotiate | Package::Kerberos => w!("Negotiate"),
+        };
+        let mut credentials = SecHandle::default();
+        // SAFETY: `auth_identity` points into `auth_data`, which outlives the call, and `credentials` is writable.
+        unsafe {
+            AcquireCredentialsHandleW(
+                None,
+                package_name,
+                SECPKG_CRED_OUTBOUND,
+                None,
+                Some(ptr::from_ref(&auth_identity).cast()),
+                None,
+                None,
+                &mut credentials,
+                None,
+            )
+        }
+        .map_err(|error| windows_error("acquire Windows credentials", error.code()))?;
+        debug!(package = ?self.package, "Acquired Windows SSPI credentials");
+        self.credentials = Credentials::Acquired(credentials);
+        Ok(credentials)
+    }
+
     /// Completes the output token when the package asks for it, and copies it.
     fn complete_token(&self, status: HRESULT, desc: &SecBufferDesc, output: &SecBuffer) -> sspi::Result<Vec<u8>> {
         if matches!(status, SEC_I_COMPLETE_NEEDED | SEC_I_COMPLETE_AND_CONTINUE) {
@@ -417,8 +440,10 @@ impl Drop for ClientContext {
             // SAFETY: this object owns the context handle, established or not.
             let _ = unsafe { DeleteSecurityContext(context) };
         }
-        // SAFETY: this object owns the credentials handle.
-        let _ = unsafe { FreeCredentialsHandle(&self.credentials) };
+        if let Credentials::Acquired(credentials) = &self.credentials {
+            // SAFETY: this object owns the credentials handle.
+            let _ = unsafe { FreeCredentialsHandle(credentials) };
+        }
     }
 }
 

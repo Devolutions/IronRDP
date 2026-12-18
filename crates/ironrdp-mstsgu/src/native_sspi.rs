@@ -62,7 +62,7 @@ impl NativeContext {
             };
             ClientContext::new(package, identity, target_name, requirements)
                 .map(Self)
-                .map_err(|error| Error::custom("acquire Windows SSPI credentials", error))
+                .map_err(|error| Error::custom("prepare Windows SSPI credentials", error))
         }
 
         #[cfg(not(all(windows, feature = "native-sspi")))]
