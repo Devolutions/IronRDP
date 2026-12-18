@@ -255,7 +255,7 @@ ironrdp-rdpaudio = { path = "../ironrdp-rdpaudio", version = "0.1.0", optional =
 ironrdp-rdptwain = { path = "../ironrdp-rdptwain", version = "0.1.0", optional = true }
 
 # Optional backend crates (activated by features above)
-ironrdp-rdpsnd-native = { path = "../ironrdp-rdpsnd-native", version = "0.9", optional = true } # public
+ironrdp-rdpsnd-native = { path = "../ironrdp-rdpsnd-native", version = "0.10", optional = true } # public
 ironrdp-cliprdr-native = { path = "../ironrdp-cliprdr-native", version = "0.10", optional = true }
 ironrdp-mstsgu = { path = "../ironrdp-mstsgu", version = "0.1.2", optional = true } # public
 ironrdp-rdpnano = { path = "../ironrdp-rdpnano", version = "0.1.0", optional = true }
@@ -306,7 +306,7 @@ ironrdp-rdpewa-native = { path = "../ironrdp-rdpewa-native", version = "0.4", op
 ironrdp-rdpecam = { path = "../ironrdp-rdpecam", version = "0.3", optional = true }
 ironrdp-rdpecam-native = { path = "../ironrdp-rdpecam-native", version = "0.3", optional = true }
 ironrdp-egfx-native = { path = "../ironrdp-egfx-native", version = "0.3" }
-ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.9", optional = true }
+ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.10", optional = true }
 ironrdp-rdpexps = { path = "../ironrdp-rdpexps", version = "0.1.0", optional = true }
 socket2 = "0.6"
 uuid = "1"
