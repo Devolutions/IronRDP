@@ -1550,6 +1550,14 @@ pub struct Avc444Tile {
     pub stream2: Option<Avc444SubStream>,
 }
 
+/// A pre-encoded RDP 6.0 Planar bitmap and its destination in a logical frame.
+pub struct PlanarRegion {
+    pub destination: ExclusiveRectangle,
+    pub bitmap_data: Vec<u8>,
+    /// One byte per pixel in row-major order, or `None` to preserve window opacity.
+    pub alpha: Option<Vec<u8>>,
+}
+
 impl GraphicsPipelineServer {
     /// Create a new GraphicsPipelineServer
     pub fn new(handler: Box<dyn GraphicsPipelineHandler>) -> Self {
@@ -2512,14 +2520,50 @@ impl GraphicsPipelineServer {
         region: ExclusiveRectangle,
         timestamp_ms: u32,
     ) -> Result<u32, FrameSubmissionError> {
-        // The checks that need only the arguments come first, as in the other region senders, so the rejection doesn't
-        // vary with readiness or backpressure and isn't counted as backpressure.
-        if !(region.left < region.right && region.top < region.bottom) || planar_data.is_empty() {
+        let tile = PlanarRegion {
+            destination: region,
+            bitmap_data: planar_data,
+            alpha: None,
+        };
+        self.try_send_planar_update(surface_id, None, vec![tile], timestamp_ms)
+    }
+
+    /// Copy pixels within a surface, if requested, then apply Planar regions in order in the same frame.
+    ///
+    /// The copy specifies a source rectangle and the top-left destination point ([MS-RDPEGFX 3.3.5.5]
+    /// "Processing an RDPGFX_SURFACE_TO_SURFACE_PDU message").
+    /// A mapped window ignores the bitmap's alpha, so supply a separate alpha plane for opacity changes.
+    /// Invalid rectangles, empty bitmaps, mismatched alpha lengths and alpha on XRGB reject the entire update.
+    ///
+    /// [MS-RDPEGFX 3.3.5.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
+    pub fn try_send_planar_update(
+        &mut self,
+        surface_id: u16,
+        copy: Option<(ExclusiveRectangle, Point)>,
+        regions: Vec<PlanarRegion>,
+        timestamp_ms: u32,
+    ) -> Result<u32, FrameSubmissionError> {
+        if copy.is_none() && regions.is_empty() {
             return Err(FrameSubmissionError::InvalidFrame);
         }
+        for tile in &regions {
+            let r = &tile.destination;
+            if !(r.left < r.right && r.top < r.bottom) || tile.bitmap_data.is_empty() {
+                return Err(FrameSubmissionError::InvalidFrame);
+            }
+            let area = usize::from(r.right - r.left) * usize::from(r.bottom - r.top);
+            if tile.alpha.as_ref().is_some_and(|values| values.len() != area) {
+                return Err(FrameSubmissionError::InvalidFrame);
+            }
+        }
         let surface = self.prepare_with(surface_id, |_| Ok(()))?;
-        // Whether the region lies inside the surface needs the surface, so it follows the lookup.
-        if !Self::rect_fits_surface(&surface, &region) {
+        if regions.iter().any(|tile| {
+            !Self::rect_fits_surface(&surface, &tile.destination)
+                || (tile.alpha.is_some() && surface.pixel_format != PixelFormat::ARgb)
+        }) || copy
+            .as_ref()
+            .is_some_and(|(src, dst)| !Self::rect_fits_surface(&surface, src) || !Self::copy_fits(&surface, src, dst))
+        {
             return Err(FrameSubmissionError::InvalidFrame);
         }
 
@@ -2527,13 +2571,27 @@ impl GraphicsPipelineServer {
         let frame_id = self.frames.begin_frame(timestamp);
         self.output_queue
             .push_back(GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id }));
-        self.output_queue.push_back(GfxPdu::WireToSurface1(WireToSurface1Pdu {
-            surface_id,
-            codec_id: Codec1Type::Planar,
-            pixel_format: surface.pixel_format,
-            destination_rectangle: region,
-            bitmap_data: planar_data,
-        }));
+        if let Some((source_rectangle, point)) = copy {
+            self.output_queue
+                .push_back(GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
+                    source_surface_id: surface_id,
+                    destination_surface_id: surface_id,
+                    source_rectangle,
+                    destination_points: vec![point],
+                }));
+        }
+        for tile in regions {
+            self.output_queue.push_back(GfxPdu::WireToSurface1(WireToSurface1Pdu {
+                surface_id,
+                codec_id: Codec1Type::Planar,
+                pixel_format: surface.pixel_format,
+                destination_rectangle: tile.destination.clone(),
+                bitmap_data: tile.bitmap_data,
+            }));
+            if let Some(alpha) = tile.alpha {
+                self.queue_alpha(&surface, &alpha, tile.destination);
+            }
+        }
         self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
 
         Ok(frame_id)
@@ -2758,20 +2816,11 @@ impl GraphicsPipelineServer {
                 surface_id: destination_surface_id,
             })?;
         // Whether the rectangle and the copies lie inside their surfaces needs the surfaces, so it follows the lookups.
-        // INVARIANT: the check above established that both extents of the source rectangle are positive.
-        let width = source_rectangle.right - source_rectangle.left;
-        let height = source_rectangle.bottom - source_rectangle.top;
-        let copy_fits = |point: &Point| {
-            point
-                .x
-                .checked_add(width)
-                .is_some_and(|right| right <= destination.width)
-                && point
-                    .y
-                    .checked_add(height)
-                    .is_some_and(|bottom| bottom <= destination.height)
-        };
-        if !Self::rect_fits_surface(&source, &source_rectangle) || !destination_points.iter().all(copy_fits) {
+        if !Self::rect_fits_surface(&source, &source_rectangle)
+            || !destination_points
+                .iter()
+                .all(|point| Self::copy_fits(destination, &source_rectangle, point))
+        {
             return Err(FrameSubmissionError::InvalidFrame);
         }
 
@@ -2789,6 +2838,19 @@ impl GraphicsPipelineServer {
         self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
 
         Ok(frame_id)
+    }
+
+    fn copy_fits(destination: &Surface, source: &ExclusiveRectangle, point: &Point) -> bool {
+        i16::try_from(point.x).is_ok()
+            && i16::try_from(point.y).is_ok()
+            && point
+                .x
+                .checked_add(source.right - source.left)
+                .is_some_and(|x| x <= destination.width)
+            && point
+                .y
+                .checked_add(source.bottom - source.top)
+                .is_some_and(|y| y <= destination.height)
     }
 
     /// Queue the opacity of part of a surface as an Alpha codec bitmap ([MS-RDPEGFX] 2.2.4.3).

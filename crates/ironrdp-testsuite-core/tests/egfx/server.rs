@@ -10,7 +10,7 @@ use ironrdp_egfx::pdu::{
 };
 use ironrdp_egfx::server::{
     Avc444SubStream, Avc444Tile, FrameSubmissionError, GraphicsPipelineHandler, GraphicsPipelineServer,
-    MixedTilePayload, QoeMetrics, Surface,
+    MixedTilePayload, PlanarRegion, QoeMetrics, Surface,
 };
 use ironrdp_graphics::zgfx::{CompressionMode, Decompressor};
 use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
@@ -1742,6 +1742,34 @@ fn a_planar_region_is_sent_at_its_rectangle(#[case] client_caps: CapabilitySet) 
         }
         pdus => panic!("expected StartFrame, WireToSurface1, EndFrame; got {pdus:?}"),
     }
+}
+
+// oracle: spec MS-RDPEGFX §2.2.4.3 (the decoded alpha pixel count must equal the bitmap area).
+// oracle: spec MS-RDPEGFX §2.2.1.4 (XRGB has no valid alpha).
+// oracle: mutant a rejected opacity plane queues the color update or consumes a frame slot.
+#[rstest]
+#[case::short(PixelFormat::ARgb, 5)]
+#[case::long(PixelFormat::ARgb, 7)]
+#[case::opaque(PixelFormat::XRgb, 6)]
+fn invalid_planar_opacity_is_rejected_before_queuing_color(#[case] format: PixelFormat, #[case] count: usize) {
+    let (mut server, _) = planar_server();
+    let surface = server.create_surface_with_format(8, 5, format).unwrap();
+    server.drain_output();
+    assert_eq!(
+        server.try_send_planar_update(
+            surface,
+            Some((PLANAR_REGION, Point { x: 0, y: 0 })),
+            vec![PlanarRegion {
+                destination: PLANAR_REGION,
+                bitmap_data: planar_stream_3x2(),
+                alpha: Some(vec![128; count]),
+            }],
+            0
+        ),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
 }
 
 #[rstest]
