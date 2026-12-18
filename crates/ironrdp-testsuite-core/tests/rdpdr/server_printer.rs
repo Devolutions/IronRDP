@@ -30,16 +30,11 @@ use super::{
     read_u32,
 };
 
-/// Parses the hexadecimal bytes of a MS-RDPEPC protocol example.
+/// Parses hexadecimal digits, two for each byte, whether the bytes are spaced as in the MS-RDPEPC protocol examples or
+/// contiguous as in a capture.
 fn hex(text: &str) -> Vec<u8> {
-    text.split_whitespace()
-        .map(|byte| u8::from_str_radix(byte, 16).unwrap())
-        .collect()
-}
-
-/// Parses a string of contiguous hexadecimal digits, two for each byte.
-fn compact_hex(text: &str) -> Vec<u8> {
-    text.as_bytes()
+    let digits: Vec<u8> = text.bytes().filter(|byte| !byte.is_ascii_whitespace()).collect();
+    digits
         .chunks(2)
         .map(|pair| u8::from_str_radix(core::str::from_utf8(pair).unwrap(), 16).unwrap())
         .collect()
@@ -110,7 +105,6 @@ fn printer_announce_decodes_the_specification_example() {
     assert_eq!(apollo.printer_name.to_native().unwrap(), "Apollo P-1200");
     assert!(apollo.cached_config_data.is_empty());
     assert!(apollo.supports_xps());
-    assert!(!apollo.is_default());
 
     let canon = devices[1].printer_announce().expect("a printer").unwrap();
     assert_eq!(
@@ -119,15 +113,15 @@ fn printer_announce_decodes_the_specification_example() {
     );
     assert_eq!(canon.driver_name.to_native().unwrap(), "Canon Bubble-Jet BJ-30");
     assert_eq!(canon.printer_name.to_native().unwrap(), "Canon Bubble-Jet BJ-30");
-    assert!(canon.is_default());
-    assert!(!canon.is_network());
 
     // The parallel port of the example carries no printer data to decode.
     assert_eq!(devices[2].device_type(), DeviceType::Parallel);
     assert!(devices[2].printer_announce().is_none());
 }
 
-// oracle: spec MS-RDPEPC §2.2.2.1 (the layout the client writes and the server reads, field for field).
+// oracle: property round-trip
+// The decoder must give back every field that `DeviceAnnounceHeader::new_printer_announce` wrote.
+// That is the client encoder of this crate.
 #[test]
 fn printer_announce_round_trips_the_client_encoding() {
     let flags = RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER
@@ -146,7 +140,7 @@ fn printer_announce_round_trips_the_client_encoding() {
     assert_eq!(printer.driver_name.to_native().unwrap(), "Office Driver");
     assert_eq!(printer.printer_name.to_native().unwrap(), "B\u{fc}ro \u{2603}");
     assert_eq!(printer.cached_config_data, cached);
-    assert!(printer.is_default() && printer.is_network() && printer.supports_xps());
+    assert!(printer.supports_xps());
 }
 
 // oracle: reference mstsc 10.0.26100.8875 on Windows 11 build 26300.9974: the `DeviceData` bytes it sent on 2026-12-17
@@ -155,7 +149,7 @@ fn printer_announce_round_trips_the_client_encoding() {
 // Every string is UTF-16LE with a terminator, the ASCII flag is clear and the PnP name is empty.
 #[test]
 fn printer_announce_decodes_what_mstsc_sent_for_two_local_printers() {
-    let xps_writer = compact_hex(
+    let xps_writer = hex(
         "100000000000000000000000420000003c000000000000004d006900630072006f0073006f00660074002000580050005300200044006f00630075006d0065006e00740020005700720069007400650072002000760034000000\
          4d006900630072006f0073006f00660074002000580050005300200044006f00630075006d0065006e00740020005700720069007400650072000000",
     );
@@ -173,9 +167,9 @@ fn printer_announce_decodes_what_mstsc_sent_for_two_local_printers() {
         "Microsoft XPS Document Writer"
     );
     assert!(printer.cached_config_data.is_empty());
-    assert!(printer.supports_xps() && !printer.is_default());
+    assert!(printer.supports_xps());
 
-    let generic = compact_hex(
+    let generic = hex(
         "120000000000000000000000280000002c00000000000000470065006e00650072006900630020002f002000540065007800740020004f006e006c00790000004c00610062002000470065006e0065007200690063002000540065007800740020004f006e006c0079000000",
     );
     assert_eq!(generic.len(), 108);
@@ -186,7 +180,7 @@ fn printer_announce_decodes_what_mstsc_sent_for_two_local_printers() {
     );
     assert_eq!(printer.driver_name.to_native().unwrap(), "Generic / Text Only");
     assert_eq!(printer.printer_name.to_native().unwrap(), "Lab Generic Text Only");
-    assert!(printer.is_default() && printer.supports_xps());
+    assert!(printer.supports_xps());
 }
 
 // oracle: spec MS-RDPEPC §2.2.2.1 (DriverName is ASCII when RDPDR_PRINTER_ANNOUNCE_FLAG_ASCII is set, Unicode
@@ -770,6 +764,38 @@ fn printer_job_writes_follow_the_create_response_and_each_other() {
     assert_eq!(second.len(), 1);
 }
 
+// oracle: mutant a server that clears the write in flight only after the completion decoded.
+// A write response that cannot be decoded ends the request, so the job must be free for its next write.
+#[test]
+fn a_write_response_that_cannot_be_decoded_does_not_block_the_job() {
+    let mut server = active_server(PrinterServerBackend::default());
+    announce(&mut server, vec![printer(2, 0)]);
+    let create = server
+        .drive_create(
+            2,
+            "",
+            DesiredAccess::empty(),
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .unwrap();
+    server
+        .process(&create_completion(
+            2,
+            completion_id_of(&create[0]),
+            NtStatus::SUCCESS,
+            7,
+        ))
+        .unwrap();
+    let first = server.drive_write(2, 7, b"first".to_vec(), 0).unwrap();
+
+    let mut response = write_completion(2, completion_id_of(&first[0]), 5);
+    response.pop();
+    assert!(server.process(&response).is_err());
+
+    assert!(server.drive_write(2, 7, b"second".to_vec(), 0).is_ok());
+}
+
 // oracle: spec MS-RDPEPC §3.3.5.1.10 (the server aborts the printer operation when the create request failed).
 #[test]
 fn failed_printer_create_opens_no_job() {
@@ -987,10 +1013,9 @@ fn assert_using_xps(message: &SvcMessage, printer_id: u32) {
     // oracle: spec MS-RDPEPC §2.2.2.2 and its example in §4.1.2: RDPDR_CTYP_PRN, PAKID_PRN_USING_XPS, PrinterId, Flags
     // (unused, ignored on receipt).
     let bytes = message.encode_unframed_pdu().unwrap();
-    assert_eq!(
-        &bytes[..8],
-        &[0x52, 0x50, 0x43, 0x55, printer_id.to_le_bytes()[0], 0, 0, 0]
-    );
+    let mut expected = vec![0x52, 0x50, 0x43, 0x55];
+    expected.extend_from_slice(&printer_id.to_le_bytes());
+    assert_eq!(&bytes[..8], expected.as_slice());
     assert_eq!(bytes.len(), 12);
 }
 

@@ -37,7 +37,7 @@ Store errors, oversized blobs (over 256 KiB), and messages for printers this cli
 Entries are keyed by the local queue name and record the name the server gave the printer, from a rename event or a queue installed on the redirected port, so the next announcement uses that name (MS-RDPEPC 3.2.5.1.3, 3.2.5.1.6).
 The redirected printer is renamed, not the local Windows queue: a server must not rename printers on the client machine.
 
-`PAKID_PRN_USING_XPS` is decoded and ignored, because this crate never sets `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`.
+`PAKID_PRN_USING_XPS` for a printer announced with `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT` reaches `RdpdrBackend::handle_printer_using_xps`; one for a printer announced without the flag is logged and ignored (MS-RDPEPC 3.2.5.1.2).
 
 ## Printers on the Server
 

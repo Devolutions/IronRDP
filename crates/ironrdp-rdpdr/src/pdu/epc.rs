@@ -14,10 +14,7 @@ use ironrdp_core::{
 use ironrdp_str::unframed::UnframedString;
 use ironrdp_svc::SvcEncode;
 
-use super::efs::{
-    RDPDR_PRINTER_ANNOUNCE_FLAG_ASCII, RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER,
-    RDPDR_PRINTER_ANNOUNCE_FLAG_NETWORKPRINTER, RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT,
-};
+use super::efs::{RDPDR_PRINTER_ANNOUNCE_FLAG_ASCII, RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT};
 use super::{Component, PacketId, SharedHeader};
 
 /// [MS-RDPEPC 2.2.1.1] `RDPDR_ADD_PRINTER_EVENT`.
@@ -421,16 +418,6 @@ impl PrinterAnnounce {
             printer_name,
             cached_config_data,
         })
-    }
-
-    /// Whether the client set `RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER`.
-    pub fn is_default(&self) -> bool {
-        self.flags & RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER != 0
-    }
-
-    /// Whether the client set `RDPDR_PRINTER_ANNOUNCE_FLAG_NETWORKPRINTER`.
-    pub fn is_network(&self) -> bool {
-        self.flags & RDPDR_PRINTER_ANNOUNCE_FLAG_NETWORKPRINTER != 0
     }
 
     /// Whether the client set `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`, which lets the server ask for XPS job data.
