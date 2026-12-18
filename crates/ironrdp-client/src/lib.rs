@@ -250,6 +250,20 @@ pub fn __test_pump_rail_dvc(
     Ok((dvc_batch, outputs))
 }
 
+/// Processes RAIL desktop synchronization orders as the active session does and returns the dynamic channel batch,
+/// if any, and the stage outputs.
+#[cfg(all(feature = "__test", feature = "rail-dvc"))]
+#[doc(hidden)]
+pub fn __test_rail_desktop_orders(
+    active_stage: &mut ironrdp_session::ActiveStage,
+    orders: Vec<ironrdp_pdu::window::WindowingOrder>,
+) -> ironrdp_session::SessionResult<(
+    Option<ironrdp_dvc::DvcMessageBatch>,
+    Vec<ironrdp_session::ActiveStageOutput>,
+)> {
+    rdp::__test_rail_desktop_orders(active_stage, orders)
+}
+
 /// An input channel whose queue of ordered protocol events, which Remote Assistance control requests use, stays open.
 #[cfg(feature = "__test")]
 #[doc(hidden)]
