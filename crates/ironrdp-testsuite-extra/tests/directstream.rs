@@ -996,9 +996,9 @@ enum ServiceEvent {
     /// Drops the Trouter connection, never describes the client's next connection, then describes the one after with
     /// this `surl`.
     StallTrouter(&'static str),
-    /// Sends a `trouter.reconnect` event with these arguments, then describes the client's next connection with this
-    /// `surl`.
-    ReconnectTrouter(Value, &'static str),
+    /// Sends a `trouter.reconnect` event with these arguments, closes this many of the client's next connections
+    /// before describing them, then describes the one after with this `surl`.
+    ReconnectTrouter(Value, usize, &'static str),
     /// Posts this body to the call leg's callback of this name.
     CallCallback(&'static str, String),
     /// Posts this answer to the call leg's `mediaAnswer` callback, and reports once the client replied to it.
@@ -1044,6 +1044,8 @@ struct LoopbackCallingService {
     failing_refreshes: Arc<AtomicUsize>,
     /// How many of the client's requests for a new token, after those that fail, still never answer.
     stalling_refreshes: Arc<AtomicUsize>,
+    /// The `Authorization` header of the conversation request, lowercased.
+    conversation_authorization: Arc<Mutex<String>>,
 }
 
 impl LoopbackCallingService {
@@ -1052,14 +1054,16 @@ impl LoopbackCallingService {
     /// The service answers with `host`'s SDP answer when given, and leaves the call unanswered otherwise.
     /// The client gives up on a Trouter connection that is not described within `trouter_attempt_timeout`.
     async fn start(host: Option<DtlsIdentity>, trouter_attempt_timeout: Duration) -> (Ic3Signaling, Self) {
-        Self::start_answering(host, trouter_attempt_timeout, AnswerRoute::Response).await
+        Self::start_answering(host, trouter_attempt_timeout, AnswerRoute::Response, false).await
     }
 
-    /// Starts the service as [`Self::start`] does, sending the answer by `route`.
+    /// Starts the service as [`Self::start`] does, sending the answer by `route`, and refusing the client's first
+    /// Trouter connection with HTTP 401 when `refuse_login` is set.
     async fn start_answering(
         host: Option<DtlsIdentity>,
         trouter_attempt_timeout: Duration,
         route: AnswerRoute,
+        refuse_login: bool,
     ) -> (Ic3Signaling, Self) {
         let (streams_tx, mut streams) = mpsc::unbounded_channel::<DuplexStream>();
         let connector: StreamConnector = Box::new(move |_host, _port| {
@@ -1121,6 +1125,8 @@ impl LoopbackCallingService {
         let (events, mut service_events) = mpsc::unbounded_channel::<ServiceEvent>();
         let answer_events = (route == AnswerRoute::Trouter).then(|| events.clone());
         let (call_id_tx, call_id) = oneshot::channel::<String>();
+        let conversation_authorization = Arc::new(Mutex::new(String::new()));
+        let authorization = Arc::clone(&conversation_authorization);
         let conversation = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await?;
             let mut request = Vec::new();
@@ -1141,6 +1147,11 @@ impl LoopbackCallingService {
                     .and_then(|value| value.trim().parse::<usize>().ok())
                     .unwrap_or(0);
                 if let Some(body) = request.get(head_end + 4..head_end + 4 + length) {
+                    if let Some(value) = head.lines().find_map(|line| line.strip_prefix("authorization:")) {
+                        value
+                            .trim()
+                            .clone_into(&mut authorization.lock().expect("authorization"));
+                    }
                     break serde_json::from_slice::<Value>(body).map_err(io::Error::other)?;
                 }
             };
@@ -1188,6 +1199,13 @@ impl LoopbackCallingService {
             let expiry =
                 u64::try_from((since_epoch + Duration::from_secs(7200)).as_millis()).map_err(io::Error::other)?;
             let mut handshakes = Vec::new();
+            if refuse_login
+                && accept_trouter(&mut handshakes, &mut streams, TrouterAccept::Refuse)
+                    .await
+                    .is_ok()
+            {
+                return Err(io::Error::other("the refused Trouter handshake succeeded"));
+            }
             let mut surl = SURL;
             let description = |surl: &str, ccid: &str| json!({"id": "conn", "surl": surl, "reconnectUrl": "https://trouter.test/r", "ccid": ccid, "se": expiry});
             let mut socket = accept_trouter(
@@ -1234,9 +1252,12 @@ impl LoopbackCallingService {
                                 socket = accept_trouter(&mut handshakes, &mut streams, TrouterAccept::Describe(description(surl, "ccid-2"))).await?;
                                 continue;
                             }
-                            Some(ServiceEvent::ReconnectTrouter(args, next_surl)) => {
+                            Some(ServiceEvent::ReconnectTrouter(args, closed, next_surl)) => {
                                 let reconnect = Frame::event(None, RECONNECT_EVENT, &[args]);
                                 socket.send(Message::text(reconnect.encode())).await.map_err(io::Error::other)?;
+                                for _ in 0..closed {
+                                    drop(accept_trouter(&mut handshakes, &mut streams, TrouterAccept::Stall).await?);
+                                }
                                 surl = next_surl;
                                 socket = accept_trouter(&mut handshakes, &mut streams, TrouterAccept::Describe(description(surl, "ccid-2"))).await?;
                                 continue;
@@ -1298,6 +1319,7 @@ impl LoopbackCallingService {
                 refreshed_at,
                 failing_refreshes,
                 stalling_refreshes,
+                conversation_authorization,
             },
         )
     }
@@ -1429,7 +1451,7 @@ async fn a_call_end_after_the_trouter_connection_dropped_still_ends_the_session(
 async fn the_answer_reaches_the_client_after_more_callbacks_than_its_queue_holds() {
     let host = identity();
     let (mut signaling, service) =
-        LoopbackCallingService::start_answering(Some(host.clone()), DEADLINE, AnswerRoute::Trouter).await;
+        LoopbackCallingService::start_answering(Some(host.clone()), DEADLINE, AnswerRoute::Trouter, false).await;
     // More callbacks of the call than the client queues for the answer wait, all sent before the answer, which the
     // client takes only once it handled them.
     for _ in 0..40 {
@@ -1595,6 +1617,7 @@ async fn a_trouter_reconnect_event_moves_the_connection_to_the_named_url() {
     let (handshakes, tokens, _) = end_after_trouter_event(
         ServiceEvent::ReconnectTrouter(
             json!({"target": "host", "url": "https://trouter.test/h"}),
+            0,
             "https://trouter.test/v4/f/other",
         ),
         DEADLINE,
@@ -1607,6 +1630,69 @@ async fn a_trouter_reconnect_event_moves_the_connection_to_the_named_url() {
         [handshake("/v3/c", 1, "token-1"), handshake("/h", 1, "token-1")]
     );
     assert_eq!(tokens, [TokenPurpose::InitialLogin]);
+}
+
+// oracle: reference Windows App 2.0.1750.0 DirectStream.dll as recorded in crates/ironrdp-directstream/PROTOCOL.md §Trouter push channel (the client a trouter.reconnect event starts drops its URL's query from the third failure in a row on)
+// oracle: mutant named URL's query kept after a trouter.reconnect event
+#[tokio::test]
+async fn attempts_after_a_trouter_reconnect_event_drop_the_named_urls_query_from_the_third_failure() {
+    let host = identity();
+    let (mut signaling, service) = LoopbackCallingService::start(Some(host.clone()), DEADLINE).await;
+    let (_channel, _host_channel) = open_session(&mut signaling, &host, service.conversation).await;
+    drop(signaling);
+
+    service
+        .events
+        .send(ServiceEvent::ReconnectTrouter(
+            json!({"target": "host", "url": "https://trouter.test/h?route=old"}),
+            3,
+            "https://trouter.test/v4/f/other",
+        ))
+        .expect("calling service");
+    drop(service.events);
+    // The three failures wait up to 1.5, 3 and 6 seconds.
+    let handshakes = tokio::time::timeout(Duration::from_secs(30), service.trouter)
+        .await
+        .expect("the client connects again")
+        .expect("Trouter task")
+        .expect("Trouter");
+
+    assert_eq!(
+        handshakes,
+        [
+            handshake("/v3/c", 1, "token-1"),
+            handshake("/h?route=old", 1, "token-1"),
+            handshake("/h?route=old", 2, "token-1"),
+            handshake("/h?route=old", 3, "token-1"),
+            handshake("/h", 4, "token-1"),
+        ]
+    );
+}
+
+// oracle: reference Windows App 2.0.1750.0 DirectStream.dll as recorded in crates/ironrdp-directstream/PROTOCOL.md §Trouter push channel (an attempt refused with HTTP 401 drops the token, asks for a new one and runs again)
+// oracle: mutant refused login token not replaced; conversation request sent with the login's token
+#[tokio::test]
+async fn a_login_token_trouter_refuses_is_replaced_for_trouter_and_the_conversation_request() {
+    let host = identity();
+    let (mut signaling, service) =
+        LoopbackCallingService::start_answering(Some(host.clone()), DEADLINE, AnswerRoute::Response, true).await;
+    let (_channel, _host_channel) = open_session(&mut signaling, &host, service.conversation).await;
+    drop(signaling);
+
+    drop(service.events);
+    let handshakes = service.trouter.await.expect("Trouter task").expect("Trouter");
+    assert_eq!(
+        handshakes,
+        [handshake("/v3/c", 1, "token-1"), handshake("/v3/c", 2, "token-2")]
+    );
+    let tokens = service.tokens.lock().expect("token purposes").clone();
+    assert_eq!(tokens, [TokenPurpose::InitialLogin, TokenPurpose::Refresh]);
+    let authorization = service
+        .conversation_authorization
+        .lock()
+        .expect("authorization")
+        .clone();
+    assert_eq!(authorization, "bearer token-2");
 }
 
 // oracle: reference Windows App 2.0.1750.0 DirectStream.dll and 2.0.1747.0 rdclientax.dll as recorded in crates/ironrdp-directstream/PROTOCOL.md §When the connection fails

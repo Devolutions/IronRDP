@@ -1,13 +1,17 @@
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::io;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ironrdp_client::avd::AvdIceServer;
-use ironrdp_client::avd_directstream::{DirectStreamOffer, DirectStreamPlan, ice_server_configs};
+use ironrdp_client::avd_directstream::{
+    DirectStreamOffer, DirectStreamPlan, Ic3TokenAcquirer, ic3_token_source, ice_server_configs,
+};
 use ironrdp_client::config::{Config, ConfigBuilder, Destination};
 use ironrdp_directstream::session::TokenPurpose;
-use ironrdp_directstream_tokio::{ConnectFailure, SessionAnswer, Signaling, StartSessionRequest};
+use ironrdp_directstream_tokio::{BoxFuture, ConnectFailure, SessionAnswer, Signaling, StartSessionRequest};
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use picky::x509::Cert;
 use picky::x509::date::UtcDate;
@@ -206,4 +210,35 @@ fn config(fallback: Option<bool>) -> Config {
 fn gateway_fallback_is_on_unless_the_builder_turns_it_off() {
     assert!(config(None).direct_stream_gateway_fallback());
     assert!(!config(Some(false)).direct_stream_gateway_fallback());
+}
+
+// oracle: intent a token request made while an acquisition runs waits for it instead of starting another
+// oracle: mutant every token request starts an acquisition
+#[tokio::test]
+async fn a_token_request_made_while_an_acquisition_runs_shares_it() {
+    let started = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let acquire: Ic3TokenAcquirer = {
+        let (started, gate) = (Arc::clone(&started), Arc::clone(&gate));
+        Arc::new(move || -> BoxFuture<'static, anyhow::Result<String>> {
+            let number = started.fetch_add(1, Ordering::SeqCst) + 1;
+            let gate = Arc::clone(&gate);
+            Box::pin(async move {
+                let _permit = gate.acquire().await?;
+                Ok(format!("token-{number}"))
+            })
+        })
+    };
+    let mut tokens = ic3_token_source(acquire);
+
+    // The signalling gives up on the first request while its acquisition runs.
+    let given_up = tokio::time::timeout(Duration::from_millis(50), tokens(TokenPurpose::InitialLogin)).await;
+    assert!(given_up.is_err());
+    let repeated = tokens(TokenPurpose::Refresh);
+    gate.add_permits(2);
+    assert_eq!(repeated.await.expect("token"), "token-1");
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+
+    // Once that acquisition ended, a request starts another.
+    assert_eq!(tokens(TokenPurpose::Refresh).await.expect("token"), "token-2");
 }

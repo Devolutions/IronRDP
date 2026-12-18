@@ -86,6 +86,7 @@ impl Ic3Config {
 /// dropped.
 /// A dropped Trouter connection is reconnected on the schedule of [`Reconnect`], with the login's token until the
 /// service refuses it, and a `trouter.reconnect` event replaces the connection with one to the URL it names.
+/// A token the service refuses, at login or later, is replaced by a new one, which the conversation request uses too.
 // UNTESTED: against the Microsoft calling service. Which authentication header the service expects from a
 // DirectStream client (an Entra ID bearer token or a Skype token from a token exchange) is not recovered; this driver
 // sends the Entra ID token as a bearer token.
@@ -96,7 +97,8 @@ pub struct Ic3Signaling {
     /// Shared with the Trouter connection, which asks for a new token when the service refuses its own.
     tokens: Arc<Mutex<TokenSource>>,
     client_mri: Option<String>,
-    token: Option<String>,
+    /// The current token, which the Trouter connection replaces when the service refuses it.
+    token: SharedToken,
     trouter: Option<TrouterSession>,
     /// The call the Trouter connection reports the end of.
     call_id: Arc<Mutex<Option<String>>>,
@@ -122,11 +124,14 @@ struct TrouterSession {
 
 type TrouterSocket = WebSocketStream<Box<dyn WebSocketStreamIo>>;
 
+/// The token the conversation request and every Trouter connection use, shared so that both use a new one.
+type SharedToken = Arc<Mutex<String>>;
+
 /// What a Trouter connection attempt needs.
 struct TrouterDialer {
     config: Ic3Config,
     connector: Arc<StreamConnector>,
-    token: String,
+    token: SharedToken,
 }
 
 /// How a Trouter connection or connection attempt ended.
@@ -167,7 +172,7 @@ impl Ic3Signaling {
             connector: Arc::new(connector),
             tokens: Arc::new(Mutex::new(tokens)),
             client_mri: None,
-            token: None,
+            token: SharedToken::default(),
             trouter: None,
             call_id: Arc::new(Mutex::new(None)),
             terminator,
@@ -175,16 +180,29 @@ impl Ic3Signaling {
         }
     }
 
+    /// Opens the Trouter connection with `token`, or with a new one once when the service refuses `token`.
     async fn open_trouter(&self, token: &str) -> io::Result<TrouterSession> {
+        *self.token.lock().unwrap_or_else(PoisonError::into_inner) = token.to_owned();
         let dialer = TrouterDialer {
             config: self.config.clone(),
             connector: Arc::clone(&self.connector),
-            token: token.to_owned(),
+            token: Arc::clone(&self.token),
         };
-        let (socket, info) = dialer
-            .connect(&self.config.trouter_url, 1, None)
-            .await
-            .map_err(|(_, error)| error)?;
+        let url = &self.config.trouter_url;
+        let (socket, info) = match dialer.connect(url, 1, None).await {
+            Ok(connection) => connection,
+            Err((TrouterEnd::Unauthorized, error)) => {
+                // As when it refuses a token later, the service is asked again at once with a new token.
+                debug!(%error, "Trouter refused the login token; asking for a new one");
+                let request = (self.tokens.lock().unwrap_or_else(PoisonError::into_inner))(TokenPurpose::Refresh);
+                let token = tokio::time::timeout(self.config.token_request_timeout, request)
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no new token for Trouter in time"))??;
+                *self.token.lock().unwrap_or_else(PoisonError::into_inner) = token;
+                dialer.connect(url, 2, None).await.map_err(|(_, error)| error)?
+            }
+            Err((_, error)) => return Err(error),
+        };
         let info = Arc::new(Mutex::new(info));
         let (requests_tx, requests_rx) = mpsc::channel(32);
         let link = TrouterLink {
@@ -239,7 +257,7 @@ impl TrouterDialer {
         let correlation_id = uuid::Uuid::new_v4().to_string();
         let request = ConnectRequest {
             url,
-            auth: TrouterAuth::Bearer(self.token.clone()),
+            auth: TrouterAuth::Bearer(self.token.lock().unwrap_or_else(PoisonError::into_inner).clone()),
             user_agent: &self.config.user_agent,
             trouter_client: &self.config.trouter_client,
             correlation_id: &correlation_id,
@@ -317,7 +335,10 @@ impl TrouterLink {
         let mut current_url = connect_url.clone();
         loop {
             let mut end = self.serve(&mut socket).await;
-            let _ = socket.send(Message::text(Frame::close().encode())).await;
+            // The close is best effort, and a connection that takes no more writes must not hold the next one back.
+            // UNTESTED: a connection that takes no more writes; the loopback service always reads.
+            let close = socket.send(Message::text(Frame::close().encode()));
+            let _ = tokio::time::timeout(self.dialer.config.trouter_attempt_timeout, close).await;
             // Whether the next attempt is the first of a new connection, as after a `trouter.reconnect` event.
             let mut fresh = false;
             socket = loop {
@@ -354,8 +375,10 @@ impl TrouterLink {
                 let now = SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
+                // The client a `trouter.reconnect` event starts has no previous connection to return to until one is
+                // described.
                 let (url, ccid) = if fresh {
-                    (connect_url.as_str(), None)
+                    (reconnect.fresh_url(&connect_url), None)
                 } else {
                     (
                         reconnect.url(&connect_url, &previous, now),
@@ -395,7 +418,7 @@ impl TrouterLink {
                     if requests > 0 {
                         debug!(requests, "Trouter has a new token again");
                     }
-                    self.dialer.token = token;
+                    *self.dialer.token.lock().unwrap_or_else(PoisonError::into_inner) = token;
                     return;
                 }
                 // The first failure is a warning, since Trouter cannot reconnect, nor report the end of the call, until a
@@ -515,7 +538,6 @@ impl Signaling for Ic3Signaling {
         let session = self.open_trouter(token).await?;
         self.trouter = Some(session);
         self.client_mri = client_mri.map(str::to_owned);
-        self.token = Some(token.to_owned());
         Ok(())
     }
 
@@ -531,7 +553,7 @@ impl Signaling for Ic3Signaling {
             .trouter
             .as_mut()
             .ok_or_else(|| io::Error::other("start_session before login"))?;
-        let token = self.token.as_deref().unwrap_or_default();
+        let token = self.token.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let from_id = self
             .client_mri
             .as_deref()

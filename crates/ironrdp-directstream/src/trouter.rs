@@ -520,10 +520,17 @@ impl Reconnect {
         } else {
             connect_url
         };
+        self.fresh_url(url)
+    }
+
+    /// The URL of the next attempt of a client that has no previous connection to return to, such as the new client a
+    /// [`RECONNECT_EVENT`] starts: `connect_url`, which loses its query from [`Self::QUERY_FAILURES`] failures in a row
+    /// on.
+    pub fn fresh_url<'a>(&self, connect_url: &'a str) -> &'a str {
         if Self::QUERY_FAILURES <= self.failures {
-            url.split('?').next().unwrap_or(url)
+            connect_url.split('?').next().unwrap_or(connect_url)
         } else {
-            url
+            connect_url
         }
     }
 }

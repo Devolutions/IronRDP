@@ -2895,12 +2895,18 @@ pub fn directstream_signaling_parse(data: &[u8]) {
                     let mut reconnect = Reconnect::default();
                     let full = reconnect.url(DEFAULT_CONNECT_URL, &info, 0);
                     assert!(full == info.reconnect_url || full == DEFAULT_CONNECT_URL);
+                    // A client with no previous connection, such as one a `trouter.reconnect` event started, applies the
+                    // same query rule to the URL it was given.
+                    let given = info.reconnect_url.as_str();
                     for failures in 0..=Reconnect::QUERY_FAILURES {
                         let url = reconnect.url(DEFAULT_CONNECT_URL, &info, 0);
+                        let fresh = reconnect.fresh_url(given);
                         if failures < Reconnect::QUERY_FAILURES {
                             assert_eq!(url, full);
+                            assert_eq!(fresh, given);
                         } else {
                             assert_eq!(Some(url), full.split('?').next());
+                            assert_eq!(Some(fresh), given.split('?').next());
                         }
                         let _ = reconnect.next_delay(core::time::Duration::ZERO, 0);
                     }
