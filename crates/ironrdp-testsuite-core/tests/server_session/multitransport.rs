@@ -4,13 +4,15 @@
 //! [MS-RDPEDYC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/
 
 use ironrdp_core::encode_vec;
-use ironrdp_dvc::DrdynvcServer;
 use ironrdp_dvc::pdu::SoftSyncTunnelType;
+use ironrdp_dvc::{DrdynvcServer, encode_dvc_messages};
 use ironrdp_pdu::Action;
 use ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu;
 use ironrdp_server_session::ServerActiveStageOutput;
-use ironrdp_svc::SvcMessage;
+use ironrdp_svc::{ChannelFlags, SvcMessage};
 use rstest::rstest;
+
+use crate::dvc::TestPayload;
 
 use super::{
     MESSAGE_CHANNEL_ID, builder, client_frame, graphics_channels, now, open_graphics,
@@ -155,5 +157,40 @@ fn a_listed_channel_that_is_not_open_does_not_keep_the_graphics_on_tcp() {
             Some(SoftSyncTunnelType::RELIABLE_UDP),
             None
         ]
+    );
+}
+
+// oracle: mutant returning one frame for each TCP message, or a frame ahead of the tunnel data.
+// The server hands the flow-control permit of an audio event to the one frame, so it has to come once and last.
+#[test]
+fn the_tcp_messages_of_one_call_come_back_in_one_frame_after_the_tunnel_data() {
+    let (mut stage, graphics_id, audio_id) = stage_with_graphics_and_audio_open();
+    // The graphics move onto the tunnel, and the audio channel, which the request does not list, stays on TCP.
+    stage
+        .encode_egfx_messages(Some(graphics_id), vec![SvcMessage::from(vec![0; 16])], now())
+        .expect("encode the graphics");
+    let data = |channel_id: u32| {
+        encode_dvc_messages(
+            channel_id,
+            vec![Box::new(TestPayload(vec![0; 8]))],
+            ChannelFlags::empty(),
+        )
+        .expect("encode the data")
+    };
+    let mut messages = data(audio_id);
+    messages.extend(data(graphics_id));
+    messages.extend(data(audio_id));
+
+    let outputs = stage.encode_dvc_messages(messages).expect("encode the messages");
+
+    assert!(
+        matches!(
+            outputs.as_slice(),
+            [
+                ServerActiveStageOutput::TunnelData { .. },
+                ServerActiveStageOutput::ResponseFrame(_)
+            ]
+        ),
+        "{outputs:?}"
     );
 }

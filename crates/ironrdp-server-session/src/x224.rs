@@ -21,7 +21,7 @@ use ironrdp_pdu::x224::X224;
 use ironrdp_svc::{
     StaticChannelId, StaticChannelSet, SvcMessage, SvcProcessor, SvcProcessorMessages, server_encode_svc_messages,
 };
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::ainput::AInputHandler;
 use crate::autodetect::{self, AutoDetectManager, AutoDetectOutcome, RTT_PROBE_MAX_AGE_MS};
@@ -501,12 +501,8 @@ impl Processor {
         self.encode_egfx_messages_with_udp_channels(egfx_channel_id, &[], messages, now)
     }
 
-    /// Like [`Self::encode_egfx_messages`], and the one Soft-Sync request also moves `udp_channels` onto the tunnel.
-    /// Only those that are open when the request is made move.
-    ///
-    /// The request is made once per connection, and the channels it does not list stay on TCP.
-    /// An embedder therefore names every dynamic channel it wants on UDP here, the audio playback channel for one.
-    /// It routes their data with [`Self::encode_dvc_messages`].
+    /// Like [`Self::encode_egfx_messages`], and the one Soft-Sync request also moves `udp_channels`.
+    /// The method of the same name on [`crate::ServerActiveStage`] documents that request and what a caller has to do.
     pub(crate) fn encode_egfx_messages_with_udp_channels(
         &mut self,
         egfx_channel_id: Option<u32>,
@@ -560,6 +556,17 @@ impl Processor {
                         ?channel_ids,
                         "Soft-Sync request issued, asking to move EGFX and the other listed channels to reliable UDP"
                     );
+                    let left_out: Vec<u32> = udp_channels
+                        .iter()
+                        .copied()
+                        .filter(|id| !channel_ids.contains(id))
+                        .collect();
+                    if !left_out.is_empty() {
+                        info!(
+                            ?left_out,
+                            "Channels that were not open when the Soft-Sync request was made stay on TCP for this connection"
+                        );
+                    }
                 }
                 Err(error) => trace!(%error, "No Soft-Sync request sent"),
             }
@@ -712,6 +719,8 @@ impl Processor {
 
     /// Encodes DRDYNVC messages a dynamic channel produced on its own, an audio wave for one.
     /// Each Data PDU of a channel moved onto the UDP tunnel is routed there, and the rest go over TCP.
+    ///
+    /// INVARIANT: The TCP messages of one call come back in one `ResponseFrame`, after the `TunnelData` outputs.
     pub(crate) fn encode_dvc_messages(
         &mut self,
         messages: Vec<SvcMessage>,

@@ -5657,7 +5657,6 @@ async fn egfx_moves_onto_the_udp_tunnel_with_soft_sync() {
 /// The client's confirmation of the wave has to come back over the tunnel for the server to see it.
 /// The wave carries a flow-control permit, which the server releases once it has written the wave to the tunnel.
 // oracle: spec MS-RDPEDYC §3.3.5.3.1
-// oracle: mutant holding the flow-control permit after the tunnel write, so it never comes back.
 #[tokio::test]
 async fn audio_moves_onto_the_udp_tunnel_with_egfx() {
     let _ = tracing_subscriber::fmt()
@@ -5839,14 +5838,13 @@ async fn audio_moves_onto_the_udp_tunnel_with_egfx() {
                     is_current: Box::new(|| true),
                 })
                 .unwrap();
+                // oracle: spec MS-RDPEA §3.3.5.2.1.6 (a Wave Confirm tells the server the client consumed the sample)
+                // The wait ends once the server has seen both confirms, and it panics if one never comes.
                 tokio::time::timeout(Duration::from_secs(10), async {
                     loop {
                         {
                             let probe = probe.lock().unwrap();
-                            if probe.dvc_waves.len() == 2
-                                && probe.confirmed_blocks.len() == 2
-                                && permits.available_permits() == 1
-                            {
+                            if probe.dvc_waves.len() == 2 && probe.confirmed_blocks.len() == 2 {
                                 break;
                             }
                         }
@@ -5877,16 +5875,19 @@ async fn audio_moves_onto_the_udp_tunnel_with_egfx() {
                 .await
                 .unwrap_or_else(|_| {
                     panic!(
-                        "the second wave arrived over the tunnel, the server saw it confirmed and got its permit back: \
-                         {:?}, permits {}",
-                        probe.lock().unwrap(),
-                        permits.available_permits()
+                        "the second wave arrived over the tunnel and the server saw it confirmed: {:?}",
+                        probe.lock().unwrap()
                     )
                 });
                 assert_eq!(
                     probe.lock().unwrap().dvc_waves,
                     [AUDIO_SAMPLE.to_vec(), AUDIO_SAMPLE.to_vec()]
                 );
+                // oracle: mutant holding the flow-control permit after the tunnel write, so it never comes back.
+                // The server handles the audio event and the confirm of its wave one after the other in one loop.
+                // The probe's confirmed_blocks is written by the server's handler.
+                // Seeing both confirms therefore means the permit, dropped right after the write, is already back.
+                assert_eq!(permits.available_permits(), 1);
 
                 // The first Quit disconnects this client, the second stops the idle server.
                 ev.send(ServerEvent::Quit("bye".into())).unwrap();

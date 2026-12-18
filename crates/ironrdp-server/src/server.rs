@@ -5042,24 +5042,32 @@ impl RdpServer {
         Ok(None)
     }
 
-    /// Queues the TCP frames among `outputs` and returns the tunnel writes.
+    /// Queues the TCP frame among `outputs` and returns the tunnel writes.
     ///
-    /// The flow-control `permit` is released when the last TCP frame is written.
+    /// The flow-control `permit` is released when the TCP frame is written.
     /// When nothing goes over TCP, it is released once the caller has sent the tunnel writes.
     fn queue_dvc_outputs(
         writer: &mut QueuedWriter<'_>,
         outputs: Vec<ServerActiveStageOutput>,
         mut permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> ServerResult<Option<TunnelWrite>> {
-        let last_frame = outputs
-            .iter()
-            .rposition(|output| matches!(output, ServerActiveStageOutput::ResponseFrame(_)));
+        // The session encodes the TCP messages of one call into one frame, after the tunnel data.
+        debug_assert!(
+            outputs
+                .iter()
+                .filter(|output| matches!(output, ServerActiveStageOutput::ResponseFrame(_)))
+                .count()
+                <= 1,
+            "the session returns the TCP messages of one call in one frame"
+        );
         let mut tunnel = Vec::new();
-        for (index, output) in outputs.into_iter().enumerate() {
+        for output in outputs {
             match output {
                 ServerActiveStageOutput::ResponseFrame(data) => {
-                    let completion = if Some(index) == last_frame { permit.take() } else { None };
-                    let queued = match completion {
+                    // UNTESTED: The permit goes with the one TCP frame and returns once that frame is written.
+                    // No test sends a permit with an audio event over TCP here, because the audio test is all tunnel.
+                    // When changing this, check that the permit comes back after the write.
+                    let queued = match permit.take() {
                         Some(permit) => writer.queue_with_completion(data, WriteCompletion::Rdpsnd(permit)),
                         None => writer.queue_pdu(data, None),
                     };
@@ -5082,12 +5090,27 @@ impl RdpServer {
         writer: &mut impl FramedWrite,
         tunnel: TunnelWrite,
     ) -> ServerResult<()> {
-        // Only tunnel data reaches here, and none of it ends the connection.
+        // INVARIANT: Only tunnel data reaches here, so none of it ends the connection.
         let ends_connection = self
             .execute_connection_outputs(conn, writer, None, tunnel.outputs)
             .await?;
         debug_assert!(!ends_connection);
         drop(tunnel.permit);
+        Ok(())
+    }
+
+    /// Dispatches an audio event, then sends what it wrote over the UDP tunnel.
+    async fn handle_rdpsnd_event(
+        &mut self,
+        conn: &mut ConnectionDriver,
+        writer: &mut QueuedWriter<'_>,
+        drop_stale_wave: bool,
+        message: RdpsndServerMessage,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> ServerResult<()> {
+        if let Some(tunnel) = Self::dispatch_rdpsnd_event(&mut conn.stage, writer, drop_stale_wave, message, permit)? {
+            self.send_tunnel_write(conn, writer, tunnel).await?;
+        }
         Ok(())
     }
 
@@ -5241,6 +5264,9 @@ impl RdpServer {
                     _ => false,
                 })
                 .count()
+        };
+        let is_stale_wave = |message: &RdpsndServerMessage, pending: &[ServerEvent]| {
+            matches!(message, RdpsndServerMessage::Wave(..)) && WAVE_KEEP <= remaining_current_waves(pending)
         };
         // Latched before dispatching, since an event that fails drops the rest of the batch.
         if events.iter().any(|event| matches!(event, ServerEvent::Shutdown(_))) {
@@ -5450,13 +5476,9 @@ impl RdpServer {
                     }
                 }
                 ServerEvent::Rdpsnd(message) => {
-                    let drop_stale_wave = matches!(&message, RdpsndServerMessage::Wave(..))
-                        && WAVE_KEEP <= remaining_current_waves(pending.as_slice());
-                    if let Some(tunnel) =
-                        Self::dispatch_rdpsnd_event(&mut conn.stage, writer, drop_stale_wave, message, None)?
-                    {
-                        self.send_tunnel_write(conn, writer, tunnel).await?;
-                    }
+                    let drop_stale_wave = is_stale_wave(&message, pending.as_slice());
+                    self.handle_rdpsnd_event(conn, writer, drop_stale_wave, message, None)
+                        .await?;
                 }
                 ServerEvent::RdpsndWithValidity {
                     message,
@@ -5467,13 +5489,9 @@ impl RdpServer {
                         trace!("Discarding stale RDPSND event");
                         continue;
                     }
-                    let drop_stale_wave = matches!(&message, RdpsndServerMessage::Wave(..))
-                        && WAVE_KEEP <= remaining_current_waves(pending.as_slice());
-                    if let Some(tunnel) =
-                        Self::dispatch_rdpsnd_event(&mut conn.stage, writer, drop_stale_wave, message, permit)?
-                    {
-                        self.send_tunnel_write(conn, writer, tunnel).await?;
-                    }
+                    let drop_stale_wave = is_stale_wave(&message, pending.as_slice());
+                    self.handle_rdpsnd_event(conn, writer, drop_stale_wave, message, permit)
+                        .await?;
                 }
                 ServerEvent::Rdpdr(message) => {
                     Self::dispatch_rdpdr_event(&mut conn.stage, writer, message, Box::new(|_| {}))?;
