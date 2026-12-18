@@ -49,9 +49,54 @@ pub fn fmt(sh: &Shell) -> anyhow::Result<()> {
         anyhow::bail!("Bad formatting, please run 'cargo +stable fmt --all'");
     }
 
+    for (path, opening) in SORTED_FEATURE_ARRAYS {
+        let manifest = sh.read_file(path)?;
+        check_sorted_array(&manifest, opening).with_context(|| format!("{path}: `{opening}`"))?;
+    }
+
     println!("All good!");
 
     Ok(())
+}
+
+/// Feature arrays that many pull requests extend.
+///
+/// Each keeps one entry per line in sorted order, so that two pull requests adding different features change
+/// different lines instead of both appending after the same last entry.
+const SORTED_FEATURE_ARRAYS: &[(&str, &str)] = &[
+    ("crates/ironrdp-client/Cargo.toml", "all = ["),
+    (
+        "crates/ironrdp-testsuite-extra/Cargo.toml",
+        r#"ironrdp-client = { path = "../ironrdp-client", features = ["#,
+    ),
+];
+
+/// Checks that the array opened by the line `opening` has one quoted entry per line, in sorted order.
+fn check_sorted_array(manifest: &str, opening: &str) -> anyhow::Result<()> {
+    let mut lines = manifest.lines().skip_while(|line| *line != opening);
+    lines.next().context("array not found on a line of its own")?;
+
+    let mut previous: Option<&str> = None;
+
+    for line in lines.map(str::trim) {
+        if line.starts_with(']') {
+            return Ok(());
+        }
+
+        let entry = line
+            .strip_prefix('"')
+            .and_then(|line| line.strip_suffix("\","))
+            .filter(|entry| !entry.contains('"'))
+            .with_context(|| format!("expected one quoted entry and a comma on the line, found `{line}`"))?;
+
+        if let Some(previous) = previous.filter(|previous| entry <= *previous) {
+            anyhow::bail!("`{entry}` must be placed before `{previous}` to keep the entries sorted");
+        }
+
+        previous = Some(entry);
+    }
+
+    anyhow::bail!("array is not closed")
 }
 
 pub fn lints(sh: &Shell) -> anyhow::Result<()> {
@@ -544,4 +589,25 @@ pub fn lock_files(sh: &Shell) -> anyhow::Result<()> {
     println!("All good!");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // oracle: mutant an entry appended after the last one instead of at its sorted place is accepted
+    #[test]
+    fn rejects_an_entry_out_of_order() {
+        let manifest = "all = [\n    \"clipboard\",\n    \"sound\",\n    \"rdpdr\",\n]\n";
+
+        assert!(check_sorted_array(manifest, "all = [").is_err());
+    }
+
+    // oracle: mutant two entries sharing a line, which two pull requests both rewrite, are accepted
+    #[test]
+    fn rejects_two_entries_on_one_line() {
+        let manifest = "all = [\n    \"clipboard\", \"rdpdr\",\n    \"sound\",\n]\n";
+
+        assert!(check_sorted_array(manifest, "all = [").is_err());
+    }
 }
