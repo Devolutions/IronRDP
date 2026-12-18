@@ -2429,7 +2429,10 @@ impl core::fmt::Display for ConnectStep {
 /// Each connection sequence takes the timer its caller started and bounds its own steps with it, so a connection that
 /// times out fails like any other, and a fallback to another transport starts a timer of its own.
 // UNTESTED: that a fallback after a timeout from a direct attempt to the gateway gets a timer of its own; the suite has
-// no gateway server. When adding a transport, start its timer once it connects and pass it on.
+// no gateway server.
+// UNTESTED: that a vmconnect handshake over a DirectStream data channel runs under the timer that bounded the graphics
+// setup; the suite connects no client over DirectStream.
+// When adding a transport, start its timer once it connects and pass it on.
 pub(crate) struct ConnectionTimer {
     timeout: Duration,
     /// `None` when the timeout is too large to add to the clock, so it never elapses.

@@ -102,6 +102,15 @@ fn hold_clock() -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
 /// Checks that a connection to a server that stops answering at `stall` fails exactly at the connection timeout after
 /// its transport connected, naming `step`.
 async fn assert_fails_at_timeout(stall: Stall, step: &str) {
+    assert_fails_at_timeout_with(stall, step, core::convert::identity).await;
+}
+
+/// Checks [`assert_fails_at_timeout`] for a client whose configuration `configure` completes.
+async fn assert_fails_at_timeout_with(
+    stall: Stall,
+    step: &str,
+    configure: impl FnOnce(ConfigBuilder) -> ConfigBuilder,
+) {
     // Not the default, so that the configured timeout is what elapses.
     let timeout = Duration::from_secs(37);
     // The connection reaches the stall at the instant it started.
@@ -165,16 +174,14 @@ async fn assert_fails_at_timeout(stall: Stall, step: &str) {
         core::future::pending::<()>().await;
     });
 
-    let builder = complete_builder()
-        .with_destination(Destination::from_parts("127.0.0.1", port))
-        .with_certificate_validation(ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate)
-        .with_connection_timeout(timeout);
-    let builder = if matches!(stall, Stall::VmconnectTls) {
-        builder.with_vmconnect(VM_ID)
-    } else {
-        builder
-    };
-    let config = builder.build().expect("valid configuration");
+    let config = configure(
+        complete_builder()
+            .with_destination(Destination::from_parts("127.0.0.1", port))
+            .with_certificate_validation(ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate)
+            .with_connection_timeout(timeout),
+    )
+    .build()
+    .expect("valid configuration");
     let (output_sender, mut output) = output_channel(16);
     let client = RdpClient::new(config, output_sender);
 
@@ -266,7 +273,10 @@ async fn server_silent_during_credssp_fails_at_the_timeout() {
 // oracle: mutant vmconnect handshake under a timer of twice the timeout; vmconnect TLS step marker removed
 #[tokio::test(start_paused = true)]
 async fn vmconnect_server_silent_during_the_tls_handshake_fails_at_the_timeout() {
-    assert_fails_at_timeout(Stall::VmconnectTls, "the TLS upgrade").await;
+    assert_fails_at_timeout_with(Stall::VmconnectTls, "the TLS upgrade", |builder| {
+        builder.with_vmconnect(VM_ID)
+    })
+    .await;
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-client/PROTOCOL.md §Overall connection timeout, Span (the timer starts once the transport connected, so the time to set it up is not counted)

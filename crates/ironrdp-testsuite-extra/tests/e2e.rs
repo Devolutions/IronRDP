@@ -11422,13 +11422,7 @@ async fn rdstls_redirection_rejects_an_unreported_tls_certificate_before_authent
 ///
 /// The client's own validation callback accepts the redirecting server's endpoint only, so the target is accepted only
 /// through the certificate the Server Redirection PDU reports, when `report_certificate` is set.
-/// The client's connection timeout is `connection_timeout` when given, and the server redirects the session
-/// `before_redirect` after the client connected.
-async fn follows_redirection_under_strict_validation(
-    report_certificate: bool,
-    connection_timeout: Option<Duration>,
-    before_redirect: Duration,
-) -> bool {
+async fn follows_redirection_under_strict_validation(report_certificate: bool) -> bool {
     use ironrdp::pdu::rdp::server_redirection::{ServerRedirectionPdu, TargetCertificateContainer};
     use ironrdp_client::config::{ConfigBuilder, Destination};
     use ironrdp_client::rdp::{RdpClient, RdpOutputEvent};
@@ -11462,7 +11456,7 @@ async fn follows_redirection_under_strict_validation(
         let server_addr = local_addr_of(&ev).await;
 
         let redirecting_endpoint = format!("127.0.0.1:{}", server_addr.port());
-        let builder = ConfigBuilder::new()
+        let config = ConfigBuilder::new()
             .with_destination(Destination::from_parts("127.0.0.1", server_addr.port()))
             .with_username(HYBRID_USER)
             .with_password(HYBRID_PASSWORD)
@@ -11472,14 +11466,11 @@ async fn follows_redirection_under_strict_validation(
             .with_client_name("client")
             .with_clipboard(ironrdp_client::config::ClipboardType::Disable)
             .with_certificate_validation(ironrdp_tls::CertificateValidation::Strict)
-            .with_certificate_validation_callback(Arc::new(
-                move |_certificate: &[u8], endpoint: &str, _error: &str| endpoint == redirecting_endpoint,
-            ));
-        let builder = match connection_timeout {
-            Some(timeout) => builder.with_connection_timeout(timeout),
-            None => builder,
-        };
-        let config = builder.build().expect("client configuration");
+            .with_certificate_validation_callback(Arc::new(move |_certificate: &[u8], endpoint: &str, _error: &str| {
+                endpoint == redirecting_endpoint
+            }))
+            .build()
+            .expect("client configuration");
         let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
         let client = RdpClient::new(config, output_tx);
         let input = client.input_sender();
@@ -11495,7 +11486,6 @@ async fn follows_redirection_under_strict_validation(
                         if connections == 2 {
                             return true;
                         }
-                        tokio::time::sleep(before_redirect).await;
                         redirection_handle
                             .redirect(ServerRedirectionPdu {
                                 session_id: 1,
@@ -11534,7 +11524,7 @@ async fn follows_redirection_under_strict_validation(
 // TargetCertificate "encapsulates the X.509 certificate of the target server".
 #[tokio::test]
 async fn strict_validation_accepts_the_target_certificate_the_redirecting_server_reports() {
-    assert!(follows_redirection_under_strict_validation(true, None, Duration::ZERO).await);
+    assert!(follows_redirection_under_strict_validation(true).await);
 }
 
 // oracle: spec MS-RDPBCGR §2.2.13.1
@@ -11542,17 +11532,108 @@ async fn strict_validation_accepts_the_target_certificate_the_redirecting_server
 // validation nor the client's callback trusts it.
 #[tokio::test]
 async fn strict_validation_rejects_an_unreported_target_certificate() {
-    assert!(!follows_redirection_under_strict_validation(false, None, Duration::ZERO).await);
+    assert!(!follows_redirection_under_strict_validation(false).await);
 }
 
-// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-client/PROTOCOL.md §Overall connection timeout (each connection, including a redirection target, gets a timer of its own)
-// The target connects within the renewed deadline at once, so the test does not pin that deadline's length.
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-client/PROTOCOL.md §Overall connection timeout (each connection, including a redirection target, gets the full duration again)
 // oracle: mutant redirection target bounded by the deadline of the client's first connection
 #[tokio::test]
-async fn a_redirection_target_is_not_held_to_the_first_connections_deadline() {
+async fn a_silent_redirection_target_fails_at_the_full_connection_timeout() {
+    use ironrdp::pdu::rdp::server_redirection::ServerRedirectionPdu;
+    use ironrdp_client::config::{ConfigBuilder, Destination};
+    use ironrdp_client::rdp::{ConnectionTimeout, RdpClient, RdpOutputEvent};
+
     let timeout = Duration::from_secs(2);
-    // The session outlives the first connection's deadline before the server redirects it.
-    assert!(follows_redirection_under_strict_validation(true, Some(timeout), timeout + Duration::from_secs(1)).await);
+    let (mut server, _display_tx) = hybrid_server();
+    let redirection_handle = server.server_redirection_handle();
+    let ev = server.event_sender().clone();
+
+    let local = tokio::task::LocalSet::new();
+    Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move {
+            let _ = server.run().await;
+        });
+        let server_addr = local_addr_of(&ev).await;
+        // Redirection keeps the client's port, so a relay forwards the first connection to the server and holds the
+        // redirected one without answering.
+        let relay = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind the relay");
+        let relay_port = relay.local_addr().expect("relay address").port();
+        let relay_task = tokio::spawn(async move {
+            let (mut client, _) = relay.accept().await.expect("accept the first connection");
+            tokio::spawn(async move {
+                let mut server = TcpStream::connect(server_addr).await.expect("connect to the server");
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+            let (_silent, _) = relay.accept().await.expect("accept the redirected connection");
+            core::future::pending::<()>().await;
+        });
+
+        let config = ConfigBuilder::new()
+            .with_destination(Destination::from_parts("127.0.0.1", relay_port))
+            .with_username(HYBRID_USER)
+            .with_password(HYBRID_PASSWORD)
+            .with_client_build(1)
+            .with_client_dir("C:\\")
+            .with_platform(MajorPlatformType::WINDOWS)
+            .with_client_name("client")
+            .with_clipboard(ironrdp_client::config::ClipboardType::Disable)
+            .with_certificate_validation(ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate)
+            .with_connection_timeout(timeout)
+            .build()
+            .expect("client configuration");
+        let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
+        let client = RdpClient::new(config, output_tx);
+        let client_task = tokio::task::spawn_local(client.run());
+
+        let (redirected_at, error) = tokio::time::timeout(Duration::from_secs(20), async {
+            let mut redirected_at = None;
+            loop {
+                match output_rx.recv().await.expect("the client is running") {
+                    RdpOutputEvent::Connected => {
+                        assert!(redirected_at.is_none(), "the client connected to the silent target");
+                        // The session outlives the first connection's deadline before the server redirects it.
+                        tokio::time::sleep(timeout + Duration::from_secs(1)).await;
+                        redirection_handle
+                            .redirect(ServerRedirectionPdu {
+                                session_id: 1,
+                                target_net_address: Some("127.0.0.1".to_owned()),
+                                ..ServerRedirectionPdu::default()
+                            })
+                            .expect("the server is running");
+                    }
+                    RdpOutputEvent::ServerRedirected { .. } => redirected_at = Some(Instant::now()),
+                    RdpOutputEvent::ConnectionFailure(error) => {
+                        return (redirected_at.expect("the client follows the redirection"), error);
+                    }
+                    RdpOutputEvent::Terminated(result) => unreachable!("the session ended: {result:?}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the redirected connection times out");
+        let elapsed = redirected_at.elapsed();
+
+        // The client reports the redirection just before it connects to the target, which starts the target's timer.
+        let early = Duration::from_millis(500);
+        assert!(
+            timeout.saturating_sub(early) <= elapsed && elapsed < timeout + Duration::from_secs(5),
+            "the target failed {elapsed:?} after the redirection: {error}"
+        );
+        let timed_out = error
+            .source()
+            .and_then(|source| source.downcast_ref::<ConnectionTimeout>())
+            .unwrap_or_else(|| panic!("the error's source names the timeout: {error}"));
+        assert_eq!(timed_out.timeout(), timeout);
+        assert_eq!(timed_out.disconnect_reason(), 264);
+
+        let _ = tokio::time::timeout(Duration::from_secs(5), client_task).await;
+        relay_task.abort();
+        server_task.abort();
+    }))
+    .await;
 }
 
 /// Level and message of the "Connection ended" events that `ironrdp_server::server`
