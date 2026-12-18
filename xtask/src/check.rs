@@ -90,8 +90,11 @@ fn check_sorted_array(manifest: &str, key: &str) -> anyhow::Result<()> {
             .filter(|entry| !entry.contains('"'))
             .with_context(|| format!("expected one quoted entry and a comma on the line, found `{line}`"))?;
 
-        if let Some(previous) = previous.filter(|previous| entry <= *previous) {
-            anyhow::bail!("`{entry}` must be placed before `{previous}` to keep the entries sorted");
+        if let Some(previous) = previous {
+            anyhow::ensure!(
+                previous < entry,
+                "entries must be sorted and unique, but `{entry}` follows `{previous}`"
+            );
         }
 
         previous = Some(entry);
@@ -625,6 +628,30 @@ mod tests {
     #[test]
     fn rejects_two_entries_on_one_line() {
         let manifest = "all = [\n    \"clipboard\", \"rdpdr\",\n    \"sound\",\n]\n";
+
+        assert!(check_sorted_array(manifest, "all = ").is_err());
+    }
+
+    // oracle: mutant the same feature added twice, as two pull requests adding it would, is accepted
+    #[test]
+    fn rejects_a_duplicate_entry() {
+        let manifest = "all = [\n    \"clipboard\",\n    \"sound\",\n    \"sound\",\n]\n";
+
+        assert!(check_sorted_array(manifest, "all = ").is_err());
+    }
+
+    // oracle: mutant an array whose closing `]` is missing is accepted
+    #[test]
+    fn rejects_an_unclosed_array() {
+        let manifest = "all = [\n    \"clipboard\",\n    \"sound\",\n";
+
+        assert!(check_sorted_array(manifest, "all = ").is_err());
+    }
+
+    // oracle: mutant a renamed or removed key, which leaves nothing checked, is accepted
+    #[test]
+    fn rejects_a_missing_key() {
+        let manifest = "everything = [\n    \"clipboard\",\n]\n";
 
         assert!(check_sorted_array(manifest, "all = ").is_err());
     }
