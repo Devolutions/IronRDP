@@ -3466,6 +3466,7 @@ dependencies = [
  "bytemuck",
  "byteorder",
  "expect-test",
+ "ironrdp-bulk",
  "ironrdp-core 0.3.1",
  "ironrdp-pdu",
  "num-derive 0.5.1",

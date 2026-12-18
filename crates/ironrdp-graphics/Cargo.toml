@@ -26,6 +26,7 @@ __bench = []
 bit_field = "0.10"
 bitflags = "2.11"
 bitvec = "1.0"
+ironrdp-bulk = { path = "../ironrdp-bulk", version = "0.2", default-features = false, features = ["alloc"] }
 ironrdp-core = { path = "../ironrdp-core", version = "0.3" } # public
 ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11.1", features = ["std"] } # public
 byteorder = "1.5" # TODO: remove

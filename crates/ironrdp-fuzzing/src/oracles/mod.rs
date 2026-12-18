@@ -51,11 +51,9 @@ pub fn bulk_decompress_xcrush(data: &[u8]) {
     let _ = bulk.decompress(data, flags::PACKET_COMPRESSED | 0x03);
 }
 
-/// RDP 8.0 decompressor used by the dynamic virtual channels, checked against the
-/// graphics pipeline's ZGFX decoder on the same input. `ironrdp-bulk` also accepts
-/// RDP 8.0 Lite segments, so it may decode inputs the graphics decoder rejects. The other
-/// way around, it only rejects match-length prefixes that MS-RDPEGFX reserves. The RDP 8.0
-/// Lite profile, used by DVCs, must decode whatever it accepts exactly like the RDP 8.0 one.
+/// Checks the graphics and bulk framing paths around the shared RDP 8 payload decoder.
+/// Bulk also accepts Lite segments, so graphics may reject a message that bulk accepts.
+/// The Lite profile must agree with full RDP 8 on every message it accepts.
 ///
 /// # Panics
 ///
@@ -64,7 +62,7 @@ pub fn bulk_decompress_xcrush(data: &[u8]) {
 /// input that the RDP 8.0 profile rejects or decodes to different bytes.
 #[expect(clippy::panic, reason = "panic is the libFuzzer bug-reporting mechanism")]
 pub fn bulk_decompress_rdp8(data: &[u8]) {
-    use ironrdp_bulk::rdp8::{Rdp8Decompressor, Rdp8Error};
+    use ironrdp_bulk::rdp8::Rdp8Decompressor;
     use ironrdp_graphics::zgfx::Decompressor;
 
     let mut reference = Vec::new();
@@ -88,8 +86,6 @@ pub fn bulk_decompress_rdp8(data: &[u8]) {
         match result {
             Ok(_) if output == reference => {}
             Ok(_) => panic!("RDP 8.0 decompressors disagree on the output"),
-            // The graphics decoder also accepts match-length prefixes that MS-RDPEGFX reserves.
-            Err(Rdp8Error::MatchLengthTooLarge) => {}
             Err(e) => panic!("ironrdp-bulk rejected input the graphics decoder accepts: {e}"),
         }
     }
