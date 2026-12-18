@@ -5250,15 +5250,16 @@ impl RdpServer {
         while let Some(event) = pending.next() {
             // Validity-guarded stateful events and audio waves wait for earlier queued writes to finish so a stale
             // event does not mutate channel state or consume a `WAVE_KEEP` slot during a stalled write.
-            if 0 < writer.queued_bytes()
-                && matches!(
-                    &event,
-                    ServerEvent::ClipboardWithValidity { .. }
-                        | ServerEvent::Rdpsnd(..)
-                        | ServerEvent::RdpsndWithValidity { .. }
-                        | ServerEvent::RdpeaiWithValidity { .. }
-                )
-            {
+            let defer_stateful = match &event {
+                ServerEvent::ClipboardWithValidity { .. }
+                | ServerEvent::Rdpsnd(..)
+                | ServerEvent::RdpsndWithValidity { .. }
+                | ServerEvent::RdpeaiWithValidity { .. } => true,
+                #[cfg(feature = "egfx")]
+                ServerEvent::Egfx(EgfxServerMessage::FlushWithCompletion { .. }) => true,
+                _ => false,
+            };
+            if 0 < writer.queued_bytes() && defer_stateful {
                 *events = core::iter::once(event).chain(pending).collect();
                 return Ok(ControlFlow::Continue(()));
             }
@@ -5773,6 +5774,74 @@ impl RdpServer {
                         if self.execute_connection_outputs(conn, writer, None, outputs).await? {
                             *events = pending.collect();
                             return Ok(ControlFlow::Break(LoopExit::Disconnect));
+                        }
+                    }
+                    EgfxServerMessage::FlushWithCompletion {
+                        completion,
+                        permit,
+                        is_current,
+                    } => {
+                        if completion.is_closed() || !is_current() {
+                            trace!("Discarding canceled or stale EGFX flush");
+                            continue;
+                        }
+                        if conn.stage.get_channel_id_by_type::<dvc::DrdynvcServer>().is_none() {
+                            warn!("No DRDYNVC channel, rejecting EGFX flush");
+                            continue;
+                        }
+                        let Some(drdynvc) = conn.stage.get_svc_processor_mut::<dvc::DrdynvcServer>() else {
+                            warn!("No DRDYNVC processor, rejecting EGFX flush");
+                            continue;
+                        };
+                        let Some((channel_id, output)) = crate::gfx::drain_egfx_output(drdynvc)? else {
+                            warn!("EGFX channel is not open, rejecting flush");
+                            continue;
+                        };
+                        let on_main_transport = drdynvc.tunnel_for_outgoing_channel(channel_id).is_none();
+                        if output.is_empty() {
+                            drop(permit);
+                            if completion.send(()).is_err() {
+                                trace!(channel_id, "EGFX flush producer stopped waiting for dispatch");
+                            }
+                            continue;
+                        }
+                        conn.pipeline_drew |= graphics_pipeline_output(&conn.display)?.is_some();
+                        let messages = dvc::encode_dvc_messages(channel_id, output, ChannelFlags::SHOW_PROTOCOL)
+                            .map_err(ServerError::encode)?;
+                        if on_main_transport {
+                            let data = encode_drdynvc(&conn.stage, messages)?;
+                            writer
+                                .queue_with_completion(
+                                    data,
+                                    WriteCompletion::Egfx {
+                                        channel_id,
+                                        completion,
+                                        _permit: permit,
+                                    },
+                                )
+                                .map_err(|error| ServerError::io("write EGFX data", error))?;
+                        } else {
+                            let audio_channel_id = conn
+                                .stage
+                                .get_svc_processor::<dvc::DrdynvcServer>()
+                                .and_then(|drdynvc| drdynvc.get_channel_id_by_type::<RdpsndDvcServer>());
+                            let outputs = conn
+                                .stage
+                                .encode_egfx_messages_with_udp_channels(
+                                    Some(channel_id),
+                                    audio_channel_id.as_slice(),
+                                    messages,
+                                    conn.clock.now(),
+                                )
+                                .map_err_kind("encode graphics pipeline messages", ServerErrorKind::Session)?;
+                            if self.execute_connection_outputs(conn, writer, None, outputs).await? {
+                                *events = pending.collect();
+                                return Ok(ControlFlow::Break(LoopExit::Disconnect));
+                            }
+                            drop(permit);
+                            if completion.send(()).is_err() {
+                                trace!(channel_id, "EGFX flush producer stopped waiting for dispatch");
+                            }
                         }
                     }
                 },
@@ -7307,6 +7376,16 @@ enum WriteCompletion {
     Clipboard(oneshot::Sender<()>),
     /// A [`ServerEvent::RdpsndWithValidity`] write; retains its permit until written or dropped.
     Rdpsnd(tokio::sync::OwnedSemaphorePermit),
+    /// An [`EgfxServerMessage::FlushWithCompletion`] write.
+    /// Once drained through ZGFX compression, dropping it before writing would
+    /// desynchronize the peer's ZGFX history, so it is never canceled once queued.
+    #[cfg(feature = "egfx")]
+    Egfx {
+        channel_id: u32,
+        completion: oneshot::Sender<()>,
+        /// INVARIANT: Retained until the transport write completes or the connection ends.
+        _permit: tokio::sync::OwnedSemaphorePermit,
+    },
     /// A [`ServerEvent::WindowingOrders`] batch. Dropping it reports
     /// [`WindowingOrdersStatus::NotStarted`] before the write starts, and an
     /// error after.
@@ -7324,6 +7403,8 @@ impl WriteCompletion {
                 completion, is_current, ..
             } => completion.is_closed() || !is_current(),
             Self::Clipboard(_) | Self::Rdpsnd(_) => false,
+            #[cfg(feature = "egfx")]
+            Self::Egfx { .. } => false,
             Self::WindowingOrders(request) => request.completion.as_ref().is_none_or(oneshot::Sender::is_closed),
         }
     }
@@ -7356,6 +7437,17 @@ impl WriteCompletion {
                 }
             }
             Self::Rdpsnd(_permit) => {}
+            #[cfg(feature = "egfx")]
+            Self::Egfx {
+                channel_id,
+                completion,
+                _permit,
+            } => {
+                drop(_permit);
+                if completion.send(()).is_err() {
+                    trace!(channel_id, "EGFX flush producer stopped waiting for dispatch");
+                }
+            }
             Self::WindowingOrders(mut request) => request.complete(Ok(WindowingOrdersStatus::Written)),
         }
     }
@@ -8975,6 +9067,136 @@ mod tests {
         .await;
 
         assert!(opened.load(Ordering::Acquire));
+    }
+
+    // oracle: spec MS-RDPEGFX §3.1.9.1.2 (ZGFX history order must match wire order; compressed segments cannot be dropped mid-channel)
+    // oracle: mutant compressing before checking is_current or canceling an already-compressed WriteCompletion::Egfx
+    #[cfg(feature = "egfx")]
+    #[tokio::test]
+    async fn egfx_flush_with_completion_guards_before_drain_and_commits_compressed_output() {
+        use core::sync::atomic::AtomicBool;
+        use ironrdp_dvc::DvcProcessor as _;
+        use ironrdp_dvc::pdu::{
+            CapabilitiesResponsePdu, CapsVersion, CreateResponsePdu, CreationStatus, DrdynvcClientPdu,
+        };
+        use ironrdp_egfx::pdu::{CapabilitiesAdvertisePdu, CapabilitiesV107Flags, CapabilitySet, GfxPdu};
+        use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer};
+
+        struct NoopGfxHandler;
+        impl GraphicsPipelineHandler for NoopGfxHandler {
+            fn capabilities_advertise(&mut self, _: &CapabilitiesAdvertisePdu) {}
+            fn on_ready(&mut self, _: &CapabilitySet) {}
+            fn on_frame_ack(&mut self, _: u32, _: u32, _: u32) {}
+        }
+
+        let mut server = RdpServer::builder()
+            .with_addr(([127, 0, 0, 1], 0))
+            .with_no_security()
+            .with_no_input()
+            .with_display_handler(PendingDisplay)
+            .build();
+
+        let gfx = Arc::new(std::sync::Mutex::new(GraphicsPipelineServer::new(Box::new(
+            NoopGfxHandler,
+        ))));
+        let bridge = crate::gfx::GfxDvcBridge::new(Arc::clone(&gfx));
+        let mut conn = ConnectionDriver::with_stage(stage_with_started_drdynvc(
+            dvc::DrdynvcServer::new().with_dynamic_channel(bridge),
+        ));
+
+        server_send_drdynvc(
+            &mut server,
+            &mut conn,
+            DrdynvcClientPdu::Capabilities(CapabilitiesResponsePdu::new(CapsVersion::V3)),
+        )
+        .await;
+        let channel_id = conn
+            .stage
+            .get_svc_processor::<dvc::DrdynvcServer>()
+            .unwrap()
+            .get_channel_id_by_type::<crate::gfx::GfxDvcBridge>()
+            .unwrap();
+        server_send_drdynvc(
+            &mut server,
+            &mut conn,
+            DrdynvcClientPdu::Create(CreateResponsePdu::new(channel_id, CreationStatus::OK)),
+        )
+        .await;
+
+        let caps = encode_vec(&GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[
+            CapabilitySet::V10_7 {
+                flags: CapabilitiesV107Flags::SMALL_CACHE,
+            },
+        ])))
+        .unwrap();
+        let _ = gfx.lock().unwrap().process(channel_id, &caps).unwrap();
+        let _ = gfx.lock().unwrap().create_surface(64, 64).unwrap();
+        assert!(gfx.lock().unwrap().has_pending_output());
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+
+        // 1. A stale FlushWithCompletion must not drain gfx (preserving ZGFX history) and must release its permit.
+        let (stale_tx, stale_rx) = oneshot::channel();
+        let mut events = vec![ServerEvent::Egfx(EgfxServerMessage::FlushWithCompletion {
+            completion: stale_tx,
+            permit: Arc::clone(&sem).try_acquire_owned().unwrap(),
+            is_current: Box::new(|| false),
+        })];
+        let queue = OutboundQueue::default();
+        let _ = server
+            .dispatch_server_events(&mut conn, &mut events, &mut QueuedWriter::new(&queue))
+            .await
+            .unwrap();
+        assert!(events.is_empty());
+        assert!(stale_rx.await.is_err());
+        assert_eq!(sem.available_permits(), 1);
+        assert!(
+            gfx.lock().unwrap().has_pending_output(),
+            "stale flush must skip drain_output so ZGFX history is untouched"
+        );
+        let mut stale_writer = cliprdr_error_tests::CapturingWriter::default();
+        queue.finish();
+        queue.write_queued(&mut stale_writer).await.unwrap();
+        assert!(stale_writer.0.is_empty());
+
+        // 2. A current FlushWithCompletion drains on dispatch and is never dropped after compression even if
+        //    is_current later flips false; meanwhile a second flush waits behind queued_bytes.
+        let current = Arc::new(AtomicBool::new(true));
+        let (first_tx, first_rx) = oneshot::channel();
+        let (second_tx, _second_rx) = oneshot::channel();
+        let flag_first = Arc::clone(&current);
+        let mut events = vec![
+            ServerEvent::Egfx(EgfxServerMessage::FlushWithCompletion {
+                completion: first_tx,
+                permit: Arc::clone(&sem).try_acquire_owned().unwrap(),
+                is_current: Box::new(move || flag_first.load(Ordering::Acquire)),
+            }),
+            ServerEvent::Egfx(EgfxServerMessage::FlushWithCompletion {
+                completion: second_tx,
+                permit: Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned().unwrap(),
+                is_current: Box::new(|| true),
+            }),
+        ];
+        let queue = OutboundQueue::default();
+        let _ = server
+            .dispatch_server_events(&mut conn, &mut events, &mut QueuedWriter::new(&queue))
+            .await
+            .unwrap();
+        assert_eq!(
+            events.len(),
+            1,
+            "second FlushWithCompletion must wait while the first batch is queued"
+        );
+        assert!(!gfx.lock().unwrap().has_pending_output());
+
+        // Flip is_current to false after compression: WriteCompletion::Egfx must still commit the bytes.
+        current.store(false, Ordering::Release);
+        let mut live_writer = cliprdr_error_tests::CapturingWriter::default();
+        queue.finish();
+        queue.write_queued(&mut live_writer).await.unwrap();
+        assert!(!live_writer.0.is_empty());
+        first_rx.await.expect("already-compressed EGFX batch must complete");
+        assert_eq!(sem.available_permits(), 1);
     }
 
     // oracle: spec MS-RDPEDISP §3.1.5.2 has the server apply each layout; take_monitor_layouts() keeps arrival order.

@@ -15,7 +15,10 @@ use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer};
 use ironrdp_pdu::PduResult;
 use ironrdp_svc::SvcMessage;
 
+use tokio::sync::oneshot;
+
 use crate::autodetect::AutoDetectHandles;
+use crate::error::{ServerError, ServerErrorExt as _, ServerResult};
 use crate::server::ServerEventSender;
 
 /// Shared handle to a `GraphicsPipelineServer`.
@@ -134,10 +137,33 @@ impl DvcProcessor for GfxDvcBridge {
 impl DvcServerProcessor for GfxDvcBridge {}
 
 /// Message for routing EGFX PDUs to the wire via `ServerEvent`.
-#[derive(Debug)]
 pub enum EgfxServerMessage {
     /// Pre-encoded DVC messages from `GraphicsPipelineServer::drain_output()`.
     SendMessages { messages: Vec<SvcMessage> },
+    /// Drains pending PDUs from the connection's `GraphicsPipelineServer` on the
+    /// connection task and signals `completion` once the transport write finishes.
+    ///
+    /// Checking `is_current` and running `drain_output()` on the connection task
+    /// serializes stateful ZGFX compression with inbound DVC replies and prevents
+    /// canceled or stale writes from mutating the ZGFX history window.
+    FlushWithCompletion {
+        completion: oneshot::Sender<()>,
+        /// INVARIANT: Retained until the transport write completes or the event is discarded.
+        permit: tokio::sync::OwnedSemaphorePermit,
+        /// Nonblocking check for the originating connection or EGFX epoch.
+        ///
+        /// Checked during event dispatch before draining `GraphicsPipelineServer`.
+        is_current: Box<dyn Fn() -> bool + Send>,
+    },
+}
+
+impl core::fmt::Debug for EgfxServerMessage {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::SendMessages { messages } => f.debug_struct("SendMessages").field("count", &messages.len()).finish(),
+            Self::FlushWithCompletion { .. } => f.write_str("FlushWithCompletion(..)"),
+        }
+    }
 }
 
 impl core::fmt::Display for EgfxServerMessage {
@@ -146,6 +172,7 @@ impl core::fmt::Display for EgfxServerMessage {
             Self::SendMessages { messages } => {
                 write!(f, "SendMessages(count={})", messages.len())
             }
+            Self::FlushWithCompletion { .. } => f.write_str("FlushWithCompletion"),
         }
     }
 }
@@ -156,6 +183,38 @@ pub(crate) fn egfx_channel_id(drdynvc: &ironrdp_dvc::DrdynvcServer) -> Option<u3
     drdynvc
         .get_channel_id_by_type::<GfxDvcBridge>()
         .or_else(|| drdynvc.get_channel_id_by_type::<GraphicsPipelineServer>())
+}
+
+/// Drains pending EGFX PDUs on the connection task if the EGFX dynamic channel is open.
+pub(crate) fn drain_egfx_output(
+    drdynvc: &mut ironrdp_dvc::DrdynvcServer,
+) -> ServerResult<Option<(u32, Vec<DvcMessage>)>> {
+    if let Some(channel_id) = drdynvc.get_channel_id_by_type::<GfxDvcBridge>() {
+        if !drdynvc.is_channel_opened(channel_id) {
+            return Ok(None);
+        }
+        let Some(bridge) = drdynvc.dvc_by_id_mut::<GfxDvcBridge>(channel_id) else {
+            return Ok(None);
+        };
+        let mut gfx = bridge
+            .processor()
+            .server()
+            .lock()
+            .map_err(|_| ServerError::reason("graphics server", "GfxServerHandle mutex poisoned"))?;
+        return Ok(Some((channel_id, gfx.drain_output())));
+    }
+
+    if let Some(channel_id) = drdynvc.get_channel_id_by_type::<GraphicsPipelineServer>() {
+        if !drdynvc.is_channel_opened(channel_id) {
+            return Ok(None);
+        }
+        let Some(mut gfx) = drdynvc.dvc_by_id_mut::<GraphicsPipelineServer>(channel_id) else {
+            return Ok(None);
+        };
+        return Ok(Some((channel_id, gfx.processor_mut().drain_output())));
+    }
+
+    Ok(None)
 }
 
 #[cfg(test)]
