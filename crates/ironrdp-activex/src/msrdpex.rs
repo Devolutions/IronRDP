@@ -13,7 +13,9 @@ use windows_core::interface;
 
 use super::*;
 
-// Keep these slots in include/MsRdpEx/RdpInstance.h order, including C++ bool and void returns.
+// UNTESTED: Rust callers share these declarations and cannot detect a shifted C++ vtable.
+// Check the slots, __stdcall and bool/void returns with a native caller built against
+// Devolutions/MsRdpEx@2f573d3b00e9:include/MsRdpEx/RdpInstance.h, especially on x86.
 #[interface("94CDA65A-EFDF-4453-B8B2-2493A12D31C7")]
 pub(super) unsafe trait IMsRdpExInstance: IUnknown {
     pub(super) fn GetSessionId(&self, id: *mut GUID) -> Result<()>;

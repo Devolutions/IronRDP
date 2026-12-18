@@ -113,9 +113,25 @@ If a write takes longer than two seconds, the control cancels it and reports `HR
 An output failure stops both outputs but keeps the mirror enabled.
 Turn the failed output off and select a fresh session ID before retrying disk output.
 
+#### Run the WebM tests
+
+The default test run skips the three tests that require XMF.
+On Windows, extract `xmf.dll` from the [Cadeau release] archive matching the test process (`cadeau-win-x64.zip` or `cadeau-win-arm64.zip`).
+From the workspace root, set its absolute path and include the ignored tests:
+
+```powershell
+$env:MSRDPEX_XMF_DLL = 'C:\path\to\xmf.dll'
+cargo test --locked -p ironrdp-activex --lib msrdpex -- --include-ignored
+```
+
+These tests use synthetic frames and local pipes to check segment rotation, idle frame delivery and stalled writes without an RDP server.
+
+[Cadeau release]: https://github.com/Devolutions/cadeau/releases/tag/v2026.12.15.0
+
 ### Native frame access
 
-Query the control for `IMsRdpExInstance` (`94CDA65A-EFDF-4453-B8B2-2493A12D31C7`, `MsRdpEx\RdpInstance.h`) and `IMsRdpExFrameSource` (`6B1E2C7A-9F4D-4B8E-A3C5-2D7F0E91B4A6`, one `uint32_t __stdcall GetFrameVersion()` after `IUnknown`).
+Query the control for `IMsRdpExInstance` (`94CDA65A-EFDF-4453-B8B2-2493A12D31C7`) using the 31 methods after `IUnknown` in [RdpInstance.h].
+Query separately for `IMsRdpExFrameSource` (`6B1E2C7A-9F4D-4B8E-A3C5-2D7F0E91B4A6`), which adds only `uint32_t __stdcall GetFrameVersion()` after `IUnknown`.
 The version advances after each committed shadow update.
 `GetSessionId` matches `IMsRdpClientNonScriptable8::CorrelationId` for the lifetime of the instance.
 `GetRdpClient` returns an owned COM reference, both window getters return the same renderer HWND, and `GetLastMousePosition` uses remote desktop pixels.
@@ -128,6 +144,8 @@ Pair every lock, including nested locks, with `UnlockShadowBitmap` on the same t
 The lock pins the bitmap and its version until the final unlock, not the renderer: updates can continue in a second buffer.
 A different thread cannot release the lease or acquire another one.
 Do not retain the borrowed HDC, HBITMAP or data pointer after unlocking, or release the control while a reader is active.
+
+[RdpInstance.h]: https://github.com/Devolutions/MsRdpEx/blob/2f573d3b00e958e1e50614a8986302316b575d26/include/MsRdpEx/RdpInstance.h
 
 ## Local agent RPC
 
