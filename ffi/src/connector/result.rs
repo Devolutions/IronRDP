@@ -1,6 +1,7 @@
 #[diplomat::bridge]
 pub mod ffi {
     use diplomat_runtime::DiplomatWrite;
+    use ironrdp::pdu::rdp::server_redirection::{CbU32StringNullIncluded, redirection_text};
 
     use crate::connector::config::ffi::DesktopSize;
     use crate::error::ValueConsumedError;
@@ -117,18 +118,21 @@ pub mod ffi {
         }
 
         /// Writes the target FQDN, or nothing when the PDU has none.
+        /// Returns an error for invalid UTF-16 before the first null.
         pub fn get_target_fqdn(&self, writeable: &mut DiplomatWrite) -> Result<(), Box<IronRdpError>> {
-            write_optional(writeable, self.0.target_fqdn.as_deref())
+            write_optional(writeable, self.0.target_fqdn.as_ref())
         }
 
         /// Writes the target NetBIOS name, or nothing when the PDU has none.
+        /// Returns an error for invalid UTF-16 before the first null.
         pub fn get_target_netbios_name(&self, writeable: &mut DiplomatWrite) -> Result<(), Box<IronRdpError>> {
-            write_optional(writeable, self.0.target_netbios_name.as_deref())
+            write_optional(writeable, self.0.target_netbios_name.as_ref())
         }
 
         /// Writes the target IP address, or nothing when the PDU has none.
+        /// Returns an error for invalid UTF-16 before the first null.
         pub fn get_target_net_address(&self, writeable: &mut DiplomatWrite) -> Result<(), Box<IronRdpError>> {
-            write_optional(writeable, self.0.target_net_address.as_deref())
+            write_optional(writeable, self.0.target_net_address.as_ref())
         }
 
         #[diplomat::attr(auto, getter = "target_net_addresses_count")]
@@ -137,6 +141,7 @@ pub mod ffi {
         }
 
         /// Writes the IP address at `index` of the `TargetNetAddresses` field.
+        /// Returns an error for invalid UTF-16 before the first null.
         pub fn get_target_net_addresses_at(
             &self,
             index: usize,
@@ -152,13 +157,15 @@ pub mod ffi {
         }
 
         /// Writes the user name, or nothing when the PDU has none.
+        /// Returns an error for invalid UTF-16 before the first null.
         pub fn get_username(&self, writeable: &mut DiplomatWrite) -> Result<(), Box<IronRdpError>> {
-            write_optional(writeable, self.0.username.as_deref())
+            write_optional(writeable, self.0.username.as_ref())
         }
 
         /// Writes the domain, or nothing when the PDU has none.
+        /// Returns an error for invalid UTF-16 before the first null.
         pub fn get_domain(&self, writeable: &mut DiplomatWrite) -> Result<(), Box<IronRdpError>> {
-            write_optional(writeable, self.0.domain.as_deref())
+            write_optional(writeable, self.0.domain.as_ref())
         }
 
         /// A copy of the load-balancing information, empty when the PDU has none.
@@ -186,12 +193,54 @@ pub mod ffi {
         }
     }
 
-    fn write_optional(writeable: &mut DiplomatWrite, value: Option<&str>) -> Result<(), Box<IronRdpError>> {
+    fn write_optional(
+        writeable: &mut DiplomatWrite,
+        value: Option<&CbU32StringNullIncluded>,
+    ) -> Result<(), Box<IronRdpError>> {
         use core::fmt::Write as _;
 
         if let Some(value) = value {
-            writeable.write_str(value).map_err(|_| "failed to write string")?;
+            let text = redirection_text(value).map_err(|_| "invalid UTF-16 in redirection")?;
+            writeable.write_str(&text).map_err(|_| "failed to write string")?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use diplomat_runtime::rust_interop::RustWriteVec;
+    use ironrdp::pdu::rdp::server_redirection::{CbU32StringNullIncluded, ServerRedirectionPdu};
+
+    use super::ffi::ServerRedirection;
+
+    fn read_username(units: Option<Vec<u16>>) -> (bool, Vec<u8>) {
+        let redirect = ServerRedirection(ServerRedirectionPdu {
+            username: units.map(CbU32StringNullIncluded::from_wire_units),
+            ..ServerRedirectionPdu::default()
+        });
+        let mut output = RustWriteVec::with_capacity(8);
+        // SAFETY: The getter only writes to this buffer and never swaps the DiplomatWrite.
+        let result = redirect.get_username(unsafe { output.borrow_mut() });
+        (result.is_ok(), output.borrow().as_bytes().to_vec())
+    }
+
+    // oracle: mutant rejecting an absent username or writing a placeholder
+    #[test]
+    fn absent_username_writes_nothing() {
+        assert_eq!(read_username(None), (true, Vec::new()));
+    }
+
+    // oracle: mutant replacing an unpaired surrogate or writing output on failure
+    #[test]
+    fn invalid_username_fails_without_output() {
+        assert_eq!(read_username(Some(vec![0xd800])), (false, Vec::new()));
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.13.1
+    // oracle: mutant validating padding after the first null
+    #[test]
+    fn username_getter_returns_the_visible_prefix() {
+        assert_eq!(read_username(Some(vec![0x41, 0, 0xd800])), (true, b"A".to_vec()));
     }
 }

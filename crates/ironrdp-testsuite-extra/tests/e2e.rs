@@ -11171,7 +11171,7 @@ async fn rdp_client_follows_a_server_redirection_to_its_target() {
         redirection_handle
             .redirect(ServerRedirectionPdu {
                 session_id: 7,
-                target_net_address: Some("127.0.0.1".to_owned()),
+                target_net_address: Some("127.0.0.1".into()),
                 load_balance_info: Some(b"Cookie: msts=16777343.15629.0000\r\n".to_vec()),
                 password: Some(COOKIE.to_vec()),
                 ..ServerRedirectionPdu::default()
@@ -11380,7 +11380,7 @@ async fn rdstls_redirection_rejects_an_unreported_tls_certificate_before_authent
                             .redirect(ServerRedirectionPdu {
                                 session_id: 7,
                                 flags: ServerRedirectionFlags::PASSWORD_IS_PK_ENCRYPTED,
-                                target_net_address: Some("127.0.0.1".to_owned()),
+                                target_net_address: Some("127.0.0.1".into()),
                                 password: Some(b"encrypted-password".to_vec()),
                                 redirection_guid: Some(b"guid".to_vec()),
                                 target_certificate: Some(TargetCertificateContainer::from_certificate_der(
@@ -11489,8 +11489,8 @@ async fn follows_redirection_under_strict_validation(report_certificate: bool) -
                         redirection_handle
                             .redirect(ServerRedirectionPdu {
                                 session_id: 1,
-                                target_net_address: Some("127.0.0.1".to_owned()),
-                                target_fqdn: Some("localhost".to_owned()),
+                                target_net_address: Some("127.0.0.1".into()),
+                                target_fqdn: Some("localhost".into()),
                                 target_certificate: report_certificate
                                     .then(|| TargetCertificateContainer::from_certificate_der(certificate.clone())),
                                 ..ServerRedirectionPdu::default()
@@ -11840,7 +11840,7 @@ async fn resize_after_rdstls_redirection_reconnects_to_the_broker() {
                                     .redirect(ServerRedirectionPdu {
                                         session_id: 7,
                                         flags: ServerRedirectionFlags::PASSWORD_IS_PK_ENCRYPTED,
-                                        target_net_address: Some("127.0.0.1".to_owned()),
+                                        target_net_address: Some("127.0.0.1".into()),
                                         password: Some(b"encrypted-password".to_vec()),
                                         redirection_guid: Some(b"guid".to_vec()),
                                         target_certificate: Some(TargetCertificateContainer::from_certificate_der(

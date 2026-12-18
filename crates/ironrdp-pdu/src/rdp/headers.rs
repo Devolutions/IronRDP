@@ -232,7 +232,7 @@ pub enum IoChannelPdu {
     /// Received when the server wants the client to establish a sideband UDP transport.
     MultitransportRequest(MultitransportRequestPdu),
     /// Server Redirection PDU, in either its Enhanced Security or Standard Security variant (MS-RDPBCGR 2.2.13).
-    ServerRedirection(ServerRedirectionPdu),
+    ServerRedirection(Box<ServerRedirectionPdu>),
 }
 
 /// Decodes a PDU received on the RDP IO channel from the user data of a Send Data Indication.
@@ -463,7 +463,7 @@ pub enum ShareControlPdu {
     Data(ShareDataHeader),
     ServerDeactivateAll(ServerDeactivateAll),
     /// Enhanced Security Server Redirection PDU (MS-RDPBCGR 2.2.13.3.1).
-    ServerRedirect(ServerRedirectionPdu),
+    ServerRedirect(Box<ServerRedirectionPdu>),
 }
 
 impl ShareControlPdu {
@@ -512,9 +512,9 @@ impl ShareControlPdu {
             ShareControlPduType::DeactivateAllPdu => {
                 Ok(ShareControlPdu::ServerDeactivateAll(ServerDeactivateAll::decode(src)?))
             }
-            ShareControlPduType::ServerRedirect => Ok(ShareControlPdu::ServerRedirect(
+            ShareControlPduType::ServerRedirect => Ok(ShareControlPdu::ServerRedirect(Box::new(
                 EnhancedSecurityServerRedirectionBody::decode(src)?,
-            )),
+            ))),
         }
     }
 }

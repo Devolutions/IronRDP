@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::vec;
@@ -388,7 +389,10 @@ impl Processor {
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
     pub(crate) fn encode_server_redirection(&self, redirection: ServerRedirectionPdu) -> ServerSessionResult<Vec<u8>> {
-        self.encode_share_control(ShareControlPdu::ServerRedirect(redirection), self.user_channel_id)
+        self.encode_share_control(
+            ShareControlPdu::ServerRedirect(Box::new(redirection)),
+            self.user_channel_id,
+        )
     }
 
     /// Encodes a Server Deactivate All PDU ([MS-RDPBCGR] 2.2.3.1), which starts a

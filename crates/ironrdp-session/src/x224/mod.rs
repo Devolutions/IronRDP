@@ -441,7 +441,7 @@ impl Processor {
                     return Ok(Vec::new());
                 }
                 debug!(?redirection, "Received Server Redirection PDU");
-                Ok(vec![ProcessorOutput::ServerRedirection(Box::new(redirection))])
+                Ok(vec![ProcessorOutput::ServerRedirection(redirection)])
             }
         }
     }
