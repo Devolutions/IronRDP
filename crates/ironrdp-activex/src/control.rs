@@ -13019,26 +13019,12 @@ impl Control {
                 "no active RDP session",
             );
         }
-        let Some(sender) = self.input_sender.borrow().as_ref().cloned() else {
+        if self.send_input_operations(&mut core::iter::once(operation)).is_err() {
             return ironrdp_agent::ipc::Response::typed_error(
                 ironrdp_agent::ipc::AgentErrorCategory::Unavailable,
                 "session input channel is unavailable",
             );
-        };
-        let permit = match sender.try_reserve() {
-            Ok(permit) => permit,
-            Err(_) => {
-                return ironrdp_agent::ipc::Response::typed_error(
-                    ironrdp_agent::ipc::AgentErrorCategory::Unavailable,
-                    "session input channel is unavailable",
-                );
-            }
-        };
-        let fast_path = self.input_database.borrow_mut().apply([operation]);
-        if fast_path.is_empty() {
-            return ironrdp_agent::ipc::Response::ok();
         }
-        permit.send(RdpInputEvent::FastPath(fast_path));
         ironrdp_agent::ipc::Response::ok()
     }
 
@@ -15122,19 +15108,21 @@ impl Control {
         }))
     }
 
-    fn apply_input(&self, operations: impl IntoIterator<Item = Operation>) {
+    fn apply_input_state(&self, operations: impl IntoIterator<Item = Operation>) -> Option<RdpInputEvent> {
         let previous = self.input_database.borrow().mouse_position();
         let fast_path = self.input_database.borrow_mut().apply(operations);
         let position = self.input_database.borrow().mouse_position();
         if previous != position {
             msrdpex::update_capture_position(self, i32::from(position.x), i32::from(position.y));
         }
-        if fast_path.is_empty() {
-            return;
-        }
+        (!fast_path.is_empty()).then_some(RdpInputEvent::FastPath(fast_path))
+    }
 
-        if let Some(sender) = self.input_sender.borrow().as_ref() {
-            send_input_event(sender, RdpInputEvent::FastPath(fast_path));
+    fn apply_input(&self, operations: impl IntoIterator<Item = Operation>) {
+        if let Some(event) = self.apply_input_state(operations)
+            && let Some(sender) = self.input_sender.borrow().as_ref()
+        {
+            send_input_event(sender, event);
         }
     }
 
@@ -15586,11 +15574,9 @@ impl Control {
             .cloned()
             .ok_or_else(|| Error::from_hresult(E_UNEXPECTED))?;
         let permit = sender.try_reserve().map_err(|_| Error::from_hresult(E_UNEXPECTED))?;
-        let fast_path = self.input_database.borrow_mut().apply(operations);
-        if fast_path.is_empty() {
-            return Ok(());
+        if let Some(event) = self.apply_input_state(operations) {
+            permit.send(event);
         }
-        permit.send(RdpInputEvent::FastPath(fast_path));
         Ok(())
     }
 
@@ -28048,6 +28034,35 @@ try {
         assert_eq!(&row[4..7], &[255; 3]);
         control.replace_pointer(crate::cursor::Pointer::Hidden);
         assert_eq!(pixels(), [0; 16]);
+    }
+
+    // oracle: regression #2872, only accepted RPC moves may change the captured pointer.
+    #[test]
+    fn msrdpex_rpc_mouse_moves_update_the_cursor_only_when_queued() {
+        use ironrdp_agent::ipc::Response;
+
+        let control = windows_core::ComObject::new(Control::new());
+        let instance: msrdpex::IMsRdpExInstance = control.to_interface();
+        let source: msrdpex::IMsRdpExFrameSource = control.to_interface();
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        let (sender, _receiver) = RdpInputSender::channel(1);
+        control.input_sender.replace(Some(sender));
+        control.state.set(ConnectionState::Connected);
+        unsafe { instance.SetOutputMirrorEnabled(true) }.unwrap();
+        let mut enabled = variant_bool_value(true);
+        unsafe { extended.put_Property(BSTR::from("VideoRecordingCursor").as_ptr(), &mut enabled) }.unwrap();
+        control.present_frame(full_frame_update(64, 64, 0));
+        let cursor = || {
+            let (mut x, mut y) = (0, 0);
+            unsafe { instance.GetLastMousePosition(&mut x, &mut y) };
+            (x, y, unsafe { source.GetFrameVersion() })
+        };
+        let version = unsafe { source.GetFrameVersion() };
+        let move_to = |x, y| control.rpc_input(Operation::MouseMove(MousePosition { x, y }));
+        assert!(matches!(move_to(12, 20), Response::Ok(_)));
+        assert_eq!(cursor(), (12, 20, version + 1));
+        assert!(matches!(move_to(30, 40), Response::Err(_)));
+        assert_eq!(cursor(), (12, 20, version + 1));
     }
 
     #[test]
