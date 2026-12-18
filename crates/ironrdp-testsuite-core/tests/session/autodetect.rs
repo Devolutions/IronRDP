@@ -6,6 +6,7 @@ use ironrdp_dvc::pdu::{CapabilitiesRequestPdu, CapsVersion, DrdynvcServerPdu};
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_pdu::Action;
 use ironrdp_pdu::fast_path::{EncryptionFlags, FastPathHeader, FastPathUpdatePdu, Fragmentation, UpdateCode};
+use ironrdp_pdu::gcc::{EncryptionLevel, EncryptionMethod};
 use ironrdp_pdu::mcs::{McsMessage, SendDataIndication};
 use ironrdp_pdu::rdp::autodetect::{AutoDetectReqPdu, AutoDetectRequest, AutoDetectResponse, AutoDetectRspPdu};
 use ironrdp_pdu::rdp::headers::{
@@ -14,6 +15,7 @@ use ironrdp_pdu::rdp::headers::{
 use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, RequestedProtocol};
 use ironrdp_pdu::rdp::vc::{ChannelControlFlags, ChannelPduHeader};
 use ironrdp_pdu::x224::X224;
+use ironrdp_rdpsec::SharedSecurity;
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::x224::Processor;
 use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
@@ -390,9 +392,9 @@ fn continuous_stop_without_a_timed_start_reports_zero_bytes() {
     }
 }
 
-fn make_active_stage() -> ActiveStage {
+fn make_active_stage(static_channels: StaticChannelSet) -> ActiveStage {
     ActiveStageBuilder {
-        static_channels: StaticChannelSet::new(),
+        static_channels,
         user_channel_id: USER_CHANNEL_ID,
         io_channel_id: IO_CHANNEL_ID,
         message_channel_id: Some(MESSAGE_CHANNEL_ID),
@@ -439,7 +441,7 @@ fn process_stage_frame(
 
 #[test]
 fn continuous_measurement_counts_fast_path_data_only_inside_the_window() {
-    let mut stage = make_active_stage();
+    let mut stage = make_active_stage(StaticChannelSet::new());
     let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
     let frame = fast_path_frame(100);
 
@@ -459,5 +461,52 @@ fn continuous_measurement_counts_fast_path_data_only_inside_the_window() {
     assert_eq!(
         bandwidth_result_frame(response),
         (2, 0x000b, 30, u32::try_from(frame.len()).unwrap() + 6)
+    );
+}
+
+// oracle: spec MS-RDPBCGR §3.2.5.14 and §5.3.8
+// oracle: reference Python hashlib and RC4, consecutive Synchronize and Deactivate All packets.
+#[test]
+fn continuous_measurement_counts_only_bytes_after_rc4_headers() {
+    let security = SharedSecurity::new(
+        &[0x11; 32],
+        &[0x22; 32],
+        EncryptionMethod::BIT_128,
+        EncryptionLevel::High,
+    )
+    .unwrap();
+    let mut stage = make_active_stage(StaticChannelSet::new().with_rdp_security(Some(security)));
+    let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
+    let start = encode_server_autodetect(AutoDetectRequest::bw_start_continuous(1));
+    let sync = [
+        0x80, 13, 0x47, 0x97, 0x3a, 0x18, 0x36, 0x02, 0xec, 0x18, 0x95, 0x4f, 0xb4,
+    ];
+    let deactivate = encode_server_data(
+        IO_CHANNEL_ID,
+        vec![
+            8, 0, 0, 0, 0x69, 0x42, 0x4d, 0x27, 0xab, 0x07, 0x9d, 0xf7, 0xbf, 0xad, 0xe7, 0x73, 0x45, 0x52, 0xe1, 0x2a,
+            0x89, 0xfe, 0xbb, 0x31, 0x19,
+        ],
+    );
+    let stop = encode_server_autodetect(AutoDetectRequest::bw_stop_continuous(2));
+    process_stage_frame(&mut stage, &mut image, Action::X224, &start, 10);
+    process_stage_frame(&mut stage, &mut image, Action::FastPath, &sync, 20);
+    process_stage_frame(&mut stage, &mut image, Action::X224, &deactivate, 30);
+    let outputs = process_stage_frame(&mut stage, &mut image, Action::X224, &stop, 40);
+
+    let [ActiveStageOutput::ResponseFrame(response)] = outputs.as_slice() else {
+        panic!("expected one protected bandwidth response");
+    };
+    let X224(McsMessage::SendDataRequest(message)) = ironrdp_core::decode::<X224<McsMessage<'_>>>(response).unwrap()
+    else {
+        panic!("expected a message-channel response");
+    };
+    // Sequence 2 reports 30 ms and 22 bytes: 3 for Synchronize, 13 for Deactivate All and 6 for Stop.
+    assert_eq!(
+        message.user_data.as_ref(),
+        &[
+            8, 0x20, 0, 0, 0, 0x6f, 0x2d, 0x69, 0xbb, 0x9c, 0x43, 0x2e, 0x29, 0xc4, 0xf8, 0x11, 0x7d, 2, 0xa7, 0x9c,
+            0x3d, 0xf1, 0x31, 0xf8, 0x20, 0x78,
+        ]
     );
 }

@@ -1121,6 +1121,16 @@ bitflags! {
         const RESERVED2 = 0x0100_0000;
         /// INFO_HIDEF_RAIL_SUPPORTED
         const HIDEF_RAIL_SUPPORTED = 0x0200_0000;
+        /// Set by a client that redirects several local audio endpoints over the `RDPAUDIO_*` dynamic channels.
+        ///
+        /// [MS-RDPBCGR 2.2.1.11.1.1 Info Packet (TS_INFO_PACKET)] does not define this bit, and the name is IronRDP's.
+        /// Windows App 2.0.1747.0 sets it when its `RedirectMultipleAudioDevices` setting is on,
+        /// as recorded in the `ironrdp-rdpaudio` crate's [Overview]; what the server does with it is inferred from that
+        /// setting, not read.
+        ///
+        /// [MS-RDPBCGR 2.2.1.11.1.1 Info Packet (TS_INFO_PACKET)]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
+        /// [Overview]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-rdpaudio/PROTOCOL.md#overview
+        const MULTIPLE_AUDIO_DEVICES = 0x0400_0000;
     }
 }
 

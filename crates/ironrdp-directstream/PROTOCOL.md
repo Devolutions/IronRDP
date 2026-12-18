@@ -93,10 +93,89 @@ The DirectStream transport's connect method (`0x1803F5FE0`) acquires the token, 
 The connect budget runs inside it, from the login ("Logged in", `0x1803FBF60`, starts the session in `0x1803F8460`).
 The token is acquired before the timer is armed, so only the overall connection timeout bounds it (CoreFSM, `0x180378E90`: the `ConnectionTimeout` property, 900 seconds by default).
 
-IronRDP applies the 180 seconds from the token request on, so a token that never comes fails the connection as well.
+IronRDP applies the 180 seconds from the token request on, so a token that never comes fails the connection as well, but without reason 516, which only the timer reports.
 
 `ClientSession` reproduces steps 1 to 6 without I/O.
 It also refuses a data channel that opens before the peer certificate was checked against the pin, so a transport that skips the check cannot carry RDP.
+
+### When the connection fails
+
+The addresses in this section are in `rdclientax.dll`.
+
+When the transport connection timer fires while the stack is still connecting (`0x180877240`), it cancels the timer, closes the transports of the connection slot, and reports the disconnect with reason `0x204` (516) in place of the transport's own reason (`0x180877500`, applied by `OnDisconnected`, `0x1808750B0`); its telemetry records `TcpEventConnectionTimeout` with `E_ABORT`.
+Nothing on this path switches to the gateway.
+The only retry `OnDisconnected` makes, a new `DoStartConnect` through the proxy ("DoStartConnect (proxy) failed"), depends on a flag only the direct TCP path of `Connect` (`0x180872E70`, `0x18087454B`) sets; whether an AVD connection can take that path was not traced.
+
+The AVD transport chooses between DirectStream and the AVD gateway once, in its connect method (`0x1803F5FE0`), from `DirectStreamEnabled`, and no switch from one to the other after a failure was found: `rdclientax.dll` logs no such fallback, and its only fallback string (`0x18052B320`, "falling back to legacy entry point") is about which DirectStream entry point the support check calls.
+
+Earlier failures end the connection with other reasons:
+
+- A login that fails synchronously ("Failed to log in to DirectStream stack", `0x1803F6DE0`) fails the transport's connect, so `DoStartConnect` fails before the timer is armed.
+- A login that never completes ends with the transport connection timer, reason 516: the stack's listener (vtable near `0x180A79A70`) has callbacks for a registered connection (`0x1803FBF30`), a login (`0x1803FBF60`), a token request (`0x1803FC040`) and an incoming session (`0x1803FC010`), and none for a failed login.
+- A session that cannot start after the login (`0x1803FBF60`) maps its `HRESULT` through the table below and reports the disconnect (`WVDTransport::ReportDisconnect`, `0x1803FB460`).
+- When the connect budget fires (`0x1803F5AC0`) before the data channel opened, the client logs "DirectStream connection timed out after %u ms; canceling (hr=0x84530002)", stops the session, turns auto-reconnect off, and reports reason `0x20F` (527), the mapping of `0x84530002`.
+- When the session terminates (`0x1803FC880`, "Session terminated; hr = 0x%08x"), a success `HRESULT` reports reason 1, and a failure is mapped through the table, reports 1 when it is not in it ("Unmapped disconnect reason"), turns auto-reconnect off, and sets the extended error information.
+
+The table (`0x1809CEC00` to `0x1809CECB8`) maps `0x8453000N` to `(N << 8) | 0x0F` for `N` from 1 to `0x18` except 9, so `0x84530001` reads as 271, `0x84530002` as 527 and `0x84530018` as 6159.
+
+The session-terminated callback is slot 4 of the transport's DirectStream listener (vtable `0x180A79AA8`), after the one for an opened data channel (`0x1803FC420`).
+`DirectStreamSession::OnSessionTerminated` (`0x180533FE0`, slot 5 of the session callback vtable `0x180AACBE8`) calls it with the `HRESULT` and the extended error information.
+`DirectStreamStack::OnSessionTerminated` (`0x180527CF0`), run from a thread-pool callback (`0x18052B8F0`), calls that for the session whose call ID matches the stack's session-terminated event.
+The `HRESULT` does not come from the stack: `0x180527CF0` reads a call end code and subcode from the event and looks the pair up in a table (`0x1809CEA00` to `0x1809CEBF8`, entries of code, subcode, `HRESULT` and name).
+Code and subcode 0 give 0, and a pair that is not in the table gives `0x84530001` (`0x18052824A`).
+`DirectStreamExtendedErrorInfo::GetErrorMessage` (`0x1805403E0`) formats the entry's name as "%s Error code: 0x%x. [code: %u; subcode: %d]".
+
+| Code | Subcode | `HRESULT` | Name |
+| ---- | ------- | ------------ | ------------------------------------------- |
+| 403 | 0 | `0x84530002` | DirectStreamConnectionCanceledOnTimeout |
+| 403 | 10011 | `0x84530003` | DirectStreamConnectionTimeoutAfterAttach |
+| 408 | 0 | `0x84530018` | DirectStreamConversationEstablishmentFailed |
+| 408 | 3104 | `0x8453000C` | DirectStreamMediaOfferTimeout |
+| 408 | 10057 | `0x84530004` | DirectStreamConnectionTimeout |
+| 408 | 10325 | `0x84530004` | DirectStreamConnectionTimeout |
+| 410 | 0 | `0x84530005` | DirectStreamGeneralMediaError |
+| 410 | 3113 | `0x8453000D` | DirectStreamMediaConferenceCreationFailed |
+| 410 | 3806 | `0x84530006` | DirectStreamConnectionMediaError |
+| 410 | 3808 | `0x84530007` | DirectStreamMediaError |
+| 429 | 10110 | `0x84530008` | DirectStreamExceededMaxCallLifetime |
+| 430 | 10065 | `0x8453000E` | DirectStreamSignalingGatewayTimeout |
+| 430 | 10112 | `0x84530017` | DirectStreamSignalingSendFailed |
+| 430 | 10315 | `0x8453000F` | DirectStreamSignalingLocalError |
+| 430 | 10317 | `0x84530010` | DirectStreamSignalingNotFound |
+| 480 | 10037 | `0x84530011` | DirectStreamNoEndpointsRegistered |
+| 480 | 10076 | `0x84530012` | DirectStreamEndpointDeliveryFailed |
+| 487 | 0 | `0x84530013` | DirectStreamLocalUserInitiated |
+| 487 | 10004 | `0x84530014` | DirectStreamRequestTerminatedOnTimeout |
+| 496 | 4026 | `0x84530016` | DirectStreamDnsResolveFailure |
+| 500 | 70084 | `0x84530015` | DirectStreamServiceError |
+
+No pair gives `0x84530009` to `0x8453000B`.
+
+The stack is `DirectStream.dll`, a calling stack with its own Trouter client and call controller client.
+The addresses in this paragraph are in the copy Windows App 2.0.1750.0 ships (`msrdc\DirectStream.dll`); its strings contain no `0x8453000N` value.
+The call controller ends a call by posting to the call leg's `end` callback, the `end` link of the call invitation.
+The call leg's Trouter request handler (`0x1804C2330`) hands that callback to `0x1804B8720`, which reads the body through the schema of a `callEnd` object (`0x180499CA4`, `0x1804519AC`) with `reason`, `sender`, `code`, `subCode`, `phrase`, `result`, `resultCategories`, `additionalData`, `originalServicePayload`, `callQualityDiagnosticsInformation`, `acceptedElsewhereBy`, `unparkContent`, `applicationType` and `areaContent`.
+It reads `code` and `subCode` as numbers that start at 0, and `phrase` as a string.
+An `end` callback without a body takes code 603 and subcode 0 with the phrase `RemoteUserInitiated` (`0x1809210E0`), or code 0 (`0x180921110`) when the call leg's state (vtable `0x180922098` slot `+0x608`, `0x1804B37A0`, which gives 13 for a call without a state machine) is 7 or 9 to 11.
+If the states follow the call leg's timestamp names (`0x1804D1ED0`), whose 13 is `Disconnected`, states 7 and 9 to 11 are `NegotiatingEncryption`, `Preheating`, `Preheated` and `EnablingMedia`, and 1 to 4 are `Connecting`, `Ringing`, `EarlyMedia` and `Connected`; that correspondence was not proven.
+That the event `rdclientax.dll` reads carries these two numbers unchanged is inferred from the matching names and values; the stack's event objects were not traced.
+The stack also ends calls itself with the same object (`0x180499DE8`): a local reject (`0x1806581D0`) uses code 406 and subcode 3030 (`CallAlreadyExists`), and the table's timeout and media codes suggest more such local ends, which were not traced.
+The conversation's Trouter request handler (`0x18046C280`) hands its `conversationEnd` callback, number 8 of the conversation's callback names (`0x180479BBC`), to `0x180461DD4`.
+That handler reads the body itself, with no wrapping object, through the base of the `callEnd` schema (`0x1804519AC`) plus `conversationUrl`, `broadcastOperationFailure`, `correlationId`, `threadId`, `messageId`, `conversationType` and `endContext` (`0x18044B6E8`), so code and subcode stay 0 without a body.
+It then ends the conversation (slot `+0x78` of the conversation vtable `0x1809164C0`) with the code and subcode and the end reason `ConversationEndReceivedFromService` (87), or the one subcode 5000, 5001, 5027, 5854 or 5855 picks (`0x180466180`); no check of the call's state was seen on that path.
+Two cases differ.
+With code 409 and a `Location`, it first stores the `Location` in the conversation (offset `0x9C0`) and hands it to the call (slot `+0x130`, `0x1804CC390`, offset `0xC00`) in `0x180477A3C`, and then still ends the conversation; no new join on that path and no reader of either copy were identified.
+With code 403 and subcode 6150 it does not end the conversation when bit `0x40` of the conversation's flags (offset 1124, `0x180460440`) is set, and instead calls slot `+0x138` (`0x180476830`).
+That checks the flag again and, unless the call's (offset `0x5E8`) slot `+0x38` returns true for 3, calls the call's slot `+0xD8`, then `0x180458F64`, `0x18045BF5C` with 39, the conversation's slot `+0x248` and `0x180468454`; what those do was not traced.
+The conversation copies its flags from offset `0x298` of the parameters it is created with (`0x180449DD7`), which `0x1801F0264` sets from offset `0x3E0` of the API call parameters masked with `0x1FFFFFFF`; a provider fills that field from its slot `+0x20` or `+0x28` (`0x180235F30`); which flag bit `0x40` stands for was not traced.
+That the code and subcode reach the session-terminated event of `rdclientax.dll`, as for `end`, is inferred and was not traced.
+
+A termination reaches `0x1803FC880` whether or not the data channel opened.
+The transport's connect state (offset 336 of the transport object) is 1 while connecting, 2 once the connect budget fired, and 3 once the data channel opened or the session ended; only state 2 keeps the termination from reporting a disconnect, since the budget already reported 527.
+So a call end after the data channel opened ends the connection with the mapped reason too, and a failure `HRESULT` turns auto-reconnect off.
+
+Whether `msrdc.exe` or the orchestration retries a failed connection without DirectStream was not checked.
+The IronRDP client falls back to the gateway whenever DirectStream fails to connect, which Windows App was not seen to do, unless that fallback is turned off (see [What IronRDP implements](#what-ironrdp-implements)).
 
 ## DTLS and pinning
 
@@ -123,8 +202,38 @@ The calling stack signals through two services: a push channel (Trouter) that de
 - Frames use Socket.IO 0.9 syntax: `<type>:<id>[+]:<endpoint>:<data>`.
   Events are `5:<id>+::{"name":...,"args":[...]}`, messages `3:::<json>`, heartbeats `2::`, and close `0::`.
 - The service announces the connection with the event `trouter.connected`, whose first argument carries `id`, `surl` (the callback base URL), `reconnectUrl`, and `ccid` (all required), and `curlb`, `se`, `ttl` (default -1), `dur`, `poll`, and `pollInterval` (default 40) when present.
-  The event `trouter.reconnect` names a new URL.
+  The event `trouter.reconnect` asks for a new connection, as described below.
 - A callback arrives as a JSON object `{id, method, url, headers, body}` (plus an optional `shortUrl`), and the client answers with `{id, status, headers, body}`.
+
+When a connection drops, the Trouter client of `DirectStream.dll` connects again by itself.
+The addresses in this list are in the copy Windows App 2.0.1750.0 ships.
+
+- Its connection loop (`0x1803F2A0C`) counts a connection or connection attempt that ends less than two minutes after it started as a failure; the two minutes are offset `0x178` of its configuration, 120000 ms by default (`0x1803DFBBC`).
+  After the n-th failure in a row, counted from 0, the next attempt waits `1000 << n` ms, and 120000 ms from the seventh failure on, plus `delay * ((r & 0x3FF) - 512) / 1024` for a random `r` (`0x1803E1358`).
+  A later end sets the failures back to 0, and the next attempt starts at once.
+- An attempt returns to the previous connection's `reconnectUrl` when that connection's `se`, kept in whole seconds, is more than an hour away and its `ttl` is not between 1 and 3599, and goes to the configured connect URL otherwise (`0x1803E2224`).
+  From the third failure in a row on, or when a configuration flag (offset `0x1A8`, off by default) is set, it drops the URL's query.
+  It then adds `ccid=` with the previous connection's `ccid` unless the URL already has one (`0x1803E1AA0`), and `epid` with the endpoint ID when it has one; `X-ConnectionAttempts` counts the attempts (`0x1803EAB60`).
+- The endpoint ID is the one the client's host passes when it opens the client (`0x1803ED8B0`, logged as `epid:%s,act:%d`, from the host's slot `+0x108` in `0x1803DA868`).
+  The host, `TrouterModule`'s (vtable `0x1808D5120`, slot `+0x108` is `0x180117050`), takes it at construction from a stack service (service 22, slot `+0x68`, in `0x18011575C`) given the account's identity; what that service returns was not traced.
+- An attempt that has not received `trouter.connected` one second after `ConnectionTimeoutMilliseconds` fails with error 1 and status 50, and counts as a failure like any other (`0x1803F2A0C`, from `0x1803F3C04`).
+  The setting is offset `0x120` of the configuration, 30000 ms by default and no less than 5000 ms (`0x1803DFD59`, `0x1803E0520`); the loop wakes up when the setting runs out (the check runs when the loop does), and the `trouter.connected` handler (`0x1803EBC70`) clears the attempt's connecting flag (`0x1803EBFFE`).
+- No limit on the attempts was found in that loop.
+  `*Lib/Trouter/MaxReconnectCount` is read as an integer kept only when greater than 0 (`0x1801194BC`), 0 by default (`0x1801155E8`), and copied into offset `0xF4` of the client's configuration (`0x1803DFFE9`, -1 before that, `0x1803DFD0D`), which only slot `+0x20` of the configuration's vtable (`0x18090C920`, getter `0x1803E0390`) reads; no caller of that slot was identified, so its use was not recovered.
+- When an attempt fails with HTTP 401 (error 11 or 5 with status 401, from the two transports, `0x180400E80` and `0x180404F30`), the loop drops the token, keeps the response's `WWW-Authenticate` header (offset `0x150` of the client, from the connection's offset `0xF0`, `0x1803EB820`), and runs again at once (`0x1803F2670`, up to 10 times).
+  The first 401 after another kind of end clears the failures and does not wait; a 401 after a 401 counts as a failure.
+- Without a token the loop does not connect: it asks its host for one (`authReq`, slot 0 of the host interface, `0x1803D7690`, logged as `authtoken-request` with `requiresNewToken` when it had a token and `hasChallenges` when it kept a challenge).
+  It gives a request 60 seconds, and spaces the requests by the same backoff as the connection attempts, counting the requests since it last received a token; a token (`0x1803EE3D0`, logged as `authSet`) clears that count and starts the connection loop.
+- `TrouterModule`'s host (`0x180119D50`, then `0x18011B740`) asks the stack's token manager (service 21, slot `+0xA8`, `0x1801B73D0`) for the account's token, passing the token it last received when the client asks for a new one.
+  The manager returns its cached token unless it has none, or it was passed a token and its cached token is that one; then it raises `APIEVENT_SKYPE_TOKEN_REQUIRED_SLIMCORE` (279, `0x1801B771C`), which the session handler reports as `OnSkypeTokenRequired` (`0x1800C4C48`; the link from the event to that function was not traced).
+  `rdclientax.dll` handles every token request the same way (`DirectStreamStack::HandleTokenRequired`, `0x1805262C0`, logging the kind only, then `0x1803FC040`): it acquires a new Entra ID token for the DirectStream login and passes it to the stack with `UpdateToken`.
+  With the `UseRequestTokenApi` setting on, the host is asked through slot 1 with the request (`0x1803D78B0`, then `0x180119C30` and `0x18011B300`, which passes `TROUTER` to the token manager's slot `+0xB8`) instead.
+- The event `trouter.reconnect` (`0x1803EBC70`) takes exactly one argument; any other count is an error that drops the connection.
+  From an object argument it reads `target`, and for `host` also `url`; `0x1803F0B70` then asks the host to reconnect to the current connection's URL for `self`, to the configured connect URL for `global`, and to `url` for `host`, and does nothing for anything else.
+  The host (`0x1803D9E20`) stops the client and starts a new one with that URL (`0x1803DA868`).
+- The calling layer only takes note: its Trouter listener (`0x18022BD44`) marks Trouter as disconnected, and on `TrouterReconnected` refreshes its push registration.
+  The call leg's event names include `TrouterDisconnected` and `TrouterUrlChanged` (`0x1804D1ED0`).
+  No call end on a dropped connection was found, nor any new publication of the call's callback links; what a call does when the `surl` changes was not traced.
 
 ### Conversation request
 
@@ -251,7 +360,7 @@ The payload is H.264 packetized per [RFC 6184]; the session description names it
 The `Microsoft::Windows::RDS::DsGfx` dynamic channel carries graphics signalling only.
 Its stream creation PDU names a DirectStream media channel, `applicationsharing-video` by default, and the video travels over that media channel; the DirectStream library decodes it on the client's Direct3D 11 device.
 The DsGfx plugin reaches the media channel through `IDirectStreamMediaControl` (IID `eeae5dee-7c26-457d-854d-17c58903ea01`), whose methods are `RegisterCallback`, `OpenMediaChannelWithSink`, `CloseMediaChannel`, `GetMediaClock`, and `SubmitReport`.
-When the DsGfx receiver starts, it opens the media channel with its sink unless it is already open, in which case it only registers its callbacks.
+When the DsGfx receiver starts, it opens the media channel with its sink unless it still holds the sink of an earlier start, in which case it only registers its callbacks; see [How a stream gets its video](#how-a-stream-gets-its-video).
 The client turns DirectStream media on by advertising extended capabilities with an encoder local context `{1b2ac62b-8902-4341-9f34-c72c0ab8993e}`, unless the `FeatureFlags\DisableDirectStreamMedia` registry value is set.
 
 ### Encoder local context
@@ -270,7 +379,7 @@ IronRDP sends the 12.1 and 12.2 sets with this local context only once DirectStr
 
 - The transport reports a media channel the peer offers with `channel_available`; the first report of a name is when the DsGfx client must be told, through `DsGfxClient::media_channel_available` (see [DsGfx channel](#dsgfx-channel)).
 - When `DsGfxHandler::start_stream` asks for the stream, the embedder opens the channel with a `MediaFrameSink`.
-- The transport hands each decoded frame to `deliver`, which routes it to the sink of that channel, or to `deliver_from` with the RTP synchronization source the frame came from, so a sink can tell the sources of a shared channel apart.
+- The transport hands each decoded frame to `deliver`, which routes it to the sink of that channel, or to `deliver_from` with the RTP synchronization source the frame came from; the IronRDP client's sink, like Windows App's, does not tell sources apart.
 
 ## DsGfx channel
 
@@ -458,6 +567,33 @@ Whether Windows App skips a stream already marked available was not recovered.
 IronRDP marks the first stream on the channel not yet marked, or the first stream on it when all are, so an embedder that reports a shared channel once per stream makes every stream on it available.
 The IronRDP client does so for each stream create that names an offered channel, including one created after every earlier stream on the channel was destroyed.
 
+### How a stream gets its video
+
+The addresses in this section are in `rdclientax.dll`.
+
+The first stream start of a stream creates its decoder output, its receiver, and the stream object (`0x1804A6B60`); the receiver (`0x1804B95F0`) keeps the stream's media channel name.
+Starting the receiver (`DsGfxReceiver::Start`, `0x1804B9DB0`) creates a `DsGfxStreamSink` (`0x1804BC390`) and passes it with that name to `OpenMediaChannelWithSink` (vtable `+0x48`).
+Only when the receiver still holds the sink of an earlier start does it skip the call and register its callbacks on that sink again ("DS media channel already open").
+The sink only advertises picture formats, `DXGI_FORMAT_B8G8R8A8_UNORM` (87) and `DXGI_FORMAT_NV12` (103) up to 16384 by 16384 pixels (`0x1804BEC50`, `0x1804C1F80`); nothing in it names an RTP source or a DsGfx stream.
+
+`IDirectStreamMediaControl` is implemented in `rdclientax.dll` itself, by `DirectStreamSession`:
+
+- When the DirectStream library reports stream descriptors (`OnStreamDescriptorsAdded`, `0x180537610`), the session takes each one of direction 1 whose media type is `{7229bf96-58e7-4b24-99d3-3d3f9543cd19}`, creates a receive stream for it, files the stream under the descriptor's label, and reports the label as an available media channel (`RaiseMediaChannelAvailable`, `0x1805395C0`).
+- `OpenMediaChannelWithSink` (`0x180532430`) fails with `0x800700B7` (`HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)`, "Open media channel with sink called on already opened channel") when the name is in its list of open channels, and with `0x80070490` (`HRESULT_FROM_WIN32(ERROR_NOT_FOUND)`) when no receive stream has that label.
+  Otherwise it registers the sink with the label's receive stream, starts that stream, and adds the name to the open list.
+- `CloseMediaChannel` (`0x180532B40`) stops the receive stream, unregisters the sink, and forgets both the name and the label's receive stream.
+
+So a media channel is one receive stream of the DirectStream library, named by its label, and it feeds exactly one sink.
+The client does not tell RTP sources apart: every picture the library decodes for the receive stream reaches the one DsGfx stream whose receiver opened the channel.
+How the library assigns RTP packets to the receive stream happens inside `DirectStream.dll` and was not followed; that the label is the media line's `a=label` is inferred from the answer's `applicationsharing-video` label.
+
+When two streams name the same media channel, the receiver of the second one gets `0x800700B7`, so its stream start fails ("Stream start failed", `0x1804A5014` in the stream start handler and `0x1804A5B0C` at a virtual desktop update) and the stream shows nothing.
+At a virtual desktop update a failing start also ends the loop, so the streams after it in the stream map are not started (`0x1804A5AFF`).
+Nothing on that path cancels the stream's initial timeout, so with stream timeouts negotiated such a stream should end the session with code 527 (inferred from [Stream timeouts](#stream-timeouts), not traced).
+A stream stop (`DsGfxStream::Stop`, `0x1804AE770`, then `DsGfxReceiver::Stop`, `0x1804BA590`) clears the sink's callbacks and keeps the channel open with the stream's sink, so a stopped stream keeps its channel.
+The channel closes when the receiver is released (`DsGfxReceiver::Terminate`, `0x1804BABF0`, then `ReleaseExternalDsResources`, `0x1804BACE0`): a stream destroy (`0x1804A5540`) drops the stream and so its receiver, and the channel's close (`0x1804A2E80`) and the session's termination (`0x1804A38C0`) release the streams' resources.
+After that close the label has no receive stream until the library reports its descriptor again.
+
 ### Stream timeouts
 
 The initial timeout of a stream runs from its stream create PDU until its first decoded frame, a stream stop, or a stream destroy.
@@ -475,8 +611,12 @@ Its renderer's `ResizeOutput` sets the desktop size, so the IronRDP client treat
 The client crops a decoded picture to its stream size when the picture only pads that size to whole 16-pixel macroblocks, and otherwise scales the picture to the stream size with nearest-neighbour sampling.
 It converts NV12 pictures with the BT.601 limited-range matrix, the H.264 default without colour description.
 
-When several streams share a media channel, the client tells them apart by RTP synchronization source ([RFC 3550] section 3): a new source goes to the earliest started stream on the channel that has none, or replaces the source of the only stream running on it.
-How DirectStream itself associates a stream with its video was not recovered.
+The client gives a stream its video as [How a stream gets its video](#how-a-stream-gets-its-video) records: the first stream it starts on a media channel opens the channel with a sink of its own, every picture of the channel goes to that stream while it runs, a stop only hides the pictures, and the stream's destroy closes the channel.
+Another stream on the channel does not start while the channel is open.
+Its initial timeout is cleared when its start is refused, so it never ends the session: that Windows App ends the session with code 527 for it is inferred, not traced, and the client does not end a session whose first stream still runs on that inference.
+`DsGfxHandler::start_stream` reports no failure, so unlike Windows App such a stream start still resizes the output without multi-monitor support, and a virtual desktop update still starts the streams after it.
+The client decodes each RTP synchronization source ([RFC 3550] section 3) of the channel with a decoder of its own, so pictures of several sources do not corrupt each other, and shows the latest picture of any of them.
+It keeps the channel available after closing it, so a stream created later can open it again; Windows App can only once the library reports the label's descriptor again.
 
 [RFC 3550]: https://www.rfc-editor.org/rfc/rfc3550#section-3
 
@@ -487,7 +627,23 @@ SRTP and SRTCP come from `ironrdp-srtp`, re-exported as `srtp`; besides the two 
 
 `ironrdp-directstream-tokio` signals through Trouter and the conversation service, connects ICE (with STUN and UDP TURN servers from orchestration), runs DTLS 1.2 through `dimpl` pinned to the orchestration certificate, and opens the data channel in the protocol the answer selects: the `main-channel` SCTP data channel or the RTP data mode.
 It offers both ` rtp sctp` and its RTP SSRCs; a tie goes to SCTP.
+Its connection errors carry a `ConnectFailure` with the disconnect reason Windows App reports: 516 when its 180-second connection timeout runs out, and 527 when the connect budget does.
+`ironrdp-directstream` exposes the disconnect reason table as `session::disconnect_reason`, which `CloseReason::disconnect_reason` applies to a terminated session, and reads the call leg's `end` callback with `ngc::CallEnd`, whose `result_code` applies the call end table.
+`Ic3Signaling` reports a call end through `Signaling::termination`, from the call leg's `end` callback or the conversation's `conversationEnd` callback, which `CallEnd` reads too; like Windows App it ends the session on a 409, and it does not spare a 403 with subcode 6150.
+`trouter::Reconnect` schedules Trouter connection attempts as above, and `Ic3Signaling` reconnects a dropped Trouter connection on that schedule, without an `epid`, and keeps reading the call's ends from the new connection; it does not publish new callback links when the `surl` changes.
+It gives each attempt `trouter::ATTEMPT_TIMEOUT` (31 seconds, `Ic3Config::trouter_attempt_timeout`) to receive `trouter.connected`.
+When the service refuses an attempt with HTTP 401, it asks its token source for a `TokenPurpose::Refresh` token, spacing the requests and bounding each by `Ic3Config::token_request_timeout`, `trouter::TOKEN_REQUEST_TIMEOUT` by default, as above, and connects with the new token, which the conversation request then uses too.
+When the service refuses its first connection with HTTP 401, it asks for a `TokenPurpose::Refresh` token once, within the same bound, and connects with that token, failing the login if the service refuses it too or none comes in time.
+Its closing frame to a connection it leaves gets no more than an attempt's timeout.
+On `trouter.reconnect`, which `trouter::ReconnectTarget` reads, it replaces the connection with one to the named URL, starting again from the first attempt without a `ccid`, as its first connection does, and drops that URL's query from the third failure in a row on, with `Reconnect::fresh_url`, until a connection is described; it falls back to that URL on later reconnections.
+Before the data channel opens, `connect_session` then fails with a `ConnectFailure` carrying the terminated session's disconnect reason.
+After it opens, the connection's `termination` keeps the Trouter connection open, and `SessionChannel` fails the data channel's reads with `SessionTerminated`, which carries the disconnect reason.
 `spawn_video_receiver` decrypts and depacketizes the video and hands access units to a caller-supplied decoder, whose frames reach `MediaChannels`.
+
+The IronRDP client falls back to the gateway when DirectStream fails, logging the disconnect reason, so that a session host the gateway still reaches connects.
+Windows App does not: it ends the connection with the disconnect reason.
+With `ConfigBuilder::with_direct_stream_gateway_fallback(false)` the IronRDP client does the same, and the connection fails with an error whose source is the `ConnectFailure`.
+Once connected, the client reads RDP through `SessionChannel`, and a call end ends the session without reconnecting, with an error whose source is the `SessionTerminated`.
 
 ## Not recovered
 
@@ -504,4 +660,8 @@ It offers both ` rtp sctp` and its RTP SSRCs; a tie goes to SCTP.
 - The meaning of `EnableDirectStreamCapabilitiesCheck` and `EnableDirectStreamIncrementalMonitorUpdates` beyond their names.
 - Any meaning of the DsGfx `SurfaceId`, the stream create `Size` and `Rect`, and the stream start `Rect.Size` beyond logging.
 - What the server does differently for DsGfx capability versions 1 and 2.
-- How a stream maps to the RTP source of its video when streams share a media channel.
+- How the DirectStream library assigns the RTP packets of a media line to the receive stream of its label, and what it decodes when the line carries several RTP sources.
+- The names of the call states in which a bodiless `end` callback gives code 0 rather than 603 (IronRDP reads it as 603), which call ends the stack generates itself, and whether a `conversationEnd` callback's code and subcode reach the session-terminated event unchanged.
+- The use of `MaxReconnectCount` (IronRDP sets no limit), what a call does when Trouter reconnects under another `surl`, and which endpoint ID the Trouter client sends as `epid` (IronRDP sends none).
+- Whether the client a `trouter.reconnect` event starts sends a cached `ccid` and falls back to the named URL or to the configured one on later reconnections, and what a `host` target without a `url` does (IronRDP ignores it).
+- What the conversation flag bit `0x40` at offset 1124 stands for, and whether anything reads the `Location` of a 409 `conversationEnd`.

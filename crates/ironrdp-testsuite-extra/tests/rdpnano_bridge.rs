@@ -347,7 +347,7 @@ fn tls_server() -> RdpServer {
 }
 
 /// Client configuration for `destination`, naming `bridge` as the Nano bridge endpoint.
-fn ironrdp_client_config(destination: SocketAddr, bridge: SocketAddr) -> ironrdp_client::config::Config {
+fn ironrdp_client_config(destination: SocketAddr, bridge: SocketAddr) -> ironrdp_client::config::ConfigBuilder {
     use ironrdp_client::config::{ClipboardType, ConfigBuilder, Destination};
     use ironrdp_client::nano_bridge::{BRIDGE_PROPERTY, CONNECTION_ID_PROPERTY};
 
@@ -366,8 +366,6 @@ fn ironrdp_client_config(destination: SocketAddr, bridge: SocketAddr) -> ironrdp
         .with_clipboard(ClipboardType::Disable)
         .with_property_set(&properties)
         .expect("bridge properties")
-        .build()
-        .expect("client configuration")
 }
 
 /// Runs `ironrdp-client` until it reports the connection up.
@@ -412,7 +410,12 @@ async fn client_carries_the_rdp_connection_over_the_bridge() {
             let _ = Box::pin(rdp_server.run_connection(stream)).await;
         });
 
-        client_connects(ironrdp_client_config(destination, bridge_addr)).await;
+        client_connects(
+            ironrdp_client_config(destination, bridge_addr)
+                .build()
+                .expect("client configuration"),
+        )
+        .await;
         server_task.abort();
     });
     tokio::time::timeout(TEST_TIMEOUT, session)
@@ -436,9 +439,87 @@ async fn client_falls_back_to_tcp_when_the_bridge_does_not_answer() {
         });
         let destination = handle.local_addr().await.unwrap().expect("server address");
 
-        client_connects(ironrdp_client_config(destination, bridge_addr)).await;
+        client_connects(
+            ironrdp_client_config(destination, bridge_addr)
+                .build()
+                .expect("client configuration"),
+        )
+        .await;
         drop(silent);
         server_task.abort();
+    });
+    tokio::time::timeout(TEST_TIMEOUT, session)
+        .await
+        .expect("test timed out");
+}
+
+// oracle: mutant TCP fallback bounded by what is left of the bridge connection's timeout
+#[tokio::test]
+async fn bridge_connection_that_times_out_falls_back_to_tcp_with_a_timeout_of_its_own() {
+    use ironrdp_client::rdp::{RdpClient, RdpOutputEvent};
+
+    let timeout = Duration::from_secs(4);
+    // Longer than half the timeout, so the TCP connection completes only under a timer that started when it connected.
+    let tcp_delay = Duration::from_millis(2500);
+    let local = tokio::task::LocalSet::new();
+    let session = local.run_until(async {
+        // The bridge connects, then nothing answers the RDP connection over it.
+        let bridge_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bridge_addr = bridge_socket.local_addr().unwrap();
+        let bridge_task = tokio::task::spawn_local(async move {
+            let _stream = accept_bridge(
+                UdpPeer::listening(bridge_socket),
+                BridgeOptions::new(0, BridgeDtls::Disabled),
+            )
+            .await
+            .expect("server bridge");
+            core::future::pending::<()>().await;
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination = listener.local_addr().unwrap();
+        let tcp_task = tokio::task::spawn_local(async move {
+            let (stream, _) = listener.accept().await.expect("TCP fallback");
+            tokio::time::sleep(tcp_delay).await;
+            let mut rdp_server = tls_server();
+            let _ = Box::pin(rdp_server.run_connection(stream)).await;
+        });
+
+        let config = ironrdp_client_config(destination, bridge_addr)
+            .with_connection_timeout(timeout)
+            .build()
+            .expect("client configuration");
+        let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
+        let client_task = tokio::task::spawn_local(RdpClient::new(config, output_tx).run());
+        let started = tokio::time::Instant::now();
+        loop {
+            match output_rx.recv().await.expect("the client is running") {
+                RdpOutputEvent::Connected => break,
+                RdpOutputEvent::ConnectionFailure(error) => panic!("the client failed to connect: {error:?}"),
+                RdpOutputEvent::Terminated(result) => panic!("the client terminated: {result:?}"),
+                _ => {}
+            }
+        }
+        assert!(
+            timeout + tcp_delay <= started.elapsed(),
+            "the bridge connection timed out before the client fell back"
+        );
+
+        // Past the TCP connection's deadline, the connected session is still running.
+        let outlived = tokio::time::timeout(timeout * 2, async {
+            loop {
+                match output_rx.recv().await {
+                    Some(RdpOutputEvent::ConnectionFailure(error)) => panic!("the connected client failed: {error:?}"),
+                    Some(RdpOutputEvent::Terminated(result)) => panic!("the connected client terminated: {result:?}"),
+                    Some(_) => {}
+                    None => panic!("the client stopped"),
+                }
+            }
+        })
+        .await;
+        assert!(outlived.is_err(), "the session outlives the connection timeout");
+        client_task.abort();
+        bridge_task.abort();
+        tcp_task.abort();
     });
     tokio::time::timeout(TEST_TIMEOUT, session)
         .await

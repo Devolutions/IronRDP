@@ -25,7 +25,8 @@ use ironrdp_rpc::ipc::{
     AgentError, KeyFilter, MAX_CLIPBOARD_HTML_BYTES, MAX_CLIPBOARD_IMAGE_BYTES, MAX_UNICODE_TEXT_CHARS,
     NowExecutionKind, NowExecutionRequest, NowStream, OperationEvent, OperationEventKind, OperationInfo,
     OperationState, Payload, PenContactRequest, PenFrameRequest, PropValue, RailEvent, RailEventKind,
-    RailExecuteRequest, Request, Response, TouchContactRequest, TouchFrameRequest,
+    RailExecuteRequest, RailWindowAction, RailWindowControlRequest, RailWindowInfo, RailWindowList, Request, Response,
+    TouchContactRequest, TouchFrameRequest,
 };
 use ironrdp_rpc::transport::{self, Endpoint};
 
@@ -452,6 +453,46 @@ enum RailCommand {
         #[arg(long, default_value_t = 0)]
         flags: u16,
     },
+    /// List the RemoteApp windows the server announced.
+    Windows,
+    /// Ask the server to act on one announced RemoteApp window.
+    Window {
+        /// Window ID, decimal or `0x`-prefixed hexadecimal.
+        #[arg(value_parser = parse_u32)]
+        window_id: u32,
+        #[command(subcommand)]
+        action: RailWindowCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum RailWindowCommand {
+    /// Bring the window to the foreground.
+    Activate,
+    /// Close the window (`SC_CLOSE`).
+    Close,
+    /// Minimize the window (`SC_MINIMIZE`).
+    Minimize,
+    /// Maximize the window (`SC_MAXIMIZE`).
+    Maximize,
+    /// Restore the window (`SC_RESTORE`).
+    Restore,
+    /// Move or resize the window to a rectangle in server desktop coordinates, right and bottom exclusive.
+    Move {
+        #[arg(long, allow_negative_numbers = true)]
+        left: i16,
+        #[arg(long, allow_negative_numbers = true)]
+        top: i16,
+        #[arg(long, allow_negative_numbers = true)]
+        right: i16,
+        #[arg(long, allow_negative_numbers = true)]
+        bottom: i16,
+    },
+    /// Send a raw `SC_*` system command value, decimal or `0x`-prefixed hexadecimal.
+    Command {
+        #[arg(value_parser = parse_scancode)]
+        command: u16,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -593,6 +634,10 @@ struct DaemonArgs {
     #[cfg(windows)]
     #[arg(long = "rdpdr-drive", value_name = "NAME=VOLUME_ROOT", value_parser = parse_rdpdr_drive)]
     rdpdr_drives: Vec<ironrdp_daemon::daemon::RdpdrDriveConfig>,
+    /// Existing absolute directory exposed as the download-only RDPDR device DL.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[arg(long, value_name = "DIRECTORY", value_parser = parse_rdpdr_download_dir)]
+    rdpdr_download_dir: Option<PathBuf>,
     /// Enable Windows WinSCard smartcard redirection for every connect (Windows only).
     ///
     /// Equivalent to preloading `ironrdp_smartcard:i:1`. Connect can still disable with
@@ -907,6 +952,14 @@ fn apply_prop_overrides(properties: &mut PropertySet, overrides: Vec<PropOverrid
 fn parse_scancode(input: &str) -> Result<u16, core::num::ParseIntError> {
     if let Some(hex) = input.strip_prefix("0x").or_else(|| input.strip_prefix("0X")) {
         u16::from_str_radix(hex, 16)
+    } else {
+        input.parse()
+    }
+}
+
+fn parse_u32(input: &str) -> Result<u32, core::num::ParseIntError> {
+    if let Some(hex) = input.strip_prefix("0x").or_else(|| input.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16)
     } else {
         input.parse()
     }
@@ -1506,6 +1559,10 @@ fn daemon_settings(args: DaemonArgs) -> anyhow::Result<crate::daemon_lifecycle::
     let drives = args.rdpdr_drives;
     #[cfg(not(windows))]
     let drives = Vec::new();
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    let download_dir = args.rdpdr_download_dir;
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    let download_dir = None;
     #[cfg(windows)]
     let smartcard = args.smartcard;
     #[cfg(not(windows))]
@@ -1514,8 +1571,18 @@ fn daemon_settings(args: DaemonArgs) -> anyhow::Result<crate::daemon_lifecycle::
         overlay,
         skip_certificate_check: args.skip_certificate_check,
         rdpdr_drives: drives,
+        rdpdr_download_dir: download_dir,
         smartcard,
     })
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+fn parse_rdpdr_download_dir(input: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(input);
+    if !path.is_absolute() || !path.is_dir() {
+        return Err("rdpdr download directory must be an existing absolute directory".to_owned());
+    }
+    Ok(path)
 }
 
 async fn run_daemon_foreground(endpoint: Endpoint, args: DaemonArgs) -> anyhow::Result<()> {
@@ -2090,6 +2157,29 @@ async fn run_rail(endpoint: &Endpoint, args: RailArgs) -> anyhow::Result<()> {
             arguments: arguments.unwrap_or_default(),
             flags,
         }),
+        RailCommand::Windows => Request::RailWindows,
+        RailCommand::Window { window_id, action } => {
+            let action = match action {
+                RailWindowCommand::Activate => RailWindowAction::Activate,
+                RailWindowCommand::Close => RailWindowAction::SystemCommand(SC_CLOSE),
+                RailWindowCommand::Minimize => RailWindowAction::SystemCommand(SC_MINIMIZE),
+                RailWindowCommand::Maximize => RailWindowAction::SystemCommand(SC_MAXIMIZE),
+                RailWindowCommand::Restore => RailWindowAction::SystemCommand(SC_RESTORE),
+                RailWindowCommand::Move {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                } => RailWindowAction::Move {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                },
+                RailWindowCommand::Command { command } => RailWindowAction::SystemCommand(command),
+            };
+            Request::RailWindowControl(RailWindowControlRequest { window_id, action })
+        }
     };
     let response = transport::send_request(endpoint, &request).await?;
     let payload = match response {
@@ -2097,6 +2187,52 @@ async fn run_rail(endpoint: &Endpoint, args: RailArgs) -> anyhow::Result<()> {
         Response::Err(error) => return Err(DaemonRequestError(error).into()),
     };
     print_rail_payload(payload, format)
+}
+
+// [MS-RDPERP] 2.2.2.6.3 system command values.
+const SC_MINIMIZE: u16 = 0xF020;
+const SC_MAXIMIZE: u16 = 0xF030;
+const SC_CLOSE: u16 = 0xF060;
+const SC_RESTORE: u16 = 0xF120;
+
+fn rail_window_json(window: &RailWindowInfo) -> serde_json::Value {
+    serde_json::json!({
+        "window_id": window.window_id,
+        "owner_window_id": window.owner_window_id,
+        "title": window.title,
+        "x": window.x,
+        "y": window.y,
+        "width": window.width,
+        "height": window.height,
+        "visible": window.visible,
+        "z_index": window.z_index,
+        "active": window.active,
+    })
+}
+
+fn print_rail_windows(list: &RailWindowList) {
+    println!("generation: {}", list.generation);
+    for window in &list.windows {
+        let title = window.title.as_deref().unwrap_or("");
+        // Window titles come from the remote peer.
+        // `escape_debug` keeps printable Unicode readable while escaping terminal control sequences and newlines.
+        let escaped_title = title.escape_debug();
+        println!(
+            "0x{:08x}{} z={} owner={} {} {},{} {}x{}{}{escaped_title}",
+            window.window_id,
+            if window.active { " active" } else { "" },
+            window.z_index.map_or_else(|| "-".to_owned(), |z| z.to_string()),
+            window
+                .owner_window_id
+                .map_or_else(|| "-".to_owned(), |owner| format!("0x{owner:08x}")),
+            if window.visible { "visible" } else { "hidden" },
+            window.x,
+            window.y,
+            window.width,
+            window.height,
+            if title.is_empty() { "" } else { " " },
+        );
+    }
 }
 
 fn print_rail_payload(payload: Payload, format: OutputFormat) -> anyhow::Result<()> {
@@ -2128,6 +2264,8 @@ fn print_rail_payload(payload: Payload, format: OutputFormat) -> anyhow::Result<
                     launch.launch_id, launch.executable, launch.flags
                 );
             }
+            Payload::RailWindows(list) => print_rail_windows(&list),
+            Payload::Empty => println!("ok"),
             _ => anyhow::bail!("unexpected response to RAIL request"),
         },
         OutputFormat::Json => {
@@ -2149,6 +2287,12 @@ fn print_rail_payload(payload: Payload, format: OutputFormat) -> anyhow::Result<
                     "type": "rail_launch",
                     "launch": rail_launch_json(&launch),
                 }),
+                Payload::RailWindows(list) => json!({
+                    "type": "rail_windows",
+                    "generation": list.generation,
+                    "windows": list.windows.iter().map(rail_window_json).collect::<Vec<_>>(),
+                }),
+                Payload::Empty => json!({ "type": "ok" }),
                 _ => anyhow::bail!("unexpected response to RAIL request"),
             };
             println!("{}", serde_json::to_string(&value)?);
@@ -2184,6 +2328,15 @@ fn print_rail_payload(payload: Payload, format: OutputFormat) -> anyhow::Result<
                     "launch": rail_launch_json(&launch),
                 }))?
             ),
+            Payload::RailWindows(list) => {
+                for window in &list.windows {
+                    let mut value = rail_window_json(window);
+                    value["type"] = json!("rail_window");
+                    value["generation"] = json!(list.generation);
+                    println!("{}", serde_json::to_string(&value)?);
+                }
+            }
+            Payload::Empty => println!("{}", serde_json::to_string(&json!({ "type": "ok" }))?),
             _ => anyhow::bail!("unexpected response to RAIL request"),
         },
     }
@@ -2974,6 +3127,7 @@ fn print_payload(payload: Payload) {
         Payload::RailLaunch(launch) => {
             println!("queued RAIL launch {}: {}", launch.launch_id, launch.executable);
         }
+        Payload::RailWindows(list) => print_rail_windows(&list),
         Payload::ClipboardText(text) | Payload::ClipboardHtml(text) => match text {
             Some(text) => println!("{text}"),
             None => println!("(empty)"),
@@ -3150,6 +3304,39 @@ mod tests {
         assert!(!should_auto_start(Backend::Daemon, true, false, false));
         assert!(!should_auto_start(Backend::Daemon, false, true, false));
         assert!(!should_auto_start(Backend::ActiveX, false, false, true));
+    }
+
+    // oracle: mutant accepting an invalid or ambiguous download directory.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn daemon_download_directory_is_explicit_and_unambiguous() {
+        let directory = std::env::current_dir().expect("directory");
+        let path = directory.to_str().expect("UTF-8");
+        let cli = Cli::try_parse_from(["ironrdp-agent", "daemon", "start", "--rdpdr-download-dir", path])
+            .expect("download option");
+        let Some(Command::Daemon(super::DaemonCommand::Start(args))) = cli.command else {
+            panic!("expected daemon start");
+        };
+        let settings = super::daemon_settings(args.daemon).expect("settings");
+        assert_eq!(settings.rdpdr_download_dir.as_ref(), Some(&directory));
+        assert!(Cli::try_parse_from(["ironrdp-agent", "daemon", "start", "--rdpdr-download-dir"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "ironrdp-agent",
+                "daemon",
+                "start",
+                "--rdpdr-download-dir",
+                path,
+                "--rdpdr-download-dir",
+                path,
+            ])
+            .is_err()
+        );
+        for invalid in ["", "relative", "/nonexistent-ircef-download-directory"] {
+            assert!(
+                Cli::try_parse_from(["ironrdp-agent", "daemon", "start", "--rdpdr-download-dir", invalid]).is_err()
+            );
+        }
     }
 
     #[tokio::test]

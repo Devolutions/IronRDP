@@ -104,7 +104,7 @@ rdsext = ["dep:ironrdp-rdsext", "dep:ironrdp-rdsext-native"]
 tsmf = ["dep:ironrdp-rdpev", "dep:ironrdp-rdpev-native"]
 # Azure Virtual Desktop multimedia redirection (com.microsoft.rdc.dvc.mmr.1), registered only when enabled in the
 # configuration and when the platform has media decoders (Media Foundation on Windows).
-mmr = ["dep:ironrdp-mmr", "dep:ironrdp-rdpev", "dep:ironrdp-rdpev-native", "ironrdp-rdpev-native/mmr"]
+mmr = ["dep:ironrdp-mmr", "dep:ironrdp-rdpev-native", "ironrdp-rdpev-native/mmr"]
 cloud = [
     "dep:base64",
     "dep:picky",
@@ -259,7 +259,7 @@ ironrdp-mstsgu = { path = "../ironrdp-mstsgu", version = "0.1.1", optional = tru
 ironrdp-rdpnano = { path = "../ironrdp-rdpnano", version = "0.1.0", optional = true }
 ironrdp-rdpnano-tokio = { path = "../ironrdp-rdpnano-tokio", version = "0.1.0", optional = true }
 ironrdp-directstream = { path = "../ironrdp-directstream", version = "0.1.0", optional = true } # public
-ironrdp-directstream-tokio = { path = "../ironrdp-directstream-tokio", version = "0.1.0", optional = true }
+ironrdp-directstream-tokio = { path = "../ironrdp-directstream-tokio", version = "0.1.0", optional = true } # public
 ironrdp-dvc-pipe-proxy = { path = "../ironrdp-dvc-pipe-proxy", version = "0.7", optional = true }
 ironrdp-rdpeusb-native = { path = "../ironrdp-rdpeusb-native", version = "0.1", optional = true } # public
 ironrdp-rdptwain-native = { path = "../ironrdp-rdptwain-native", version = "0.1.0", optional = true } # public
@@ -292,7 +292,7 @@ ironrdp-rdsext = { path = "../ironrdp-rdsext", version = "0.1.0", optional = tru
 ironrdp-rdsext-native = { path = "../ironrdp-rdsext-native", version = "0.1.0", optional = true } # public
 # TSMF video redirection
 ironrdp-rdpev = { path = "../ironrdp-rdpev", version = "0.1.0", optional = true }
-ironrdp-rdpev-native = { path = "../ironrdp-rdpev-native", version = "0.1.0", optional = true }
+ironrdp-rdpev-native = { path = "../ironrdp-rdpev-native", version = "0.1.0", optional = true } # public
 ironrdp-mmr = { path = "../ironrdp-mmr", version = "0.1.0", optional = true }
 
 [target.'cfg(windows)'.dependencies]

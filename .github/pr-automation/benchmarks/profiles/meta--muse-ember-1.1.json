@@ -1,0 +1,22 @@
+{
+  "id": "meta/muse-ember-1.1",
+  "source": "https://openrouter.ai/api/v1/models/meta/muse-ember-1.1/endpoints",
+  "observedOn": "2026-12-17",
+  "exampleTag": "meta",
+  "fields": [
+    "name",
+    "tag",
+    "provider_name",
+    "pricing",
+    "service_tier",
+    "context_length",
+    "max_prompt_tokens",
+    "max_completion_tokens",
+    "supported_parameters",
+    "supports_tool_choice"
+  ],
+  "rows": [
+    ["Meta | meta/muse-ember-1.1-20261208","meta","Meta",{"prompt":"0.00000007","completion":"0.00000035","input_cache_read":"0.000000002","discount":0},null,1048576,null,943718,["reasoning","structured_outputs","tool_choice","tools","response_format","reasoning_effort"],{"none":false,"auto":true,"required":false,"function":false}],
+    ["Google | meta/muse-ember-1.1-20261208","google-vertex/global","Google",{"prompt":"0.00000007","completion":"0.00000035","input_cache_read":"0.000000002","discount":0},null,1048576,null,524288,["reasoning","response_format","tools","tool_choice","structured_outputs","reasoning_effort"],{"none":false,"auto":true,"required":false,"function":false}]
+  ]
+}

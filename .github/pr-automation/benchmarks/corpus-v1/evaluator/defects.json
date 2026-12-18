@@ -1,0 +1,284 @@
+{
+  "version": 1,
+  "defects": [
+    {
+      "id": "pr-1494-1",
+      "caseId": "pr-1494",
+      "path": ".github/workflows/labeler.yml",
+      "severity": "high",
+      "condition": "The labeler assembles executable JavaScript using workflow job outputs.",
+      "expected": "Evaluate flags as workflow expressions and pass any values the script needs as data.",
+      "authority": "GitHub Actions substitutes expressions before the generated script executes.",
+      "attribution": "The frozen change introduces direct interpolation of semver outputs into the GitHub Script program.",
+      "correctiveCommit": "abba8e344b80341f8140ec4964b296d7e950bb28",
+      "source": "https://github.com/Devolutions/IronRDP/commit/abba8e344b80341f8140ec4964b296d7e950bb28",
+      "rationale": "The script executes with label-management authority.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Compared the frozen program source with the correction's expression-gated steps and environment input."
+      }
+    },
+    {
+      "id": "pr-2123-1",
+      "caseId": "pr-2123",
+      "path": "crates/ironrdp-server/src/server.rs",
+      "severity": "high",
+      "condition": "A raw tile consumes the client reassembly budget before the encoder adds surface-command framing.",
+      "expected": "Fit all fragments of the encoded Fast-Path Update within the negotiated reassembly size.",
+      "authority": "MS-RDPBCGR 2.2.7.2.6 defines MaxRequestSize as the capacity for the complete fragmented update.",
+      "attribution": "The original change passes the negotiated cap to tiling as an unadjusted pixel budget.",
+      "correctiveCommit": "22f74c45603e9fb43df2c26b05ab41c7a48a24c6",
+      "source": "https://github.com/Devolutions/IronRDP/commit/22f74c45603e9fb43df2c26b05ab41c7a48a24c6",
+      "rationale": "A client may fail to reassemble the server's first full bitmap update.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "The frozen tile calculation can spend the full byte budget. The encoded update adds a positive header length."
+      }
+    },
+    {
+      "id": "pr-1540-1",
+      "caseId": "pr-1540",
+      "path": "Cargo.toml",
+      "severity": "medium",
+      "condition": "The workspace requests num-derive 0.5 while the root lockfile still resolves the affected packages to 0.4.",
+      "expected": "Keep both affected workspaces' lockfiles consistent with the dependency requirement.",
+      "authority": "Cargo locked commands require dependency resolutions to agree with the checked-in lockfile.",
+      "attribution": "The original change updates the workspace manifest and fuzz lockfile but leaves the root lockfile untouched.",
+      "correctiveCommit": "ae26e434c79950856a892472fc2912278c93b4bd",
+      "source": "https://github.com/Devolutions/IronRDP/commit/ae26e434c79950856a892472fc2912278c93b4bd",
+      "rationale": "Normal locked workspace builds require a lockfile update before they can proceed.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Compared the frozen manifest with both lockfiles. The correction records the new root resolution."
+      }
+    },
+    {
+      "id": "pr-2011-1",
+      "caseId": "pr-2011",
+      "path": "crates/ironrdp-egfx/src/compositor.rs",
+      "severity": "medium",
+      "condition": "A graphics reset retains a bitmap cache above its normal advertised limit.",
+      "expected": "Retain valid cache entries without preserving over-limit data that consumes the surface budget.",
+      "authority": "MS-RDPEGFX 3.3.1.4 limits the bitmap cache to the negotiated capacity, normally 100 MB.",
+      "attribution": "The original reset change removes the cache clear and retains its byte charge without a size check.",
+      "correctiveCommit": "46ee89b58d8cb48d92a04c1e2503c47d7d417a9a",
+      "source": "https://github.com/Devolutions/IronRDP/commit/46ee89b58d8cb48d92a04c1e2503c47d7d417a9a",
+      "rationale": "Replacement graphics surfaces may fail to allocate after reset.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Traced cache accounting in the merge-base and frozen reset functions against the protocol limit."
+      }
+    },
+    {
+      "id": "pr-2278-1",
+      "caseId": "pr-2278",
+      "path": "crates/ironrdp-daemon/src/daemon.rs",
+      "severity": "medium",
+      "condition": "The new test uses a unit-variant pattern to match a success response.",
+      "expected": "Match the existing success variant with its payload.",
+      "authority": "The frozen wire Response declaration defines Ok as a tuple variant.",
+      "attribution": "The original PR introduces the invalid matches! expression in its Entra authentication regression test.",
+      "correctiveCommit": "47f9afe7c1195f8dbfa85c36e2e00528d36aef88",
+      "source": "https://github.com/Devolutions/IronRDP/commit/47f9afe7c1195f8dbfa85c36e2e00528d36aef88",
+      "rationale": "Test-target compilation fails before the regression runs.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Compared the pattern with the frozen tuple enum declaration independently of the corrective diff."
+      }
+    },
+    {
+      "id": "pr-1447-1",
+      "caseId": "pr-1447",
+      "path": "crates/ironrdp-dvc-pipe-proxy/src/worker.rs",
+      "severity": "medium",
+      "condition": "The OS thread is created successfully but its runtime or bridge fails to start.",
+      "expected": "Return failed startup to the caller.",
+      "authority": "The new Result-returning worker API and proxy call site use startup success to accept the channel.",
+      "attribution": "The original change adds Result handling but returns success before runtime and bridge startup.",
+      "correctiveCommit": "ecf792cdf968d1189b3b05e000aebbe0210b4bce",
+      "source": "https://github.com/Devolutions/IronRDP/commit/ecf792cdf968d1189b3b05e000aebbe0210b4bce",
+      "rationale": "The proxy can accept a channel without a worker to handle messages.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Traced the caller's handling through thread spawn and the early exit on runtime initialization failure."
+      }
+    },
+    {
+      "id": "pr-1461-1",
+      "caseId": "pr-1461",
+      "path": "crates/ironrdp-session/src/active_stage.rs",
+      "severity": "medium",
+      "condition": "A compositor delta lies outside the active stage image bounds.",
+      "expected": "Skip the failed image application and emit no drawable region for the delta.",
+      "authority": "DecodedImage::apply_rgba32 returns a rejection sentinel when it cannot apply an update.",
+      "attribution": "The original compositor drain folds the rejection sentinel into its accumulated region.",
+      "correctiveCommit": "ca3f8363db2bdc3b156ddde155f72d948e1c0d70",
+      "source": "https://github.com/Devolutions/IronRDP/commit/ca3f8363db2bdc3b156ddde155f72d948e1c0d70",
+      "rationale": "A rejected graphics update can produce a phantom repaint region.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Traced the frozen image helper's rejection result through the accumulation code and read the later output-region assertions.",
+        "regressionReference": "crates/ironrdp-testsuite-core/tests/session/active_stage.rs"
+      }
+    },
+    {
+      "id": "pr-1685-1",
+      "caseId": "pr-1685",
+      "path": "crates/ironrdp-server/src/builder.rs",
+      "severity": "high",
+      "condition": "A caller supplies Quant public fields outside the supported range.",
+      "expected": "Reject unsupported values before applying pixel-domain shifts.",
+      "authority": "The same revision's Quant constructor and wire encoder require values from 6 through 15.",
+      "attribution": "The configurable encoder accepts caller-owned Quant and uses it before the existing check.",
+      "correctiveCommit": "bd2970a36257c7f7c92337c2599b972e35d5abd9",
+      "source": "https://github.com/Devolutions/IronRDP/commit/bd2970a36257c7f7c92337c2599b972e35d5abd9",
+      "rationale": "An invalid shift can panic with overflow checks and misquantize a frame otherwise.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Traced the builder to the quantization operation. The later test confirms the validator rejects a struct literal that bypasses the constructor.",
+        "regressionReference": "crates/ironrdp-testsuite-core/tests/pdu/rfx.rs::quant_validate_rejects_a_bypassed_value_out_of_range"
+      }
+    },
+    {
+      "id": "pr-1489-1",
+      "caseId": "pr-1489",
+      "path": "crates/ironrdp-pdu/src/gcc/mod.rs",
+      "severity": "medium",
+      "condition": "A GCC user-data block header is present but its declared contents are incomplete.",
+      "expected": "Propagate the decode error while continuing to skip complete unknown blocks.",
+      "authority": "The pre-change block readers distinguish a complete block from failure to decode a present block.",
+      "attribution": "The original tolerance change treats a failed block decode like the end of input.",
+      "correctiveCommit": "3cdb15a434187505c8d5999c73463ffff3e50fb5",
+      "source": "https://github.com/Devolutions/IronRDP/commit/3cdb15a434187505c8d5999c73463ffff3e50fb5",
+      "rationale": "An incomplete structure can be accepted with its remaining blocks missing.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Compared both reader loops to the pre-change error path and the later assertions for truncated unknown client and server blocks.",
+        "regressionReference": "crates/ironrdp-testsuite-core/tests/pdu/gcc.rs::from_buffer_rejects_truncated_unknown_client_gcc_block"
+      }
+    },
+    {
+      "id": "pr-1773-1",
+      "caseId": "pr-1773",
+      "path": "crates/ironrdp-server/src/rdpei.rs",
+      "severity": "medium",
+      "condition": "A registered touch or pen handler needs non-default protocol capabilities.",
+      "expected": "Allow the factory to set the protocol version and features of its per-connection RdpeiServer.",
+      "authority": "The existing RdpeiServer constructors expose protocol version and supported-feature settings.",
+      "attribution": "The original server integration accepts only a handler and constructs the server with defaults.",
+      "correctiveCommit": "69a8c1fb8a1fac92e4b860302b1bcf37fbed2140",
+      "source": "https://github.com/Devolutions/IronRDP/commit/69a8c1fb8a1fac92e4b860302b1bcf37fbed2140",
+      "rationale": "The handler cannot advertise the non-default capabilities it implements through the new integration.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Traced with_rdpei_factory through channel attachment. The two existing server settings are unreachable from that factory API.",
+        "regressionReference": "crates/ironrdp-testsuite-core/tests/server/rdpei.rs::rdpei_factory_is_invoked_during_channel_setup"
+      }
+    },
+    {
+      "id": "pr-1987-1",
+      "caseId": "pr-1987",
+      "path": "crates/ironrdp-mstsgu/src/http_auth.rs",
+      "severity": "high",
+      "condition": "Gateway Kerberos HTTP authentication uses the old constructor signature after the SSPI migration.",
+      "expected": "Use the URL-specific constructor when passing a KDC URL.",
+      "authority": "The SSPI API distinguishes the KDC resolution enum from the URL convenience constructor.",
+      "attribution": "The original PR migrates the dependency resolution and connector API while leaving the gateway constructor call unchanged.",
+      "correctiveCommit": "e0b446999e29e246c66fcf2fb1b155536c5a8072",
+      "source": "https://github.com/Devolutions/IronRDP/commit/e0b446999e29e246c66fcf2fb1b155536c5a8072",
+      "rationale": "The supported gateway authentication path cannot compile with the new constructor API.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Compared the original SSPI version and connector migration with the unmigrated caller and its one-line correction."
+      }
+    },
+    {
+      "id": "pr-1699-1",
+      "caseId": "pr-1699",
+      "path": "crates/ironrdp-egfx/src/client.rs",
+      "severity": "medium",
+      "condition": "A generic surface-location handler receives an update with a successful scaled output mapping.",
+      "expected": "Report the generic mapping as well as the scale-specific callback.",
+      "authority": "Successful ordinary mappings notify on_surface_mapped, the generic placement callback.",
+      "attribution": "The frozen scaled-map path applies the new location without notifying generic consumers.",
+      "correctiveCommit": "f29a8b097238f3f62b751ed657a5de3c54d92a6c",
+      "source": "https://github.com/Devolutions/IronRDP/commit/f29a8b097238f3f62b751ed657a5de3c54d92a6c",
+      "rationale": "A generic consumer can continue to show stale placement after a mapping succeeds.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Compared ordinary and scaled callback paths and the later assertion for surface ID and origin.",
+        "regressionReference": "crates/ironrdp-egfx/src/client.rs::map_surface_to_scaled_output_dispatches_to_compositor_and_handler"
+      }
+    },
+    {
+      "id": "pr-2175-1",
+      "caseId": "pr-2175",
+      "path": "crates/ironrdp-rdpdr/src/pdu/esc/mod.rs",
+      "severity": "medium",
+      "condition": "A redirected smart-card operation fails and its return carries a nonzero context or handle.",
+      "expected": "Write the nonzero status and zero the remaining return fields.",
+      "authority": "MS-RDPESC 2.2.3 requires all other fields to be zero when ReturnCode is nonzero.",
+      "attribution": "The original smart-card integration constructs failure payloads using helpers with nonzero fields.",
+      "correctiveCommit": "c4974e08f5244deefba94f4c80278c8976162a5a",
+      "source": "https://github.com/Devolutions/IronRDP/commit/c4974e08f5244deefba94f4c80278c8976162a5a",
+      "rationale": "The new redirection path sends a nonconforming response on operation failure.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Matched the helper's encoded fields to the protocol rule and checked that the fix uses empty values."
+      }
+    },
+    {
+      "id": "pr-1631-1",
+      "caseId": "pr-1631",
+      "path": "crates/ironrdp-client/src/rdp.rs",
+      "severity": "medium",
+      "condition": "A graphics reactivation changes the negotiated Window List support level.",
+      "expected": "Apply the newly negotiated level to the active stage before deciding whether to forward window orders.",
+      "authority": "The existing active-stage forwarding guard consults stored window support and the reactivation result carries the new level.",
+      "attribution": "The original forwarding feature calculates the level but immediately discards it on reactivation.",
+      "correctiveCommit": "101f7a099281ddbd1afc90515aa2ea58079a1f2f",
+      "source": "https://github.com/Devolutions/IronRDP/commit/101f7a099281ddbd1afc90515aa2ea58079a1f2f",
+      "rationale": "Window orders can be silently dropped after a server negotiates support again.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Traced a transition from no support to support through the frozen Finalized match and stored-level forwarding guard. The correction passes the new value via a setter."
+      }
+    },
+    {
+      "id": "pr-1543-1",
+      "caseId": "pr-1543",
+      "path": "crates/ironrdp-rpc/src/transport.rs",
+      "severity": "medium",
+      "condition": "A new reusable local RPC caller sends a frame beyond the reader's message limit.",
+      "expected": "Reject the frame before writing bytes the corresponding reader cannot accept.",
+      "authority": "The read_message implementation enforces MAX_MESSAGE_LEN for the local frame format.",
+      "attribution": "The original extraction exposes a public transport API that carries the asymmetric checks into a new downstream API boundary.",
+      "correctiveCommit": "9194fcf8faa2fe8302c6df9505d277712f20923d",
+      "source": "https://github.com/Devolutions/IronRDP/commit/9194fcf8faa2fe8302c6df9505d277712f20923d",
+      "rationale": "The new writer can report success for a frame rejected by its paired reader.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Compared the newly public reader and writer and independently traced their checks at the first oversized frame length.",
+        "regressionReference": "crates/ironrdp-rpc/src/transport.rs::write_message_rejects_oversized_messages_before_writing"
+      }
+    },
+    {
+      "id": "pr-2757-1",
+      "caseId": "pr-2757",
+      "path": "crates/ironrdp-session/src/gdi/bitmap.rs",
+      "severity": "medium",
+      "condition": "A Cache Bitmap Revision 3 order contains a multi-row NSCodec image with distinct rows.",
+      "expected": "Normalize rows to the cache's top-down representation before drawing.",
+      "authority": "FreeRDP's bitmap-cache decoder requests vertical flipping for NSCodec.",
+      "attribution": "The original NSCodec cache bitmap path returns the decoder's bottom-up rows directly.",
+      "correctiveCommit": "ce3666850797efc7bc39e80aa75fcd1b461a43da",
+      "source": "https://github.com/Devolutions/IronRDP/commit/ce3666850797efc7bc39e80aa75fcd1b461a43da",
+      "rationale": "The server's cached image is drawn upside down.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Compared the NSCodec path with other cache bitmap paths and the correction's reference-based drawing oracle.",
+        "regressionReference": "crates/ironrdp-testsuite-core/tests/session/drawing_orders.rs"
+      }
+    }
+  ]
+}

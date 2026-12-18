@@ -7,6 +7,11 @@ runtime, input/output event types, the WebSocket transport, and the session driv
 consumed by `ironrdp-viewer` (the portable GUI client binary) and by any other embedder
 (for example, a headless agent).
 
+Like Windows App, the client gives each connection 900 seconds from the moment its transport connects to complete the connection sequence, and fails it with an error naming the step still running when they elapse.
+Unlike Windows App, it does not bound name resolution, TCP connects or the gateway setup by default.
+The error's source is an `rdp::ConnectionTimeout` carrying 264, the disconnect reason Windows App reports; an embedder that wants that reason reads it from the source.
+`ConfigBuilder::with_connection_timeout` changes the timeout, and `PROTOCOL.md`, next to this README in the repository, records the Windows App behavior it follows.
+
 The optional `udp` feature enables reliable RDP-UDP2 multitransport for direct enhanced-security connections.
 Opt in with `ConfigBuilder::with_udp_transport(true)`.
 
@@ -47,7 +52,10 @@ When combined with `gateway`, `gatewaybrokeringtype:i:1` enables Azure Virtual D
 Live Entra host interoperability has not been verified.
 
 With the `avd-directstream` feature, `ironrdp_avd_directstream:i:1` advertises DirectStream during Azure Virtual Desktop orchestration, with a fresh DTLS certificate the service pins.
-When the service selects it, the client signals the session through the Microsoft calling service, opens a data channel over ICE and pinned DTLS, and runs RDP over it; any failure falls back to the gateway.
+When the service selects it, the client signals the session through the Microsoft calling service, opens a data channel over ICE and pinned DTLS, and runs RDP over it.
+By default any DirectStream failure falls back to the gateway, which Windows App does not do.
+`ConfigBuilder::with_direct_stream_gateway_fallback(false)` ends the connection instead, as Windows App does, with an error whose source is the `ironrdp_directstream_tokio::ConnectFailure` carrying the Windows App disconnect reason: 516 when the 180-second connection timeout runs out, 527 when the connect budget does, and the mapping of the call end's result when the calling service ends the call.
+When the calling service ends the call or its conversation after the data channel opened, including after a reconnection of the Trouter WebSocket, the session ends without reconnecting, with an error whose source is the `ironrdp_directstream_tokio::SessionTerminated` carrying the disconnect reason, as Windows App ends it.
 The optional `dsgfx` feature receives the video of such a session, selected with `ConfigBuilder::with_direct_stream_graphics` or the `.rdp` property `ironrdp_avd_directstream_media:i:1`.
 It registers the `Microsoft::Windows::RDS::DsGfx` channel, decodes the H.264 video with the configured H.264 decoder, and paints each stream's latest picture into the session image at the rectangle the server gives it.
 Both follow a reading of the Windows App client, described in `crates/ironrdp-directstream/PROTOCOL.md`, and have not been verified against the calling service or a live session host.

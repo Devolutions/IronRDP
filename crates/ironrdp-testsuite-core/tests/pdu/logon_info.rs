@@ -12,8 +12,8 @@ const VERSION_2_FIXED_SIZE: usize = VERSION_2_USER_NAME_SIZE_OFFSET + 4 /* cbUse
 fn logon_info(domain_name: &str, user_name: &str) -> LogonInfo {
     LogonInfo {
         session_id: 2,
-        user_name: user_name.to_owned(),
-        domain_name: domain_name.to_owned(),
+        user_name: user_name.into(),
+        domain_name: domain_name.into(),
     }
 }
 
@@ -21,13 +21,19 @@ fn read_u32(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
 
-/// Names that fit their fields even when every character takes two UTF-16 units.
+/// Generate wire units directly to include unpaired surrogates in both name fields.
 fn any_logon_info() -> impl Strategy<Value = LogonInfo> {
-    (any::<u32>(), "\\PC{0,127}", "\\PC{0,12}").prop_map(|(session_id, user_name, domain_name)| LogonInfo {
-        session_id,
-        user_name,
-        domain_name,
-    })
+    use ironrdp_str::unframed::UnframedString;
+    (
+        any::<u32>(),
+        proptest::collection::vec(any::<u16>(), 0..256),
+        proptest::collection::vec(any::<u16>(), 0..26),
+    )
+        .prop_map(|(session_id, user_name, domain_name)| LogonInfo {
+            session_id,
+            user_name: UnframedString::from_wire_units(user_name),
+            domain_name: UnframedString::from_wire_units(domain_name),
+        })
 }
 
 #[rstest]
@@ -133,4 +139,50 @@ proptest! {
 
         prop_assert_eq!(decode::<LogonInfoVersion2>(&encode_vec(&pdu).unwrap()).unwrap(), pdu);
     }
+}
+
+// oracle: property round-trip
+#[test]
+fn logon_names_preserve_unpaired_surrogates() {
+    let info = logon_info("D", "U");
+    let mut v1 = encode_vec(&LogonInfoVersion1 {
+        logon_info: info.clone(),
+    })
+    .unwrap();
+    let mut v2 = encode_vec(&LogonInfoVersion2 { logon_info: info }).unwrap();
+    v1[4..6].copy_from_slice(&0xd800u16.to_le_bytes());
+    v2[VERSION_2_FIXED_SIZE..VERSION_2_FIXED_SIZE + 2].copy_from_slice(&0xd800u16.to_le_bytes());
+    assert_eq!(encode_vec(&decode::<LogonInfoVersion1>(&v1).unwrap()).unwrap(), v1);
+    assert_eq!(encode_vec(&decode::<LogonInfoVersion2>(&v2).unwrap()).unwrap(), v2);
+}
+
+// oracle: spec MS-RDPBCGR §2.2.10.1.1.2 counts bytes in cbDomain and cbUserName.
+// oracle: mutant rejecting an incomplete trailing WCHAR instead of skipping it within the field
+#[test]
+fn odd_name_lengths_preserve_field_boundaries() {
+    let info = logon_info("D", "U");
+    let mut wire = encode_vec(&LogonInfoVersion2 {
+        logon_info: info.clone(),
+    })
+    .unwrap();
+    for offset in [VERSION_2_DOMAIN_SIZE_OFFSET, VERSION_2_USER_NAME_SIZE_OFFSET] {
+        wire[offset..offset + 4].copy_from_slice(&3u32.to_le_bytes());
+    }
+    wire.remove(VERSION_2_FIXED_SIZE + 3);
+    wire.pop();
+    assert_eq!(decode::<LogonInfoVersion2>(&wire).unwrap().logon_info, info);
+}
+
+// oracle: spec MS-RDPBCGR §2.2.10.1.1.1
+#[test]
+fn fixed_logon_names_ignore_bytes_past_the_declared_length() {
+    let expected = LogonInfoVersion1 {
+        logon_info: logon_info("D", "U"),
+    };
+    let mut wire = encode_vec(&expected).unwrap();
+    for offset in [VERSION_1_DOMAIN_SIZE_OFFSET, VERSION_1_USER_NAME_SIZE_OFFSET] {
+        let padding = offset + 4 /* length */ + 4 /* letter and terminator */;
+        wire[padding] = b'X';
+    }
+    assert_eq!(decode::<LogonInfoVersion1>(&wire).unwrap(), expected);
 }

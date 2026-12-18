@@ -847,7 +847,7 @@ fn remote_guard_redirection_omits_password_cookie() {
     let cookie = b"redirect-cookie-sentinel".to_vec();
     let redirection = ServerRedirectionPdu {
         session_id: 7,
-        target_net_address: Some("127.0.0.1".to_owned()),
+        target_net_address: Some("127.0.0.1".into()),
         password: Some(cookie.clone()),
         ..ServerRedirectionPdu::default()
     };

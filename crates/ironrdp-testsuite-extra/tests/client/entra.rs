@@ -382,8 +382,8 @@ async fn entra_redirected_connection_rejects_self_signed_target_certificate() {
         &mut config,
         &ServerRedirectionPdu {
             session_id: 1,
-            target_net_address: Some("127.0.0.1".to_owned()),
-            target_fqdn: Some("localhost".to_owned()),
+            target_net_address: Some("127.0.0.1".into()),
+            target_fqdn: Some("localhost".into()),
             target_certificate: Some(TargetCertificateContainer::from_certificate_der(cert_der)),
             ..ServerRedirectionPdu::default()
         },

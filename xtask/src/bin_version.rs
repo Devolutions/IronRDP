@@ -17,7 +17,7 @@ pub const GIT_CLIFF: CargoPackage = CargoPackage::new("git-cliff", "2.14.2");
 pub const TYPOS_CLI: CargoPackage = CargoPackage::new("typos-cli", "1.48.0").with_binary_name("typos");
 pub const DIPLOMAT_TOOL: CargoPackage = CargoPackage::new("diplomat-tool", "0.17.0").with_git_tag(
     "https://github.com/Devolutions/diplomat",
-    "0.17.0-devo.2",
+    "0.17.0-devo.3",
     "1.96.0",
 );
 

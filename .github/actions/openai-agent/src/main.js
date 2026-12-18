@@ -49,6 +49,7 @@ async function main(core, environment = process.env, OpenAIClient = OpenAI) {
       event: "openai-agent.start",
       id: config.id,
       model: config.model,
+      reasoningEffort: config.reasoning_effort,
       stageTimeoutMs: config.stage_timeout_ms,
       streamIdleTimeoutMs: config.stream_idle_timeout_ms,
       maxTurns: config.max_turns,

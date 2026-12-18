@@ -603,7 +603,7 @@ const MAXIMUM_NUMBER = 2_147_483_647;
 const HIGH_PRECISION_CONFIDENCE = 0.9999999999999999;
 
 function maximumText(length) {
-  const prefix = "😀\"\\";
+  const prefix = "a😀\"\\";
   return prefix + "😀".repeat(length - [...prefix].length);
 }
 
@@ -699,6 +699,20 @@ function maximumFinalReview({ repeatedSources = false, escaped = false } = {}) {
       sources: repeatedSources || index === 0 ? candidates : [],
     })),
   };
+}
+
+function reviewExceedingPublicationLimit() {
+  const review = maximumFinalReview();
+  review.summary = "a" + "'".repeat(999);
+  review.findings = review.findings.map((finding, index) => ({
+    ...finding,
+    path: `src/${String(index).padStart(3, "0")}${"'".repeat(293)}`,
+    start_line: null,
+    end_line: null,
+    title: "a" + "'".repeat(199),
+    rationale: "a" + "'".repeat(1199),
+  }));
+  return review;
 }
 
 function maximumSpecialistAggregate() {
@@ -1734,11 +1748,20 @@ test("review skills own methodology while stage prompts own pipeline contracts",
     "utf8",
   );
 
+  const { providers } = require("./benchmark-preflight").planProbes();
   for (const agent of ["classifier", ...REVIEWER_ORDER, "general-reviewer"]) {
     const config = JSON.parse(fs.readFileSync(path.join(__dirname, "agents", `${agent}.json`), "utf8"));
     const flash = ["classifier", "rust-style", "code-compressor"].includes(agent);
     const reviewerModel = agent === "skeptical" ? "deepseek/deepseek-v4.1-flash" : "z-ai/glm-5.3";
     assert.equal(config.model, flash ? "z-ai/glm-5.3-flash" : reviewerModel, agent);
+    // oracle: intent .github/workflows/pr-automation.intent.md §Classification
+    // oracle: intent .github/workflows/review-pipeline.intent.md §Model selection
+    assert.deepEqual(config.provider, {
+      max_price: { prompt: 1.2, completion: 4, request: 0 },
+      require_parameters: true,
+      only: providers[config.model].only,
+    }, agent);
+    assert.equal(config.reasoning_effort, "high", agent);
     assert.equal(config.max_tool_calls > 0, true);
     if (REVIEWER_ORDER.includes(agent)) {
       assert.equal(config.id, agent);
@@ -1764,6 +1787,14 @@ test("review skills own methodology while stage prompts own pipeline contracts",
   assert.match(evidence, /issues: read/);
   assert.match(evidence, /pull-requests: read/);
   assert.match(evidence, /fetchReviewContext/);
+  assert.match(evidence, /id: protocol-sources\s+if: >-\s+contains\(fromJSON\(inputs\.specialist-reviewers\), 'protocol'\) \|\|\s+contains\(fromJSON\(inputs\.specialist-reviewers\), 'test'\)/);
+  assert.match(evidence, /id: upload-corpus\s+if: steps\.protocol-sources\.outcome == 'success'/);
+
+  const specialists = workflowJob(reviewWorkflow, "specialists");
+  assert.match(specialists, /id: download-corpus\s+if: >-\s+matrix\.reviewer == 'protocol' \|\|\s+\(matrix\.reviewer == 'test' && needs\.evidence\.outputs\.openspecs-sha != ''\)/);
+  assert.match(specialists, /name: Record protocol corpus coverage for test review\s+if: matrix\.reviewer == 'test'/);
+  assert.match(specialists, /CORPUS_SHA: \$\{\{ steps\.download-corpus\.outcome == 'success' && needs\.evidence\.outputs\.openspecs-sha \|\| '' \}\}/);
+  assert.match(specialists, /Test specialist has reduced coverage: the protocol corpus is unavailable/);
 });
 
 test("conditional specialist prompts carry the pipeline contract and their finding budget", () => {
@@ -1797,7 +1828,9 @@ test("conditional specialist prompts carry the pipeline contract and their findi
     assert.match(prompt, /Do not read or use output from any other specialist/);
     assert.match(prompt, /Set every `references` array to empty/);
     assert.match(prompt, new RegExp(config.methodology_files[0].replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")));
-    assert.deepEqual(config.allowed_roots, ["pr-head"]);
+    assert.deepEqual(config.allowed_roots, reviewer === "test"
+      ? ["pr-head", "review-sources/windows-protocols"]
+      : ["pr-head"]);
   }
 });
 
@@ -2523,16 +2556,7 @@ test("maximum schema outputs stay accepted through action and review validation"
 });
 
 test("final review validation bounds the escaped GitHub publication body", () => {
-  const output = maximumFinalReview();
-  output.summary = "'".repeat(1000);
-  output.findings = output.findings.map((finding, index) => ({
-    ...finding,
-    path: `src/${String(index).padStart(3, "0")}${"'".repeat(293)}`,
-    start_line: null,
-    end_line: null,
-    title: "'".repeat(200),
-    rationale: "'".repeat(1200),
-  }));
+  const output = reviewExceedingPublicationLimit();
   const result = validateFinalReview(output, {
     expectedSha: SHA,
     changedPaths: output.findings.map((finding) => finding.path),
@@ -5117,16 +5141,7 @@ test("writer rejects tampered publication payloads before calling GitHub", async
       },
     },
   };
-  const oversized = maximumFinalReview();
-  oversized.summary = "'".repeat(1000);
-  oversized.findings = oversized.findings.map((entry, index) => ({
-    ...entry,
-    path: `src/${String(index).padStart(3, "0")}${"'".repeat(293)}`,
-    start_line: null,
-    end_line: null,
-    title: "'".repeat(200),
-    rationale: "'".repeat(1200),
-  }));
+  const oversized = reviewExceedingPublicationLimit();
   const state = {
     ok: true, mode: "review", expectedSha: SHA, labelSets: [], addLabels: [],
     expectedReviewCount: null, forced: true, protocolRelated: false,
@@ -5558,6 +5573,184 @@ test("the review validator fails terminally when its trusted inputs are stale or
   }))?.code, TERMINAL_CODE);
 });
 
+test("review prose needs a letter or number before repair or publication can succeed", () => {
+  // oracle: regression https://github.com/Devolutions/IronRDP/pull/2820#pullrequestreview-6388073559
+  const fixture = validatorFixture();
+  for (const edit of [
+    (review) => { review.summary = "..."; },
+    (review) => { review.findings[0].title = "\u2026"; },
+    (review) => { review.findings[0].rationale = "**...**"; },
+  ]) {
+    const specialist = candidateReview("skeptical");
+    edit(specialist);
+    assert.equal(validateSpecialist(specialist, { metadata: fixture.specialist() }).ok, false);
+    const general = finalReview();
+    edit(general);
+    assert.equal(validateGeneral(general, { metadata: fixture.general() }).ok, false);
+    const { head_sha, summary, findings } = general;
+    assert.equal(validateNormalizedFinalReview({ head_sha, summary, findings }, SHA).ok, false);
+  }
+  const missingReason = finalReview();
+  missingReason.candidate_dispositions[0].rationale = "...";
+  assert.equal(validateGeneral(missingReason, { metadata: fixture.general() }).ok, false);
+  const valid = finalReview({ summary: "\u78ba\u8a8d\u6e08\u307f\u2026" });
+  valid.findings[0].title = "Check the ... range";
+  valid.findings[0].rationale = "\u0663";
+  assert.deepEqual(validateGeneral(valid, { metadata: fixture.general() }), { ok: true });
+});
+
+test("specialist repair feedback identifies the affected prose field and its limits", () => {
+  // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+  const metadata = validatorFixture().specialist();
+  const cases = [
+    [candidateReview("skeptical", { summary: "Invalid\u0000summary" }), /summary/, /1000 characters/],
+    [candidateReview("skeptical", { findings: [candidateFinding({ title: "t".repeat(201) })] }),
+      /title/, /200 characters/],
+    [candidateReview("skeptical", { findings: [candidateFinding({ rationale: "Invalid\u0000rationale" })] }),
+      /rationale/, /1200 characters/],
+  ];
+  for (const [candidate, field, limit] of cases) {
+    const result = validateSpecialist(candidate, { metadata });
+    assert.equal(result.ok, false);
+    assert.match(result.reason, field);
+    assert.match(result.reason, /well-formed text with a letter or number and no forbidden controls/);
+    assert.match(result.reason, limit);
+  }
+});
+
+test("general repair feedback distinguishes a dropped titled finding from a placeholder", () => {
+  // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+  const original = finalReview().findings[0];
+  const placeholder = { ...original, sources: [], title: "...", rationale: "Missing error handler" };
+  const replacement = { ...placeholder, title: "Missing error path" };
+  const unrelated = { ...original, title: "Wrong offset", rationale: "Wrong type" };
+  const initial = finalReview({ findings: [original, placeholder] });
+  const options = { metadata: validatorFixture().general(), previousCandidate: initial };
+
+  const dropped = validateGeneral(finalReview({ findings: [replacement, unrelated] }), options);
+  assert.equal(dropped.ok, false);
+  assert.match(dropped.reason, /keep every earlier finding/);
+
+  const unresolved = validateGeneral(initial, options);
+  assert.equal(unresolved.ok, false);
+  assert.match(unresolved.reason, /replace placeholder titles/);
+});
+
+test("repair can replace a placeholder title without losing a general-only finding", () => {
+  // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+  const review = finalReview();
+  review.findings.push({ ...review.findings[0], sources: [], title: "...", rationale: "Unchecked length" });
+  const options = { metadata: validatorFixture().general(), previousCandidate: review };
+  assert.equal(validateGeneral(finalReview(), options).ok, false);
+  const corrected = structuredClone(review);
+  corrected.findings[1].title = "Missing length check";
+  assert.deepEqual(validateGeneral(corrected, options), { ok: true });
+  corrected.findings[1].title = corrected.findings[0].title;
+  corrected.findings.reverse();
+  assert.deepEqual(validateGeneral(corrected, options), { ok: true });
+  corrected.findings[0].rationale = "Concurrent writes race";
+  assert.equal(validateGeneral(corrected, options).ok, false);
+  review.findings[1].rationale = "...";
+  assert.equal(validateGeneral(finalReview(), options).ok, false);
+  assert.deepEqual(validateGeneral(corrected, options), { ok: true });
+});
+
+test("repair keeps a placeholder that coexisted with both titled findings", () => {
+  // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+  const first = finalReview().findings[0];
+  const second = { ...first, sources: [], title: "Missing length check" };
+  const placeholder = { ...first, sources: [], title: "..." };
+  const initial = finalReview({ findings: [first, placeholder] });
+  const rejected = finalReview({ findings: [second, placeholder] });
+  const collapsed = finalReview({ findings: [first, second] });
+  const options = { metadata: validatorFixture().general(), candidates: [initial, rejected] };
+
+  assert.equal(validateGeneral(collapsed, options).ok, false);
+  const restored = finalReview({ findings: [{ ...placeholder, title: second.title }, second, first] });
+  assert.deepEqual(validateGeneral(restored, options), { ok: true });
+});
+
+test("repair can keep a replacement title from an earlier rejected attempt", () => {
+  // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+  const first = finalReview().findings[0];
+  const placeholder = { ...first, sources: [], title: "..." };
+  const replacement = { ...placeholder, title: "Missing length check" };
+  const initial = finalReview({ findings: [first, placeholder] });
+  const rejected = finalReview({ summary: "...", findings: [first, replacement] });
+  const corrected = finalReview({ findings: [replacement, first] });
+  const metadata = validatorFixture().general();
+
+  assert.deepEqual(validateGeneral(corrected, { metadata, candidates: [initial, rejected] }), { ok: true });
+});
+
+test("repair preserves the number of coexisting placeholders with the same rationale", () => {
+  // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+  const first = finalReview().findings[0];
+  const placeholder = { ...first, sources: [], title: "..." };
+  const second = { ...placeholder, title: "Missing length check" };
+  const third = { ...placeholder, title: "Incorrect offset" };
+  const opened = finalReview({ findings: [first, placeholder, placeholder] });
+  const bothRemain = finalReview({ findings: [second, placeholder, placeholder] });
+  const oneReplaced = finalReview({ findings: [second, placeholder] });
+  const corrected = finalReview({ findings: [third, second, first] });
+  const metadata = validatorFixture().general();
+
+  assert.equal(validateGeneral(corrected, { metadata, candidates: [opened, bothRemain] }).ok, false);
+  assert.deepEqual(validateGeneral(corrected, { metadata, candidates: [opened, oneReplaced] }), { ok: true });
+});
+
+for (const [description, rationale] of [
+  ["different usable rationales", "Incorrect offset"],
+  ["one missing rationale", "..."],
+]) {
+  test(`repair keeps separate slots for coexisting placeholders with ${description}`, () => {
+    // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+    const first = finalReview().findings[0];
+    const placeholder = { ...first, sources: [], title: "..." };
+    const otherPlaceholder = { ...placeholder, rationale };
+    const second = { ...placeholder, title: "Missing length check" };
+    const opened = finalReview({ findings: [first, placeholder, otherPlaceholder] });
+    const rejected = finalReview({ findings: [second, placeholder, otherPlaceholder] });
+    const duplicate = { ...placeholder, title: first.title, rationale: "Incorrect offset" };
+    const collapsed = finalReview({ findings: [first, duplicate, second] });
+    const metadata = validatorFixture().general();
+
+    assert.equal(validateGeneral(collapsed, { metadata, candidates: [opened, rejected] }).ok, false);
+  });
+}
+
+test("a placeholder cannot take the only slot for a coexisting usable rationale", () => {
+  // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+  const first = finalReview().findings[0];
+  const second = { ...first, sources: [], title: "Missing length check" };
+  const wildcard = { ...second, title: "...", rationale: "..." };
+  const specific = { ...second, title: "...", rationale: "Incorrect offset" };
+  const opened = finalReview({ findings: [first, wildcard, specific] });
+  const rejected = finalReview({ findings: [second, wildcard] });
+  const replacement = { ...specific, title: "Offset calculation" };
+  const options = { metadata: validatorFixture().general(), candidates: [opened, rejected] };
+
+  assert.equal(validateGeneral(finalReview({ findings: [first, second, replacement] }), options).ok, false);
+  const correctedSecond = { ...second, rationale: specific.rationale };
+  assert.deepEqual(validateGeneral(finalReview({ findings: [replacement, correctedSecond, first] }), options),
+    { ok: true });
+});
+
+test("repair keeps distinct slots for usable rationales observed in different attempts", () => {
+  // oracle: intent .github/workflows/review-pipeline.intent.md §Failure and repair
+  const first = finalReview().findings[0];
+  const second = { ...first, sources: [], title: "Incorrect offset", rationale: "Offset wraps" };
+  const repeated = { ...second, title: "...", rationale: "Unchecked length" };
+  const opened = finalReview({ findings: [first, repeated, { ...first, title: "...", sources: [] }] });
+  const rejected = finalReview({ findings: [second, repeated, { ...second, title: "..." }] });
+  const firstCopy = { ...repeated, title: first.title };
+  const secondCopy = { ...repeated, title: second.title };
+  const collapsed = finalReview({ findings: [first, second, firstCopy, secondCopy] });
+  const metadata = validatorFixture().general();
+
+  assert.equal(validateGeneral(collapsed, { metadata, candidates: [opened, rejected] }).ok, false);
+});
+
 test("output repair may correct a finding but never drop one", () => {
   const fixture = validatorFixture();
   const metadata = fixture.specialist();
@@ -5878,7 +6071,7 @@ test("final review diagnostics report the whole disposition map in one rejection
   assert.match(mixed.reason, /3\/4 candidates lack a valid disposition/);
   assert.match(mixed.reason, /1 unknown/);
   assert.match(mixed.reason, /1 duplicate/);
-  assert.match(mixed.reason, /1 with a blank, forbidden-control, or over 800 character rationale/);
+  assert.match(mixed.reason, /1 with a blank, placeholder, forbidden-control, or over 800 character rationale/);
   assert.match(mixed.reason, /1 malformed/);
   assertReasonSurvivesRuntime(mixed.reason);
 
@@ -5893,7 +6086,7 @@ test("final review diagnostics report the whole disposition map in one rejection
   assert.match(saturated.reason, /3\/4 candidates lack a valid disposition/);
   assert.match(saturated.reason, /15 unknown/);
   assert.match(saturated.reason, /28 duplicate/);
-  assert.match(saturated.reason, /15 with a blank, forbidden-control, or over 800 character rationale/);
+  assert.match(saturated.reason, /15 with a blank, placeholder, forbidden-control, or over 800 character rationale/);
   assert.match(saturated.reason, /15 malformed/);
   assertReasonSurvivesRuntime(saturated.reason);
 
@@ -6062,7 +6255,7 @@ test("final review diagnostics report duplicate and rationale failures independe
   assert.equal(validateFinalReview(finalOutput([disposition(1)]), finalContext(1)).ok, true);
 });
 
-// The validator adds non-blank and control-character requirements to the schema's character limits.
+// The validator checks for prose and forbidden controls in addition to the schema limits.
 test("final review diagnostics explain text normalization the schema does not enforce", () => {
   const context = finalContext(1);
   const overlong = "x".repeat(801);
@@ -6074,7 +6267,7 @@ test("final review diagnostics explain text normalization the schema does not en
     // The constraint and both counts are what a repair needs, so they survive even though the
     // second coordinate does not fit beside them.
     assert.match(result.reason, /1 of 1 candidate has no valid disposition/);
-    assert.match(result.reason, /1 entry with a rationale that must be non-blank and free of forbidden control characters, within 800 characters/);
+    assert.match(result.reason, /1 entry with a rationale that must be well-formed text with a letter or number and no forbidden controls, within 800 characters/);
     assertReasonSurvivesRuntime(result.reason);
   }
 
@@ -6090,7 +6283,7 @@ test("final review diagnostics explain text normalization the schema does not en
     { ...finalOutput([disposition(1)]), summary: "verified\u0000review" }, context,
   );
   assert.equal(summary.ok, false);
-  assert.match(summary.reason, /summary must be non-blank and free of forbidden control characters, within 1000 characters/);
+  assert.match(summary.reason, /summary must be well-formed text with a letter or number and no forbidden controls, within 1000 characters/);
 
   const finding = (changes = {}) => ({
     question: false, severity: "high", path: "src/lib.rs", start_line: 4, end_line: 4,
@@ -6101,14 +6294,14 @@ test("final review diagnostics explain text normalization the schema does not en
   for (const changes of [{ title: " " }, { rationale: "x".repeat(1201) }, { rationale: "a\u0000b" }]) {
     const result = validateFinalReview(finalOutput(accepted, [finding(changes)]), context);
     assert.equal(result.ok, false, JSON.stringify(changes));
-    assert.match(result.reason, /invalid final review finding at index 0: title and rationale must be non-blank and free of forbidden control characters/);
+    assert.match(result.reason, /invalid final review finding at index 0: title and rationale must be well-formed text with a letter or number and no forbidden controls/);
   }
   const bothInvalid = validateFinalReview(finalOutput(accepted, [
     finding({ title: " ", rationale: "a\u0000b" }),
   ]), context);
   assert.match(bothInvalid.reason, /title 200/);
   assert.match(bothInvalid.reason, /rationale 1200/);
-  assert.match(bothInvalid.reason, /forbidden control characters/);
+  assert.match(bothInvalid.reason, /forbidden controls/);
   assertReasonSurvivesRuntime(bothInvalid.reason);
 
   const whitespace = validateFinalReview({
@@ -6206,7 +6399,7 @@ test("final review diagnostics stay factual, bounded, and free of model text", (
   }
   assert.match(rejections[0].reason, /3 of 4 candidates have no valid disposition/);
   assert.match(rejections[0].reason, /aggregate findings skeptical 1, 2, 3/);
-  assert.match(rejections[2].reason, /1 entry with a rationale that must be non-blank/);
+  assert.match(rejections[2].reason, /1 entry with a rationale that must be well-formed text/);
 
   // A stale aggregate is still terminal rather than repairable.
   assert.equal(caught(() => validateGeneral(finalOutput([disposition(1)]), {
@@ -7778,3 +7971,6 @@ test("publication stays fail closed on required coverage and independent validat
   assert.match(workflow, /name: review-final-\$\{\{ inputs\.head-sha \}\}/);
   assert.match(report, /\.filter\(\(stage\) => stage\.status === "failed"\)/);
 });
+
+require("./optional-checks.test");
+require("./shadow.test");

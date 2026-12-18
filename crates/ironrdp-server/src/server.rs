@@ -29,12 +29,12 @@ use ironrdp_dvc::DynamicChannelId;
 use ironrdp_error::ResultExt as _;
 #[cfg(feature = "usb")]
 use ironrdp_pdu::PduError;
-use ironrdp_pdu::codecs::rfx::Quant;
+use ironrdp_pdu::codecs::rfx::{OperatingMode, Quant};
 use ironrdp_pdu::gcc::ChannelName;
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::rdp::capability_sets::{
     BitmapCodecs, CapabilitySet, CmdFlags, Codec, CodecProperty, EntropyBits, GeneralExtraFlags,
-    LargePointerSupportFlags, RemoteFxContainer,
+    LargePointerSupportFlags, RemoteFxContainer, RfxICapFlags,
 };
 pub use ironrdp_pdu::rdp::client_info::Credentials;
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
@@ -140,6 +140,10 @@ fn client_max_request_size(server_max_request_size: u32, capabilities: &[Capabil
 
 const AUTO_RECONNECT_COOKIE_UPDATE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+/// A redraw interval for [`RdpServer::enable_redraw_pacing`]: A client that asks without pause gets about three redraws
+/// a second, and a request that waits is answered within a third of a second.
+pub const DEFAULT_REDRAW_INTERVAL: Duration = Duration::from_millis(300);
+
 /// How often the server drives [`CliprdrServer::drive_timeouts`].
 ///
 /// The clipboard channel tracks clipboard-data locks, in-flight file contents
@@ -197,6 +201,9 @@ const FINALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The budget also covers the server's own work in this phase, including a
 /// configured credential validator, so a validator that hangs is cut off here
 /// too.
+///
+/// An embedder overrides it with `with_negotiation_timeout` on
+/// [`RdpServer::builder`].
 ///
 /// `tests/server/negotiation_timeout.rs` in `ironrdp-testsuite-core` pins this
 /// value; change both together.
@@ -298,10 +305,8 @@ pub struct ConnectionInfo {
     /// The client came back with an auto-reconnect cookie the server
     /// verified, in place of its credentials.
     pub auto_reconnect: bool,
-    /// See [`ironrdp_acceptor::AcceptorResult::client_monitors`]. Taken from the
-    /// GCC Client Monitor Data (MS-RDPBCGR 2.2.1.3.6), not Client Core Data, and
-    /// empty when the client sent none. It doesn't change the Monitor Layout PDU
-    /// the acceptor sends, which still describes one monitor.
+    /// See [`ironrdp_acceptor::AcceptorResult::client_monitors`].
+    /// The server announces this layout only when `with_honor_client_monitor_layout` is enabled on [`RdpServer::builder`].
     pub client_monitors: Vec<ironrdp_pdu::gcc::Monitor>,
     /// See [`ironrdp_acceptor::AcceptorResult::client_desktop_size`].
     /// It doesn't size the session, which [`RdpServerDisplay`] does, along with
@@ -989,6 +994,9 @@ pub struct RdpServerOptions {
     /// server-provided size. Set via
     /// [`RdpServerBuilder::with_honor_client_desktop_size`](crate::RdpServerBuilder::with_honor_client_desktop_size).
     pub honor_client_desktop_size: Option<DesktopSize>,
+    /// Whether to announce the client's monitor layout at initial activation.
+    /// Set with `with_honor_client_monitor_layout` on [`RdpServer::builder`].
+    pub honor_client_monitor_layout: bool,
     /// What to do with a second connection while a session is being served.
     /// Defaults to [`ConnectionPolicy::default_for`] the selected security
     /// mode. Set via
@@ -1020,6 +1028,9 @@ pub struct RdpServerOptions {
     /// The message limit of a dynamic channel whose processor sets none.
     /// Set with `with_max_dynamic_channel_message_size` on [`RdpServer::builder`].
     pub max_dynamic_channel_message_size: Option<usize>,
+    /// How long negotiation and authentication may take, or `None` for 60 s.
+    /// Set with `with_negotiation_timeout` on [`RdpServer::builder`].
+    pub negotiation_timeout: Option<Duration>,
 }
 
 impl RdpServerOptions {
@@ -1124,10 +1135,20 @@ fn graphics_pipeline_output(_display: &DisplayContext) -> ServerResult<Option<(u
 /// Picks the RemoteFX codec, its codec id and entropy coder out of the client's
 /// [2.2.7.2.10.1.1] Bitmap Codec (TS_BITMAPCODEC) list.
 ///
-/// `CODEC_GUID_REMOTEFX` wins over `CODEC_GUID_IMAGE_REMOTEFX` whatever the order of the
+/// `CODEC_GUID_IMAGE_REMOTEFX` wins over `CODEC_GUID_REMOTEFX` whatever the order of the
 /// client's list, so that the choice, and with it the surface command that carries the data,
 /// does not depend on that order. Each codec is a candidate only when the server enables it.
+/// Image mode makes every frame self-contained: Windows App's msrdc 1.2.7430, which offers both,
+/// disconnects on the second video-mode frame, and decodes image-mode frames as mstsc does.
 ///
+/// The operational mode follows the [2.2.1.1.1.1.1] TS_RFX_ICAP of the picked entropy coder, as [3.1.5.1] Processing
+/// the TS_RFX_CLNT_CAPS_CONTAINER Message requires: `CODEC_MODE` means image mode, its absence video mode. When several capabilities list that coder,
+/// any one with `CODEC_MODE` makes it image mode, whatever their order: image mode is the one mode every such
+/// decoder supports. [2.2.7.2.10.1.1] defines `CODEC_GUID_IMAGE_REMOTEFX` as RemoteFX in image mode, so that codec
+/// stays in image mode.
+///
+/// [2.2.1.1.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/02ff8a2d-ba59-430d-917e-48ee90a6bc76
+/// [3.1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/b253aeab-5120-4b05-8061-7c51e8e9750f
 /// [2.2.7.2.10.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/86507fed-a0ee-4242-b802-237534a8f65e
 #[cfg_attr(feature = "__test", visibility::make(pub))]
 fn pick_remotefx_codec(
@@ -1135,7 +1156,7 @@ fn pick_remotefx_codec(
     codecs: &[Codec],
     remote_fx: bool,
     image_remote_fx: bool,
-) -> Option<(EntropyBits, u8, RemoteFxCodec)> {
+) -> Option<(EntropyBits, u8, RemoteFxCodec, OperatingMode)> {
     let pick = |wanted: RemoteFxCodec| {
         codecs.iter().find_map(|codec| {
             let caps = match (&codec.property, wanted) {
@@ -1145,14 +1166,24 @@ fn pick_remotefx_codec(
                 }
                 _ => return None,
             };
-            let offered = caps.caps_data.0.0.iter().map(|icap| icap.entropy_bits);
-            pick_remotefx_entropy_coder(preferred, offered).map(|entropy_bits| (entropy_bits, codec.id, wanted))
+            let icaps = &caps.caps_data.0.0;
+            let entropy_bits = pick_remotefx_entropy_coder(preferred, icaps.iter().map(|icap| icap.entropy_bits))?;
+            let image_mode = wanted == RemoteFxCodec::ImageRemoteFx
+                || icaps
+                    .iter()
+                    .any(|icap| icap.entropy_bits == entropy_bits && icap.flags.contains(RfxICapFlags::CODEC_MODE));
+            let mode = if image_mode {
+                OperatingMode::IMAGE_MODE
+            } else {
+                OperatingMode::empty()
+            };
+            Some((entropy_bits, codec.id, wanted, mode))
         })
     };
 
     [
-        (RemoteFxCodec::RemoteFx, remote_fx),
         (RemoteFxCodec::ImageRemoteFx, image_remote_fx),
+        (RemoteFxCodec::RemoteFx, remote_fx),
     ]
     .into_iter()
     .filter(|&(_, enabled)| enabled)
@@ -1552,6 +1583,8 @@ pub struct RdpServer {
     /// Whether each connection runs auto-detect; see [`Self::enable_autodetect`].
     autodetect_enabled: bool,
     heartbeat: Option<HeartbeatConfig>,
+    /// See [`Self::enable_redraw_pacing`].
+    redraw_interval: Option<Duration>,
     /// Shared, not owned outright: under [`ConnectionPolicy::Preempt`] the live
     /// connection (which borrows `self` for the whole race) and a candidate's
     /// `on_accept` must both reach the handler. Reach it only through
@@ -1797,6 +1830,12 @@ pub enum ServerEvent {
     /// the given reason and an MCS Disconnect Provider Ultimatum. See
     /// [`ErrorInfoDisconnectHandle::disconnect`].
     Disconnect(ErrorInfo),
+    /// End the active connection at the user's request on the server, without reporting an error or logging off.
+    ///
+    /// Sends `rn-user-requested` as specified in [MS-RDPBCGR 3.1.5.1.1] Sending of MCS Disconnect Provider Ultimatum PDU.
+    ///
+    /// [MS-RDPBCGR 3.1.5.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/3efcb3f7-8fa5-488b-8388-bf4d32004b8c
+    UserRequestedDisconnect,
     /// Redirect the active client with a Server Redirection PDU, then close the connection.
     /// See [`ServerRedirectionHandle::redirect`].
     Redirect(Box<ServerRedirectionPdu>),
@@ -1982,6 +2021,7 @@ impl fmt::Debug for ServerEvent {
             Self::Shutdown(reason) => f.debug_tuple("Shutdown").field(reason).finish(),
             Self::EvictedByOtherConnection => f.write_str("EvictedByOtherConnection"),
             Self::Disconnect(error) => f.debug_tuple("Disconnect").field(error).finish(),
+            Self::UserRequestedDisconnect => f.write_str("UserRequestedDisconnect"),
             Self::Redirect(redirection) => f.debug_tuple("Redirect").field(redirection).finish(),
             Self::Clipboard(..) => f.write_str("Clipboard(..)"),
             Self::ClipboardWithCompletion(..) => f.write_str("ClipboardWithCompletion(..)"),
@@ -2217,6 +2257,8 @@ struct PendingConnection {
     security: RdpServerSecurity,
     acceptor: Acceptor,
     credentials_handler: ServerCredentialsHandler,
+    /// The embedder's negotiation timeout, or `None` for [`NEGOTIATION_TIMEOUT`].
+    negotiation_timeout: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -2269,23 +2311,22 @@ impl Drop for BoundConnectionGuard {
 
 impl PendingConnection {
     fn new(
-        security: RdpServerSecurity,
+        opts: &RdpServerOptions,
         desktop_size: DesktopSize,
-        capabilities: Vec<CapabilitySet>,
         creds: Option<Vec<Credentials>>,
-        honor_client_desktop_size: Option<DesktopSize>,
-        udp_bind_addr: Option<SocketAddr>,
         credentials_handler: ServerCredentialsHandler,
     ) -> Self {
-        let mut acceptor = Acceptor::new(security.flag(), desktop_size, capabilities, None);
+        let capabilities = capabilities::capabilities(opts, desktop_size);
+        let mut acceptor = Acceptor::new(opts.security.flag(), desktop_size, capabilities, None);
         if let Some(creds) = creds {
             acceptor.set_credential_list(creds);
         }
-        acceptor.set_honor_client_desktop_size(honor_client_desktop_size);
+        acceptor.set_honor_client_desktop_size(opts.honor_client_desktop_size);
+        acceptor.set_honor_client_monitor_layout(opts.honor_client_monitor_layout);
         // Multitransport requires Enhanced Security: `RdpServerSecurity::None`
         // has nothing to authenticate the sideband transport's TLS with, and
         // matches the reference client's own Enhanced-Security-only gate.
-        if udp_bind_addr.is_some() && security.tls_acceptor().is_some() {
+        if opts.udp_bind_addr.is_some() && opts.security.tls_acceptor().is_some() {
             // SOFT_SYNC_TCP_TO_UDP is included alongside the transport type
             // itself: Without it, Soft-Sync is never negotiated (MS-RDPEDYC
             // 3.1.5.3 requires both peers to advertise it), and
@@ -2297,9 +2338,10 @@ impl PendingConnection {
             ));
         }
         Self {
-            security,
+            security: opts.security.clone(),
             acceptor,
             credentials_handler,
+            negotiation_timeout: None,
         }
     }
 
@@ -2316,7 +2358,7 @@ impl PendingConnection {
     /// caller should abandon the connection quietly rather than treat it as a
     /// connection error (preserving the pre-existing `return Ok(())` behaviour).
     ///
-    /// Bounded by [`NEGOTIATION_TIMEOUT`].
+    /// Bounded by the server's negotiation timeout, [`NEGOTIATION_TIMEOUT`] by default.
     async fn negotiate_and_authenticate<S>(
         self,
         stream: S,
@@ -2325,16 +2367,12 @@ impl PendingConnection {
     where
         S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
     {
-        match tokio::time::timeout(
-            NEGOTIATION_TIMEOUT,
-            self.negotiate_and_authenticate_unbounded(stream, tls),
-        )
-        .await
-        {
+        let timeout = self.negotiation_timeout.unwrap_or(NEGOTIATION_TIMEOUT);
+        match tokio::time::timeout(timeout, self.negotiate_and_authenticate_unbounded(stream, tls)).await {
             Ok(result) => result,
             Err(_) => {
                 warn!(
-                    timeout = ?NEGOTIATION_TIMEOUT,
+                    ?timeout,
                     "Negotiation and authentication did not finish in time, dropping the connection"
                 );
                 Err(ServerError::io(
@@ -2357,6 +2395,7 @@ impl PendingConnection {
             security,
             mut acceptor,
             mut credentials_handler,
+            negotiation_timeout: _,
         } = self;
         let security = &security;
         let framed = TokioFramed::new(stream);
@@ -2544,6 +2583,7 @@ impl ConnectionDriver {
             gfx_handle: None,
             pointer_cache_size: 0,
             color_pointer_cache_size: 0,
+            max_pointer_size: 32,
         };
         Self::new(stage, display, None)
     }
@@ -2784,6 +2824,9 @@ const FINAL_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Up to [`MAX_CONCURRENT_CANDIDATES`] candidates negotiate at once, so a
 /// candidate that stalls its handshake holds one slot for this long, not the
 /// whole server.
+///
+/// `tests/server/negotiation_timeout.rs` in `ironrdp-testsuite-core` pins this
+/// value; change both together.
 const CANDIDATE_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How many candidates `run()`'s race negotiates at once under
@@ -2954,14 +2997,10 @@ where
         tag,
     } = incoming;
     let size = ctx.display.lock().await.size().await;
-    let capabilities = capabilities::capabilities(&ctx.opts, size);
     let mut pending = PendingConnection::new(
-        ctx.opts.security.clone(),
+        &ctx.opts,
         size,
-        capabilities,
         ctx.creds.clone(),
-        ctx.opts.honor_client_desktop_size,
-        ctx.opts.udp_bind_addr,
         ServerCredentialsHandler {
             validator: ctx.credential_validator.clone(),
             require_authenticated: ctx.requires_authenticated_credentials,
@@ -3135,6 +3174,7 @@ impl RdpServer {
             connection_peer_addr: None,
             autodetect_enabled: false,
             heartbeat: None,
+            redraw_interval: None,
             connection_handler: connection_handler.map(|h| Rc::new(RefCell::new(h))),
             recently_evicted: None,
             auto_reconnect_cookie: None,
@@ -3480,8 +3520,8 @@ impl RdpServer {
                 .as_ref()
                 .map(|credentials| LogonInfo {
                     session_id: self.auto_reconnect_cookie.as_ref().map_or(0, |cookie| cookie.logon_id),
-                    user_name: credentials.username.clone(),
-                    domain_name: credentials.domain.clone().unwrap_or_default(),
+                    user_name: credentials.username.clone().into(),
+                    domain_name: credentials.domain.clone().unwrap_or_default().into(),
                 })
         } else {
             None
@@ -3672,6 +3712,24 @@ impl RdpServer {
         self.heartbeat = Some(config);
     }
 
+    /// Spaces the redraws a client asks for by at least `interval`, such as [`DEFAULT_REDRAW_INTERVAL`].
+    ///
+    /// A client asks for a redraw with a Refresh Rect PDU ([MS-RDPBCGR] 2.2.11.2.1 Refresh Rect PDU Data) or a Suppress
+    /// Output PDU ([MS-RDPBCGR] 2.2.11.3.1 Suppress Output PDU Data) that resumes display updates.
+    /// Each one has its area encoded and sent again: by the server from the desktop it keeps on a bitmap connection, or
+    /// by the display through [`RdpServerDisplay::request_redraw`] otherwise, such as while the graphics pipeline has a
+    /// surface.
+    /// A client sending requests as fast as it reads the answers would keep either one encoding the desktop.
+    /// A request within the interval of the last redraw waits for its end, joined with the others into the rectangle
+    /// that bounds them; see [`TimerConfig::redraw_interval`].
+    /// Without this call, each request is answered at once.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    /// [`TimerConfig::redraw_interval`]: ironrdp_server_session::TimerConfig::redraw_interval
+    pub fn enable_redraw_pacing(&mut self, interval: Duration) {
+        self.redraw_interval = Some(interval);
+    }
+
     /// Builds this connection's channel backends into `acceptor` and returns the
     /// handles those backends share with the display backend.
     async fn attach_channels(&self, acceptor: &mut Acceptor) -> DisplayContext {
@@ -3795,6 +3853,7 @@ impl RdpServer {
             gfx_handle,
             pointer_cache_size: 0,
             color_pointer_cache_size: 0,
+            max_pointer_size: 32,
         }
     }
 
@@ -4110,14 +4169,10 @@ impl RdpServer {
         self.discard_stale_session_events().await;
 
         let size = self.display.lock().await.size().await;
-        let capabilities = capabilities::capabilities(&self.opts, size);
         let mut pending = PendingConnection::new(
-            self.opts.security.clone(),
+            &self.opts,
             size,
-            capabilities,
             self.creds.clone(),
-            self.opts.honor_client_desktop_size,
-            self.opts.udp_bind_addr,
             ServerCredentialsHandler {
                 validator: self.credential_validator.clone(),
                 require_authenticated: self.connection_binder.is_some(),
@@ -4125,6 +4180,7 @@ impl RdpServer {
                 ..ServerCredentialsHandler::default()
             },
         );
+        pending.negotiation_timeout = self.opts.negotiation_timeout;
         pending.acceptor.set_credssp_backend(self.credssp_backend);
         refuse_logon_if_asked(&mut pending, self.connection_handler.as_ref(), peer);
         // The response that advertises the graphics pipeline goes out before any channel is attached, so only the
@@ -4884,13 +4940,15 @@ impl RdpServer {
         queued.map_err(|error| ServerError::io("write_all", error))
     }
 
+    /// Queues the audio event on the TCP connection.
+    /// Returns what has to go over the UDP tunnel instead, when the audio channel moved there.
     fn dispatch_rdpsnd_event(
         stage: &mut ServerActiveStage,
         writer: &mut QueuedWriter<'_>,
         drop_stale_wave: bool,
         message: RdpsndServerMessage,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    ) -> ServerResult<()> {
+    ) -> ServerResult<Option<TunnelWrite>> {
         // Once negotiated on AUDIO_PLAYBACK_DVC, the stream stays there.
         if stage.get_channel_id_by_type::<dvc::DrdynvcServer>().is_some()
             && let Some(drdynvc) = stage.get_svc_processor_mut::<dvc::DrdynvcServer>()
@@ -4903,7 +4961,7 @@ impl RdpServer {
                 RdpsndServerMessage::Wave(data, ts) => {
                     if drop_stale_wave {
                         debug!("Dropping stale wave");
-                        return Ok(());
+                        return Ok(None);
                     }
                     rdpsnd.wave(data, ts)
                 }
@@ -4911,29 +4969,29 @@ impl RdpServer {
                 RdpsndServerMessage::Close => rdpsnd.close_pdu(),
                 RdpsndServerMessage::Error(error) => {
                     error!(?error, "Handling rdpsnd event");
-                    return Ok(());
+                    return Ok(None);
                 }
             }
             .map_err_kind("failed to send rdpsnd event", ServerErrorKind::Pdu)?;
             let messages =
                 dvc::encode_dvc_messages(channel_id, msgs, ChannelFlags::SHOW_PROTOCOL).map_err(ServerError::encode)?;
-            let data = encode_drdynvc(stage, messages)?;
-            let queued = match permit {
-                Some(permit) => writer.queue_with_completion(data, WriteCompletion::Rdpsnd(permit)),
-                None => writer.queue_pdu(data, None),
-            };
-            return queued.map_err(|e| ServerError::io("write_all", e));
+            // The session routes each Data PDU over the UDP tunnel when Soft-Sync moved this channel there.
+            // Otherwise it goes over TCP.
+            let outputs = stage
+                .encode_dvc_messages(messages)
+                .map_err_kind("encode an audio output message", ServerErrorKind::Session)?;
+            return Self::queue_dvc_outputs(writer, outputs, permit);
         }
 
         let Some(rdpsnd) = stage.get_svc_processor_mut::<RdpsndServer>() else {
             warn!("No rdpsnd channel, dropping event");
-            return Ok(());
+            return Ok(None);
         };
         let msgs = match message {
             RdpsndServerMessage::Wave(data, ts) => {
                 if drop_stale_wave {
                     debug!("Dropping stale wave");
-                    return Ok(());
+                    return Ok(None);
                 }
                 // The event channel outlives a single connection, so a
                 // wave queued by the previous client's sound handler can
@@ -4944,7 +5002,7 @@ impl RdpServer {
                 // failed next connect.
                 if !rdpsnd.is_ready() {
                     debug!("Dropping wave: rdpsnd channel not negotiated yet");
-                    return Ok(());
+                    return Ok(None);
                 }
                 rdpsnd.wave(data, ts)
             }
@@ -4954,7 +5012,7 @@ impl RdpServer {
                 // have until its rdpsnd channel negotiates.
                 if !rdpsnd.is_ready() {
                     debug!("Dropping volume change: rdpsnd channel not negotiated yet");
-                    return Ok(());
+                    return Ok(None);
                 }
                 rdpsnd.set_volume(left, right)
             }
@@ -4963,13 +5021,13 @@ impl RdpServer {
                 // client that negotiated on AUDIO_PLAYBACK_DVC, or never joined RDPSND, has no stream here to close.
                 if !rdpsnd.is_ready() {
                     debug!("Dropping close: rdpsnd channel not negotiated");
-                    return Ok(());
+                    return Ok(None);
                 }
                 rdpsnd.close()
             }
             RdpsndServerMessage::Error(error) => {
                 error!(?error, "Handling rdpsnd event");
-                return Ok(());
+                return Ok(None);
             }
         }
         .map_err_kind("failed to send rdpsnd event", ServerErrorKind::Pdu)?;
@@ -4980,7 +5038,57 @@ impl RdpServer {
             Some(permit) => writer.queue_with_completion(data, WriteCompletion::Rdpsnd(permit)),
             None => writer.queue_pdu(data, None),
         };
-        queued.map_err(|e| ServerError::io("write_all", e))
+        queued.map_err(|e| ServerError::io("write_all", e))?;
+        Ok(None)
+    }
+
+    /// Queues the TCP frames among `outputs` and returns the tunnel writes.
+    ///
+    /// The flow-control `permit` is released when the last TCP frame is written.
+    /// When nothing goes over TCP, it is released once the caller has sent the tunnel writes.
+    fn queue_dvc_outputs(
+        writer: &mut QueuedWriter<'_>,
+        outputs: Vec<ServerActiveStageOutput>,
+        mut permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> ServerResult<Option<TunnelWrite>> {
+        let last_frame = outputs
+            .iter()
+            .rposition(|output| matches!(output, ServerActiveStageOutput::ResponseFrame(_)));
+        let mut tunnel = Vec::new();
+        for (index, output) in outputs.into_iter().enumerate() {
+            match output {
+                ServerActiveStageOutput::ResponseFrame(data) => {
+                    let completion = if Some(index) == last_frame { permit.take() } else { None };
+                    let queued = match completion {
+                        Some(permit) => writer.queue_with_completion(data, WriteCompletion::Rdpsnd(permit)),
+                        None => writer.queue_pdu(data, None),
+                    };
+                    queued.map_err(|e| ServerError::io("write_all", e))?;
+                }
+                output @ ServerActiveStageOutput::TunnelData { .. } => tunnel.push(output),
+                other => warn!(output = ?core::mem::discriminant(&other), "Unexpected output for a dynamic channel"),
+            }
+        }
+        Ok((!tunnel.is_empty()).then_some(TunnelWrite {
+            outputs: tunnel,
+            permit,
+        }))
+    }
+
+    /// Sends what an audio event wrote over the UDP tunnel, then releases the event's flow-control permit.
+    async fn send_tunnel_write(
+        &mut self,
+        conn: &mut ConnectionDriver,
+        writer: &mut impl FramedWrite,
+        tunnel: TunnelWrite,
+    ) -> ServerResult<()> {
+        // Only tunnel data reaches here, and none of it ends the connection.
+        let ends_connection = self
+            .execute_connection_outputs(conn, writer, None, tunnel.outputs)
+            .await?;
+        debug_assert!(!ends_connection);
+        drop(tunnel.permit);
+        Ok(())
     }
 
     /// Queues the drive I/O request `message` describes.
@@ -5304,6 +5412,11 @@ impl RdpServer {
                     *events = pending.collect();
                     return Ok(ControlFlow::Break(LoopExit::Disconnect));
                 }
+                ServerEvent::UserRequestedDisconnect => {
+                    send_disconnect_ultimatum(writer, mcs::DisconnectReason::UserRequested).await;
+                    *events = pending.collect();
+                    return Ok(ControlFlow::Break(LoopExit::Disconnect));
+                }
                 ServerEvent::Redirect(redirection) => {
                     debug!(?redirection, "Got redirect event");
                     let data = conn
@@ -5339,7 +5452,11 @@ impl RdpServer {
                 ServerEvent::Rdpsnd(message) => {
                     let drop_stale_wave = matches!(&message, RdpsndServerMessage::Wave(..))
                         && WAVE_KEEP <= remaining_current_waves(pending.as_slice());
-                    Self::dispatch_rdpsnd_event(&mut conn.stage, writer, drop_stale_wave, message, None)?;
+                    if let Some(tunnel) =
+                        Self::dispatch_rdpsnd_event(&mut conn.stage, writer, drop_stale_wave, message, None)?
+                    {
+                        self.send_tunnel_write(conn, writer, tunnel).await?;
+                    }
                 }
                 ServerEvent::RdpsndWithValidity {
                     message,
@@ -5352,7 +5469,11 @@ impl RdpServer {
                     }
                     let drop_stale_wave = matches!(&message, RdpsndServerMessage::Wave(..))
                         && WAVE_KEEP <= remaining_current_waves(pending.as_slice());
-                    Self::dispatch_rdpsnd_event(&mut conn.stage, writer, drop_stale_wave, message, permit)?;
+                    if let Some(tunnel) =
+                        Self::dispatch_rdpsnd_event(&mut conn.stage, writer, drop_stale_wave, message, permit)?
+                    {
+                        self.send_tunnel_write(conn, writer, tunnel).await?;
+                    }
                 }
                 ServerEvent::Rdpdr(message) => {
                     Self::dispatch_rdpdr_event(&mut conn.stage, writer, message, Box::new(|_| {}))?;
@@ -5635,9 +5756,19 @@ impl RdpServer {
                             .stage
                             .get_svc_processor::<dvc::DrdynvcServer>()
                             .and_then(crate::gfx::egfx_channel_id);
+                        // The audio playback channel moves onto UDP in the same Soft-Sync request.
+                        let audio_channel_id = conn
+                            .stage
+                            .get_svc_processor::<dvc::DrdynvcServer>()
+                            .and_then(|drdynvc| drdynvc.get_channel_id_by_type::<RdpsndDvcServer>());
                         let outputs = conn
                             .stage
-                            .encode_egfx_messages(egfx_channel_id, messages, conn.clock.now())
+                            .encode_egfx_messages_with_udp_channels(
+                                egfx_channel_id,
+                                audio_channel_id.as_slice(),
+                                messages,
+                                conn.clock.now(),
+                            )
                             .map_err_kind("encode graphics pipeline messages", ServerErrorKind::Session)?;
                         if self.execute_connection_outputs(conn, writer, None, outputs).await? {
                             *events = pending.collect();
@@ -5756,13 +5887,17 @@ impl RdpServer {
         let mut cliprdr_interval = tokio::time::interval(CLIPRDR_DRIVE_TIMEOUTS_INTERVAL);
         cliprdr_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         cliprdr_interval.tick().await;
-        // The session owns the heartbeat and cookie timers.
-        // Each skips the ticks it misses rather than bursting after a stalled write.
+        // The session owns the heartbeat and cookie timers, and spaces the redraws the client asks for when the pacing
+        // is on.
+        // Each timer skips the ticks it misses rather than bursting after a stalled write.
         // The heartbeat starts one period from now, and a cookie rotation that is already running keeps its deadline
         // across a Deactivation-Reactivation Sequence.
         let mut timers = TimerConfig::default().with_cookie_rotation(AUTO_RECONNECT_COOKIE_UPDATE_INTERVAL);
         if let Some(heartbeat) = self.heartbeat {
             timers = timers.with_heartbeat(heartbeat);
+        }
+        if let Some(interval) = self.redraw_interval {
+            timers = timers.with_redraw_interval(interval);
         }
         let clock = conn.clock;
         conn.stage
@@ -5916,7 +6051,7 @@ impl RdpServer {
                     }
                 } => {
                     // The session decides what is due: A heartbeat only when the connection was idle, a skipped tick
-                    // while a write is queued, and the hourly cookie rotation.
+                    // while a write is queued, the hourly cookie rotation, and a redraw that waited for its interval.
                     let outputs = conn
                         .stage
                         .handle_timeout(clock.now(), LinkState::new(queue.writes.get(), queue_idle))
@@ -6391,13 +6526,6 @@ impl RdpServer {
                     surface_flags = c.flags;
                 }
                 CapabilitySet::BitmapCodecs(BitmapCodecs(codecs)) => {
-                    // FIXME: The encoder operates in image mode only.
-                    //
-                    // See [MS-RDPRFX] 3.1.1.1 "State Machine" for the
-                    // implementation of the video mode, which allows
-                    // skipping the header for each image.
-                    //
-                    // We should distinguish parameters for both modes.
                     if let Some(remotefx) = pick_remotefx_codec(
                         self.opts.remotefx_entropy_coder,
                         &codecs,
@@ -6481,6 +6609,7 @@ impl RdpServer {
         if omit_bitmap_compression_header {
             encoder.omit_bitmap_compression_header();
         }
+        conn.display.max_pointer_size = encoder.max_pointer_size();
         conn.display.pointer_cache_size = pointer_cache_size;
         conn.display.color_pointer_cache_size = color_pointer_cache_size;
 
@@ -6990,18 +7119,18 @@ async fn send_reason_and_ultimatum(
     reason: &str,
 ) {
     send_error_info(stage, writer, error_info, reason).await;
-    send_disconnect_ultimatum(writer).await;
+    send_disconnect_ultimatum(writer, mcs::DisconnectReason::ProviderInitiated).await;
 }
 
-/// Sends an MCS Disconnect Provider Ultimatum with reason rn-provider-initiated, as [MS-RDPBCGR 3.1.5.1.1] Sending of
-/// MCS Disconnect Provider Ultimatum PDU requires for an administrator-initiated disconnection, best-effort.
+/// Sends the reason for closing the connection, best-effort ([MS-RDPBCGR 3.1.5.1.1] Sending of MCS Disconnect Provider
+/// Ultimatum PDU).
 ///
 /// It tells a client that gets no Set Error Info PDU that the server ended the session on purpose.
 /// FreeRDP takes a connection that closes without it for a network failure and reconnects.
 ///
 /// [MS-RDPBCGR 3.1.5.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/3efcb3f7-8fa5-488b-8388-bf4d32004b8c
-async fn send_disconnect_ultimatum(writer: &mut impl FramedWrite) {
-    match encode_disconnect_provider_ultimatum(mcs::DisconnectReason::ProviderInitiated) {
+async fn send_disconnect_ultimatum(writer: &mut impl FramedWrite, reason: mcs::DisconnectReason) {
+    match encode_disconnect_provider_ultimatum(reason) {
         Ok(bytes) => {
             if let Err(error) = writer.write_all(&bytes).await {
                 debug!(%error, "Could not send the Disconnect Provider Ultimatum; disconnecting anyway");
@@ -7108,7 +7237,7 @@ async fn send_access_denied(acceptor: &Acceptor, writer: &mut impl FramedWrite) 
             .await
             .map_err(|e| ServerError::io("write access denied", e))?;
     }
-    send_disconnect_ultimatum(writer).await;
+    send_disconnect_ultimatum(writer, mcs::DisconnectReason::ProviderInitiated).await;
     Ok(())
 }
 
@@ -7363,6 +7492,12 @@ impl OutboundQueue {
     }
 }
 
+/// What an event sends over the UDP tunnel, and the flow-control permit to release once it is sent.
+struct TunnelWrite {
+    outputs: Vec<ServerActiveStageOutput>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
 /// [`FramedWrite`] that queues PDUs on the client loop's [`OutboundQueue`]:
 /// `write_all` returns as soon as the bytes are queued.
 #[derive(Clone)]
@@ -7586,12 +7721,14 @@ mod preempt_tests {
                 codecs: BitmapCodecs(Vec::new()),
                 max_request_size: 8 * 1024 * 1024,
                 honor_client_desktop_size: None,
+                honor_client_monitor_layout: false,
                 connection_policy: ConnectionPolicy::Preempt,
                 remotefx_quant: Quant::default(),
                 remotefx_entropy_coder: None,
                 udp_bind_addr: None,
                 max_static_channel_message_size: None,
                 max_dynamic_channel_message_size: None,
+                negotiation_timeout: None,
             },
             creds: None,
             credssp_backend: CredsspBackend::default(),

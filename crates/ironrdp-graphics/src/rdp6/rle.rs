@@ -8,6 +8,13 @@ use ironrdp_core::WriteCursor;
 /// special mode segment, which repeats last decoded byte in scanline 32 + raw_bytes_count times
 const MAX_DECODED_SEGMENT_SIZE: usize = 47;
 
+/// Minimum repeat count for an RLE run in an MS-RDPEGDI [2.2.2.5.1.2] "RDP 6.0 RLE Segment (RDP6_RLE_SEGMENT)".
+///
+/// Control-byte run nibbles `1` and `2` are reserved for special 16+ and 32+ byte long-run segments, so a run appended to raw bytes must repeat at least 3 times (at least 4 identical values including the preceding raw byte).
+///
+/// [2.2.2.5.1.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi/f7e4c717-669e-4f31-8b34-e8f5ab2e107e
+const MIN_RLE_RUN_LENGTH: usize = 3;
+
 #[derive(Debug)]
 pub enum RleDecodeError {
     ReadCompressedData(std::io::Error),
@@ -203,55 +210,6 @@ pub(crate) fn min_compressed_plane_size(width: usize, height: usize) -> usize {
     height.saturating_mul(width.div_ceil(MAX_DECODED_SEGMENT_SIZE))
 }
 
-struct RleEncoderScanlineIterator<I> {
-    inner: core::iter::Enumerate<I>,
-    width: usize,
-    prev_scanline: Vec<u8>,
-}
-
-impl<I: Iterator> RleEncoderScanlineIterator<I> {
-    fn new(width: usize, inner: I) -> Self {
-        Self {
-            width,
-            inner: inner.enumerate(),
-            prev_scanline: vec![0; width],
-        }
-    }
-
-    fn delta_value(prev: u8, next: u8) -> u8 {
-        let mut result = u8::try_from((i16::from(next) - i16::from(prev)) & 0xFF)
-            .expect("masking with 0xFF ensures that the value fits into u8");
-
-        // bit magic from 3.1.9.2.1 of [MS-RDPEGDI].
-        if result < 128 {
-            result <<= 1;
-        } else {
-            result = (255u8.wrapping_sub(result) << 1).wrapping_add(1);
-        }
-
-        result
-    }
-}
-
-impl<I: Iterator<Item = u8>> Iterator for RleEncoderScanlineIterator<I> {
-    type Item = I::Item;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let (idx, mut next) = self.inner.next()?;
-
-        let prev = core::mem::replace(&mut self.prev_scanline[idx % self.width], next);
-        if idx >= self.width {
-            next = Self::delta_value(prev, next);
-        }
-
-        Some(next)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
 #[derive(Debug)]
 struct RlePlaneEncoder {
     width: usize,
@@ -275,56 +233,52 @@ impl RlePlaneEncoder {
 
     fn encode(&self, mut src: impl Iterator<Item = u8>, dst: &mut WriteCursor<'_>) -> Result<usize, RleEncodeError> {
         let mut written = 0;
-
-        for _ in 0..self.height {
-            written += self.encode_scanline((&mut src).take(self.width), dst)?;
+        let mut previous = Vec::with_capacity(self.width);
+        let mut line = Vec::with_capacity(self.width);
+        for y in 0..self.height {
+            line.clear();
+            line.extend(src.by_ref().take(self.width));
+            if line.len() < self.width {
+                return Err(RleEncodeError::NotEnoughBytes);
+            }
+            if y == 0 {
+                written += self.encode_scanline(&line, dst)?;
+            } else if line == previous && MIN_RLE_RUN_LENGTH < self.width {
+                // All deltas are zero; emit one zero-value run of `width - 1 >= MIN_RLE_RUN_LENGTH`.
+                written += self.encode_segment(&[0], self.width - 1, dst)?;
+            } else {
+                // Store the signed deltas in the row we no longer need (MS-RDPEGDI 3.1.9.2.1).
+                for (above, &value) in previous.iter_mut().zip(&line) {
+                    let delta = value.wrapping_sub(*above);
+                    *above = if delta < 128 { delta << 1 } else { !(delta << 1) };
+                }
+                written += self.encode_scanline(&previous, dst)?;
+            }
+            core::mem::swap(&mut line, &mut previous);
         }
 
         Ok(written)
     }
 
-    fn encode_scanline(
-        &self,
-        mut src: impl Iterator<Item = u8>,
-        dst: &mut WriteCursor<'_>,
-    ) -> Result<usize, RleEncodeError> {
+    fn encode_scanline(&self, src: &[u8], dst: &mut WriteCursor<'_>) -> Result<usize, RleEncodeError> {
         let mut written = 0;
-        let first = src.next().ok_or(RleEncodeError::NotEnoughBytes)?;
-
-        let mut raw = vec![first];
-        let mut seq = (first, 0);
-
-        for byte in src {
-            let (last, count) = seq;
-
-            seq = if byte == last {
-                (byte, count + 1)
+        let mut start = 0;
+        let mut run = 0;
+        for (i, pair) in src.windows(2).enumerate() {
+            if pair[0] == pair[1] {
+                run += 1;
             } else {
-                match count {
-                    3.. => {
-                        written += self.encode_segment(&raw, count, dst)?;
-                        raw.clear();
-                    }
-                    2 => raw.extend_from_slice(&[last, last]),
-                    1 => raw.push(last),
-                    _ => {}
+                if MIN_RLE_RUN_LENGTH <= run {
+                    written += self.encode_segment(&src[start..=i - run], run, dst)?;
+                    start = i + 1;
                 }
-
-                raw.push(byte);
-
-                (byte, 0)
+                run = 0;
             }
         }
-
-        let (last, mut count) = seq;
-        if count < 3 {
-            raw.extend(vec![last; count]);
-            count = 0;
+        if run < MIN_RLE_RUN_LENGTH {
+            run = 0;
         }
-
-        written += self.encode_segment(&raw, count, dst)?;
-
-        Ok(written)
+        Ok(written + self.encode_segment(&src[start..src.len() - run], run, dst)?)
     }
 
     fn encode_segment(&self, mut raw: &[u8], run: usize, dst: &mut WriteCursor<'_>) -> Result<usize, RleEncodeError> {
@@ -383,11 +337,11 @@ impl RlePlaneEncoder {
 
         if run > 0 {
             match run {
-                short @ 1..=3 => {
-                    written += self.encode_segment(&vec![last; short], 0, dst)?;
+                1..=MIN_RLE_RUN_LENGTH => {
+                    written += self.encode_segment(&[last; MIN_RLE_RUN_LENGTH][..run], 0, dst)?;
                 }
-                long => {
-                    written += self.encode_segment(&[last], long - 1, dst)?;
+                _ => {
+                    written += self.encode_segment(&[last], run - 1, dst)?;
                 }
             }
         }
@@ -407,8 +361,7 @@ pub(crate) fn compress_8bpp_plane(
     width: usize,
     height: usize,
 ) -> Result<usize, RleEncodeError> {
-    let iter = RleEncoderScanlineIterator::new(width, src);
-    RlePlaneEncoder::new(width, height).encode(iter, dst)
+    RlePlaneEncoder::new(width, height).encode(src, dst)
 }
 
 #[cfg(test)]

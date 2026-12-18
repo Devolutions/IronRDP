@@ -1,0 +1,44 @@
+name: Optional check recommendations
+run-name: "Optional checks for PR #${{ github.event.pull_request.number }}"
+
+on:
+  pull_request_target:
+    branches: [master]
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  shadow:
+    if: >-
+      github.event.repository.visibility == 'public' &&
+      github.event.pull_request.head.repo.id == github.event.repository.id &&
+      github.event.pull_request.user.type == 'User' &&
+      !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    environment: llm-providers
+    timeout-minutes: 5
+    continue-on-error: true
+    steps:
+      # UNTESTED: Keep credentials isolated from PR code. Verify that only the
+      # trusted default branch is checked out when changing the trigger or ref.
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Record recommendations
+        run: node .github/pr-automation/shadow.js
+        env:
+          PR_ACTION: ${{ github.event.action }}
+          GITHUB_TOKEN: ${{ github.token }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: optional-checks-${{ github.run_id }}-${{ github.run_attempt }}
+          path: shadow.json
+          if-no-files-found: error
+          retention-days: 90

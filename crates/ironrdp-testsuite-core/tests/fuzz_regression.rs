@@ -136,6 +136,18 @@ fn check_srtp() {
     check!(srtp);
 }
 
+// The seeds are hand-built, not crash reproductions.
+// `seed-round-trips-and-handshake.bin` holds a round trip for each profile, the second one with sequence number 0xFFFF,
+// a forged datagram between them, and a connection handshake request sent in the clear then protected.
+// `seed-srtcp-receive.bin` drives the SRTCP receive path.
+// oracle: property round-trip (a receiver restores, in order, every packet its sender protected, and refuses it the
+// second time, on the SRTP and the SRTCP path); reference rdpnanoTransport.dll
+// 3.2611.21002 as recorded in crates/ironrdp-rdpnano/PROTOCOL.md §SRTP packet layout (the 64-packet replay window)
+#[test]
+fn check_rdpnano_srtp() {
+    check!(rdpnano_srtp);
+}
+
 // oracle: spec crates/ironrdp-fuzzing/src/oracles/mod.rs §nscodec_decode (no panic, four bytes per pixel on success; hand-built coverage seeds for a raw 2x2 stream and a subsampled 3x3 stream, not crash reproductions)
 #[test]
 fn check_nscodec_decode() {
@@ -283,4 +295,49 @@ fn rdpnano_ice_oracle_accepts_what_the_writers_normalize() {
             "stunServers": [{"url": {"host": "2001:db8::1", "port": 3478}}]}"#,
     );
     rdpnano_ice_parse(&servers);
+}
+
+// oracle: mutant no panic, dead keys typing nothing, and only held keys coming up, over the hand-built coverage seeds for French AltGr and dead keys and Swiss German lock keys and keypad
+// oracle: regression crates/ironrdp-testsuite-core/test_data/fuzz_regression/keyboard_layout_events/e1_release_with_both_prefixes.bin (the CI crash of an E1 key released with both prefix flags)
+#[test]
+fn check_keyboard_layout_events() {
+    check!(keyboard_layout_events);
+}
+
+// oracle: property round-trip, over the MS-RDPEWA 2.2.2.2 example response, bare and behind an S_OK HRESULT
+#[test]
+fn check_rdpewa_credentials() {
+    check!(rdpewa_credentials);
+}
+
+// oracle: spec MS-RDPBCGR §5.3.4.1, §5.3.6 and §5.3.8
+#[test]
+fn rdpsec_oracle_handles_frames_certificates_and_mutations() {
+    use ironrdp_fuzzing::oracles::rdpsec;
+
+    let samples: [&[u8]; 6] = [
+        &[],
+        &[0x00, 0x02],
+        &[0x03, 0, 0, 9, 0x02, 0xf0, 0x80, 0x21, 0x80],
+        &[
+            0x80, 0x0d, 0x47, 0x97, 0x3a, 0x18, 0x36, 0x02, 0xec, 0x18, 0x95, 0x4f, 0xb4,
+        ],
+        &[0x04, 0x09, 0x20, 0x00, 0x08, 0x0a, 0x00, 0x14, 0x00],
+        &[0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00],
+    ];
+
+    let mut stream = Vec::new();
+    for (index, sample) in samples.iter().enumerate() {
+        rdpsec(sample);
+        for op in 0u8..6 {
+            let selector = op * 7 + u8::try_from(index % 7).expect("index fits in u8");
+            stream.push(selector);
+            stream.extend_from_slice(&u16::try_from(sample.len()).expect("sample fits in u16").to_be_bytes());
+            stream.extend_from_slice(sample);
+        }
+        for cut in 0..sample.len() {
+            rdpsec(&sample[..cut]);
+        }
+    }
+    rdpsec(&stream);
 }

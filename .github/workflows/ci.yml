@@ -117,7 +117,7 @@ jobs:
         run: npm ci
 
       - name: Test PR automation
-        run: node --test .github/pr-automation/automation.test.js
+        run: node --test .github/pr-automation/*.test.js
 
       - name: Run tests
         working-directory: .github/actions/openai-agent
@@ -269,9 +269,38 @@ jobs:
       - name: Lock files
         run: cargo xtask check locks -v
 
+  minimal-inputs:
+    name: Check minimal version inputs
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - id: diff
+        shell: pwsh
+        env:
+          BEFORE: ${{ github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Compare the whole PR from its merge base, or all commits in a push.
+          $range = if ($env:BASE) { "$env:BASE...$env:HEAD_SHA" } elseif ($env:BEFORE) { "$env:BEFORE..HEAD" }
+          $changed = 'true'
+          if ($range) {
+            git diff --quiet $range -- 'Cargo.toml' '*/Cargo.toml' '*.rs' '.cargo/config' '.cargo/config.toml' '*/.cargo/config' '*/.cargo/config.toml' '.github/workflows/ci.yml'
+            if ($LASTEXITCODE -eq 0) { $changed = 'false' }
+            # Missing history (such as a force push) also warrants a full check.
+          }
+          "changed=$changed" >> $env:GITHUB_OUTPUT
+          exit 0
+
   # Checking published crates against the lowest versions their requirements accept shows that each declared floor is real.
   # The Linux and Windows runs cover the `cfg(windows)` and `cfg(unix)` dependencies.
   minimal-versions:
+    needs: minimal-inputs
+    if: needs.minimal-inputs.outputs.changed != 'false'
     name: Minimal versions [${{ matrix.os }}]
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -546,7 +575,7 @@ jobs:
   success:
     name: Success
     if: ${{ always() }}
-    needs: [formatting, test-settings, typos, openai-agent, checks, test-groups, minimal-versions, fuzz, web, ffi, ffi-bindings-check, ffi-windows-production, feature-matrix-setup, feature-matrix]
+    needs: [formatting, test-settings, typos, openai-agent, checks, test-groups, minimal-inputs, minimal-versions, fuzz, web, ffi, ffi-bindings-check, ffi-windows-production, feature-matrix-setup, feature-matrix]
     runs-on: ubuntu-latest
 
     steps:
@@ -556,7 +585,9 @@ jobs:
         run: |
           $jobs = $env:JOBS | ConvertFrom-Json -AsHashtable
           foreach ($job in $jobs.Keys) {
-            $expected = if ($env:GITHUB_REF -eq 'refs/heads/master' -and $job -eq 'test-groups') { 'skipped' } else { 'success' }
+            $skipTests = $env:GITHUB_REF -eq 'refs/heads/master' -and $job -eq 'test-groups'
+            $skipMinimal = $job -eq 'minimal-versions' -and $jobs['minimal-inputs'].outputs.changed -eq 'false'
+            $expected = if ($skipTests -or $skipMinimal) { 'skipped' } else { 'success' }
             if ($jobs[$job].result -ne $expected) {
               throw "$job ended with $($jobs[$job].result), expected $expected"
             }

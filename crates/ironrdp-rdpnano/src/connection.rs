@@ -27,6 +27,8 @@ use crate::keepalive::KeepAlivePdu;
 use crate::mux::{ChannelCreate, ChannelOpen, MuxControlPdu};
 use crate::rtp::{self, PayloadType, RtpHeader, RtpPacket};
 use crate::sequencer::{self, DeliveryMode, ReorderError, SequencerHeader, SequencerReceiver, SequencerSender};
+#[cfg(feature = "srtp")]
+use crate::srtp_filter::{SrtpFilterError, SrtpFilterReceiver, SrtpFilterSender};
 
 // UNTESTED: IronRDP's bounds for the reorder buffer; the Windows App client's were not recovered.
 const REORDER_HISTORY: u64 = 4096;
@@ -125,7 +127,10 @@ pub enum Event {
 }
 
 /// Nano connection error.
+///
+/// It is non-exhaustive because its variants depend on the crate's features.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum NanoError {
     Decode(DecodeError),
     Encode(EncodeError),
@@ -145,6 +150,9 @@ pub enum NanoError {
     },
     /// All 65535 channel IDs are in use.
     ChannelIdsExhausted,
+    /// The SRTP filter refused a datagram.
+    #[cfg(feature = "srtp")]
+    Srtp(SrtpFilterError),
 }
 
 impl fmt::Display for NanoError {
@@ -161,6 +169,8 @@ impl fmt::Display for NanoError {
                 write!(f, "packet for connection {received} received on connection {expected}")
             }
             Self::ChannelIdsExhausted => f.write_str("no channel ID left"),
+            #[cfg(feature = "srtp")]
+            Self::Srtp(error) => write!(f, "SRTP filter error: {error}"),
         }
     }
 }
@@ -172,6 +182,8 @@ impl core::error::Error for NanoError {
         match self {
             Self::Decode(error) => Some(error),
             Self::Encode(error) => Some(error),
+            #[cfg(feature = "srtp")]
+            Self::Srtp(error) => Some(error),
             _ => None,
         }
     }
@@ -186,6 +198,13 @@ impl From<DecodeError> for NanoError {
 impl From<EncodeError> for NanoError {
     fn from(error: EncodeError) -> Self {
         Self::Encode(error)
+    }
+}
+
+#[cfg(feature = "srtp")]
+impl From<SrtpFilterError> for NanoError {
+    fn from(error: SrtpFilterError) -> Self {
+        Self::Srtp(error)
     }
 }
 
@@ -232,6 +251,9 @@ pub struct NanoConnection {
     next_keepalive_ms: u64,
     transmits: VecDeque<Vec<u8>>,
     events: VecDeque<Event>,
+    /// The SRTP filter's send and receive contexts, in place of plain RTP framing.
+    #[cfg(feature = "srtp")]
+    srtp: Option<(SrtpFilterSender, SrtpFilterReceiver)>,
 }
 
 impl NanoConnection {
@@ -251,7 +273,19 @@ impl NanoConnection {
             next_keepalive_ms: 0,
             transmits: VecDeque::new(),
             events: VecDeque::new(),
+            #[cfg(feature = "srtp")]
+            srtp: None,
         }
+    }
+
+    /// Builds a connection whose datagrams go through the SRTP filter, as when the stack description carries SRTP
+    /// master keys: `sender` protects every datagram sent, the handshake included, and `receiver` unprotects every
+    /// datagram received.
+    #[cfg(feature = "srtp")]
+    pub fn with_srtp(config: ConnectionConfig, sender: SrtpFilterSender, receiver: SrtpFilterReceiver) -> Self {
+        let mut connection = Self::new(config);
+        connection.srtp = Some((sender, receiver));
+        connection
     }
 
     pub fn role(&self) -> Role {
@@ -296,10 +330,23 @@ impl NanoConnection {
         }
         self.now_ms = now_ms;
 
+        // No layer reads RTCP, so SRTCP is dropped here like plain RTCP, before its tag is checked, and the receiver
+        // below never sees it.
         if rtp::is_rtcp(datagram) {
             trace!("Dropping RTCP packet");
             return Ok(());
         }
+
+        #[cfg(feature = "srtp")]
+        let unprotected;
+        #[cfg(feature = "srtp")]
+        let datagram = match &mut self.srtp {
+            Some((_, receiver)) => {
+                unprotected = receiver.unprotect(datagram)?;
+                unprotected.as_slice()
+            }
+            None => datagram,
+        };
 
         let packet: RtpPacket<'_> = decode(datagram)?;
         self.last_receive_ms = now_ms;
@@ -727,7 +774,13 @@ impl NanoConnection {
             timestamp: u32::from_le_bytes([t0, t1, t2, t3]),
             ssrc: rtp::ssrc(self.connection_id, channel_id),
         };
-        self.transmits.push_back(encode_vec(&RtpPacket::new(header, payload))?);
+        let datagram = encode_vec(&RtpPacket::new(header, payload))?;
+        #[cfg(feature = "srtp")]
+        let datagram = match &mut self.srtp {
+            Some((sender, _)) => sender.protect(&datagram)?,
+            None => datagram,
+        };
+        self.transmits.push_back(datagram);
         Ok(())
     }
 }

@@ -3,7 +3,10 @@
 //! With the `.rdp` property `ironrdp_avd_directstream:i:1`, the client advertises DirectStream the way the Windows App
 //! client does, with a fresh DTLS certificate whose private key it keeps.
 //! When the service selects DirectStream, the client signals the session through the calling service, opens the
-//! `main-channel` data channel over ICE, DTLS and SCTP, and runs RDP over it; any failure falls back to the RD Gateway.
+//! `main-channel` data channel over ICE, DTLS and SCTP, and runs RDP over it.
+//! By default any failure falls back to the RD Gateway, which Windows App does not do: with
+//! [`ConfigBuilder::with_direct_stream_gateway_fallback`](crate::config::ConfigBuilder::with_direct_stream_gateway_fallback)
+//! off, the connection ends with the failure instead, carrying the disconnect reason Windows App reports.
 //!
 //! The module is public only with the internal `__test` feature, for the shared integration tests.
 #![cfg_attr(
@@ -12,16 +15,18 @@
 )]
 
 use core::time::Duration;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::Context as _;
+use futures_util::future::{FutureExt as _, Shared, TryFutureExt as _};
+use ironrdp_connector::ConnectorError;
 use ironrdp_directstream::orchestration::{
     self, ClientCapabilities, ClientSettings, DirectStreamParameters, ServerCapabilities,
 };
 use ironrdp_directstream::session::{SessionConfig, TokenPurpose};
 use ironrdp_directstream_tokio::{
-    BoxFuture, ConnectOptions, DirectStreamConnection, DtlsIdentity, Ic3Config, Ic3Signaling, IceServerConfig,
-    Signaling, StreamConnector, TokenSource, WebSocketStreamIo, connect_session,
+    BoxFuture, ConnectFailure, ConnectOptions, DirectStreamConnection, DtlsIdentity, Ic3Config, Ic3Signaling,
+    IceServerConfig, Signaling, StreamConnector, TokenSource, WebSocketStreamIo, connect_session,
 };
 use picky::hash::HashAlgorithm;
 use picky::key::{EcCurve, PrivateKey};
@@ -33,6 +38,7 @@ use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
 use crate::avd::AvdIceServer;
+use crate::config::Config;
 
 /// `.rdp` property that turns DirectStream on; off by default.
 pub(crate) const PROPERTY: &str = "ironrdp_avd_directstream";
@@ -138,17 +144,21 @@ pub struct DirectStreamPlan {
 }
 
 /// Acquires the calling service token; called again when the stack asks for a refresh.
-pub(crate) type Ic3TokenAcquirer = Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<String>> + Send + Sync>;
+pub type Ic3TokenAcquirer = Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<String>> + Send + Sync>;
 
 impl DirectStreamPlan {
-    /// Signals the session through `signaling` and opens its data channel, or returns `None` once that fails, for the
-    /// caller to continue through the gateway.
+    /// Signals the session through `signaling` and opens its data channel.
+    ///
+    /// When that fails, it returns `None` for the caller to continue through the gateway when `config` has
+    /// [`direct_stream_gateway_fallback`](Config::direct_stream_gateway_fallback) on, and otherwise the failure, whose
+    /// source is the [`ConnectFailure`] naming the Windows App disconnect reason when there is one.
     // UNTESTED: against the Microsoft calling service and a session host.
     pub async fn connect_or_fall_back<S: Signaling>(
         self,
+        config: &Config,
         signaling: &mut S,
         ice_servers: &[AvdIceServer],
-    ) -> Option<DirectStreamConnection> {
+    ) -> Result<Option<DirectStreamConnection>, ConnectorError> {
         let options = ConnectOptions {
             ice_servers: ice_server_configs(ice_servers),
             gather_timeout: GATHER_TIMEOUT,
@@ -166,11 +176,20 @@ impl DirectStreamPlan {
                 if let Some(video) = &connection.video {
                     debug!(channel = %video.channel, "DirectStream answer offers a video media channel");
                 }
-                Some(connection)
+                Ok(Some(connection))
             }
             Err(error) => {
-                warn!(%error, "DirectStream failed; falling back to the gateway");
-                None
+                let failure = ConnectFailure::from_io_error(&error);
+                let disconnect_reason = failure.and_then(ConnectFailure::disconnect_reason);
+                if config.direct_stream_gateway_fallback {
+                    warn!(%error, ?disconnect_reason, "DirectStream failed; falling back to the gateway");
+                    return Ok(None);
+                }
+                warn!(%error, ?disconnect_reason, "DirectStream failed; ending the connection");
+                Err(match failure {
+                    Some(failure) => ironrdp_connector::custom_err!("DirectStream connection", failure),
+                    None => ironrdp_connector::custom_err!("DirectStream connection", error),
+                })
             }
         }
     }
@@ -178,13 +197,7 @@ impl DirectStreamPlan {
 
 /// The calling service signalling, over TLS-validated WebSocket connections.
 pub(crate) fn ic3_signaling(http: reqwest::Client, acquire_token: Ic3TokenAcquirer, user_agent: &str) -> Ic3Signaling {
-    let tokens: TokenSource = Box::new(move |purpose: TokenPurpose| {
-        let acquire_token = Arc::clone(&acquire_token);
-        Box::pin(async move {
-            debug!(?purpose, "Acquiring the DirectStream calling service token");
-            acquire_token().await.map_err(std::io::Error::other)
-        })
-    });
+    let tokens = ic3_token_source(acquire_token);
     let connector: StreamConnector = Box::new(|host: String, port: u16| {
         Box::pin(async move {
             let socket = TcpStream::connect((host.as_str(), port)).await?;
@@ -199,6 +212,43 @@ pub(crate) fn ic3_signaling(http: reqwest::Client, acquire_token: Ic3TokenAcquir
         })
     });
     Ic3Signaling::new(Ic3Config::windows_app_defaults(user_agent), http, connector, tokens)
+}
+
+/// A token acquisition that every request for a token made while it runs shares.
+type TokenAcquisition = Shared<BoxFuture<'static, Result<String, Arc<anyhow::Error>>>>;
+
+/// The calling service token source of the signalling, which runs one acquisition at a time.
+///
+/// The signalling gives up on a request after a timeout and asks again, but an acquisition goes on, on a blocking
+/// thread, after its request was given up; a request made while one runs waits for that one instead of starting
+/// another.
+pub fn ic3_token_source(acquire_token: Ic3TokenAcquirer) -> TokenSource {
+    let running: Arc<Mutex<Option<TokenAcquisition>>> = Arc::default();
+    Box::new(move |purpose: TokenPurpose| {
+        let acquisition = {
+            let mut running = running.lock().unwrap_or_else(PoisonError::into_inner);
+            match running.as_ref() {
+                Some(acquisition) if acquisition.peek().is_none() => {
+                    debug!(
+                        ?purpose,
+                        "Waiting for the running DirectStream calling service token acquisition"
+                    );
+                    acquisition.clone()
+                }
+                _ => {
+                    debug!(?purpose, "Acquiring the DirectStream calling service token");
+                    let acquisition = acquire_token().map_err(Arc::new).boxed().shared();
+                    *running = Some(acquisition.clone());
+                    acquisition
+                }
+            }
+        };
+        Box::pin(async move {
+            acquisition
+                .await
+                .map_err(|error| std::io::Error::other(format!("{error:#}")))
+        })
+    })
 }
 
 /// Maps the orchestration's ICE servers; servers with neither STUN nor UDP TURN URLs are skipped.

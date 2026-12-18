@@ -86,6 +86,35 @@ pub mod video;
 #[cfg(all(windows, feature = "wslg"))]
 mod wslg;
 
+/// The error the session ends with after reading a frame failed with `error`: `Ok` when it reconnects, if it can.
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_read_frame_failure(
+    error: std::io::Error,
+) -> Result<ironrdp_session::SessionError, ironrdp_session::SessionError> {
+    rdp::ReadFailure::of(&error).end("read frame", error)
+}
+
+/// The error the session ends with after a step of the deactivation-reactivation sequence failed with `error`: `Ok`
+/// when it reconnects, if it can.
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_reactivation_step_failure(
+    error: ironrdp_connector::ConnectorError,
+) -> Result<ironrdp_session::SessionError, ironrdp_session::SessionError> {
+    rdp::ReadFailure::in_chain(&error).end("read deactivation-reactivation sequence step", error)
+}
+
+/// The error the session ends with after a transport failure `error`, such as a failed write: `Ok` when it
+/// reconnects, if it can.
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_transport_failure(
+    error: ironrdp_session::SessionError,
+) -> Result<ironrdp_session::SessionError, ironrdp_session::SessionError> {
+    rdp::transport_failure_end(error)
+}
+
 #[cfg(feature = "__test")]
 #[doc(hidden)]
 pub fn __test_apply_server_redirection(
@@ -165,6 +194,46 @@ pub fn __test_queue_tsmf_events(
     events: Vec<ironrdp_rdpev_native::engine::EngineEvent<ironrdp_rdpev::pdu::Guid>>,
 ) -> ironrdp_rdpev::PendingMessages {
     media_redirection::__test_queue_tsmf_events(session, player, events)
+}
+
+/// Creates the processor of each opening of the multimedia redirection channel as the session does, on `backend`
+/// without audio, with the player of its renderers.
+#[cfg(all(feature = "__test", feature = "mmr"))]
+#[doc(hidden)]
+pub fn __test_mmr_channels(
+    backend: std::sync::Arc<dyn ironrdp_rdpev_native::engine::DecoderBackend>,
+) -> impl FnMut() -> (Box<dyn ironrdp_dvc::DvcProcessor>, ironrdp_rdpev_native::mmr::MmrPlayer) {
+    let mut channels = media_redirection::mmr::channels(backend, None);
+    move || {
+        let channel = channels();
+        let player = channel.player.clone();
+        (Box::new(channel), player)
+    }
+}
+
+/// Returns the IDs in the set of open multimedia redirection channels that the session loop polls, as the processor
+/// of one opening of the channel keeps it with the others, or `None` when `channel` is not such a processor.
+#[cfg(all(feature = "__test", feature = "mmr"))]
+#[doc(hidden)]
+pub fn __test_mmr_open_channels(channel: &dyn ironrdp_dvc::DvcProcessor) -> Option<Vec<u32>> {
+    let channel = ironrdp_core::AsAny::as_any(channel).downcast_ref::<media_redirection::mmr::MmrChannel>()?;
+    let open = channel.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(open.iter().copied().collect())
+}
+
+/// Runs the session loop's media step for one multimedia redirection channel on a 10 by 10 desktop: shows what is due
+/// at `now` and moves the requests that wait into `dvc_batch` when it holds no messages.
+///
+/// Returns whether `dvc_batch` now holds them, or `None` when `channel` is not a multimedia redirection channel.
+#[cfg(all(feature = "__test", feature = "mmr"))]
+#[doc(hidden)]
+pub fn __test_mmr_present(
+    channel: &mut dyn ironrdp_dvc::DvcProcessor,
+    now: std::time::Instant,
+    dvc_batch: &mut Option<ironrdp_dvc::DvcMessageBatch>,
+) -> Option<bool> {
+    let channel = ironrdp_core::AsAny::as_any_mut(channel).downcast_mut::<media_redirection::mmr::MmrChannel>()?;
+    Some(media_redirection::mmr::present(channel, now, 10, 10, dvc_batch).1)
 }
 
 #[cfg(feature = "__test")]
@@ -248,6 +317,20 @@ pub fn __test_pump_rail_dvc(
         &mut Vec::new(),
     );
     Ok((dvc_batch, outputs))
+}
+
+/// Processes RAIL desktop synchronization orders as the active session does and returns the dynamic channel batch,
+/// if any, and the stage outputs.
+#[cfg(all(feature = "__test", feature = "rail-dvc"))]
+#[doc(hidden)]
+pub fn __test_rail_desktop_orders(
+    active_stage: &mut ironrdp_session::ActiveStage,
+    orders: Vec<ironrdp_pdu::window::WindowingOrder>,
+) -> ironrdp_session::SessionResult<(
+    Option<ironrdp_dvc::DvcMessageBatch>,
+    Vec<ironrdp_session::ActiveStageOutput>,
+)> {
+    rdp::__test_rail_desktop_orders(active_stage, orders)
 }
 
 /// An input channel whose queue of ordered protocol events, which Remote Assistance control requests use, stays open.

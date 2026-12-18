@@ -654,6 +654,141 @@ impl WebAuthnResponsePayload {
     }
 }
 
+/// One credential in a `CTAPCBOR_RPC_COMMAND_GET_CREDENTIALS` response.
+///
+/// Per [MS-RDPEWA 2.2.2.2], the response is a CBOR array of maps with unsigned integer keys.
+/// The authenticator logo (key 7) is not kept.
+///
+/// Decoding requires the credential ID and the relying party and user IDs, which identify the credential. The
+/// specification gives no presence rules, so an absent version, flag or transport set decodes as 0 or `false`,
+/// the values an authenticator reports when it has nothing to say. Keys this type does not know are ignored, so a
+/// newer version's additions do not fail the list.
+///
+/// Encoding writes every key but the optional names, as a client reporting its own credentials knows each value; a
+/// decoded credential re-encoded therefore states the defaults its source left out.
+///
+/// [MS-RDPEWA 2.2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpewa/13771d3f-2ee3-4292-bbfe-853021efb6c0
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialMetadata {
+    /// Key 0: version of this metadata.
+    pub version: u32,
+    /// Key 1: credential ID.
+    pub credential_id: Vec<u8>,
+    /// Key 2 `id`: relying party ID.
+    pub rp_id: String,
+    /// Key 2 `name`: relying party name.
+    pub rp_name: Option<String>,
+    /// Key 3 `id`: user handle.
+    pub user_id: Vec<u8>,
+    /// Key 3 `name`: user name.
+    pub user_name: Option<String>,
+    /// Key 3 `displayName`: user display name.
+    pub user_display_name: Option<String>,
+    /// Key 4: whether the credential can be removed from the authenticator.
+    pub removable: bool,
+    /// Key 5: whether the credential is backed up.
+    pub backed_up: bool,
+    /// Key 6: name of the authenticator holding the credential, such as "Windows Hello".
+    pub authenticator_name: Option<String>,
+    /// Key 8: whether the credential applies to third-party payment.
+    pub third_party_payment: bool,
+    /// Key 9: transports the credential supports.
+    pub transports: u32,
+}
+
+impl CredentialMetadata {
+    fn encode(&self) -> CborValue {
+        let mut rp = BTreeMap::new();
+        rp.insert(CborKey::text("id"), CborValue::Text(self.rp_id.clone()));
+        if let Some(name) = &self.rp_name {
+            rp.insert(CborKey::text("name"), CborValue::Text(name.clone()));
+        }
+        let mut user = BTreeMap::new();
+        user.insert(CborKey::text("id"), CborValue::Bytes(self.user_id.clone()));
+        if let Some(name) = &self.user_name {
+            user.insert(CborKey::text("name"), CborValue::Text(name.clone()));
+        }
+        if let Some(display_name) = &self.user_display_name {
+            user.insert(CborKey::text("displayName"), CborValue::Text(display_name.clone()));
+        }
+
+        let mut map = BTreeMap::new();
+        map.insert(CborKey::Int(0), CborValue::Unsigned(u64::from(self.version)));
+        map.insert(CborKey::Int(1), CborValue::Bytes(self.credential_id.clone()));
+        map.insert(CborKey::Int(2), CborValue::Map(rp));
+        map.insert(CborKey::Int(3), CborValue::Map(user));
+        map.insert(CborKey::Int(4), CborValue::Bool(self.removable));
+        map.insert(CborKey::Int(5), CborValue::Bool(self.backed_up));
+        if let Some(name) = &self.authenticator_name {
+            map.insert(CborKey::Int(6), CborValue::Text(name.clone()));
+        }
+        map.insert(CborKey::Int(8), CborValue::Bool(self.third_party_payment));
+        map.insert(CborKey::Int(9), CborValue::Unsigned(u64::from(self.transports)));
+        CborValue::Map(map)
+    }
+
+    fn decode(value: &CborValue) -> DecodeResult<Self> {
+        let map = value.as_map()?;
+        let text = |value: &CborValue| value.as_text().map(str::to_owned);
+
+        let credential_id = map
+            .get(&CborKey::Int(1))
+            .ok_or_else(|| invalid_field_err!("credential", "credentialId", "missing"))?
+            .as_bytes()?
+            .to_vec();
+        let rp = map
+            .get(&CborKey::Int(2))
+            .ok_or_else(|| invalid_field_err!("credential", "rp", "missing"))?
+            .as_map()?;
+        let user = map
+            .get(&CborKey::Int(3))
+            .ok_or_else(|| invalid_field_err!("credential", "user", "missing"))?
+            .as_map()?;
+
+        let rp_id = field(rp, CborKey::text("id"), text)?
+            .ok_or_else(|| invalid_field_err!("credential", "rp.id", "missing"))?;
+        let user_id = user
+            .get(&CborKey::text("id"))
+            .ok_or_else(|| invalid_field_err!("credential", "user.id", "missing"))?
+            .as_bytes()?
+            .to_vec();
+
+        Ok(Self {
+            version: field(map, CborKey::Int(0), CborValue::as_u32)?.unwrap_or(0),
+            credential_id,
+            rp_id,
+            rp_name: field(rp, CborKey::text("name"), text)?,
+            user_id,
+            user_name: field(user, CborKey::text("name"), text)?,
+            user_display_name: field(user, CborKey::text("displayName"), text)?,
+            removable: field(map, CborKey::Int(4), CborValue::as_bool)?.unwrap_or(false),
+            backed_up: field(map, CborKey::Int(5), CborValue::as_bool)?.unwrap_or(false),
+            authenticator_name: field(map, CborKey::Int(6), text)?,
+            third_party_payment: field(map, CborKey::Int(8), CborValue::as_bool)?.unwrap_or(false),
+            transports: field(map, CborKey::Int(9), CborValue::as_u32)?.unwrap_or(0),
+        })
+    }
+
+    /// Encodes a `CTAPCBOR_RPC_COMMAND_GET_CREDENTIALS` response payload (the bytes after the HRESULT).
+    pub fn encode_list(credentials: &[Self]) -> EncodeResult<Vec<u8>> {
+        encode_to_vec(&CborValue::Array(credentials.iter().map(Self::encode).collect()))
+    }
+
+    /// Decodes a `CTAPCBOR_RPC_COMMAND_GET_CREDENTIALS` response payload (the bytes after the HRESULT).
+    pub fn decode_list(data: &[u8]) -> DecodeResult<Vec<Self>> {
+        decode_all(data)?.as_array()?.iter().map(Self::decode).collect()
+    }
+}
+
+/// Reads `key` from `entity` with `read`: `None` when the key is absent, an error when its value has the wrong type.
+fn field<'a, T>(
+    entity: &'a BTreeMap<CborKey, CborValue>,
+    key: CborKey,
+    read: impl FnOnce(&'a CborValue) -> DecodeResult<T>,
+) -> DecodeResult<Option<T>> {
+    entity.get(&key).map(read).transpose()
+}
+
 /// Build a CTAP-style response body: status byte + CBOR map.
 pub fn encode_ctap_response(status: u8, body: &CborValue) -> EncodeResult<Vec<u8>> {
     let body_bytes = encode_to_vec(body)?;

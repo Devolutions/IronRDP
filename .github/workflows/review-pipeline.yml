@@ -55,7 +55,7 @@ jobs:
       failure-reason: ${{ steps.record.outputs.failure-reason }}
       stage: ${{ steps.record.outputs.stage }}
       required-reviewers: ${{ steps.plan.outputs.required-reviewers }}
-      openspecs-sha: ${{ steps.protocol-sources.outputs.openspecs-sha }}
+      openspecs-sha: ${{ steps.upload-corpus.outcome == 'success' && steps.protocol-sources.outputs.openspecs-sha || '' }}
     steps:
       - id: evidence
         name: Prepare SHA-bound pull request evidence
@@ -171,7 +171,10 @@ jobs:
 
       - name: Fetch and sanitize the latest protocol corpus
         id: protocol-sources
-        if: contains(fromJSON(inputs.specialist-reviewers), 'protocol')
+        if: >-
+          contains(fromJSON(inputs.specialist-reviewers), 'protocol') ||
+          contains(fromJSON(inputs.specialist-reviewers), 'test')
+        continue-on-error: ${{ !contains(fromJSON(inputs.specialist-reviewers), 'protocol') }}
         shell: bash
         run: |
           set -euo pipefail
@@ -216,7 +219,9 @@ jobs:
           overwrite: true
 
       - name: Upload protocol corpus
-        if: contains(fromJSON(inputs.specialist-reviewers), 'protocol')
+        id: upload-corpus
+        if: steps.protocol-sources.outcome == 'success'
+        continue-on-error: ${{ !contains(fromJSON(inputs.specialist-reviewers), 'protocol') }}
         uses: actions/upload-artifact@v7
         with:
           name: review-corpus-${{ inputs.head-sha }}
@@ -278,11 +283,29 @@ jobs:
           path: .
 
       - name: Download protocol corpus
-        if: matrix.reviewer == 'protocol'
+        id: download-corpus
+        if: >-
+          matrix.reviewer == 'protocol' ||
+          (matrix.reviewer == 'test' && needs.evidence.outputs.openspecs-sha != '')
+        continue-on-error: ${{ matrix.reviewer == 'test' }}
         uses: actions/download-artifact@v8
         with:
           name: review-corpus-${{ inputs.head-sha }}
           path: review-sources
+
+      - name: Record protocol corpus coverage for test review
+        if: matrix.reviewer == 'test'
+        shell: bash
+        env:
+          CORPUS_SHA: ${{ steps.download-corpus.outcome == 'success' && needs.evidence.outputs.openspecs-sha || '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p review-sources/windows-protocols
+          if [[ -n "$CORPUS_SHA" ]]; then
+            printf 'Test specialist protocol corpus: awakecoding/openspecs@%s\n' "$CORPUS_SHA" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Test specialist has reduced coverage: the protocol corpus is unavailable for verifying specification requirements.' >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - id: plan
         name: Build the validator metadata

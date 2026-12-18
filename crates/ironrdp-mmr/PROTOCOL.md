@@ -15,6 +15,10 @@ A browser extension in the session intercepts `<video>` and `<audio>` playback a
 com.microsoft.rdc.dvc.mmr.1
 ```
 
+Each connection of the channel gets a message handler of its own from `MainMessageHandlerFactory` (`MsMmrVirtualChannel::OnNewChannelConnection` at `0x18000F2F0`; addresses here are in `MsMmrDVCPlugin.dll` 1.0.2610.26004, image base `0x180000000`), which owns the connection's sources, renderers and composition handler; the connections share only the factory of the video frame sinks.
+
+*IronRDP:* each opening of the channel gets a handler of its own from `MmrHandlers`, with its own renderers, mappings and layer groups, and the session loop polls every open one.
+
 The Windows App RDP client (`msrdc.exe`) loads it from its built-in table of optional add-ins under the name `Multimedia Remoter`, next to `WebRTC Redirector` (`MsRdcWebRTCAddIn.dll`), `VDI Plugin 2.0` (`MsTeamsPluginAvd.dll`) and `ACS Calling Redirector` (`CallRemoting.dll`).
 The plugin reads its settings from `Software\Microsoft\Terminal Server Client\Default\AddIns\MMR` (`EnableDoubleHopScenario`, `OcclusionVersion`), and asks the host client for its activity id through the RDP client data service.
 
@@ -291,6 +295,9 @@ The audio element's `SET_ATTRIBUTE` names the attribute in an `AttributeNameValu
 
 1. The server sends `RPC_ACQUIRE_RENDERER` with the renderer's handle in `integer_value`.
    The client answers `RPC_ACQUIRE_RENDERER_DONE` with `handle` and `integer_value` both set to that handle: it uses the server's handle as its own.
+   For a handle the source already has, the client logs "Renderer already exists", reports a failed check (`E_FAIL`) to the plugin's check handler, and carries on: it creates a new renderer message handler from the factory and stores it under the handle in place of the previous one (`SourceMessageHandler::HandleRendererAcquisition`, `0x18001BD20`).
+   Whether that check handler returns was not traced.
+   The new renderer message handler has no local renderer until its `RPC_R_INITIALIZE`.
 2. The server sends `RPC_R_INITIALIZE` to the renderer handle.
    The client uses `audio_demuxer_handle` and `video_demuxer_handle`; it does not use `client_handle` or `callback_handle`.
    For each stream it sends `RPC_DS_INITIALIZE` with `handle` set to the stream's remote handle and `integer_value` set to its local handle.
@@ -301,13 +308,28 @@ The audio element's `SET_ATTRIBUTE` names the attribute in an `AttributeNameValu
 No message removes a source or a renderer, so the processor keeps at most 64 sources and 8 renderers per source.
 Past either limit, it forgets the source or the source's renderer created longest ago, and tells the handler which renderers it forgot.
 
+Each `RPC_R_INITIALIZE` drops the renderer's demuxer streams, detaches the previous local renderer from its callbacks, and replaces it with a new one from the renderer factory (`RendererMessageHandler::HandleInitialization`, `0x180015AE0`).
+The new local renderer (`media::RendererWin`) creates a new Media Foundation media engine with no creation flags and sets its source without playing it (`RendererWin::CreateMediaEngine`, `0x180099CA0`), so it starts paused at time 0, with the media engine's default rate and volume, unmuted and not looping.
+The renderer's message handler keeps no position, rate, volume or loop setting, and applies none to the new renderer: it hands it only the new streams, its callback bridge, and the object the source gave it when the renderer was acquired (`RendererMessageHandler::CheckInitCompletion`, `0x1800170C0`; `SourceMessageHandler::HandleRendererAcquisition`, `0x18001BD20`).
+`RPC_R_FLUSHUNTIL`, `RPC_R_STARTPLAYINGFROM`, `RPC_R_SETPLAYBACKRATE`, `RPC_R_SETVOLUME` and `RPC_R_SETLOOP` go to the current local renderer (`RendererWin::StartPlayingFrom` sets the time, then plays).
+While the renderer has none, before its first `RPC_R_INITIALIZE` or after an initialization whose local renderer failed to initialize, the renderer's message handler drops them (`0x1800156B0`; `HandleFlushUntil`, `0x180016360`; `HandleStartPlayingFrom`, `0x180016780`; `CheckInitCompletion` releases a local renderer that failed).
+It sends nothing in answer, not even `RPC_R_FLUSHUNTIL_CALLBACK`: the failure it returns goes back up to the transceiver that read the message, which ignores it (`RemoteTransceiver::ParseAndRouteMessage`, `0x180013ED0`; `LocalTransceiver::OnDataReceived`, `0x180020940`).
+From `RPC_R_INITIALIZE` until its streams have reported, the requests go to the new local renderer before its media engine exists.
+
+*IronRDP:* each initialization replaces the engine's renderer with a new one, paused at time 0, at rate 1 and full volume, unmuted, the defaults of the HTML media element the media engine implements.
+It forgets whether playback started, the rate and volume the server set, and which streams ended, so `RPC_RC_ONENDED` is sent again once the new streams end.
+It places the new renderer again from the renderer mappings and layer groups.
+The processor tells the handler as soon as `RPC_R_INITIALIZE` arrives, and the handler replaces the engine renderer then, so nothing the previous one played is reported while the streams report.
+The processor passes those five requests to the handler only while the renderer's latest initialization succeeded, and answers nothing otherwise.
+It also drops them from `RPC_R_INITIALIZE` until the initialization completes, as the handler has no renderer for them yet.
+
 The client ignores `RPC_ACQUIRE_CDM` and `RPC_R_SETCDM`.
 
 ### Playback
 
 Renderer procedures from the server:
 
-- `RPC_R_FLUSHUNTIL`: the client flushes, then sends `RPC_R_FLUSHUNTIL_CALLBACK`.
+- `RPC_R_FLUSHUNTIL`: with an audio or a video count, the client pauses its local renderer and drops the frames it holds (`RendererWin::Flush`, `0x18009A890`), passes each count to its stream, then sends `RPC_R_FLUSHUNTIL_CALLBACK`; with neither count, it only pauses the local renderer (`RendererWin::Pause`, `0x18009B080`) and sends nothing (`HandleFlushUntil`, `0x180016360`).
 - `RPC_R_STARTPLAYINGFROM`: `integer64_value` is the start time in microseconds, or -1 to start without a time.
 - `RPC_R_SETPLAYBACKRATE`, `RPC_R_SETVOLUME`: `double_value`.
 - `RPC_R_SETLOOP`: `boolean_value`.
@@ -320,6 +342,7 @@ Every message the client sends for a renderer is a `CAST_RPC` message with the s
 - Statistics go in an `ON_SINK_EXTENDED_STATS` control message with the source id.
 
 *IronRDP:* the `RPC_R_FLUSHUNTIL_CALLBACK` goes out as soon as the handler returns.
+A flush without a count pauses the engine renderer and keeps its frames; playback resumes with the next `RPC_R_STARTPLAYINGFROM`.
 
 ### Reading frames
 
@@ -332,6 +355,10 @@ The server sends the frames as `MSRDC_DATA` messages and answers the request wit
 ### Overlay
 
 The server binds a renderer to a layer group with `SET_RENDERER_MAPPING` (renderer id in field 6, mapping id in field 3), places the group with `CONFIGURE_LAYER_GROUP` (mapping id in field 6, `LayerGroupParameters` in field 5), and removes it with `DESTROY_LAYER_GROUP` (mapping id in field 6).
+The composition handler binds the mapping to a late-binding frame sink it gets for the source and renderer ids, without looking at the renderer's initialization (`CompositionMessageHandler::HandleMappingCreation`, `0x18001E4E0`), so a mapping does not depend on whether that renderer's latest initialization succeeded.
+
+*IronRDP:* a mapping that names no source applies to every renderer with its handle.
+It stays until the server removes it, or until the processor releases a renderer with that handle and keeps no other one with it; a kept renderer whose initialization failed still holds it.
 
 ### Tracing
 

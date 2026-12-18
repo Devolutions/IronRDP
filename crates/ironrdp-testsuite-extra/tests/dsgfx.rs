@@ -428,23 +428,25 @@ fn truncated_nv12_picture_is_dropped() {
     assert!(harness.updates().is_empty());
 }
 
-// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §DsGfx channel, Stream stop and stream destroy, which stops a started stream and keeps it known, and §Stream start and update rect, which starts it again
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §How a stream gets its video, where a stream stop keeps the media channel open with the stream's sink and only stops presenting its pictures, and a later stream start presents them again; mutant stream stop closes the media channel; mutant stopped stream keeps painting the pictures of its sink; mutant restarted stream does not take its own media channel back
 #[test]
-fn stream_stop_closes_the_media_channel_until_the_next_start() {
+fn stream_stop_keeps_the_media_channel_and_hides_the_pictures_until_the_next_start() {
     let mut harness = Harness::on_desktop();
     harness.show(STREAM, 0, 0, 2, 2);
 
     harness.process(&stream_stop(STREAM));
 
-    assert!(!harness.media_open());
+    assert!(harness.media_open(), "a stopped stream keeps its media channel open");
     assert!(
-        !harness.deliver(gradient(2, 2)),
-        "a closed media channel delivers nothing"
+        harness.deliver(gradient(2, 2)),
+        "the stopped stream's sink still receives pictures"
     );
-    assert!(harness.updates().is_empty());
+    assert!(harness.updates().is_empty(), "a stopped stream shows no picture");
 
     harness.process(&stream_start(STREAM, 0, 0, 2, 2));
-    assert!(harness.media_open());
+    let picture = gradient(2, 2);
+    assert!(harness.deliver(picture.clone()));
+    assert_eq!(harness.updates(), [(rect(0, 0, 2, 2), picture.data)]);
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §DsGfx channel, Stream stop and stream destroy, which forgets the stream and releases its receiver
@@ -463,10 +465,11 @@ fn stream_destroy_closes_the_media_channel_and_forgets_the_stream() {
     );
 }
 
-// oracle: spec RFC 3550 §3, where each SSRC is its own source, and reference crates/ironrdp-directstream/PROTOCOL.md §DsGfx channel, Media channel availability, where this client gives each new source to the earliest started stream on the channel without one (this client's choice)
-#[test]
-fn streams_sharing_a_media_channel_each_show_their_rtp_source() {
-    let mut harness = Harness::on_desktop();
+/// Creates and starts `STREAM` at (0, 0) and then presents `OTHER_STREAM` at (10, 10), both on the default media channel
+/// and one pixel large, and sizes the virtual desktop to the image.
+///
+/// Only `STREAM` runs: `OTHER_STREAM` is refused its start, because `STREAM` already opened the media channel.
+fn show_two_streams_on_one_media_channel(harness: &mut Harness) {
     harness.process(&stream_create(STREAM));
     harness.process(&stream_start(STREAM, 0, 0, 1, 1));
     harness.process(&stream_create(OTHER_STREAM));
@@ -477,47 +480,42 @@ fn streams_sharing_a_media_channel_each_show_their_rtp_source() {
         i32::from(IMAGE_WIDTH),
         i32::from(IMAGE_HEIGHT),
     ));
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §How a stream gets its video, where one sink receives every picture of a media channel whatever its RTP source, and a second stream on the open channel fails to start; mutant pictures routed to streams by RTP source; mutant a later stream on the open channel starts and shows its pictures
+#[test]
+fn every_rtp_source_of_a_media_channel_feeds_the_stream_that_opened_it() {
+    let mut harness = Harness::on_desktop();
+    show_two_streams_on_one_media_channel(&mut harness);
     let red = [0xFF, 0, 0, 0xFF];
     let blue = [0, 0, 0xFF, 0xFF];
 
     assert!(harness.deliver_from(7, dot(red)));
+    assert_eq!(harness.updates(), [(rect(0, 0, 1, 1), red.to_vec())]);
     assert!(harness.deliver_from(9, dot(blue)));
-    let mut updates = harness.updates();
-    updates.sort_by_key(|(area, _)| area.left);
-    assert_eq!(
-        updates,
-        [(rect(0, 0, 1, 1), red.to_vec()), (rect(10, 10, 11, 11), blue.to_vec())]
-    );
-
-    assert!(harness.deliver_from(9, dot(red)));
     assert_eq!(
         harness.updates(),
-        [(rect(10, 10, 11, 11), red.to_vec())],
-        "a known source keeps feeding its stream"
+        [(rect(0, 0, 1, 1), blue.to_vec())],
+        "another source replaces the picture of the same stream"
     );
 }
 
-// oracle: mutant stopping a stream closes a media channel another running stream still shows
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §How a stream gets its video, where a stopped stream keeps its media channel, so another stream on it still fails to start, and destroying the stream closes the channel; mutant stream stop hands the media channel to another stream; mutant stream destroy keeps the media channel open
 #[test]
-fn stopping_one_of_two_streams_keeps_their_media_channel_open() {
+fn media_channel_stays_with_its_stream_until_the_stream_is_destroyed() {
     let mut harness = Harness::on_desktop();
-    harness.process(&stream_create(STREAM));
-    harness.process(&stream_start(STREAM, 0, 0, 1, 1));
-    harness.process(&stream_create(OTHER_STREAM));
-    harness.process(&stream_start(OTHER_STREAM, 10, 10, 1, 1));
-    harness.process(&virtual_desktop_update(
-        0,
-        0,
-        i32::from(IMAGE_WIDTH),
-        i32::from(IMAGE_HEIGHT),
-    ));
+    show_two_streams_on_one_media_channel(&mut harness);
 
     harness.process(&stream_stop(STREAM));
+    harness.process(&stream_start(OTHER_STREAM, 10, 10, 1, 1));
     assert!(harness.media_open());
     assert!(harness.deliver_from(9, dot([1, 2, 3, 0xFF])));
-    assert_eq!(harness.updates(), [(rect(10, 10, 11, 11), vec![1, 2, 3, 0xFF])]);
+    assert!(
+        harness.updates().is_empty(),
+        "the stream that did not open the channel shows nothing"
+    );
 
-    harness.process(&stream_stop(OTHER_STREAM));
+    harness.process(&stream_destroy(STREAM));
     assert!(!harness.media_open());
 }
 
@@ -538,6 +536,18 @@ fn stream_without_a_picture_in_time_ends_the_session_with_reason_527() {
     assert_eq!(error.initial_timeout_ms, 1_000);
     assert_eq!(error.disconnect_reason(), 527);
     assert_eq!(STREAM_TIMEOUT_DISCONNECT_REASON, 527);
+}
+
+// oracle: mutant a refused stream start keeps the stream's initial timeout
+#[test]
+fn a_stream_refused_its_media_channel_does_not_end_the_session() {
+    let mut harness = Harness::with_confirmation(&caps_confirm_timeouts(1_000, 0, 0));
+    show_two_streams_on_one_media_channel(&mut harness);
+    let shown = Instant::now();
+    assert!(harness.deliver(dot([0, 0, 0, 0xFF])));
+
+    assert_eq!(harness.channel.next_deadline(), None);
+    assert_eq!(harness.channel.check_timeouts(shown + Duration::from_secs(60)), Ok(()));
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §DsGfx channel, Stream timeouts, which runs the initial timeout only until the stream's first decoded frame

@@ -1,4 +1,5 @@
 use core::net::SocketAddr;
+use core::time::Duration;
 use std::sync::Arc;
 
 use ironrdp_pdu::codecs::rfx::Quant;
@@ -60,6 +61,7 @@ pub struct BuilderDone {
     #[cfg(feature = "usb")]
     usb_factory: Option<Box<dyn DeviceFactory>>,
     honor_client_desktop_size: Option<DesktopSize>,
+    honor_client_monitor_layout: bool,
     auto_reconnect_cookie: Option<ServerAutoReconnect>,
     auto_reconnect_on_request: bool,
     logon_notification_on_request: bool,
@@ -71,6 +73,7 @@ pub struct BuilderDone {
     udp_bind_addr: Option<SocketAddr>,
     max_static_channel_message_size: Option<usize>,
     max_dynamic_channel_message_size: Option<usize>,
+    negotiation_timeout: Option<Duration>,
 }
 
 pub struct RdpServerBuilder<State> {
@@ -180,6 +183,7 @@ impl RdpServerBuilder<WantsDisplay> {
                 #[cfg(feature = "usb")]
                 usb_factory: None,
                 honor_client_desktop_size: None,
+                honor_client_monitor_layout: false,
                 connection_policy,
                 auto_reconnect_cookie: None,
                 auto_reconnect_on_request: false,
@@ -191,6 +195,7 @@ impl RdpServerBuilder<WantsDisplay> {
                 udp_bind_addr: None,
                 max_static_channel_message_size: None,
                 max_dynamic_channel_message_size: None,
+                negotiation_timeout: None,
             },
         }
     }
@@ -221,6 +226,7 @@ impl RdpServerBuilder<WantsDisplay> {
                 #[cfg(feature = "usb")]
                 usb_factory: None,
                 honor_client_desktop_size: None,
+                honor_client_monitor_layout: false,
                 connection_policy,
                 auto_reconnect_cookie: None,
                 auto_reconnect_on_request: false,
@@ -232,6 +238,7 @@ impl RdpServerBuilder<WantsDisplay> {
                 udp_bind_addr: None,
                 max_static_channel_message_size: None,
                 max_dynamic_channel_message_size: None,
+                negotiation_timeout: None,
             },
         }
     }
@@ -366,6 +373,24 @@ impl RdpServerBuilder<BuilderDone> {
     /// [`request_initial_size`]: crate::RdpServerDisplay::request_initial_size
     pub fn with_honor_client_desktop_size(mut self, max: Option<DesktopSize>) -> Self {
         self.state.honor_client_desktop_size = max;
+        self
+    }
+
+    /// Announce the client's monitor layout instead of one primary monitor on initial activation.
+    /// Enable this only if the display implements the topology in [`ConnectionInfo::client_monitors`].
+    /// A supplied layout must be valid and match the negotiated desktop size, or the connection fails.
+    /// That size includes any limit set by [`Self::with_honor_client_desktop_size`].
+    /// Without a layout the server still announces one monitor.
+    ///
+    /// On reactivation the server omits the optional Monitor Layout PDU because the initial layout may be stale.
+    /// For graphics pipeline updates, queue a reset with the current monitors before [`DisplayUpdate::GraphicsResize`].
+    /// Displays that also offer Display Control should report a matching [`RdpServerDisplay::monitor_count`].
+    ///
+    /// [`ConnectionInfo::client_monitors`]: crate::ConnectionInfo::client_monitors
+    /// [`RdpServerDisplay::monitor_count`]: crate::RdpServerDisplay::monitor_count
+    #[must_use]
+    pub fn with_honor_client_monitor_layout(mut self, enabled: bool) -> Self {
+        self.state.honor_client_monitor_layout = enabled;
         self
     }
 
@@ -568,6 +593,16 @@ impl RdpServerBuilder<BuilderDone> {
         self
     }
 
+    /// Bounds X.224 negotiation, the TLS handshake and CredSSP of a connection at `timeout` instead of 60 s; a
+    /// connection still negotiating then ends with a `TimedOut` error.
+    /// The bound starts when negotiation does: at the accept under `run` and `serve`, and at the call for a stream
+    /// handed to `run_connection`, `run_connection_with` or `run_connection_handshake`.
+    /// A preempting candidate keeps its own 10 s bound.
+    pub fn with_negotiation_timeout(mut self, timeout: Duration) -> Self {
+        self.state.negotiation_timeout = Some(timeout);
+        self
+    }
+
     pub fn build(self) -> RdpServer {
         // The size of the largest DRDYNVC PDUs a client following MS-RDPEDYC sends.
         // These are 2.2.3.1 DVC Data First PDU (DYNVC_DATA_FIRST) and 2.2.3.2 DVC Data PDU (DYNVC_DATA).
@@ -591,12 +626,14 @@ impl RdpServerBuilder<BuilderDone> {
                 max_request_size: self.state.max_request_size,
                 remote_app: self.state.remote_app,
                 honor_client_desktop_size: self.state.honor_client_desktop_size,
+                honor_client_monitor_layout: self.state.honor_client_monitor_layout,
                 connection_policy: self.state.connection_policy,
                 remotefx_quant: self.state.remotefx_quant,
                 remotefx_entropy_coder: self.state.remotefx_entropy_coder,
                 udp_bind_addr: self.state.udp_bind_addr,
                 max_static_channel_message_size: self.state.max_static_channel_message_size,
                 max_dynamic_channel_message_size: self.state.max_dynamic_channel_message_size,
+                negotiation_timeout: self.state.negotiation_timeout,
             },
             self.state.handler,
             self.state.display,

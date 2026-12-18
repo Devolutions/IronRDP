@@ -12,6 +12,8 @@ use std::collections::VecDeque;
 use std::io;
 
 use ironrdp_rdpnano::connection::CloseReason;
+#[cfg(feature = "srtp")]
+use ironrdp_rdpnano::srtp_filter::{SrtpFilterReceiver, SrtpFilterSender};
 use ironrdp_rdpnano::{ChannelId, ConnectionConfig, DeliveryMode, Event, NanoConnection, NanoError, Role};
 use tokio::net::UdpSocket;
 use tokio::time::{self, Duration, Instant};
@@ -38,37 +40,76 @@ pub struct NanoUdpTransport {
 impl NanoUdpTransport {
     /// Opens a connection to `peer` in the client role.
     pub async fn connect(socket: UdpSocket, peer: SocketAddr, config: ConnectionConfig) -> io::Result<Self> {
-        if config.role != Role::Client {
+        Self::connect_over(socket, peer, NanoConnection::new(config)).await
+    }
+
+    /// Opens a connection to `peer` in the client role, through the SRTP filter.
+    ///
+    /// `sender` protects every datagram sent and `receiver` unprotects every datagram received, as
+    /// [`NanoConnection::with_srtp`] describes; a datagram that fails to unprotect is dropped.
+    /// The caller supplies the master keys: which component gives a Windows App session its SRTP keys is unknown, so no
+    /// client setting builds this filter.
+    #[cfg(feature = "srtp")]
+    pub async fn connect_with_srtp(
+        socket: UdpSocket,
+        peer: SocketAddr,
+        config: ConnectionConfig,
+        sender: SrtpFilterSender,
+        receiver: SrtpFilterReceiver,
+    ) -> io::Result<Self> {
+        Self::connect_over(socket, peer, NanoConnection::with_srtp(config, sender, receiver)).await
+    }
+
+    /// Waits for a client's handshake in the server role.
+    pub async fn accept(socket: UdpSocket, config: ConnectionConfig) -> io::Result<Self> {
+        Self::accept_over(socket, NanoConnection::new(config)).await
+    }
+
+    /// Waits for a client's handshake in the server role, through the SRTP filter.
+    ///
+    /// The filter is that of [`NanoUdpTransport::connect_with_srtp`]; a datagram that fails to unprotect, such as one
+    /// from a client without the keys, is dropped and does not connect the server.
+    #[cfg(feature = "srtp")]
+    pub async fn accept_with_srtp(
+        socket: UdpSocket,
+        config: ConnectionConfig,
+        sender: SrtpFilterSender,
+        receiver: SrtpFilterReceiver,
+    ) -> io::Result<Self> {
+        Self::accept_over(socket, NanoConnection::with_srtp(config, sender, receiver)).await
+    }
+
+    async fn connect_over(socket: UdpSocket, peer: SocketAddr, connection: NanoConnection) -> io::Result<Self> {
+        if connection.role() != Role::Client {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "connect needs the client role",
             ));
         }
-        let mut transport = Self::new(socket, Some(peer), config);
+        let mut transport = Self::new(socket, Some(peer), connection);
         let now = transport.now_ms();
         transport.connection.connect(now).map_err(nano_error)?;
         transport.wait_connected().await?;
         Ok(transport)
     }
 
-    /// Waits for a client's handshake in the server role.
-    pub async fn accept(socket: UdpSocket, config: ConnectionConfig) -> io::Result<Self> {
-        if config.role != Role::Server {
+    async fn accept_over(socket: UdpSocket, connection: NanoConnection) -> io::Result<Self> {
+        if connection.role() != Role::Server {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "accept needs the server role",
             ));
         }
-        let mut transport = Self::new(socket, None, config);
+        let mut transport = Self::new(socket, None, connection);
         transport.wait_connected().await?;
         Ok(transport)
     }
 
-    fn new(socket: UdpSocket, peer: Option<SocketAddr>, config: ConnectionConfig) -> Self {
+    fn new(socket: UdpSocket, peer: Option<SocketAddr>, connection: NanoConnection) -> Self {
         Self {
             socket,
             peer,
-            connection: NanoConnection::new(config),
+            connection,
             epoch: Instant::now(),
             pending: VecDeque::new(),
             buffer: vec![0; MAX_DATAGRAM_SIZE],

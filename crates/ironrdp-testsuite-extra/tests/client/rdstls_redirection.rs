@@ -13,7 +13,9 @@ use ironrdp_pdu::rdp::ClientInfoPdu;
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_pdu::rdp::client_info::ClientInfoFlags;
 use ironrdp_pdu::rdp::rdstls::{RDSTLS_VERSION_1, RdstlsCapabilities, RdstlsPasswordAuthenticationRequest};
-use ironrdp_pdu::rdp::server_redirection::{ServerRedirectionFlags, ServerRedirectionPdu, TargetCertificateContainer};
+use ironrdp_pdu::rdp::server_redirection::{
+    CbU32StringNullIncluded, ServerRedirectionFlags, ServerRedirectionPdu, TargetCertificateContainer,
+};
 use ironrdp_pdu::x224::X224;
 
 const REDIRECTION_GUID: &[u8] = b"{\0G\0}\0";
@@ -39,9 +41,9 @@ fn rdstls_redirection() -> ServerRedirectionPdu {
     ServerRedirectionPdu {
         session_id: 7,
         flags: ServerRedirectionFlags::PASSWORD_IS_PK_ENCRYPTED,
-        target_fqdn: Some("target.invalid".to_owned()),
-        username: Some("target_user".to_owned()),
-        domain: Some("TARGET".to_owned()),
+        target_fqdn: Some("target.invalid".into()),
+        username: Some("target_user".into()),
+        domain: Some("TARGET".into()),
         password: Some(ENCRYPTED_PASSWORD.to_vec()),
         redirection_guid: Some(REDIRECTION_GUID.to_vec()),
         target_certificate: Some(TargetCertificateContainer::from_certificate_der(
@@ -156,7 +158,7 @@ fn reconnection_after_an_rdstls_redirection_goes_through_the_broker() {
 fn reconnection_after_two_redirections_goes_to_the_first_server() {
     let mut config = broker_config();
     let first = ServerRedirectionPdu {
-        target_fqdn: Some("second-broker.invalid".to_owned()),
+        target_fqdn: Some("second-broker.invalid".into()),
         ..ServerRedirectionPdu::default()
     };
     __test_apply_server_redirection(&mut config, &first).expect("apply first redirection");
@@ -263,15 +265,12 @@ fn remote_credential_guard_does_not_silently_discard_rdstls_redirection() {
     assert!(__test_build_connector(&config, None).is_err());
 }
 
-// oracle: spec MS-RDPBCGR §5.4.5.3.1
-// The target certificate comes from the Server Redirection Packet for the RDSTLS connection.
-#[test]
-fn rdstls_redirection_cannot_inherit_an_avd_certificate_from_a_previous_hop() {
+fn gateway_config() -> Config {
     let mut properties = ironrdp_propertyset::PropertySet::new();
     properties.insert("gatewaybrokeringtype", 1i64);
     properties.insert("gatewayhostname", "gateway.invalid:443");
     properties.insert("gatewayusagemethod", 1i64);
-    let mut config = ConfigBuilder::new()
+    ConfigBuilder::new()
         .with_property_set(&properties)
         .unwrap()
         .with_destination(Destination::from_parts("broker.invalid", 3389))
@@ -282,9 +281,29 @@ fn rdstls_redirection_cannot_inherit_an_avd_certificate_from_a_previous_hop() {
         .with_client_name("client")
         .with_platform(MajorPlatformType::WINDOWS)
         .build()
-        .unwrap();
+        .unwrap()
+}
+
+// oracle: mutant converting an unused fallback after a gateway target has been selected
+#[test]
+fn gateway_redirection_ignores_malformed_fallback_names() {
+    let mut config = gateway_config();
+    let redirect = ServerRedirectionPdu {
+        target_fqdn: Some("first.invalid".into()),
+        target_netbios_name: Some(CbU32StringNullIncluded::from_wire_units(vec![0xd800])),
+        ..ServerRedirectionPdu::default()
+    };
+    __test_apply_server_redirection(&mut config, &redirect).unwrap();
+    assert_eq!(config.destination().name(), "first.invalid");
+}
+
+// oracle: spec MS-RDPBCGR §5.4.5.3.1
+// The target certificate comes from the Server Redirection Packet for the RDSTLS connection.
+#[test]
+fn rdstls_redirection_cannot_inherit_an_avd_certificate_from_a_previous_hop() {
+    let mut config = gateway_config();
     let first = ServerRedirectionPdu {
-        target_fqdn: Some("first.invalid".to_owned()),
+        target_fqdn: Some("first.invalid".into()),
         target_certificate: Some(TargetCertificateContainer::from_certificate_der(
             REPORTED_CERTIFICATE.to_vec(),
         )),
@@ -302,4 +321,27 @@ fn rdstls_redirection_cannot_inherit_an_avd_certificate_from_a_previous_hop() {
         &config.connector().credentials,
         Credentials::UsernamePassword { username, .. } if username == "broker_user"
     ));
+}
+
+// oracle: spec MS-RDPBCGR §2.2.13.1
+// oracle: mutant validating padding after the first null or changing the destination before validation
+#[test]
+fn redirection_validates_only_the_visible_username() {
+    let mut config = broker_config();
+    let mut redirect = ServerRedirectionPdu {
+        username: Some(CbU32StringNullIncluded::from_wire_units(vec![0xd800, 0, 65])),
+        target_fqdn: Some("target.invalid".into()),
+        ..ServerRedirectionPdu::default()
+    };
+    assert!(__test_apply_server_redirection(&mut config, &redirect).is_err());
+    assert_eq!(config.destination().name(), "broker.invalid");
+    assert!(
+        matches!(&config.connector().credentials, Credentials::UsernamePassword { username, .. } if username == "broker_user")
+    );
+
+    redirect.username = Some(CbU32StringNullIncluded::from_wire_units(vec![65, 0, 0xd800]));
+    __test_apply_server_redirection(&mut config, &redirect).unwrap();
+    assert!(
+        matches!(&config.connector().credentials, Credentials::UsernamePassword { username, .. } if username == "A")
+    );
 }

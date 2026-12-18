@@ -124,6 +124,13 @@ enum RailState {
     Established,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DesktopSync {
+    Waiting,
+    Receiving,
+    Ready,
+}
+
 #[derive(Debug)]
 enum QueuedRailPdu {
     Execute(ExecutePdu),
@@ -153,7 +160,7 @@ pub struct RailClient {
     /// The RemoteApp support levels both endpoints advertise, which gate optional PDUs.
     negotiated_support_level: RailSupportLevel,
     state: RailState,
-    desktop_synchronized: bool,
+    desktop_sync: DesktopSync,
     queued_pdus: VecDeque<QueuedRailPdu>,
     pending_executes: VecDeque<PendingExecute>,
     events: VecDeque<RailEvent>,
@@ -189,7 +196,7 @@ impl RailClient {
             handshake_ex_flags: 0,
             negotiated_support_level: RailSupportLevel::empty(),
             state: RailState::WaitingForHandshake,
-            desktop_synchronized: false,
+            desktop_sync: DesktopSync::Waiting,
             queued_pdus: VecDeque::new(),
             pending_executes: VecDeque::new(),
             events: VecDeque::new(),
@@ -260,7 +267,7 @@ impl RailClient {
             return;
         }
         self.state = RailState::WaitingForHandshake;
-        self.desktop_synchronized = false;
+        self.desktop_sync = DesktopSync::Waiting;
         self.pending_executes.clear();
     }
 
@@ -345,13 +352,18 @@ impl RailClient {
         self.negotiated_support_level = level;
     }
 
+    /// Holds RAIL input from the start of a desktop snapshot until its completion marker.
+    pub fn begin_desktop_synchronization(&mut self) {
+        self.desktop_sync = DesktopSync::Receiving;
+    }
+
     /// Releases queued RAIL input after the server completes desktop synchronization.
     pub fn complete_desktop_synchronization(&mut self) -> PduResult<RailSvcMessages> {
-        if self.desktop_synchronized {
+        if self.desktop_sync == DesktopSync::Ready {
             return Ok(Vec::new().into());
         }
 
-        self.desktop_synchronized = true;
+        self.desktop_sync = DesktopSync::Ready;
         if !self.is_established() {
             return Ok(Vec::new().into());
         }
@@ -363,11 +375,11 @@ impl RailClient {
 
     /// Releases queued input after initialization when desktop synchronization is not observable.
     pub fn release_queued_after_handshake(&mut self) -> PduResult<RailSvcMessages> {
-        if self.desktop_synchronized || !self.is_established() {
+        if self.desktop_sync != DesktopSync::Waiting || !self.is_established() {
             return Ok(Vec::new().into());
         }
 
-        self.desktop_synchronized = true;
+        self.desktop_sync = DesktopSync::Ready;
         let (messages, released_execute_count) = self.drain_queued_pdus()?;
         self.push_event(RailEvent::PostHandshakeQueueReleased { released_execute_count })?;
         Ok(messages.into())
@@ -398,7 +410,7 @@ impl RailClient {
 
     fn queue_pdu(&mut self, pdu: QueuedRailPdu) -> PduResult<RailSvcMessages> {
         Self::validate_queued_pdu(&pdu)?;
-        if !self.is_established() || !self.desktop_synchronized {
+        if !self.is_established() || self.desktop_sync != DesktopSync::Ready {
             if self.queued_pdus.len() >= Self::MAX_QUEUED_PDUS {
                 return Err(Self::resource_limit_error("queued RAIL PDUs"));
             }
@@ -550,7 +562,7 @@ impl RailClient {
                     },
                 ));
             }
-            self.desktop_synchronized = false;
+            self.desktop_sync = DesktopSync::Waiting;
         }
         self.state = RailState::Established;
         // Only the static channel's initialization sends a Handshake.
@@ -566,7 +578,7 @@ impl RailClient {
             initialization_message_count: messages.len(),
             queued_execute_count,
         })?;
-        if self.desktop_synchronized {
+        if self.desktop_sync == DesktopSync::Ready {
             let (queued_messages, released_execute_count) = self.drain_queued_pdus()?;
             messages.extend(queued_messages);
             self.push_event(RailEvent::DesktopSynchronized { released_execute_count })?;
