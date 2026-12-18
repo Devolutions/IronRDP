@@ -1,0 +1,287 @@
+{
+  "version": 2,
+  "baselineCommit": "7f949785872d8e4f378773bfac12b986242f06d0",
+  "baselinePullRequest": "https://github.com/Devolutions/IronRDP/pull/2818",
+  "priceCap": {
+    "prompt": 1.2,
+    "completion": 4,
+    "request": 0
+  },
+  "priceReference": {
+    "model": "z-ai/glm-5.4",
+    "endpoint": "primeintellect",
+    "observedOn": "2026-12-17",
+    "source": "https://openrouter.ai/api/v1/models/z-ai/glm-5.4/endpoints",
+    "currency": "USD",
+    "units": "prompt and completion per million tokens, request per call"
+  },
+  "excludedModels": [
+    "z-ai/glm-5.4",
+    "deepseek/deepseek-v4-pro-0813",
+    "deepseek/deepseek-v4.1-flash-1214",
+    "meta/muse-ember-1.1"
+  ],
+  "exclusions": [
+    {
+      "model": "z-ai/glm-5.4",
+      "httpStatus": 404,
+      "evidence": "user-reported under current OpenRouter account policy",
+      "disposition": "exclude from every paid invocation"
+    },
+    {
+      "model": "deepseek/deepseek-v4-pro-0813",
+      "httpStatus": 404,
+      "evidence": "user-reported under current OpenRouter account policy",
+      "disposition": "exclude from every paid invocation"
+    },
+    {
+      "model": "deepseek/deepseek-v4.1-flash-1214",
+      "httpStatus": 404,
+      "evidence": "December 17 capped preflight failed and the account catalog omitted this ID.",
+      "disposition": "excluded before primary scoring"
+    },
+    {
+      "model": "meta/muse-ember-1.1",
+      "httpStatus": 404,
+      "evidence": "December 17 capped preflight failed and the account catalog omitted this ID.",
+      "disposition": "excluded before primary scoring"
+    }
+  ],
+  "profiles": [
+    {
+      "id": "R0",
+      "name": "reference-2818",
+      "hypothesis": "Measures the exact production model assignments at #2818 with explicit high effort on all ten roles.",
+      "roles": {
+        "classifier": {
+          "model": "z-ai/glm-5.3-flash",
+          "reasoning_effort": "high"
+        },
+        "protocol": {
+          "model": "z-ai/glm-5.3",
+          "reasoning_effort": "high"
+        },
+        "skeptical": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "high"
+        },
+        "intent-drift": {
+          "model": "z-ai/glm-5.3",
+          "reasoning_effort": "high"
+        },
+        "intent-review": {
+          "model": "z-ai/glm-5.3",
+          "reasoning_effort": "high"
+        },
+        "test": {
+          "model": "z-ai/glm-5.3",
+          "reasoning_effort": "high"
+        },
+        "dependency": {
+          "model": "z-ai/glm-5.3",
+          "reasoning_effort": "high"
+        },
+        "code-compressor": {
+          "model": "z-ai/glm-5.3-flash",
+          "reasoning_effort": "high"
+        },
+        "rust-style": {
+          "model": "z-ai/glm-5.3-flash",
+          "reasoning_effort": "high"
+        },
+        "general-reviewer": {
+          "model": "z-ai/glm-5.3",
+          "reasoning_effort": "high"
+        }
+      }
+    },
+    {
+      "id": "R1",
+      "name": "effort-allocation",
+      "hypothesis": "Tests lower effort for classification and style, max effort for protocol and verification, and the stated mixed upstream roster.",
+      "roles": {
+        "classifier": {
+          "model": "z-ai/glm-5.3-flash",
+          "reasoning_effort": "low"
+        },
+        "protocol": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "max"
+        },
+        "skeptical": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "high"
+        },
+        "intent-drift": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "high"
+        },
+        "intent-review": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "high"
+        },
+        "test": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "high"
+        },
+        "dependency": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "high"
+        },
+        "code-compressor": {
+          "model": "z-ai/glm-5.3-flash",
+          "reasoning_effort": "high"
+        },
+        "rust-style": {
+          "model": "z-ai/glm-5.3-flash",
+          "reasoning_effort": "low"
+        },
+        "general-reviewer": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "max"
+        }
+      }
+    },
+    {
+      "id": "R2",
+      "name": "broad-deepseek",
+      "hypothesis": "Tests one DeepSeek V4.1 Flash roster across all roles, at max effort for protocol, skeptical discovery and verification.",
+      "roles": {
+        "classifier": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "low"
+        },
+        "protocol": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "max"
+        },
+        "skeptical": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "max"
+        },
+        "intent-drift": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "high"
+        },
+        "intent-review": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "high"
+        },
+        "test": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "high"
+        },
+        "dependency": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "high"
+        },
+        "code-compressor": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "high"
+        },
+        "rust-style": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "low"
+        },
+        "general-reviewer": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "max"
+        }
+      }
+    },
+    {
+      "id": "R3",
+      "name": "glm-upstream",
+      "hypothesis": "Compare GLM 5.3 with DeepSeek V4.1 Flash upstream at matched requested efforts and the same DeepSeek verifier.",
+      "roles": {
+        "classifier": {
+          "model": "z-ai/glm-5.3",
+          "reasoning_effort": "low"
+        },
+        "protocol": {
+          "model": "z-ai/glm-5.3",
+          "reasoning_effort": "max"
+        },
+        "skeptical": {
+          "model": "z-ai/glm-5.3",
+          "reasoning_effort": "max"
+        },
+        "intent-drift": {
+          "model": "z-ai/glm-5.3",
+          "reasoning_effort": "high"
+        },
+        "intent-review": {
+          "model": "z-ai/glm-5.3",
+          "reasoning_effort": "high"
+        },
+        "test": {
+          "model": "z-ai/glm-5.3",
+          "reasoning_effort": "high"
+        },
+        "dependency": {
+          "model": "z-ai/glm-5.3",
+          "reasoning_effort": "high"
+        },
+        "code-compressor": {
+          "model": "z-ai/glm-5.3",
+          "reasoning_effort": "high"
+        },
+        "rust-style": {
+          "model": "z-ai/glm-5.3",
+          "reasoning_effort": "low"
+        },
+        "general-reviewer": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "max"
+        }
+      }
+    },
+    {
+      "id": "R4",
+      "name": "mixed-families",
+      "hypothesis": "Test GLM discovery with DeepSeek protocol, test, dependency and verification at high effort.",
+      "roles": {
+        "classifier": {
+          "model": "z-ai/glm-5.3",
+          "reasoning_effort": "low"
+        },
+        "protocol": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "high"
+        },
+        "skeptical": {
+          "model": "z-ai/glm-5.3",
+          "reasoning_effort": "high"
+        },
+        "intent-drift": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "high"
+        },
+        "intent-review": {
+          "model": "z-ai/glm-5.3",
+          "reasoning_effort": "high"
+        },
+        "test": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "high"
+        },
+        "dependency": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "high"
+        },
+        "code-compressor": {
+          "model": "z-ai/glm-5.3",
+          "reasoning_effort": "high"
+        },
+        "rust-style": {
+          "model": "z-ai/glm-5.3-flash",
+          "reasoning_effort": "low"
+        },
+        "general-reviewer": {
+          "model": "deepseek/deepseek-v4.1-flash",
+          "reasoning_effort": "high"
+        }
+      }
+    }
+  ]
+}

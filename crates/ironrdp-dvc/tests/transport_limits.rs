@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use ironrdp_bulk as _;
 use ironrdp_core::{DecodeError, DecodeErrorKind, encode_vec};
-use ironrdp_dvc::pdu::{DataFirstPdu, DataPdu, DrdynvcDataPdu};
+use ironrdp_dvc::pdu::{ClosePdu, DataFirstPdu, DataPdu, DrdynvcClientPdu, DrdynvcDataPdu};
 use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DvcMessage, DvcProcessor};
 use ironrdp_pdu::{PduError, PduErrorKind, PduResult};
 use ironrdp_svc::{SvcMessage, SvcProcessor as _};
@@ -185,8 +185,10 @@ fn carrier_rejection_preserves_pending_dynamic_message() {
     );
 }
 
+// oracle: mutant skipping the per-DVC limit when the carrier fits, or keeping the channel open after refusing a
+// message, which lets later data reach it.
 #[test]
-fn per_dvc_limit_rejects_even_when_carrier_fits() {
+fn per_dvc_limit_closes_the_channel_even_when_carrier_fits() {
     for pdu in [
         DrdynvcDataPdu::DataFirst(DataFirstPdu::new(7, 9, vec![1])),
         DrdynvcDataPdu::DataFirst(DataFirstPdu::new(7, 16, vec![1])),
@@ -195,42 +197,27 @@ fn per_dvc_limit_rejects_even_when_carrier_fits() {
     ] {
         let (mut client, messages) = client(Some(16), Some(8));
         assert!(encode_vec(&pdu).expect("encode carrier").len() <= 16);
-        let field = match &pdu {
-            DrdynvcDataPdu::DataFirst(_) => "DataFirstPdu::length",
-            DrdynvcDataPdu::Data(_) => "DataPdu::data",
-            _ => panic!("test input must be DataFirst or Data"),
-        };
-        let error = send(&mut client, pdu).expect_err("per-DVC cap");
-        assert!(matches!(error.kind(), PduErrorKind::Decode));
-        let source = error
-            .source()
-            .expect("decode source")
-            .downcast_ref::<DecodeError>()
-            .expect("structured decode error");
-        assert!(matches!(
-            source.kind(),
-            DecodeErrorKind::InvalidField { field: actual, reason: "DVC message exceeds configured maximum size", offset: None }
-                if *actual == field
-        ));
+        let responses = send(&mut client, pdu).expect("an oversized message closes its channel");
+        assert_eq!(responses.len(), 1);
+        assert_eq!(
+            responses[0].encode_unframed_pdu().expect("encode response"),
+            encode_vec(&DrdynvcClientPdu::Close(ClosePdu::new(7))).expect("encode close")
+        );
         assert!(messages.lock().expect("message lock").is_empty());
         assert!(
             send(&mut client, DrdynvcDataPdu::DataFirst(DataFirstPdu::new(7, 8, vec![9])))
-                .expect("fresh first")
+                .expect("data for a closed channel")
                 .is_empty()
         );
-        assert!(messages.lock().expect("message lock").is_empty());
         assert!(
             send(
                 &mut client,
                 DrdynvcDataPdu::Data(DataPdu::new(7, vec![8, 7, 6, 5, 4, 3, 2]))
             )
-            .expect("exact DVC cap")
+            .expect("data for a closed channel")
             .is_empty()
         );
-        assert_eq!(
-            *messages.lock().expect("message lock"),
-            [(7, vec![9, 8, 7, 6, 5, 4, 3, 2])]
-        );
+        assert!(messages.lock().expect("message lock").is_empty());
     }
 }
 

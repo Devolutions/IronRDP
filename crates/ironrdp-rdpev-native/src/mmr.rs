@@ -8,7 +8,7 @@
 //! error.
 
 use core::time::Duration;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -55,8 +55,9 @@ const VIDEO_STREAM: StreamId = 1;
 
 /// Plays multimedia redirection renderers with a [`MediaEngine`].
 ///
-/// Create it with [`mmr_handler`], which also returns the [`MmrPlayer`] the session loop polls.
-/// Clones share their renderers, so each opening of the channel can get its own.
+/// Create it with [`MmrHandlers::handler`] or [`mmr_handler`], which also return the [`MmrPlayer`] the session loop
+/// polls.
+/// Clones share their renderers, mappings and layer groups, so each opening of the channel needs a handler of its own.
 #[derive(Debug, Clone)]
 pub struct MmrMediaHandler {
     state: Arc<Mutex<State>>,
@@ -77,19 +78,76 @@ pub struct MmrPoll {
     pub requests: Vec<ClientRequest>,
 }
 
-/// Creates a handler on `engine` and the player that polls it.
+/// The audio and video codecs an engine plays.
+type Codecs = (Vec<MmrAudioCodec>, Vec<MmrVideoCodec>);
+
+/// Creates the handler of each opening of the multimedia redirection channel.
+///
+/// Each handler has its own renderers, mappings and layer groups, as Windows App gives each connection of the channel
+/// its own message handler, so closing one channel leaves the others playing.
+/// The handlers share the client names, and the codecs found at the first `SINK_INIT`, since checking them can start a
+/// decoder for each.
+/// Every handler's engine comes from the one factory, so the codecs found for one opening hold for the others.
+#[derive(Clone)]
+pub struct MmrHandlers {
+    app: (String, String),
+    engine: Arc<dyn Fn() -> MediaEngine<RendererId> + Send + Sync>,
+    codecs: Arc<Mutex<Option<Codecs>>>,
+}
+
+impl core::fmt::Debug for MmrHandlers {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MmrHandlers")
+            .field("app", &self.app)
+            .field("codecs", &self.codecs)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MmrHandlers {
+    /// `client` names the client application and its version in the capabilities, and `engine` creates the engine of
+    /// each opening.
+    ///
+    /// Audio codecs are advertised only when the engines have an audio output.
+    pub fn new(client: (String, String), engine: impl Fn() -> MediaEngine<RendererId> + Send + Sync + 'static) -> Self {
+        Self {
+            app: client,
+            engine: Arc::new(engine),
+            codecs: Arc::default(),
+        }
+    }
+
+    /// Creates the handler of an opening of the channel on a new engine, and the player that polls it.
+    pub fn handler(&self) -> (MmrMediaHandler, MmrPlayer) {
+        handler(self.app.clone(), (self.engine)(), Arc::clone(&self.codecs))
+    }
+}
+
+/// Creates a handler on `engine` and the player that polls it, for a single opening of the channel.
 ///
 /// `client` names the client application and its version in the capabilities.
 /// Audio codecs are advertised only when the engine has an audio output.
+/// Each handler checks the codecs at its own `SINK_INIT`; for a channel that opens more than once, [`MmrHandlers`]
+/// checks them once for every opening.
 pub fn mmr_handler(engine: MediaEngine<RendererId>, client: (String, String)) -> (MmrMediaHandler, MmrPlayer) {
+    handler(client, engine, Arc::default())
+}
+
+fn handler(
+    app: (String, String),
+    engine: MediaEngine<RendererId>,
+    codecs: Arc<Mutex<Option<Codecs>>>,
+) -> (MmrMediaHandler, MmrPlayer) {
     let state = Arc::new(Mutex::new(State {
         engine,
-        app: client,
+        app,
+        acquired: BTreeSet::new(),
         renderers: BTreeMap::new(),
         layer_groups: BTreeMap::new(),
         mappings: BTreeMap::new(),
         unscoped_mappings: BTreeMap::new(),
-        codecs: None,
+        codecs,
+        replaced: BTreeSet::new(),
     }));
     (
         MmrMediaHandler {
@@ -115,7 +173,10 @@ impl MmrPlayer {
                     },
                 }),
                 EngineEvent::StreamEnded { key, stream } => {
-                    if let Some(renderer) = state.renderers.get_mut(&key) {
+                    // A stream that gets more frames after its end ends again, and is still counted once.
+                    if let Some(renderer) = state.renderers.get_mut(&key)
+                        && !renderer.ended_streams.contains(&stream)
+                    {
                         renderer.ended_streams.push(stream);
                     }
                 }
@@ -142,16 +203,27 @@ impl MmrPlayer {
     pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
         lock(&self.state).engine.next_deadline(now)
     }
+
+    /// Returns the renderers the server acquired or initialized again, or the processor released, since the last call.
+    ///
+    /// Windows App detaches such a renderer's previous local renderer from its callbacks at once, so the requests that
+    /// earlier polls returned for it and that have not been sent yet must be dropped.
+    pub fn take_replaced(&self) -> BTreeSet<RendererId> {
+        core::mem::take(&mut lock(&self.state).replaced)
+    }
 }
 
-fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
-    state.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[derive(Debug)]
 struct State {
     engine: MediaEngine<RendererId>,
     app: (String, String),
+    /// The renderers the processor keeps, including those whose initialization failed, which the server can initialize
+    /// again.
+    acquired: BTreeSet<RendererId>,
     renderers: BTreeMap<RendererId, RendererState>,
     /// Overlay rectangles by mapping ID.
     layer_groups: BTreeMap<i64, Rect>,
@@ -161,9 +233,10 @@ struct State {
     ///
     /// It places the renderers of every source with that handle that have no mapping of their own.
     unscoped_mappings: BTreeMap<i32, i64>,
-    /// The audio and video codecs the engine plays, found at the first `SINK_INIT` and kept for later openings of the
-    /// channel, since checking them can start a decoder for each.
-    codecs: Option<(Vec<MmrAudioCodec>, Vec<MmrVideoCodec>)>,
+    /// The audio and video codecs the engine plays, shared by the handlers of every opening of the channel.
+    codecs: Arc<Mutex<Option<Codecs>>>,
+    /// The renderers acquired or initialized again, or released, since [`MmrPlayer::take_replaced`] last ran.
+    replaced: BTreeSet<RendererId>,
 }
 
 impl State {
@@ -183,10 +256,11 @@ impl State {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct RendererState {
     streams: Vec<StreamState>,
-    /// Chromium starts renderers at rate 0 and sets the rate once playback should advance.
+    /// Windows App plays each initialization on a new Media Foundation media engine, which plays at rate 1 until the
+    /// server sets another.
     rate: f64,
     started: bool,
     /// A flush happened since the last start, so the next start completes a seek.
@@ -278,6 +352,20 @@ impl RendererState {
             }
         } else {
             engine.pause(id, now);
+        }
+    }
+}
+
+impl Default for RendererState {
+    fn default() -> Self {
+        Self {
+            streams: Vec::new(),
+            rate: 1.0,
+            started: false,
+            seeking: false,
+            ended_streams: Vec::new(),
+            ended_sent: false,
+            last_time_update: None,
         }
     }
 }
@@ -390,8 +478,9 @@ pub fn webrtc_unsupported_answer(request: &WebRtcControl) -> Option<WebRtcContro
 impl MmrHandler for MmrMediaHandler {
     fn sink_init(&mut self, host_version: Option<i64>, params: Option<&SinkInitParams>) -> Capabilities {
         debug!(?host_version, ?params, "Multimedia redirection started");
-        let mut state = lock(&self.state);
-        let (audio_codecs, video_codecs) = match &state.codecs {
+        let state = lock(&self.state);
+        let mut codecs = lock(&state.codecs);
+        let (audio_codecs, video_codecs) = match &*codecs {
             Some(codecs) => codecs.clone(),
             None => {
                 let audio = (1..=17).map(MmrAudioCodec).filter_map(|codec| {
@@ -432,10 +521,11 @@ impl MmrHandler for MmrMediaHandler {
                     .zip(supported)
                     .filter_map(|(codec, supported)| supported.then_some(codec))
                     .collect::<Vec<_>>();
-                state.codecs = Some((audio_codecs.clone(), video_codecs.clone()));
+                *codecs = Some((audio_codecs.clone(), video_codecs.clone()));
                 (audio_codecs, video_codecs)
             }
         };
+        drop(codecs);
         debug!(?audio_codecs, ?video_codecs, "Multimedia redirection codecs");
         Capabilities {
             audio_codecs,
@@ -520,20 +610,38 @@ impl MmrHandler for MmrMediaHandler {
 
     fn renderer_created(&mut self, renderer: RendererId) {
         let mut state = lock(&self.state);
+        // A handle the source already has gets a new renderer, so nothing of the one it replaces keeps playing.
+        state.engine.close(renderer);
         state.engine.open(renderer);
+        if !state.acquired.insert(renderer) {
+            // Windows App replaces the renderer's message handler, which detaches the previous one from its callbacks.
+            state.replaced.insert(renderer);
+        }
         state.renderers.insert(renderer, RendererState::default());
     }
 
     fn renderer_released(&mut self, renderer: RendererId) {
         let mut state = lock(&self.state);
+        state.replaced.insert(renderer);
         state.engine.close(renderer);
+        state.acquired.remove(&renderer);
         state.renderers.remove(&renderer);
         state.mappings.remove(&renderer);
         // A mapping without a source places every renderer with the handle, so it stays while another source's renderer
-        // still has that handle.
-        if !state.renderers.keys().any(|id| id.handle == renderer.handle) {
+        // still has that handle, even one whose initialization failed.
+        if !state.acquired.iter().any(|id| id.handle == renderer.handle) {
             state.unscoped_mappings.remove(&renderer.handle);
         }
+    }
+
+    fn initialization_started(&mut self, renderer: RendererId) {
+        let mut state = lock(&self.state);
+        // Windows App detaches the previous local renderer from its callbacks and replaces it with a new one at once, so
+        // nothing of what played reaches the server until the new one reports.
+        state.replaced.insert(renderer);
+        state.engine.close(renderer);
+        state.engine.open(renderer);
+        state.renderers.insert(renderer, RendererState::default());
     }
 
     fn initialize_renderer(
@@ -545,9 +653,14 @@ impl MmrHandler for MmrMediaHandler {
     ) -> bool {
         let mut state = lock(&self.state);
         let State { engine, renderers, .. } = &mut *state;
+        // Windows App plays each initialization on a new local renderer, which keeps nothing of the previous one's clock,
+        // rate, volume or ended streams.
+        // The processor has already done this in `initialization_started`; it is repeated for a handler driven without
+        // the processor, which calls only this method.
+        engine.close(renderer);
         engine.open(renderer);
         let renderer_state = renderers.entry(renderer).or_default();
-        renderer_state.streams.clear();
+        *renderer_state = RendererState::default();
         let tracks = [
             (StreamKind::Audio, audio.map(audio_format)),
             (StreamKind::Video, video.map(video_format)),
@@ -587,11 +700,18 @@ impl MmrHandler for MmrMediaHandler {
         true
     }
 
-    fn flush(&mut self, renderer: RendererId, _audio_count: Option<u32>, _video_count: Option<u32>) {
+    fn flush(&mut self, renderer: RendererId, audio_count: Option<u32>, video_count: Option<u32>) {
         let mut state = lock(&self.state);
         let State { engine, renderers, .. } = &mut *state;
-        engine.flush(renderer, None);
         engine.pause(renderer, Instant::now());
+        if audio_count.is_none() && video_count.is_none() {
+            // Windows App only pauses its local renderer for a flush without a count, so the frames it holds stay.
+            if let Some(renderer_state) = renderers.get_mut(&renderer) {
+                renderer_state.started = false;
+            }
+            return;
+        }
+        engine.flush(renderer, None);
         if let Some(renderer_state) = renderers.get_mut(&renderer) {
             renderer_state.started = false;
             renderer_state.seeking = true;
@@ -735,9 +855,86 @@ impl MmrHandler for MmrMediaHandler {
     fn channel_closed(&mut self) {
         let mut state = lock(&self.state);
         state.engine.clear();
+        state.acquired.clear();
         state.renderers.clear();
         state.layer_groups.clear();
         state.mappings.clear();
         state.unscoped_mappings.clear();
+    }
+}
+
+/// What a handler keeps, for checking its bookkeeping against the processor's; not a supported API.
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub mod __test {
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+
+    use ironrdp_mmr::client::RendererId;
+
+    use super::{MmrMediaHandler, lock};
+    use crate::clock::MediaTime;
+    use crate::engine::StreamId;
+
+    /// A renderer the handler plays.
+    #[derive(Debug)]
+    pub struct KeptRenderer {
+        /// The streams it reads frames for.
+        pub streams: Vec<StreamId>,
+        /// The streams whose end the engine reported since the last flush.
+        pub ended: Vec<StreamId>,
+        /// Whether the server started playback.
+        pub started: bool,
+        /// The playback rate the server set.
+        pub rate: f64,
+        /// The engine's clock position, and whether it runs.
+        pub clock: Option<(MediaTime, bool)>,
+        /// The engine's volume, and whether it is muted.
+        pub volume: Option<(f32, bool)>,
+    }
+
+    /// What a handler keeps.
+    #[derive(Debug)]
+    pub struct Kept {
+        /// The renderers the processor keeps, as the handler knows them.
+        pub acquired: Vec<RendererId>,
+        pub renderers: BTreeMap<RendererId, KeptRenderer>,
+        /// The renderers its engine has open, with the IDs of their streams.
+        pub engine: BTreeMap<RendererId, Vec<StreamId>>,
+        /// Mapping IDs of the layer groups.
+        pub layer_groups: Vec<i64>,
+        /// Renderers mapped by a `SET_RENDERER_MAPPING` that names their source.
+        pub mappings: Vec<RendererId>,
+        /// Renderer handles mapped by a `SET_RENDERER_MAPPING` without a source.
+        pub unscoped_mappings: Vec<i32>,
+    }
+
+    pub fn kept(handler: &MmrMediaHandler) -> Kept {
+        let state = lock(&handler.state);
+        Kept {
+            acquired: state.acquired.iter().copied().collect(),
+            renderers: state
+                .renderers
+                .iter()
+                .map(|(id, renderer)| {
+                    let kept = KeptRenderer {
+                        streams: renderer.streams.iter().map(|stream| stream.id).collect(),
+                        ended: renderer.ended_streams.clone(),
+                        started: renderer.started,
+                        rate: renderer.rate,
+                        clock: state
+                            .engine
+                            .position(*id, Instant::now())
+                            .map(|position| (position, state.engine.is_running(*id))),
+                        volume: state.engine.volume(*id),
+                    };
+                    (*id, kept)
+                })
+                .collect(),
+            engine: state.engine.streams(),
+            layer_groups: state.layer_groups.keys().copied().collect(),
+            mappings: state.mappings.keys().copied().collect(),
+            unscoped_mappings: state.unscoped_mappings.keys().copied().collect(),
+        }
     }
 }

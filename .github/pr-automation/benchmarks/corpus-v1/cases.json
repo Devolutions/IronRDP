@@ -1,0 +1,1314 @@
+[
+  {
+    "id": "pr-1494",
+    "number": 1494,
+    "repository": "Devolutions/IronRDP",
+    "url": "https://github.com/Devolutions/IronRDP/pull/1494",
+    "head": "a1d719d68d51e51c879586eed554ede3ea00ed8a",
+    "base": "0aeea76e95e6b6b590d65be353dd00596d50a895",
+    "mergeBase": "0aeea76e95e6b6b590d65be353dd00596d50a895",
+    "cutoff": "2026-07-31T16:37:06Z",
+    "snapshot": "bundle",
+    "context": {
+      "head_sha": "a1d719d68d51e51c879586eed554ede3ea00ed8a",
+      "pull_request": {
+        "number": 1494,
+        "title": "Historical pull request #1494",
+        "author": null,
+        "body": "Review the original change against its recorded comparison base.",
+        "body_truncated": false
+      },
+      "comments": [],
+      "comments_omitted": 0,
+      "overlapCandidates": []
+    },
+    "files": [
+      {
+        "filename": ".github/workflows/labeler.yml",
+        "status": "modified",
+        "additions": 13,
+        "deletions": 4
+      }
+    ],
+    "baseProvenance": "recorded GitHub PR base",
+    "size": {
+      "label": "size/XS",
+      "changedLines": 17,
+      "touchedFiles": 1
+    },
+    "verification": "source-inspection",
+    "semverStatus": "not-suspected",
+    "semverAssessment": "The only changed path is the labeler workflow.",
+    "hashes": {
+      "headTree": "c3e5856c8709cfa74339c712e822c6279f86e73c",
+      "baseTree": "685393f3994804988a8f54e56ee59b224b3f1584",
+      "mergeBaseTree": "685393f3994804988a8f54e56ee59b224b3f1584",
+      "context": "14d8e6a0bf112a647e3dae559e6c54245d813d5fcb0b6390bcfd6a0d40562afa",
+      "files": "bdf068db0c5a0c52f76724d7bd6451cc3409f730ba48ee727df1b56a850e04a8",
+      "diff": "bd077a39db4804264229a6469ec5a9fd5e6c3069bda3b492a4e74abee206a1ec",
+      "changedFiles": "425c6ee69597e324876f0022f2e1d182552e2138445c446d249382c1e677ba93"
+    }
+  },
+  {
+    "id": "pr-2123",
+    "number": 2123,
+    "repository": "Devolutions/IronRDP",
+    "url": "https://github.com/Devolutions/IronRDP/pull/2123",
+    "head": "30bc346d8cd6d2fa9263225555570ea5904ebf5c",
+    "base": "3c20964df7773421304053357c0aba40d4f3ac48",
+    "mergeBase": "3c20964df7773421304053357c0aba40d4f3ac48",
+    "cutoff": "2026-10-27T12:26:15Z",
+    "snapshot": "bundle",
+    "context": {
+      "head_sha": "30bc346d8cd6d2fa9263225555570ea5904ebf5c",
+      "pull_request": {
+        "number": 2123,
+        "title": "Historical pull request #2123",
+        "author": null,
+        "body": "Review the original change against its recorded comparison base.",
+        "body_truncated": false
+      },
+      "comments": [],
+      "comments_omitted": 0,
+      "overlapCandidates": []
+    },
+    "files": [
+      {
+        "filename": "crates/ironrdp-server/src/server.rs",
+        "status": "modified",
+        "additions": 34,
+        "deletions": 1
+      }
+    ],
+    "baseProvenance": "last cutoff-safe first-parent ancestor of the recorded GitHub PR base",
+    "size": {
+      "label": "size/XS",
+      "changedLines": 35,
+      "touchedFiles": 1
+    },
+    "verification": "source-inspection",
+    "semverStatus": "not-suspected",
+    "semverAssessment": "The diff adjusts internal update sizing without changing a public signature.",
+    "hashes": {
+      "headTree": "43195f2aa3f082c22cbd96ea2aa5f3fd83e9a7d7",
+      "baseTree": "3cf49045058a1ea730522ab3c1ce7cc242b454bc",
+      "mergeBaseTree": "3cf49045058a1ea730522ab3c1ce7cc242b454bc",
+      "context": "a4dc4d734466e5b60d904a34b597c1c6912dd99f78d733b12b0fd8efd9b305e1",
+      "files": "8f8f4f5b78c7c171d147765a122b0c73670368e2134153752a03d5488eb8f75d",
+      "diff": "fbe14a703c8037c30036d57b562d93db53551912f722e59610f1a68da3029323",
+      "changedFiles": "dc56fc62bee8a0689f64aba391da35ea0e93029b4a4bffd6e5e3bfc4161631ad"
+    }
+  },
+  {
+    "id": "pr-1540",
+    "number": 1540,
+    "repository": "Devolutions/IronRDP",
+    "url": "https://github.com/Devolutions/IronRDP/pull/1540",
+    "head": "5520e199436fc279f9457b024198e501846cc405",
+    "base": "5f779f5caf937183bcef49359475eb91591ca5a2",
+    "mergeBase": "5f779f5caf937183bcef49359475eb91591ca5a2",
+    "cutoff": "2026-08-04T08:07:15Z",
+    "snapshot": "bundle",
+    "context": {
+      "head_sha": "5520e199436fc279f9457b024198e501846cc405",
+      "pull_request": {
+        "number": 1540,
+        "title": "Historical pull request #1540",
+        "author": null,
+        "body": "Review the original change against its recorded comparison base.",
+        "body_truncated": false
+      },
+      "comments": [],
+      "comments_omitted": 0,
+      "overlapCandidates": []
+    },
+    "files": [
+      {
+        "filename": "Cargo.toml",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1
+      },
+      {
+        "filename": "fuzz/Cargo.lock",
+        "status": "modified",
+        "additions": 3,
+        "deletions": 3
+      }
+    ],
+    "baseProvenance": "recorded GitHub PR base",
+    "size": {
+      "label": "size/XS",
+      "changedLines": 2,
+      "touchedFiles": 2
+    },
+    "verification": "source-inspection",
+    "semverStatus": "not-suspected",
+    "semverAssessment": "The change bumps a derive build dependency without removing a facade feature or signature.",
+    "hashes": {
+      "headTree": "976955abddc0afdb78ae94dd24253fbd68dcece7",
+      "baseTree": "7e70d03e845232f34436a17588bf8ff5f186ef44",
+      "mergeBaseTree": "7e70d03e845232f34436a17588bf8ff5f186ef44",
+      "context": "4d5b2174f9f0d03b704b6d45fd2a206bafa71d9c8a81cfb7395416f18f977e38",
+      "files": "032db06faad95b8ce93a56a62ae94942344d71820eed6de53b5c55c4b7e2546c",
+      "diff": "5bd3dcce8717a851a47e49a616753099a94f11f256ecc91217cb7f37209610ea",
+      "changedFiles": "f51cdd98ff9869bb23f2b5e51dc085c3400a331a2ccaed9a13e03d912287cbc0"
+    }
+  },
+  {
+    "id": "pr-2011",
+    "number": 2011,
+    "repository": "Devolutions/IronRDP",
+    "url": "https://github.com/Devolutions/IronRDP/pull/2011",
+    "head": "568f9554aa803d9c3d3ff3b3fb77dec7902ab596",
+    "base": "3e7729ecd985537bff8bbff5a0455fb1a7fad812",
+    "mergeBase": "3e7729ecd985537bff8bbff5a0455fb1a7fad812",
+    "cutoff": "2026-09-28T05:17:14Z",
+    "snapshot": "bundle",
+    "context": {
+      "head_sha": "568f9554aa803d9c3d3ff3b3fb77dec7902ab596",
+      "pull_request": {
+        "number": 2011,
+        "title": "Historical pull request #2011",
+        "author": null,
+        "body": "Review the original change against its recorded comparison base.",
+        "body_truncated": false
+      },
+      "comments": [],
+      "comments_omitted": 0,
+      "overlapCandidates": []
+    },
+    "files": [
+      {
+        "filename": "crates/ironrdp-egfx/src/compositor.rs",
+        "status": "modified",
+        "additions": 42,
+        "deletions": 7
+      }
+    ],
+    "baseProvenance": "recorded GitHub PR base",
+    "size": {
+      "label": "size/XS",
+      "changedLines": 49,
+      "touchedFiles": 1
+    },
+    "verification": "source-inspection",
+    "semverStatus": "not-suspected",
+    "semverAssessment": "The change affects internal compositor state without altering a facade export.",
+    "hashes": {
+      "headTree": "91f010b7df58a440e4cb9dde715e43f408354f2a",
+      "baseTree": "84fcf0632f0742a9260efcaac37d7e04eca353a5",
+      "mergeBaseTree": "84fcf0632f0742a9260efcaac37d7e04eca353a5",
+      "context": "36335a745a3d4a6f2f32b646eff54b6f0ca18900727ab07350a74f14f9c4e894",
+      "files": "3b49f7966c5ccd9feb2a471c34d353380748fb273bf29028b7496b90229b5426",
+      "diff": "be8667a86a057126bb5d54e982986479c9469e741f6a338149e69520fc0db725",
+      "changedFiles": "75f2e907fba09163a06bc63506cbdd39a06878ec8ac81ccaee671256d5d61d5b"
+    }
+  },
+  {
+    "id": "pr-2278",
+    "number": 2278,
+    "repository": "Devolutions/IronRDP",
+    "url": "https://github.com/Devolutions/IronRDP/pull/2278",
+    "head": "5107b4ae2efa549bb3add14236f79a3f4eb63f0d",
+    "base": "3f9a1149b3f4d5d288106d1f8c502b5f4215276b",
+    "mergeBase": "3f9a1149b3f4d5d288106d1f8c502b5f4215276b",
+    "cutoff": "2026-10-28T11:20:13Z",
+    "snapshot": "bundle",
+    "context": {
+      "head_sha": "5107b4ae2efa549bb3add14236f79a3f4eb63f0d",
+      "pull_request": {
+        "number": 2278,
+        "title": "Historical pull request #2278",
+        "author": null,
+        "body": "Review the original change against its recorded comparison base.",
+        "body_truncated": false
+      },
+      "comments": [],
+      "comments_omitted": 0,
+      "overlapCandidates": []
+    },
+    "files": [
+      {
+        "filename": "crates/ironrdp-daemon/src/daemon.rs",
+        "status": "modified",
+        "additions": 20,
+        "deletions": 1
+      }
+    ],
+    "baseProvenance": "recorded GitHub PR base",
+    "size": {
+      "label": "size/XS",
+      "changedLines": 21,
+      "touchedFiles": 1
+    },
+    "verification": "source-inspection",
+    "semverStatus": "not-suspected",
+    "semverAssessment": "The daemon test and callback path do not change a facade API.",
+    "hashes": {
+      "headTree": "914c6c27af630549f2bbd18e5183f195a5f1fc8c",
+      "baseTree": "05c803914d54283802238d58a6a2feaf7b57d0c3",
+      "mergeBaseTree": "05c803914d54283802238d58a6a2feaf7b57d0c3",
+      "context": "b89790d48770a5fa235437cf3a8827a130142fb96ddd198a40494fdfb04c75bb",
+      "files": "174c81e3dc4d947969b2b98f20ca292f2e6858dbdd2b808901be96ce7b4685da",
+      "diff": "45ceeb84865e8166f82e55355af6983ef9a3c5f66e88eaa3ae414ba07b676462",
+      "changedFiles": "96a89f543d0ce39a18a890b6e82be021cbf60a0e4115d1af08ccd2eaa8321e71"
+    }
+  },
+  {
+    "id": "pr-1447",
+    "number": 1447,
+    "repository": "Devolutions/IronRDP",
+    "url": "https://github.com/Devolutions/IronRDP/pull/1447",
+    "head": "1b4012c053ee7d3de95836ec3aaf711a64348715",
+    "base": "76ad1459bfa4e96c0795714db2dd0dccd456a87d",
+    "mergeBase": "76ad1459bfa4e96c0795714db2dd0dccd456a87d",
+    "cutoff": "2026-07-13T12:56:04Z",
+    "snapshot": "bundle",
+    "context": {
+      "head_sha": "1b4012c053ee7d3de95836ec3aaf711a64348715",
+      "pull_request": {
+        "number": 1447,
+        "title": "Historical pull request #1447",
+        "author": null,
+        "body": "Review the original change against its recorded comparison base.",
+        "body_truncated": false
+      },
+      "comments": [],
+      "comments_omitted": 0,
+      "overlapCandidates": []
+    },
+    "files": [
+      {
+        "filename": "crates/ironrdp-dvc-pipe-proxy/src/platform/windows.rs",
+        "status": "modified",
+        "additions": 27,
+        "deletions": 5
+      },
+      {
+        "filename": "crates/ironrdp-dvc-pipe-proxy/src/proxy.rs",
+        "status": "modified",
+        "additions": 17,
+        "deletions": 7
+      },
+      {
+        "filename": "crates/ironrdp-dvc-pipe-proxy/src/worker.rs",
+        "status": "modified",
+        "additions": 24,
+        "deletions": 7
+      },
+      {
+        "filename": "crates/ironrdp-dvc-pipe-proxy/tests/windows_pipe.rs",
+        "status": "added",
+        "additions": 43,
+        "deletions": 0
+      }
+    ],
+    "baseProvenance": "recorded GitHub PR base",
+    "size": {
+      "label": "size/S",
+      "changedLines": 130,
+      "touchedFiles": 4
+    },
+    "verification": "source-inspection",
+    "semverStatus": "not-suspected",
+    "semverAssessment": "The change concerns private DVC pipe proxy startup and tests.",
+    "hashes": {
+      "headTree": "fc2bd8a5f106bf23f1309de364a821c5458d949c",
+      "baseTree": "8b6adeff5fe8dc7f0828ce170ed92bcebf0a07f8",
+      "mergeBaseTree": "8b6adeff5fe8dc7f0828ce170ed92bcebf0a07f8",
+      "context": "9e8be07491d5490e0c11c21069228ce0fdf0fb3d74aec7e15cb88d7c6d43c87f",
+      "files": "51c9d4587c16562de95e33a33f6337e1d38172ba46d983f5828e8cb290b8c855",
+      "diff": "d8e7ccbea9bed9c8f4ea39a1852f306da562c021758da6115678c78c034f5e0f",
+      "changedFiles": "fc64fcb3ccf5e19e01ff832cd9e5e8223068b50e8d90ccd2d0b2985d6ec75ffe"
+    }
+  },
+  {
+    "id": "pr-1461",
+    "number": 1461,
+    "repository": "Devolutions/IronRDP",
+    "url": "https://github.com/Devolutions/IronRDP/pull/1461",
+    "head": "0a3308d4547e58f0df28d83c9bd4240b930ea669",
+    "base": "0a4147e5b1e2d4bd35b8cb9c401d61fb06960396",
+    "mergeBase": "0a4147e5b1e2d4bd35b8cb9c401d61fb06960396",
+    "cutoff": "2026-08-27T02:46:52Z",
+    "snapshot": "bundle",
+    "context": {
+      "head_sha": "0a3308d4547e58f0df28d83c9bd4240b930ea669",
+      "pull_request": {
+        "number": 1461,
+        "title": "Historical pull request #1461",
+        "author": null,
+        "body": "Review the original change against its recorded comparison base.",
+        "body_truncated": false
+      },
+      "comments": [],
+      "comments_omitted": 0,
+      "overlapCandidates": []
+    },
+    "files": [
+      {
+        "filename": "Cargo.lock",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-session/Cargo.toml",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-session/src/active_stage.rs",
+        "status": "modified",
+        "additions": 124,
+        "deletions": 2
+      },
+      {
+        "filename": "crates/ironrdp-session/src/image.rs",
+        "status": "modified",
+        "additions": 0,
+        "deletions": 2
+      }
+    ],
+    "baseProvenance": "recorded GitHub PR base",
+    "size": {
+      "label": "size/S",
+      "changedLines": 129,
+      "touchedFiles": 4
+    },
+    "verification": "source-inspection",
+    "semverStatus": "not-suspected",
+    "semverAssessment": "ActiveStage processing retains the existing public output interfaces.",
+    "hashes": {
+      "headTree": "141fabc90645873bf1838ded98c5e73409c95d1d",
+      "baseTree": "7a277c2dd99303a8692de49fb6a333fa9a17698a",
+      "mergeBaseTree": "7a277c2dd99303a8692de49fb6a333fa9a17698a",
+      "context": "7cd84c2a6848e6b95fce2863506b2891febb6498f7ac732742c374490dc8ad27",
+      "files": "8b477228b148cfaa22d5773b9bd25c5bb12cee8e100c1eaacffdb2df3bf875fe",
+      "diff": "38b3f9545b0c8aa82f72ca3c996891e588773110bfc67d81c019c17fb3078214",
+      "changedFiles": "0d331abc3ef4af1a756bdada65ed957fb806b783ec7cb6195751b463c79aecb8"
+    }
+  },
+  {
+    "id": "pr-1685",
+    "number": 1685,
+    "repository": "Devolutions/IronRDP",
+    "url": "https://github.com/Devolutions/IronRDP/pull/1685",
+    "head": "0c6cec5f63f83819328396a99dcf957a4a6bfe5d",
+    "base": "1bb08bfd8ca79807a9fee9944265ba09aa449543",
+    "mergeBase": "1bb08bfd8ca79807a9fee9944265ba09aa449543",
+    "cutoff": "2026-08-18T13:56:56Z",
+    "snapshot": "bundle",
+    "context": {
+      "head_sha": "0c6cec5f63f83819328396a99dcf957a4a6bfe5d",
+      "pull_request": {
+        "number": 1685,
+        "title": "Historical pull request #1685",
+        "author": null,
+        "body": "Review the original change against its recorded comparison base.",
+        "body_truncated": false
+      },
+      "comments": [],
+      "comments_omitted": 0,
+      "overlapCandidates": []
+    },
+    "files": [
+      {
+        "filename": "crates/ironrdp-pdu/src/codecs/rfx/data_messages.rs",
+        "status": "modified",
+        "additions": 71,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-server/src/builder.rs",
+        "status": "modified",
+        "additions": 16,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-server/src/server.rs",
+        "status": "modified",
+        "additions": 7,
+        "deletions": 2
+      },
+      {
+        "filename": "crates/ironrdp-testsuite-core/tests/pdu/rfx.rs",
+        "status": "modified",
+        "additions": 61,
+        "deletions": 1
+      }
+    ],
+    "baseProvenance": "recorded GitHub PR base",
+    "size": {
+      "label": "size/S",
+      "changedLines": 158,
+      "touchedFiles": 4
+    },
+    "verification": "source-inspection",
+    "semverStatus": "not-suspected",
+    "semverAssessment": "The server builder extension is additive.",
+    "hashes": {
+      "headTree": "12f02a2731665415eb423a0f340b73d589aa76a7",
+      "baseTree": "444bc55115f9dab5a5c5bff1eab3d0b30c2e53e0",
+      "mergeBaseTree": "444bc55115f9dab5a5c5bff1eab3d0b30c2e53e0",
+      "context": "814965fc2db6818ddcd3b3c1578395244db45f5f342bb3ed0a332af64e1239e0",
+      "files": "5d1360ddc1cb248cac49158d830f8913ff0f64a45b100e6824e7057edba8cfea",
+      "diff": "edcf156488c03ae794ba36d37a03c554c6d7e9361d490bb5fce5400ddb82ca51",
+      "changedFiles": "40f881afc1562ab906d4788f4d2ff4495b95c5dd7f71c3db6df2b0cac9d16070"
+    }
+  },
+  {
+    "id": "pr-1489",
+    "number": 1489,
+    "repository": "Devolutions/IronRDP",
+    "url": "https://github.com/Devolutions/IronRDP/pull/1489",
+    "head": "f4cbbb184baff8a7e936a2ba0c68769838401e97",
+    "base": "0dc0194418375d504a8041b75ba250dc8eeb21ad",
+    "mergeBase": "0dc0194418375d504a8041b75ba250dc8eeb21ad",
+    "cutoff": "2026-07-31T01:24:39Z",
+    "snapshot": "bundle",
+    "context": {
+      "head_sha": "f4cbbb184baff8a7e936a2ba0c68769838401e97",
+      "pull_request": {
+        "number": 1489,
+        "title": "Historical pull request #1489",
+        "author": null,
+        "body": "Review the original change against its recorded comparison base.",
+        "body_truncated": false
+      },
+      "comments": [],
+      "comments_omitted": 0,
+      "overlapCandidates": []
+    },
+    "files": [
+      {
+        "filename": "crates/ironrdp-pdu/src/gcc/mod.rs",
+        "status": "modified",
+        "additions": 45,
+        "deletions": 8
+      },
+      {
+        "filename": "crates/ironrdp-testsuite-core/tests/pdu/gcc.rs",
+        "status": "modified",
+        "additions": 38,
+        "deletions": 0
+      }
+    ],
+    "baseProvenance": "recorded GitHub PR base",
+    "size": {
+      "label": "size/S",
+      "changedLines": 91,
+      "touchedFiles": 2
+    },
+    "verification": "source-inspection",
+    "semverStatus": "suspected",
+    "semverAssessment": "The GCC type changes in the PDU crate re-exported by ironrdp.",
+    "hashes": {
+      "headTree": "fe2bb8a99e2e0293fd0f60de0827b1626bd7726e",
+      "baseTree": "07285b3802c42eee1f76c1c8deff5597990db142",
+      "mergeBaseTree": "07285b3802c42eee1f76c1c8deff5597990db142",
+      "context": "421d13478f47fa8206c5ce6ac71cf2fb50b1c042bcbc3383123922e69db508d3",
+      "files": "61c8de3a2457ee815a0f4671aae704ef470dc33e1f954218c35b71aa52678e56",
+      "diff": "c763a6083cfe3d397f31b24ff66893e50c26dad0ccc72cc2c3c972253356e568",
+      "changedFiles": "4ae44c886fabf19d7824310aae9875dc4ef267268a60ee3f9ed5259cd2cf0539"
+    }
+  },
+  {
+    "id": "pr-1773",
+    "number": 1773,
+    "repository": "Devolutions/IronRDP",
+    "url": "https://github.com/Devolutions/IronRDP/pull/1773",
+    "head": "7cbc6088882da68b8343679af3e5206da59cdc87",
+    "base": "9a3617f46c9190f86cf79814a37b77dc84497f70",
+    "mergeBase": "9a3617f46c9190f86cf79814a37b77dc84497f70",
+    "cutoff": "2026-08-23T00:21:22Z",
+    "snapshot": "bundle",
+    "context": {
+      "head_sha": "7cbc6088882da68b8343679af3e5206da59cdc87",
+      "pull_request": {
+        "number": 1773,
+        "title": "Historical pull request #1773",
+        "author": null,
+        "body": "Review the original change against its recorded comparison base.",
+        "body_truncated": false
+      },
+      "comments": [],
+      "comments_omitted": 0,
+      "overlapCandidates": []
+    },
+    "files": [
+      {
+        "filename": "Cargo.lock",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-server/Cargo.toml",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-server/src/builder.rs",
+        "status": "modified",
+        "additions": 11,
+        "deletions": 1
+      },
+      {
+        "filename": "crates/ironrdp-server/src/lib.rs",
+        "status": "modified",
+        "additions": 5,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-server/src/rdpei.rs",
+        "status": "added",
+        "additions": 11,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-server/src/server.rs",
+        "status": "modified",
+        "additions": 14,
+        "deletions": 0
+      }
+    ],
+    "baseProvenance": "recorded GitHub PR base",
+    "size": {
+      "label": "size/M",
+      "changedLines": 43,
+      "touchedFiles": 6
+    },
+    "verification": "source-inspection",
+    "semverStatus": "not-suspected",
+    "semverAssessment": "The original change adds a new factory and types to the server API.",
+    "hashes": {
+      "headTree": "189bfb59e0e0456cea1942943bee04ee0757f881",
+      "baseTree": "0418d8ecd45d00b925be48b97fe95c03d6585b5b",
+      "mergeBaseTree": "0418d8ecd45d00b925be48b97fe95c03d6585b5b",
+      "context": "e504335ad1ff68fb051c20cb5669993d6a760bc5bd47480faa8340582a2bcbdc",
+      "files": "54d4388d8a541c34f7e647263949e9f20419de198fb3f09fbfd3a500e9ed3562",
+      "diff": "00255cdc5bb1c5aaa70fb617b0b51d1403af96791a12c7c6f9ec6e78d6e46942",
+      "changedFiles": "03d76a5f997a43c6cb4e562b5f1cf43c92560a9a0bd9d3549c76bd7785babbfb"
+    }
+  },
+  {
+    "id": "pr-1987",
+    "number": 1987,
+    "repository": "Devolutions/IronRDP",
+    "url": "https://github.com/Devolutions/IronRDP/pull/1987",
+    "head": "cb7f7e904e64169454a9466e3836013fdfa5064a",
+    "base": "7fc80c4dbada6fbfe0349ee01f3b0a5ba9457df0",
+    "mergeBase": "e1791fb5751f3c9c0bca80eccb87a7e29f3b15d2",
+    "cutoff": "2026-10-27T14:46:58Z",
+    "snapshot": "bundle",
+    "context": {
+      "head_sha": "cb7f7e904e64169454a9466e3836013fdfa5064a",
+      "pull_request": {
+        "number": 1987,
+        "title": "Historical pull request #1987",
+        "author": null,
+        "body": "Review the original change against its recorded comparison base.",
+        "body_truncated": false
+      },
+      "comments": [],
+      "comments_omitted": 0,
+      "overlapCandidates": []
+    },
+    "files": [
+      {
+        "filename": "Cargo.lock",
+        "status": "modified",
+        "additions": 9,
+        "deletions": 9
+      },
+      {
+        "filename": "crates/ironrdp-client/Cargo.toml",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1
+      },
+      {
+        "filename": "crates/ironrdp-client/src/config.rs",
+        "status": "modified",
+        "additions": 7,
+        "deletions": 3
+      },
+      {
+        "filename": "crates/ironrdp-connector/Cargo.toml",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1
+      },
+      {
+        "filename": "crates/ironrdp-connector/src/credssp.rs",
+        "status": "modified",
+        "additions": 29,
+        "deletions": 4
+      },
+      {
+        "filename": "crates/ironrdp-mstsgu/Cargo.toml",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1
+      },
+      {
+        "filename": "crates/ironrdp-testsuite-extra/Cargo.toml",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1
+      },
+      {
+        "filename": "crates/ironrdp-testsuite-extra/tests/client/config.rs",
+        "status": "modified",
+        "additions": 25,
+        "deletions": 4
+      },
+      {
+        "filename": "crates/ironrdp-web/src/session.rs",
+        "status": "modified",
+        "additions": 10,
+        "deletions": 11
+      }
+    ],
+    "baseProvenance": "recorded GitHub PR base",
+    "size": {
+      "label": "size/M",
+      "changedLines": 101,
+      "touchedFiles": 9
+    },
+    "verification": "source-inspection",
+    "semverStatus": "suspected",
+    "semverAssessment": "The re-exported connector renames a public CredSSP constructor and replaces a public configuration field.",
+    "hashes": {
+      "headTree": "9bcfc17955186dc4d7b7eef1db3cf2a43f004642",
+      "baseTree": "e9af0a3ed5d763467907785064b662b5d1be3cca",
+      "mergeBaseTree": "aabbb320db46f6d015311687be010f1013a87add",
+      "context": "e624d67248f183ccaa82e416e06d1482fcab9f65f200083bdd50d099f7af9a01",
+      "files": "a93a360b85919cb3522ed652ffb85bc00434a0d56ce4d6bd48f4a8be5945fdcd",
+      "diff": "8a87941ae61db1972299bb3afee767d73ab076dd2e88dc4ae8f9e059c933d667",
+      "changedFiles": "4b6e8f359f1bea9777c28444c4dba2be0719c7affa363b3ec2b750ba8dce1d69"
+    }
+  },
+  {
+    "id": "pr-1699",
+    "number": 1699,
+    "repository": "Devolutions/IronRDP",
+    "url": "https://github.com/Devolutions/IronRDP/pull/1699",
+    "head": "9ab4eec96ce58fd597e679b676069686fc1bd7b4",
+    "base": "c1db8608af35e3c1318a50fa812f3259ff69d800",
+    "mergeBase": "c1db8608af35e3c1318a50fa812f3259ff69d800",
+    "cutoff": "2026-08-18T13:38:48Z",
+    "snapshot": "bundle",
+    "context": {
+      "head_sha": "9ab4eec96ce58fd597e679b676069686fc1bd7b4",
+      "pull_request": {
+        "number": 1699,
+        "title": "Historical pull request #1699",
+        "author": null,
+        "body": "Review the original change against its recorded comparison base.",
+        "body_truncated": false
+      },
+      "comments": [],
+      "comments_omitted": 0,
+      "overlapCandidates": []
+    },
+    "files": [
+      {
+        "filename": "crates/ironrdp-egfx/src/client.rs",
+        "status": "modified",
+        "additions": 132,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-egfx/src/compositor.rs",
+        "status": "modified",
+        "additions": 249,
+        "deletions": 28
+      }
+    ],
+    "baseProvenance": "recorded GitHub PR base",
+    "size": {
+      "label": "size/M",
+      "changedLines": 409,
+      "touchedFiles": 2
+    },
+    "verification": "source-inspection",
+    "semverStatus": "not-suspected",
+    "semverAssessment": "Internal mapping changes leave the existing callback API available.",
+    "hashes": {
+      "headTree": "d1ec346898361cf1f11df1af4fa2961f24bc2fe6",
+      "baseTree": "5bfad3be2be3e88143197ef74adee923d8e827a2",
+      "mergeBaseTree": "5bfad3be2be3e88143197ef74adee923d8e827a2",
+      "context": "381b3d4ddb37003534043e32ae0130d4de243e919d84b66bcfb9a8d35ada3270",
+      "files": "181379e28d46f5c0d8319ad87cff15b8dd174e3d6324c90697635aabc1a03ed4",
+      "diff": "5a66a5a3ba9c0a853ec1238b5be0390f9dadc022bc5999caf44e8bb73b9ee362",
+      "changedFiles": "4c23978d7b43fb6b5ac75f040ed1decb7428c73998cf4e7c3192490c63c0d092"
+    }
+  },
+  {
+    "id": "pr-2175",
+    "number": 2175,
+    "repository": "Devolutions/IronRDP",
+    "url": "https://github.com/Devolutions/IronRDP/pull/2175",
+    "head": "fc9301a675e61a7cdfbe560a8cd8a060a196a0e5",
+    "base": "1de38a2ee55346a577ec28f3706c81dd3f7e8316",
+    "mergeBase": "1de38a2ee55346a577ec28f3706c81dd3f7e8316",
+    "cutoff": "2026-10-22T01:34:55Z",
+    "snapshot": "bundle",
+    "context": {
+      "head_sha": "fc9301a675e61a7cdfbe560a8cd8a060a196a0e5",
+      "pull_request": {
+        "number": 2175,
+        "title": "Historical pull request #2175",
+        "author": null,
+        "body": "Review the original change against its recorded comparison base.",
+        "body_truncated": false
+      },
+      "comments": [],
+      "comments_omitted": 0,
+      "overlapCandidates": []
+    },
+    "files": [
+      {
+        "filename": "Cargo.lock",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-rdpdr/src/backend/noop.rs",
+        "status": "modified",
+        "additions": 17,
+        "deletions": 5
+      },
+      {
+        "filename": "crates/ironrdp-rdpdr/src/pdu/esc/mod.rs",
+        "status": "modified",
+        "additions": 61,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-testsuite-core/tests/rdpdr/mod.rs",
+        "status": "modified",
+        "additions": 56,
+        "deletions": 0
+      },
+      {
+        "filename": "ffi/Cargo.toml",
+        "status": "modified",
+        "additions": 3,
+        "deletions": 0
+      },
+      {
+        "filename": "ffi/dotnet/Devolutions.IronRdp.AvaloniaExample/MainWindow.axaml.cs",
+        "status": "modified",
+        "additions": 28,
+        "deletions": 1
+      },
+      {
+        "filename": "ffi/dotnet/Devolutions.IronRdp/Generated/ActiveStage.cs",
+        "status": "modified",
+        "additions": 30,
+        "deletions": 0
+      },
+      {
+        "filename": "ffi/dotnet/Devolutions.IronRdp/Generated/ClientConnector.cs",
+        "status": "modified",
+        "additions": 7,
+        "deletions": 0
+      },
+      {
+        "filename": "ffi/dotnet/Devolutions.IronRdp/Generated/RawActiveStage.cs",
+        "status": "modified",
+        "additions": 11,
+        "deletions": 0
+      },
+      {
+        "filename": "ffi/dotnet/Devolutions.IronRdp/Generated/RawClientConnector.cs",
+        "status": "modified",
+        "additions": 7,
+        "deletions": 0
+      },
+      {
+        "filename": "ffi/src/connector/mod.rs",
+        "status": "modified",
+        "additions": 19,
+        "deletions": 5
+      },
+      {
+        "filename": "ffi/src/session/mod.rs",
+        "status": "modified",
+        "additions": 30,
+        "deletions": 1
+      }
+    ],
+    "baseProvenance": "recorded GitHub PR base",
+    "size": {
+      "label": "size/L",
+      "changedLines": 281,
+      "touchedFiles": 12
+    },
+    "verification": "source-inspection",
+    "semverStatus": "not-suspected",
+    "semverAssessment": "The change adds smart-card behavior and FFI wiring without removing a facade export.",
+    "hashes": {
+      "headTree": "b0e166efb8931345f72d103f94d72aa9f872d6e3",
+      "baseTree": "e3467c78d6b8607fd258a7b8e9701c48d3d01373",
+      "mergeBaseTree": "e3467c78d6b8607fd258a7b8e9701c48d3d01373",
+      "context": "ff7367c47c1337e13d15ed2e0c967e2d1c03a3bbf896c4defa4d454f40d70e7d",
+      "files": "c0b8fbc86e3f261ce6a770de3b7c5493ab49b0c1280c2a0830e4af8e22383396",
+      "diff": "93d0e301760198baedec95249656a497c0b500e64fc88000492eef3d734754ab",
+      "changedFiles": "f4b5925fa6e23f3f3f0fb67b2796ca1df4e5b62dc1840fcc2516a6f9f0f2fb2a"
+    }
+  },
+  {
+    "id": "pr-1631",
+    "number": 1631,
+    "repository": "Devolutions/IronRDP",
+    "url": "https://github.com/Devolutions/IronRDP/pull/1631",
+    "head": "49bc3ab774092b2ed29ed49ecdde5fc5cb913f87",
+    "base": "bd630842bacc49cc129e613610482023a0f760db",
+    "mergeBase": "bd630842bacc49cc129e613610482023a0f760db",
+    "cutoff": "2026-08-11T13:39:38Z",
+    "snapshot": "bundle",
+    "context": {
+      "head_sha": "49bc3ab774092b2ed29ed49ecdde5fc5cb913f87",
+      "pull_request": {
+        "number": 1631,
+        "title": "Historical pull request #1631",
+        "author": null,
+        "body": "Review the original change against its recorded comparison base.",
+        "body_truncated": false
+      },
+      "comments": [],
+      "comments_omitted": 0,
+      "overlapCandidates": []
+    },
+    "files": [
+      {
+        "filename": "crates/ironrdp-client/src/rdp.rs",
+        "status": "modified",
+        "additions": 4,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-connector/src/connection.rs",
+        "status": "modified",
+        "additions": 8,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-connector/src/connection_activation.rs",
+        "status": "modified",
+        "additions": 61,
+        "deletions": 3
+      },
+      {
+        "filename": "crates/ironrdp-pdu/src/basic_output/fast_path/mod.rs",
+        "status": "modified",
+        "additions": 13,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-pdu/src/basic_output/mod.rs",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-pdu/src/basic_output/window.rs",
+        "status": "added",
+        "additions": 188,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-pdu/src/lib.rs",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1
+      },
+      {
+        "filename": "crates/ironrdp-pdu/src/rdp/capability_sets/mod.rs",
+        "status": "modified",
+        "additions": 21,
+        "deletions": 5
+      },
+      {
+        "filename": "crates/ironrdp-pdu/src/rdp/capability_sets/window_list.rs",
+        "status": "added",
+        "additions": 117,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-session/src/active_stage.rs",
+        "status": "modified",
+        "additions": 185,
+        "deletions": 10
+      },
+      {
+        "filename": "crates/ironrdp-session/src/fast_path.rs",
+        "status": "modified",
+        "additions": 5,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-testsuite-core/src/capsets.rs",
+        "status": "modified",
+        "additions": 12,
+        "deletions": 3
+      },
+      {
+        "filename": "crates/ironrdp-web/src/session.rs",
+        "status": "modified",
+        "additions": 3,
+        "deletions": 0
+      },
+      {
+        "filename": "ffi/dotnet/Devolutions.IronRdp/Generated/ActiveStageOutput.cs",
+        "status": "modified",
+        "additions": 30,
+        "deletions": 0
+      },
+      {
+        "filename": "ffi/dotnet/Devolutions.IronRdp/Generated/ActiveStageOutputType.cs",
+        "status": "modified",
+        "additions": 3,
+        "deletions": 0
+      },
+      {
+        "filename": "ffi/dotnet/Devolutions.IronRdp/Generated/RawActiveStageOutput.cs",
+        "status": "modified",
+        "additions": 3,
+        "deletions": 0
+      },
+      {
+        "filename": "ffi/dotnet/Devolutions.IronRdp/Generated/RawActiveStageOutputType.cs",
+        "status": "modified",
+        "additions": 3,
+        "deletions": 0
+      },
+      {
+        "filename": "ffi/src/session/mod.rs",
+        "status": "modified",
+        "additions": 26,
+        "deletions": 13
+      }
+    ],
+    "baseProvenance": "recorded GitHub PR base",
+    "size": {
+      "label": "size/L",
+      "changedLines": 719,
+      "touchedFiles": 18
+    },
+    "verification": "source-inspection",
+    "semverStatus": "suspected",
+    "semverAssessment": "The facade re-exports the connector's exhaustive activation enum, whose Finalized variant gains a field.",
+    "hashes": {
+      "headTree": "1da019ffc477559e161d7381854a5ce1ef9ff85e",
+      "baseTree": "74a2097b3c948173017af32cbc9240ba30bdca79",
+      "mergeBaseTree": "74a2097b3c948173017af32cbc9240ba30bdca79",
+      "context": "11b931872241d828e0b6b1ffa107f92ce04365485d4510ad6bc48541fc01a642",
+      "files": "2e1948597c10fa9a0042b6ba0e65996909b6ceb3f733c1ce85618b7d50af8d10",
+      "diff": "b59e3eea5b6456dd4725c304181da7df77c721d81aa86cf3dd0c95ff4939aea1",
+      "changedFiles": "0429c77ef55a38afb72e2fb8ecd8914219b8eb138915ddd59c6d71e94732adce"
+    }
+  },
+  {
+    "id": "pr-1543",
+    "number": 1543,
+    "repository": "Devolutions/IronRDP",
+    "url": "https://github.com/Devolutions/IronRDP/pull/1543",
+    "head": "db546630f3dd4c770ad6ffa8de1b3816648eb12e",
+    "base": "4ff10f37a53ff943947a625f5da358e770292c40",
+    "mergeBase": "4ff10f37a53ff943947a625f5da358e770292c40",
+    "cutoff": "2026-08-04T12:13:43Z",
+    "snapshot": "bundle",
+    "context": {
+      "head_sha": "db546630f3dd4c770ad6ffa8de1b3816648eb12e",
+      "pull_request": {
+        "number": 1543,
+        "title": "Historical pull request #1543",
+        "author": null,
+        "body": "Review the original change against its recorded comparison base.",
+        "body_truncated": false
+      },
+      "comments": [],
+      "comments_omitted": 0,
+      "overlapCandidates": []
+    },
+    "files": [
+      {
+        "filename": "ARCHITECTURE.md",
+        "status": "modified",
+        "additions": 7,
+        "deletions": 0
+      },
+      {
+        "filename": "Cargo.lock",
+        "status": "modified",
+        "additions": 43,
+        "deletions": 13
+      },
+      {
+        "filename": "crates/ironrdp-agent/Cargo.toml",
+        "status": "modified",
+        "additions": 4,
+        "deletions": 40
+      },
+      {
+        "filename": "crates/ironrdp-agent/README.md",
+        "status": "modified",
+        "additions": 6,
+        "deletions": 4
+      },
+      {
+        "filename": "crates/ironrdp-agent/src/cli.rs",
+        "status": "modified",
+        "additions": 3,
+        "deletions": 3
+      },
+      {
+        "filename": "crates/ironrdp-agent/src/lib.rs",
+        "status": "modified",
+        "additions": 2,
+        "deletions": 22
+      },
+      {
+        "filename": "crates/ironrdp-daemon/Cargo.toml",
+        "status": "added",
+        "additions": 39,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-daemon/README.md",
+        "status": "added",
+        "additions": 6,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-daemon/src/daemon.rs",
+        "status": "renamed",
+        "previous_filename": "crates/ironrdp-agent/src/daemon.rs",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-daemon/src/lib.rs",
+        "status": "added",
+        "additions": 17,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-daemon/src/logbuf.rs",
+        "status": "renamed",
+        "previous_filename": "crates/ironrdp-agent/src/logbuf.rs",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-daemon/src/now.rs",
+        "status": "renamed",
+        "previous_filename": "crates/ironrdp-agent/src/now.rs",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-daemon/src/operations.rs",
+        "status": "renamed",
+        "previous_filename": "crates/ironrdp-agent/src/operations.rs",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-rpc/Cargo.toml",
+        "status": "added",
+        "additions": 40,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-rpc/README.md",
+        "status": "added",
+        "additions": 7,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-rpc/src/ipc.rs",
+        "status": "renamed",
+        "previous_filename": "crates/ironrdp-agent/src/ipc.rs",
+        "additions": 15,
+        "deletions": 15
+      },
+      {
+        "filename": "crates/ironrdp-rpc/src/lib.rs",
+        "status": "added",
+        "additions": 5,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-rpc/src/transport.rs",
+        "status": "renamed",
+        "previous_filename": "crates/ironrdp-agent/src/transport.rs",
+        "additions": 3,
+        "deletions": 3
+      },
+      {
+        "filename": "crates/ironrdp-rpc/src/wire/mod.rs",
+        "status": "renamed",
+        "previous_filename": "crates/ironrdp-agent/src/wire/mod.rs",
+        "additions": 2,
+        "deletions": 7
+      },
+      {
+        "filename": "crates/ironrdp-rpc/src/wire/propertyset.rs",
+        "status": "renamed",
+        "previous_filename": "crates/ironrdp-agent/src/wire/propertyset.rs",
+        "additions": 0,
+        "deletions": 2
+      },
+      {
+        "filename": "crates/ironrdp-testsuite-extra/Cargo.toml",
+        "status": "modified",
+        "additions": 3,
+        "deletions": 1
+      },
+      {
+        "filename": "crates/ironrdp-testsuite-extra/tests/agent.rs",
+        "status": "modified",
+        "additions": 9,
+        "deletions": 9
+      }
+    ],
+    "baseProvenance": "recorded GitHub PR base",
+    "size": {
+      "label": "size/XL",
+      "changedLines": 244,
+      "touchedFiles": 22
+    },
+    "verification": "source-inspection",
+    "semverStatus": "not-suspected",
+    "semverAssessment": "The affected interface is a newly extracted RPC crate outside the facade.",
+    "hashes": {
+      "headTree": "0d1aac4377983f142655fc62d869542dd9fc8c93",
+      "baseTree": "cbed44d802ea88bfe443e157172901cd94e84f70",
+      "mergeBaseTree": "cbed44d802ea88bfe443e157172901cd94e84f70",
+      "context": "2a226749256a8c1eaa98b38a3d69a4fe541b1836602fd69a5af41b6c9caa4414",
+      "files": "167c00bc456aee4fbc43e06fb25d85e4a4d60175d18ca72cfd1a230981ff1242",
+      "diff": "58345f8fab4ba3567acc694c4bfd8bc62c9b0692b82966993b6d9782cdc513e9",
+      "changedFiles": "7816168b6db0582da7701cc2e92a1c7ad40ebb1396638c358658787adc1166d3"
+    }
+  },
+  {
+    "id": "pr-2757",
+    "number": 2757,
+    "repository": "Devolutions/IronRDP",
+    "url": "https://github.com/Devolutions/IronRDP/pull/2757",
+    "head": "88a4c27f824a06950c38b7de19bd1bdf7a4a69f5",
+    "base": "1b70ae72678ef913d451441e009a53c108b88839",
+    "mergeBase": "f8b68fb1cd5debf74cecd2be2fa3ad22ea2975db",
+    "cutoff": "2026-12-15T01:53:42Z",
+    "snapshot": "bundle",
+    "context": {
+      "head_sha": "88a4c27f824a06950c38b7de19bd1bdf7a4a69f5",
+      "pull_request": {
+        "number": 2757,
+        "title": "Historical pull request #2757",
+        "author": null,
+        "body": "Review the original change against its recorded comparison base.",
+        "body_truncated": false
+      },
+      "comments": [],
+      "comments_omitted": 0,
+      "overlapCandidates": []
+    },
+    "files": [
+      {
+        "filename": "crates/ironrdp-connector/src/connection_activation.rs",
+        "status": "modified",
+        "additions": 34,
+        "deletions": 9
+      },
+      {
+        "filename": "crates/ironrdp-pdu/src/basic_output/orders/limits.rs",
+        "status": "modified",
+        "additions": 24,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-pdu/src/basic_output/orders/secondary.rs",
+        "status": "modified",
+        "additions": 10,
+        "deletions": 2
+      },
+      {
+        "filename": "crates/ironrdp-pdu/src/rdp/capability_sets/order/mod.rs",
+        "status": "modified",
+        "additions": 14,
+        "deletions": 3
+      },
+      {
+        "filename": "crates/ironrdp-session/src/gdi/bitmap.rs",
+        "status": "modified",
+        "additions": 35,
+        "deletions": 4
+      },
+      {
+        "filename": "crates/ironrdp-session/src/gdi/mod.rs",
+        "status": "modified",
+        "additions": 222,
+        "deletions": 15
+      },
+      {
+        "filename": "crates/ironrdp-session/src/gdi/raster.rs",
+        "status": "modified",
+        "additions": 350,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-testsuite-core/tests/pdu/orders.rs",
+        "status": "modified",
+        "additions": 24,
+        "deletions": 0
+      },
+      {
+        "filename": "crates/ironrdp-testsuite-core/tests/session/connection_activation.rs",
+        "status": "modified",
+        "additions": 79,
+        "deletions": 7
+      },
+      {
+        "filename": "crates/ironrdp-testsuite-core/tests/session/drawing_orders.rs",
+        "status": "modified",
+        "additions": 546,
+        "deletions": 2
+      },
+      {
+        "filename": "fuzz/fuzz_targets/drawing_orders_render.rs",
+        "status": "modified",
+        "additions": 2,
+        "deletions": 2
+      }
+    ],
+    "baseProvenance": "recorded GitHub PR base",
+    "size": {
+      "label": "size/XXL",
+      "changedLines": 1384,
+      "touchedFiles": 11
+    },
+    "verification": "source-inspection",
+    "semverStatus": "not-suspected",
+    "semverAssessment": "The internal cache representation changes while existing facade exports remain available.",
+    "hashes": {
+      "headTree": "84d508662205d57ed1458f4ea0a44bbe185f1e80",
+      "baseTree": "eff1ef0d75838caab4558e2c7e927f2380ff19a9",
+      "mergeBaseTree": "734fe3234935872a6602fa365787cfe85e61285d",
+      "context": "6782cc113fb985a9cfe6168197925ad61de4db49ae5763c925d336458dbfc3f7",
+      "files": "ff613bef1c1cf2f81ee1d8e104e8b94a3aef1e2bd68f9d2b639d7f758a7654f0",
+      "diff": "79b0d68a67e81bf28835825b18ad49421ac3c20842effb9341543500b9d5556b",
+      "changedFiles": "ef25d28a73502facefaffdc4ce056308c87c20104405ca7ce6b921cc5b32f547"
+    }
+  }
+]

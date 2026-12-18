@@ -339,10 +339,8 @@ pub struct Config {
     /// Allow Standard RDP Security (`PROTOCOL_RDP`, empty X.224 flags).
     ///
     /// When both [`enable_tls`](Self::enable_tls) and [`enable_credssp`](Self::enable_credssp) are
-    /// `false`, the connector would otherwise advertise no enhanced protocols. IronRDP only supports
-    /// the `ENCRYPTION_LEVEL_NONE` variant of standard RDP security (no RC4 Security Exchange), which
-    /// is appropriate for trusted local transports such as Windows Sandbox named pipes — not for
-    /// ordinary TCP sessions.
+    /// `false`, this permits an unencrypted connection.
+    /// To also offer RC4, call [`ClientConnector::with_rc4_encryption`].
     ///
     /// Defaults should stay `false`. Enable this only for known-local paths that opt in explicitly
     /// (e.g. `Transport::NamedPipe`).
@@ -406,6 +404,20 @@ pub struct Config {
     /// If true, client microphone capture is enabled and `INFO_AUDIOCAPTURE` is set
     /// in the [`ClientInfoPdu`](ironrdp_pdu::rdp::ClientInfoPdu).
     pub enable_audio_capture: bool,
+    /// If true, [`ClientInfoFlags::MULTIPLE_AUDIO_DEVICES`](ironrdp_pdu::rdp::client_info::ClientInfoFlags::MULTIPLE_AUDIO_DEVICES)
+    /// is set in the [`ClientInfoPdu`](ironrdp_pdu::rdp::ClientInfoPdu), as Windows App 2.0.1747.0 does when its
+    /// `RedirectMultipleAudioDevices` setting is on.
+    ///
+    /// [MS-RDPBCGR 2.2.1.11.1.1 Info Packet (TS_INFO_PACKET)] does not define the bit.
+    /// That it tells the server the client redirects several local audio endpoints over the `RDPAUDIO_*` dynamic
+    /// channels is inferred from the setting that sets it, as the `ironrdp-rdpaudio` crate's [Overview] records.
+    /// The connector only sets the bit: registering those channels is the caller's job, so set it only when the
+    /// channels are registered.
+    /// `ironrdp-client` sets it from the channels it registers, in place of any value its configuration holds.
+    ///
+    /// [MS-RDPBCGR 2.2.1.11.1.1 Info Packet (TS_INFO_PACKET)]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
+    /// [Overview]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-rdpaudio/PROTOCOL.md#overview
+    pub redirect_multiple_audio_devices: bool,
     /// Where audio playback goes. When set, this takes precedence over the legacy `enable_audio_playback`.
     ///
     /// `None` derives the mode from `enable_audio_playback`.

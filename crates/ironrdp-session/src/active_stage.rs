@@ -1,7 +1,8 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use ironrdp_bulk::{BulkCompressor, CompressionType as BulkCompressionType};
-use ironrdp_core::{MonotonicInstant, ReadCursor, WriteBuf};
+use ironrdp_core::{MonotonicInstant, ReadCursor, WriteBuf, encode_vec};
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_displaycontrol::pdu::{DisplayControlCapabilities, DisplayControlMonitorLayout};
 use ironrdp_dvc::pdu::SoftSyncTunnelType;
@@ -30,6 +31,7 @@ use ironrdp_pdu::window::{
 };
 use ironrdp_pdu::{Action, mcs};
 use ironrdp_rdpei::RdpeiClient;
+use ironrdp_rdpsec::SharedSecurity;
 use ironrdp_svc::{StaticChannelSet, SvcMessage, SvcProcessor, SvcProcessorMessages};
 use tracing::{debug, trace, warn};
 
@@ -57,6 +59,9 @@ pub struct ActiveStage {
     graphics_output_reset: Option<(u16, u16)>,
     server_error_info: Option<ErrorInfo>,
     damage_regions: Vec<InclusiveRectangle>,
+    /// Standard RDP Security cryptor shared with the connector; `None` when
+    /// the session was negotiated over TLS/CredSSP (or plaintext).
+    rdp_security: Option<SharedSecurity>,
 }
 
 /// Builder for [`ActiveStage`].
@@ -64,6 +69,7 @@ pub struct ActiveStage {
 /// All fields are required; they are typically taken straight from `ironrdp-connector`’s
 /// `ConnectionResult` once the connection sequence is finalized.
 pub struct ActiveStageBuilder {
+    /// Move the connection's channel set here even when empty: it carries any negotiated RC4 streams.
     pub static_channels: StaticChannelSet,
     pub user_channel_id: u16,
     pub io_channel_id: u16,
@@ -78,9 +84,10 @@ pub struct ActiveStageBuilder {
 }
 
 impl ActiveStageBuilder {
+    /// Continues the connection's negotiated security without resetting its packet counters.
     pub fn build(self) -> ActiveStage {
         let Self {
-            static_channels,
+            mut static_channels,
             user_channel_id,
             io_channel_id,
             message_channel_id,
@@ -90,6 +97,7 @@ impl ActiveStageBuilder {
             pointer_software_rendering,
         } = self;
 
+        let rdp_security = static_channels.take_rdp_security();
         let x224_processor = x224::Processor::new(
             static_channels,
             user_channel_id,
@@ -117,6 +125,7 @@ impl ActiveStageBuilder {
             graphics_output_reset: None,
             server_error_info: None,
             damage_regions: Vec::new(),
+            rdp_security,
         }
     }
 }
@@ -129,8 +138,9 @@ fn new_bulk_decompressor(compression_type: Option<CompressionType>) -> Option<Bu
 /// [`FastPathInput::MAX_EVENTS`] events, in order.
 ///
 /// It reads no session state, so a client can call it while another thread drives
-/// [`ActiveStage::process`]. It does not redraw the client-side software pointer:
-/// [`ActiveStage::process_fastpath_input`] does that on top of these frames.
+/// [`ActiveStage::process`].
+/// It does not apply Standard RDP Security or redraw the software pointer.
+/// Use [`ActiveStage::process_fastpath_input`] for those operations.
 ///
 /// [\[MS-RDPBCGR\] 2.2.8.1.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/b8e7c588-51cb-455b-bb73-92d480903133
 pub fn encode_fastpath_input(events: &[FastPathInputEvent]) -> SessionResult<Vec<Vec<u8>>> {
@@ -139,7 +149,7 @@ pub fn encode_fastpath_input(events: &[FastPathInputEvent]) -> SessionResult<Vec
         .map(|event_chunk| {
             // PERF: unnecessary copy
             let fastpath_input = FastPathInput::new(event_chunk.to_vec()).map_err(SessionError::decode)?;
-            ironrdp_core::encode_vec(&fastpath_input).map_err(SessionError::encode)
+            encode_vec(&fastpath_input).map_err(SessionError::encode)
         })
         .collect()
 }
@@ -174,8 +184,7 @@ impl ActiveStage {
     /// Encodes outgoing input events and modifies image if necessary (e.g for client-side pointer
     /// rendering).
     ///
-    /// Without software pointer rendering, the frames are exactly those of
-    /// [`encode_fastpath_input`], which needs neither the stage nor the image.
+    /// Applies Standard RDP Security to the frames from [`encode_fastpath_input`] when negotiated.
     pub fn process_fastpath_input(
         &mut self,
         image: &mut DecodedImage,
@@ -189,11 +198,9 @@ impl ActiveStage {
         // Mouse move events are prevalent, so we can preallocate space for
         // response frames + graphics update.
         let mut output = Vec::with_capacity(events.len().div_ceil(FastPathInput::MAX_EVENTS) + 1);
-        output.extend(
-            encode_fastpath_input(events)?
-                .into_iter()
-                .map(ActiveStageOutput::ResponseFrame),
-        );
+        for frame in encode_fastpath_input(events)? {
+            output.push(ActiveStageOutput::ResponseFrame(self.secure_outgoing_frame(frame)?));
+        }
         output.extend(self.move_software_pointer(image, events)?);
 
         Ok(output)
@@ -257,25 +264,31 @@ impl ActiveStage {
         received_at: Option<MonotonicInstant>,
     ) -> SessionResult<Vec<ActiveStageOutput>> {
         self.damage_regions.clear();
+        let (frame, bandwidth_bytes) = match &self.rdp_security {
+            Some(security) => security
+                .decrypt_frame(action, frame, self.x224_processor.message_channel_id, None)
+                .map_err(|e| SessionError::custom("decrypt RDP frame", e))?,
+            None => (Cow::Borrowed(frame), frame.len()),
+        };
         let (mut stage_outputs, processor_updates) = match action {
             Action::FastPath => {
-                // Fast-path frames carry no security flags or data signature: IronRDP supports
-                // Enhanced RDP Security, and Standard RDP Security only at ENCRYPTION_LEVEL_NONE.
-                // The continuous bandwidth count therefore includes the entire frame.
-                self.x224_processor.record_bandwidth_bytes(frame.len());
+                self.x224_processor.record_bandwidth_bytes(bandwidth_bytes);
                 let mut output = WriteBuf::new();
                 let processor_updates =
                     self.fast_path_processor
-                        .process(image, frame, &mut output, &mut self.bulk_decompressor)?;
+                        .process(image, &frame, &mut output, &mut self.bulk_decompressor)?;
                 (
                     vec![ActiveStageOutput::ResponseFrame(output.into_inner())],
                     processor_updates,
                 )
             }
             Action::X224 => {
-                let x224_outputs = self
-                    .x224_processor
-                    .process(frame, &mut self.bulk_decompressor, received_at)?;
+                let x224_outputs = self.x224_processor.process_frame(
+                    &frame,
+                    bandwidth_bytes,
+                    &mut self.bulk_decompressor,
+                    received_at,
+                )?;
                 let mut stage_outputs = Vec::new();
                 let mut processor_updates = Vec::new();
 
@@ -325,6 +338,12 @@ impl ActiveStage {
         };
 
         self.push_processor_updates(image, processor_updates, &mut stage_outputs)?;
+
+        for stage_output in &mut stage_outputs {
+            if let ActiveStageOutput::ResponseFrame(frame) = stage_output {
+                *frame = self.secure_outgoing_frame(core::mem::take(frame))?;
+            }
+        }
 
         Ok(stage_outputs)
     }
@@ -471,6 +490,19 @@ impl ActiveStage {
         }
     }
 
+    fn secure_outgoing_frame(&self, frame: Vec<u8>) -> SessionResult<Vec<u8>> {
+        match &self.rdp_security {
+            Some(security) => security
+                .encrypt_frame(
+                    &frame,
+                    self.x224_processor.io_channel_id,
+                    self.x224_processor.message_channel_id,
+                )
+                .map_err(|e| SessionError::custom("encrypt RDP frame", e)),
+            None => Ok(frame),
+        }
+    }
+
     /// Replaces the fast-path processor wholesale.
     ///
     /// Prefer [`ActiveStage::reactivate`] for a Deactivation-Reactivation Sequence: it also
@@ -567,8 +599,7 @@ impl ActiveStage {
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/27915739-8f77-487e-9927-55008af7fd68
     pub fn graceful_shutdown(&self) -> SessionResult<Vec<ActiveStageOutput>> {
         let mut frame = WriteBuf::new();
-        self.x224_processor
-            .encode_static(&mut frame, ShareDataPdu::ShutdownRequest)?;
+        self.encode_static(&mut frame, ShareDataPdu::ShutdownRequest)?;
 
         Ok(vec![ActiveStageOutput::ResponseFrame(frame.into_inner())])
     }
@@ -577,7 +608,7 @@ impl ActiveStage {
     fn request_full_refresh(&self, width: u16, height: u16) -> SessionResult<Vec<u8>> {
         debug_assert!(width != 0 && height != 0);
         let mut frame = WriteBuf::new();
-        self.x224_processor.encode_static(
+        self.encode_static(
             &mut frame,
             ShareDataPdu::RefreshRectangle(RefreshRectanglePdu {
                 areas_to_refresh: vec![InclusiveRectangle {
@@ -628,7 +659,7 @@ impl ActiveStage {
     /// [2.2.11.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/0be71491-0b01-402c-947d-080706ccf91b
     pub fn encode_suppress_output(&self, resume: Option<(u16, u16)>) -> SessionResult<Vec<u8>> {
         let mut frame = WriteBuf::new();
-        self.x224_processor.encode_static(
+        self.encode_static(
             &mut frame,
             ShareDataPdu::SuppressOutput(SuppressOutputPdu {
                 desktop_rect: resume.map(|(width, height)| InclusiveRectangle {
@@ -644,12 +675,21 @@ impl ActiveStage {
 
     /// Send a pdu on the static global channel. Typically used to send input events
     pub fn encode_static(&self, output: &mut WriteBuf, pdu: ShareDataPdu) -> SessionResult<usize> {
-        self.x224_processor.encode_static(output, pdu)
+        if self.rdp_security.is_none() {
+            return self.x224_processor.encode_static(output, pdu);
+        }
+        let mut frame = WriteBuf::new();
+        self.x224_processor.encode_static(&mut frame, pdu)?;
+
+        let frame = self.secure_outgoing_frame(frame.into_inner())?;
+        output.write_slice(&frame);
+        Ok(frame.len())
     }
 
     /// Encodes an Initiate Multitransport Response on the negotiated MCS message channel.
     pub fn encode_multitransport_response(&self, response: &MultitransportResponsePdu) -> SessionResult<Vec<u8>> {
-        self.x224_processor.encode_multitransport_response(response)
+        let frame = self.x224_processor.encode_multitransport_response(response)?;
+        self.secure_outgoing_frame(frame)
     }
 
     pub fn get_svc_processor<T: SvcProcessor + 'static>(&mut self) -> Option<&T> {
@@ -689,13 +729,14 @@ impl ActiveStage {
         Some(dvc.processor().ready())
     }
 
-    /// Completes user's SVC request with data, required to sent it over the network and returns
+    /// Completes the user's SVC request with data, required to sent it over the network and returns
     /// a buffer with encoded data.
     pub fn process_svc_processor_messages<C: SvcProcessor + 'static>(
         &self,
         messages: SvcProcessorMessages<C>,
     ) -> SessionResult<Vec<u8>> {
-        self.x224_processor.process_svc_processor_messages(messages)
+        let frame = self.x224_processor.process_svc_processor_messages(messages)?;
+        self.secure_outgoing_frame(frame)
     }
 
     /// Completes an SVC request for a runtime-defined channel name.
@@ -704,7 +745,10 @@ impl ActiveStage {
         channel_name: &ChannelName,
         messages: Vec<SvcMessage>,
     ) -> SessionResult<Vec<u8>> {
-        self.x224_processor.process_svc_messages_by_name(channel_name, messages)
+        let frame = self
+            .x224_processor
+            .process_svc_messages_by_name(channel_name, messages)?;
+        self.secure_outgoing_frame(frame)
     }
 
     /// Marks the reliable UDP tunnel as available for DRDYNVC Soft-Sync.
@@ -1508,8 +1552,7 @@ fn composite_graphics_updates(
 mod tests {
     use core::any::TypeId;
 
-    use super::*;
-    use ironrdp_core::{Decode as _, encode_vec};
+    use ironrdp_core::Decode as _;
     use ironrdp_displaycontrol::pdu::{DisplayControlPdu, MonitorLayoutEntry};
     use ironrdp_dvc::pdu::{
         ClosePdu, CreateRequestPdu, DataPdu, DrdynvcDataPdu, DrdynvcServerPdu, SoftSyncChannelList, SoftSyncRequestPdu,
@@ -1521,6 +1564,8 @@ mod tests {
     use ironrdp_pdu::input::mouse::PointerFlags;
     use ironrdp_pdu::pointer::{ColorPointerAttribute, Point16, PointerAttribute};
     use ironrdp_rdpei::pdu::{PenEventPdu, RdpInputProtocolVersion, RdpeiPdu, ScReadyPdu, TouchEventPdu};
+
+    use super::*;
 
     #[test]
     fn full_redraw_prefers_suppress_output_toggle_when_supported() {

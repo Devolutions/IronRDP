@@ -198,11 +198,15 @@ fn carrier_rejection_recovers_without_disabling_rdpear() {
     }
 }
 
+// oracle: mutant letting a carrier that fits bypass the RDPEAR message limit, or keeping the channel open after
+// refusing a message.
 #[test]
 fn per_dvc_limit_remains_independent_of_svc_carrier() {
     assert_per_dvc_limit(Some(64));
 }
 
+// oracle: mutant enforcing the RDPEAR message limit only behind a bounded carrier, or keeping the channel open after
+// refusing a message.
 #[test]
 fn unlimited_carrier_still_enforces_rdpear_limit() {
     assert_per_dvc_limit(None);
@@ -221,35 +225,30 @@ fn assert_per_dvc_limit(carrier_limit: Option<usize>) {
         };
         let bytes = encode_vec(&pdu).expect("oversized DVC carrier");
         assert!(bytes.len() < 64);
-        let error = channel
+        let responses = channel
             .process(&svc_frame(
                 u32::try_from(bytes.len()).expect("small length"),
                 FIRST | LAST,
                 &bytes,
             ))
-            .expect_err("per-DVC cap");
-        assert!(matches!(error.kind(), PduErrorKind::Decode));
-        let source = error
-            .source()
-            .expect("decode source")
-            .downcast_ref::<DecodeError>()
-            .expect("DVC decode error");
-        let expected_field = if fragmented {
-            "DataFirstPdu::length"
-        } else {
-            "DataPdu::data"
-        };
-        assert!(matches!(
-            source.kind(),
-            DecodeErrorKind::InvalidField {
-                field,
-                reason: "DVC message exceeds configured maximum size",
-                offset: None
-            } if *field == expected_field
-        ));
+            .expect("an oversized message closes its channel");
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].encode_unframed_pdu().expect("close request"), [0x40, 7]);
         assert!(calls.lock().expect("backend lock").requests.is_empty());
-        assert_eq!(calls.lock().expect("backend lock").closes, 0);
-        dispatch_valid_fragments(&mut channel, &calls);
+        assert_eq!(calls.lock().expect("backend lock").closes, 1);
+        // The rest of a refused message, and any data after it, is dropped with the channel.
+        let rest = encode_vec(&DrdynvcDataPdu::Data(DataPdu::new(7, FRAME[10..].to_vec()))).expect("rest carrier");
+        assert!(
+            channel
+                .process(&svc_frame(
+                    u32::try_from(rest.len()).expect("small length"),
+                    FIRST | LAST,
+                    &rest,
+                ))
+                .expect("data for a closed channel")
+                .is_empty()
+        );
+        assert!(calls.lock().expect("backend lock").requests.is_empty());
         drop(channel);
         assert_eq!(calls.lock().expect("backend lock").closes, 1);
     }

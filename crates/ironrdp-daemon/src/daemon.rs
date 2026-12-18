@@ -16,7 +16,7 @@ use anyhow::Context as _;
 use ironrdp_cfg::PropertySetExt as _;
 use ironrdp_client::config::{ConfigBuilder, MissingField};
 use ironrdp_client::output_channel::{OutputEventReceiver, output_channel};
-use ironrdp_client::rail::RailControlEvent;
+use ironrdp_client::rail::{RailControlEvent, RailInputEvent};
 use ironrdp_client::rdp::{
     RailExecuteFailureReason as ClientRailExecuteFailureReason, RdpClient, RdpInputEvent, RdpInputSender,
     RdpOutputEvent,
@@ -27,7 +27,9 @@ use ironrdp_cliprdr::pdu::{ClipboardFileAttributes, ClipboardGeneralCapabilityFl
 use ironrdp_input::{Database, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_propertyset::{PropertySet, Value};
-use ironrdp_rail::pdu::{ExecutePdu, RailPdu};
+use ironrdp_rail::pdu::{
+    ActivatePdu, ExecutePdu, RailPdu, Rectangle as RailRectangle, SystemCommand, SystemCommandPdu, WindowMovePdu,
+};
 use ironrdp_tls::CertificateValidation;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -46,8 +48,8 @@ use crate::ipc::{
     ClipboardFileEntry, ConnState, KeyFilter, KeyInput, MAX_CLIPBOARD_FILE_BYTES, MAX_CLIPBOARD_FILE_LIST_ENTRIES,
     MAX_KEY_BATCH_EVENTS, MAX_RAIL_RETAINED_EVENTS, MAX_UNICODE_TEXT_CHARS, NowDiagnostics, Payload, PenFrameRequest,
     PropValue, PropertyDump, PropertyEntry, RailEvent, RailEventDump, RailEventKind, RailExecuteFailureReason,
-    RailExecuteRequest, RailLaunchInfo, RailStatusInfo, Request, Response, SessionInfo, StatusInfo, TouchFrameRequest,
-    pen_event_from_request, touch_event_from_request,
+    RailExecuteRequest, RailLaunchInfo, RailStatusInfo, RailWindowAction, RailWindowControlRequest, RailWindowList,
+    Request, Response, SessionInfo, StatusInfo, TouchFrameRequest, pen_event_from_request, touch_event_from_request,
 };
 use crate::known_certificates::{
     ACCEPT_CERTIFICATE_PROPERTY, CertificateRejection, Fingerprint, KnownCertificates, normalize_endpoint,
@@ -286,6 +288,7 @@ impl RdpdrDriveConfig {
 pub struct DaemonOptions {
     skip_certificate_check: bool,
     rdpdr_drives: Vec<RdpdrDriveConfig>,
+    rdpdr_download_dir: Option<PathBuf>,
     /// Enables Windows WinSCard smartcard redirection when the connect property is unset.
     smartcard: bool,
     /// Composites the remote cursor into decoded frames when `true`, or emits separate pointer
@@ -298,6 +301,7 @@ impl Default for DaemonOptions {
         Self {
             skip_certificate_check: false,
             rdpdr_drives: Vec::new(),
+            rdpdr_download_dir: None,
             smartcard: false,
             pointer_software_rendering: true,
         }
@@ -327,6 +331,15 @@ impl DaemonOptions {
         self
     }
 
+    /// Exposes one Windows, macOS, or Linux directory as the download-only RDPDR filesystem device `DL`.
+    ///
+    /// The directory must already exist and its path must be absolute.
+    #[must_use]
+    pub fn with_rdpdr_download_dir(mut self, directory: Option<PathBuf>) -> Self {
+        self.rdpdr_download_dir = directory;
+        self
+    }
+
     /// Enables WinSCard smartcard redirection for this daemon (Windows only).
     ///
     /// When `true`, smartcard is used unless a connect/`--prop`/`overlay` value of
@@ -350,6 +363,16 @@ impl DaemonOptions {
     }
 }
 
+/// Why a daemon or connection with a download directory refuses other device redirection.
+const DOWNLOAD_COMBINATION_ERROR: &str = "rdpdr download directory cannot be combined with other device redirection";
+
+/// The factory of the download-only `DL` device on this platform.
+#[cfg(windows)]
+type DownloadFactory = ironrdp_rdpdr_native::WindowsDownloadSinkFactory;
+/// The factory of the download-only `DL` device on this platform.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+type DownloadFactory = ironrdp_rdpdr_native::backend::NixRdpdrBackendFactory;
+
 /// The daemon's mutable state: the (single) current session, plus the shared log buffer.
 pub struct Daemon {
     state: Mutex<Option<Session>>,
@@ -363,8 +386,7 @@ pub struct Daemon {
     /// Whether [`Self::overlay`] contributes any secret (password/token) value, i.e. whether the
     /// caller can omit credentials of its own.
     credentials_loaded: bool,
-    /// Monotonically assigns RAIL ledger generations so observations from a former session cannot be
-    /// mistaken for the active connection.
+    /// Assigns unique session IDs and RAIL ledger generations within this daemon.
     next_rail_generation: Arc<AtomicU64>,
     /// Assigns RAIL launch IDs across every session so they remain unambiguous with their generation.
     next_rail_launch_id: AtomicU64,
@@ -377,6 +399,8 @@ pub struct Daemon {
     pointer_software_rendering: bool,
     #[cfg(windows)]
     rdpdr_backend_factory: Option<WindowsRdpdrBackendFactory>,
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    download_backend_factory: Option<DownloadFactory>,
     /// Clipboard text, daemon-lifetime so it survives a reconnect. Read and written by
     /// `Request::ClipboardGet` / `Request::ClipboardSet`; read and written by the `CLIPRDR`
     /// backend built fresh for each session (see `crate::clipboard`).
@@ -524,6 +548,11 @@ struct Live {
     ///
     /// INVARIANT: `frame` is `Some` exactly when `0 < frame_number`.
     frame_number: u64,
+    /// Number of `Connected` events in this session: the first logon, then each fresh logon after an automatic
+    /// reconnect whose cookie the server rejected, which can bring another desktop size.
+    logons: u64,
+    /// The logon that drew `frame`: a frame kept from before a fresh logon still belongs to the desktop before it.
+    frame_logon: u64,
     /// Monotonically incremented each time `cursor` changes in this session.
     cursor_generation: u64,
     /// Most recent remote pointer appearance for frontends that render the cursor independently.
@@ -707,6 +736,18 @@ impl RailLedger {
     }
 }
 
+/// Where a frame comes from: the daemon session and the logon within it.
+///
+/// Two frames with the same origin belong to one desktop. A new session, or a fresh logon after a rejected automatic
+/// reconnect, gives a new origin, whose desktop may have another size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameOrigin {
+    /// Number of the session, unique within the daemon; see [`StatusInfo::session_id`].
+    pub session_id: u64,
+    /// Number of the logon within the session that drew the frame, from 1.
+    pub logon: u64,
+}
+
 /// A decoded frame retained for screenshots. `pixels` are `0x00RRGGBB` (`to_be_bytes()` yields
 /// `[0, R, G, B]`), row-major, `width * height` entries, with the remote cursor blended in when
 /// software pointer rendering is enabled.
@@ -767,6 +808,7 @@ impl Live {
         };
         self.frame = Some(frame);
         self.frame_number = self.frame_number.saturating_add(1);
+        self.frame_logon = self.logons;
     }
 
     fn set_cursor(&mut self, cursor: PointerState) -> bool {
@@ -796,6 +838,8 @@ struct PreparedConnect {
     rdpdr_factory: Option<WindowsRdpdrBackendFactory>,
     #[cfg(windows)]
     drive_selection: Option<ironrdp_rdpdr_native::LogicalDriveSelection>,
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    download_factory: Option<DownloadFactory>,
 }
 
 impl Daemon {
@@ -810,12 +854,43 @@ impl Daemon {
         }
         let DaemonOptions {
             rdpdr_drives,
+            rdpdr_download_dir,
             smartcard,
             pointer_software_rendering,
             ..
         } = options;
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        if rdpdr_download_dir.is_some() {
+            anyhow::bail!("rdpdr download directories are only available on Windows, macOS, and Linux");
+        }
         // Overlay may pre-enable smartcard via `ironrdp_smartcard` without a dedicated CLI flag.
         let smartcard_default = smartcard || overlay.enable_smartcard().unwrap_or(false);
+        // Checked before the directory is opened, so a bad combination is reported whatever the directory is.
+        anyhow::ensure!(
+            rdpdr_download_dir.is_none() || (rdpdr_drives.is_empty() && !smartcard_default),
+            DOWNLOAD_COMBINATION_ERROR
+        );
+        #[cfg(windows)]
+        let download_backend_factory = rdpdr_download_dir
+            .as_ref()
+            .map(|directory| {
+                ironrdp_rdpdr_native::WindowsDownloadSinkFactory::new(directory)
+                    .context("open rdpdr download directory")
+            })
+            .transpose()?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let download_backend_factory = rdpdr_download_dir
+            .map(|directory| {
+                anyhow::ensure!(directory.is_absolute(), "rdpdr download directory must be absolute");
+                let path = directory.to_str().context("rdpdr download directory must be UTF-8")?;
+                Ok::<_, anyhow::Error>(
+                    ironrdp_rdpdr_native::backend::NixRdpdrBackendFactory::new(path.to_owned())
+                        .with_download_sink()
+                        .context("open rdpdr download directory")?
+                        .with_drive(1, "DL".to_owned()),
+                )
+            })
+            .transpose()?;
         #[cfg(windows)]
         let rdpdr_backend_factory = rdpdr_backend_factory(rdpdr_drives, smartcard_default)?;
         #[cfg(not(windows))]
@@ -841,6 +916,10 @@ impl Daemon {
             pointer_software_rendering,
             #[cfg(windows)]
             rdpdr_backend_factory,
+            #[cfg(windows)]
+            download_backend_factory,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            download_backend_factory,
             clipboard: Arc::new(Mutex::new(crate::clipboard::ClipboardState::default())),
             notification: None,
             shutdown,
@@ -886,11 +965,26 @@ impl Daemon {
     /// # Panics
     ///
     /// Panics if the daemon or session state mutex is poisoned.
+    #[deprecated(note = "use `current_frame_with_origin`, which also tells a new desktop from a new frame")]
     pub fn current_frame(&self) -> Option<Frame> {
+        self.current_frame_with_origin().map(|(frame, _)| frame)
+    }
+
+    /// Returns the latest framebuffer and where it comes from.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the daemon or session state mutex is poisoned.
+    pub fn current_frame_with_origin(&self) -> Option<(Frame, FrameOrigin)> {
         let guard = self.state.lock().expect("daemon state poisoned");
-        guard
-            .as_ref()
-            .and_then(|session| session.live.lock().expect("session live state poisoned").frame.clone())
+        guard.as_ref().and_then(|session| {
+            let live = session.live.lock().expect("session live state poisoned");
+            let origin = FrameOrigin {
+                session_id: session.id,
+                logon: live.frame_logon,
+            };
+            live.frame.clone().map(|frame| (frame, origin))
+        })
     }
 
     /// Returns the latest remote pointer generation and state.
@@ -1002,6 +1096,8 @@ impl Daemon {
                 timeout_ms,
             } => DaemonResponse::Single(self.rail_wait(after_sequence, timeout_ms).await),
             Request::RailExecute(request) => DaemonResponse::Single(self.rail_execute(request)),
+            Request::RailWindows => DaemonResponse::Single(self.rail_windows()),
+            Request::RailWindowControl(request) => DaemonResponse::Single(self.rail_window_control(request)),
         }
     }
 
@@ -1110,6 +1206,23 @@ impl Daemon {
         // mstsc only writes `redirectcomports:i:1` when the user selected ports; it redirects all of them.
         let redirect_ports =
             properties.redirect_com_ports().unwrap_or(false) && properties.enable_rdpdr() != Some(false);
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        let download_factory = self
+            .download_backend_factory
+            .as_ref()
+            .filter(|_| properties.enable_rdpdr() != Some(false));
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        if download_factory.is_some()
+            && (smartcard
+                || redirect_printers
+                || redirect_ports
+                || properties.drive_redirection().is_some_and(|drives| !drives.is_empty()))
+        {
+            return Err(Response::typed_error(
+                crate::ipc::AgentErrorCategory::InvalidRequest,
+                DOWNLOAD_COMBINATION_ERROR,
+            ));
+        }
         #[cfg(windows)]
         let rdpdr_factory = resolve_rdpdr_factory(
             self.rdpdr_backend_factory.as_ref(),
@@ -1147,7 +1260,7 @@ impl Daemon {
             warn!("Ignoring drive redirection request; it is only available on Windows");
         }
         #[cfg(windows)]
-        let builder = if rdpdr_factory.is_some() {
+        let builder = if download_factory.is_some() || rdpdr_factory.is_some() {
             builder.with_rdpdr(true).with_smartcard(smartcard)
         } else {
             builder.with_smartcard(false)
@@ -1168,6 +1281,12 @@ impl Daemon {
             }
             // Client feature defaults smartcard on; never announce without a WinSCard backend.
             builder.with_smartcard(false)
+        };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let builder = if download_factory.is_some() {
+            builder.with_rdpdr(true)
+        } else {
+            builder
         };
 
         #[cfg(feature = "teams")]
@@ -1213,6 +1332,8 @@ impl Daemon {
             rdpdr_factory,
             #[cfg(windows)]
             drive_selection,
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+            download_factory: download_factory.cloned(),
         })
     }
 
@@ -1249,6 +1370,8 @@ impl Daemon {
             rdpdr_factory,
             #[cfg(windows)]
             drive_selection,
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+            download_factory,
         } = match self.prepare_connect(properties) {
             Ok(prepared) => prepared,
             Err(response) => return response,
@@ -1280,13 +1403,22 @@ impl Daemon {
             (left.min(0), top.min(0))
         });
         let client = RdpClient::new(config, output_tx);
-        #[cfg(windows)]
-        let client = match rdpdr_factory {
-            Some(factory) => client.with_rdpdr_backend_factory(Box::new(crate::printer_cache::with_store(
-                factory,
-                &printer_cache_server,
-            ))),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let client = match download_factory {
+            Some(factory) => client.with_rdpdr_backend_factory(Box::new(factory)),
             None => client,
+        };
+        #[cfg(windows)]
+        let client = if let Some(factory) = download_factory {
+            client.with_rdpdr_backend_factory(Box::new(factory))
+        } else {
+            match rdpdr_factory {
+                Some(factory) => client.with_rdpdr_backend_factory(Box::new(crate::printer_cache::with_store(
+                    factory,
+                    &printer_cache_server,
+                ))),
+                None => client,
+            }
         };
         let input_tx = client.input_sender();
         #[cfg(windows)]
@@ -1336,6 +1468,8 @@ impl Daemon {
             error: None,
             frame: None,
             frame_number: 0,
+            logons: 0,
+            frame_logon: 0,
             cursor_generation: 0,
             cursor: PointerState::Default,
             cursor_closed: false,
@@ -1763,6 +1897,94 @@ impl Daemon {
         permit.send(RdpInputEvent::RailExecute(execute));
         session.rail_notify.notify_waiters();
         Response::Ok(Payload::RailLaunch(launch))
+    }
+
+    fn rail_windows(&self) -> Response {
+        let guard = self.state.lock().expect("daemon state poisoned");
+        let Some(session) = guard.as_ref() else {
+            return Response::typed_error(crate::ipc::AgentErrorCategory::Unavailable, "no active session");
+        };
+        let live = session.live.lock().expect("session live state poisoned");
+        Response::Ok(Payload::RailWindows(RailWindowList {
+            generation: live.rail.generation,
+            windows: live.rail_desktop.window_infos(),
+        }))
+    }
+
+    fn rail_window_control(&self, request: RailWindowControlRequest) -> Response {
+        let RailWindowControlRequest { window_id, action } = request;
+        let event = match action {
+            RailWindowAction::Activate => RailInputEvent::Activate(ActivatePdu {
+                window_id,
+                enabled: true,
+            }),
+            RailWindowAction::Move {
+                left,
+                top,
+                right,
+                bottom,
+            } => {
+                if right <= left || bottom <= top {
+                    return Response::typed_error(
+                        crate::ipc::AgentErrorCategory::InvalidRequest,
+                        "RAIL window rectangle is empty",
+                    );
+                }
+                RailInputEvent::WindowMove(WindowMovePdu {
+                    window_id,
+                    rectangle: RailRectangle {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    },
+                })
+            }
+            RailWindowAction::SystemCommand(raw) => match SystemCommand::try_from(raw) {
+                Ok(command) => RailInputEvent::SystemCommand(SystemCommandPdu { window_id, command }),
+                Err(_) => {
+                    return Response::typed_error(
+                        crate::ipc::AgentErrorCategory::InvalidRequest,
+                        format!("unsupported RAIL system command 0x{raw:04X}"),
+                    );
+                }
+            },
+        };
+
+        let guard = self.state.lock().expect("daemon state poisoned");
+        let Some(session) = guard.as_ref() else {
+            return Response::typed_error(crate::ipc::AgentErrorCategory::Unavailable, "no active session");
+        };
+        if !session.rail_enabled {
+            return Response::typed_error(
+                crate::ipc::AgentErrorCategory::Unavailable,
+                "RAIL is not enabled for this session",
+            );
+        }
+        let live = session.live.lock().expect("session live state poisoned");
+        if !matches!(live.state, ConnState::Connected) || !live.rail.handshake_complete {
+            return Response::typed_error(
+                crate::ipc::AgentErrorCategory::Unavailable,
+                "RAIL session is not ready for window control",
+            );
+        }
+        if !live.rail_desktop.knows_window(window_id) {
+            return Response::typed_error(
+                crate::ipc::AgentErrorCategory::InvalidRequest,
+                format!("unknown RAIL window 0x{window_id:08X}"),
+            );
+        }
+        drop(live);
+        match session.input_tx.try_reserve() {
+            Ok(permit) => {
+                permit.send(RdpInputEvent::Rail(event));
+                Response::ok()
+            }
+            Err(_) => Response::typed_error(
+                crate::ipc::AgentErrorCategory::Unavailable,
+                "session input channel is unavailable",
+            ),
+        }
     }
 
     fn screenshot(&self) -> Response {
@@ -2613,6 +2835,7 @@ async fn consume_output(
         let rail_changed = match event {
             RdpOutputEvent::Authentication { .. } => false,
             RdpOutputEvent::Connected => {
+                guard.logons = guard.logons.saturating_add(1);
                 // A `Connected` that ends an automatic reconnect means the server rejected the cookie and logged on
                 // afresh, so the facts from before belong to a session this connection didn't return to.
                 if let Some(reported_since) = guard.since_reconnecting.take() {
@@ -3163,13 +3386,16 @@ mod tests {
     use ironrdp_propertyset::PropertySet;
 
     use super::{
-        BoundedLog, ConnState, Daemon, DaemonOptions, Frame, Live, MAX_PENDING_RAIL_LAUNCHES, MAX_RAIL_RETAINED_EVENTS,
-        MAX_UNICODE_TEXT_CHARS, NowEndpoint, OperationManager, PointerBitmap, PointerState, RailLedger,
-        RdpdrDriveConfig, Request, ResizeError, Scancode, Session, consume_output, enqueue_unicode_text,
-        filetime_to_unix_secs, negotiate_until_session_ends, notify, spawn_output_consumer, system_time_to_filetime,
+        BoundedLog, ConnState, DOWNLOAD_COMBINATION_ERROR, Daemon, DaemonOptions, Frame, Live,
+        MAX_PENDING_RAIL_LAUNCHES, MAX_RAIL_RETAINED_EVENTS, MAX_UNICODE_TEXT_CHARS, NowEndpoint, OperationManager,
+        PointerBitmap, PointerState, RailLedger, RdpdrDriveConfig, Request, ResizeError, Scancode, Session,
+        consume_output, enqueue_unicode_text, filetime_to_unix_secs, negotiate_until_session_ends, notify,
+        spawn_output_consumer, system_time_to_filetime,
     };
     use crate::ipc::{AgentErrorCategory, Payload, Response};
-    use ironrdp_rpc::ipc::{RailEventKind, RailExecuteRequest, RailLaunchInfo};
+    use ironrdp_rpc::ipc::{
+        RailEventKind, RailExecuteRequest, RailLaunchInfo, RailWindowAction, RailWindowControlRequest,
+    };
     use ironrdp_tls::CertificateValidation;
 
     #[test]
@@ -3361,6 +3587,8 @@ mod tests {
             error: None,
             frame: None,
             frame_number: 0,
+            logons: 0,
+            frame_logon: 0,
             cursor_generation: 0,
             cursor: PointerState::Default,
             cursor_closed: false,
@@ -3406,6 +3634,85 @@ mod tests {
             panic!("expected status response");
         };
         assert_eq!(status.session_id, Some(7));
+    }
+
+    // oracle: mutant a frame origin that ignores the session number, or changes with each frame of one session
+    #[test]
+    fn frame_origin_follows_the_session() {
+        assert!(
+            Daemon::with_overlay(PropertySet::new())
+                .current_frame_with_origin()
+                .is_none()
+        );
+
+        let (daemon, live) = session_at_frame(1);
+        let (frame, first) = daemon.current_frame_with_origin().expect("a frame");
+        assert_eq!((frame.width, frame.height, first.session_id), (2, 2, 7));
+
+        live.lock().expect("session live state poisoned").frame_number = 2;
+        assert_eq!(daemon.current_frame_with_origin().expect("a frame").1, first);
+
+        daemon
+            .state
+            .lock()
+            .expect("daemon state poisoned")
+            .as_mut()
+            .expect("a session")
+            .id = 8;
+        assert_eq!(daemon.current_frame_with_origin().expect("a frame").1.session_id, 8);
+    }
+
+    // oracle: mutant a fresh logon after a rejected automatic reconnect keeping the frame origin of the logon before
+    // it, an accepted reconnect, which returns to the same desktop, giving a new one, or a frame kept from before a
+    // fresh logon reported as the new desktop's
+    #[tokio::test]
+    async fn frame_origin_changes_with_a_fresh_logon_only() {
+        use ironrdp_client::rdp::RdpOutputEvent;
+
+        let (daemon, live) = session_at_frame(1);
+        let present = || {
+            live.lock().expect("session live state poisoned").present(Frame {
+                width: 2,
+                height: 2,
+                pixels: vec![0; 4],
+            });
+        };
+        let origin = |events: Vec<RdpOutputEvent>| {
+            let (daemon, live) = (&daemon, &live);
+            async move {
+                let _ = session_info_after(daemon, live, events).await;
+                daemon.current_frame_with_origin().expect("a frame").1.logon
+            }
+        };
+        assert_eq!(
+            origin(vec![RdpOutputEvent::Connected]).await,
+            0,
+            "the frame predates the logon"
+        );
+        present();
+        assert_eq!(daemon.current_frame_with_origin().expect("a frame").1.logon, 1);
+        let (response, _decision) = tokio::sync::oneshot::channel();
+        let reconnecting = RdpOutputEvent::AutoReconnecting {
+            disconnect_reason: 0,
+            attempt: 1,
+            maximum_attempts: 3,
+            response,
+        };
+        assert_eq!(origin(vec![reconnecting, RdpOutputEvent::AutoReconnected]).await, 1);
+        present();
+        assert_eq!(daemon.current_frame_with_origin().expect("a frame").1.logon, 1);
+        let (response, _decision) = tokio::sync::oneshot::channel();
+        let reconnecting = RdpOutputEvent::AutoReconnecting {
+            disconnect_reason: 0,
+            attempt: 1,
+            maximum_attempts: 3,
+            response,
+        };
+        // The client sends `Connected` instead of `AutoReconnected` when the server rejected the cookie. Until the new
+        // desktop draws, the frame kept from before is still the old desktop's.
+        assert_eq!(origin(vec![reconnecting, RdpOutputEvent::Connected]).await, 1);
+        present();
+        assert_eq!(daemon.current_frame_with_origin().expect("a frame").1.logon, 2);
     }
 
     #[test]
@@ -4464,6 +4771,106 @@ mod tests {
         assert!(matches!(input_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
     }
 
+    // oracle: mutant window control that skips validation or sends a different RAIL PDU
+    #[test]
+    fn rail_window_control_sends_only_for_announced_windows() {
+        use ironrdp_client::rail::RailInputEvent;
+        use ironrdp_pdu::window::{WindowOrder, WindowOrderBody, WindowingOrder};
+        use ironrdp_rail::pdu::{ActivatePdu, Rectangle as RailRectangle, SystemCommand, WindowMovePdu};
+
+        let (daemon, mut input_rx, live, _) = active_rail_session(true);
+        {
+            let mut live = live.lock().expect("session live state poisoned");
+            live.rail.handshake_complete = true;
+            live.rail_desktop.apply_orders(&[WindowingOrder::Window(WindowOrder {
+                window_id: 5,
+                is_new: true,
+                body: WindowOrderBody::State(Box::default()),
+            })]);
+        }
+        assert!(matches!(
+            daemon.rail_windows(),
+            Response::Ok(Payload::RailWindows(list))
+                if list.generation == 1 && list.windows.len() == 1 && list.windows[0].window_id == 5
+        ));
+        let control = |window_id, action| daemon.rail_window_control(RailWindowControlRequest { window_id, action });
+
+        assert!(matches!(
+            control(6, RailWindowAction::Activate),
+            Response::Err(error) if error.message == "unknown RAIL window 0x00000006"
+        ));
+        assert!(matches!(
+            control(5, RailWindowAction::SystemCommand(0x1234)),
+            Response::Err(error) if error.category == AgentErrorCategory::InvalidRequest
+        ));
+        assert!(matches!(
+            control(
+                5,
+                RailWindowAction::Move {
+                    left: 100,
+                    top: 10,
+                    right: 100,
+                    bottom: 50,
+                }
+            ),
+            Response::Err(error) if error.category == AgentErrorCategory::InvalidRequest
+        ));
+        assert!(matches!(
+            control(
+                5,
+                RailWindowAction::Move {
+                    left: 10,
+                    top: 50,
+                    right: 100,
+                    bottom: 20,
+                }
+            ),
+            Response::Err(error) if error.category == AgentErrorCategory::InvalidRequest
+        ));
+        assert!(matches!(input_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+        assert_eq!(control(5, RailWindowAction::Activate), Response::ok());
+        assert!(matches!(
+            input_rx.try_recv(),
+            Ok(RdpInputEvent::Rail(RailInputEvent::Activate(ActivatePdu {
+                window_id: 5,
+                enabled: true,
+            })))
+        ));
+
+        assert_eq!(
+            control(
+                5,
+                RailWindowAction::Move {
+                    left: -10,
+                    top: 20,
+                    right: 300,
+                    bottom: 400,
+                }
+            ),
+            Response::ok()
+        );
+        assert!(matches!(
+            input_rx.try_recv(),
+            Ok(RdpInputEvent::Rail(RailInputEvent::WindowMove(WindowMovePdu {
+                window_id: 5,
+                rectangle: RailRectangle {
+                    left: -10,
+                    top: 20,
+                    right: 300,
+                    bottom: 400,
+                },
+            })))
+        ));
+
+        assert_eq!(control(5, RailWindowAction::SystemCommand(0xF060)), Response::ok());
+        assert!(matches!(
+            input_rx.try_recv(),
+            Ok(RdpInputEvent::Rail(RailInputEvent::SystemCommand(pdu)))
+                if pdu.window_id == 5 && pdu.command == SystemCommand::Close
+        ));
+    }
+
     #[test]
     fn resize_without_session_reports_no_active_session() {
         let daemon = Daemon::with_overlay(PropertySet::new());
@@ -4628,6 +5035,122 @@ mod tests {
         assert!(RdpdrDriveConfig::new(PathBuf::from(r"C:\"), "too-long".to_owned()).is_err());
         assert!(RdpdrDriveConfig::new(PathBuf::from(r"C:\"), "data/".to_owned()).is_err());
         assert!(RdpdrDriveConfig::new(PathBuf::from(r"C:\"), "Data".to_owned()).is_ok());
+    }
+
+    // oracle: mutant accepting an invalid download destination at daemon startup.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn download_directory_is_validated_at_daemon_startup() {
+        for path in [
+            PathBuf::new(),
+            PathBuf::from("relative"),
+            PathBuf::from("/nonexistent-ircef-download-directory"),
+            PathBuf::from("Cargo.toml"),
+        ] {
+            assert!(
+                Daemon::with_options(
+                    PropertySet::new(),
+                    DaemonOptions::default().with_rdpdr_download_dir(Some(path)),
+                )
+                .is_err()
+            );
+        }
+        let directory = std::env::current_dir().expect("directory");
+        let daemon = Daemon::with_options(
+            PropertySet::new(),
+            DaemonOptions::default().with_rdpdr_download_dir(Some(directory)),
+        )
+        .expect("valid download directory");
+        use ironrdp_client::rdp::RdpdrBackendFactory as _;
+        let product = daemon
+            .download_backend_factory
+            .as_ref()
+            .expect("factory")
+            .build_rdpdr_backend()
+            .expect("backend");
+        assert_eq!(product.initial_drives().len(), 1);
+        assert_eq!(product.initial_drives()[0].name(), "DL");
+    }
+
+    // oracle: mutant rejecting an explicitly configured Windows download directory.
+    #[cfg(windows)]
+    #[test]
+    fn windows_download_directory_can_be_configured_at_daemon_startup() {
+        let directory = std::env::temp_dir();
+        Daemon::with_options(
+            PropertySet::new(),
+            DaemonOptions::default().with_rdpdr_download_dir(Some(directory)),
+        )
+        .expect("valid Windows download directory");
+    }
+
+    // oracle: mutant a guard that lets smartcard, printer, port or drive redirection through, or one compiled only on
+    // Windows, so macOS and Linux log and ignore those requests. Keeping `DL` the only redirected device is this
+    // daemon's isolation policy (README "Download directory"), which MS-RDPEFS leaves to the client.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn download_connections_reject_other_device_redirection() {
+        #[cfg(windows)]
+        let directory = std::env::temp_dir();
+        #[cfg(not(windows))]
+        let directory = std::env::current_dir().expect("directory");
+        let daemon = Daemon::with_options(
+            PropertySet::new(),
+            DaemonOptions::default().with_rdpdr_download_dir(Some(directory)),
+        )
+        .expect("valid download directory");
+        let mut properties = PropertySet::new();
+        properties.insert("full address", "127.0.0.1:3389");
+        properties.insert("username", "alice");
+        properties.set_clear_text_password("secret");
+        assert!(daemon.prepare_connect(properties.clone()).is_ok());
+
+        let mut printers = properties.clone();
+        printers.set_redirect_printers(true);
+        let mut ports = properties.clone();
+        ports.set_redirect_com_ports(true);
+        let mut smartcard = properties.clone();
+        smartcard.set_enable_smartcard(true);
+        let mut drives = properties;
+        drives.set_drives_to_redirect("*");
+        for (case, requested) in [
+            ("smartcard", smartcard),
+            ("printer", printers),
+            ("port", ports),
+            ("drive", drives),
+        ] {
+            assert!(
+                daemon.prepare_connect(requested).is_err(),
+                "{case} redirection must be refused"
+            );
+        }
+    }
+
+    // oracle: mutant combining a download directory with startup drives; checked before the directory is opened.
+    #[cfg(windows)]
+    #[test]
+    fn download_directory_rejects_startup_drives() {
+        let drive = RdpdrDriveConfig::new(system_volume_root(), "System".to_owned()).expect("valid drive");
+        let options = DaemonOptions::default()
+            .with_rdpdr_download_dir(Some(PathBuf::from(r"Z:\not-opened")))
+            .with_rdpdr_drives(vec![drive]);
+        let error = Daemon::with_options(PropertySet::new(), options)
+            .err()
+            .expect("drives refused");
+        assert_eq!(error.to_string(), DOWNLOAD_COMBINATION_ERROR);
+    }
+
+    // oracle: mutant combining a download directory with startup smartcard redirection; checked before the directory
+    // is opened.
+    #[test]
+    fn download_directory_rejects_startup_smartcard() {
+        let options = DaemonOptions::default()
+            .with_rdpdr_download_dir(Some(std::env::current_dir().expect("directory").join("not-opened")))
+            .with_smartcard(true);
+        let error = Daemon::with_options(PropertySet::new(), options)
+            .err()
+            .expect("smartcard refused");
+        assert_eq!(error.to_string(), DOWNLOAD_COMBINATION_ERROR);
     }
 
     #[cfg(windows)]

@@ -130,20 +130,34 @@ impl ServerActiveStage {
     /// Processes a frame received on the main transport.
     ///
     /// `now` is read from a monotonic clock when the frame is processed; auto-detect responses
-    /// are timed against it.
+    /// are timed against it, and so are the redraws [`TimerConfig::redraw_interval`] spaces.
     pub fn process(
         &mut self,
         action: Action,
         frame: &[u8],
         now: MonotonicInstant,
     ) -> ServerSessionResult<Vec<ServerActiveStageOutput>> {
-        match action {
+        let outputs = match action {
             Action::FastPath => {
                 let core_mouse = !self.x224_processor.advanced_input_owns_mouse();
-                fast_path::process(frame, core_mouse)
+                fast_path::process(frame, core_mouse)?
             }
-            Action::X224 => self.x224_processor.process(frame, now),
-        }
+            Action::X224 => self.x224_processor.process(frame, now)?,
+        };
+        Ok(outputs
+            .into_iter()
+            .filter_map(|output| match output {
+                ServerActiveStageOutput::Redraw(area) => self
+                    .schedule
+                    .admit_redraw(now, area)
+                    .map(ServerActiveStageOutput::Redraw),
+                ServerActiveStageOutput::DisplaySuppressed(true) => {
+                    self.schedule.drop_waiting_redraw();
+                    Some(output)
+                }
+                output => Some(output),
+            })
+            .collect())
     }
 
     /// Processes the DRDYNVC payload of a Tunnel Data PDU received on the UDP transport.
@@ -212,7 +226,8 @@ impl ServerActiveStage {
     ///
     /// Call it when the driver's loop for the connection starts.
     /// A second call restarts the heartbeat, whose write counter belongs to the loop.
-    /// It keeps the deadline of a cookie rotation that is already running with the same period.
+    /// It keeps the deadline of a cookie rotation that is already running with the same period, and a redraw that waits
+    /// with its deadline, unless `config` has no redraw interval, which drops it.
     pub fn start_timers(&mut self, now: MonotonicInstant, link: LinkState, config: TimerConfig) {
         let heartbeat_supported = self.client_supports_heartbeat();
         self.schedule.start(now, link, config, heartbeat_supported);
@@ -221,7 +236,8 @@ impl ServerActiveStage {
     /// The next instant at which [`handle_timeout`](Self::handle_timeout) should be called, or `None` when no timer
     /// is waiting.
     ///
-    /// It changes only after a call to `start_timers`, `handle_timeout` or `note_queue_idle`.
+    /// It changes only after a call to `start_timers`, `handle_timeout`, `note_queue_idle` or `process`, which may hold
+    /// back a redraw.
     pub fn poll_timeout(&self) -> Option<MonotonicInstant> {
         self.schedule.poll_timeout()
     }
@@ -230,6 +246,8 @@ impl ServerActiveStage {
     ///
     /// INVARIANT: Every timer it ran is due again after `now`, so the next `poll_timeout` is later than `now`.
     /// A heartbeat whose tick fell while a write was queued is skipped, and is due again one period later.
+    /// A redraw that comes due while a write is queued waits for the queue to drain, and at most one more redraw
+    /// interval.
     /// Fails when a Heartbeat PDU cannot be encoded.
     pub fn handle_timeout(
         &mut self,
@@ -246,13 +264,16 @@ impl ServerActiveStage {
         if due.cookie {
             outputs.push(ServerActiveStageOutput::RotateAutoReconnectCookie);
         }
+        outputs.extend(due.redraw.map(ServerActiveStageOutput::Redraw));
         Ok(outputs)
     }
 
     /// Tells the stage the driver's write queue has drained, which starts a full idle period for a heartbeat that
-    /// skipped its tick for a queued write.
+    /// skipped its tick for a queued write, and makes a redraw that waited for the queue due at once: `poll_timeout`
+    /// is then `now` itself, and the next `handle_timeout` delivers the redraw.
     ///
-    /// A driver that doesn't call it still gets the heartbeat, from the first tick that finds the queue idle.
+    /// A driver that doesn't call it still gets the heartbeat, from the first tick that finds the queue idle, and the
+    /// redraw, one redraw interval later.
     pub fn note_queue_idle(&mut self, now: MonotonicInstant, writes: u64) {
         self.schedule.note_queue_idle(now, writes);
     }
@@ -290,6 +311,34 @@ impl ServerActiveStage {
         now: MonotonicInstant,
     ) -> ServerSessionResult<Vec<ServerActiveStageOutput>> {
         self.x224_processor.encode_egfx_messages(egfx_channel_id, messages, now)
+    }
+
+    /// Like [`Self::encode_egfx_messages`].
+    /// The one Soft-Sync request that moves EGFX onto the UDP tunnel also moves `udp_channels`.
+    /// Only those that are open when the request is made move.
+    ///
+    /// The request is made once per connection, and a channel it does not list stays on TCP.
+    /// Route the data of the listed channels with [`Self::encode_dvc_messages`].
+    pub fn encode_egfx_messages_with_udp_channels(
+        &mut self,
+        egfx_channel_id: Option<u32>,
+        udp_channels: &[u32],
+        messages: Vec<SvcMessage>,
+        now: MonotonicInstant,
+    ) -> ServerSessionResult<Vec<ServerActiveStageOutput>> {
+        self.x224_processor
+            .encode_egfx_messages_with_udp_channels(egfx_channel_id, udp_channels, messages, now)
+    }
+
+    /// Encodes the DRDYNVC messages a dynamic channel produced on its own, ready to send.
+    ///
+    /// The data of a channel that moved onto the UDP tunnel comes back as [`ServerActiveStageOutput::TunnelData`].
+    /// Everything else comes back as [`ServerActiveStageOutput::ResponseFrame`] for the TCP connection.
+    pub fn encode_dvc_messages(
+        &mut self,
+        messages: Vec<SvcMessage>,
+    ) -> ServerSessionResult<Vec<ServerActiveStageOutput>> {
+        self.x224_processor.encode_dvc_messages(messages)
     }
 
     /// Encodes the auto-detect requests due at an RTT probe tick, in the order they are sent.
@@ -394,6 +443,8 @@ pub enum ServerActiveStageOutput {
     /// the region specified by the PDU".
     /// For a Suppress Output PDU, it's the desktop rectangle the PDU gives, and only when the PDU ends a suppression.
     /// [MS-RDPBCGR] 3.3.5.11.2 only has the server resume sending updates, so the redraw is the server's choice.
+    /// With [`TimerConfig::redraw_interval`] set, a request inside the interval comes later from `handle_timeout`,
+    /// joined with the others that waited.
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
     Redraw(InclusiveRectangle),

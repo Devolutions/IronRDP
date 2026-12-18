@@ -6,7 +6,7 @@
 
 use alloc::borrow::Cow;
 #[cfg(not(feature = "std"))]
-use alloc::borrow::ToOwned;
+use alloc::borrow::ToOwned as _;
 #[cfg(not(feature = "std"))]
 use alloc::string::String;
 #[cfg(not(feature = "std"))]

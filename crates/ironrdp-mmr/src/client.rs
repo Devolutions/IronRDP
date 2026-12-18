@@ -107,6 +107,23 @@ pub enum ClientRequest {
     WebRtc { object_id: u32, control: WebRtcControl },
 }
 
+impl ClientRequest {
+    /// The renderer the request is about, if any.
+    pub fn renderer(&self) -> Option<RendererId> {
+        match self {
+            Self::ReadUntil { renderer, .. }
+            | Self::TimeUpdate { renderer, .. }
+            | Self::BufferingState { renderer, .. }
+            | Self::Ended { renderer }
+            | Self::Error { renderer, .. }
+            | Self::NaturalSize { renderer, .. }
+            | Self::Seeked { renderer }
+            | Self::Statistics { renderer, .. } => Some(*renderer),
+            Self::WebRtc { .. } => None,
+        }
+    }
+}
+
 /// Requests a handler queues while it handles a channel callback.
 #[derive(Debug, Default)]
 pub struct Outbox {
@@ -157,6 +174,12 @@ pub trait MmrHandler: Send {
     /// Messages for it are ignored from now on, so whatever plays it can go.
     fn renderer_released(&mut self, _renderer: RendererId) {}
 
+    /// The server initializes the renderer (`RPC_R_INITIALIZE`), whose streams report before
+    /// [`Self::initialize_renderer`].
+    ///
+    /// Nothing the renderer played so far is reported any more.
+    fn initialization_started(&mut self, _renderer: RendererId) {}
+
     /// Every stream of the renderer reported its configuration; returns whether the local renderer is ready.
     ///
     /// The processor sends the result in `RPC_R_INITIALIZE_CALLBACK`.
@@ -168,7 +191,9 @@ pub trait MmrHandler: Send {
         out: &mut Outbox,
     ) -> bool;
 
-    /// Drop buffered frames (`RPC_R_FLUSHUNTIL`); the processor answers once this returns.
+    /// `RPC_R_FLUSHUNTIL`: drop the buffered frames when either count is given, or only pause otherwise.
+    ///
+    /// The processor answers once this returns, only when either count is given.
     fn flush(&mut self, _renderer: RendererId, _audio_count: Option<u32>, _video_count: Option<u32>) {}
 
     /// Start playing, from `time_usec` when given (`RPC_R_STARTPLAYINGFROM`).
@@ -222,6 +247,8 @@ struct Renderer {
     demuxers: Vec<Demuxer>,
     /// Waiting for the streams' `RPC_DS_INITIALIZE_CALLBACK`.
     initializing: bool,
+    /// The latest initialization succeeded, so playback requests go to the handler.
+    initialized: bool,
     /// When the renderer was created, in [`MmrClient::creations`].
     created: u64,
 }
@@ -505,6 +532,7 @@ impl MmrClient {
                     Renderer {
                         demuxers: Vec::new(),
                         initializing: false,
+                        initialized: false,
                         created,
                     },
                 );
@@ -546,6 +574,7 @@ impl MmrClient {
                     warn!(?renderer, "Ignoring RPC_R_INITIALIZE without arguments");
                     return;
                 };
+                self.handler.initialization_started(renderer);
                 state.demuxers.clear();
                 let streams = [
                     (StreamKind::Audio, init.audio_demuxer_handle),
@@ -574,7 +603,22 @@ impl MmrClient {
                     out.push(MmrMessage::cast_rpc(renderer.source_id, rpc));
                 }
                 state.initializing = true;
+                state.initialized = false;
                 self.check_init_completion(renderer, out, outbox);
+            }
+            RpcProc::R_FLUSHUNTIL
+            | RpcProc::R_STARTPLAYINGFROM
+            | RpcProc::R_SETPLAYBACKRATE
+            | RpcProc::R_SETVOLUME
+            | RpcProc::R_SETLOOP
+                if !state.initialized =>
+            {
+                // Windows App has no local renderer to pass them to, and answers nothing.
+                debug!(
+                    ?renderer,
+                    ?proc,
+                    "Ignoring a playback RPC for a renderer not initialized"
+                );
             }
             RpcProc::R_FLUSHUNTIL => {
                 let flush = match value {
@@ -582,7 +626,10 @@ impl MmrClient {
                     _ => Default::default(),
                 };
                 self.handler.flush(renderer, flush.audio_count, flush.video_count);
-                out.push(renderer_rpc(renderer, RpcProc::R_FLUSHUNTIL_CALLBACK, None));
+                // Windows App answers only a flush that carries a count.
+                if flush.audio_count.is_some() || flush.video_count.is_some() {
+                    out.push(renderer_rpc(renderer, RpcProc::R_FLUSHUNTIL_CALLBACK, None));
+                }
             }
             RpcProc::R_STARTPLAYINGFROM => {
                 let time = match value {
@@ -676,6 +723,7 @@ impl MmrClient {
             .find(|d| d.kind == StreamKind::Video)
             .and_then(|d| d.video_config.as_ref());
         let success = self.handler.initialize_renderer(renderer, audio, video, outbox);
+        state.initialized = success;
         out.push(renderer_rpc(
             renderer,
             RpcProc::R_INITIALIZE_CALLBACK,

@@ -1,6 +1,6 @@
 //! Refresh Rect and Suppress Output PDUs, which ask the server to send or withhold display updates.
 
-use ironrdp_core::encode_vec;
+use ironrdp_core::{MonotonicInstant, encode_vec};
 use ironrdp_pdu::Action;
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::rdp::headers::{
@@ -8,13 +8,22 @@ use ironrdp_pdu::rdp::headers::{
 };
 use ironrdp_pdu::rdp::refresh_rectangle::RefreshRectanglePdu;
 use ironrdp_pdu::rdp::suppress_output::SuppressOutputPdu;
-use ironrdp_server_session::{ServerActiveStage, ServerActiveStageOutput};
+use ironrdp_server_session::{LinkState, ServerActiveStage, ServerActiveStageOutput, TimerConfig};
 use rstest::rstest;
 
-use super::{IO_CHANNEL_ID, USER_CHANNEL_ID, builder, client_frame, now};
+use super::{IO_CHANNEL_ID, REDRAW_INTERVAL, USER_CHANNEL_ID, at, builder, client_frame, now};
 
 /// Hands the stage one client Share Data PDU on the I/O channel.
 fn send_share_data(stage: &mut ServerActiveStage, share_data_pdu: ShareDataPdu) -> Vec<ServerActiveStageOutput> {
+    send_share_data_at(stage, share_data_pdu, now())
+}
+
+/// Hands the stage one client Share Data PDU on the I/O channel at `at`.
+pub(super) fn send_share_data_at(
+    stage: &mut ServerActiveStage,
+    share_data_pdu: ShareDataPdu,
+    at: MonotonicInstant,
+) -> Vec<ServerActiveStageOutput> {
     let header = ShareControlHeader {
         share_id: 0,
         pdu_source: USER_CHANNEL_ID,
@@ -26,10 +35,10 @@ fn send_share_data(stage: &mut ServerActiveStage, share_data_pdu: ShareDataPdu) 
         }),
     };
     let frame = client_frame(IO_CHANNEL_ID, encode_vec(&header).expect("encode the Share Data PDU"));
-    stage.process(Action::X224, &frame, now()).expect("process the frame")
+    stage.process(Action::X224, &frame, at).expect("process the frame")
 }
 
-fn refresh_rect(areas_to_refresh: Vec<InclusiveRectangle>) -> ShareDataPdu {
+pub(super) fn refresh_rect(areas_to_refresh: Vec<InclusiveRectangle>) -> ShareDataPdu {
     ShareDataPdu::RefreshRectangle(RefreshRectanglePdu { areas_to_refresh })
 }
 
@@ -240,4 +249,197 @@ fn a_resume_after_a_refresh_rect_ended_the_suppression_asks_for_nothing() {
     let outputs = send_share_data(&mut stage, suppress_output(Some(area(0, 0, 1023, 767))));
 
     assert!(outputs.is_empty(), "{outputs:?}");
+}
+
+/// A stage that spaces redraws by [`REDRAW_INTERVAL`], started at time 0.
+fn paced_stage() -> ServerActiveStage {
+    let mut stage = builder(Default::default()).build();
+    stage.start_timers(
+        at(0),
+        LinkState::new(0, true),
+        TimerConfig::default().with_redraw_interval(REDRAW_INTERVAL),
+    );
+    stage
+}
+
+/// The areas of the redraws in `outputs`.
+fn redraws(outputs: &[ServerActiveStageOutput]) -> Vec<InclusiveRectangle> {
+    outputs
+        .iter()
+        .filter_map(|output| match output {
+            ServerActiveStageOutput::Redraw(area) => Some(area.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+// oracle: mutant holding back a redraw when no redraw interval is set
+#[test]
+fn without_a_redraw_interval_each_refresh_rect_is_redrawn_at_once() {
+    let mut stage = builder(Default::default()).build();
+
+    let first = send_share_data(&mut stage, refresh_rect(vec![area(0, 0, 9, 9)]));
+    let second = send_share_data(&mut stage, refresh_rect(vec![area(20, 20, 29, 29)]));
+
+    assert_eq!(redraws(&first), [area(0, 0, 9, 9)]);
+    assert_eq!(redraws(&second), [area(20, 20, 29, 29)]);
+    assert_eq!(stage.poll_timeout(), None);
+}
+
+// oracle: mutant redrawing each request inside the interval, dropping one of them, or redrawing before the interval
+// ends
+#[test]
+fn refresh_rects_inside_the_redraw_interval_are_joined_and_redrawn_at_its_end() {
+    let mut stage = paced_stage();
+
+    let outputs = send_share_data_at(&mut stage, refresh_rect(vec![area(0, 0, 9, 9)]), at(0));
+    assert_eq!(redraws(&outputs), [area(0, 0, 9, 9)]);
+    assert_eq!(stage.poll_timeout(), None);
+
+    let outputs = send_share_data_at(&mut stage, refresh_rect(vec![area(20, 20, 29, 29)]), at(100));
+    assert!(outputs.is_empty(), "{outputs:?}");
+    let outputs = send_share_data_at(&mut stage, refresh_rect(vec![area(40, 0, 49, 9)]), at(200));
+    assert!(outputs.is_empty(), "{outputs:?}");
+    assert_eq!(stage.poll_timeout(), Some(at(300)));
+
+    let outputs = stage.handle_timeout(at(300), LinkState::new(1, true)).expect("handle");
+    assert_eq!(redraws(&outputs), [area(20, 0, 49, 29)]);
+    assert_eq!(stage.poll_timeout(), None);
+}
+
+// oracle: mutant timing the interval from the first request, or from the request that was held back, or redrawing at
+// 700 ms without the area held back at 500 ms
+#[test]
+fn the_redraw_interval_runs_from_the_last_redraw() {
+    let mut stage = paced_stage();
+    send_share_data_at(&mut stage, refresh_rect(vec![area(0, 0, 9, 9)]), at(0));
+    send_share_data_at(&mut stage, refresh_rect(vec![area(20, 20, 29, 29)]), at(100));
+    stage.handle_timeout(at(300), LinkState::new(1, true)).expect("handle");
+
+    let outputs = send_share_data_at(&mut stage, refresh_rect(vec![area(0, 0, 9, 9)]), at(500));
+    assert!(outputs.is_empty(), "{outputs:?}");
+    let outputs = send_share_data_at(&mut stage, refresh_rect(vec![area(0, 0, 4, 4)]), at(700));
+    assert_eq!(redraws(&outputs), [area(0, 0, 9, 9)]);
+    assert_eq!(stage.poll_timeout(), None);
+}
+
+// oracle: mutant holding back a request that comes exactly at the end of the interval, or redrawing it without the
+// waiting area
+#[test]
+fn a_refresh_rect_at_the_end_of_the_interval_is_redrawn_at_once_with_the_waiting_area() {
+    let mut stage = paced_stage();
+    send_share_data_at(&mut stage, refresh_rect(vec![area(0, 0, 9, 9)]), at(0));
+    send_share_data_at(&mut stage, refresh_rect(vec![area(20, 20, 29, 29)]), at(100));
+
+    let outputs = send_share_data_at(&mut stage, refresh_rect(vec![area(40, 0, 49, 9)]), at(300));
+
+    assert_eq!(redraws(&outputs), [area(20, 0, 49, 29)]);
+    assert_eq!(stage.poll_timeout(), None);
+}
+
+// oracle: mutant starting the redraw pacing afresh when the timers are started again, which loses a waiting redraw
+#[test]
+fn starting_the_timers_again_keeps_a_waiting_redraw() {
+    let mut stage = paced_stage();
+    send_share_data_at(&mut stage, refresh_rect(vec![area(0, 0, 9, 9)]), at(0));
+    send_share_data_at(&mut stage, refresh_rect(vec![area(20, 20, 29, 29)]), at(100));
+
+    stage.start_timers(
+        at(200),
+        LinkState::new(1, true),
+        TimerConfig::default().with_redraw_interval(REDRAW_INTERVAL),
+    );
+
+    assert_eq!(stage.poll_timeout(), Some(at(300)));
+    let outputs = stage.handle_timeout(at(300), LinkState::new(1, true)).expect("handle");
+    assert_eq!(redraws(&outputs), [area(20, 20, 29, 29)]);
+}
+
+// oracle: mutant redrawing into a queued write, or never redrawing after the queue drains
+#[test]
+fn a_waiting_redraw_waits_for_the_queue_to_drain() {
+    let mut stage = paced_stage();
+    send_share_data_at(&mut stage, refresh_rect(vec![area(0, 0, 9, 9)]), at(0));
+    send_share_data_at(&mut stage, refresh_rect(vec![area(20, 20, 29, 29)]), at(100));
+
+    let outputs = stage.handle_timeout(at(300), LinkState::new(1, false)).expect("handle");
+    assert!(redraws(&outputs).is_empty(), "{outputs:?}");
+    assert_eq!(stage.poll_timeout(), Some(at(600)));
+
+    stage.note_queue_idle(at(350), 2);
+    assert_eq!(stage.poll_timeout(), Some(at(350)));
+    let outputs = stage.handle_timeout(at(350), LinkState::new(2, true)).expect("handle");
+    assert_eq!(redraws(&outputs), [area(20, 20, 29, 29)]);
+    assert_eq!(stage.poll_timeout(), None);
+}
+
+// oracle: spec MS-RDPBCGR §3.3.5.11.1 (the server MUST send updated graphics data for the region specified by the PDU)
+// oracle: mutant putting the redraw off again while the queue stays busy, which a queue that is never idle at a
+// deadline turns into no redraw at all
+#[test]
+fn a_waiting_redraw_waits_at_most_one_more_interval_for_a_busy_queue() {
+    let mut stage = paced_stage();
+    send_share_data_at(&mut stage, refresh_rect(vec![area(0, 0, 9, 9)]), at(0));
+    send_share_data_at(&mut stage, refresh_rect(vec![area(20, 20, 29, 29)]), at(100));
+    stage.handle_timeout(at(300), LinkState::new(1, false)).expect("handle");
+
+    let outputs = stage.handle_timeout(at(600), LinkState::new(2, false)).expect("handle");
+
+    assert_eq!(redraws(&outputs), [area(20, 20, 29, 29)]);
+    assert_eq!(stage.poll_timeout(), None);
+}
+
+// oracle: mutant putting the redraw off again when a write is queued between `note_queue_idle` and the next
+// `handle_timeout`, which a driver that races its writes against the timer can repeat without end
+#[test]
+fn a_redraw_the_drained_queue_made_due_comes_even_if_a_write_was_queued_since() {
+    let mut stage = paced_stage();
+    send_share_data_at(&mut stage, refresh_rect(vec![area(0, 0, 9, 9)]), at(0));
+    send_share_data_at(&mut stage, refresh_rect(vec![area(20, 20, 29, 29)]), at(100));
+    stage.handle_timeout(at(300), LinkState::new(1, false)).expect("handle");
+    stage.note_queue_idle(at(350), 2);
+
+    let outputs = stage.handle_timeout(at(350), LinkState::new(3, false)).expect("handle");
+
+    assert_eq!(redraws(&outputs), [area(20, 20, 29, 29)]);
+}
+
+// oracle: mutant redrawing for a client that stopped display updates, or joining the dropped area to the redraw of
+// the resume
+#[test]
+fn suppress_output_drops_a_waiting_redraw() {
+    let mut stage = paced_stage();
+    send_share_data_at(&mut stage, refresh_rect(vec![area(0, 0, 9, 9)]), at(0));
+    send_share_data_at(&mut stage, refresh_rect(vec![area(20, 20, 29, 29)]), at(100));
+
+    let outputs = send_share_data_at(&mut stage, suppress_output(None), at(150));
+    assert!(
+        matches!(outputs.as_slice(), [ServerActiveStageOutput::DisplaySuppressed(true)]),
+        "{outputs:?}"
+    );
+    assert_eq!(stage.poll_timeout(), None);
+    let outputs = stage.handle_timeout(at(300), LinkState::new(1, true)).expect("handle");
+    assert!(redraws(&outputs).is_empty(), "{outputs:?}");
+
+    // The dropped area does not come back with the resume, which redraws what it names and only that.
+    let outputs = send_share_data_at(&mut stage, suppress_output(Some(area(0, 0, 1023, 767))), at(400));
+    assert_eq!(redraws(&outputs), [area(0, 0, 1023, 767)]);
+}
+
+// oracle: mutant redrawing a resume inside the interval at once, or dropping it
+#[test]
+fn a_resume_inside_the_redraw_interval_waits_for_its_end() {
+    let mut stage = paced_stage();
+    send_share_data_at(&mut stage, refresh_rect(vec![area(0, 0, 9, 9)]), at(0));
+    send_share_data_at(&mut stage, suppress_output(None), at(50));
+
+    let outputs = send_share_data_at(&mut stage, suppress_output(Some(area(0, 0, 1023, 767))), at(200));
+    assert!(
+        matches!(outputs.as_slice(), [ServerActiveStageOutput::DisplaySuppressed(false)]),
+        "{outputs:?}"
+    );
+    assert_eq!(stage.poll_timeout(), Some(at(300)));
+
+    let outputs = stage.handle_timeout(at(300), LinkState::new(1, true)).expect("handle");
+    assert_eq!(redraws(&outputs), [area(0, 0, 1023, 767)]);
 }

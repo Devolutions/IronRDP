@@ -12,7 +12,7 @@ use tracing::{debug, warn};
 
 use crate::CHANNEL_NAME;
 use crate::pdu::{
-    DeviceInfo, E_FAIL, E_NOTIMPL, RdpewaRequest, RdpewaResponse, RpcCommand, S_OK, WebAuthnPara,
+    CredentialMetadata, DeviceInfo, E_FAIL, E_NOTIMPL, RdpewaRequest, RdpewaResponse, RpcCommand, S_OK, WebAuthnPara,
     WebAuthnResponsePayload, WebAuthnSubcommand,
 };
 
@@ -99,6 +99,21 @@ pub trait RdpewaClientHandler: Send {
         request: WebAuthnOperationRequest,
         reply: RdpewaResponseSender,
     ) -> RdpewaResult<WebAuthnDispatch>;
+
+    /// Lists platform credentials for `rp_id`, like `WebAuthNGetPlatformCredentialList`, for the request of
+    /// [MS-RDPEWA 4.5.1]; the list is sent as the [MS-RDPEWA 2.2.2.2] response map.
+    ///
+    /// Called on the channel's processing thread, like [`Self::is_uvpaa`]: the call queries stored credentials and
+    /// never waits for the user, unlike [`Self::begin_webauthn`].
+    ///
+    /// The default answers `E_NOTIMPL`, the HRESULT this crate chose for a client without the command.
+    ///
+    /// [MS-RDPEWA 4.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpewa/bd5f5cb0-5b89-4d14-bdb7-f04f050db0b9
+    /// [MS-RDPEWA 2.2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpewa/13771d3f-2ee3-4292-bbfe-853021efb6c0
+    fn get_credentials(&mut self, rp_id: &str) -> RdpewaResult<Vec<CredentialMetadata>> {
+        let _ = rp_id;
+        Err(RdpewaHandlerError::not_impl("GET_CREDENTIALS is not implemented"))
+    }
 }
 
 /// How the handler handles a WEB_AUTHN request.
@@ -272,9 +287,23 @@ impl RdpewaClient {
                 }
             }
             RpcCommand::WebAuthn => self.handle_webauthn(request, raw_payload),
-            RpcCommand::GetCredentials | RpcCommand::GetAuthenticatorList => {
-                Ok(Some(RdpewaResponse::from_hresult(E_NOTIMPL)))
+            RpcCommand::GetCredentials => {
+                let Some(rp_id) = request.rp_id.as_deref() else {
+                    warn!("GET_CREDENTIALS request without rpId");
+                    return Ok(Some(RdpewaResponse::from_hresult(crate::pdu::E_INVALIDARG)));
+                };
+                match self.handler.get_credentials(rp_id).and_then(|credentials| {
+                    CredentialMetadata::encode_list(&credentials)
+                        .map_err(|_| RdpewaHandlerError::fail("failed to encode the credential list"))
+                }) {
+                    Ok(payload) => Ok(Some(RdpewaResponse::with_payload(S_OK, payload))),
+                    Err(e) => {
+                        debug!(error = %e, "GET_CREDENTIALS request failed");
+                        Ok(Some(RdpewaResponse::from_hresult(e.hresult)))
+                    }
+                }
             }
+            RpcCommand::GetAuthenticatorList => Ok(Some(RdpewaResponse::from_hresult(E_NOTIMPL))),
         }
     }
 

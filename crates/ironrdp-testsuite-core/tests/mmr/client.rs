@@ -428,10 +428,13 @@ fn a_read_that_ends_early_restarts_the_count_from_the_frames_sent() {
 /// The decoder accepts a message of at most `MAX_MESSAGE_SIZE` bytes, so a channel write holds at most that message
 /// and its longest prefix.
 // oracle: mutant MmrClient without a max_message_size bound, so DRDYNVC reassembles a write of any declared size
+// oracle: mutant keeping the channel open after refusing a write, or not telling the handler it closed
 #[test]
 fn drdynvc_refuses_a_data_first_declaring_more_than_a_message_and_its_prefix() {
-    use ironrdp_core::encode_vec;
-    use ironrdp_dvc::pdu::{CreateRequestPdu, DataFirstPdu, DrdynvcDataPdu, DrdynvcServerPdu};
+    use ironrdp_core::{decode, encode_vec};
+    use ironrdp_dvc::pdu::{
+        ClosePdu, CreateRequestPdu, DataFirstPdu, DrdynvcClientPdu, DrdynvcDataPdu, DrdynvcServerPdu,
+    };
     use ironrdp_mmr::frame::{MAX_MESSAGE_SIZE, MAX_PREFIX_LEN};
     use ironrdp_svc::SvcProcessor as _;
 
@@ -454,7 +457,17 @@ fn drdynvc_refuses_a_data_first_declaring_more_than_a_message_and_its_prefix() {
     };
     let bound = MAX_PREFIX_LEN + MAX_MESSAGE_SIZE;
 
-    assert!(drdynvc.process(&data_first(bound + 1)).is_err());
+    // The client closes only this channel, and the server can open it again.
+    let responses = drdynvc
+        .process(&data_first(bound + 1))
+        .expect("an oversized write closes its channel");
+    assert_eq!(responses.len(), 1);
+    assert_eq!(
+        decode::<DrdynvcClientPdu>(&responses[0].encode_unframed_pdu().unwrap()).unwrap(),
+        DrdynvcClientPdu::Close(ClosePdu::new(CHANNEL_ID))
+    );
+    assert_eq!(take(&events), [Event::Closed]);
+    drdynvc.process(&create).expect("the server opens the channel again");
 
     // A write of exactly the bound is still reassembled.
     assert!(drdynvc.process(&data_first(bound)).unwrap().is_empty());
@@ -540,8 +553,10 @@ fn flush_is_answered_and_playback_calls_reach_the_handler() {
     let replies = process(
         &mut client,
         &[
-            0x08, 0x07, 0x10, 0x01, 0x1A, 0x05, // source 7, CAST_RPC, rpc of 5 bytes
+            0x08, 0x07, 0x10, 0x01, 0x1A, 0x0A, // source 7, CAST_RPC, rpc of 10 bytes
             0x08, 0x05, 0x10, 0xE9, 0x07, //   handle 5, RPC_R_FLUSHUNTIL (1001)
+            0xAA, 0x06, 0x02, //   renderer_flushuntil_rpc (101), 2 bytes
+            0x10, 0x00, //     video_count: 0
         ],
     );
     assert_eq!(
@@ -1014,13 +1029,16 @@ fn acquire_renderer(source: u8, handle: u8) -> [u8; 12] {
     ]
 }
 
-/// Whether the processor still knows renderer `handle` of `source`: it answers an `RPC_R_FLUSHUNTIL` only then.
+/// Whether the processor still knows renderer `handle` of `source`: it asks for the stream of an `RPC_R_INITIALIZE`
+/// only then.
 fn knows_renderer(client: &mut MmrClient, source: u8, handle: u8) -> bool {
-    let flush = [
-        0x08, source, 0x10, 0x01, 0x1A, 0x05, // source, CAST_RPC, rpc of 5 bytes
-        0x08, handle, 0x10, 0xE9, 0x07, //   handle, RPC_R_FLUSHUNTIL (1001)
+    let initialize = [
+        0x08, source, 0x10, 0x01, 0x1A, 0x0A, // source, CAST_RPC, rpc of 10 bytes
+        0x08, handle, 0x10, 0xE8, 0x07, //   handle, RPC_R_INITIALIZE (1000)
+        0xA2, 0x06, 0x02, //   renderer_initialize_rpc (100), 2 bytes
+        0x18, 0x09, //     video_demuxer_handle: 9
     ];
-    !process(client, &flush).is_empty()
+    !process(client, &initialize).is_empty()
 }
 
 fn released(events: &Arc<Mutex<Vec<Event>>>) -> Vec<RendererId> {

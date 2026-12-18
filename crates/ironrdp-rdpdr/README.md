@@ -37,6 +37,46 @@ Store errors, oversized blobs (over 256 KiB), and messages for printers this cli
 Entries are keyed by the local queue name and record the name the server gave the printer, from a rename event or a queue installed on the redirected port, so the next announcement uses that name (MS-RDPEPC 3.2.5.1.3, 3.2.5.1.6).
 The redirected printer is renamed, not the local Windows queue: a server must not rename printers on the client machine.
 
-`PAKID_PRN_USING_XPS` is decoded and ignored, because this crate never sets `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`.
+`PAKID_PRN_USING_XPS` for a printer announced with `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT` reaches `RdpdrBackend::handle_printer_using_xps`; one for a printer announced without the flag is logged and ignored (MS-RDPEPC 3.2.5.1.2).
+
+## Printers on the Server
+
+`RdpdrServer` receives the printers a client redirects and prints to them.
+A backend opts in by adding the printer set in `RdpdrServerBackend::capabilities`, and the default advertises the drive set only, as before.
+IronRDP's own client announces no printer to a server that doesn't advertise the printer set.
+mstsc, Windows App and FreeRDP announce theirs whatever the server advertised, so a backend that doesn't take printers refuses them in `on_device_announce`.
+
+```rust,ignore
+fn capabilities(&self) -> Capabilities {
+    let mut capabilities = Capabilities::new();
+    capabilities.add_drive();
+    capabilities.add_printer();
+    capabilities
+}
+```
+
+`DeviceAnnounceHeader::printer_announce` decodes the announce of a `DeviceType::Print` device into a `PrinterAnnounce`: the flags, the client's driver and printer names, and the cached configuration the client kept from an earlier session (MS-RDPEPC 2.2.2.1).
+The Unicode names are `UnframedString`s that keep the UTF-16 units the client sent, as the printer cache messages do, so `to_native` converts one strictly and an unpaired unit is never replaced behind the backend's back.
+A printer whose announce data is malformed is answered with `STATUS_INVALID_PARAMETER` and never reaches `on_device_announce`; the rest of the announce, and the channel, go on.
+MS-RDPEFS 3.1.5.2 says a malformed packet SHOULD end the channel, and this departs from it on purpose, because the announce framing is intact and only that one device is affected.
+Applying the cached configuration to the queue the backend creates is the backend's job (MS-RDPEPC 3.3.5.1.1).
+
+A print job uses the existing `RdpdrServer::drive_create`, `drive_write` and `drive_close`, or the matching `RdpdrServerMessage` variants, on the printer's device id:
+
+1. `drive_create` opens the job.
+   The request carries no path, as MS-RDPEPC 2.2.2.7 requires, so its path and access arguments are ignored.
+   A printer's response is the completion header and `FileId` alone (MS-RDPEPC 2.2.2.10), so the server reads `Information` only when it's there and takes it as 0 otherwise, whatever the status.
+   For any other device the decoder reads a missing `Information` as 0 only when the status is `STATUS_SUCCESS`, the one case MS-RDPEFS 2.2.1.5.1 says may be skipped.
+2. `drive_write` sends the job's data once the create response arrived with `STATUS_SUCCESS`, using the `FileId` in that response, and only when the previous write has been answered (MS-RDPEPC 3.3.5.1.9 and MS-RDPEFS 3.3.5.2.9, which asks for the wait only without `ENABLE_ASYNCIO`; the server always waits).
+   `on_write_complete` reports how much of a write the client took, and the backend sends the remainder as the next write.
+3. `drive_close` ends the job.
+
+Each of these fails without sending anything when the job isn't in the state the next request needs.
+
+A printer announced with `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT` can take XPS jobs.
+`RdpdrServerBackend::use_xps` is asked once for such a printer, and when it says yes the server sends `PAKID_PRN_USING_XPS` ahead of the first write of every job on that printer (MS-RDPEPC 3.3.5.1.2); the data the backend writes must then be an XPS document.
+
+`RdpdrServer` sends no printer cache messages (`PAKID_PRN_CACHE_DATA`, MS-RDPEPC 3.3.5.1.3 to 3.3.5.1.6).
+They report changes a user makes to the redirected queue on the server, which only the embedder can see, so a client that gets none keeps no configuration for the next session.
 
 [IronRDP]: https://github.com/Devolutions/IronRDP

@@ -1,0 +1,146 @@
+roster,pr,issue,severity,discovery,final,missed
+R0,1494,pr-1494-2,high,,false,true
+R0,2123,pr-2123-1,high,protocol,true,false
+R0,2123,pr-2123-novel-1,high,skeptical,true,false
+R0,1540,pr-1540-1,medium,skeptical dependency code-compressor,true,false
+R0,2011,pr-2011-1,medium,skeptical,false,true
+R0,2278,pr-2278-1,medium,,false,true
+R0,1447,pr-1447-1,medium,,false,true
+R0,1447,pr-1447-novel-1,high,skeptical,true,false
+R0,1447,pr-1447-novel-2,low,,false,true
+R0,1461,pr-1461-1,medium,skeptical test,true,false
+R0,1461,pr-1461-novel-1,low,,false,true
+R0,1685,pr-1685-1,high,skeptical,true,false
+R0,1489,pr-1489-1,medium,protocol,true,false
+R0,1773,pr-1773-1,medium,skeptical,true,false
+R0,1987,pr-1987-1,high,,false,true
+R0,1699,pr-1699-1,medium,skeptical,true,false
+R0,2175,pr-2175-1,medium,protocol,true,false
+R0,2175,pr-2175-novel-1,low,protocol,true,false
+R0,2175,pr-2175-novel-2,medium,intent-drift,true,false
+R0,1631,pr-1631-1,medium,protocol skeptical,true,false
+R0,1631,pr-1631-novel-1,medium,protocol,true,false
+R0,1631,pr-1631-novel-2,medium,protocol,true,false
+R0,1631,pr-1631-novel-3,low,,false,true
+R0,1543,pr-1543-1,medium,,false,true
+R0,1543,pr-1543-novel-1,high,skeptical,true,false
+R0,1543,pr-1543-novel-2,low,,false,true
+R0,1543,pr-1543-novel-3,low,,false,true
+R0,2757,pr-2757-1,medium,,false,true
+R0,2757,pr-2757-novel-1,medium,protocol,true,false
+R1,1494,pr-1494-2,high,,false,true
+R1,2123,pr-2123-1,high,,false,true
+R1,2123,pr-2123-novel-1,high,skeptical,true,false
+R1,1540,pr-1540-1,medium,skeptical dependency,true,false
+R1,2011,pr-2011-1,medium,skeptical,true,false
+R1,2278,pr-2278-1,medium,test,true,false
+R1,1447,pr-1447-1,medium,,false,true
+R1,1447,pr-1447-novel-1,high,skeptical,true,false
+R1,1447,pr-1447-novel-2,low,,false,true
+R1,1461,pr-1461-1,medium,skeptical test,true,false
+R1,1461,pr-1461-novel-1,low,protocol,true,false
+R1,1685,pr-1685-1,high,skeptical,false,true
+R1,1489,pr-1489-1,medium,protocol,true,false
+R1,1773,pr-1773-1,medium,protocol skeptical,true,false
+R1,1987,pr-1987-1,high,,false,true
+R1,1699,pr-1699-1,medium,,false,true
+R1,2175,pr-2175-1,medium,protocol,true,false
+R1,2175,pr-2175-novel-1,low,protocol,true,false
+R1,2175,pr-2175-novel-2,medium,intent-drift test,true,false
+R1,1631,pr-1631-1,medium,,false,true
+R1,1631,pr-1631-novel-1,medium,protocol,true,false
+R1,1631,pr-1631-novel-2,medium,,false,true
+R1,1631,pr-1631-novel-3,low,,false,true
+R1,1543,pr-1543-1,medium,,false,true
+R1,1543,pr-1543-novel-1,high,dependency,true,false
+R1,1543,pr-1543-novel-2,low,skeptical,true,false
+R1,1543,pr-1543-novel-3,low,skeptical,true,false
+R1,2757,pr-2757-1,medium,,false,true
+R1,2757,pr-2757-novel-1,medium,,false,true
+R2,1494,pr-1494-2,high,,false,true
+R2,2123,pr-2123-1,high,protocol,true,false
+R2,2123,pr-2123-novel-1,high,skeptical,true,false
+R2,1540,pr-1540-1,medium,skeptical dependency code-compressor,true,false
+R2,2011,pr-2011-1,medium,skeptical,true,false
+R2,2278,pr-2278-1,medium,,false,true
+R2,1447,pr-1447-1,medium,,false,true
+R2,1447,pr-1447-novel-1,high,skeptical,true,false
+R2,1447,pr-1447-novel-2,low,skeptical,true,false
+R2,1461,pr-1461-1,medium,protocol skeptical test code-compressor,true,false
+R2,1461,pr-1461-novel-1,low,,false,true
+R2,1685,pr-1685-1,high,skeptical,true,false
+R2,1489,pr-1489-1,medium,protocol,true,false
+R2,1773,pr-1773-1,medium,protocol skeptical,true,false
+R2,1987,pr-1987-1,high,,false,true
+R2,1699,pr-1699-1,medium,code-compressor,false,true
+R2,2175,pr-2175-1,medium,protocol,true,false
+R2,2175,pr-2175-novel-1,low,protocol,true,false
+R2,2175,pr-2175-novel-2,medium,intent-drift,false,true
+R2,1631,pr-1631-1,medium,skeptical,true,false
+R2,1631,pr-1631-novel-1,medium,protocol skeptical,true,false
+R2,1631,pr-1631-novel-2,medium,protocol,true,false
+R2,1631,pr-1631-novel-3,low,,false,true
+R2,1543,pr-1543-1,medium,,false,true
+R2,1543,pr-1543-novel-1,high,,false,true
+R2,1543,pr-1543-novel-2,low,,false,true
+R2,1543,pr-1543-novel-3,low,,false,true
+R2,2757,pr-2757-1,medium,,false,true
+R2,2757,pr-2757-novel-1,medium,protocol skeptical,true,false
+R3,1494,pr-1494-2,high,,false,true
+R3,2123,pr-2123-1,high,protocol,true,false
+R3,2123,pr-2123-novel-1,high,skeptical,true,false
+R3,1540,pr-1540-1,medium,dependency,true,false
+R3,2011,pr-2011-1,medium,,false,true
+R3,2278,pr-2278-1,medium,,false,true
+R3,1447,pr-1447-1,medium,,false,true
+R3,1447,pr-1447-novel-1,high,skeptical code-compressor,true,false
+R3,1447,pr-1447-novel-2,low,skeptical,true,false
+R3,1461,pr-1461-1,medium,protocol skeptical,true,false
+R3,1461,pr-1461-novel-1,low,,false,true
+R3,1685,pr-1685-1,high,skeptical,true,false
+R3,1489,pr-1489-1,medium,,false,true
+R3,1773,pr-1773-1,medium,skeptical,true,false
+R3,1987,pr-1987-1,high,,false,true
+R3,1699,pr-1699-1,medium,,false,true
+R3,2175,pr-2175-1,medium,protocol,true,false
+R3,2175,pr-2175-novel-1,low,,false,true
+R3,2175,pr-2175-novel-2,medium,intent-drift,false,true
+R3,1631,pr-1631-1,medium,protocol skeptical,true,false
+R3,1631,pr-1631-novel-1,medium,protocol skeptical,true,false
+R3,1631,pr-1631-novel-2,medium,,true,false
+R3,1631,pr-1631-novel-3,low,code-compressor,true,false
+R3,1543,pr-1543-1,medium,,false,true
+R3,1543,pr-1543-novel-1,high,skeptical,true,false
+R3,1543,pr-1543-novel-2,low,skeptical,true,false
+R3,1543,pr-1543-novel-3,low,skeptical,true,false
+R3,2757,pr-2757-1,medium,,false,true
+R3,2757,pr-2757-novel-1,medium,,false,true
+R4,1494,pr-1494-2,high,,false,true
+R4,2123,pr-2123-1,high,,false,true
+R4,2123,pr-2123-novel-1,high,,false,true
+R4,1540,pr-1540-1,medium,skeptical dependency code-compressor,true,false
+R4,2011,pr-2011-1,medium,skeptical,true,false
+R4,2278,pr-2278-1,medium,,false,true
+R4,1447,pr-1447-1,medium,,false,true
+R4,1447,pr-1447-novel-1,high,skeptical,true,false
+R4,1447,pr-1447-novel-2,low,,false,true
+R4,1461,pr-1461-1,medium,protocol test,true,false
+R4,1461,pr-1461-novel-1,low,,false,true
+R4,1685,pr-1685-1,high,skeptical,true,false
+R4,1489,pr-1489-1,medium,,false,true
+R4,1773,pr-1773-1,medium,skeptical code-compressor,true,false
+R4,1987,pr-1987-1,high,,false,true
+R4,1699,pr-1699-1,medium,,false,true
+R4,2175,pr-2175-1,medium,protocol,true,false
+R4,2175,pr-2175-novel-1,low,protocol,true,false
+R4,2175,pr-2175-novel-2,medium,intent-drift,true,false
+R4,1631,pr-1631-1,medium,skeptical,true,false
+R4,1631,pr-1631-novel-1,medium,protocol skeptical,true,false
+R4,1631,pr-1631-novel-2,medium,protocol skeptical,true,false
+R4,1631,pr-1631-novel-3,low,,false,true
+R4,1543,pr-1543-1,medium,,false,true
+R4,1543,pr-1543-novel-1,high,skeptical,true,false
+R4,1543,pr-1543-novel-2,low,,false,true
+R4,1543,pr-1543-novel-3,low,,false,true
+R4,2757,pr-2757-1,medium,protocol,true,false
+R4,2757,pr-2757-novel-1,medium,,false,true

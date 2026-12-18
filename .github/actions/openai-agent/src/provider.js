@@ -5,6 +5,9 @@ const {
 } = require("./limits");
 
 const SAFE_DIAGNOSTIC_VALUE = /^[A-Za-z0-9._:-]{1,128}$/;
+const SAFE_MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const SAFE_PROVIDER_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._()/+-]{0,127}$/;
+const TOTAL_USAGE_FIELDS = ["inputTokens", "outputTokens", "totalTokens"];
 // Rejection reasons are assembled from the trusted output schema and from validator text that the
 // validator loader has already restricted, so this only bounds what a future caller could add.
 const UNSAFE_REASON_CHARACTER = /[^A-Za-z0-9 #.,:;()/_-]+/g;
@@ -86,6 +89,9 @@ class RuntimeMetrics {
       messageCount: Array.isArray(request?.messages) ? request.messages.length : 0,
       requestBytes: Buffer.byteLength(JSON.stringify(request ?? {}), "utf8"),
       toolResultBytes: this.toolResultBytes,
+      requestedModel: safeTelemetryIdentity(request?.model, SAFE_MODEL_ID),
+      reasoningEffort: request?.reasoning_effort,
+      priceCap: request?.provider?.max_price,
       attempts: [],
     };
     this.requests.push(details);
@@ -108,6 +114,9 @@ class RuntimeMetrics {
         response.status >= 100 && response.status <= 599) {
       attempt.status = response.status;
     }
+    attempt.generationId = safeTelemetryIdentity(
+      response?.headers?.get?.("x-generation-id"), SAFE_DIAGNOSTIC_VALUE,
+    );
     const requestId = response?.headers?.get?.("x-request-id") ||
       response?.headers?.get?.("request-id");
     if (typeof requestId === "string" && SAFE_DIAGNOSTIC_VALUE.test(requestId)) {
@@ -125,6 +134,16 @@ class RuntimeMetrics {
     this.finishAttempt(this.activeRequest?.attempts.at(-1));
   }
 
+  observeStreamMetadata(chunk, attempt = this.activeRequest?.attempts.at(-1)) {
+    if (!attempt) return;
+    attempt.generationId ??= safeTelemetryIdentity(chunk.id, SAFE_DIAGNOSTIC_VALUE);
+    attempt.resolvedModel ??= safeTelemetryIdentity(chunk.model, SAFE_MODEL_ID);
+    attempt.provider ??= safeTelemetryIdentity(chunk.provider, SAFE_PROVIDER_NAME);
+    const usage = normalizeUsage(chunk.usage);
+    // Usage fields are cumulative snapshots. Keep the latest known value of each field.
+    if (usage !== undefined) attempt.usage = { ...attempt.usage, ...usage };
+  }
+
   recordCompletion(request, response) {
     const attempt = request.attempts.at(-1);
     if (!attempt) return;
@@ -133,8 +152,8 @@ class RuntimeMetrics {
     if (typeof finishReason === "string" && SAFE_DIAGNOSTIC_VALUE.test(finishReason)) {
       attempt.finishReason = finishReason;
     }
-    const usage = normalizeUsage(response?.usage);
-    if (usage) attempt.usage = usage;
+    this.observeStreamMetadata(response, attempt);
+    attempt.usageComplete = TOTAL_USAGE_FIELDS.every((field) => attempt.usage?.[field] !== undefined);
   }
 
   recordToolResult(result) {
@@ -199,6 +218,13 @@ class RuntimeMetrics {
       requestBytes: request.requestBytes,
       toolResultBytes: request.toolResultBytes,
       durationMs: attempt.durationMs ?? Math.max(0, this.now() - attempt.startedAt),
+      ...(request.requestedModel === undefined ? {} : { requestedModel: request.requestedModel }),
+      ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }),
+      ...(request.priceCap === undefined ? {} : { priceCap: request.priceCap }),
+      ...(attempt.resolvedModel === undefined ? {} : { resolvedModel: attempt.resolvedModel }),
+      ...(attempt.provider === undefined ? {} : { provider: attempt.provider }),
+      ...(attempt.generationId === undefined ? {} : { generationId: attempt.generationId }),
+      usageComplete: attempt.usageComplete === true,
       ...(attempt.status === undefined ? {} : { status: attempt.status }),
       ...(attempt.requestId === undefined ? {} : { requestId: attempt.requestId }),
       ...(attempt.finishReason === undefined ? {} : { finishReason: attempt.finishReason }),
@@ -435,17 +461,27 @@ async function delay(milliseconds, signal) {
   }
 }
 
+function safeTelemetryIdentity(value, format) {
+  return typeof value === "string" && format.test(value) ? value : undefined;
+}
+
 function normalizeUsage(usage) {
-  if (usage === null || typeof usage !== "object" || Array.isArray(usage)) return null;
-  const inputTokens = safeTokenCount(usage.prompt_tokens ?? usage.input_tokens);
-  const outputTokens = safeTokenCount(usage.completion_tokens ?? usage.output_tokens);
-  const totalTokens = safeTokenCount(usage.total_tokens);
-  if (inputTokens === undefined && outputTokens === undefined && totalTokens === undefined) return null;
-  return {
-    ...(inputTokens === undefined ? {} : { inputTokens }),
-    ...(outputTokens === undefined ? {} : { outputTokens }),
-    ...(totalTokens === undefined ? {} : { totalTokens }),
+  if (usage === null || typeof usage !== "object" || Array.isArray(usage)) return undefined;
+  const inputDetails = usage.prompt_tokens_details ?? usage.input_tokens_details;
+  const outputDetails = usage.completion_tokens_details ?? usage.output_tokens_details;
+  const fields = {
+    inputTokens: safeTokenCount(usage.prompt_tokens ?? usage.input_tokens),
+    outputTokens: safeTokenCount(usage.completion_tokens ?? usage.output_tokens),
+    totalTokens: safeTokenCount(usage.total_tokens),
+    cachedInputTokens: safeTokenCount(inputDetails?.cached_tokens),
+    cacheWriteInputTokens: safeTokenCount(inputDetails?.cache_write_tokens),
+    reasoningTokens: safeTokenCount(outputDetails?.reasoning_tokens),
+    cost: Number.isFinite(usage.cost) && usage.cost >= 0 && usage.cost <= Number.MAX_SAFE_INTEGER
+      ? usage.cost
+      : undefined,
   };
+  const entries = Object.entries(fields).filter(([, value]) => value !== undefined);
+  return entries.length === 0 ? undefined : Object.fromEntries(entries);
 }
 
 function safeTokenCount(value) {
@@ -453,17 +489,19 @@ function safeTokenCount(value) {
 }
 
 function summarizeUsage(attempts) {
-  const known = attempts.filter((attempt) => attempt.usage !== undefined);
+  const known = attempts.filter((attempt) =>
+    TOTAL_USAGE_FIELDS.some((field) => attempt.usage?.[field] !== undefined));
   const summary = {
-    complete: attempts.length > 0 && known.length === attempts.length &&
-      known.every((attempt) => ["inputTokens", "outputTokens", "totalTokens"]
-        .every((field) => attempt.usage[field] !== undefined)),
+    complete: attempts.length > 0 && attempts.every((attempt) => attempt.usageComplete),
     knownAttemptCount: known.length,
     unknownAttemptCount: attempts.length - known.length,
   };
-  for (const field of ["inputTokens", "outputTokens", "totalTokens"]) {
+  for (const field of TOTAL_USAGE_FIELDS) {
     const values = known.map((attempt) => attempt.usage[field]).filter((value) => value !== undefined);
-    if (values.length !== 0) summary[field] = values.reduce((total, value) => total + value, 0);
+    if (values.length === 0) continue;
+    const total = values.reduce((sum, value) => sum + value, 0);
+    if (Number.isSafeInteger(total)) summary[field] = total;
+    else summary.complete = false;
   }
   return summary;
 }

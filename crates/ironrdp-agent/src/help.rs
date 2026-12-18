@@ -34,7 +34,7 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
 
 ## Lifecycle
 
-- `daemon start [--foreground] [--overlay FILE] [--prop KEY:TYPE:VALUE]... [--skip-certificate-check] [--rdpdr-drive NAME=VOLUME_ROOT]... [--smartcard]`
+- `daemon start [--foreground] [--overlay FILE] [--prop KEY:TYPE:VALUE]... [--skip-certificate-check] [--rdpdr-download-dir DIRECTORY] [--rdpdr-drive NAME=VOLUME_ROOT]... [--smartcard]`
                                  Start the default daemon in the background and wait for readiness.
                                  `--foreground` runs it in this terminal instead; `daemon-start`
                                  remains a legacy foreground alias.
@@ -200,6 +200,13 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
                                    up to the timeout only when none are available.
 - `rail execute EXECUTABLE [--working-directory DIR] [--arguments ARGS] [--flags FLAGS]`
                                    Queue a bounded, validated RemoteApp launch.
+- `rail windows`                    List the RemoteApp windows the server announced: ID, active marker,
+                                   z-order position, owner, visibility, position, size, and title.
+- `rail window ID activate|close|minimize|maximize|restore`
+                                   Ask the server to act on one announced window (ID decimal or `0x` hex).
+- `rail window ID move --left L --top T --right R --bottom B`
+                                   Move or resize a window; right and bottom are exclusive.
+- `rail window ID command N`       Send a raw `SC_*` system command; unsupported values are rejected.
   All `rail` subcommands accept `--format human|json|ndjson` before the subcommand.
   `json` prints one JSON document; `ndjson` prints one JSON object per returned event or response.
   RAIL event history is bounded to 256 records per connection generation and returns an explicit

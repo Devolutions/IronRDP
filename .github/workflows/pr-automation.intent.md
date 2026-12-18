@@ -20,6 +20,16 @@ All model-output schemas are internal and unversioned.
 - Configure the classifier action for at most four request retries after the initial attempt.
 - Bound the streamed classifier stage independently of its enclosing job's cleanup allowance.
 
+Use IFBench and BFCL as secondary candidate-selection references for classifier constraint following and tool reliability.
+Treat the classifier model and its explicitly configured reasoning effort as candidate-selection variables.
+Decide classifier suitability from IronRDP routing correctness, false legitimacy blocks, output validity, completion reliability, latency and total cost.
+Public benchmark scores do not establish classification accuracy on their own.
+Lower cost does not justify missed required specialist routing.
+Verify account and provider-policy eligibility before execution; public catalog availability and pricing do not establish access.
+
+Every classifier request, including repair and retry attempts, must enforce provider-specific input and output unit-price ceilings no greater than the recorded GLM 5.4 reference.
+Use ordinary uncached rates and applicable context tiers, preserve provider access and privacy restrictions, and fail explicitly when no permitted endpoint satisfies the constraints.
+
 ## Reviewer pipeline
 
 - Require valid classification for the exact PR head; missing, stale, or invalid classification is an invocation error.

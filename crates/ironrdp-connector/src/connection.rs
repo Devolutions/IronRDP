@@ -4,13 +4,15 @@ use core::net::SocketAddr;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use ironrdp_core::{Encode, WriteBuf, decode, encode_vec};
+use ironrdp_core::{Encode, WriteBuf, decode, encode_vec, unexpected_message_type_err};
 use ironrdp_pdu::rdp::capability_sets::WindowSupportLevel;
 use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
 use ironrdp_pdu::rdp::session_info::ServerAutoReconnect;
 use ironrdp_pdu::x224::X224;
-use ironrdp_pdu::{PduHint, gcc, mcs, nego, rdp};
+use ironrdp_pdu::{Action, PduHint, gcc, mcs, nego, rdp};
+use ironrdp_rdpsec::{SharedSecurity, encrypt_client_random};
 use ironrdp_svc::{MAX_STATIC_CHANNELS, StaticChannelKey, StaticChannelSet, StaticVirtualChannel, SvcClientProcessor};
+use rand::RngCore as _;
 use tracing::{debug, error, info, warn};
 
 use crate::channel_connection::{ChannelConnectionSequence, ChannelConnectionState};
@@ -20,7 +22,7 @@ use crate::connection_activation::{
 use crate::license_exchange::{DefaultLicenseRng, LicenseExchangeSequence, LicenseRng, NoopLicenseCache};
 use crate::{
     Config, ConnectorError, ConnectorErrorExt as _, ConnectorErrorKind, ConnectorResult, DesktopSize, MonotonicInstant,
-    NegotiationFailure, Sequence, State, Written, encode_x224_packet, general_err, reason_err,
+    NegotiationFailure, Sequence, State, Written, custom_err, encode_x224_packet, general_err, reason_err,
 };
 
 /// Maximum number of `Initiate Multitransport Request` PDUs the server is
@@ -506,10 +508,15 @@ pub struct ClientConnector {
     // False rejects Kerberos operations on the redirection channel, restricting the session to NTLM.
     #[cfg(feature = "remote-guard")]
     remote_guard_kerberos: bool,
-    /// Set via [`ClientConnector::with_license_rng`].
-    license_rng: Arc<dyn LicenseRng>,
     /// Body of the last Initiate Multitransport Request, after its security header.
     multitransport_request_data: Vec<u8>,
+    /// Set via [`ClientConnector::with_license_rng`].
+    license_rng: Arc<dyn LicenseRng>,
+    offer_rc4: bool,
+    /// Server settings retained from GCC through the first licensing PDU.
+    server_security: Option<gcc::ServerSecurityData>,
+    /// The same streams protect licensing, activation and the active session.
+    rdp_security: Option<SharedSecurity>,
 }
 
 impl ClientConnector {
@@ -542,9 +549,26 @@ impl ClientConnector {
             remote_guard_ntlm: None,
             #[cfg(feature = "remote-guard")]
             remote_guard_kerberos: false,
-            license_rng: Arc::new(DefaultLicenseRng),
             multitransport_request_data: Vec::new(),
+            license_rng: Arc::new(DefaultLicenseRng),
+            offer_rc4: false,
+            server_security: None,
+            rdp_security: None,
         }
+    }
+
+    /// Offers legacy RC4 encryption only under Standard RDP Security.
+    ///
+    /// Disable TLS and CredSSP and set [`Config::enable_standard_rdp_security`] to `true`.
+    /// Otherwise, enhanced security takes precedence or, if no protocol is enabled, initiation fails
+    /// with `standard RDP security is not supported` before sending a request.
+    ///
+    /// This does not require encryption or authenticate the server.
+    /// Move [`ConnectionResult::static_channels`] into `ActiveStageBuilder` to preserve the negotiated cipher streams.
+    #[must_use]
+    pub fn with_rc4_encryption(mut self) -> Self {
+        self.offer_rc4 = true;
+        self
     }
 
     /// Require RDS AAD Auth instead of TLS-only logon or CredSSP.
@@ -862,7 +886,9 @@ impl ClientConnector {
         }
 
         let enabled_protocols = self.enabled_security_protocols()?;
-        if !enabled_protocols.contains(security_protocol)
+        // Every bitset contains the empty set, but PROTOCOL_RDP requires an explicit opt-in.
+        if security_protocol.is_standard_rdp_security() != enabled_protocols.is_standard_rdp_security()
+            || !enabled_protocols.contains(security_protocol)
             || (self.entra_auth && security_protocol != nego::SecurityProtocol::RDSAAD)
         {
             return Err(reason_err!(
@@ -912,8 +938,7 @@ impl ClientConnector {
             security_protocol.insert(nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX);
         }
 
-        // PROTOCOL_RDP (empty flags) is standard RDP security. IronRDP only supports the
-        // ENCRYPTION_LEVEL_NONE variant (no RC4 Security Exchange). Keep it opt-in so
+        // Keep PROTOCOL_RDP (empty flags) opt-in so
         // `enable_tls = false` + `enable_credssp = false` cannot silently open a plaintext
         // TCP session; local named-pipe transports set `enable_standard_rdp_security`.
         if security_protocol.is_standard_rdp_security() {
@@ -1322,7 +1347,13 @@ impl ClientConnector {
                 .response_pdu(request_id, soft_sync)
                 .ok_or_else(|| general_err!("multitransport response channel selected without a required response"))?;
 
-            encode_send_data_request(user_channel_id, response_channel, &response, output)?
+            encode_with_security_header(
+                self.rdp_security.as_ref(),
+                user_channel_id,
+                response_channel,
+                &response,
+                output,
+            )?
         } else {
             0
         };
@@ -1361,7 +1392,13 @@ impl ClientConnector {
         match request {
             AutoDetectRequest::RttRequest { sequence_number, .. } => {
                 let response = AutoDetectRspPdu::new(AutoDetectResponse::RttResponse { sequence_number });
-                let written = encode_send_data_request(user_channel_id, message_channel_id, &response, output)?;
+                let written = encode_with_security_header(
+                    self.rdp_security.as_ref(),
+                    user_channel_id,
+                    message_channel_id,
+                    &response,
+                    output,
+                )?;
                 Written::from_size(written)
             }
             // Start opens the measurement window ([MS-RDPBCGR] 2.2.14.1.2). No reply is
@@ -1454,7 +1491,13 @@ impl ClientConnector {
                     time_delta_ms,
                     byte_count,
                 });
-                let written = encode_send_data_request(user_channel_id, message_channel_id, &response, output)?;
+                let written = encode_with_security_header(
+                    self.rdp_security.as_ref(),
+                    user_channel_id,
+                    message_channel_id,
+                    &response,
+                    output,
+                )?;
                 Written::from_size(written)
             }
             AutoDetectRequest::NetworkCharacteristicsResult {
@@ -1611,21 +1654,26 @@ fn multitransport_response(request_id: u32, hr_response: u32) -> rdp::multitrans
 }
 
 fn advance_licensing_exchange(
+    connector: &mut ClientConnector,
     mut license_exchange: LicenseExchangeSequence,
     io_channel_id: u16,
     user_channel_id: u16,
-    message_channel_id: Option<u16>,
     input: &[u8],
-    received_at: Option<MonotonicInstant>,
     output: &mut WriteBuf,
 ) -> ConnectorResult<(Written, ClientConnectorState)> {
-    let written = license_exchange.step(input, received_at, output)?;
+    let server_security = connector.server_security.take();
+    let written = license_exchange.step_with_security(
+        connector.rdp_security.as_ref(),
+        server_security.as_ref().map(|security| security.server_cert.as_slice()),
+        input,
+        output,
+    )?;
 
     let next_state = if license_exchange.state.is_terminal() {
         ClientConnectorState::MultitransportBootstrapping {
             io_channel_id,
             user_channel_id,
-            message_channel_id,
+            message_channel_id: connector.message_channel_id,
             requests_seen: 0,
         }
     } else {
@@ -1639,9 +1687,37 @@ fn advance_licensing_exchange(
     Ok((written, next_state))
 }
 
+pub(crate) fn security_pdu_hint<'a>(
+    security: Option<&SharedSecurity>,
+    hint: Option<&'a dyn PduHint>,
+) -> Option<&'a dyn PduHint> {
+    // Skipping an early fast-path packet without decrypting it would desynchronize the RC4 stream.
+    match (security, hint) {
+        (Some(_), Some(_)) => Some(&ironrdp_pdu::RDP_HINT),
+        _ => hint,
+    }
+}
+
+pub(crate) fn decrypt_inbound_frame<'a>(
+    security: Option<&SharedSecurity>,
+    input: &'a [u8],
+    message_channel_id: Option<u16>,
+    license_channel_id: Option<u16>,
+) -> ConnectorResult<Option<Cow<'a, [u8]>>> {
+    let (Some(security), Some(&first)) = (security, input.first()) else {
+        return Ok(Some(Cow::Borrowed(input)));
+    };
+    let action = Action::from_fp_output_header(first)
+        .map_err(|bits| ConnectorError::decode(unexpected_message_type_err!("fpOutputHeader", bits, at: 0)))?;
+    let (plain, _) = security
+        .decrypt_frame(action, input, message_channel_id, license_channel_id)
+        .map_err(|e| custom_err!("decrypt RDP frame", e))?;
+    Ok((action != Action::FastPath).then_some(plain))
+}
+
 impl Sequence for ClientConnector {
     fn next_pdu_hint(&self) -> Option<&dyn PduHint> {
-        match &self.state {
+        let hint: Option<&dyn PduHint> = match &self.state {
             ClientConnectorState::Consumed => None,
             ClientConnectorState::ConnectionInitiationSendRequest => None,
             ClientConnectorState::ConnectionInitiationWaitConfirm { .. } => Some(&ironrdp_pdu::X224_HINT),
@@ -1684,7 +1760,8 @@ impl Sequence for ClientConnector {
                 connection_activation, ..
             } => connection_activation.next_pdu_hint(),
             ClientConnectorState::Connected { .. } | ClientConnectorState::Redirected { .. } => None,
-        }
+        };
+        security_pdu_hint(self.rdp_security.as_ref(), hint)
     }
 
     fn state(&self) -> &dyn State {
@@ -1697,6 +1774,23 @@ impl Sequence for ClientConnector {
         received_at: Option<MonotonicInstant>,
         output: &mut WriteBuf,
     ) -> ConnectorResult<Written> {
+        // Decrypt once before message-channel dispatch, including during initial activation.
+        let license_channel_id = match self.state {
+            ClientConnectorState::ConnectTimeAutoDetection { io_channel_id, .. }
+            | ClientConnectorState::LicensingExchange { io_channel_id, .. } => Some(io_channel_id),
+            _ => None,
+        };
+        let Some(input) = decrypt_inbound_frame(
+            self.rdp_security.as_ref(),
+            input,
+            self.message_channel_id,
+            license_channel_id,
+        )?
+        else {
+            return Ok(Written::Nothing);
+        };
+        let input = input.as_ref();
+
         // A PDU on the message channel is none of the PDUs these phases wait for on the I/O
         // channel (a licensing PDU, a Share Control PDU); it is answered or ignored, and the
         // phase goes on waiting. See `step_message_channel_pdu`. Multitransport
@@ -1915,7 +2009,7 @@ impl Sequence for ClientConnector {
             ClientConnectorState::BasicSettingsExchangeSendInitial { selected_protocol } => {
                 debug!("Basic Settings Exchange");
 
-                let client_gcc_blocks = create_gcc_blocks(
+                let mut client_gcc_blocks = create_gcc_blocks(
                     &self.config,
                     self.cluster_data.as_ref(),
                     selected_protocol,
@@ -1923,6 +2017,11 @@ impl Sequence for ClientConnector {
                         .contains(nego::ResponseFlags::EXTENDED_CLIENT_DATA_SUPPORTED),
                     self.static_channels.values(),
                 )?;
+                if self.offer_rc4 && selected_protocol.is_standard_rdp_security() {
+                    use gcc::EncryptionMethod;
+                    client_gcc_blocks.security.encryption_methods =
+                        EncryptionMethod::BIT_40 | EncryptionMethod::BIT_128 | EncryptionMethod::BIT_56;
+                }
 
                 let connect_initial =
                     mcs::ConnectInitial::with_gcc_blocks(client_gcc_blocks).map_err(ConnectorError::decode)?;
@@ -1954,11 +2053,20 @@ impl Sequence for ClientConnector {
 
                 let server_gcc_blocks = connect_response.conference_create_response.into_gcc_blocks();
 
-                if client_gcc_blocks.security == gcc::ClientSecurityData::no_security()
-                    && server_gcc_blocks.security != gcc::ServerSecurityData::no_security()
+                let security = &server_gcc_blocks.security;
+                if !client_gcc_blocks
+                    .security
+                    .encryption_methods
+                    .contains(security.encryption_method)
+                    || security.encryption_method.is_empty()
+                        != (security.encryption_level == gcc::EncryptionLevel::None)
                 {
-                    return Err(general_err!("can't satisfy server security settings"));
+                    return Err(general_err!(
+                        "server selected inconsistent or unoffered RDP security settings"
+                    ));
                 }
+
+                self.server_security = (!security.encryption_method.is_empty()).then_some(server_gcc_blocks.security);
 
                 self.message_channel_id = server_gcc_blocks
                     .message_channel
@@ -2041,15 +2149,11 @@ impl Sequence for ClientConnector {
                 (written, next_state)
             }
 
-            //== RDP Security Commencement ==//
-            // With standard RDP security and ENCRYPTION_LEVEL_NONE, no Security Exchange PDU is
-            // sent (MS-RDPBCGR 5.3.2). IronRDP only supports that no-encryption path; RC4/FIPS
-            // would require a Security Exchange here and is rejected earlier when the server's
-            // SC_SECURITY block is not ServerSecurityData::no_security().
-            //==============================//
-
             //== Secure Settings Exchange ==//
-            // Send Client Info PDU (information about supported types of compression, username, password, etc).
+            // With Standard RDP Security: send the Security Exchange PDU (the
+            // client random encrypted with the server's proprietary-certificate
+            // public key) and arm the cryptor, then send the encrypted Client
+            // Info PDU. Otherwise the Client Info PDU goes out in plaintext.
             ClientConnectorState::SecureSettingsExchange {
                 io_channel_id,
                 user_channel_id,
@@ -2063,6 +2167,48 @@ impl Sequence for ClientConnector {
                     .dynamic_time_zone
                     .as_ref()
                     .filter(|_| self.server_supports_dynamic_dst);
+                let exchange_written = if let Some(server_security) = &self.server_security {
+                    let method = server_security.encryption_method;
+                    let server_random = server_security.server_random.ok_or_else(|| {
+                        general_err!("server security data carries no server random although encryption is on")
+                    })?;
+
+                    let mut client_random = [0u8; 32];
+                    rand::rng().fill_bytes(&mut client_random);
+
+                    let security =
+                        SharedSecurity::new(&client_random, &server_random, method, server_security.encryption_level)
+                            .map_err(|e| custom_err!("security exchange", e))?;
+                    let enc_rand = encrypt_client_random(&server_security.server_cert, &client_random)
+                        .map_err(|e| custom_err!("security exchange", e))?;
+
+                    // The encrypted client random includes eight zero padding bytes ([MS-RDPBCGR] 5.3.4.1).
+                    let padding = [0; 8];
+                    let length = u32::try_from(enc_rand.len() + padding.len())
+                        .map_err(|_| general_err!("encrypted client random is too large"))?;
+                    let flags = rdp::headers::BasicSecurityHeaderFlags::EXCHANGE_PKT
+                        | rdp::headers::BasicSecurityHeaderFlags::LICENSE_ENCRYPT_SC;
+                    let mut exchange =
+                        encode_vec(&rdp::headers::BasicSecurityHeader { flags }).map_err(ConnectorError::encode)?;
+                    exchange.extend_from_slice(&length.to_le_bytes());
+                    exchange.extend_from_slice(&enc_rand);
+                    exchange.extend_from_slice(&padding);
+
+                    let exchange_written =
+                        encode_raw_send_data_request(user_channel_id, io_channel_id, exchange, output)?;
+
+                    self.rdp_security = Some(security);
+
+                    info!(
+                        ?method,
+                        written = exchange_written,
+                        "Security Exchange PDU sent; Standard RDP Security cryptor armed"
+                    );
+
+                    Some(exchange_written)
+                } else {
+                    None
+                };
 
                 let client_info = create_client_info_pdu(
                     &self.config,
@@ -2081,10 +2227,21 @@ impl Sequence for ClientConnector {
                 let work_dir_len = mem::take(&mut logged.client_info.work_dir).len();
                 debug!(message = ?logged, work_dir_len, "Send");
 
-                let written = encode_send_data_request(user_channel_id, io_channel_id, &client_info, output)?;
+                let info_written = encode_with_security_header(
+                    self.rdp_security.as_ref(),
+                    user_channel_id,
+                    io_channel_id,
+                    &client_info,
+                    output,
+                )?;
+
+                // Both PDUs were encoded into the same output buffer; the
+                // returned count must cover everything written into it, or the
+                // driver truncates the Client Info mid-frame.
+                let total_written = exchange_written.unwrap_or(0) + info_written;
 
                 (
-                    Written::from_size(written)?,
+                    Written::from_size(total_written)?,
                     ClientConnectorState::ConnectTimeAutoDetection {
                         io_channel_id,
                         user_channel_id,
@@ -2124,15 +2281,7 @@ impl Sequence for ClientConnector {
                 // nothing was read and the licensing sequence runs from its
                 // first step when the next PDU arrives.
                 if self.message_channel_id.is_some() {
-                    advance_licensing_exchange(
-                        license_exchange,
-                        io_channel_id,
-                        user_channel_id,
-                        self.message_channel_id,
-                        input,
-                        received_at,
-                        output,
-                    )?
+                    advance_licensing_exchange(self, license_exchange, io_channel_id, user_channel_id, input, output)?
                 } else {
                     (
                         Written::Nothing,
@@ -2155,15 +2304,7 @@ impl Sequence for ClientConnector {
             } => {
                 debug!("Licensing Exchange");
 
-                advance_licensing_exchange(
-                    license_exchange,
-                    io_channel_id,
-                    user_channel_id,
-                    self.message_channel_id,
-                    input,
-                    received_at,
-                    output,
-                )?
+                advance_licensing_exchange(self, license_exchange, io_channel_id, user_channel_id, input, output)?
             }
 
             //== Optional Multitransport Bootstrapping ==//
@@ -2254,8 +2395,9 @@ impl Sequence for ClientConnector {
                     // Demand Active: bootstrapping is over, hand off to capabilities
                     // exchange with the PDU intact.
                     let mut connection_activation =
-                        ConnectionActivationSequence::new(self.config.clone(), io_channel_id, user_channel_id);
-                    let written = connection_activation.step(input, received_at, output)?;
+                        ConnectionActivationSequence::new(self.config.clone(), io_channel_id, user_channel_id)
+                            .with_rdp_security(self.rdp_security.clone());
+                    let written = connection_activation.step_decrypted(input, received_at, output)?;
 
                     (
                         written,
@@ -2312,7 +2454,7 @@ impl Sequence for ClientConnector {
             ClientConnectorState::CapabilitiesExchange {
                 mut connection_activation,
             } => {
-                let written = connection_activation.step(input, received_at, output)?;
+                let written = connection_activation.step_decrypted(input, received_at, output)?;
                 match connection_activation.connection_activation_state() {
                     ConnectionActivationState::ConnectionFinalization { .. } => (
                         written,
@@ -2339,7 +2481,7 @@ impl Sequence for ClientConnector {
             ClientConnectorState::ConnectionFinalization {
                 mut connection_activation,
             } => {
-                let written = connection_activation.step(input, received_at, output)?;
+                let written = connection_activation.step_decrypted(input, received_at, output)?;
 
                 let next_state = if !connection_activation.connection_activation_state().is_terminal() {
                     ClientConnectorState::ConnectionFinalization { connection_activation }
@@ -2378,7 +2520,7 @@ impl Sequence for ClientConnector {
                                     user_channel_id: connection_activation.user_channel_id(),
                                     message_channel_id: self.message_channel_id,
                                     share_id,
-                                    static_channels,
+                                    static_channels: static_channels.with_rdp_security(self.rdp_security.clone()),
                                     desktop_size,
                                     input_flags,
                                     enable_server_pointer,
@@ -2395,7 +2537,8 @@ impl Sequence for ClientConnector {
                                         connection_activation.io_channel_id(),
                                         connection_activation.user_channel_id(),
                                     )
-                                    .with_multitransport_soft_sync(self.soft_sync_negotiated()),
+                                    .with_multitransport_soft_sync(self.soft_sync_negotiated())
+                                    .with_rdp_security(self.rdp_security.take()),
                                     compression_type: self.config.compression_type,
                                     server_rdp_version,
                                 },
@@ -2427,7 +2570,32 @@ pub fn encode_send_data_request<T: Encode>(
     buf: &mut WriteBuf,
 ) -> ConnectorResult<usize> {
     let user_data = encode_vec(user_msg).map_err(ConnectorError::encode)?;
+    encode_raw_send_data_request(initiator_id, channel_id, user_data, buf)
+}
 
+pub(crate) fn encode_with_security_header(
+    security: Option<&SharedSecurity>,
+    initiator_id: u16,
+    channel_id: u16,
+    msg: &impl Encode,
+    buf: &mut WriteBuf,
+) -> ConnectorResult<usize> {
+    let Some(security) = security else {
+        return encode_send_data_request(initiator_id, channel_id, msg, buf);
+    };
+    let data = encode_vec(msg).map_err(ConnectorError::encode)?;
+    let secured = security
+        .encrypt_with_header(&data)
+        .map_err(|e| custom_err!("encrypt RDP packet", e))?;
+    encode_raw_send_data_request(initiator_id, channel_id, secured, buf)
+}
+
+fn encode_raw_send_data_request(
+    initiator_id: u16,
+    channel_id: u16,
+    user_data: Vec<u8>,
+    buf: &mut WriteBuf,
+) -> ConnectorResult<usize> {
     let pdu = mcs::SendDataRequest {
         initiator_id,
         channel_id,
@@ -2449,8 +2617,7 @@ fn create_gcc_blocks<'a>(
 ) -> ConnectorResult<gcc::ClientGccBlocks> {
     use ironrdp_pdu::gcc::{
         ClientCoreData, ClientCoreOptionalData, ClientEarlyCapabilityFlags, ClientGccBlocks, ClientNetworkData,
-        ClientSecurityData, ColorDepth, EncryptionMethod, HighColorDepth, MonitorOrientation, SecureAccessSequence,
-        SupportedColorDepths,
+        ClientSecurityData, ColorDepth, HighColorDepth, MonitorOrientation, SecureAccessSequence, SupportedColorDepths,
     };
 
     let max_color_depth = config.bitmap.as_ref().map(|bitmap| bitmap.color_depth).unwrap_or(32);
@@ -2558,10 +2725,7 @@ fn create_gcc_blocks<'a>(
                 },
             },
         },
-        security: ClientSecurityData {
-            encryption_methods: EncryptionMethod::empty(),
-            ext_encryption_methods: 0,
-        },
+        security: ClientSecurityData::no_security(),
         network: if channels.is_empty() {
             None
         } else {
@@ -2657,6 +2821,10 @@ fn create_client_info_pdu(
 
     if config.enable_audio_capture {
         flags |= ClientInfoFlags::AUDIO_CAPTURE;
+    }
+
+    if config.redirect_multiple_audio_devices {
+        flags |= ClientInfoFlags::MULTIPLE_AUDIO_DEVICES;
     }
 
     if config.remote_application_mode {
@@ -2849,6 +3017,7 @@ mod tests {
             autologon: false,
             enable_audio_playback: false,
             enable_audio_capture: false,
+            redirect_multiple_audio_devices: false,
             audio_playback_mode: None,
             performance_flags: Default::default(),
             license_cache: None,

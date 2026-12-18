@@ -14,7 +14,7 @@ members = ["."]
 debug = 1
 
 [dependencies]
-ironrdp-fuzzing = { path = "../crates/ironrdp-fuzzing" }
+ironrdp-fuzzing = { path = "../crates/ironrdp-fuzzing", features = ["rdpev-native"] }
 ironrdp-graphics = { path = "../crates/ironrdp-graphics" }
 ironrdp-pdu = { path = "../crates/ironrdp-pdu" }
 ironrdp-session = { path = "../crates/ironrdp-session" }
@@ -69,6 +69,13 @@ bench = false
 [[bin]]
 name = "mmr_channel_processing"
 path = "fuzz_targets/mmr_channel_processing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mmr_handler_processing"
+path = "fuzz_targets/mmr_handler_processing.rs"
 test = false
 doc = false
 bench = false
@@ -269,6 +276,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "keyboard_layout_events"
+path = "fuzz_targets/keyboard_layout_events.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "nscodec_decode"
 path = "fuzz_targets/nscodec_decode.rs"
 test = false
@@ -318,6 +332,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "rdpnano_srtp"
+path = "fuzz_targets/rdpnano_srtp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "rdpnano_ice_parse"
 path = "fuzz_targets/rdpnano_ice_parse.rs"
 test = false
@@ -348,6 +369,20 @@ bench = false
 [[bin]]
 name = "srtp"
 path = "fuzz_targets/srtp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rdpewa_credentials"
+path = "fuzz_targets/rdpewa_credentials.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rdpsec"
+path = "fuzz_targets/rdpsec.rs"
 test = false
 doc = false
 bench = false

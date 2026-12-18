@@ -4,6 +4,7 @@
 //! client receives that channel's SRTP video, depacketizes and decodes it with the client's H.264 decoder
 //! ([`crate::h264::H264DecoderFactory`]), one decoder per RTP source, and registers the DsGfx channel, whose server
 //! PDUs say which media channel each stream uses and where its video goes.
+//! Every picture of a media channel belongs to the stream that opened it, as in Windows App.
 //! The latest decoded picture of each running stream is painted into the session image at the stream's target
 //! rectangle, the way the graphics pipeline paints its surfaces, so front ends see ordinary graphics updates.
 //! The output the server sizes is stretched over the session image, and a picture whose size differs from its
@@ -32,7 +33,7 @@ use ironrdp_directstream::dsgfx::client::{
     DsGfxClient, DsGfxHandler, NegotiatedCapabilities, StreamTimeouts, TargetRect,
 };
 use ironrdp_directstream::dsgfx::pdu::{Size, StreamCreatePdu, StreamId};
-use ironrdp_directstream::media::{MediaChannels, MediaError, MediaFrameSink, PixelFormat, VideoFrame};
+use ironrdp_directstream::media::{MediaChannels, MediaFrameSink, PixelFormat, VideoFrame};
 use ironrdp_directstream::rtp::{AccessUnit, MAX_ACCESS_UNIT};
 use ironrdp_directstream_tokio::{DirectStreamConnection, VideoDecoder, spawn_video_receiver};
 use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DvcMessage, DvcProcessor};
@@ -89,8 +90,11 @@ impl core::error::Error for StreamTimeout {}
 /// The DsGfx channel of a DirectStream session, with the media channels of its streams.
 ///
 /// It reports a media channel the transport offers to [`DsGfxClient::media_channel_available`] once for each stream
-/// the server announces on it, opens a media channel with a sink when the server starts the first stream on it, and
-/// closes it when the server stops or destroys the last running stream on it.
+/// the server announces on it.
+/// As in Windows App, the first stream the server starts on a media channel opens it with a sink of its own, and every
+/// picture of the channel, whatever its RTP source, goes to that stream until the server destroys it, which closes the
+/// channel.
+/// Another stream that names the channel meanwhile does not start and shows no picture.
 pub struct DirectStreamGraphicsChannel {
     client: DsGfxClient,
     shared: Arc<Shared>,
@@ -112,7 +116,7 @@ impl DirectStreamGraphicsChannel {
             media,
             shared: Arc::clone(&shared),
             offered,
-            open_channels: Vec::new(),
+            open_channels: HashMap::new(),
         };
         Self {
             client: DsGfxClient::new(Box::new(handler)),
@@ -267,10 +271,6 @@ struct State {
     output: Option<Size>,
     /// The size of the image the session loop last asked updates for.
     image_size: Option<(u16, u16)>,
-    /// For each media channel, the stream each RTP source feeds.
-    sources: HashMap<String, HashMap<u32, StreamId>>,
-    /// Start order of the next stream that starts.
-    next_start: u64,
     /// Offered media channels to report available, one for each stream announced on them.
     ///
     /// The client marks one stream per report, and forgets a report once a stream start used it, so each new stream
@@ -278,54 +278,12 @@ struct State {
     available: Vec<String>,
 }
 
-impl State {
-    /// The stream a picture of `ssrc` on `channel` belongs to, assigning a new source to a running stream.
-    ///
-    /// A new source goes to the earliest started stream on the channel that has no source yet, or, when only one
-    /// stream runs on the channel, replaces that stream's source.
-    fn route(&mut self, channel: &str, ssrc: Option<u32>) -> Option<StreamId> {
-        let mut running: Vec<(u64, StreamId)> = self
-            .streams
-            .iter()
-            .filter(|(_, stream)| stream.media_channel == channel)
-            .filter_map(|(stream_id, stream)| Some((stream.running?, *stream_id)))
-            .collect();
-        running.sort_unstable();
-        let Some(ssrc) = ssrc else {
-            return running.first().map(|(_, stream_id)| *stream_id);
-        };
-        let sources = self.sources.entry(channel.to_owned()).or_default();
-        if let Some(stream_id) = sources.get(&ssrc) {
-            return Some(*stream_id);
-        }
-        let stream_id = match running.as_slice() {
-            [(_, only)] => {
-                sources.retain(|_, stream_id| stream_id != only);
-                *only
-            }
-            _ => running
-                .iter()
-                .map(|(_, stream_id)| *stream_id)
-                .find(|stream_id| !sources.values().any(|fed| fed == stream_id))?,
-        };
-        debug!(channel, ssrc, ?stream_id, "DirectStream RTP source feeds a stream");
-        sources.insert(ssrc, stream_id);
-        Some(stream_id)
-    }
-
-    fn forget_sources_of(&mut self, stream_id: StreamId) {
-        for sources in self.sources.values_mut() {
-            sources.retain(|_, fed| *fed != stream_id);
-        }
-    }
-}
-
 struct SharedStream {
     media_channel: String,
     /// Where the stream goes, once a stream start presented it.
     target: Option<TargetRect>,
-    /// The stream's start order while it runs.
-    running: Option<u64>,
+    /// Whether the stream started and was not stopped since, so its sink presents the pictures it receives.
+    running: bool,
     /// The latest decoded picture while the stream runs, kept to paint it again.
     frame: Option<VideoFrame>,
     /// Whether the picture or where it goes changed since the session loop last painted it.
@@ -340,7 +298,7 @@ impl SharedStream {
         Self {
             media_channel,
             target: None,
-            running: None,
+            running: false,
             frame: None,
             unpainted: false,
             deadline,
@@ -356,47 +314,8 @@ struct StreamPresenter {
     media: Arc<Mutex<MediaChannels>>,
     shared: Arc<Shared>,
     offered: Vec<String>,
-    /// Media channels this presenter opened.
-    open_channels: Vec<String>,
-}
-
-impl StreamPresenter {
-    /// Stops presenting a stream's pictures, closing its media channel when no other running stream uses it.
-    fn stop(&mut self, stream_id: StreamId) {
-        let channel = {
-            let mut state = self.shared.lock();
-            let Some(stream) = state.streams.get_mut(&stream_id) else {
-                return;
-            };
-            stream.running = None;
-            stream.frame = None;
-            stream.unpainted = false;
-            stream.deadline = None;
-            let channel = stream.media_channel.clone();
-            state.forget_sources_of(stream_id);
-            let in_use = state
-                .streams
-                .values()
-                .any(|stream| stream.running.is_some() && stream.media_channel == channel);
-            if in_use {
-                return;
-            }
-            channel
-        };
-        let Some(index) = self.open_channels.iter().position(|open| *open == channel) else {
-            return;
-        };
-        self.open_channels.swap_remove(index);
-        let result = self
-            .media
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .close(&channel);
-        if let Err(error) = result {
-            debug!(%error, "DirectStream media channel was already closed");
-        }
-        self.shared.lock().sources.remove(&channel);
-    }
+    /// Media channels this presenter opened, with the stream whose sink receives their pictures.
+    open_channels: HashMap<String, StreamId>,
 }
 
 impl DsGfxHandler for StreamPresenter {
@@ -441,59 +360,91 @@ impl DsGfxHandler for StreamPresenter {
 
     fn start_stream(&mut self, stream_id: StreamId) {
         let channel = {
-            let mut state = self.shared.lock();
-            let start = state.next_start;
-            let Some(stream) = state.streams.get_mut(&stream_id) else {
+            let state = self.shared.lock();
+            let Some(stream) = state.streams.get(&stream_id) else {
                 warn!(?stream_id, "Not starting a DirectStream stream that was not announced");
                 return;
             };
-            if stream.running.is_some() {
+            if stream.running {
                 return;
             }
-            stream.running = Some(start);
-            let channel = stream.media_channel.clone();
-            state.next_start += 1;
-            channel
+            stream.media_channel.clone()
         };
-        if self.open_channels.contains(&channel) {
-            debug!(?stream_id, media_channel = %channel, "DirectStream stream joins its open media channel");
-            return;
-        }
-        let sink = ChannelSink {
-            shared: Arc::clone(&self.shared),
-        };
-        let result = self
-            .media
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .open(&channel, Box::new(sink));
-        match result {
-            Ok(()) => {
-                debug!(?stream_id, media_channel = %channel, "Opened the DirectStream media channel");
-                self.open_channels.push(channel);
-            }
-            // Like Windows App, a receiver finding its media channel already open leaves it as it is.
-            Err(MediaError::AlreadyOpen(_)) => {
-                debug!(?stream_id, media_channel = %channel, "DirectStream media channel already open");
-            }
-            Err(error) => {
-                warn!(%error, ?stream_id, "Unable to open the DirectStream media channel");
+        match self.open_channels.get(&channel) {
+            // A stopped stream kept the media channel and its sink, so it only presents their pictures again.
+            Some(owner) if *owner == stream_id => {
+                debug!(?stream_id, media_channel = %channel, "DirectStream stream restarts on its media channel");
                 if let Some(stream) = self.shared.lock().streams.get_mut(&stream_id) {
-                    stream.running = None;
+                    stream.running = true;
                 }
+            }
+            // Windows App refuses to open a media channel a second time, so the receiver of this stream fails to
+            // start.
+            // That Windows App then ends the session when the stream's initial timeout elapses is inferred, not traced,
+            // so the refused stream's timeout is cleared rather than ending a session whose first stream still runs.
+            Some(owner) => {
+                warn!(
+                    ?stream_id,
+                    ?owner,
+                    media_channel = %channel,
+                    "Not starting a DirectStream stream whose media channel another stream opened"
+                );
+                if let Some(stream) = self.shared.lock().streams.get_mut(&stream_id) {
+                    stream.deadline = None;
+                }
+            }
+            None => {
+                let sink = ChannelSink {
+                    shared: Arc::clone(&self.shared),
+                    stream_id,
+                };
+                let mut media = self.media.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Err(error) = media.open(&channel, Box::new(sink)) {
+                    warn!(%error, ?stream_id, "Unable to open the DirectStream media channel");
+                    return;
+                }
+                // INVARIANT: the stream runs before the media lock is released, since the receiver hands pictures to
+                // the sink under that lock and would otherwise drop the first one.
+                if let Some(stream) = self.shared.lock().streams.get_mut(&stream_id) {
+                    stream.running = true;
+                }
+                drop(media);
+                debug!(?stream_id, media_channel = %channel, "Opened the DirectStream media channel");
+                self.open_channels.insert(channel, stream_id);
             }
         }
     }
 
     fn stop_stream(&mut self, stream_id: StreamId) {
         debug!(?stream_id, "Stopping a DirectStream stream");
-        self.stop(stream_id);
+        // Windows App keeps the media channel open with the stream's sink and only stops presenting its pictures.
+        if let Some(stream) = self.shared.lock().streams.get_mut(&stream_id) {
+            stream.running = false;
+            stream.frame = None;
+            stream.unpainted = false;
+            stream.deadline = None;
+        }
     }
 
     fn destroy_stream(&mut self, stream_id: StreamId) {
         debug!(?stream_id, "Destroying a DirectStream stream");
-        self.stop(stream_id);
         self.shared.lock().streams.remove(&stream_id);
+        let Some(channel) = self
+            .open_channels
+            .iter()
+            .find_map(|(channel, owner)| (*owner == stream_id).then(|| channel.clone()))
+        else {
+            return;
+        };
+        self.open_channels.remove(&channel);
+        let result = self
+            .media
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .close(&channel);
+        if let Err(error) = result {
+            debug!(%error, "DirectStream media channel was already closed");
+        }
     }
 
     fn resize_output(&mut self, size: Size) {
@@ -508,25 +459,19 @@ impl DsGfxHandler for StreamPresenter {
     }
 }
 
-/// Receives the decoded pictures of one media channel and hands each to the stream its RTP source feeds, keeping only
-/// the latest picture of each stream.
+/// The sink of the stream that opened a media channel: it hands every decoded picture of the channel, whatever its RTP
+/// source, to that stream while it runs, keeping only the latest one.
 struct ChannelSink {
     shared: Arc<Shared>,
+    stream_id: StreamId,
 }
 
-impl ChannelSink {
-    fn picture(&self, channel: &str, ssrc: Option<u32>, frame: VideoFrame) {
+impl MediaFrameSink for ChannelSink {
+    fn frame_received(&mut self, channel: &str, frame: VideoFrame) {
         {
             let mut state = self.shared.lock();
-            let Some(stream_id) = state.route(channel, ssrc) else {
-                trace!(
-                    channel,
-                    ?ssrc,
-                    "Dropping a DirectStream picture no running stream takes"
-                );
-                return;
-            };
-            let Some(stream) = state.streams.get_mut(&stream_id) else {
+            let Some(stream) = state.streams.get_mut(&self.stream_id).filter(|stream| stream.running) else {
+                trace!(channel, stream_id = ?self.stream_id, "Dropping a DirectStream picture of a stream that is not running");
                 return;
             };
             if stream.unpainted && stream.frame.is_some() {
@@ -537,16 +482,6 @@ impl ChannelSink {
             stream.deadline = None;
         }
         self.shared.frame_ready.notify_one();
-    }
-}
-
-impl MediaFrameSink for ChannelSink {
-    fn frame_received(&mut self, channel: &str, frame: VideoFrame) {
-        self.picture(channel, None, frame);
-    }
-
-    fn source_frame_received(&mut self, channel: &str, ssrc: u32, frame: VideoFrame) {
-        self.picture(channel, Some(ssrc), frame);
     }
 }
 

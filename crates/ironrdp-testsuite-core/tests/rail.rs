@@ -98,27 +98,20 @@ fn handshake_advertises_configured_client_status_flags() {
     ));
 }
 
+// oracle: spec MS-RDPERP §3.3.5.1.8 Constructing Desktop Information Orders
+// oracle: mutant the handshake fallback releases Execute in the middle of a split snapshot
 #[test]
-fn desktop_synchronization_releases_queued_execute() {
+fn desktop_synchronization_releases_queued_execute_only_after_completion() {
     let mut client = RailClient::new(1, 1, 1);
-    client
-        .queue_execute(ExecutePdu {
-            flags: 0,
-            executable: "app".to_owned(),
-            working_directory: String::new(),
-            arguments: String::new(),
-        })
-        .unwrap();
-    client
-        .process(&encode_vec(&RailPdu::Handshake(HandshakePdu { build_number: 1 })).unwrap())
-        .unwrap();
+    client.queue_execute(execute()).unwrap();
+    handshake(&mut client, Some(HandshakeExPdu::HIDEF));
+    client.begin_desktop_synchronization();
+    assert!(sent_pdus(client.release_queued_after_handshake().unwrap().into()).is_empty());
 
-    let messages: Vec<_> = client.complete_desktop_synchronization().unwrap().into();
-
-    assert!(matches!(
-        decode::<RailPdu>(&messages[0].encode_unframed_pdu().unwrap()).unwrap(),
-        RailPdu::Execute(_)
-    ));
+    assert_eq!(
+        sent_pdus(client.complete_desktop_synchronization().unwrap().into()),
+        [RailPdu::Execute(execute())]
+    );
     assert!(matches!(
         client.take_events().as_slice(),
         [

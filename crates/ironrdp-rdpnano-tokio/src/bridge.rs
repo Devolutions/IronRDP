@@ -9,7 +9,9 @@ use core::net::SocketAddr;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::io;
-use std::sync::{Arc, OnceLock};
+#[cfg(feature = "dtls")]
+use std::sync::Arc;
+use std::sync::OnceLock;
 
 #[cfg(feature = "dtls")]
 use dimpl::{Config, Dtls, DtlsCertificate, Output};
@@ -21,14 +23,14 @@ use ironrdp_rdpnano::bridge::{
     BridgeCloseReason, BridgeConfig, BridgeConnection, BridgeEvent, BridgePacket, BridgeRole,
 };
 use ironrdp_rdpnano::rtp::{self, RtpHeader, RtpPacket};
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant};
 use tracing::{debug, trace};
 
-use crate::driver::{AbortOnDrop, LOCAL_READ, MAX_HELD, PendingOutput, STREAM_BUFFER, sleep_until_opt};
+use crate::driver::{LocalSide, MAX_HELD, Wake, open_stream};
 
 /// Largest datagram read from the socket.
 const MAX_DATAGRAM: usize = 2048;
@@ -239,56 +241,35 @@ async fn open<D: BridgeDatagrams>(datagrams: D, options: BridgeOptions, role: Br
     let mut bridge = BridgeConnection::new(config, 0);
     bridge.start(0);
 
-    let (stream, local) = tokio::io::duplex(STREAM_BUFFER);
-    let (opened_tx, opened_rx) = oneshot::channel();
-    let driver = Driver {
-        datagrams: Arc::new(datagrams),
-        bridge,
-        learn_connection_id: role == BridgeRole::Server,
-        dtls_settings: options.dtls,
-        #[cfg(feature = "dtls")]
-        dtls: None,
-        epoch,
-        opened: Some(opened_tx),
-        #[cfg(feature = "dtls")]
-        dtls_timeout: None,
-        #[cfg(feature = "dtls")]
-        pending_records: Vec::new(),
-        #[cfg(feature = "dtls")]
-        out: vec![0; MAX_DATAGRAM],
-    };
-    // Aborted on every way out but success, including this future being dropped.
-    let task = AbortOnDrop::new(tokio::spawn(async move {
-        if let Err(error) = driver.run(local).await {
-            debug!(%error, "Bridge stopped");
+    let (stream, mtu, driver) = open_stream("bridge", options.open_timeout, |local, opened| {
+        let driver = Driver {
+            datagrams,
+            bridge,
+            learn_connection_id: role == BridgeRole::Server,
+            dtls_settings: options.dtls,
+            #[cfg(feature = "dtls")]
+            dtls: None,
+            epoch,
+            opened: Some(opened),
+            #[cfg(feature = "dtls")]
+            dtls_timeout: None,
+            #[cfg(feature = "dtls")]
+            pending_records: Vec::new(),
+            #[cfg(feature = "dtls")]
+            out: vec![0; MAX_DATAGRAM],
+        };
+        async move {
+            if let Err(error) = driver.run(local).await {
+                debug!(%error, "Bridge stopped");
+            }
         }
-    }));
-
-    let opened = tokio::time::timeout(options.open_timeout, opened_rx).await;
-    match opened {
-        Ok(Ok(Ok(mtu))) => Ok(BridgeStream {
-            stream,
-            mtu,
-            driver: task.into_inner(),
-        }),
-        Ok(Ok(Err(error))) => Err(error),
-        Ok(Err(_)) => Err(io::Error::new(
-            io::ErrorKind::ConnectionAborted,
-            "bridge stopped while opening",
-        )),
-        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "bridge did not open in time")),
-    }
-}
-
-enum Wake {
-    Datagram(usize),
-    Local(usize),
-    Delivered(io::Result<usize>),
-    Timer,
+    })
+    .await?;
+    Ok(BridgeStream { stream, mtu, driver })
 }
 
 struct Driver<D> {
-    datagrams: Arc<D>,
+    datagrams: D,
     bridge: BridgeConnection,
     learn_connection_id: bool,
     dtls_settings: BridgeDtls,
@@ -311,39 +292,26 @@ impl<D: BridgeDatagrams> Driver<D> {
 
     async fn run(mut self, local: DuplexStream) -> io::Result<()> {
         let mut datagram = vec![0; MAX_DATAGRAM];
-        let mut chunk = vec![0; LOCAL_READ];
-        let mut local_open = true;
-        let (mut local_reader, mut local_writer) = tokio::io::split(local);
-        let mut received = PendingOutput::default();
+        let mut local = LocalSide::new(local);
         loop {
             self.flush().await?;
-            if self.handle_events(&mut received, &mut local_writer).await? {
+            if self.handle_events(&mut local).await? {
                 return Ok(());
             }
-            if !local_open && self.bridge.is_flushed() {
+            if local.input_ended() && self.bridge.is_flushed() {
                 self.bridge.close();
                 self.flush().await?;
                 return Ok(());
             }
 
             let deadline = self.next_deadline();
-            // Each side waits while the other holds too much: a full send window pauses the local writer, and a
-            // local reader that falls behind pauses the socket.
-            let read_local = local_open && self.bridge.is_open() && self.bridge.queued_bytes() < MAX_HELD;
-            let read_datagrams = received.len() < MAX_HELD;
-            let datagrams = Arc::clone(&self.datagrams);
-            let wake = tokio::select! {
-                read = datagrams.recv(&mut datagram), if read_datagrams => Wake::Datagram(read?),
-                read = local_reader.read(&mut chunk), if read_local => Wake::Local(read?),
-                written = local_writer.write(received.front()), if !received.is_empty() => Wake::Delivered(written),
-                () = sleep_until_opt(deadline) => Wake::Timer,
-            };
+            let room = self.bridge.is_open() && self.bridge.queued_bytes() < MAX_HELD;
+            let wake = local.wait(self.datagrams.recv(&mut datagram), room, deadline).await?;
             let now = self.now_ms();
             match wake {
-                Wake::Datagram(length) => self.handle_datagram(now, &datagram[..length])?,
-                Wake::Local(0) => local_open = false,
-                Wake::Local(length) => self.bridge.write(&chunk[..length]).map_err(io::Error::other)?,
-                Wake::Delivered(written) => received.delivered(written)?,
+                Wake::Link(length) => self.handle_datagram(now, &datagram[..length])?,
+                Wake::Written(bytes) => self.bridge.write(bytes).map_err(io::Error::other)?,
+                Wake::Local => {}
                 Wake::Timer => {
                     self.bridge.handle_timeout(now).map_err(io::Error::other)?;
                     #[cfg(feature = "dtls")]
@@ -372,11 +340,7 @@ impl<D: BridgeDatagrams> Driver<D> {
     }
 
     /// Returns whether the bridge closed.
-    async fn handle_events(
-        &mut self,
-        received: &mut PendingOutput,
-        local: &mut WriteHalf<DuplexStream>,
-    ) -> io::Result<bool> {
+    async fn handle_events(&mut self, local: &mut LocalSide) -> io::Result<bool> {
         while let Some(event) = self.bridge.poll_event() {
             match event {
                 BridgeEvent::Probed { mtu } => {
@@ -389,7 +353,7 @@ impl<D: BridgeDatagrams> Driver<D> {
                         let _ = opened.send(Ok(self.bridge.mtu()));
                     }
                 }
-                BridgeEvent::Data(data) => received.push(data),
+                BridgeEvent::Data(data) => local.push(data),
                 BridgeEvent::Closed(reason) => {
                     debug!(?reason, "Bridge closed");
                     if let Some(opened) = self.opened.take() {
@@ -402,8 +366,7 @@ impl<D: BridgeDatagrams> Driver<D> {
                         let _ = opened.send(Err(io::Error::new(kind, format!("bridge closed: {reason:?}"))));
                     }
                     self.flush().await?;
-                    received.write_all_to(local).await?;
-                    local.shutdown().await?;
+                    local.close().await?;
                     return Ok(true);
                 }
             }

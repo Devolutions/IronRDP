@@ -147,6 +147,8 @@ test("runtime metrics retain activity and mark partial usage incomplete", async 
       requestBytes: Buffer.byteLength(JSON.stringify(requestBody), "utf8"),
       toolResultBytes: 0,
       durationMs: 0,
+      requestedModel: "test",
+      usageComplete: false,
       status: 429,
     },
     {
@@ -157,6 +159,8 @@ test("runtime metrics retain activity and mark partial usage incomplete", async 
       requestBytes: Buffer.byteLength(JSON.stringify(requestBody), "utf8"),
       toolResultBytes: 0,
       durationMs: 0,
+      requestedModel: "test",
+      usageComplete: true,
       status: 200,
       requestId: "req_safe-123",
       finishReason: "stop",

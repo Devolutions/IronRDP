@@ -672,6 +672,22 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
             (false, true) => None,
         }
     }
+
+    /// Returns the open renderers, with the IDs of their streams.
+    #[cfg(all(feature = "mmr", feature = "__test"))]
+    pub(crate) fn streams(&self) -> BTreeMap<K, Vec<StreamId>> {
+        self.renderers
+            .iter()
+            .map(|(key, renderer)| (*key, renderer.streams.keys().copied().collect()))
+            .collect()
+    }
+
+    /// Returns a renderer's volume and whether it is muted.
+    #[cfg(all(feature = "mmr", feature = "__test"))]
+    pub(crate) fn volume(&self, key: K) -> Option<(f32, bool)> {
+        let renderer = self.renderers.get(&key)?;
+        Some((renderer.volume, renderer.muted))
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

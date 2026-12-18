@@ -219,8 +219,8 @@ fn monitor_layout_is_forwarded_from_the_active_io_channel() {
 fn logon_info(session_id: u32) -> LogonInfo {
     LogonInfo {
         session_id,
-        user_name: "user".to_owned(),
-        domain_name: "domain".to_owned(),
+        user_name: "user".into(),
+        domain_name: "domain".into(),
     }
 }
 

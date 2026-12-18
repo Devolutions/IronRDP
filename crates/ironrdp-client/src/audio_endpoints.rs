@@ -36,7 +36,13 @@ pub struct AudioEndpointsConfig {
     pub sync_server_default_device: bool,
 }
 
-/// Registers the audio endpoint redirection channels.
+/// Registers the audio endpoint redirection channels for the directions that are on, and reports whether it did.
+///
+/// It registers none when the redirection is off or has no direction to carry.
+/// The connector advertises the redirection in the Client Info flags exactly when this registered the device
+/// enumerator channel.
+/// A data channel is registered only for a direction that is on, so a server that opens the other one gets
+/// `NO_LISTENER`.
 pub(crate) fn attach(
     drdynvc: DrdynvcClient,
     config: AudioEndpointsConfig,
@@ -44,10 +50,10 @@ pub(crate) fn attach(
     directions: (bool, bool),
     quality_mode: QualityMode,
     input_sender: &RdpInputSender,
-) -> DrdynvcClient {
+) -> (DrdynvcClient, bool) {
     let (playback, capture) = directions;
     if !config.enabled || !(playback || capture) {
-        return drdynvc;
+        return (drdynvc, false);
     }
     let redirection = AudioEndpointRedirection::new(
         AudioEndpointConfig {
@@ -86,5 +92,5 @@ pub(crate) fn attach(
                 .with_ordered_replies()
         });
     }
-    drdynvc
+    (drdynvc, true)
 }

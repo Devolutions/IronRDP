@@ -584,10 +584,13 @@ fn client_reopened_by_the_server_waits_for_new_caps() {
 /// [MS-RDPEDISP 2.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/8989a211-984e-4ecc-80f3-60694fc4b476
 // oracle: regression #2782
 // oracle: spec MS-RDPEDISP §2.2.2.1
+// oracle: mutant keeping the Display Control channel open after refusing an oversized message
 #[test]
 fn client_refuses_a_data_first_declaring_more_than_its_bound() {
     use ironrdp_core::encode_vec;
-    use ironrdp_dvc::pdu::{CreateRequestPdu, DataFirstPdu, DrdynvcDataPdu, DrdynvcServerPdu};
+    use ironrdp_dvc::pdu::{
+        ClosePdu, CreateRequestPdu, DataFirstPdu, DrdynvcClientPdu, DrdynvcDataPdu, DrdynvcServerPdu,
+    };
     use ironrdp_svc::SvcProcessor as _;
 
     let mut client =
@@ -620,7 +623,17 @@ fn client_refuses_a_data_first_declaring_more_than_its_bound() {
             .ready()
     };
 
-    assert!(client.process(&data_first(4 * 1024 + 1)).is_err());
+    // The client closes only this channel, and the server can open it again.
+    let responses = client
+        .process(&data_first(4 * 1024 + 1))
+        .expect("an oversized message closes its channel");
+    assert_eq!(responses.len(), 1);
+    assert_eq!(
+        decode::<DrdynvcClientPdu>(&responses[0].encode_unframed_pdu().unwrap()).unwrap(),
+        DrdynvcClientPdu::Close(ClosePdu::new(1))
+    );
+    assert!(client.get_dvc::<DisplayControlClient>().is_none());
+    client.process(&create).expect("the server opens the channel again");
     assert!(!ready(&client));
 
     // A message of exactly the bound is still reassembled.
