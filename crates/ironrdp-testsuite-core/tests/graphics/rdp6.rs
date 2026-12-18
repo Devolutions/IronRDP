@@ -1,4 +1,7 @@
-use ironrdp_graphics::rdp6::{BitmapDecodeError, BitmapStreamDecoder, BitmapStreamEncoder, RgbAChannels};
+use ironrdp_graphics::rdp6::{
+    BitmapDecodeError, BitmapEncodeError, BitmapStreamDecoder, BitmapStreamEncoder, RgbAChannels, RgbChannels,
+    RleEncodeError,
+};
 use proptest::prelude::*;
 use rstest::rstest;
 
@@ -112,4 +115,123 @@ fn rle_body_one_byte_below_minimum_size_is_rejected(
     );
 
     assert!(matches!(result, Err(BitmapDecodeError::InvalidUncompressedDataSize)));
+}
+
+fn assert_rle_rgb24_round_trip(rgb: &[u8], width: usize, height: usize) {
+    let mut wire = vec![0; 2 + 2 * rgb.len()];
+    let written = BitmapStreamEncoder::new(width, height)
+        .encode_bitmap::<RgbChannels>(rgb, &mut wire, true)
+        .expect("destination buffer holds worst-case RLE output");
+
+    let mut decoded = Vec::new();
+    BitmapStreamDecoder::default()
+        .decode_bitmap_stream_to_rgb24(&wire[..written], &mut decoded, width, height)
+        .expect("encoded RLE bitmap must decode");
+
+    assert_eq!(decoded, rgb);
+}
+
+// oracle: property round-trip of identical adjacent rows across the fast-path threshold (width 4) and long-run boundaries.
+#[rstest]
+#[case::width_1(1)]
+#[case::width_2(2)]
+#[case::width_3(3)]
+#[case::width_4(4)]
+#[case::width_16(16)]
+#[case::width_17(17)]
+#[case::width_18(18)]
+#[case::width_19(19)]
+#[case::width_20(20)]
+#[case::width_48(48)]
+#[case::width_64(64)]
+fn rle_identical_adjacent_rows_round_trip(#[case] width: usize) {
+    let row_a: Vec<u8> = (0..width)
+        .flat_map(|x| {
+            let base = u8::try_from((x * 13) % 256).expect("value fits in u8");
+            [base, base.wrapping_add(73), 255u8.wrapping_sub(base)]
+        })
+        .collect();
+    let row_b: Vec<u8> = (0..width)
+        .flat_map(|x| {
+            let base = u8::try_from((x * 29 + 128) % 256).expect("value fits in u8");
+            [base, base.wrapping_sub(1), base.wrapping_add(127)]
+        })
+        .collect();
+
+    // Repeat row_a twice, switch to row_b, then repeat row_b to verify row-buffer swapping after both branches.
+    let mut rgb = Vec::with_capacity(row_a.len() * 5);
+    rgb.extend_from_slice(&row_a);
+    rgb.extend_from_slice(&row_a);
+    rgb.extend_from_slice(&row_a);
+    rgb.extend_from_slice(&row_b);
+    rgb.extend_from_slice(&row_b);
+
+    assert_rle_rgb24_round_trip(&rgb, width, 5);
+}
+
+// oracle: property round-trip of scanline run-slicing boundaries and long-run remainder encoding.
+#[rstest]
+#[case::runs_of_2_3_4_and_trailing_raw(&[7, 7, 1, 8, 8, 8, 2, 9, 9, 9, 9, 3, 4, 4, 4])]
+#[case::trailing_run_of_4(&[1, 2, 3, 9, 9, 9, 9])]
+#[case::back_to_back_runs(&[1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3])]
+#[case::raw_over_15_before_run(&[
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 42, 42, 42, 42, 42,
+])]
+#[case::long_run_remainder_1(&[5; 17])]
+#[case::long_run_remainder_2(&[5; 18])]
+#[case::long_run_remainder_3(&[5; 19])]
+#[case::long_run_remainder_4(&[5; 20])]
+#[case::long_run_63(&[5; 63])]
+#[case::long_run_64(&[5; 64])]
+fn rle_scanline_run_slicing_round_trip(#[case] plane: &[u8]) {
+    let rgb: Vec<u8> = plane
+        .iter()
+        .flat_map(|&v| [v, v.wrapping_add(1), 255u8.wrapping_sub(v)])
+        .collect();
+
+    assert_rle_rgb24_round_trip(&rgb, plane.len(), 1);
+}
+
+// oracle: property round-trip covering all 256 signed delta values (MS-RDPEGDI 3.1.9.2.1), including wrapping subtraction.
+#[test]
+fn rle_signed_delta_wraparound_round_trip() {
+    let width = 256;
+    let mut rgb = Vec::with_capacity(width * 3 * 3);
+
+    // Row 0: baseline values.
+    for x in 0..width {
+        let v = u8::try_from(x).expect("x is in 0..256");
+        rgb.extend_from_slice(&[0, 200, v]);
+    }
+    // Row 1: every delta 0..=255 from 0, from 200 (wrapping across 0/255), and negated from x.
+    for x in 0..width {
+        let v = u8::try_from(x).expect("x is in 0..256");
+        rgb.extend_from_slice(&[v, 200u8.wrapping_add(v), 0u8.wrapping_sub(v)]);
+    }
+    // Row 2: reverse deltas back toward the row 0 values.
+    for x in 0..width {
+        let v = u8::try_from(x).expect("x is in 0..256");
+        rgb.extend_from_slice(&[0, 200, v]);
+    }
+
+    assert_rle_rgb24_round_trip(&rgb, width, 3);
+}
+
+// oracle: mutant accepting a truncated scanline or zero-width plane instead of returning NotEnoughBytes.
+#[rstest]
+#[case::partial_first_scanline(8, 1, 5)]
+#[case::zero_width_plane(0, 1, 0)]
+fn rle_truncated_scanline_is_rejected(#[case] width: usize, #[case] height: usize, #[case] count: usize) {
+    let mut wire = vec![0; 64];
+    let samples = 0..u8::try_from(count).expect("count fits in u8");
+    let result = BitmapStreamEncoder::new(width, height).encode_channels_stream(
+        (samples.clone(), samples.clone(), samples),
+        &mut wire,
+        true,
+    );
+
+    assert!(matches!(
+        result,
+        Err(BitmapEncodeError::Rle(RleEncodeError::NotEnoughBytes))
+    ));
 }
