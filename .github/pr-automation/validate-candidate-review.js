@@ -1,8 +1,8 @@
 "use strict";
 
 const {
-  MAXIMUM_GITHUB_INTEGER, REPO_PATH, SHA, exactKeys, invalid, linesAreInRange, linesAreValidated,
-  normalizeText, parseJson,
+  MAXIMUM_GITHUB_INTEGER, REPO_PATH, REVIEW_PROSE_RULE, SHA, exactKeys, invalid, linesAreInRange, linesAreValidated,
+  normalizeReviewProse, normalizeText, parseJson,
   unicodeLength,
 } = require("./validation");
 const { REVIEWER_ORDER: REVIEWERS, SPECIALIST_FINDING_LIMITS } = require("./routing");
@@ -11,6 +11,11 @@ const SEVERITIES = new Set(["critical", "high", "medium", "low"]);
 const FINDING_ID = /^[a-z][a-z0-9-]{0,63}$/;
 const PROTOCOL_ID = /^(?:MS|MC)-[A-Z0-9]+$/;
 const SECTION = /^[0-9]+(?:\.[0-9]+)*$/;
+const CANDIDATE_PROPERTIES = require("./schemas/candidate-review.json").properties;
+const FINDING_PROPERTIES = CANDIDATE_PROPERTIES.findings.items.properties;
+const MAX_SUMMARY_LENGTH = CANDIDATE_PROPERTIES.summary.maxLength;
+const MAX_TITLE_LENGTH = FINDING_PROPERTIES.title.maxLength;
+const MAX_RATIONALE_LENGTH = FINDING_PROPERTIES.rationale.maxLength;
 const FINDING_KEYS = [
   "id", "question", "severity", "path", "start_line", "end_line", "title", "rationale",
   "confidence", "references",
@@ -40,8 +45,10 @@ function normalizeCandidateReview(raw, {
     return invalid("invalid candidate review object");
   }
 
-  const summary = normalizeText(value.summary, 1000);
-  if (!summary) return invalid("invalid candidate review summary");
+  const summary = normalizeReviewProse(value.summary, MAX_SUMMARY_LENGTH);
+  if (!summary) {
+    return invalid(`invalid candidate review summary, must be ${REVIEW_PROSE_RULE}, within ${MAX_SUMMARY_LENGTH} characters`);
+  }
 
   const paths = new Set(changedPaths);
   const ids = new Set();
@@ -51,12 +58,18 @@ function normalizeCandidateReview(raw, {
 
     const id = normalizeText(finding.id, 64);
     const path = typeof finding.path === "string" ? finding.path : null;
-    const title = normalizeText(finding.title, 200);
-    const rationale = normalizeText(finding.rationale, 1200);
+    const title = normalizeReviewProse(finding.title, MAX_TITLE_LENGTH);
+    const rationale = normalizeReviewProse(finding.rationale, MAX_RATIONALE_LENGTH);
+    if (!title) {
+      return invalid(`candidate finding title must be ${REVIEW_PROSE_RULE}, within ${MAX_TITLE_LENGTH} characters`);
+    }
+    if (!rationale) {
+      return invalid(`candidate finding rationale must be ${REVIEW_PROSE_RULE}, within ${MAX_RATIONALE_LENGTH} characters`);
+    }
     if (!id || !FINDING_ID.test(id) || ids.has(id) ||
         typeof finding.question !== "boolean" || !SEVERITIES.has(finding.severity) ||
         path === null || unicodeLength(path) > 300 || path.includes("\\") ||
-        !REPO_PATH.test(path) || !paths.has(path) || !title || !rationale ||
+        !REPO_PATH.test(path) || !paths.has(path) ||
         !Number.isFinite(finding.confidence) || finding.confidence < 0 || finding.confidence > 1 ||
         !Array.isArray(finding.references) || finding.references.length > 5 ||
         (value.reviewer !== "protocol" && finding.references.length !== 0)) {
