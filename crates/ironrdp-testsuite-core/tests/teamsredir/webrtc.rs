@@ -271,6 +271,16 @@ fn ids_convert_as_windows_app_reads_them(#[case] written: &str, #[case] expected
     assert_eq!(call_id(written), expected);
 }
 
+// oracle: contract crates/ironrdp-teamsredir/PROTOCOL.md §Not recovered (IronRDP reads an ID string with leading white space, a sign, or more digits than 64 bits hold as 0, since how the plugin's swscanf reads them was not traced)
+#[rstest]
+#[case::minus_sign(r#""-1""#)]
+#[case::plus_sign(r#""+7""#)]
+#[case::leading_white_space(r#"" 12""#)]
+#[case::digits_beyond_64_bits(r#""18446744073709551616""#)]
+fn id_strings_whose_reading_was_not_traced_read_as_zero(#[case] written: &str) {
+    assert_eq!(call_id(written), 0);
+}
+
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Framing (numbers are read as doubles)
 #[test]
 fn whole_numbers_written_with_a_fraction_read_as_integers() {

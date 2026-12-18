@@ -548,6 +548,23 @@ fn video_element_takes_the_geometry_of_the_mapping_it_names() {
     assert_eq!(renderer.last(ELEMENT_ID).geometry, None);
 }
 
+// oracle: contract crates/ironrdp-teamsredir/PROTOCOL.md §Framing (IronRDP converts only the envelope IDs and the arguments of notifyVisibilityChanged, so an argument member of another JSON type reads as its default)
+#[test]
+fn other_argument_members_of_another_type_read_as_their_default() {
+    let tracked = VideoGeometry::new();
+    let renderer = Arc::new(RecordedElements::default());
+    let (mut backend, _messages) = placing_backend(&tracked, &renderer);
+    call_element(&mut backend, method::CREATE_MEDIA_ELEMENT, vec![json!("video")]);
+
+    call_element(&mut backend, "setAttribute", vec![json!("autoplay"), json!(1)]);
+    assert!(!renderer.last(ELEMENT_ID).playing, "a number is not converted");
+    call_element(&mut backend, "setAttribute", vec![json!({"autoplay": "true"})]);
+    assert!(!renderer.last(ELEMENT_ID).playing, "a string is not converted");
+
+    call_element(&mut backend, "setAttribute", vec![json!("autoplay"), json!(true)]);
+    assert!(renderer.last(ELEMENT_ID).playing, "a boolean is read");
+}
+
 // oracle: reference MsRdcWebRTCAddIn.dll 3.1.2609.30001 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Video element placement (renderHintId is read only for elements created with the video kind)
 #[test]
 fn only_video_elements_bind_a_mapping() {

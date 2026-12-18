@@ -765,28 +765,28 @@ fn take_u64(object: &mut Map<String, Value>, context: &'static str, member: &'st
             if let Some(integer) = number.as_i64() {
                 return integer.cast_unsigned();
             }
-            if let Some(number) = number.as_f64() {
-                // A JSON text cannot write a NaN or an infinity, which Windows App reads as the default.
-                if (0.0..TWO_POW_64).contains(&number) {
-                    #[expect(
-                        clippy::as_conversions,
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss,
-                        reason = "the number is in [0, 2^64), where the cast truncates toward zero"
-                    )]
-                    return number as u64;
-                }
-                if (-TWO_POW_63..0.0).contains(&number) {
-                    #[expect(
-                        clippy::as_conversions,
-                        clippy::cast_possible_truncation,
-                        reason = "the number is in [-2^63, 0), where the cast truncates toward zero"
-                    )]
-                    return (number as i64).cast_unsigned();
-                }
-                if number.is_finite() {
-                    return OUT_OF_RANGE;
-                }
+            // Any other number is held as a double. A JSON text cannot write a NaN or an infinity, which Windows App
+            // reads as the default.
+            let number = number.as_f64().unwrap_or(f64::NAN);
+            if (0.0..TWO_POW_64).contains(&number) {
+                #[expect(
+                    clippy::as_conversions,
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "the number is in [0, 2^64), where the cast truncates toward zero"
+                )]
+                return number as u64;
+            }
+            if (-TWO_POW_63..0.0).contains(&number) {
+                #[expect(
+                    clippy::as_conversions,
+                    clippy::cast_possible_truncation,
+                    reason = "the number is in [-2^63, 0), where the cast truncates toward zero"
+                )]
+                return (number as i64).cast_unsigned();
+            }
+            if number.is_finite() {
+                return OUT_OF_RANGE;
             }
         }
         Value::Bool(boolean) => return u64::from(*boolean),
