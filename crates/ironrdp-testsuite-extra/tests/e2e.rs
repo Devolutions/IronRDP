@@ -7334,7 +7334,12 @@ fn logon_notification(info: &SaveSessionInfoPdu) -> Option<(InfoType, Option<(St
     let logon = match &info.info_data {
         InfoData::LogonInfoV1(LogonInfoVersion1 { logon_info })
         | InfoData::LogonInfoV2(LogonInfoVersion2 { logon_info }) => {
-            Some((logon_info.user_name.clone(), logon_info.domain_name.clone()))
+            let [user, domain] = [&logon_info.user_name, &logon_info.domain_name].map(|name| {
+                name.to_native()
+                    .expect("test server sends valid logon names")
+                    .into_owned()
+            });
+            Some((user, domain))
         }
         InfoData::PlainNotify => None,
         InfoData::LogonExtended(_) => return None,
