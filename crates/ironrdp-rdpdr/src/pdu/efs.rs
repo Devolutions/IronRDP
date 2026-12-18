@@ -731,17 +731,17 @@ pub const PRINTER_CAPABILITY_VERSION_01: u32 = 0x0000_0001;
 /// The port capability set has no body beyond its header.
 pub const PORT_CAPABILITY_VERSION_01: u32 = 0x0000_0001;
 
-/// [MS-RDPEPC 2.2.2.3] RDPDR_PRINTER_ANNOUNCE flag: ASCII encoding for the DriverName.
+/// [MS-RDPEPC 2.2.2.1] RDPDR_PRINTER_ANNOUNCE flag: ASCII encoding for the DriverName.
 ///
-/// [2.2.2.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/2057a02f-57d5-47db-9a32-e337ac3f50e9
+/// [MS-RDPEPC 2.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/
 pub const RDPDR_PRINTER_ANNOUNCE_FLAG_ASCII: u32 = 0x0000_0001;
-/// [MS-RDPEPC 2.2.2.3] RDPDR_PRINTER_ANNOUNCE flag: this printer is the default.
+/// [MS-RDPEPC 2.2.2.1] RDPDR_PRINTER_ANNOUNCE flag: this printer is the default.
 pub const RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER: u32 = 0x0000_0002;
-/// [MS-RDPEPC 2.2.2.3] RDPDR_PRINTER_ANNOUNCE flag: the printer is a network printer.
+/// [MS-RDPEPC 2.2.2.1] RDPDR_PRINTER_ANNOUNCE flag: the printer is a network printer.
 pub const RDPDR_PRINTER_ANNOUNCE_FLAG_NETWORKPRINTER: u32 = 0x0000_0004;
-/// [MS-RDPEPC 2.2.2.3] RDPDR_PRINTER_ANNOUNCE flag: the printer is a Terminal Services printer.
+/// [MS-RDPEPC 2.2.2.1] RDPDR_PRINTER_ANNOUNCE flag: the printer is a Terminal Services printer.
 pub const RDPDR_PRINTER_ANNOUNCE_FLAG_TSPRINTER: u32 = 0x0000_0008;
-/// [MS-RDPEPC 2.2.2.3] RDPDR_PRINTER_ANNOUNCE flag: the server should expect XPS output.
+/// [MS-RDPEPC 2.2.2.1] RDPDR_PRINTER_ANNOUNCE flag: the server should expect XPS output.
 pub const RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT: u32 = 0x0000_0010;
 
 /// Highest `PRN<n>` port number that fits the 7-character preferred DOS name.
@@ -2739,12 +2739,14 @@ impl DeviceCreateRequest {
     }
 }
 
-/// Server Create Request (`DR_PRN_CREATE_REQ`, MS-RDPEPC 2.2.2.7).
+/// Server Create Request (`DR_PRN_CREATE_REQ`, [2.2.2.7]).
 ///
 /// A [`DeviceCreateRequest`] cannot carry this request: its encoding always ends the path with a NUL terminator, which
 /// makes PathLength 2 for an empty path, while a printer create has no path and MUST write PathLength 0.
 /// The other fields are unused and ignored by the client (MS-RDPEPC 2.2.2.7); they take the values of the Windows
 /// request in the specification's example (MS-RDPEPC 4.1.7).
+///
+/// [2.2.2.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/
 #[derive(Debug, PartialEq, Clone)]
 pub(crate) struct PrinterCreateRequest {
     /// The MajorFunction field in this header MUST be set to IRP_MJ_CREATE.
