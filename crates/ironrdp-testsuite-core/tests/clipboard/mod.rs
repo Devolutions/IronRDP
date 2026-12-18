@@ -535,3 +535,56 @@ fn file_list_pdu_ms() {
 
     assert_eq!(&encoded, input);
 }
+
+// oracle: spec MS-RDPECLIP §2.2.2.3 requires a terminated path within the 520-byte field.
+#[test]
+fn temporary_directory_reserves_a_terminator() {
+    use ironrdp_cliprdr::pdu::ClientTemporaryDirectory;
+    let path = format!("C:\\{}{}", "a".repeat(254), "\u{1f600}");
+    let directory = ClientTemporaryDirectory::new(&path).unwrap();
+    assert_eq!(directory.temporary_directory_path().unwrap(), path);
+    assert!(ClientTemporaryDirectory::new(&format!("{path}b")).is_err());
+    assert!(ClientTemporaryDirectory::new("C:\\a\0b").is_err());
+}
+
+// oracle: spec MS-RDPECLIP §2.2.5.2.3.1. The receiver would truncate the name at the first embedded null.
+#[test]
+fn file_descriptor_rejects_embedded_nulls() {
+    let file = ironrdp_cliprdr::pdu::FileDescriptor::new("safe\0other");
+    assert!(ironrdp_core::encode_vec(&file).is_err());
+}
+
+// oracle: mutant drops the last complete unit of an unterminated field
+#[test]
+fn clipboard_names_keep_all_unterminated_units() {
+    assert_clipboard_names(&[b'A', 0].repeat(260), &"A".repeat(260));
+}
+
+// oracle: spec MS-RDPECLIP §2.2.2.3 and §2.2.5.2.3.1 require null-terminated fields.
+#[test]
+fn clipboard_names_stop_at_the_first_null() {
+    let mut name = [b'A', 0].repeat(260);
+    name[2] = 0;
+    assert_clipboard_names(&name, "A");
+}
+
+fn assert_clipboard_names(name: &[u8], expected: &str) {
+    use ironrdp_cliprdr::pdu::{ClientTemporaryDirectory, FileDescriptor};
+    let mut descriptor = vec![0; 72];
+    descriptor.extend_from_slice(name);
+    let file = ironrdp_core::decode::<FileDescriptor>(&descriptor).unwrap();
+    assert_eq!(file.name, expected);
+
+    let mut directory = vec![0; 2];
+    directory.extend_from_slice(&520u32.to_le_bytes());
+    directory.extend_from_slice(name);
+    let dir = ironrdp_core::decode::<ClientTemporaryDirectory<'_>>(&directory).unwrap();
+    assert_eq!(dir.temporary_directory_path().unwrap(), expected);
+}
+
+// oracle: spec Standard Clipboard Formats, CF_UNICODETEXT ends at the first null character.
+#[test]
+fn unicode_clipboard_text_ignores_invalid_units_after_the_terminator() {
+    let response = FormatDataResponse::new_data(vec![65, 0, 0, 0, 0, 0xd8]);
+    assert_eq!(response.to_unicode_string().unwrap(), "A");
+}

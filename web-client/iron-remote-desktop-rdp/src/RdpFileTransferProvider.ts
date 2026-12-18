@@ -1,5 +1,5 @@
 import { Extension } from '../../../crates/ironrdp-web/pkg/ironrdp_web';
-import type { FileInfo, FileContentsRequest, FileContentsResponse } from './FileTransfer';
+import { validateFileOffer, type FileInfo, type FileContentsRequest, type FileContentsResponse } from './FileTransfer';
 import { FileContentsFlags } from './FileContentsFlags';
 import {
     filesAvailableCallback,
@@ -705,6 +705,7 @@ export class RdpFileTransferProvider {
      *
      * @param files - Array of File objects to upload
      * @returns Handle with synchronous transferIds and async completion
+     * @throws If a path is rooted or a name cannot fit the clipboard field, the entire batch is rejected.
      *
      * @example
      * ```typescript
@@ -715,6 +716,9 @@ export class RdpFileTransferProvider {
      * ```
      */
     uploadFiles(files: File[] | DroppedFile[]): UploadHandle {
+        const dropped = RdpFileTransferProvider.normalizeToDroppedFiles(files);
+        validateFileOffer(dropped);
+
         // A new paste supersedes the previous offer (MS-RDPECLIP §3.1.1.1), so tear down any
         // existing batch instead of throwing.
         if (this.uploadState !== undefined) {
@@ -723,9 +727,6 @@ export class RdpFileTransferProvider {
 
         // New upload supersedes any retained files from a previous batch
         this.retainedFiles = undefined;
-
-        // Normalize: accept both plain File[] (backward compat) and DroppedFile[]
-        const dropped: DroppedFile[] = RdpFileTransferProvider.normalizeToDroppedFiles(files);
 
         // Generate unique transfer IDs for each entry in the batch
         const transferIds = new Map<number, number>();

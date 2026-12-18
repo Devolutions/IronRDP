@@ -24,6 +24,7 @@ __test = ["dep:visibility"]
 [dependencies]
 ironrdp-core = { path = "../ironrdp-core", version = "0.3" } # public
 ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11.1" } # public
+ironrdp-str = { path = "../ironrdp-str", version = "0.2.1" }
 ironrdp-svc = { path = "../ironrdp-svc", version = "0.10.1" } # public
 tracing = { version = "0.1", features = ["log"] }
 bitflags = "2.11"

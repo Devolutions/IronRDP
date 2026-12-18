@@ -129,3 +129,18 @@ fn to_wire_units_from_native_encodes_correctly() {
     let units = s.to_wire_units();
     assert_eq!(units.as_ref(), &[0xD83Du16, 0xDE00u16]);
 }
+
+// oracle: mutant. A bytewise null scan would cut the surrogate at the unaligned pair of zero bytes.
+#[test]
+fn bounded_null_scan_keeps_complete_opaque_units() {
+    let field = UnframedString::from_null_terminated_bytes(&[65, 0, 0, 0xd8, 0, 0, 66, 0]);
+    assert_eq!(field.to_wire_units().as_ref(), &[65, 0xd800]);
+    assert!(field.to_native().is_err());
+}
+
+// oracle: mutant. A trailing byte cannot form a complete UTF-16 unit.
+#[test]
+fn bounded_null_scan_ignores_a_partial_final_unit() {
+    let unterminated = UnframedString::from_null_terminated_bytes(&[65, 0, 66]);
+    assert_eq!(unterminated.to_native().unwrap(), "A");
+}

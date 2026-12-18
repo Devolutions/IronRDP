@@ -1634,11 +1634,12 @@ impl<R: Role> Cliprdr<R> {
     /// ## Validation
     ///
     /// Per [MS-RDPECLIP] 2.2.5.2.3.1, file names are validated against the following constraints:
-    /// - Maximum length: 259 characters (leaving room for null terminator in 260-character field)
+    /// - At most 259 UTF-16 units including the relative path and separator, with no embedded nulls
     /// - File name must not be empty
     ///
-    /// Invalid file descriptors are logged and skipped; if all descriptors are invalid,
-    /// an empty file list is sent.
+    /// An embedded null rejects the whole offer so filtering cannot shift backend file indices.
+    /// Other invalid descriptors are logged and skipped.
+    /// Backends must apply the same filters when retaining handles for indexed requests.
     ///
     /// [2.2.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeclip/9c01c966-e09b-438d-9391-ce31f3caddc3
     pub fn initiate_file_copy(&mut self, files: Vec<FileDescriptor>) -> PduResult<CliprdrSvcMessages<R>> {
@@ -1657,29 +1658,26 @@ impl<R: Role> Cliprdr<R> {
             ));
         }
 
-        // [MS-RDPECLIP] 2.2.5.2.3.1 - Validate file descriptors per spec requirements
-        // fileName field is 520 bytes = 260 Unicode characters (including null terminator)
-        const MAX_FILENAME_LEN: usize = 259;
-
         let file_clip_no_file_paths = self
             .capabilities
             .flags()
             .contains(ClipboardGeneralCapabilityFlags::FILECLIP_NO_FILE_PATHS);
 
+        if files.iter().any(|file| {
+            file.name.contains('\0') || file.relative_path.as_deref().is_some_and(|path| path.contains('\0'))
+        }) {
+            return Err(ironrdp_pdu::PduError::new(
+                "initiate_file_copy",
+                ironrdp_pdu::PduErrorKind::Other {
+                    description: "clipboard file path contains an embedded null",
+                },
+            ));
+        }
+
         let original_count = files.len();
         let validated_files: Vec<FileDescriptor> = files
             .into_iter()
             .filter(|file| {
-                // Compute the wire name length in UTF-16 code units without allocating,
-                // matching FileDescriptor::encode. The wire name is
-                // "relative_path\name" (or just "name" when there is no path).
-                let wire_len = match &file.relative_path {
-                    Some(path) if !path.is_empty() => {
-                        path.encode_utf16().count() + 1 /* backslash */ + file.name.encode_utf16().count()
-                    }
-                    _ => file.name.encode_utf16().count(),
-                };
-
                 // The wire name's absolute-path prefix comes from the first
                 // component, so check the relative_path (if present) or the
                 // name directly - no allocation needed.
@@ -1691,14 +1689,8 @@ impl<R: Role> Cliprdr<R> {
                 if file.name.is_empty() {
                     warn!(name = %file.name, "Skipping file with empty name");
                     false
-                } else if MAX_FILENAME_LEN < wire_len {
-                    warn!(
-                        name = %file.name,
-                        path = ?file.relative_path,
-                        wire_length = wire_len,
-                        max_length = MAX_FILENAME_LEN,
-                        "Skipping file with wire name exceeding maximum length"
-                    );
+                } else if !file.wire_name_fits() {
+                    warn!(name = ?file.name, path = ?file.relative_path, "Skipping file with an oversized wire name");
                     false
                 } else if file_clip_no_file_paths && wire_is_absolute {
                     warn!(

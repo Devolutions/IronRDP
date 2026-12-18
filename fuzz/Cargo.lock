@@ -577,6 +577,7 @@ dependencies = [
  "bitflags",
  "ironrdp-core",
  "ironrdp-pdu",
+ "ironrdp-str",
  "ironrdp-svc",
  "tracing",
 ]

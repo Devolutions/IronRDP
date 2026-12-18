@@ -81,3 +81,24 @@ export interface FileContentsResponse {
      */
     data: Uint8Array;
 }
+
+/** Reject a whole offer before filtering in Rust could renumber the peer's file requests. */
+export function validateFileOffer(files: readonly Pick<FileInfo, 'name' | 'path'>[]): void {
+    files.forEach(({ name, path = '' }, index) => {
+        // The Web API accepts relative paths only, regardless of the negotiated capabilities.
+        const rooted = (part: string): boolean =>
+            part.startsWith('/') || part.startsWith('\\') || /^[A-Za-z]:/.test(part);
+        // cFileName reserves one of 260 UTF-16 units for NUL.
+        const length = name.length + (path.length > 0 ? path.length + 1 : 0);
+        if (
+            rooted(name) ||
+            rooted(path) ||
+            name.length === 0 ||
+            length >= 260 ||
+            name.includes('\0') ||
+            path.includes('\0')
+        ) {
+            throw new Error('Invalid clipboard file at index ' + index);
+        }
+    });
+}

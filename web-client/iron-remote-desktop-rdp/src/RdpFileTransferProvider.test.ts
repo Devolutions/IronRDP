@@ -1749,3 +1749,42 @@ describe('download flow edge cases', () => {
         provider.dispose();
     });
 });
+
+// oracle: mutant. Replacing the active handles before validation serves the wrong bytes.
+it('keeps serving the active file after rejecting an invalid replacement', async () => {
+    const { provider, session } = setupProvider();
+    const { completion } = provider.uploadFiles([new File(['right'], 'good.txt')]);
+    expect(session.invokeExtension).toHaveBeenCalledWith({
+        ident: 'initiate_file_copy',
+        value: [expect.objectContaining({ name: 'good.txt' })],
+    });
+    expect(() => provider.uploadFiles([new File(['wrong'], '\\rooted')])).toThrow('Invalid clipboard file at index 0');
+    // @ts-expect-error - private callback driven by the WASM layer
+    provider.handleFileContentsRequest({ streamId: 1, index: 0, flags: 2, position: 0, size: 5 });
+    await completion;
+    expect(session.invokeExtension).toHaveBeenCalledWith({
+        ident: 'submit_file_contents',
+        value: { stream_id: 1, is_error: false, data: new Uint8Array([114, 105, 103, 104, 116]) },
+    });
+});
+
+// oracle: spec MS-RDPECLIP §2.2.5.2.3.1 requires a terminated name in 260 UTF-16 units.
+// oracle: mutant. Filtering a bad entry shifts later handles onto the wrong request indices.
+it.each(['bad\0name', '\u{1f600}'.repeat(130), 'C:notes.txt', '/file', '\\\\server\\file'])(
+    'rejects the entire offer before an invalid entry can shift file indices (%s)',
+    (name) => {
+        const { provider, session } = setupProvider();
+        expect(() => provider.uploadFiles([new File(['wrong'], name), new File(['right'], 'good.txt')])).toThrow(
+            'Invalid clipboard file at index 0',
+        );
+        expect(session.invokeExtension).not.toHaveBeenCalled();
+    },
+);
+
+// oracle: mutant. Checking only the basename admits a rooted parent directory.
+it('rejects a rooted directory path before advertising files', () => {
+    const { provider, session } = setupProvider();
+    const entry = { file: null, name: 'dir', path: '\\rooted', size: 0, lastModified: 0, isDirectory: true };
+    expect(() => provider.uploadFiles([entry])).toThrow('Invalid clipboard file at index 0');
+    expect(session.invokeExtension).not.toHaveBeenCalled();
+});
