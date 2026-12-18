@@ -310,7 +310,7 @@ ironrdp-rdpecam-native = { path = "../ironrdp-rdpecam-native", version = "0.3", 
 ironrdp-egfx-native = { path = "../ironrdp-egfx-native", version = "0.3" }
 ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.9", optional = true }
 ironrdp-rdpexps = { path = "../ironrdp-rdpexps", version = "0.1.0", optional = true }
-ironrdp-sspi-native = { path = "../ironrdp-sspi-native", version = "0.0.0", optional = true }
+ironrdp-sspi-native = { path = "../ironrdp-sspi-native", version = "0.1.0", optional = true }
 socket2 = "0.6"
 uuid = "1"
 # The local time zone comes from Win32; the features that need more of the API add it.

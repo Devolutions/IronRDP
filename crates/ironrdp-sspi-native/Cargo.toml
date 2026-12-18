@@ -1,7 +1,6 @@
 [package]
 name = "ironrdp-sspi-native"
-version = "0.0.0"
-publish = false
+version = "0.1.0"
 readme = "README.md"
 description = "Windows SSPI security packages for IronRDP authentication"
 edition.workspace = true
