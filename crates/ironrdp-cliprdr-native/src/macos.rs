@@ -203,6 +203,7 @@ pub struct MacClipboard {
     remote_queue: VecDeque<RemoteFormat>,
     remote_pending: Option<RemoteFormat>,
     remote_pending_since: Option<Instant>,
+    /// INVARIANT: Holds the pasteboard change count expected for the pending remote file list response.
     remote_file_list_expected: Option<isize>,
     session_id: u64,
     /// INVARIANT: A stream ID is never reused within this clipboard session.
@@ -337,11 +338,12 @@ impl MacClipboard {
                 self.local_file_snapshots.remove(&data_id.0);
             }
             BackendEvent::RemoteFileList { files, clip_data_id } => {
+                let expected = self.remote_file_list_expected.take();
                 if !self.can_stream_files() {
                     warn!("remote offered files without negotiated file clipboard support");
                     return;
                 }
-                let Some(expected) = self.remote_file_list_expected.take() else {
+                let Some(expected) = expected else {
                     debug!("Ignoring remote file list without a pending request");
                     return;
                 };
@@ -360,18 +362,22 @@ impl MacClipboard {
         }
     }
 
+    fn reset_active_offers(&mut self) {
+        self.clear_lazy_offer();
+        self.remote_queue.clear();
+        self.remote_pending = None;
+        self.remote_pending_since = None;
+        self.local_files.clear();
+    }
+
     fn handle_remote_copy(&mut self, formats: Vec<ClipboardFormat>) {
         let file_list = formats
             .iter()
             .find(|format| is_file_list_format(format))
             .map(ClipboardFormat::id);
 
-        self.clear_lazy_offer();
-        self.remote_queue.clear();
-        self.remote_pending = None;
-        self.remote_pending_since = None;
+        self.reset_active_offers();
         self.remote_file_list_expected = None;
-        self.local_files.clear();
         // The remote clipboard replaced whatever was local. Clear the old
         // file URLs immediately; for a file list, the placeholders are
         // published again once the descriptors arrive. Text and images are
@@ -411,12 +417,8 @@ impl MacClipboard {
     }
 
     fn advertise_local(&mut self) {
-        self.clear_lazy_offer();
-        self.remote_queue.clear();
-        self.remote_pending = None;
-        self.remote_pending_since = None;
+        self.reset_active_offers();
         self.remote_file_list_expected = None;
-        self.local_files.clear();
 
         if self.offer_files() {
             return;
@@ -444,8 +446,11 @@ impl MacClipboard {
     /// Embedders managing their own pasteboard call this instead of forwarding format callbacks to the backend.
     /// Skip `on_ready`, `on_request_format_list`, and format data callbacks when driving the pasteboard directly.
     /// Forward negotiated capabilities, locks, and file contents, and keep calling [`Self::poll`].
-    /// Returns false if there are no files to offer.
+    /// Retires any active unlocked offer and returns false if there are no files to offer.
     pub fn offer_files(&mut self) -> bool {
+        self.remote_file_list_expected = None;
+        self.clear_lazy_offer();
+        self.local_files.clear();
         if !self.can_stream_files() {
             return false;
         }
@@ -462,6 +467,7 @@ impl MacClipboard {
 
     /// Retires a file offer when the embedder detects a new local or remote copy.
     ///
+    /// Clears the pasteboard only when this bridge still owns it, which advances `NSPasteboard::changeCount`.
     /// Locked snapshots remain available until the peer unlocks them.
     pub fn clear_file_offer(&mut self) {
         self.remote_file_list_expected = None;
@@ -483,6 +489,7 @@ impl MacClipboard {
             }
         };
         if entries.is_empty() {
+            self.local_files.clear();
             return false;
         }
         self.local_files = entries;
@@ -659,6 +666,7 @@ impl MacClipboard {
 
     /// Publishes remote file URLs only if the general pasteboard still has the expected change count.
     ///
+    /// Pass the `NSPasteboard::changeCount` read by the embedder's own pasteboard loop as `expected`.
     /// Returns the new pasteboard change count on success so an embedder can suppress its own change notification.
     /// Returns `None` if file streaming is not negotiated, the pasteboard changed, or staging and publication fail.
     pub fn publish_files(
@@ -680,11 +688,7 @@ impl MacClipboard {
     }
 
     fn start_lazy_offer(&mut self, files: Vec<FileDescriptor>, clip_data_id: Option<u32>, expected: isize) {
-        self.clear_lazy_offer();
-        self.remote_queue.clear();
-        self.remote_pending = None;
-        self.remote_pending_since = None;
-        self.local_files.clear();
+        self.reset_active_offers();
 
         let root = match self.next_staging_root() {
             Ok(root) => root,
@@ -2369,11 +2373,13 @@ mod tests {
 
     #[test]
     fn rejects_path_traversal_and_separators() {
+        // oracle: mutant accepting parent traversal or path separators in remote file descriptors.
         let root = Path::new("/tmp/root");
         for (relative, name) in [
             (None, "../escape"),
             (Some(".."), "file"),
             (Some("a/../../b"), "file"),
+            // Plain nested backslash relative paths are valid and covered by `preserves_nested_paths`.
             (Some("a\\..\\b"), "file"),
             (None, "a/b"),
             (None, "a\\b"),
