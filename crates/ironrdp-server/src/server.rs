@@ -4923,13 +4923,15 @@ impl RdpServer {
         queued.map_err(|error| ServerError::io("write_all", error))
     }
 
+    /// Queues the audio event on the TCP connection.
+    /// Returns what has to go over the UDP tunnel instead, when the audio channel moved there.
     fn dispatch_rdpsnd_event(
         stage: &mut ServerActiveStage,
         writer: &mut QueuedWriter<'_>,
         drop_stale_wave: bool,
         message: RdpsndServerMessage,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    ) -> ServerResult<()> {
+    ) -> ServerResult<Option<TunnelWrite>> {
         // Once negotiated on AUDIO_PLAYBACK_DVC, the stream stays there.
         if stage.get_channel_id_by_type::<dvc::DrdynvcServer>().is_some()
             && let Some(drdynvc) = stage.get_svc_processor_mut::<dvc::DrdynvcServer>()
@@ -4942,7 +4944,7 @@ impl RdpServer {
                 RdpsndServerMessage::Wave(data, ts) => {
                     if drop_stale_wave {
                         debug!("Dropping stale wave");
-                        return Ok(());
+                        return Ok(None);
                     }
                     rdpsnd.wave(data, ts)
                 }
@@ -4950,29 +4952,29 @@ impl RdpServer {
                 RdpsndServerMessage::Close => rdpsnd.close_pdu(),
                 RdpsndServerMessage::Error(error) => {
                     error!(?error, "Handling rdpsnd event");
-                    return Ok(());
+                    return Ok(None);
                 }
             }
             .map_err_kind("failed to send rdpsnd event", ServerErrorKind::Pdu)?;
             let messages =
                 dvc::encode_dvc_messages(channel_id, msgs, ChannelFlags::SHOW_PROTOCOL).map_err(ServerError::encode)?;
-            let data = encode_drdynvc(stage, messages)?;
-            let queued = match permit {
-                Some(permit) => writer.queue_with_completion(data, WriteCompletion::Rdpsnd(permit)),
-                None => writer.queue_pdu(data, None),
-            };
-            return queued.map_err(|e| ServerError::io("write_all", e));
+            // The session routes each Data PDU over the UDP tunnel when Soft-Sync moved this channel there.
+            // Otherwise it goes over TCP.
+            let outputs = stage
+                .encode_dvc_messages(messages)
+                .map_err_kind("encode an audio output message", ServerErrorKind::Session)?;
+            return Self::queue_dvc_outputs(writer, outputs, permit);
         }
 
         let Some(rdpsnd) = stage.get_svc_processor_mut::<RdpsndServer>() else {
             warn!("No rdpsnd channel, dropping event");
-            return Ok(());
+            return Ok(None);
         };
         let msgs = match message {
             RdpsndServerMessage::Wave(data, ts) => {
                 if drop_stale_wave {
                     debug!("Dropping stale wave");
-                    return Ok(());
+                    return Ok(None);
                 }
                 // The event channel outlives a single connection, so a
                 // wave queued by the previous client's sound handler can
@@ -4983,7 +4985,7 @@ impl RdpServer {
                 // failed next connect.
                 if !rdpsnd.is_ready() {
                     debug!("Dropping wave: rdpsnd channel not negotiated yet");
-                    return Ok(());
+                    return Ok(None);
                 }
                 rdpsnd.wave(data, ts)
             }
@@ -4993,7 +4995,7 @@ impl RdpServer {
                 // have until its rdpsnd channel negotiates.
                 if !rdpsnd.is_ready() {
                     debug!("Dropping volume change: rdpsnd channel not negotiated yet");
-                    return Ok(());
+                    return Ok(None);
                 }
                 rdpsnd.set_volume(left, right)
             }
@@ -5002,13 +5004,13 @@ impl RdpServer {
                 // client that negotiated on AUDIO_PLAYBACK_DVC, or never joined RDPSND, has no stream here to close.
                 if !rdpsnd.is_ready() {
                     debug!("Dropping close: rdpsnd channel not negotiated");
-                    return Ok(());
+                    return Ok(None);
                 }
                 rdpsnd.close()
             }
             RdpsndServerMessage::Error(error) => {
                 error!(?error, "Handling rdpsnd event");
-                return Ok(());
+                return Ok(None);
             }
         }
         .map_err_kind("failed to send rdpsnd event", ServerErrorKind::Pdu)?;
@@ -5019,7 +5021,57 @@ impl RdpServer {
             Some(permit) => writer.queue_with_completion(data, WriteCompletion::Rdpsnd(permit)),
             None => writer.queue_pdu(data, None),
         };
-        queued.map_err(|e| ServerError::io("write_all", e))
+        queued.map_err(|e| ServerError::io("write_all", e))?;
+        Ok(None)
+    }
+
+    /// Queues the TCP frames among `outputs` and returns the tunnel writes.
+    ///
+    /// The flow-control `permit` is released when the last TCP frame is written.
+    /// When nothing goes over TCP, it is released once the caller has sent the tunnel writes.
+    fn queue_dvc_outputs(
+        writer: &mut QueuedWriter<'_>,
+        outputs: Vec<ServerActiveStageOutput>,
+        mut permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> ServerResult<Option<TunnelWrite>> {
+        let last_frame = outputs
+            .iter()
+            .rposition(|output| matches!(output, ServerActiveStageOutput::ResponseFrame(_)));
+        let mut tunnel = Vec::new();
+        for (index, output) in outputs.into_iter().enumerate() {
+            match output {
+                ServerActiveStageOutput::ResponseFrame(data) => {
+                    let completion = if Some(index) == last_frame { permit.take() } else { None };
+                    let queued = match completion {
+                        Some(permit) => writer.queue_with_completion(data, WriteCompletion::Rdpsnd(permit)),
+                        None => writer.queue_pdu(data, None),
+                    };
+                    queued.map_err(|e| ServerError::io("write_all", e))?;
+                }
+                output @ ServerActiveStageOutput::TunnelData { .. } => tunnel.push(output),
+                other => warn!(output = ?core::mem::discriminant(&other), "Unexpected output for a dynamic channel"),
+            }
+        }
+        Ok((!tunnel.is_empty()).then_some(TunnelWrite {
+            outputs: tunnel,
+            permit,
+        }))
+    }
+
+    /// Sends what an audio event wrote over the UDP tunnel, then releases the event's flow-control permit.
+    async fn send_tunnel_write(
+        &mut self,
+        conn: &mut ConnectionDriver,
+        writer: &mut impl FramedWrite,
+        tunnel: TunnelWrite,
+    ) -> ServerResult<()> {
+        // Only tunnel data reaches here, and none of it ends the connection.
+        let ends_connection = self
+            .execute_connection_outputs(conn, writer, None, tunnel.outputs)
+            .await?;
+        debug_assert!(!ends_connection);
+        drop(tunnel.permit);
+        Ok(())
     }
 
     /// Queues the drive I/O request `message` describes.
@@ -5383,7 +5435,11 @@ impl RdpServer {
                 ServerEvent::Rdpsnd(message) => {
                     let drop_stale_wave = matches!(&message, RdpsndServerMessage::Wave(..))
                         && WAVE_KEEP <= remaining_current_waves(pending.as_slice());
-                    Self::dispatch_rdpsnd_event(&mut conn.stage, writer, drop_stale_wave, message, None)?;
+                    if let Some(tunnel) =
+                        Self::dispatch_rdpsnd_event(&mut conn.stage, writer, drop_stale_wave, message, None)?
+                    {
+                        self.send_tunnel_write(conn, writer, tunnel).await?;
+                    }
                 }
                 ServerEvent::RdpsndWithValidity {
                     message,
@@ -5396,7 +5452,11 @@ impl RdpServer {
                     }
                     let drop_stale_wave = matches!(&message, RdpsndServerMessage::Wave(..))
                         && WAVE_KEEP <= remaining_current_waves(pending.as_slice());
-                    Self::dispatch_rdpsnd_event(&mut conn.stage, writer, drop_stale_wave, message, permit)?;
+                    if let Some(tunnel) =
+                        Self::dispatch_rdpsnd_event(&mut conn.stage, writer, drop_stale_wave, message, permit)?
+                    {
+                        self.send_tunnel_write(conn, writer, tunnel).await?;
+                    }
                 }
                 ServerEvent::Rdpdr(message) => {
                     Self::dispatch_rdpdr_event(&mut conn.stage, writer, message, Box::new(|_| {}))?;
@@ -5679,9 +5739,19 @@ impl RdpServer {
                             .stage
                             .get_svc_processor::<dvc::DrdynvcServer>()
                             .and_then(crate::gfx::egfx_channel_id);
+                        // The audio playback channel moves onto UDP in the same Soft-Sync request.
+                        let audio_channel_id = conn
+                            .stage
+                            .get_svc_processor::<dvc::DrdynvcServer>()
+                            .and_then(|drdynvc| drdynvc.get_channel_id_by_type::<RdpsndDvcServer>());
                         let outputs = conn
                             .stage
-                            .encode_egfx_messages(egfx_channel_id, messages, conn.clock.now())
+                            .encode_egfx_messages_with_udp_channels(
+                                egfx_channel_id,
+                                audio_channel_id.as_slice(),
+                                messages,
+                                conn.clock.now(),
+                            )
                             .map_err_kind("encode graphics pipeline messages", ServerErrorKind::Session)?;
                         if self.execute_connection_outputs(conn, writer, None, outputs).await? {
                             *events = pending.collect();
@@ -7399,6 +7469,12 @@ impl OutboundQueue {
         self.written.notify_waiters();
         result
     }
+}
+
+/// What an event sends over the UDP tunnel, and the flow-control permit to release once it is sent.
+struct TunnelWrite {
+    outputs: Vec<ServerActiveStageOutput>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// [`FramedWrite`] that queues PDUs on the client loop's [`OutboundQueue`]:

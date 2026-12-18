@@ -120,6 +120,46 @@ fn open_graphics(stage: &mut ServerActiveStage) -> u32 {
     open_dynamic_channel::<GraphicsChannel>(stage)
 }
 
+/// A dynamic channel standing in for the audio playback channel, whose data the embedder routes through the stage.
+#[derive(Debug)]
+struct AudioChannel;
+
+impl_as_any!(AudioChannel);
+
+impl DvcProcessor for AudioChannel {
+    fn channel_name(&self) -> &str {
+        "Test::Audio"
+    }
+
+    fn start(&mut self, _channel_id: u32) -> PduResult<Vec<DvcMessage>> {
+        Ok(Vec::new())
+    }
+
+    fn process(&mut self, _channel_id: u32, _payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+        Ok(Vec::new())
+    }
+}
+
+impl DvcServerProcessor for AudioChannel {}
+
+/// A stage whose graphics and audio channels are open and whose UDP transport is up, with the two channel IDs.
+fn stage_with_graphics_and_audio_open() -> (ServerActiveStage, u32, u32) {
+    let static_channels = drdynvc_channels(
+        DrdynvcServer::new()
+            .with_dynamic_channel(GraphicsChannel)
+            .with_dynamic_channel(AudioChannel),
+    );
+    let mut builder = builder(static_channels);
+    builder.activation.soft_sync_negotiated = true;
+    builder.activation.multitransport_response_success = Some(true);
+    let mut stage = builder.build();
+    confirm_drdynvc_capabilities(&mut stage);
+    let graphics_id = open_dynamic_channel::<GraphicsChannel>(&mut stage);
+    let audio_id = open_dynamic_channel::<AudioChannel>(&mut stage);
+    stage.udp_transport_opened();
+    (stage, graphics_id, audio_id)
+}
+
 /// A stage with auto-detect on whose graphics have moved onto the UDP transport, with the graphics channel ID.
 fn stage_with_graphics_on_udp() -> (ServerActiveStage, u32) {
     let mut builder = builder(graphics_channels());
