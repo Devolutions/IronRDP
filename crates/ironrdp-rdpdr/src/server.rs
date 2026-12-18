@@ -21,7 +21,7 @@ use ironrdp_svc::{CompressionCondition, SvcMessage, SvcProcessor, SvcServerProce
 use tracing::{trace, warn};
 
 use crate::pdu::efs::{
-    AnyIoCtlCode, CapabilityMessage, ClientDeviceListAnnounce, ClientDeviceListRemove, ClientDriveLockControlResponse,
+    AnyIoCtlCode, Capabilities, ClientDeviceListAnnounce, ClientDeviceListRemove, ClientDriveLockControlResponse,
     ClientDriveNotifyChangeDirectoryResponse, ClientDriveQueryDirectoryResponse, ClientDriveQueryInformationResponse,
     ClientDriveQuerySecurityResponse, ClientDriveQueryVolumeInformationResponse, ClientDriveSetInformationResponse,
     ClientDriveSetSecurityResponse, ClientNameRequest, CoreCapability, CoreCapabilityKind, CreateDisposition,
@@ -29,12 +29,13 @@ use crate::pdu::efs::{
     DeviceControlResponse, DeviceCreateRequest, DeviceCreateResponse, DeviceFlushBuffersRequest,
     DeviceFlushBuffersResponse, DeviceIoRequest, DeviceIoResponse, DeviceReadRequest, DeviceReadResponse,
     DeviceWriteRequest, DeviceWriteResponse, FileAttributes, FileInformationClass, FileInformationClassLevel,
-    FileSystemInformationClassLevel, LockOperation, MajorFunction, MinorFunction, NtStatus, RdpLockInfo,
-    SecurityInformation, ServerDeviceAnnounceResponse, ServerDriveLockControlRequest,
+    FileSystemInformationClassLevel, LockOperation, MajorFunction, MinorFunction, NtStatus, PrinterCreateRequest,
+    RdpLockInfo, SecurityInformation, ServerDeviceAnnounceResponse, ServerDriveLockControlRequest,
     ServerDriveNotifyChangeDirectoryRequest, ServerDriveQueryDirectoryRequest, ServerDriveQueryInformationRequest,
     ServerDriveQuerySecurityRequest, ServerDriveQueryVolumeInformationRequest, ServerDriveSetInformationRequest,
     ServerDriveSetSecurityRequest, SharedAccess, VERSION_MAJOR, VERSION_MINOR_13, VersionAndIdPdu, VersionAndIdPduKind,
 };
+use crate::pdu::epc::{PrinterAnnounce, PrinterUsingXps};
 use crate::pdu::{Component, PacketId, RdpdrPdu, SharedHeader};
 
 /// The wire size of [`SharedHeader`] (`Component` + `PacketId`, both `u16`).
@@ -214,6 +215,26 @@ impl IrpTracker {
     }
 }
 
+/// A printer the server accepted, with the print jobs open on it.
+#[derive(Debug)]
+struct PrinterQueue {
+    /// The server asked for XPS job data, so the first write of each job is preceded by `DR_PRN_USING_XPS`.
+    xps: bool,
+    /// The jobs whose create completed with `STATUS_SUCCESS` and that have not been closed, keyed by the `FileId`
+    /// the client assigned (MS-RDPEPC 3.3.5.1.9: a write is sent only after the create response).
+    jobs: BTreeMap<u32, PrinterJob>,
+}
+
+#[derive(Debug, Default)]
+struct PrinterJob {
+    /// The `CompletionId` of the write that hasn't been answered, if any.
+    /// MS-RDPEFS 3.3.5.2.9 has the server wait for the previous write only when `ENABLE_ASYNCIO` isn't negotiated, and
+    /// this server always waits.
+    write_in_flight: Option<u32>,
+    /// `DR_PRN_USING_XPS` has been sent for this job.
+    xps_sent: bool,
+}
+
 /// Application-level callbacks for server-side RDPDR.
 ///
 /// The processor (`RdpdrServer`) owns protocol state and PDU framing; the backend
@@ -235,6 +256,21 @@ pub trait RdpdrServerBackend: AsAny + fmt::Debug + Send {
         None
     }
 
+    /// The capability sets [`RdpdrServer`] advertises to the client in its Server Core Capability Request.
+    ///
+    /// The general set is always sent.
+    /// The default adds the drive set only, which keeps a backend that doesn't override this method behaving as it
+    /// always has.
+    /// A backend that supports printers adds the printer set with [`Capabilities::add_printer`].
+    /// IronRDP's own client announces no printer unless the printer set is advertised.
+    /// Other clients, including mstsc, Windows App and FreeRDP, announce theirs whatever the server advertised, and a
+    /// backend that doesn't take printers refuses them in [`Self::on_device_announce`].
+    fn capabilities(&self) -> Capabilities {
+        let mut capabilities = Capabilities::new();
+        capabilities.add_drive();
+        capabilities
+    }
+
     /// The client announced `devices` (initial announce or a later hot-plug).
     ///
     /// Returns `(device_id, accepted)` for every device in `devices`. An accepted
@@ -242,7 +278,21 @@ pub trait RdpdrServerBackend: AsAny + fmt::Debug + Send {
     /// `ServerDeviceAnnounceResponse`; anything else (including a `device_id` this
     /// returns nothing for) is rejected with `STATUS_ACCESS_DENIED` and never
     /// registered.
+    ///
+    /// A printer whose announce data [`DeviceAnnounceHeader::printer_announce`] cannot decode is rejected with
+    /// `STATUS_INVALID_PARAMETER` without being passed in `devices`.
     fn on_device_announce(&mut self, devices: &[DeviceAnnounceHeader]) -> Vec<(u32, bool)>;
+
+    /// Whether the server wants XPS job data from an accepted printer.
+    ///
+    /// [`RdpdrServer`] asks once for each accepted printer the client announced with the XPS flag
+    /// ([`PrinterAnnounce::supports_xps`]), right after `on_device_announce` accepted it.
+    /// Returning `true` makes the server send `DR_PRN_USING_XPS` before the first write of each job on that printer
+    /// (MS-RDPEPC 3.3.5.1.2), after which the job's data MUST be an XPS document.
+    /// The default asks for the driver-specific format the printer's driver produces.
+    fn use_xps(&mut self, _device_id: u32, _printer: &PrinterAnnounce) -> bool {
+        false
+    }
 
     /// The client removed (hot-unplugged) the given devices.
     fn on_device_remove(&mut self, device_ids: &[u32]);
@@ -400,6 +450,9 @@ enum RdpdrServerState {
 /// `String` since an enum field can't be generic. Mirrors
 /// `RdpsndServerMessage`'s convention of dropping the channel-name prefix from
 /// variant names, since the enum itself is already `RdpdrServerMessage`.
+///
+/// On a printer device, `Create`, `Write` and `Close` open, feed and end a print job.
+/// See [`RdpdrServer::drive_create`], [`RdpdrServer::drive_write`] and [`RdpdrServer::drive_close`].
 #[derive(Debug, Clone)]
 pub enum RdpdrServerMessage {
     Create {
@@ -528,6 +581,10 @@ pub struct RdpdrServer {
     /// `DeviceEntry`: the header already exposes `device_id()`, `device_type()`, and
     /// `preferred_dos_name()`, which is everything a registry entry needs.
     devices: HashMap<u32, DeviceAnnounceHeader>,
+    /// The accepted printers, keyed by `DeviceId`.
+    ///
+    /// INVARIANT: every key is also a key of `devices`.
+    printers: HashMap<u32, PrinterQueue>,
     pending_irps: IrpTracker,
     backend: Box<dyn RdpdrServerBackend>,
 }
@@ -582,6 +639,7 @@ impl RdpdrServer {
             state: RdpdrServerState::Initializing,
             client_id: 0,
             devices: HashMap::new(),
+            printers: HashMap::new(),
             pending_irps: IrpTracker::new(),
             backend,
         }
@@ -603,7 +661,7 @@ impl RdpdrServer {
         self.backend.on_client_name(&computer_name);
 
         let capability_request = RdpdrPdu::CoreCapability(CoreCapability {
-            capabilities: vec![CapabilityMessage::new_general(0), CapabilityMessage::new_drive()],
+            capabilities: self.backend.capabilities().clone_inner(),
             kind: CoreCapabilityKind::ServerCoreCapabilityRequest,
         });
         let client_id_confirm = RdpdrPdu::VersionAndIdPdu(VersionAndIdPdu {
@@ -646,13 +704,51 @@ impl RdpdrServer {
 
     fn handle_device_list_announce(&mut self, src: &mut ReadCursor<'_>) -> PduResult<Vec<SvcMessage>> {
         let announce = ClientDeviceListAnnounce::decode(src).map_err(|e| decode_err!(e))?;
-        let decisions = self.backend.on_device_announce(&announce.device_list);
+        let mut device_list = announce.device_list;
 
-        let mut messages = Vec::with_capacity(announce.device_list.len());
-        for device in announce.device_list {
+        // The framing of the announce is intact when a printer's own data is malformed, so that printer alone is
+        // refused (MS-RDPEFS 3.3.5.1.1 sends the status of each device's initialization) and the backend never sees it.
+        // MS-RDPEFS 3.1.5.2 says a malformed packet SHOULD end the channel, and the other devices of the announce are
+        // unaffected, so this departs from it on purpose.
+        let mut printers = HashMap::new();
+        let mut messages = Vec::with_capacity(device_list.len());
+        device_list.retain(|device| match device.printer_announce() {
+            None => true,
+            Some(Ok(printer)) => {
+                printers.insert(device.device_id(), printer);
+                true
+            }
+            Some(Err(error)) => {
+                warn!(device_id = device.device_id(), %error, "Rejecting a printer whose announce data is malformed");
+                messages.push(SvcMessage::from(RdpdrPdu::ServerDeviceAnnounceResponse(
+                    ServerDeviceAnnounceResponse {
+                        device_id: device.device_id(),
+                        result_code: NtStatus::INVALID_PARAMETER,
+                    },
+                )));
+                false
+            }
+        });
+
+        let decisions = self.backend.on_device_announce(&device_list);
+
+        for device in device_list {
             let device_id = device.device_id();
             let accepted = decisions.iter().any(|(id, accepted)| *id == device_id && *accepted);
             let result_code = if accepted {
+                if let Some(printer) = printers.get(&device_id) {
+                    let xps = printer.supports_xps() && self.backend.use_xps(device_id, printer);
+                    self.printers.insert(
+                        device_id,
+                        PrinterQueue {
+                            xps,
+                            jobs: BTreeMap::new(),
+                        },
+                    );
+                } else {
+                    // A device announced again under a `DeviceId` that used to be a printer is no longer one.
+                    self.printers.remove(&device_id);
+                }
                 self.devices.insert(device_id, device);
                 NtStatus::SUCCESS
             } else {
@@ -670,6 +766,7 @@ impl RdpdrServer {
         self.backend.try_on_device_remove(&remove.device_list)?;
         for device_id in &remove.device_list {
             self.devices.remove(device_id);
+            self.printers.remove(device_id);
         }
         // The server removes the device's file system driver (MS-RDPEFS 3.3.5.2.2), so nothing is left to use a
         // completion of a request outstanding on it, and the client discards the requests it gets for a device it has
@@ -697,18 +794,42 @@ impl RdpdrServer {
             return Ok(Vec::new());
         };
 
+        // The write is answered, or abandoned with a response that can't be decoded, so the job may send its next one.
+        if matches!(pending, PendingIrp::Write)
+            && let Some(queue) = self.printers.get_mut(&device_io_response.device_id)
+        {
+            for job in queue.jobs.values_mut() {
+                if job.write_in_flight == Some(completion_id) {
+                    job.write_in_flight = None;
+                }
+            }
+        }
+
         let (major_function, minor_function, info_class, volume_info_class) = pending.completion_classifiers();
         // The request is no longer tracked, and the client has sent the only completion it will send for it.
-        let pdu = RdpdrPdu::decode_io_completion(
-            major_function,
-            minor_function,
-            info_class,
-            volume_info_class,
-            device_io_response,
-            src,
-        )
+        let pdu = if matches!(pending, PendingIrp::Create) && self.printers.contains_key(&device_io_response.device_id)
+        {
+            // The create response of a printer is the completion header and `FileId` alone (MS-RDPEPC 2.2.2.10).
+            DeviceCreateResponse::decode_printer(device_io_response, src).map(RdpdrPdu::DeviceCreateResponse)
+        } else {
+            RdpdrPdu::decode_io_completion(
+                major_function,
+                minor_function,
+                info_class,
+                volume_info_class,
+                device_io_response,
+                src,
+            )
+        }
         .inspect_err(|_| self.report_abandoned(&[completion_id]))
         .map_err(|e| decode_err!(e))?;
+
+        if let RdpdrPdu::DeviceCreateResponse(response) = &pdu
+            && response.device_io_reply.io_status == NtStatus::SUCCESS
+            && let Some(queue) = self.printers.get_mut(&response.device_io_reply.device_id)
+        {
+            queue.jobs.insert(response.file_id, PrinterJob::default());
+        }
 
         self.dispatch_completion(pdu)?;
         Ok(Vec::new())
@@ -905,6 +1026,11 @@ impl RdpdrServer {
     /// signature or exposing the internal request-building path, and no embedder has
     /// needed it so far.
     ///
+    /// On a printer this opens a print job (MS-RDPEPC 3.3.5.1.7), and the request carries no path:
+    /// `path` and the other arguments are ignored.
+    /// The `FileId` of the job is the one in the create completion, once its status is `STATUS_SUCCESS`; a job that
+    /// failed to open has none, and the backend sees that status in `on_create_complete` (MS-RDPEPC 3.3.5.1.10).
+    ///
     /// [2.2.13]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/e8fb45c1-a03d-44ca-b7ae-47385cfd7997
     /// [2.1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/8ada5fbe-db4e-49fd-aef6-20d54b748e40
     pub fn drive_create(
@@ -915,6 +1041,18 @@ impl RdpdrServer {
         create_disposition: CreateDisposition,
         create_options: CreateOptions,
     ) -> PduResult<Vec<SvcMessage>> {
+        if self.printers.contains_key(&device_id) {
+            return self.send_device_io_request(device_id, PendingIrp::Create, |completion_id| PrinterCreateRequest {
+                device_io_request: device_io_request_header(
+                    device_id,
+                    0,
+                    MajorFunction::Create,
+                    MinorFunction::from(0),
+                    completion_id,
+                ),
+            });
+        }
+
         let path = path.into();
         self.send_device_io_request(device_id, PendingIrp::Create, |completion_id| DeviceCreateRequest {
             device_io_request: device_io_request_header(
@@ -952,6 +1090,13 @@ impl RdpdrServer {
     }
 
     /// Writes `data` at `offset` to an open file handle.
+    ///
+    /// On a printer this sends a chunk of the print job opened with [`Self::drive_create`], and `offset` is ignored.
+    /// The call fails, and sends nothing, unless `file_id` is the `FileId` of a job whose create completed
+    /// successfully (MS-RDPEPC 3.3.5.1.9) and whose previous write has been answered (MS-RDPEFS 3.3.5.2.9).
+    /// A write answered with a length shorter than `data` leaves the rest for the backend to send, as the next write.
+    /// When the backend asked for XPS ([`RdpdrServerBackend::use_xps`]), the first write of a job carries
+    /// `DR_PRN_USING_XPS` ahead of the request, as MS-RDPEPC 3.3.5.1.2 requires.
     pub fn drive_write(
         &mut self,
         device_id: u32,
@@ -959,6 +1104,56 @@ impl RdpdrServer {
         data: Vec<u8>,
         offset: u64,
     ) -> PduResult<Vec<SvcMessage>> {
+        if let Some(queue) = self.printers.get(&device_id) {
+            let Some(job) = queue.jobs.get(&file_id) else {
+                return Err(pdu_other_err!("RdpdrServer", "printer write needs an open print job"));
+            };
+            if job.write_in_flight.is_some() {
+                return Err(pdu_other_err!(
+                    "RdpdrServer",
+                    "printer write must wait for the response to the previous write"
+                ));
+            }
+            let send_xps = queue.xps && !job.xps_sent;
+
+            let mut completion_id = 0;
+            let mut messages = self.send_device_io_request(device_id, PendingIrp::Write, |id| {
+                completion_id = id;
+                DeviceWriteRequest {
+                    device_io_request: device_io_request_header(
+                        device_id,
+                        file_id,
+                        MajorFunction::Write,
+                        MinorFunction::from(0),
+                        id,
+                    ),
+                    // Unused for a printer (MS-RDPEPC 2.2.2.9).
+                    offset: 0,
+                    write_data: data,
+                }
+            })?;
+
+            // INVARIANT: the job was found above, and nothing between that lookup and here removes it.
+            if let Some(job) = self
+                .printers
+                .get_mut(&device_id)
+                .and_then(|queue| queue.jobs.get_mut(&file_id))
+            {
+                job.write_in_flight = Some(completion_id);
+                job.xps_sent |= send_xps;
+            }
+            if send_xps {
+                messages.insert(
+                    0,
+                    SvcMessage::from(PrinterUsingXps {
+                        printer_id: device_id,
+                        flags: 0,
+                    }),
+                );
+            }
+            return Ok(messages);
+        }
+
         self.send_device_io_request(device_id, PendingIrp::Write, |completion_id| DeviceWriteRequest {
             device_io_request: device_io_request_header(
                 device_id,
@@ -973,16 +1168,33 @@ impl RdpdrServer {
     }
 
     /// Closes an open file handle.
+    ///
+    /// On a printer this ends the print job (MS-RDPEPC 3.3.5.1.8), and fails unless `file_id` is the `FileId` of a job
+    /// that is open.
     pub fn drive_close(&mut self, device_id: u32, file_id: u32) -> PduResult<Vec<SvcMessage>> {
-        self.send_device_io_request(device_id, PendingIrp::Close, |completion_id| DeviceCloseRequest {
-            device_io_request: device_io_request_header(
-                device_id,
-                file_id,
-                MajorFunction::Close,
-                MinorFunction::from(0),
-                completion_id,
-            ),
-        })
+        if let Some(queue) = self.printers.get(&device_id)
+            && !queue.jobs.contains_key(&file_id)
+        {
+            return Err(pdu_other_err!("RdpdrServer", "printer close needs an open print job"));
+        }
+
+        let messages =
+            self.send_device_io_request(device_id, PendingIrp::Close, |completion_id| DeviceCloseRequest {
+                device_io_request: device_io_request_header(
+                    device_id,
+                    file_id,
+                    MajorFunction::Close,
+                    MinorFunction::from(0),
+                    completion_id,
+                ),
+            })?;
+
+        // The job is over once its close is sent: no further write may follow it, and the response carries nothing the
+        // server needs (MS-RDPEPC 3.3.5.1.11).
+        if let Some(queue) = self.printers.get_mut(&device_id) {
+            queue.jobs.remove(&file_id);
+        }
+        Ok(messages)
     }
 
     /// Flushes buffered writes for an open file handle.
@@ -1269,6 +1481,7 @@ macro_rules! impl_drive_request_body {
 
 impl_drive_request_body!(
     DeviceCreateRequest,
+    PrinterCreateRequest,
     DeviceReadRequest,
     DeviceWriteRequest,
     DeviceCloseRequest,
@@ -1336,6 +1549,7 @@ impl SvcProcessor for RdpdrServer {
                 let devices = self.devices.keys().copied().collect::<Vec<_>>();
                 self.backend.on_reinitialize(&devices)?;
                 self.devices.clear();
+                self.printers.clear();
                 let abandoned = self.pending_irps.abandon_all();
                 self.report_abandoned(&abandoned);
                 self.state = RdpdrServerState::AwaitingAnnounce;
