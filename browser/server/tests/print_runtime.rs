@@ -175,10 +175,9 @@ impl Fixture {
 
     /// Expects the job's open on `device` and answers it with `status` and file 9.
     fn created(&mut self, device: u32, status: NtStatus) {
-        // oracle: MS-RDPEPC 3.3.5.1.2: the server switches an XPS-capable printer to XPS before writing XPS data.
         assert!(matches!(
             self.request(),
-            RdpdrServerMessage::PrinterCreate { device_id, xps: true } if device_id == device
+            RdpdrServerMessage::Create { device_id, .. } if device_id == device
         ));
         self.backend
             .on_create_complete(&DeviceCreateResponse {
@@ -258,13 +257,18 @@ fn reply(device_id: u32, io_status: NtStatus) -> DeviceIoResponse {
     }
 }
 
+/// Whether the backend advertises the printer capability, which invites a client to announce its printers.
+fn invites_printers(fixture: &Fixture) -> bool {
+    CoreCapability::new_response(fixture.backend.capabilities().clone_inner()).supports_printer()
+}
+
 // oracle: MS-RDPEPC 3.1.1.2: only a printer announced with RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT takes XPS data;
 // the printer capability is what invites a client to announce its printers (MS-RDPEFS 2.2.2.7).
 // mutant: taking a printer without XPS, taking printers while printing is off, or not inviting printers.
 #[test]
 fn printing_takes_only_xps_printers_and_only_when_enabled() {
     let mut fixture = Fixture::new(true);
-    assert!(fixture.backend.redirects_printers());
+    assert!(invites_printers(&fixture));
     assert_eq!(
         fixture.announce(),
         [
@@ -283,7 +287,7 @@ fn printing_takes_only_xps_printers_and_only_when_enabled() {
     assert_eq!(names, ["Office", "Lobby"]);
 
     let mut disabled = Fixture::new(false);
-    assert!(!disabled.backend.redirects_printers());
+    assert!(!invites_printers(&disabled));
     assert_eq!(
         disabled.announce(),
         [

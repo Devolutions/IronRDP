@@ -13,6 +13,7 @@ use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
 use ironrdp_core::impl_as_any;
 use ironrdp_pdu::PduResult;
 use ironrdp_rdpdr::pdu::efs::*;
+use ironrdp_rdpdr::pdu::epc::PrinterAnnounce;
 use ironrdp_server::{RdpdrServerBackend, RdpdrServerFactory, RdpdrServerMessage, ServerEvent, ServerEventSender};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -411,9 +412,13 @@ fn advance(state: &mut State) {
             None => Some((
                 Kind::Create,
                 0,
-                RdpdrServerMessage::PrinterCreate {
+                // A printer takes no path, access or disposition: the server opens a print job on it.
+                RdpdrServerMessage::Create {
                     device_id: device,
-                    xps: true,
+                    path: String::new(),
+                    desired_access: DesiredAccess::empty(),
+                    create_disposition: CreateDisposition::FILE_OPEN,
+                    create_options: CreateOptions::empty(),
                 },
             )),
             Some(file_id) if job.error.is_some() || job.data.len() <= job.sent => Some((
@@ -505,23 +510,26 @@ impl Connection {
             return false;
         }
         let printer = match device.printer_announce() {
-            Ok(printer) => printer,
-            Err(error) => {
+            Some(Ok(printer)) => printer,
+            Some(Err(error)) => {
                 tracing::warn!(%error, "Ignoring a malformed printer announce");
                 return false;
             }
+            None => return false,
         };
         if !printer.supports_xps() {
             tracing::info!(
-                driver = printer.driver_name,
+                driver = %printer.driver_name,
                 "Ignoring a printer the client does not print XPS on"
             );
             return false;
         }
-        let name = if printer.printer_name.trim().is_empty() {
+        // The name is only shown to the user, so an unpaired surrogate in it may become U+FFFD.
+        let printer_name = printer.printer_name.to_native_lossy();
+        let name = if printer_name.trim().is_empty() {
             device.preferred_dos_name().to_owned()
         } else {
-            printer.printer_name.clone()
+            printer_name.into_owned()
         };
         tracing::info!(
             device = device.device_id(),
@@ -715,8 +723,17 @@ impl RdpdrServerBackend for Router {
         self.inner.max_message_size()
     }
 
-    fn redirects_printers(&self) -> bool {
-        self.enabled || self.inner.redirects_printers()
+    fn capabilities(&self) -> Capabilities {
+        let mut capabilities = self.inner.capabilities();
+        if self.enabled {
+            capabilities.add_printer();
+        }
+        capabilities
+    }
+
+    fn use_xps(&mut self, device_id: u32, printer: &PrinterAnnounce) -> bool {
+        // Print jobs are XPS documents, and `announce` takes only printers the client prints XPS on.
+        self.devices.contains(&device_id) || self.inner.use_xps(device_id, printer)
     }
 
     fn on_device_announce(&mut self, devices: &[DeviceAnnounceHeader]) -> Vec<(u32, bool)> {

@@ -2071,6 +2071,7 @@ dependencies = [
  "hmac 0.12.1",
  "ironrdp-core 0.3.1",
  "ironrdp-error 0.2.1",
+ "ironrdp-str",
  "md-5 0.10.6",
  "num-bigint",
  "num-derive 0.5.1",
@@ -2112,6 +2113,7 @@ dependencies = [
  "ironrdp-core 0.3.1",
  "ironrdp-error 0.2.1",
  "ironrdp-pdu",
+ "ironrdp-str",
  "ironrdp-svc",
  "tracing",
 ]
@@ -2294,6 +2296,14 @@ dependencies = [
  "ironrdp-rdpei",
  "ironrdp-svc",
  "tracing",
+]
+
+[[package]]
+name = "ironrdp-str"
+version = "0.2.1"
+dependencies = [
+ "bytemuck",
+ "ironrdp-core 0.3.1",
 ]
 
 [[package]]

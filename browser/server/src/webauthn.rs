@@ -879,7 +879,10 @@ mod tests {
             user_display_name: Some(format!("{user} display")),
             authenticator_name: Some("Windows Hello".to_owned()),
             transports: 16,
-            ..CredentialMetadata::default()
+            rp_name: None,
+            removable: false,
+            backed_up: false,
+            third_party_payment: false,
         }
     }
 
@@ -1086,8 +1089,8 @@ mod tests {
         assert!(reserved.start(34).unwrap().is_empty());
     }
 
-    // oracle: spec MS-RDPEWA §§2.2.2.2 and 4.5.1; mutant sending the query without rpId, offering another site's
-    // passkeys, or leaving the channel open.
+    // oracle: spec MS-RDPEWA §§2.2.2.2 and 4.5.1; mutant sending the query without rpId, or leaving the channel open.
+    // A list that holds another site's credential fails in `ironrdp-rdpewa` and never reaches the browser.
     #[test]
     fn passkey_query_lists_the_client_passkeys_for_the_site() {
         let _guard = TEST_LOCK.lock().unwrap();
@@ -1107,11 +1110,7 @@ mod tests {
         assert!(request.webauthn_para.is_none());
         assert!(PASSKEY_ANSWERS.lock().unwrap().is_empty());
 
-        let listed = CredentialMetadata::encode_list(&[
-            credential("ctap.dev", 1, "bob@example.com"),
-            credential("other.example", 2, "eve@example.com"),
-        ])
-        .unwrap();
+        let listed = CredentialMetadata::encode_list(&[credential("ctap.dev", 1, "bob@example.com")]).unwrap();
         processor
             .process(40, &RdpewaResponse::with_payload(S_OK, listed).to_bytes())
             .unwrap();
