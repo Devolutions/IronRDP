@@ -1233,6 +1233,78 @@ async fn a_refresh_rect_of_many_areas_has_the_desktop_drawn_once() {
     .await;
 }
 
+/// With the redraw pacing on, Refresh Rect PDUs sent back to back are answered with one redraw at once and one for all
+/// the others, not one each.
+/// Two redraws is the least: A loaded runner that pauses between writes for longer than the redraw interval may split
+/// the others further, but only a pause after every write would give each request its own redraw.
+// oracle: mutant answering each Refresh Rect PDU with its own redraw, or a server that leaves out the interval
+// `enable_redraw_pacing` set
+#[tokio::test]
+async fn refresh_rects_in_a_burst_are_joined_into_few_redraws() {
+    const BURST: usize = 20;
+    let tile = InclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 63,
+        bottom: 63,
+    };
+    client_server_with_display(
+        |rx| TestDisplay {
+            rx,
+            offers_display_control: true,
+        },
+        None,
+        default_client_config(),
+        Vec::new(),
+        TestServerOptions {
+            redraw_interval: Some(server::DEFAULT_REDRAW_INTERVAL),
+            ..Default::default()
+        },
+        |connector| connector,
+        move |mut stage, _, mut framed, display_tx, _| async move {
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+            display_tx
+                .send(DisplayUpdate::Bitmap(incompressible_frame(
+                    DESKTOP_WIDTH,
+                    DESKTOP_HEIGHT,
+                )))
+                .unwrap();
+            draw_until_covered(&mut stage, &mut framed, &mut image, &[DESKTOP_AREA]).await;
+
+            for _ in 0..BURST {
+                write_refresh_rect(&stage, &mut framed, core::slice::from_ref(&tile)).await;
+            }
+            // The server sends nothing else meanwhile, so two quiet seconds end the answers.
+            let mut drawn = 0;
+            while let Ok(frame) = tokio::time::timeout(Duration::from_secs(2), framed.read_pdu()).await {
+                let (action, payload) = frame.expect("read PDU");
+                for output in stage
+                    .process(&mut image, action, &payload, None)
+                    .expect("stage process")
+                {
+                    if let ActiveStageOutput::ResponseFrame(frame) = &output {
+                        framed.write_all(frame).await.expect("write response frame");
+                    }
+                    if let ActiveStageOutput::GraphicsUpdate(region) = output {
+                        drawn += region
+                            .intersect(&tile)
+                            .map_or(0, |part| usize::from(part.width()) * usize::from(part.height()));
+                    }
+                }
+            }
+
+            let redraws = drawn / (usize::from(tile.width()) * usize::from(tile.height()));
+            assert!(
+                (2..BURST).contains(&redraws),
+                "the burst of {BURST} is answered with 2 to {} redraws of the area, not {redraws}",
+                BURST - 1
+            );
+            (stage, framed)
+        },
+    )
+    .await;
+}
+
 /// Before the display has sent a whole frame, the server has no desktop to redraw from, so it sends nothing itself and
 /// asks the display.
 // oracle: mutant the server taking a smaller update for the desktop it redraws from, or dropping the request
@@ -5074,6 +5146,7 @@ struct TestServerOptions {
     dynamic_channel_factory: Option<Box<dyn server::DynamicChannelFactory>>,
     usb_factory: Option<Box<dyn DeviceFactory>>,
     sound_factory: Option<Box<dyn SoundServerFactory>>,
+    redraw_interval: Option<Duration>,
 }
 
 async fn client_server_with_display<D, DF, F, Fut, C>(
@@ -5134,6 +5207,9 @@ async fn client_server_with_display<D, DF, F, Fut, C>(
     server_builder = server_builder.with_usb_factory(server_options.usb_factory);
     server_builder = server_builder.with_sound_factory(server_options.sound_factory);
     let mut server = server_builder.build();
+    if let Some(interval) = server_options.redraw_interval {
+        server.enable_redraw_pacing(interval);
+    }
     server.set_credentials(Some(server::Credentials {
         username: USERNAME.into(),
         password: PASSWORD.into(),

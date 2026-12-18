@@ -10,6 +10,7 @@ mod tunnel_autodetect;
 mod update_fragmenter;
 
 use core::any::TypeId;
+use core::time::Duration;
 
 use ironrdp_core::{MonotonicInstant, encode_vec, impl_as_any};
 use ironrdp_dvc::pdu::{CapabilitiesResponsePdu, CapsVersion, CreateResponsePdu, CreationStatus, DrdynvcClientPdu};
@@ -27,8 +28,15 @@ const DRDYNVC_CHANNEL_ID: u16 = 1004;
 const MESSAGE_CHANNEL_ID: u16 = 1008;
 
 fn now() -> MonotonicInstant {
-    MonotonicInstant::from_millis(0)
+    at(0)
 }
+
+fn at(milliseconds: u64) -> MonotonicInstant {
+    MonotonicInstant::from_millis(milliseconds)
+}
+
+/// The redraw interval of the tests that pace redraws.
+const REDRAW_INTERVAL: Duration = Duration::from_millis(300);
 
 /// A stage with a message channel, `static_channels`, and nothing else negotiated.
 fn builder(static_channels: StaticChannelSet) -> ServerActiveStageBuilder {

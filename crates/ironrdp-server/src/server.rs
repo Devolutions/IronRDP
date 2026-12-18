@@ -140,6 +140,10 @@ fn client_max_request_size(server_max_request_size: u32, capabilities: &[Capabil
 
 const AUTO_RECONNECT_COOKIE_UPDATE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+/// A redraw interval for [`RdpServer::enable_redraw_pacing`]: A client that asks without pause gets about three redraws
+/// a second, and a request that waits is answered within a third of a second.
+pub const DEFAULT_REDRAW_INTERVAL: Duration = Duration::from_millis(300);
+
 /// How often the server drives [`CliprdrServer::drive_timeouts`].
 ///
 /// The clipboard channel tracks clipboard-data locks, in-flight file contents
@@ -1579,6 +1583,8 @@ pub struct RdpServer {
     /// Whether each connection runs auto-detect; see [`Self::enable_autodetect`].
     autodetect_enabled: bool,
     heartbeat: Option<HeartbeatConfig>,
+    /// See [`Self::enable_redraw_pacing`].
+    redraw_interval: Option<Duration>,
     /// Shared, not owned outright: under [`ConnectionPolicy::Preempt`] the live
     /// connection (which borrows `self` for the whole race) and a candidate's
     /// `on_accept` must both reach the handler. Reach it only through
@@ -3168,6 +3174,7 @@ impl RdpServer {
             connection_peer_addr: None,
             autodetect_enabled: false,
             heartbeat: None,
+            redraw_interval: None,
             connection_handler: connection_handler.map(|h| Rc::new(RefCell::new(h))),
             recently_evicted: None,
             auto_reconnect_cookie: None,
@@ -3703,6 +3710,24 @@ impl RdpServer {
     /// during the previous heartbeat interval.
     pub fn enable_heartbeat(&mut self, config: HeartbeatConfig) {
         self.heartbeat = Some(config);
+    }
+
+    /// Spaces the redraws a client asks for by at least `interval`, such as [`DEFAULT_REDRAW_INTERVAL`].
+    ///
+    /// A client asks for a redraw with a Refresh Rect PDU ([MS-RDPBCGR] 2.2.11.2.1 Refresh Rect PDU Data) or a Suppress
+    /// Output PDU ([MS-RDPBCGR] 2.2.11.3.1 Suppress Output PDU Data) that resumes display updates.
+    /// Each one has its area encoded and sent again: by the server from the desktop it keeps on a bitmap connection, or
+    /// by the display through [`RdpServerDisplay::request_redraw`] otherwise, such as while the graphics pipeline has a
+    /// surface.
+    /// A client sending requests as fast as it reads the answers would keep either one encoding the desktop.
+    /// A request within the interval of the last redraw waits for its end, joined with the others into the rectangle
+    /// that bounds them; see [`TimerConfig::redraw_interval`].
+    /// Without this call, each request is answered at once.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    /// [`TimerConfig::redraw_interval`]: ironrdp_server_session::TimerConfig::redraw_interval
+    pub fn enable_redraw_pacing(&mut self, interval: Duration) {
+        self.redraw_interval = Some(interval);
     }
 
     /// Builds this connection's channel backends into `acceptor` and returns the
@@ -5862,13 +5887,17 @@ impl RdpServer {
         let mut cliprdr_interval = tokio::time::interval(CLIPRDR_DRIVE_TIMEOUTS_INTERVAL);
         cliprdr_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         cliprdr_interval.tick().await;
-        // The session owns the heartbeat and cookie timers.
-        // Each skips the ticks it misses rather than bursting after a stalled write.
+        // The session owns the heartbeat and cookie timers, and spaces the redraws the client asks for when the pacing
+        // is on.
+        // Each timer skips the ticks it misses rather than bursting after a stalled write.
         // The heartbeat starts one period from now, and a cookie rotation that is already running keeps its deadline
         // across a Deactivation-Reactivation Sequence.
         let mut timers = TimerConfig::default().with_cookie_rotation(AUTO_RECONNECT_COOKIE_UPDATE_INTERVAL);
         if let Some(heartbeat) = self.heartbeat {
             timers = timers.with_heartbeat(heartbeat);
+        }
+        if let Some(interval) = self.redraw_interval {
+            timers = timers.with_redraw_interval(interval);
         }
         let clock = conn.clock;
         conn.stage
@@ -6022,7 +6051,7 @@ impl RdpServer {
                     }
                 } => {
                     // The session decides what is due: A heartbeat only when the connection was idle, a skipped tick
-                    // while a write is queued, and the hourly cookie rotation.
+                    // while a write is queued, the hourly cookie rotation, and a redraw that waited for its interval.
                     let outputs = conn
                         .stage
                         .handle_timeout(clock.now(), LinkState::new(queue.writes.get(), queue_idle))
