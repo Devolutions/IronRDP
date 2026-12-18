@@ -6059,3 +6059,116 @@ fn a_fallback_confirm_takes_the_highest_set_the_client_advertised() {
         })
     );
 }
+
+fn decompress_pdus(decompressor: &mut Decompressor, messages: &[DvcMessage]) -> Vec<GfxPdu> {
+    let mut pdus = Vec::new();
+    for msg in messages {
+        let wrapped = encode_vec(msg.as_ref()).expect("encode DVC message");
+        let mut raw = Vec::new();
+        decompressor.decompress(&wrapped, &mut raw).expect("ZGFX decompress");
+        let mut cursor = ReadCursor::new(&raw);
+        while !cursor.is_empty() {
+            pdus.push(GfxPdu::decode(&mut cursor).expect("decode GfxPdu"));
+        }
+    }
+    pdus
+}
+
+// oracle: spec MS-RDPEGFX §3.1.9.1.2 (ZGFX history order must match wire order)
+// oracle: mutant draining output_queue inside process(FrameAcknowledge) steals queued PDUs ahead of in-flight frames
+#[test]
+fn frame_acknowledge_does_not_drain_queued_proactive_output() {
+    use ironrdp_egfx::pdu::QoeFrameAcknowledgePdu;
+
+    let mut server = GraphicsPipelineServer::with_compression(Box::new(TestHandler::new()), CompressionMode::Auto);
+    let mut decompressor = Decompressor::new();
+
+    let caps = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::SMALL_CACHE,
+    }]));
+    let confirm = server.process(0, &encode_pdu(&caps)).expect("negotiate caps");
+    assert_eq!(decompress_pdus(&mut decompressor, &confirm).len(), 1);
+
+    let surface_id = server.create_surface(64, 64).expect("create surface");
+    let frame_id = server
+        .send_uncompressed_frame(surface_id, &vec![0x55; 64 * 64 * 4], 64, 64, 0)
+        .expect("send frame");
+    let frame_wire = server.drain_output();
+    assert!(!frame_wire.is_empty());
+
+    // Queue a proactive DeleteSurface while the previous frame is still in flight on the transport.
+    server.delete_surface(surface_id);
+    assert!(server.has_pending_output());
+
+    // Inbound acknowledgements must not steal and compress DeleteSurface ahead of frame_wire.
+    let ack_reply = server
+        .process(0, &encode_pdu(&ack_pdu(frame_id, QueueDepth::AvailableBytes(0))))
+        .expect("process FrameAcknowledge");
+    assert!(ack_reply.is_empty());
+
+    let qoe_ack = GfxPdu::QoeFrameAcknowledge(QoeFrameAcknowledgePdu {
+        frame_id,
+        timestamp: 1,
+        time_diff_se: 0,
+        time_diff_dr: 0,
+    });
+    let qoe_reply = server
+        .process(0, &encode_pdu(&qoe_ack))
+        .expect("process QoeFrameAcknowledge");
+    assert!(qoe_reply.is_empty());
+    assert!(server.has_pending_output());
+
+    // Delivering the in-flight frame first and DeleteSurface second keeps the ZGFX history in sync.
+    let frame_pdus = decompress_pdus(&mut decompressor, &frame_wire);
+    assert!(
+        frame_pdus
+            .iter()
+            .any(|pdu| matches!(pdu, GfxPdu::CreateSurface(cs) if cs.surface_id == surface_id))
+    );
+    let delete_wire = server.drain_output();
+    let delete_pdus = decompress_pdus(&mut decompressor, &delete_wire);
+    assert!(matches!(
+        delete_pdus.as_slice(),
+        [GfxPdu::DeleteSurface(pdu)] if pdu.surface_id == surface_id
+    ));
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.18 Processing an RDPGFX_CAPS_ADVERTISE_PDU message
+// oracle: mutant leaving pre-readvertise PDUs in output_queue emits stale surface ops before CapabilitiesConfirm
+#[test]
+fn capabilities_readvertise_clears_stale_queued_output_before_confirm() {
+    let mut server = GraphicsPipelineServer::with_compression(Box::new(TestHandler::new()), CompressionMode::Auto);
+    let mut decompressor = Decompressor::new();
+
+    let caps = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::SMALL_CACHE,
+    }]));
+    let first_confirm = server.process(0, &encode_pdu(&caps)).expect("initial caps");
+    assert_eq!(decompress_pdus(&mut decompressor, &first_confirm).len(), 1);
+
+    // Queue proactive surface PDUs without draining them.
+    let surface_id = server.create_surface(64, 64).expect("create surface");
+    server.delete_surface(surface_id);
+    assert!(server.has_pending_output());
+
+    // A mid-session CapabilitiesAdvertise must discard stale queued PDUs and emit only CapabilitiesConfirm.
+    let second_confirm = server.process(0, &encode_pdu(&caps)).expect("readvertise caps");
+    assert!(!server.has_pending_output());
+    let confirm_pdus = decompress_pdus(&mut decompressor, &second_confirm);
+    assert!(
+        matches!(confirm_pdus.as_slice(), [GfxPdu::CapabilitiesConfirm(_)]),
+        "expected only CapabilitiesConfirm after readvertise, got {confirm_pdus:?}"
+    );
+
+    // Post-readvertise PDUs must continue to decompress cleanly with the same ZGFX history.
+    let next_surface = server.create_surface(32, 32).expect("post-readvertise surface");
+    let next_wire = server.drain_output();
+    let next_pdus = decompress_pdus(&mut decompressor, &next_wire);
+    assert!(
+        matches!(
+            next_pdus.as_slice(),
+            [GfxPdu::ResetGraphics(_), GfxPdu::CreateSurface(pdu)] if pdu.surface_id == next_surface
+        ),
+        "expected ResetGraphics + CreateSurface after readvertise, got {next_pdus:?}"
+    );
+}

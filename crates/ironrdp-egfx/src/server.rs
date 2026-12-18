@@ -3919,6 +3919,7 @@ impl GraphicsPipelineServer {
             self.surfaces.reset_for_reinit();
             self.bitmap_cache.clear();
             self.frames.clear_acknowledgement_state();
+            self.output_queue.clear();
             self.reset_graphics_sent = false;
         }
 
@@ -4114,22 +4115,25 @@ impl DvcProcessor for GraphicsPipelineServer {
         match pdu {
             GfxPdu::CapabilitiesAdvertise(pdu) => {
                 self.handle_capabilities_advertise(pdu);
+                Ok(self.drain_output())
             }
             GfxPdu::FrameAcknowledge(pdu) => {
                 self.handle_frame_acknowledge(pdu);
+                Ok(Vec::new())
             }
             GfxPdu::QoeFrameAcknowledge(pdu) => {
                 self.handle_qoe_frame_acknowledge(pdu);
+                Ok(Vec::new())
             }
             GfxPdu::CacheImportOffer(pdu) => {
                 self.handle_cache_import_offer(pdu);
+                Ok(self.drain_output())
             }
             _ => {
                 debug!(?pdu, "Unhandled client GFX PDU");
+                Ok(Vec::new())
             }
         }
-
-        Ok(self.drain_output())
     }
 }
 
