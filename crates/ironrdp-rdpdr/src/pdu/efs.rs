@@ -730,7 +730,7 @@ pub const PRINTER_CAPABILITY_VERSION_01: u32 = 0x0000_0001;
 /// The port capability set has no body beyond its header.
 pub const PORT_CAPABILITY_VERSION_01: u32 = 0x0000_0001;
 
-/// [MS-RDPEPC 2.2.2.3] RDPDR_PRINTER_ANNOUNCE flag: ASCII encoding for names.
+/// [MS-RDPEPC 2.2.2.3] RDPDR_PRINTER_ANNOUNCE flag: ASCII encoding for the DriverName.
 ///
 /// [2.2.2.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/2057a02f-57d5-47db-9a32-e337ac3f50e9
 pub const RDPDR_PRINTER_ANNOUNCE_FLAG_ASCII: u32 = 0x0000_0001;
@@ -2738,7 +2738,7 @@ impl DeviceCreateRequest {
     }
 }
 
-/// [MS-RDPEPC 2.2.2.7] Server Create Request (`DR_PRN_CREATE_REQ`)
+/// Server Create Request (`DR_PRN_CREATE_REQ`, MS-RDPEPC 2.2.2.7).
 ///
 /// A [`DeviceCreateRequest`] cannot carry this request: its encoding always ends the path with a NUL terminator, which
 /// makes PathLength 2 for an empty path, while a printer create has no path and MUST write PathLength 0.
