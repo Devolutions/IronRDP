@@ -294,9 +294,8 @@ fn read_bytes_field<'de>(src: &mut ReadCursor<'de>) -> DecodeResult<&'de [u8]> {
     Ok(src.read_slice(length))
 }
 
-/// Accept omitted or redundant terminators within the declared length, then encode exactly one.
+/// Accept peers that omit or repeat the terminator within the declared field.
 fn read_unicode_field(src: &mut ReadCursor<'_>) -> DecodeResult<CbStringNullIncluded> {
-    // Accept peers that omit or repeat the terminator within the declared field.
     CbStringNullIncluded::from_utf16le_bytes(read_bytes_field(src)?)
         .ok_or_else(|| invalid_field_err!("length", "odd length of a Unicode string", in: src))
 }
