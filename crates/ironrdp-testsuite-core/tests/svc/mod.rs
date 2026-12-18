@@ -1,3 +1,5 @@
+mod transport_limits;
+
 use core::error::Error as _;
 
 use ironrdp_core::{DecodeError, DecodeErrorKind, ReadCursor, decode, decode_cursor, encode_vec};
