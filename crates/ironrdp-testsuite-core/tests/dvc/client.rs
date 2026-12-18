@@ -1,5 +1,5 @@
 use core::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ironrdp_core::{Decode as _, ReadCursor, encode_vec, impl_as_any};
 use ironrdp_dvc::ironrdp_pdu::{PduResult, pdu_other_err};
@@ -1297,4 +1297,63 @@ fn soft_sync_checks_every_listed_channel_before_it_fills_the_close_history() {
         .process_tunnel(SoftSyncTunnelType::RELIABLE_UDP, &data)
         .expect("late tunneled data for the first declined channel is dropped");
     assert!(batch.messages().is_empty());
+}
+
+/// The client-wide message limit of [`client_reassembly_never_delivers_past_its_limit`].
+const REASSEMBLY_LIMIT: usize = 16;
+
+/// A channel that logs each message where the test can still read it once a refused message closed the channel.
+struct LoggedDvc(Arc<Mutex<Vec<Vec<u8>>>>);
+
+impl_as_any!(LoggedDvc);
+
+impl DvcProcessor for LoggedDvc {
+    fn channel_name(&self) -> &str {
+        "logged"
+    }
+
+    fn start(&mut self, _channel_id: u32) -> PduResult<Vec<DvcMessage>> {
+        Ok(Vec::new())
+    }
+
+    fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+        self.0.lock().unwrap().push(payload.to_vec());
+        Ok(Vec::new())
+    }
+}
+
+impl DvcClientProcessor for LoggedDvc {}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(256))]
+    // oracle: mutant dropping the declared-total or the unfragmented check, which delivers a message past the limit.
+    #[test]
+    fn client_reassembly_never_delivers_past_its_limit(
+        pdus in proptest::collection::vec(
+            (proptest::bool::ANY, 0..=3 * REASSEMBLY_LIMIT, 0..=2 * REASSEMBLY_LIMIT),
+            1..24usize,
+        )
+    ) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut client = DrdynvcClient::new()
+            .with_max_message_size(REASSEMBLY_LIMIT)
+            .with_dynamic_channel(LoggedDvc(Arc::clone(&log)));
+        let create = encode_vec(&DrdynvcServerPdu::Create(CreateRequestPdu::new(7, "logged".to_owned()))).unwrap();
+        client.process(&create).unwrap();
+        for (first, total, len) in pdus {
+            let pdu = if first {
+                DrdynvcDataPdu::DataFirst(DataFirstPdu::new(7, u32::try_from(total).unwrap(), vec![1; len]))
+            } else {
+                DrdynvcDataPdu::Data(DataPdu::new(7, vec![1; len]))
+            };
+            let Ok(wire) = encode_vec(&DrdynvcServerPdu::Data(pdu)) else {
+                continue;
+            };
+            // A malformed sequence fails processing and a refused message closes the channel; the PDUs keep coming.
+            let _ = client.process(&wire);
+        }
+        for message in log.lock().unwrap().iter() {
+            proptest::prop_assert!(message.len() <= REASSEMBLY_LIMIT);
+        }
+    }
 }

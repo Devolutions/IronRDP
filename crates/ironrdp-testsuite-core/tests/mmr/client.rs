@@ -428,10 +428,13 @@ fn a_read_that_ends_early_restarts_the_count_from_the_frames_sent() {
 /// The decoder accepts a message of at most `MAX_MESSAGE_SIZE` bytes, so a channel write holds at most that message
 /// and its longest prefix.
 // oracle: mutant MmrClient without a max_message_size bound, so DRDYNVC reassembles a write of any declared size
+// oracle: mutant keeping the channel open after refusing a write, or not telling the handler it closed
 #[test]
 fn drdynvc_refuses_a_data_first_declaring_more_than_a_message_and_its_prefix() {
-    use ironrdp_core::encode_vec;
-    use ironrdp_dvc::pdu::{CreateRequestPdu, DataFirstPdu, DrdynvcDataPdu, DrdynvcServerPdu};
+    use ironrdp_core::{decode, encode_vec};
+    use ironrdp_dvc::pdu::{
+        ClosePdu, CreateRequestPdu, DataFirstPdu, DrdynvcClientPdu, DrdynvcDataPdu, DrdynvcServerPdu,
+    };
     use ironrdp_mmr::frame::{MAX_MESSAGE_SIZE, MAX_PREFIX_LEN};
     use ironrdp_svc::SvcProcessor as _;
 
@@ -454,7 +457,17 @@ fn drdynvc_refuses_a_data_first_declaring_more_than_a_message_and_its_prefix() {
     };
     let bound = MAX_PREFIX_LEN + MAX_MESSAGE_SIZE;
 
-    assert!(drdynvc.process(&data_first(bound + 1)).is_err());
+    // The client closes only this channel, and the server can open it again.
+    let responses = drdynvc
+        .process(&data_first(bound + 1))
+        .expect("an oversized write closes its channel");
+    assert_eq!(responses.len(), 1);
+    assert_eq!(
+        decode::<DrdynvcClientPdu>(&responses[0].encode_unframed_pdu().unwrap()).unwrap(),
+        DrdynvcClientPdu::Close(ClosePdu::new(CHANNEL_ID))
+    );
+    assert_eq!(take(&events), [Event::Closed]);
+    drdynvc.process(&create).expect("the server opens the channel again");
 
     // A write of exactly the bound is still reassembled.
     assert!(drdynvc.process(&data_first(bound)).unwrap().is_empty());
