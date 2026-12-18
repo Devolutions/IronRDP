@@ -380,6 +380,8 @@ impl DsGfxHandler for StreamPresenter {
             }
             // Windows App refuses to open a media channel a second time, so the receiver of this stream fails to
             // start.
+            // That Windows App then ends the session when the stream's initial timeout elapses is inferred, not traced,
+            // so the refused stream's timeout is cleared rather than ending a session whose first stream still runs.
             Some(owner) => {
                 warn!(
                     ?stream_id,
@@ -387,6 +389,9 @@ impl DsGfxHandler for StreamPresenter {
                     media_channel = %channel,
                     "Not starting a DirectStream stream whose media channel another stream opened"
                 );
+                if let Some(stream) = self.shared.lock().streams.get_mut(&stream_id) {
+                    stream.deadline = None;
+                }
             }
             None => {
                 let sink = ChannelSink {

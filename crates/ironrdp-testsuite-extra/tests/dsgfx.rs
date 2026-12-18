@@ -538,22 +538,16 @@ fn stream_without_a_picture_in_time_ends_the_session_with_reason_527() {
     assert_eq!(STREAM_TIMEOUT_DISCONNECT_REASON, 527);
 }
 
-// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §How a stream gets its video, where nothing on the failing start of a second stream on an open media channel cancels its initial timeout, so with stream timeouts negotiated the session ends with code 527 (inferred there, not traced)
-// oracle: mutant a refused stream start clears the stream's initial timeout
+// oracle: mutant a refused stream start keeps the stream's initial timeout
 #[test]
-fn a_stream_refused_its_media_channel_still_times_out() {
+fn a_stream_refused_its_media_channel_does_not_end_the_session() {
     let mut harness = Harness::with_confirmation(&caps_confirm_timeouts(1_000, 0, 0));
     show_two_streams_on_one_media_channel(&mut harness);
     let shown = Instant::now();
     assert!(harness.deliver(dot([0, 0, 0, 0xFF])));
 
-    let error = harness
-        .channel
-        .check_timeouts(shown + Duration::from_millis(1_000))
-        .expect_err("the refused stream times out");
-
-    assert_eq!(error.stream_id.0, OTHER_STREAM);
-    assert_eq!(error.disconnect_reason(), 527);
+    assert_eq!(harness.channel.next_deadline(), None);
+    assert_eq!(harness.channel.check_timeouts(shown + Duration::from_secs(60)), Ok(()));
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §DsGfx channel, Stream timeouts, which runs the initial timeout only until the stream's first decoded frame

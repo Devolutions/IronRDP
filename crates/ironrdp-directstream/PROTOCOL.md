@@ -527,6 +527,7 @@ It converts NV12 pictures with the BT.601 limited-range matrix, the H.264 defaul
 
 The client gives a stream its video as [How a stream gets its video](#how-a-stream-gets-its-video) records: the first stream it starts on a media channel opens the channel with a sink of its own, every picture of the channel goes to that stream while it runs, a stop only hides the pictures, and the stream's destroy closes the channel.
 Another stream on the channel does not start while the channel is open.
+Its initial timeout is cleared when its start is refused, so it never ends the session: that Windows App ends the session with code 527 for it is inferred, not traced, and the client does not end a session whose first stream still runs on that inference.
 `DsGfxHandler::start_stream` reports no failure, so unlike Windows App such a stream start still resizes the output without multi-monitor support, and a virtual desktop update still starts the streams after it.
 The client decodes each RTP synchronization source ([RFC 3550] section 3) of the channel with a decoder of its own, so pictures of several sources do not corrupt each other, and shows the latest picture of any of them.
 It keeps the channel available after closing it, so a stream created later can open it again; Windows App can only once the library reports the label's descriptor again.
