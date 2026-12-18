@@ -7,6 +7,11 @@ runtime, input/output event types, the WebSocket transport, and the session driv
 consumed by `ironrdp-viewer` (the portable GUI client binary) and by any other embedder
 (for example, a headless agent).
 
+Like Windows App, the client gives each connection 900 seconds from the moment its transport connects to complete the connection sequence, and fails it with an error naming the step still running when they elapse.
+Unlike Windows App, it does not bound name resolution, TCP connects or the gateway setup by default.
+The error's source is an `rdp::ConnectionTimeout` carrying 264, the disconnect reason Windows App reports; an embedder that wants that reason reads it from the source.
+`ConfigBuilder::with_connection_timeout` changes the timeout, and `PROTOCOL.md`, next to this README in the repository, records the Windows App behavior it follows.
+
 The optional `udp` feature enables reliable RDP-UDP2 multitransport for direct enhanced-security connections.
 Opt in with `ConfigBuilder::with_udp_transport(true)`.
 

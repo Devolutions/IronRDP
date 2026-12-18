@@ -143,6 +143,7 @@ pub struct Config {
     pub(crate) input_keepalive_interval: Option<Duration>,
     pub(crate) fake_events_interval: Option<Duration>,
     pub(crate) tcp_connect_attempt_timeout: Option<Duration>,
+    pub(crate) connection_timeout: Duration,
     pub(crate) channels: ChannelConfig,
     pub(crate) administrative_session: bool,
     pub(crate) load_balance_info: Option<String>,
@@ -297,6 +298,12 @@ impl Config {
         self.tcp_connect_attempt_timeout
     }
 
+    /// Maximum time one connection may take from the moment its transport is connected until the connection sequence
+    /// completes.
+    pub fn connection_timeout(&self) -> Duration {
+        self.connection_timeout
+    }
+
     /// Channel/codec runtime toggles.
     pub fn channels(&self) -> &ChannelConfig {
         &self.channels
@@ -410,6 +417,7 @@ impl fmt::Debug for Config {
         s.field("input_keepalive_interval", &self.input_keepalive_interval);
         s.field("fake_events_interval", &self.fake_events_interval);
         s.field("tcp_connect_attempt_timeout", &self.tcp_connect_attempt_timeout);
+        s.field("connection_timeout", &self.connection_timeout);
         s.field("channels", &self.channels);
         s.field("administrative_session", &self.administrative_session);
         s.field("load_balance_info", &self.load_balance_info);
@@ -1124,6 +1132,11 @@ impl FromStr for DvcProxyInfo {
 const RDP_DEFAULT_PORT: u16 = 3389;
 const DEFAULT_WIDTH: u16 = 1280;
 const DEFAULT_HEIGHT: u16 = 720;
+/// The overall connection timeout of the Windows App client, which reads it from its `ConnectionTimeout` core property.
+/// See [Overall connection timeout] in `PROTOCOL.md`.
+///
+/// [Overall connection timeout]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-client/PROTOCOL.md#overall-connection-timeout
+const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// A configuration value that the consumer must supply before [`ConfigBuilder::build`] can succeed.
 ///
@@ -1297,6 +1310,7 @@ pub struct ConfigBuilder {
     input_keepalive_interval: Option<Duration>,
     fake_events_interval: Option<Duration>,
     tcp_connect_attempt_timeout: Option<Duration>,
+    connection_timeout: Option<Duration>,
     channels: ChannelConfig,
     #[cfg(any(feature = "sound", feature = "rdpdr"))]
     audio_quality_mode: Option<AudioQualityMode>,
@@ -2215,6 +2229,22 @@ impl ConfigBuilder {
         self
     }
 
+    /// Bound each connection from the moment its transport is connected until the connection sequence completes.
+    ///
+    /// The bound covers the X.224 negotiation, the TLS upgrade, CredSSP or Microsoft Entra authentication and the
+    /// connection finalization, or the RDCleanPath handshake in their place.
+    /// It starts once the TCP connection, the RD Gateway tunnel or the proxy WebSocket is up, so the TCP connect
+    /// attempts and the gateway setup before it are not counted.
+    /// A connection still running when it elapses fails with an error that names the step it was in.
+    /// Each server redirection target and each reconnection gets the full timeout again.
+    /// The default is 900 seconds, the overall connection timeout of the Windows App client.
+    /// [`build`](Self::build) rejects a zero timeout.
+    #[must_use]
+    pub fn with_connection_timeout(mut self, timeout: Duration) -> Self {
+        self.connection_timeout = Some(timeout);
+        self
+    }
+
     /// Enable or disable RDPSND (audio) playback.
     #[cfg(feature = "sound")]
     #[must_use]
@@ -2979,6 +3009,9 @@ impl ConfigBuilder {
         if let Some(timeout) = self.tcp_connect_attempt_timeout {
             anyhow::ensure!(!timeout.is_zero(), "the TCP connect attempt timeout must not be zero");
         }
+        if let Some(timeout) = self.connection_timeout {
+            anyhow::ensure!(!timeout.is_zero(), "the connection timeout must not be zero");
+        }
 
         if let Some(load_balance_info) = &self.load_balance_info {
             anyhow::ensure!(
@@ -3542,6 +3575,7 @@ impl ConfigBuilder {
             input_keepalive_interval: self.input_keepalive_interval,
             fake_events_interval: self.fake_events_interval,
             tcp_connect_attempt_timeout: self.tcp_connect_attempt_timeout,
+            connection_timeout: self.connection_timeout.unwrap_or(DEFAULT_CONNECTION_TIMEOUT),
             channels: self.channels,
             #[cfg(feature = "w365")]
             applied_cloud_pc_policy,

@@ -9,6 +9,7 @@ mod avd_nano;
 mod cloud;
 mod cloud_pc_policy;
 mod config;
+mod connection_timeout;
 mod core_input;
 mod egfx_cache;
 mod entra;

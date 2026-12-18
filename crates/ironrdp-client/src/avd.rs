@@ -31,8 +31,8 @@ use crate::config::{Config, Destination, GatewayConfig};
 use crate::entra::{EntraAuthSession, EntraPopKey};
 use crate::output_channel::OutputEventSender;
 use crate::rdp::{
-    CliprdrFactoryRef, ConnectOutput, GatewayConnectionInfo, GatewayTunnelPolicy, RdpInputSender, RdpdrFactoryRef,
-    SyncGatewayStream, finish_gateway_connection,
+    CliprdrFactoryRef, ConnectOutput, ConnectStep, ConnectionTimer, GatewayConnectionInfo, GatewayTunnelPolicy,
+    RdpInputSender, RdpdrFactoryRef, SyncGatewayStream, finish_gateway_connection,
 };
 use crate::redirection::RedirectionHop;
 
@@ -858,8 +858,20 @@ pub(crate) async fn connect_avd_gateway(
         let mut signaling = crate::avd_directstream::ic3_signaling(http, acquire_token, AVD_USER_AGENT);
         if let Some(connection) = plan.connect_or_fall_back(&mut signaling, &ice_servers).await {
             info!(target = %outcome.avd_config.destination, "Connected over DirectStream");
+            // The data channel is the transport, so the connection timeout starts now and bounds the graphics setup
+            // too.
             #[cfg(feature = "dsgfx")]
-            crate::dsgfx::attach(&mut outcome.avd_config, &connection).await;
+            let timer =
+                ConnectionTimer::start(outcome.avd_config.connection_timeout, ConnectStep::DirectStreamGraphics);
+            #[cfg(feature = "dsgfx")]
+            timer
+                .bound(async {
+                    crate::dsgfx::attach(&mut outcome.avd_config, &connection).await;
+                    Ok(())
+                })
+                .await?;
+            #[cfg(not(feature = "dsgfx"))]
+            let timer = ConnectionTimer::start(outcome.avd_config.connection_timeout, ConnectStep::Negotiation);
             return finish_gateway_connection(
                 &outcome.avd_config,
                 connection.channel,
@@ -868,6 +880,7 @@ pub(crate) async fn connect_avd_gateway(
                     client_addr: core::net::SocketAddr::from(([0, 0, 0, 0], 0)),
                     tunnel_policy: GatewayTunnelPolicy::Http(ironrdp_mstsgu::GwTunnelPolicy::default()),
                     udp_peer: None,
+                    timer,
                 },
                 (input_sender, output_event_sender),
                 cliprdr_factory,
@@ -953,6 +966,7 @@ pub(crate) async fn connect_avd_gateway(
             client_addr,
             tunnel_policy: GatewayTunnelPolicy::Http(ironrdp_mstsgu::GwTunnelPolicy::default()),
             udp_peer: outcome.shortpath_peer,
+            timer: ConnectionTimer::start(outcome.avd_config.connection_timeout, ConnectStep::Negotiation),
         },
         (input_sender, output_event_sender),
         cliprdr_factory,
