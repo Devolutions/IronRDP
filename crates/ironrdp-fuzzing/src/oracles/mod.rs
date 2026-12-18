@@ -1172,11 +1172,18 @@ pub fn mmr_handler_process(input: &[u8]) {
         initialized: BTreeSet<RendererId>,
         /// Renderers the processor released, not mapped again since.
         released: BTreeSet<RendererId>,
-        /// Handles of the mappings without a source the handler took and has to keep.
+        /// Renderers with a mapping the handler has to keep.
+        mapped: BTreeSet<RendererId>,
+        /// Handles of the mappings without a source the handler has to keep.
         unscoped: BTreeSet<i32>,
     }
 
     impl Seen {
+        /// Whether the handler is to refuse a new mapping, which it does once it keeps `MAX_PLACEMENTS` of them.
+        fn mappings_full(&self) -> bool {
+            MAX_PLACEMENTS <= self.mapped.len() + self.unscoped.len()
+        }
+
         fn check_requests(&self, requests: &[ClientRequest]) {
             for request in requests {
                 let renderer = match request {
@@ -1238,6 +1245,12 @@ pub fn mmr_handler_process(input: &[u8]) {
             // oracle: mutant renderer mapping limit not enforced; layer group limit not enforced
             assert!(kept.layer_groups.len() <= MAX_PLACEMENTS);
             assert!(kept.mappings.len() + kept.unscoped_mappings.len() <= MAX_PLACEMENTS);
+            // oracle: mutant mapping refused within the limit; mapping taken past the limit
+            assert!(
+                kept.mappings.iter().eq(self.mapped.iter()),
+                "the mappings are not those of {:?}: {kept:?}",
+                self.mapped
+            );
             // oracle: mutant mapping kept after its renderer is released
             assert!(
                 kept.mappings.iter().all(|renderer| !self.released.contains(renderer)),
@@ -1277,19 +1290,26 @@ pub fn mmr_handler_process(input: &[u8]) {
         fn renderer_mapping(&mut self, source_id: Option<u32>, renderer_id: u32, mapping_id: Option<i64>) {
             self.handler.renderer_mapping(source_id, renderer_id, mapping_id);
             let handle = i32::from_ne_bytes(renderer_id.to_ne_bytes());
+            let mut seen = self.seen();
+            // A new mapping past the limit is refused; one that replaces a kept mapping is not.
             match (source_id, mapping_id) {
                 (Some(source_id), Some(_)) => {
-                    self.seen().released.remove(&RendererId { source_id, handle });
+                    let renderer = RendererId { source_id, handle };
+                    seen.released.remove(&renderer);
+                    if !seen.mappings_full() || seen.mapped.contains(&renderer) {
+                        seen.mapped.insert(renderer);
+                    }
                 }
-                (Some(_), None) => {}
-                // The handler may refuse a new mapping past its limit.
+                (Some(source_id), None) => {
+                    seen.mapped.remove(&RendererId { source_id, handle });
+                }
                 (None, Some(_)) => {
-                    if __test::kept(&self.handler).unscoped_mappings.contains(&handle) {
-                        self.seen().unscoped.insert(handle);
+                    if !seen.mappings_full() || seen.unscoped.contains(&handle) {
+                        seen.unscoped.insert(handle);
                     }
                 }
                 (None, None) => {
-                    self.seen().unscoped.remove(&handle);
+                    seen.unscoped.remove(&handle);
                 }
             }
         }
@@ -1322,6 +1342,7 @@ pub fn mmr_handler_process(input: &[u8]) {
                 assert!(seen.kept.remove(&renderer), "released {renderer:?}, which was not kept");
                 seen.initialized.remove(&renderer);
                 seen.released.insert(renderer);
+                seen.mapped.remove(&renderer);
                 if !seen.kept.iter().any(|kept| kept.handle == renderer.handle) {
                     seen.unscoped.remove(&renderer.handle);
                 }

@@ -1512,7 +1512,7 @@ fn a_mapping_without_a_source_ends_with_the_last_renderer_of_its_handle() {
     assert_eq!(placed(&poll.updates), []);
 }
 
-// Before the fix, a renderer acquired again under the handle of a playing renderer kept the old renderer's running clock, so it reported playback positions before it started
+// Before the fix, a renderer acquired again under the handle of a playing renderer kept the old renderer's running clock, so it reported playback positions before it started.
 // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (an RPC_ACQUIRE_RENDERER for a handle the source already has replaces its renderer message handler with one that has no local renderer until its RPC_R_INITIALIZE)
 #[test]
 fn a_renderer_acquired_in_place_of_a_playing_one_reports_nothing_before_it_starts() {
@@ -1531,7 +1531,7 @@ fn a_renderer_acquired_in_place_of_a_playing_one_reports_nothing_before_it_start
     assert_eq!(poll.requests, []);
 }
 
-// Before the fix, an initialization without audio left the audio stream of the renderer's previous initialization playing
+// Before the fix, an initialization without audio left the audio stream of the renderer's previous initialization playing.
 // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (each RPC_R_INITIALIZE drops the renderer's demuxer streams and hands the new local renderer only the new ones)
 #[test]
 fn an_initialization_without_audio_stops_the_previous_audio() {
@@ -1576,7 +1576,7 @@ fn an_initialization_without_audio_stops_the_previous_audio() {
     assert_eq!(*heard.lock().unwrap(), []);
 }
 
-// Before the fix, a renderer initialized again without a flush reported no end for the streams of the new initialization, since the end of the previous one's was already sent
+// Before the fix, a renderer initialized again without a flush reported no end for the streams of the new initialization, since the end of the previous one's was already sent.
 // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (each RPC_R_INITIALIZE replaces the local renderer, which keeps nothing of the previous one's ended streams)
 #[test]
 fn a_renderer_initialized_again_reports_the_end_of_its_new_streams() {
@@ -1767,7 +1767,7 @@ fn a_renderer_initialized_again_plays_its_audio_at_full_volume() {
     assert_eq!(*volumes.lock().unwrap(), [1.0]);
 }
 
-// Before the fix, a mapping without a source was dropped with the last initialized renderer of its handle while a renderer whose initialization failed still had the handle, so that renderer, once initialized again, was not placed
+// Before the fix, a mapping without a source was dropped with the last initialized renderer of its handle while a renderer whose initialization failed still had the handle, so that renderer, once initialized again, was not placed.
 // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Overlay (mapping creation does not look at the renderer's initialization, so a renderer whose initialization failed is placed once initialized again)
 #[test]
 fn a_mapping_without_a_source_stays_for_a_renderer_whose_initialization_failed() {
@@ -1839,7 +1839,8 @@ fn the_session_loop_sees_every_open_multimedia_redirection_channel() {
     assert_eq!(open(&*second), [7]);
 }
 
-// oracle: regression closing one opening of the multimedia redirection channel released the renderers of another, as all the openings shared one handler, while Windows App 2.0.1747.0 gives each connection of the channel its own message handler (crates/ironrdp-mmr/PROTOCOL.md §Loading)
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Loading (each connection of the channel gets its own message handler)
+// Before the fix, closing one opening of the multimedia redirection channel released the renderers of another, as all the openings shared one handler.
 #[test]
 fn closing_one_multimedia_redirection_channel_leaves_another_playing() {
     const SOURCE: u32 = 7;

@@ -394,7 +394,7 @@ pub(crate) fn deadline(media: &mut MediaRedirection, active_stage: &ActiveStage)
     }
     #[cfg(feature = "mmr")]
     if let Some(open) = media.mmr_channels(active_stage) {
-        // Channels open and close only while the session processes PDUs, never during this step.
+        // INVARIANT: channels open and close only while the session processes PDUs, never during this step.
         for &channel_id in open.lock().unwrap_or_else(PoisonError::into_inner).iter() {
             let Some(channel) = active_stage.get_dvc_by_channel_id::<mmr::MmrChannel>(channel_id) else {
                 continue;
@@ -443,7 +443,7 @@ pub(crate) fn present(
 
     #[cfg(feature = "mmr")]
     if let Some(open) = media.mmr_channels(active_stage) {
-        // Channels open and close only while the session processes PDUs, never during this step.
+        // INVARIANT: channels open and close only while the session processes PDUs, never during this step.
         for &channel_id in open.lock().unwrap_or_else(PoisonError::into_inner).iter() {
             let Some(mut channel) = active_stage
                 .get_svc_processor_mut::<DrdynvcClient>()
