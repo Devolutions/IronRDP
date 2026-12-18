@@ -37,6 +37,7 @@ use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
 use crate::avd::AvdIceServer;
+use crate::config::Config;
 
 /// `.rdp` property that turns DirectStream on; off by default.
 pub(crate) const PROPERTY: &str = "ironrdp_avd_directstream";
@@ -147,15 +148,15 @@ pub(crate) type Ic3TokenAcquirer = Arc<dyn Fn() -> BoxFuture<'static, anyhow::Re
 impl DirectStreamPlan {
     /// Signals the session through `signaling` and opens its data channel.
     ///
-    /// When that fails, it returns `None` for the caller to continue through the gateway when `gateway_fallback` is
-    /// set, and otherwise the failure, whose source is the [`ConnectFailure`] naming the Windows App disconnect reason
-    /// when there is one.
+    /// When that fails, it returns `None` for the caller to continue through the gateway when `config` has
+    /// [`direct_stream_gateway_fallback`](Config::direct_stream_gateway_fallback) on, and otherwise the failure, whose
+    /// source is the [`ConnectFailure`] naming the Windows App disconnect reason when there is one.
     // UNTESTED: against the Microsoft calling service and a session host.
     pub async fn connect_or_fall_back<S: Signaling>(
         self,
+        config: &Config,
         signaling: &mut S,
         ice_servers: &[AvdIceServer],
-        gateway_fallback: bool,
     ) -> Result<Option<DirectStreamConnection>, ConnectorError> {
         let options = ConnectOptions {
             ice_servers: ice_server_configs(ice_servers),
@@ -179,7 +180,7 @@ impl DirectStreamPlan {
             Err(error) => {
                 let failure = ConnectFailure::from_io_error(&error);
                 let disconnect_reason = failure.and_then(ConnectFailure::disconnect_reason);
-                if gateway_fallback {
+                if config.direct_stream_gateway_fallback {
                     warn!(%error, ?disconnect_reason, "DirectStream failed; falling back to the gateway");
                     return Ok(None);
                 }

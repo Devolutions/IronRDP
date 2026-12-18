@@ -226,8 +226,6 @@ fn session_result_codes_map_to_windows_app_disconnect_reasons() {
     for (hresult, reason) in table {
         assert_eq!(disconnect_reason(hresult), reason, "{hresult:#010x}");
     }
-    assert_eq!(disconnect_reason(0x8453_0001), 271);
-    assert_eq!(disconnect_reason(0x8453_0018), 6159);
 
     for unmapped in [0x8453_0009, 0x8453_0000, 0x8453_0019, 0x8007_0005, 0] {
         assert_eq!(

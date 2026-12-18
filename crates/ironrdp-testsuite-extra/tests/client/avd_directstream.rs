@@ -5,7 +5,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ironrdp_client::avd::AvdIceServer;
 use ironrdp_client::avd_directstream::{DirectStreamOffer, DirectStreamPlan, ice_server_configs};
-use ironrdp_client::config::{ConfigBuilder, Destination};
+use ironrdp_client::config::{Config, ConfigBuilder, Destination};
 use ironrdp_directstream::session::TokenPurpose;
 use ironrdp_directstream_tokio::{ConnectFailure, SessionAnswer, Signaling, StartSessionRequest};
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
@@ -113,7 +113,7 @@ async fn unresponsive_calling_service_falls_back_to_the_gateway() {
 
     let outcome = tokio::time::timeout(
         Duration::from_secs(3600),
-        direct_stream_plan().connect_or_fall_back(&mut calling_service, &[], true),
+        direct_stream_plan().connect_or_fall_back(&config(None), &mut calling_service, &[]),
     )
     .await
     .expect("the connect gives up on the login");
@@ -134,7 +134,7 @@ async fn without_the_fallback_an_unresponsive_calling_service_ends_the_connectio
 
     let outcome = tokio::time::timeout(
         Duration::from_secs(3600),
-        direct_stream_plan().connect_or_fall_back(&mut calling_service, &[], false),
+        direct_stream_plan().connect_or_fall_back(&config(Some(false)), &mut calling_service, &[]),
     )
     .await
     .expect("the connect gives up on the login");
@@ -172,7 +172,7 @@ impl Signaling for TokenRefusingCallingService {
 #[tokio::test]
 async fn without_the_fallback_a_failure_without_a_reason_ends_the_connection_with_its_own_error() {
     let outcome = direct_stream_plan()
-        .connect_or_fall_back(&mut TokenRefusingCallingService, &[], false)
+        .connect_or_fall_back(&config(Some(false)), &mut TokenRefusingCallingService, &[])
         .await;
 
     let error = outcome.expect_err("the connection ends instead of continuing through the gateway");
@@ -182,31 +182,28 @@ async fn without_the_fallback_a_failure_without_a_reason_ends_the_connection_wit
     assert_eq!(source.to_string(), "token refused");
 }
 
+/// A complete client configuration, with the DirectStream gateway fallback left to its default when `fallback` is
+/// `None`.
+fn config(fallback: Option<bool>) -> Config {
+    let builder = ConfigBuilder::new()
+        .with_destination(Destination::new("server.example:3389").unwrap())
+        .with_username("user")
+        .with_password("password")
+        .with_client_build(1)
+        .with_client_dir("C:\\")
+        .with_platform(MajorPlatformType::WINDOWS)
+        .with_client_name("client");
+    match fallback {
+        Some(enabled) => builder.with_direct_stream_gateway_fallback(enabled),
+        None => builder,
+    }
+    .build()
+    .expect("valid configuration")
+}
+
 // oracle: mutant direct_stream_gateway_fallback defaulting to false; with_direct_stream_gateway_fallback ignored
 #[test]
 fn gateway_fallback_is_on_unless_the_builder_turns_it_off() {
-    let builder = || {
-        ConfigBuilder::new()
-            .with_destination(Destination::new("server.example:3389").unwrap())
-            .with_username("user")
-            .with_password("password")
-            .with_client_build(1)
-            .with_client_dir("C:\\")
-            .with_platform(MajorPlatformType::WINDOWS)
-            .with_client_name("client")
-    };
-
-    assert!(
-        builder()
-            .build()
-            .expect("valid configuration")
-            .direct_stream_gateway_fallback()
-    );
-    assert!(
-        !builder()
-            .with_direct_stream_gateway_fallback(false)
-            .build()
-            .expect("valid configuration")
-            .direct_stream_gateway_fallback()
-    );
+    assert!(config(None).direct_stream_gateway_fallback());
+    assert!(!config(Some(false)).direct_stream_gateway_fallback());
 }

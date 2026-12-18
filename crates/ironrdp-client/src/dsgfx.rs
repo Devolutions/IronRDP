@@ -398,8 +398,8 @@ impl DsGfxHandler for StreamPresenter {
                     warn!(%error, ?stream_id, "Unable to open the DirectStream media channel");
                     return;
                 }
-                // The receiver hands pictures to the sink under the media lock, so the stream runs before that lock
-                // is released and the first picture is kept.
+                // INVARIANT: the stream runs before the media lock is released, since the receiver hands pictures to
+                // the sink under that lock and would otherwise drop the first one.
                 if let Some(stream) = self.shared.lock().streams.get_mut(&stream_id) {
                     stream.running = true;
                 }

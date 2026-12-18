@@ -856,12 +856,7 @@ pub(crate) async fn connect_avd_gateway(
             http,
         } = direct_stream;
         let mut signaling = crate::avd_directstream::ic3_signaling(http, acquire_token, AVD_USER_AGENT);
-        let gateway_fallback = config.direct_stream_gateway_fallback;
-        // UNTESTED: that the configured fallback reaches the plan; the plan's handling of it is tested.
-        if let Some(connection) = plan
-            .connect_or_fall_back(&mut signaling, &ice_servers, gateway_fallback)
-            .await?
-        {
+        if let Some(connection) = plan.connect_or_fall_back(config, &mut signaling, &ice_servers).await? {
             info!(target = %outcome.avd_config.destination, "Connected over DirectStream");
             #[cfg(feature = "dsgfx")]
             crate::dsgfx::attach(&mut outcome.avd_config, &connection).await;

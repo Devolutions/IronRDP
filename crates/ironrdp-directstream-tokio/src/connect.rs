@@ -193,6 +193,9 @@ pub struct DirectStreamConnection {
 /// signalling service that stops answering fails the connection rather than holding it.
 /// Those timeouts, and the endings of the session state machine, fail with an error carrying a [`ConnectFailure`],
 /// which says the disconnect reason Windows App reports for them.
+/// A token that does not arrive within the connection timeout is the exception: it fails with an
+/// [`io::ErrorKind::TimedOut`] error without a [`ConnectFailure`], since Windows App's timer starts only once the token
+/// has arrived.
 // UNTESTED: interoperability with a Microsoft session host; see `PROTOCOL.md` for what is not recovered.
 pub async fn connect_session<S: Signaling>(
     signaling: &mut S,
