@@ -760,7 +760,14 @@ impl GwConn {
             &self.target.gw_user,
             &self.target.gw_pass,
         )?;
-        let (token, mut complete) = auth.step_extended_auth(None)?;
+        // UNTESTED: each step runs on a blocking thread, because the Windows SSPI may wait for another handshake of the
+        // same identity; calling a step directly would stall the executor meanwhile.
+        let (next, (token, mut complete)) = http_auth::run_http_auth(move || {
+            let step = auth.step_extended_auth(None)?;
+            Ok((auth, step))
+        })
+        .await?;
+        auth = next;
         self.send_packet(&ExtendedAuthPkt {
             error_code: 0,
             auth_blob: token,
@@ -795,7 +802,13 @@ impl GwConn {
                 return Err(Error::new("extended authentication", GwErrorKind::Connect));
             }
 
-            let (token, is_complete) = auth.step_extended_auth(Some(&response.auth_blob))?;
+            let challenge = response.auth_blob;
+            let (next, (token, is_complete)) = http_auth::run_http_auth(move || {
+                let step = auth.step_extended_auth(Some(&challenge))?;
+                Ok((auth, step))
+            })
+            .await?;
+            auth = next;
             if token.is_empty() {
                 return Err(Error::new("extended authentication", GwErrorKind::Connect));
             }

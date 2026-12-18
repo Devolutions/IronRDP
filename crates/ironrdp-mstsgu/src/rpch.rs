@@ -137,7 +137,8 @@ struct RpchSession<Out, In, Provider> {
     ping: RpchPingSchedule,
     started: Instant,
     fragment_sizes: RpcFragmentSizes,
-    rpc_auth: RpcNtlmAuth,
+    /// `None` only while an NTLM step runs on a blocking thread, or after one failed.
+    rpc_auth: Option<RpcNtlmAuth>,
     rpc_authentication: RpcAuthenticationInfo,
     redirection_flags: GwRpchRedirectionFlags,
     supports_header_signing: bool,
@@ -280,7 +281,7 @@ where
         ping,
         started: Instant::now(),
         fragment_sizes: RpcFragmentSizes::DEFAULT,
-        rpc_auth,
+        rpc_auth: Some(rpc_auth),
         rpc_authentication: RpcAuthenticationInfo {
             auth_type: RPC_AUTH_TYPE_WINNT,
             auth_level: RPC_AUTH_LEVEL_PACKET_INTEGRITY,
@@ -1124,7 +1125,7 @@ where
             transfer_syntaxes: &transfer_syntaxes,
         }];
         let call_id = self.next_call_id();
-        let initial_token = self.rpc_auth.initial_token()?;
+        let initial_token = self.step_rpc_auth(RpcNtlmAuth::initial_token).await?;
         let bind = encode_rpc_bind_with_ntlm_auth(call_id, self.fragment_sizes, 0, &contexts, &initial_token)
             .map_err(|error| custom_err!("encode authenticated tsgu bind", error))?;
         self.write_rpc(&bind).await?;
@@ -1149,11 +1150,31 @@ where
         self.fragment_sizes = binding.bind_ack().fragment_sizes;
         self.supports_header_signing = binding.supports_header_signing();
         let response_token = binding.token().to_vec();
-        let continuation_token = self.rpc_auth.continue_token(&response_token)?;
+        let continuation_token = self
+            .step_rpc_auth(move |auth| auth.continue_token(&response_token))
+            .await?;
         let auth_3 = encode_rpc_auth_3(call_id, self.fragment_sizes, &continuation_token)
             .map_err(|error| custom_err!("encode tsgu rpc_auth_3", error))?;
         self.write_rpc(&auth_3).await?;
         self.consume_out_pdu(response.len()).await
+    }
+
+    /// Runs an NTLM handshake step on a blocking thread.
+    ///
+    /// UNTESTED: the Windows SSPI may wait for another handshake of the same identity, so a step called directly would
+    /// stall the executor meanwhile; every handshake step goes through here.
+    async fn step_rpc_auth<F>(&mut self, step: F) -> Result<Vec<u8>, Error>
+    where
+        F: FnOnce(&mut RpcNtlmAuth) -> Result<Vec<u8>, Error> + Send + 'static,
+    {
+        let mut auth = self.rpc_auth.take().ok_or_else(rpc_auth_unavailable)?;
+        let (auth, token) = run_http_auth(move || {
+            let token = step(&mut auth)?;
+            Ok((auth, token))
+        })
+        .await?;
+        self.rpc_auth = Some(auth);
+        Ok(token)
     }
 
     async fn call(&mut self, opnum: u16, stub: &[u8]) -> Result<Vec<u8>, Error> {
@@ -1239,7 +1260,7 @@ where
             let mut fragment = prepared
                 .finish(&[0; 16])
                 .map_err(|error| custom_err!("finish authenticated tsproxy request", error))?;
-            self.rpc_auth.sign_fragment(
+            self.rpc_auth.as_mut().ok_or_else(rpc_auth_unavailable)?.sign_fragment(
                 &mut fragment,
                 self.rpc_authentication,
                 self.send_sequence_number,
@@ -1255,7 +1276,7 @@ where
     }
 
     fn ensure_active(&self) -> Result<(), Error> {
-        if self.failed || !self.rpc_auth.is_complete() {
+        if self.failed || !self.rpc_auth.as_ref().is_some_and(RpcNtlmAuth::is_complete) {
             return Err(Error::new("rpch session is unusable", GwErrorKind::Connect));
         }
         Ok(())
@@ -1265,12 +1286,15 @@ where
         &mut self,
         fragment: &'a mut [u8],
     ) -> Result<crate::rpc::RpcVerifiedAuthenticatedFragment<'a>, Error> {
-        self.rpc_auth.verify_fragment(
-            fragment,
-            self.rpc_authentication,
-            self.receive_sequence_number,
-            self.supports_header_signing,
-        )?;
+        self.rpc_auth
+            .as_mut()
+            .ok_or_else(rpc_auth_unavailable)?
+            .verify_fragment(
+                fragment,
+                self.rpc_authentication,
+                self.receive_sequence_number,
+                self.supports_header_signing,
+            )?;
         self.receive_sequence_number = self
             .receive_sequence_number
             .checked_add(1)
@@ -2081,6 +2105,10 @@ fn is_rts_ping(pdu: &[u8]) -> bool {
     encode_rts_ping().is_ok_and(|ping| pdu == ping)
 }
 
+fn rpc_auth_unavailable() -> Error {
+    Error::new("rpc ntlm context is unavailable", GwErrorKind::Connect)
+}
+
 struct OutChannel {
     receiver: mpsc::Receiver<Result<Vec<u8>, Error>>,
     reader: JoinHandle<()>,
@@ -2418,7 +2446,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(!session.rpc_auth.is_complete());
+        assert!(!session.rpc_auth.as_ref().is_some_and(RpcNtlmAuth::is_complete));
         assert!(session.send_call(2, TSPROXY_CREATE_TUNNEL_OPNUM, &[]).await.is_err());
         proxy.abort();
     }
@@ -2969,7 +2997,7 @@ mod tests {
             .open_tunnel("test-client", "rdp.contoso.com", 3389)
             .await
             .expect_err("tamper must fail");
-        assert!(!session.rpc_auth.is_complete());
+        assert!(!session.rpc_auth.as_ref().is_some_and(RpcNtlmAuth::is_complete));
         session
             .send_call(99, TSPROXY_CREATE_TUNNEL_OPNUM, &[])
             .await
