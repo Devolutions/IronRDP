@@ -6,6 +6,7 @@ mod audio_endpoints;
 mod audio_playback;
 mod autodetect;
 mod credssp_auth;
+mod credssp_provider;
 mod debug_redaction;
 mod display_data;
 mod dynamic_time_zone;

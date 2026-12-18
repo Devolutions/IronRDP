@@ -1,0 +1,219 @@
+use ironrdp_connector::credssp::{
+    CredsspAuth, CredsspClientRequest, CredsspSecurityContext, CredsspSecurityProvider, CredsspSecurityStep,
+    CredsspSequence,
+};
+use ironrdp_connector::sspi::credssp::TsRequest;
+use ironrdp_connector::sspi::generator::GeneratorState;
+use ironrdp_connector::sspi::{
+    self, AuthIdentity, AuthIdentityBuffers, BufferType, ClientRequestFlags, CredentialUse, DataRepresentation,
+    EncryptionFlags, Ntlm, SecurityBuffer, SecurityBufferRef, SecurityStatus, Sspi as _, SspiImpl as _, Username,
+};
+use ironrdp_connector::{ConnectorError, ConnectorErrorKind, Credentials};
+use ironrdp_core::WriteBuf;
+use ironrdp_pdu::nego::SecurityProtocol;
+use secrecy::ExposeSecret as _;
+
+/// The size of an NTLM message signature ([\[MS-NLMP\] 2.2.2.9] NTLMSSP_MESSAGE_SIGNATURE).
+///
+/// [\[MS-NLMP\] 2.2.2.9]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/b192b940-a508-4202-a0bf-8a8a6d4ef3cd
+const NTLM_SIGNATURE_SIZE: usize = 16;
+
+#[test]
+fn provider_delegates_credentials_to_an_sspi_server() {
+    // oracle: the acceptor's sspi CredSSP server, which checks the client's public key binding and decrypts the
+    // delegated credentials as [MS-CSSP] 3.1.5 requires.
+    let server_identity = run_exchange(Tamper::None).expect("the server accepts the provider's exchange");
+
+    assert_eq!(server_identity.username.account_name(), "alice");
+    assert_eq!(server_identity.password.expose_secret(), "secret");
+}
+
+#[test]
+fn provider_exchange_rejects_a_server_bound_to_another_public_key() {
+    // oracle: spec MS-CSSP 3.1.5 step 4: the client verifies the server's pubKeyAuth and stops when it does not match.
+    let error = run_exchange(Tamper::ServerBinding).expect_err("the client must refuse the server binding");
+
+    let sspi_error = sspi_error(&error).expect("the refusal comes from the CredSSP client");
+    assert_eq!(sspi_error.error_type, sspi::ErrorKind::MessageAltered);
+}
+
+/// Runs CredSSP between the provider-backed client and the acceptor's sspi server for alice/secret.
+///
+/// Returns the identity the server received, or the client's error.
+fn run_exchange(tamper: Tamper) -> Result<AuthIdentity, ConnectorError> {
+    let public_key = vec![0x42; 32];
+    let server_identity = AuthIdentity {
+        username: Username::new("alice", None).unwrap(),
+        password: "secret".to_owned().into(),
+    };
+    let mut server = ironrdp_acceptor::credssp::CredsspSequence::init(
+        &server_identity,
+        "client.example.com".to_owned().into(),
+        public_key.clone(),
+        None,
+    )
+    .unwrap();
+    let (mut client, request) = CredsspSequence::init_with_provider(
+        Credentials::UsernamePassword {
+            username: "alice".to_owned(),
+            password: "secret".to_owned(),
+        },
+        None,
+        SecurityProtocol::HYBRID_EX,
+        "server.example.com".to_owned().into(),
+        public_key,
+        CredsspAuth::Ntlm,
+        &NtlmProvider { tamper },
+    )?;
+    let mut message = client_message(&mut client, request)?;
+
+    loop {
+        let request = server
+            .decode_client_message(&message)
+            .unwrap()
+            .expect("the server reads every client message");
+        let result = {
+            let mut generator = server.process_ts_request(request);
+            let GeneratorState::Completed(result) = generator.start() else {
+                panic!("NTLM should not make network requests");
+            };
+            result
+        };
+        let mut buf = WriteBuf::new();
+        server.handle_process_result(result, &mut buf).unwrap();
+        if server.next_pdu_hint().unwrap().is_none() {
+            return Ok(server.into_identity().expect("a finished server holds the identity"));
+        }
+        let request = client.decode_server_message(buf.filled())?.unwrap();
+        message = client_message(&mut client, request)?;
+    }
+}
+
+fn client_message(client: &mut CredsspSequence, request: TsRequest) -> Result<Vec<u8>, ConnectorError> {
+    let result = {
+        let mut generator = client.process_ts_request(request);
+        let GeneratorState::Completed(result) = generator.start() else {
+            panic!("the provider should not make network requests");
+        };
+        result.map_err(|error| ConnectorError::new("CredSSP", ConnectorErrorKind::Credssp(error)))?
+    };
+    let mut buf = WriteBuf::new();
+    client.handle_process_result(result, &mut buf)?;
+    Ok(buf.filled().to_vec())
+}
+
+fn sspi_error(error: &ConnectorError) -> Option<&sspi::Error> {
+    match error.kind() {
+        ConnectorErrorKind::Credssp(error) => Some(error),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Tamper {
+    None,
+    /// Alters the server's decrypted public key binding, as if the server were bound to another TLS key.
+    ServerBinding,
+}
+
+/// A provider that authenticates with sspi's NTLM client, as a test stand-in for the operating system's SSPI.
+#[derive(Debug)]
+struct NtlmProvider {
+    tamper: Tamper,
+}
+
+impl CredsspSecurityProvider for NtlmProvider {
+    fn client_context(&self, request: &CredsspClientRequest<'_>) -> sspi::Result<Box<dyn CredsspSecurityContext>> {
+        let Credentials::UsernamePassword { username, password } = request.credentials else {
+            panic!("the test authenticates with a password");
+        };
+        let identity = AuthIdentity {
+            username: Username::new(username, request.domain)?,
+            password: password.clone().into(),
+        };
+        let mut ntlm = Ntlm::new();
+        let credentials = ntlm
+            .acquire_credentials_handle()
+            .with_credential_use(CredentialUse::Outbound)
+            .with_auth_data(&identity)
+            .execute(&mut ntlm)?
+            .credentials_handle;
+        Ok(Box::new(NtlmContext {
+            ntlm,
+            credentials,
+            tamper: self.tamper,
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct NtlmContext {
+    ntlm: Ntlm,
+    credentials: Option<AuthIdentityBuffers>,
+    tamper: Tamper,
+}
+
+impl CredsspSecurityContext for NtlmContext {
+    fn initialize(&mut self, input: Option<&[u8]>) -> sspi::Result<CredsspSecurityStep> {
+        let mut input = vec![SecurityBuffer::new(
+            input.unwrap_or_default().to_vec(),
+            BufferType::Token,
+        )];
+        let mut output = vec![SecurityBuffer::new(Vec::new(), BufferType::Token)];
+        let mut builder = self
+            .ntlm
+            .initialize_security_context()
+            .with_credentials_handle(&mut self.credentials)
+            .with_context_requirements(
+                ClientRequestFlags::MUTUAL_AUTH
+                    | ClientRequestFlags::USE_SESSION_KEY
+                    | ClientRequestFlags::INTEGRITY
+                    | ClientRequestFlags::CONFIDENTIALITY,
+            )
+            .with_target_data_representation(DataRepresentation::Native)
+            .with_input(&mut input)
+            .with_output(&mut output);
+        let result = self
+            .ntlm
+            .initialize_security_context_impl(&mut builder)?
+            .resolve_to_result()?;
+        let token = output.remove(0).buffer;
+        if result.status == SecurityStatus::Ok {
+            Ok(CredsspSecurityStep::Complete(token))
+        } else {
+            Ok(CredsspSecurityStep::Continue(token))
+        }
+    }
+
+    fn encrypt(&mut self, plaintext: &[u8], _sequence_number: u32) -> sspi::Result<Vec<u8>> {
+        let mut signature = [0; NTLM_SIGNATURE_SIZE];
+        let mut data = plaintext.to_vec();
+        let mut buffers = [
+            SecurityBufferRef::token_buf(&mut signature),
+            SecurityBufferRef::data_buf(&mut data),
+        ];
+        self.ntlm.encrypt_message(EncryptionFlags::empty(), &mut buffers)?;
+        let mut sealed = signature.to_vec();
+        sealed.extend_from_slice(&data);
+        Ok(sealed)
+    }
+
+    fn decrypt(&mut self, ciphertext: &[u8], _sequence_number: u32) -> sspi::Result<Vec<u8>> {
+        let mut ciphertext = ciphertext.to_vec();
+        let (signature, data) = ciphertext.split_at_mut(NTLM_SIGNATURE_SIZE);
+        let mut buffers = [
+            SecurityBufferRef::data_buf(data),
+            SecurityBufferRef::token_buf(signature),
+        ];
+        self.ntlm.decrypt_message(&mut buffers)?;
+        let mut plaintext = SecurityBufferRef::buf_data(&buffers, BufferType::Data)?.to_vec();
+        if let Tamper::ServerBinding = self.tamper {
+            plaintext[0] ^= 1;
+        }
+        Ok(plaintext)
+    }
+
+    fn kerberos(&self) -> bool {
+        false
+    }
+}

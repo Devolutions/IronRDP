@@ -3,14 +3,18 @@ use ironrdp_pdu::{PduHint, nego};
 use picky::key::PrivateKey;
 use picky_asn1_x509::{Certificate, ExtensionView, GeneralName, oids};
 use picky_krb::gss_api::{ApplicationTag0, GssApiNegInit, MechType, NegTokenTarg1};
-use sspi::Username;
 use sspi::credssp::{self, ClientState, CredSspClient};
 use sspi::generator::{Generator, NetworkRequest};
+use sspi::{AuthIdentityBuffers, CredentialsBuffers, Username};
 use tracing::debug;
+use zeroize::Zeroizing;
 
+pub use self::provider::{CredsspClientRequest, CredsspSecurityContext, CredsspSecurityProvider, CredsspSecurityStep};
 use crate::{
     ConnectorError, ConnectorErrorKind, ConnectorResult, Credentials, ServerName, Written, custom_err, general_err,
 };
+
+mod provider;
 
 /// Strategy for resolving the KDC to use for Kerberos authentication.
 #[derive(Debug, Clone)]
@@ -111,7 +115,7 @@ pub type CredsspProcessGenerator<'a> = Generator<'a, NetworkRequest, sspi::Resul
 
 #[derive(Debug)]
 pub struct CredsspSequence {
-    client: CredSspClient,
+    client: Client,
     state: CredsspState,
     selected_protocol: nego::SecurityProtocol,
     remote_guard: bool,
@@ -121,6 +125,13 @@ pub struct CredsspSequence {
     kerberos: Option<bool>,
     #[cfg(feature = "remote-guard")]
     remote_guard_ntlm: bool,
+}
+
+/// What authenticates the exchange.
+#[derive(Debug)]
+enum Client {
+    Sspi(Box<CredSspClient>),
+    Provider(provider::ProviderClient),
 }
 
 /// Which credential, if any, CredSSP delegates to the server once authentication succeeds.
@@ -172,10 +183,36 @@ impl CredsspSequence {
             server_public_key,
             auth,
             Delegation::Credentials,
+            None,
+        )
+    }
+
+    /// Like [`Self::init`], authenticating with `provider` instead of sspi.
+    pub fn init_with_provider(
+        credentials: Credentials,
+        domain: Option<&str>,
+        protocol: nego::SecurityProtocol,
+        server_name: ServerName,
+        server_public_key: Vec<u8>,
+        auth: CredsspAuth,
+        provider: &dyn CredsspSecurityProvider,
+    ) -> ConnectorResult<(Self, credssp::TsRequest)> {
+        Self::init_with_mode(
+            credentials,
+            domain,
+            protocol,
+            server_name,
+            server_public_key,
+            auth,
+            Delegation::Credentials,
+            Some(provider),
         )
     }
 
     /// Constructs the authentication exchange using the connector's negotiated security policy.
+    ///
+    /// The exchange authenticates with the connector's
+    /// [CredSSP security provider](crate::ClientConnector::with_credssp_security_provider), or with sspi without one.
     pub fn init_for_connector(
         connector: &crate::ClientConnector,
         server_name: ServerName,
@@ -199,11 +236,14 @@ impl CredsspSequence {
             } else {
                 Delegation::Credentials
             },
+            connector.credssp_security_provider.as_deref(),
         )?;
         #[cfg(feature = "remote-guard")]
         if let Some(names) = connector.remote_guard_ntlm() {
-            sequence
-                .client
+            let Client::Sspi(client) = &mut sequence.client else {
+                return Err(general_err!("RCG requires the sspi CredSSP client"));
+            };
+            client
                 .enable_remote_guard_ntlm(names)
                 .map_err(|e| ConnectorError::new("RCG NTLM configuration", ConnectorErrorKind::Credssp(e)))?;
             sequence.remote_guard_ntlm = true;
@@ -261,11 +301,18 @@ impl CredsspSequence {
         if self.state != CredsspState::Finished {
             return Err(general_err!("RCG requires a completed CredSSP exchange"));
         }
-        self.client
+        let Client::Sspi(client) = &mut self.client else {
+            return Err(general_err!("RCG requires the sspi CredSSP client"));
+        };
+        client
             .take_remote_guard_session()
             .map_err(|e| ConnectorError::new("RCG context", ConnectorErrorKind::Credssp(e)))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "private constructor shared by the public entry points"
+    )]
     fn init_with_mode(
         credentials: Credentials,
         domain: Option<&str>,
@@ -274,8 +321,12 @@ impl CredsspSequence {
         server_public_key: Vec<u8>,
         auth: CredsspAuth,
         delegation: Delegation,
+        provider: Option<&dyn CredsspSecurityProvider>,
     ) -> ConnectorResult<(Self, credssp::TsRequest)> {
         let remote_guard = delegation == Delegation::RemoteGuard;
+        if remote_guard && provider.is_some() {
+            return Err(general_err!("RCG requires the sspi CredSSP client"));
+        }
         if remote_guard
             && !matches!(
                 &auth,
@@ -290,7 +341,7 @@ impl CredsspSequence {
         {
             return Err(general_err!("RCG requires an explicit Kerberos configuration"));
         }
-        let credentials: sspi::Credentials = match &credentials {
+        let sspi_credentials: sspi::Credentials = match &credentials {
             Credentials::UsernamePassword { username, password } => {
                 let username = Username::new(username, domain).map_err(|e| custom_err!("invalid username", e))?;
 
@@ -343,6 +394,40 @@ impl CredsspSequence {
 
         let service_principal_name = format!("TERMSRV/{}", &server_name);
 
+        let mode = match delegation {
+            Delegation::Credentials => credssp::CredSspMode::WithCredentials,
+            Delegation::None => credssp::CredSspMode::CredentialLess,
+            #[cfg(feature = "remote-guard")]
+            Delegation::RemoteGuard => credssp::CredSspMode::RemoteGuard,
+            #[cfg(not(feature = "remote-guard"))]
+            Delegation::RemoteGuard => credssp::CredSspMode::WithCredentials,
+        };
+        let credssp_err = |e| ConnectorError::new("CredSSP", ConnectorErrorKind::Credssp(e));
+
+        if let Some(provider) = provider {
+            let ts_credentials = match delegation {
+                Delegation::Credentials => CredentialsBuffers::try_from(sspi_credentials),
+                Delegation::None | Delegation::RemoteGuard => {
+                    Ok(CredentialsBuffers::AuthIdentity(AuthIdentityBuffers::default()))
+                }
+            }
+            .and_then(|buffers| credssp::write_ts_credentials(&buffers, mode))
+            .map_err(credssp_err)?;
+            let context = provider
+                .client_context(&CredsspClientRequest {
+                    credentials: &credentials,
+                    domain,
+                    target_name: &service_principal_name,
+                    auth: &auth,
+                })
+                .map_err(credssp_err)?;
+            let client = provider::ProviderClient::new(context, server_public_key, Zeroizing::new(ts_credentials));
+            return Ok((
+                Self::new(Client::Provider(client), protocol, false, delegation),
+                credssp::TsRequest::default(),
+            ));
+        }
+
         let kerberos_only = matches!(auth, CredsspAuth::Kerberos(_));
         let negotiating = !matches!(auth, CredsspAuth::Ntlm);
         let client_mode = match auth {
@@ -363,39 +448,39 @@ impl CredsspSequence {
             }
         };
 
-        let mode = match delegation {
-            Delegation::Credentials => credssp::CredSspMode::WithCredentials,
-            Delegation::None => credssp::CredSspMode::CredentialLess,
-            #[cfg(feature = "remote-guard")]
-            Delegation::RemoteGuard => credssp::CredSspMode::RemoteGuard,
-            #[cfg(not(feature = "remote-guard"))]
-            Delegation::RemoteGuard => credssp::CredSspMode::WithCredentials,
-        };
         let client = CredSspClient::new(
             server_public_key,
-            credentials,
+            sspi_credentials,
             mode,
             client_mode,
             service_principal_name,
         )
-        .map_err(|e| ConnectorError::new("CredSSP", ConnectorErrorKind::Credssp(e)))?;
+        .map_err(credssp_err)?;
 
-        let sequence = Self {
+        Ok((
+            Self::new(Client::Sspi(Box::new(client)), protocol, negotiating, delegation),
+            credssp::TsRequest::default(),
+        ))
+    }
+
+    fn new(
+        client: Client,
+        selected_protocol: nego::SecurityProtocol,
+        negotiating: bool,
+        delegation: Delegation,
+    ) -> Self {
+        Self {
             client,
             state: CredsspState::Ongoing,
-            selected_protocol: protocol,
-            remote_guard,
+            selected_protocol,
+            remote_guard: delegation == Delegation::RemoteGuard,
             restricted_admin: delegation == Delegation::None,
             negotiating,
             pending_kerberos: None,
             kerberos: None,
             #[cfg(feature = "remote-guard")]
             remote_guard_ntlm: false,
-        };
-
-        let initial_request = credssp::TsRequest::default();
-
-        Ok((sequence, initial_request))
+        }
     }
 
     /// Returns Some(ts_request) when a TS request is received from server,
@@ -433,6 +518,13 @@ impl CredsspSequence {
     }
 
     pub fn process_ts_request(&mut self, request: credssp::TsRequest) -> CredsspProcessGenerator<'_> {
+        let client = match &mut self.client {
+            Client::Sspi(client) => client,
+            Client::Provider(client) => {
+                let result = client.process(request);
+                return Generator::new(move |_| async move { result });
+            }
+        };
         // SSPI accepts supportedMech while negotiation is in progress.
         self.pending_kerberos = if self.negotiating {
             request
@@ -444,7 +536,7 @@ impl CredsspSequence {
         } else {
             None
         };
-        self.client.process(request)
+        client.process(request)
     }
 
     pub fn handle_process_result(&mut self, result: ClientState, output: &mut WriteBuf) -> ConnectorResult<Written> {
@@ -475,6 +567,9 @@ impl CredsspSequence {
                 }
                 if let Some(kerberos) = self.pending_kerberos.take() {
                     self.kerberos = Some(kerberos);
+                }
+                if let Client::Provider(client) = &self.client {
+                    self.kerberos = client.kerberos();
                 }
                 let verifying_mic = ts_request_from_client
                     .nego_tokens
