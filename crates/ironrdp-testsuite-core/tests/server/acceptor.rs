@@ -3385,6 +3385,16 @@ fn stepping_a_failed_finalization_returns_an_error() {
     sequence.step(&vc_frame, None, &mut WriteBuf::new()).unwrap_err();
 }
 
+fn one_primary() -> Monitor {
+    Monitor {
+        left: 0,
+        top: 0,
+        right: i32::from(DESKTOP_SIZE.width) - 1,
+        bottom: i32::from(DESKTOP_SIZE.height) - 1,
+        flags: MonitorFlags::PRIMARY,
+    }
+}
+
 pub(super) fn dual_monitors() -> Vec<Monitor> {
     vec![
         Monitor {
@@ -3440,16 +3450,7 @@ fn advertised_monitors(acceptor: &mut Acceptor, monitors: Option<Vec<Monitor>>) 
 #[test]
 fn monitor_layout_defaults_to_one_primary() {
     let (_, _, monitors) = advertised_monitors(&mut tls_acceptor(), Some(dual_monitors()));
-    assert_eq!(
-        monitors,
-        [Monitor {
-            left: 0,
-            top: 0,
-            right: 1919,
-            bottom: 1079,
-            flags: MonitorFlags::PRIMARY,
-        }]
-    );
+    assert_eq!(monitors, [one_primary()]);
 }
 
 // oracle: mutant honoring client monitor layouts announces zero monitors when the client omitted Client Monitor Data.
@@ -3458,16 +3459,7 @@ fn monitor_layout_falls_back_to_one_primary_without_client_monitor_data() {
     let mut acceptor = tls_acceptor();
     acceptor.set_honor_client_monitor_layout(true);
     let (_, _, monitors) = advertised_monitors(&mut acceptor, None);
-    assert_eq!(
-        monitors,
-        [Monitor {
-            left: 0,
-            top: 0,
-            right: 1919,
-            bottom: 1079,
-            flags: MonitorFlags::PRIMARY,
-        }]
-    );
+    assert_eq!(monitors, [one_primary()]);
 }
 
 // oracle: spec MS-RDPBCGR §2.2.12.1 and §2.2.1.3.6.1 (the session's monitors in primary-relative coordinates).
@@ -3521,22 +3513,40 @@ fn monitor_layout_is_not_replayed_on_reactivation() {
     let (user, io, _) = advertised_monitors(&mut acceptor, Some(dual_monitors()));
     complete_activation(&mut acceptor, user, io);
     let mut reactivation = Acceptor::new_deactivation_reactivation(acceptor, DESKTOP_SIZE).unwrap();
-    let result = result_after_activation(&mut reactivation, user, io);
+
+    // Stepping CapabilitiesSendServer emits Demand Active and skips MonitorLayoutSend directly.
+    let mut output = WriteBuf::new();
+    reactivation.step(&[], None, &mut output).unwrap();
+    let indication = mcs::decode_send_data_indication(output.filled()).unwrap();
+    let share_control = decode_share_control(indication).unwrap();
+    assert!(matches!(share_control.pdu, ShareControlPdu::ServerDemandActive(_)));
+    assert_eq!(reactivation.state().name(), "CapabilitiesWaitConfirm");
+
+    complete_activation(&mut reactivation, user, io);
+    let result = reactivation.get_result().expect("a connected acceptor has a result");
     assert_eq!(result.client_monitors, dual_monitors());
 }
 
-// oracle: spec MS-RDPBCGR §2.2.1.3.6.1 and MS-RDPEDISP §3.1.5.2 (primary origin, overlap and adjacency).
-// oracle: mutant announcing monitors whose inclusive bounding rectangle differs from the negotiated desktop.
 #[rstest::rstest]
+// oracle: spec MS-RDPBCGR §2.2.1.3.6 (the minimum virtual desktop is 200 x 200 pixels).
 #[case::empty(Vec::clear)]
+// oracle: spec MS-RDPBCGR §2.2.1.3.6.1 (one primary monitor whose upper-left corner is (0, 0)).
 #[case::no_primary(|m: &mut Vec<Monitor>| m[1].flags = MonitorFlags::empty())]
+// oracle: spec MS-RDPBCGR §2.2.1.3.6.1 (only one monitor may carry TS_MONITOR_PRIMARY).
 #[case::two_primaries(|m: &mut Vec<Monitor>| m[0].flags = MonitorFlags::PRIMARY)]
+// oracle: spec MS-RDPBCGR §2.2.1.3.6.1 (the primary monitor upper-left corner MUST be (0, 0)).
 #[case::displaced_primary(|m: &mut Vec<Monitor>| m[1].top = 1)]
+// oracle: spec MS-RDPEDISP §3.1.5.2 (monitors must not overlap).
 #[case::overlap(|m: &mut Vec<Monitor>| m[0].right = 0)]
+// oracle: spec MS-RDPEDISP §3.1.5.2 (each monitor must be adjacent to another, even at a corner).
 #[case::gap(|m: &mut Vec<Monitor>| m[0].right = -2)]
+// oracle: spec MS-RDPBCGR §2.2.1.3.6.1 (inclusive edges require right >= left and bottom >= top).
 #[case::inverted(|m: &mut Vec<Monitor>| m[0].bottom = -121)]
+// oracle: mutant announcing monitors whose inclusive bounding height exceeds the negotiated desktop.
 #[case::too_tall(|m: &mut Vec<Monitor>| m[0].top = -121)]
+// oracle: mutant announcing monitors whose inclusive bounding width falls short of the negotiated desktop.
 #[case::too_narrow(|m: &mut Vec<Monitor>| m[0].left = -799)]
+// oracle: mutant subtracting signed i32 monitor edges without widening before computing spans.
 #[case::extreme_coordinate(|m: &mut Vec<Monitor>| m[0].left = i32::MIN)]
 fn monitor_layout_rejects_invalid_geometry(#[case] change: fn(&mut Vec<Monitor>)) {
     let mut monitors = dual_monitors();

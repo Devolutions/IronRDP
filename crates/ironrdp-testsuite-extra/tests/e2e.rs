@@ -6068,7 +6068,7 @@ impl RdpServerDisplay for LayoutDisplay {
 }
 
 // oracle: spec MS-RDPBCGR §2.2.12.1 and §2.2.1.3.10 (the session's layout and corresponding monitor attributes).
-// oracle: mutant flattening a live layout or dropping a scale-only change before the display sees it.
+// oracle: spec MS-RDPEDISP §3.1.5.2 (the server forwards each valid live monitor layout to the display handler).
 #[tokio::test]
 async fn monitor_layout_survives_activation_and_live_display_changes() {
     use ironrdp::displaycontrol::client::DisplayControlClient;

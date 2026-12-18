@@ -270,6 +270,14 @@ fn validate_desktop_size(width: u16, height: u16) -> Option<DesktopSize> {
     }
 }
 
+/// Validates that `monitors` form a well-formed layout matching `desktop`.
+///
+/// Requires one primary monitor at `(0, 0)` with non-inverted inclusive edges per [MS-RDPBCGR 2.2.1.3.6] "Client Monitor Data (TS_UD_CS_MONITOR)" (and 2.2.1.3.6.1 "Monitor Definition (TS_MONITOR_DEF)").
+/// Applies the non-overlap and point-or-edge adjacency rules from [MS-RDPEDISP 3.1.5.2] "Processing DISPLAYCONTROL_MONITOR_LAYOUT_PDU".
+/// Rejects layouts whose inclusive bounding rectangle differs from `desktop` or falls outside supported desktop bounds.
+///
+/// [MS-RDPBCGR 2.2.1.3.6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a8029f8e-01e1-4f19-af67-bcad5bdef624
+/// [MS-RDPEDISP 3.1.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/32525e02-fc5c-4b82-ae87-88a458444902
 fn validate_monitor_layout(desktop: DesktopSize, monitors: &[gcc::Monitor]) -> ConnectorResult<()> {
     let mut primaries = monitors.iter().filter(|m| m.flags.contains(gcc::MonitorFlags::PRIMARY));
     if !matches!(primaries.next(), Some(m) if (m.left, m.top) == (0, 0)) || primaries.next().is_some() {

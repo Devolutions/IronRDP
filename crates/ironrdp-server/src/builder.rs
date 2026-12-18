@@ -384,8 +384,10 @@ impl RdpServerBuilder<BuilderDone> {
     ///
     /// On reactivation the server omits the optional Monitor Layout PDU because the initial layout may be stale.
     /// For graphics pipeline updates, queue a reset with the current monitors before [`DisplayUpdate::GraphicsResize`].
+    /// Displays that also offer Display Control should report a matching [`RdpServerDisplay::monitor_count`].
     ///
     /// [`ConnectionInfo::client_monitors`]: crate::ConnectionInfo::client_monitors
+    /// [`RdpServerDisplay::monitor_count`]: crate::RdpServerDisplay::monitor_count
     #[must_use]
     pub fn with_honor_client_monitor_layout(mut self, enabled: bool) -> Self {
         self.state.honor_client_monitor_layout = enabled;
