@@ -5231,6 +5231,14 @@ async fn client_server_with_display<D, DF, F, Fut, C>(
 /// The server binds that socket to the configured port, so the client has to know the port before the server reports
 /// it.
 fn multitransport_server(gfx: Option<TestGfxFactory>) -> (RdpServer, SocketAddr, UnboundedSender<DisplayUpdate>) {
+    multitransport_server_with_sound(gfx, None)
+}
+
+/// [`multitransport_server`] with a sound factory.
+fn multitransport_server_with_sound(
+    gfx: Option<TestGfxFactory>,
+    sound: Option<Box<dyn SoundServerFactory>>,
+) -> (RdpServer, SocketAddr, UnboundedSender<DisplayUpdate>) {
     let udp_port = std::net::UdpSocket::bind("127.0.0.1:0")
         .and_then(|socket| socket.local_addr())
         .expect("pick a free UDP port")
@@ -5252,6 +5260,7 @@ fn multitransport_server(gfx: Option<TestGfxFactory>) -> (RdpServer, SocketAddr,
             offers_display_control: true,
         })
         .with_gfx_factory(gfx.map(|gfx| -> Box<dyn GfxServerFactory> { Box::new(gfx) }))
+        .with_sound_factory(sound)
         .with_udp_transport(udp_addr)
         .build();
     server.set_credentials(Some(server::Credentials {
@@ -5276,12 +5285,27 @@ async fn connect_to_finalize(
     Framed<TokioStream<TlsStream<TcpStream>>>,
     Vec<u8>,
 ) {
+    connect_to_finalize_with(server_addr, config, |connector| match egfx {
+        Some(egfx) => connector.with_static_channel(DrdynvcClient::new().with_dynamic_channel(egfx)),
+        None => connector,
+    })
+    .await
+}
+
+/// [`connect_to_finalize`] with the channels `setup` joins the connector to.
+async fn connect_to_finalize_with(
+    server_addr: SocketAddr,
+    config: connector::Config,
+    setup: impl FnOnce(connector::ClientConnector) -> connector::ClientConnector,
+) -> (
+    ironrdp_async::Upgraded,
+    connector::ClientConnector,
+    Framed<TokioStream<TlsStream<TcpStream>>>,
+    Vec<u8>,
+) {
     let tcp_stream = TcpStream::connect(server_addr).await.expect("TCP connect");
     let client_addr = tcp_stream.local_addr().expect("local_addr");
-    let mut connector = connector::ClientConnector::new(config, client_addr);
-    if let Some(egfx) = egfx {
-        connector = connector.with_static_channel(DrdynvcClient::new().with_dynamic_channel(egfx));
-    }
+    let mut connector = setup(connector::ClientConnector::new(config, client_addr));
 
     let mut framed = ironrdp_tokio::TokioFramed::new(tcp_stream);
     let should_upgrade = ironrdp_async::connect_begin(&mut framed, &mut connector)
@@ -5539,6 +5563,257 @@ async fn egfx_moves_onto_the_udp_tunnel_with_soft_sync() {
                 .await
                 .expect("the server ended the connection once the tunnel closed");
                 ev.send(ServerEvent::Quit("bye".into())).unwrap();
+            });
+
+            tokio::try_join!(server, client).expect("join");
+        })
+        .await;
+}
+
+/// Audio moves onto the UDP tunnel in the same Soft-Sync request as EGFX, and a wave sent afterwards arrives over it.
+///
+/// With the dynamic audio transport, the server opens `AUDIO_PLAYBACK_DVC` next to the graphics channel.
+/// The first wave goes over TCP, before any tunnel carries a channel.
+/// The request that moves EGFX lists the audio channel too, and from then on the server sends its data over the tunnel.
+/// The IronRDP client rejects TCP data for a channel it moved to the tunnel, so a wave sent over TCP after the request
+/// fails the test.
+/// The client's confirmation of the wave has to come back over the tunnel for the server to see it.
+/// The wave carries a flow-control permit, which the server releases once it has written the wave to the tunnel.
+// oracle: spec MS-RDPEDYC §3.3.5.3.1
+// oracle: mutant holding the flow-control permit after the tunnel write, so it never comes back.
+#[tokio::test]
+async fn audio_moves_onto_the_udp_tunnel_with_egfx() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
+
+    let probe = Arc::new(StdMutex::new(AudioProbe::default()));
+    let (caps_tx, mut caps_rx) = mpsc::unbounded_channel();
+    let (mut server, udp_addr, _display_tx) = multitransport_server_with_sound(
+        Some(TestGfxFactory { caps_tx }),
+        Some(Box::new(AudioSourceFactory {
+            transport: RdpsndTransport::Dynamic,
+            sender: Arc::new(StdMutex::new(None)),
+            probe: Arc::clone(&probe),
+        })),
+    );
+    let ev = server.event_sender().clone();
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let server = tokio::task::spawn_local(async move {
+                server.run().await.unwrap();
+            });
+
+            let client = tokio::task::spawn_local(async move {
+                let server_addr = local_addr_of(&ev).await;
+                let egfx = TestEgfxClient::default();
+                let egfx_channel = Arc::clone(&egfx.channel_id);
+                let client_config = connector::Config {
+                    support_dyn_vc_gfx_protocol: true,
+                    audio_playback_mode: Some(connector::AudioPlaybackMode::Client),
+                    multitransport_flags: Some(
+                        gcc::MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR
+                            | gcc::MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP,
+                    ),
+                    ..default_client_config()
+                };
+                let sink_probe = Arc::clone(&probe);
+                let (upgraded, connector, mut framed, server_public_key) =
+                    connect_to_finalize_with(server_addr, client_config, move |connector| {
+                        connector
+                            .with_static_channel(Rdpsnd::new(Box::new(AudioSink {
+                                probe: Arc::clone(&sink_probe),
+                                dynamic: false,
+                            })))
+                            .with_static_channel(DrdynvcClient::new().with_dynamic_channel(egfx).with_dynamic_channel(
+                                RdpsndDvc::new(Box::new(AudioSink {
+                                    probe: sink_probe,
+                                    dynamic: true,
+                                })),
+                            ))
+                    })
+                    .await;
+
+                let mut tunnel = None;
+                let connection_result = ironrdp_async::connect_finalize_with_multitransport(
+                    upgraded,
+                    connector,
+                    &mut framed,
+                    &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+                    "localhost".into(),
+                    server_public_key,
+                    None,
+                    async |request, soft_sync| {
+                        assert!(soft_sync, "both peers advertised SOFT_SYNC_TCP_TO_UDP");
+                        let mut bootstrap = ironrdp_rdpeudp_tokio::MultitransportBootstrap::new(request);
+                        bootstrap
+                            .connect(
+                                udp_addr,
+                                "localhost".into(),
+                                ironrdp_rdpeudp::ConnectionConfig::default(),
+                                ironrdp_rdpeudp_tokio::UdpTlsConfig::new("localhost".into()),
+                            )
+                            .await
+                            .expect("UDP tunnel handshake");
+                        tunnel = bootstrap.take_transport();
+                        Ok(connector::MultitransportResult::Success)
+                    },
+                )
+                .await
+                .and_then(connector::ConnectionOutcome::into_connected)
+                .expect("finalize connection");
+                let mut tunnel = tunnel.expect("the server sent an Initiate Multitransport Request");
+
+                let mut stage = ActiveStageBuilder {
+                    static_channels: connection_result.static_channels,
+                    user_channel_id: connection_result.user_channel_id,
+                    io_channel_id: connection_result.io_channel_id,
+                    message_channel_id: connection_result.message_channel_id,
+                    share_id: connection_result.share_id,
+                    compression_type: connection_result.compression_type,
+                    enable_server_pointer: connection_result.enable_server_pointer,
+                    pointer_software_rendering: connection_result.pointer_software_rendering,
+                }
+                .build();
+                stage.enable_reliable_udp_dvc_tunnel().expect("DRDYNVC is present");
+                let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+                let reliable_udp = ironrdp_dvc::pdu::SoftSyncTunnelType::RELIABLE_UDP;
+
+                // Both channels open, and the first wave played over TCP: nothing is on the tunnel yet.
+                let mut caps_seen = false;
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !(caps_seen && probe.lock().unwrap().dvc_waves.len() == 1) {
+                        tokio::select! {
+                            caps = caps_rx.recv(), if !caps_seen => {
+                                caps.expect("capabilities reached the EGFX handler");
+                                caps_seen = true;
+                            }
+                            pdu = framed.read_pdu() => {
+                                let (action, frame) = pdu.expect("read PDU");
+                                for output in stage.process(&mut image, action, &frame, None).expect("stage process") {
+                                    if let ActiveStageOutput::ResponseFrame(frame) = output {
+                                        framed.write_all(&frame).await.expect("write response frame");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("the server opened both channels and sent the first wave");
+                assert_eq!(probe.lock().unwrap().dvc_waves, [AUDIO_SAMPLE.to_vec()]);
+                let egfx_channel_id = egfx_channel
+                    .lock()
+                    .unwrap()
+                    .expect("the client opened the EGFX channel");
+
+                ev.send(ServerEvent::Egfx(ironrdp_server::EgfxServerMessage::SendMessages {
+                    messages: ironrdp_dvc::encode_dvc_messages(
+                        egfx_channel_id,
+                        vec![Box::new(RawDvcPayload(b"first egfx batch".to_vec()))],
+                        ironrdp::svc::ChannelFlags::empty(),
+                    )
+                    .expect("encode EGFX batch"),
+                }))
+                .unwrap();
+
+                // Process TCP until the Soft-Sync Request has moved the channels, holding back the response.
+                let held_response = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let (action, frame) = framed.read_pdu().await.expect("read PDU");
+                        let mut responses = Vec::new();
+                        for output in stage.process(&mut image, action, &frame, None).expect("stage process") {
+                            if let ActiveStageOutput::ResponseFrame(frame) = output {
+                                responses.push(frame);
+                            }
+                        }
+                        if stage.dvc_tunnel_for_channel(egfx_channel_id) == Some(reliable_udp) {
+                            break responses;
+                        }
+                        for frame in responses {
+                            framed.write_all(&frame).await.expect("write response frame");
+                        }
+                    }
+                })
+                .await
+                .expect("the server sent a Soft-Sync Request");
+
+                let tunneled: Vec<u32> = (0..32)
+                    .filter(|id| stage.dvc_tunnel_for_channel(*id) == Some(reliable_udp))
+                    .collect();
+                assert_eq!(
+                    tunneled.len(),
+                    2,
+                    "the request lists EGFX and the audio channel, and nothing else: {tunneled:?}"
+                );
+                assert!(tunneled.contains(&egfx_channel_id));
+                for frame in held_response {
+                    framed.write_all(&frame).await.expect("write Soft-Sync Response");
+                }
+
+                // The second wave: sent over the tunnel, played by the client, and confirmed back over the tunnel.
+                // Its permit comes back once the server has written it to the tunnel.
+                let permits = Arc::new(tokio::sync::Semaphore::new(1));
+                ev.send(ServerEvent::RdpsndWithValidity {
+                    message: RdpsndServerMessage::Wave(AUDIO_SAMPLE.to_vec(), 1),
+                    permit: Some(Arc::clone(&permits).try_acquire_owned().unwrap()),
+                    is_current: Box::new(|| true),
+                })
+                .unwrap();
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        {
+                            let probe = probe.lock().unwrap();
+                            if probe.dvc_waves.len() == 2
+                                && probe.confirmed_blocks.len() == 2
+                                && permits.available_permits() == 1
+                            {
+                                break;
+                            }
+                        }
+                        tokio::select! {
+                            // The server confirms on its own task, so the condition above is checked again soon.
+                            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                            payload = tunnel.recv() => {
+                                let payload = payload.expect("tunnel open");
+                                let (replies, _) = stage
+                                    .process_dvc_tunnel(&mut image, reliable_udp, &payload)
+                                    .expect("DVC data for a tunneled channel");
+                                for reply in replies.messages() {
+                                    let reply = reply.encode_unframed_pdu().expect("encode a tunnel reply");
+                                    tunnel.send(reply).await.expect("send on the tunnel");
+                                }
+                            }
+                            pdu = framed.read_pdu() => {
+                                let (action, frame) = pdu.expect("read PDU");
+                                for output in stage.process(&mut image, action, &frame, None).expect("stage process") {
+                                    if let ActiveStageOutput::ResponseFrame(frame) = output {
+                                        framed.write_all(&frame).await.expect("write response frame");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "the second wave arrived over the tunnel, the server saw it confirmed and got its permit back: \
+                         {:?}, permits {}",
+                        probe.lock().unwrap(),
+                        permits.available_permits()
+                    )
+                });
+                assert_eq!(
+                    probe.lock().unwrap().dvc_waves,
+                    [AUDIO_SAMPLE.to_vec(), AUDIO_SAMPLE.to_vec()]
+                );
+
+                // The first Quit disconnects this client, the second stops the idle server.
+                ev.send(ServerEvent::Quit("bye".into())).unwrap();
+                ev.send(ServerEvent::Quit("done".into())).unwrap();
             });
 
             tokio::try_join!(server, client).expect("join");

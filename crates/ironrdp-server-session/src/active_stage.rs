@@ -292,6 +292,34 @@ impl ServerActiveStage {
         self.x224_processor.encode_egfx_messages(egfx_channel_id, messages, now)
     }
 
+    /// Like [`Self::encode_egfx_messages`].
+    /// The one Soft-Sync request that moves EGFX onto the UDP tunnel also moves `udp_channels`.
+    /// Only those that are open when the request is made move.
+    ///
+    /// The request is made once per connection, and a channel it does not list stays on TCP.
+    /// Route the data of the listed channels with [`Self::encode_dvc_messages`].
+    pub fn encode_egfx_messages_with_udp_channels(
+        &mut self,
+        egfx_channel_id: Option<u32>,
+        udp_channels: &[u32],
+        messages: Vec<SvcMessage>,
+        now: MonotonicInstant,
+    ) -> ServerSessionResult<Vec<ServerActiveStageOutput>> {
+        self.x224_processor
+            .encode_egfx_messages_with_udp_channels(egfx_channel_id, udp_channels, messages, now)
+    }
+
+    /// Encodes the DRDYNVC messages a dynamic channel produced on its own, ready to send.
+    ///
+    /// The data of a channel that moved onto the UDP tunnel comes back as [`ServerActiveStageOutput::TunnelData`].
+    /// Everything else comes back as [`ServerActiveStageOutput::ResponseFrame`] for the TCP connection.
+    pub fn encode_dvc_messages(
+        &mut self,
+        messages: Vec<SvcMessage>,
+    ) -> ServerSessionResult<Vec<ServerActiveStageOutput>> {
+        self.x224_processor.encode_dvc_messages(messages)
+    }
+
     /// Encodes the auto-detect requests due at an RTT probe tick, in the order they are sent.
     ///
     /// The outputs are [`ServerActiveStageOutput::ResponseFrame`]s, as `handle_timeout` returns them.

@@ -498,6 +498,22 @@ impl Processor {
         messages: Vec<SvcMessage>,
         now: MonotonicInstant,
     ) -> ServerSessionResult<Vec<ServerActiveStageOutput>> {
+        self.encode_egfx_messages_with_udp_channels(egfx_channel_id, &[], messages, now)
+    }
+
+    /// Like [`Self::encode_egfx_messages`], and the one Soft-Sync request also moves `udp_channels` onto the tunnel.
+    /// Only those that are open when the request is made move.
+    ///
+    /// The request is made once per connection, and the channels it does not list stay on TCP.
+    /// An embedder therefore names every dynamic channel it wants on UDP here, the audio playback channel for one.
+    /// It routes their data with [`Self::encode_dvc_messages`].
+    pub(crate) fn encode_egfx_messages_with_udp_channels(
+        &mut self,
+        egfx_channel_id: Option<u32>,
+        udp_channels: &[u32],
+        messages: Vec<SvcMessage>,
+        now: MonotonicInstant,
+    ) -> ServerSessionResult<Vec<ServerActiveStageOutput>> {
         let drdynvc_channel_id = self
             .get_channel_id_by_type::<DrdynvcServer>()
             .ok_or_else(|| ServerSessionError::general("DRDYNVC channel not found"))?;
@@ -526,14 +542,23 @@ impl Processor {
             // to migrate it. "Already requested" (a previous batch already
             // asked) and "channel not open" (raced with the client closing
             // it) are both expected steady-state outcomes here, not errors.
-            match drdynvc.request_reliable_udp(vec![egfx_dvc_id]) {
+            // The request has one list.
+            // `request_reliable_udp` refuses a duplicate ID in it and a channel that is not open.
+            // Either would fail the whole request and keep EGFX on TCP.
+            let mut channel_ids = vec![egfx_dvc_id];
+            for id in udp_channels.iter().copied() {
+                if !channel_ids.contains(&id) && drdynvc.is_channel_opened(id) {
+                    channel_ids.push(id);
+                }
+            }
+            match drdynvc.request_reliable_udp(channel_ids.clone()) {
                 Ok(request) => {
                     let data = server_encode_svc_messages(vec![request], drdynvc_channel_id, user_channel_id)
                         .map_err(ServerSessionError::encode)?;
                     outputs.push(ServerActiveStageOutput::ResponseFrame(data));
                     debug!(
-                        egfx_dvc_id,
-                        "Soft-Sync request issued, asking to move EGFX to reliable UDP"
+                        ?channel_ids,
+                        "Soft-Sync request issued, asking to move EGFX and the other listed channels to reliable UDP"
                     );
                 }
                 Err(error) => trace!(%error, "No Soft-Sync request sent"),
@@ -683,6 +708,18 @@ impl Processor {
         };
         let user_data = encode_vec(&pdu).map_err(ServerSessionError::encode)?.into();
         encode_send_data_indication(self.user_channel_id, self.io_channel_id, user_data)
+    }
+
+    /// Encodes DRDYNVC messages a dynamic channel produced on its own, an audio wave for one.
+    /// Each Data PDU of a channel moved onto the UDP tunnel is routed there, and the rest go over TCP.
+    pub(crate) fn encode_dvc_messages(
+        &mut self,
+        messages: Vec<SvcMessage>,
+    ) -> ServerSessionResult<Vec<ServerActiveStageOutput>> {
+        let channel_id = self
+            .get_channel_id_by_type::<DrdynvcServer>()
+            .ok_or_else(|| ServerSessionError::general("DRDYNVC channel not found"))?;
+        self.encode_drdynvc_output(channel_id, messages)
     }
 
     /// Encodes the DRDYNVC messages that answer a DRDYNVC PDU, routing each Data PDU of a
