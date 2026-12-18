@@ -126,6 +126,7 @@ impl core::error::Error for Rdp8Error {}
 /// Diagnostic details for a single payload decoded without its framing header.
 /// [`Rdp8Decompressor::decompress`] converts these to the corresponding message errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Rdp8PayloadError {
     /// A malformed token, distance, trailer or incomplete field.
     Bitstream(Rdp8Error),
@@ -677,7 +678,7 @@ const TOKENS: [Token; 40] = [
     distance(0b101111110, 9, 24, 17_094_304),
 ];
 
-// Each short prefix owns all nine-bit words starting with that prefix.
+// INVARIANT: Each short prefix owns all nine-bit words starting with that prefix.
 static TOKEN_LOOKUP: [Option<&Token>; 512] = {
     let mut table = [None; 512];
     let mut i = 0;

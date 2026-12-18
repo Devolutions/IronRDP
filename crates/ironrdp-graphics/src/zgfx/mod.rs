@@ -106,13 +106,6 @@ impl Decompressor {
             .decompress_payload(segment.data, compressed, output)
             .map_err(segment_error)
     }
-
-    #[cfg(test)]
-    fn decompress_segment(&mut self, data: &[u8], output: &mut Vec<u8>) -> Result<usize, ZgfxError> {
-        self.decoder
-            .decompress_payload(data, true, output)
-            .map_err(segment_error)
-    }
 }
 
 fn segment_error(error: Rdp8PayloadError) -> ZgfxError {
@@ -125,6 +118,7 @@ fn segment_error(error: Rdp8PayloadError) -> ZgfxError {
             };
         }
         Rdp8PayloadError::Bitstream(error) => error,
+        other => return ZgfxError::IOError(io::Error::new(io::ErrorKind::InvalidData, other)),
     };
     match error {
         Rdp8Error::InvalidTrailingBitCount(count) => ZgfxError::InvalidTrailingBitCount(count),
@@ -766,5 +760,15 @@ mod tests {
         // still under budget; adding the 5th pushes to 300 MiB), so output holds at
         // most 5 segments' worth, not the full declared 300 MiB + 1000.
         assert!(output.len() <= per_segment_decompressed * 5);
+    }
+}
+
+#[cfg(test)]
+impl Decompressor {
+    #[cfg(test)]
+    fn decompress_segment(&mut self, data: &[u8], output: &mut Vec<u8>) -> Result<usize, ZgfxError> {
+        self.decoder
+            .decompress_payload(data, true, output)
+            .map_err(segment_error)
     }
 }
