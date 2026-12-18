@@ -191,7 +191,7 @@ impl Recorder {
                             .raw_os_error()
                             .map_or(E_FAIL, |value| HRESULT::from_win32(value as u32));
                         failure.store(code.0, Ordering::Release);
-                        tracing::error!(code = code.0, "ActiveX recording output failed");
+                        tracing::error!(error = code.0, "ActiveX recording output failed");
                     }
                     session
                 })
@@ -239,7 +239,7 @@ impl Recorder {
 impl Drop for Recorder {
     fn drop(&mut self) {
         if let Err(error) = self.stop() {
-            tracing::error!(code = error.code().0, "Unable to stop ActiveX recording");
+            tracing::error!(error = error.code().0, "Unable to stop ActiveX recording");
         }
     }
 }
@@ -381,20 +381,23 @@ fn next_frame(frames: &std_mpsc::Receiver<Sample>, encoder: Option<&mut xmf::Enc
 }
 
 fn write_bitmap(path: &Path, frame: &Sample) -> io::Result<()> {
+    const INFO_SIZE: u32 = 40; // BITMAPINFOHEADER
+    const PIXEL_OFFSET: u32 = 14 /* BITMAPFILEHEADER */ + INFO_SIZE;
+
     let (width, height) = frame.size;
     let size = u32::try_from(frame.pixels.len())
         .ok()
-        .and_then(|n| n.checked_add(54))
+        .and_then(|n| n.checked_add(PIXEL_OFFSET))
         .ok_or(io::ErrorKind::InvalidInput)?;
-    let mut header = [0u8; 54];
-    header[..2].copy_from_slice(b"BM");
-    header[2..6].copy_from_slice(&size.to_le_bytes());
-    header[10..14].copy_from_slice(&54u32.to_le_bytes());
-    header[14..18].copy_from_slice(&40u32.to_le_bytes());
-    header[18..22].copy_from_slice(&i32::from(width).to_le_bytes());
-    header[22..26].copy_from_slice(&(-i32::from(height)).to_le_bytes());
-    header[26] = 1;
-    header[28] = 32;
+    let mut header = [0u8; PIXEL_OFFSET as usize];
+    header[..2].copy_from_slice(b"BM"); // bfType
+    header[2..6].copy_from_slice(&size.to_le_bytes()); // bfSize
+    header[10..14].copy_from_slice(&PIXEL_OFFSET.to_le_bytes()); // bfOffBits
+    header[14..18].copy_from_slice(&INFO_SIZE.to_le_bytes()); // biSize
+    header[18..22].copy_from_slice(&i32::from(width).to_le_bytes()); // biWidth
+    header[22..26].copy_from_slice(&(-i32::from(height)).to_le_bytes()); // biHeight (top-down)
+    header[26..28].copy_from_slice(&1u16.to_le_bytes()); // biPlanes
+    header[28..30].copy_from_slice(&32u16.to_le_bytes()); // biBitCount
     let mut file = File::create_new(path)?;
     file.write_all(&header)?;
     file.write_all(&frame.pixels)

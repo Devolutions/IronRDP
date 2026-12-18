@@ -164,29 +164,27 @@ impl IMsRdpExInstance_Impl for Control_Impl {
     }
 
     unsafe fn GetOutputMirrorEnabled(&self, out: *mut bool) -> Result<()> {
-        write_out(out, self.capture.mirror.get())
+        write_out(out, CaptureFlag::Mirror.get(&self.capture))
     }
 
     unsafe fn SetOutputMirrorEnabled(&self, enabled: bool) -> Result<()> {
-        set_capture_flag(self, "outputmirrorenabled", enabled)
+        set_capture_flag(self, CaptureFlag::Mirror, enabled)
     }
 
     unsafe fn GetVideoRecordingEnabled(&self, out: *mut bool) -> Result<()> {
-        let recorder = self.capture.recorder.borrow();
-        write_out(out, recorder.settings.video && recorder.error().is_ok())
+        write_out(out, CaptureFlag::Video.get(&self.capture))
     }
 
     unsafe fn SetVideoRecordingEnabled(&self, enabled: bool) -> Result<()> {
-        set_capture_flag(self, "videorecordingenabled", enabled)
+        set_capture_flag(self, CaptureFlag::Video, enabled)
     }
 
     unsafe fn GetDumpBitmapUpdates(&self, out: *mut bool) -> Result<()> {
-        let recorder = self.capture.recorder.borrow();
-        write_out(out, recorder.settings.dump && recorder.error().is_ok())
+        write_out(out, CaptureFlag::Dump.get(&self.capture))
     }
 
     unsafe fn SetDumpBitmapUpdates(&self, enabled: bool) -> Result<()> {
-        set_capture_flag(self, "dumpbitmapupdates", enabled)
+        set_capture_flag(self, CaptureFlag::Dump, enabled)
     }
 
     unsafe fn GetCorePropsRawPtr(&self, out: InterfaceOut) -> Result<()> {
@@ -376,7 +374,7 @@ pub(super) fn capture_frame(control: &Control, cursor_only: bool) {
         return;
     }
     if let Err(error) = copy_shadow(control) {
-        tracing::error!(code = error.code().0, "ActiveX output capture failed");
+        tracing::error!(error = error.code().0, "ActiveX output capture failed");
         control.capture.recorder.borrow_mut().fail(error.code());
     }
 }
@@ -413,29 +411,58 @@ fn copy_shadow(control: &Control) -> Result<()> {
     Ok(())
 }
 
-fn set_capture_flag(control: &Control, name: &str, enabled: bool) -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureFlag {
+    Mirror,
+    Video,
+    Dump,
+    Cursor,
+}
+
+impl CaptureFlag {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "outputmirrorenabled" => Some(Self::Mirror),
+            "videorecordingenabled" => Some(Self::Video),
+            "dumpbitmapupdates" => Some(Self::Dump),
+            "videorecordingcursor" => Some(Self::Cursor),
+            _ => None,
+        }
+    }
+
+    fn get(self, capture: &Capture) -> bool {
+        let recorder = capture.recorder.borrow();
+        match self {
+            Self::Mirror => capture.mirror.get(),
+            Self::Video => recorder.settings.video && recorder.error().is_ok(),
+            Self::Dump => recorder.settings.dump && recorder.error().is_ok(),
+            Self::Cursor => recorder.settings.cursor,
+        }
+    }
+}
+
+fn set_capture_flag(control: &Control, flag: CaptureFlag, enabled: bool) -> Result<()> {
     let capture = &control.capture;
     let mut recorder = capture.recorder.borrow_mut();
-    match name {
-        "outputmirrorenabled" => {
+    match flag {
+        CaptureFlag::Mirror => {
             if !enabled && (recorder.settings.video || recorder.settings.dump) {
                 return Err(Error::from_hresult(E_UNEXPECTED));
             }
             capture.mirror.set(enabled);
         }
-        "videorecordingenabled" | "dumpbitmapupdates" => {
-            recorder.set_output(name == "videorecordingenabled", enabled)?;
+        CaptureFlag::Video | CaptureFlag::Dump => {
+            recorder.set_output(flag == CaptureFlag::Video, enabled)?;
             if enabled {
                 capture.mirror.set(true);
             }
         }
-        "videorecordingcursor" => recorder.settings.cursor = enabled,
-        _ => return unsupported(),
+        CaptureFlag::Cursor => recorder.settings.cursor = enabled,
     }
     drop(recorder);
     if !capture.mirror.get() {
         capture.shadow().clear();
-    } else if enabled || name == "videorecordingcursor" {
+    } else if enabled || flag == CaptureFlag::Cursor {
         if let Err(error) = copy_shadow(control) {
             capture.recorder.borrow_mut().fail(error.code());
             return Err(error);
@@ -446,38 +473,36 @@ fn set_capture_flag(control: &Control, name: &str, enabled: bool) -> Result<()> 
 
 pub(super) fn put_capture_property(control: &Control, name: &str, value: *mut VARIANT) -> Option<Result<()>> {
     let name = name.to_ascii_lowercase();
-    match name.as_str() {
-        "outputmirrorenabled" | "videorecordingenabled" | "dumpbitmapupdates" | "videorecordingcursor" => {
-            let Some(value) = (unsafe { value.as_ref() }) else {
-                return Some(Err(Error::from_hresult(E_POINTER)));
-            };
-            Some(variant_bool(value, ptr::null_mut()).and_then(|enabled| set_capture_flag(control, &name, enabled)))
-        }
-        "videorecordingquality"
-        | "videorecordingframerate"
-        | "recordingpath"
-        | "recordingpipename"
-        | "recordingsessionid" => {
-            let Some(value) = (unsafe { value.as_ref() }) else {
-                return Some(Err(Error::from_hresult(E_POINTER)));
-            };
-            Some(control.capture.recorder.borrow_mut().configure(&name, value))
-        }
-        _ => None,
+    let flag = CaptureFlag::from_name(&name);
+    if flag.is_none()
+        && !matches!(
+            name.as_str(),
+            "videorecordingquality"
+                | "videorecordingframerate"
+                | "recordingpath"
+                | "recordingpipename"
+                | "recordingsessionid"
+        )
+    {
+        return None;
     }
+    let Some(value) = (unsafe { value.as_ref() }) else {
+        return Some(Err(Error::from_hresult(E_POINTER)));
+    };
+    Some(match flag {
+        Some(flag) => variant_bool(value, ptr::null_mut()).and_then(|enabled| set_capture_flag(control, flag, enabled)),
+        None => control.capture.recorder.borrow_mut().configure(&name, value),
+    })
 }
 
 pub(super) fn get_capture_property(control: &Control, name: &str, out: *mut VARIANT) -> Option<Result<()>> {
-    if out.is_null() {
-        return None;
+    let name = name.to_ascii_lowercase();
+    if let Some(flag) = CaptureFlag::from_name(&name) {
+        return Some(write_out(out, variant_bool_value(flag.get(&control.capture))));
     }
     let recorder = control.capture.recorder.borrow();
     let settings = &recorder.settings;
-    let value = match name.to_ascii_lowercase().as_str() {
-        "outputmirrorenabled" => variant_bool_value(control.capture.mirror.get()),
-        "videorecordingenabled" => variant_bool_value(settings.video && recorder.error().is_ok()),
-        "dumpbitmapupdates" => variant_bool_value(settings.dump && recorder.error().is_ok()),
-        "videorecordingcursor" => variant_bool_value(settings.cursor),
+    let value = match name.as_str() {
         "videorecordingquality" => variant_i32(settings.quality as i32),
         "videorecordingframerate" => variant_i32(settings.fps as i32),
         "recordingpath" => variant_bstr(settings.path.clone()),

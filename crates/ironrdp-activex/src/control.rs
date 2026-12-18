@@ -17863,6 +17863,9 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
 
     unsafe fn get_Property(&self, name: Bstr, value: *mut VARIANT) -> Result<()> {
         trace_host_call("IMsRdpExtendedSettings::get_Property");
+        if value.is_null() {
+            return Err(Error::from_hresult(E_POINTER));
+        }
         let name = string_from_bstr(name)?;
         if let Some(result) = msrdpex::get_capture_property(self, &name, value) {
             return result;
