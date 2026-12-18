@@ -8,6 +8,8 @@ Authenticating through the operating system uses the NTLM and Kerberos implement
   Pass it to `ClientConnector::with_credssp_security_provider` so that the connection's CredSSP exchange authenticates through Windows.
 - `ClientContext` is the client side of one SSPI security context, for protocols that carry SSPI tokens themselves, such as the RD Gateway's HTTP and RPC authentication.
 
+Handshakes that supply the same credentials take turns, because Windows fails concurrent NTLM handshakes with the same credentials.
+
 The crate is empty on other platforms.
 
 This crate is part of the [IronRDP] project.

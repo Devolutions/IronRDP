@@ -81,6 +81,24 @@ fn windows_rpc_ntlm_rejects_a_tampered_response() {
     );
 }
 
+#[test]
+fn concurrent_windows_ntlm_handshakes_with_the_same_credentials_succeed() {
+    // oracle: each connection owns its security context, so a handshake must not depend on others running at the
+    // same time with the same credentials.
+    let threads: Vec<_> = core::iter::repeat_with(|| {
+        std::thread::spawn(|| {
+            for _ in 0..25 {
+                established_rpc_ntlm();
+            }
+        })
+    })
+    .take(8)
+    .collect();
+    for thread in threads {
+        thread.join().expect("every handshake succeeds");
+    }
+}
+
 /// Runs CredSSP between the Windows SSPI client logging on as `username` with the password secret and the acceptor's
 /// sspi server for alice/secret.
 ///

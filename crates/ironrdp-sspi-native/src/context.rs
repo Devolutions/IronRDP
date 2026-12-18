@@ -1,4 +1,7 @@
+use core::hash::{Hash as _, Hasher as _};
 use core::{fmt, ptr};
+use std::hash::DefaultHasher;
+use std::sync::{Mutex, PoisonError};
 
 use num_traits::FromPrimitive as _;
 use sha1::{Digest as _, Sha1};
@@ -22,6 +25,14 @@ use zeroize::Zeroizing;
 
 /// `SEC_WINNT_AUTH_IDENTITY_UNICODE`: the strings of an authentication identity are UTF-16.
 const SEC_WINNT_AUTH_IDENTITY_UNICODE: u32 = 0x2;
+
+/// Locks that serialize the handshakes of each identity.
+///
+/// Windows fails concurrent NTLM handshakes that supply the same credentials, rejecting a valid challenge with
+/// `SEC_E_INVALID_TOKEN`, while handshakes with different credentials do not interfere.
+/// Identities hash onto a few locks, so that a handshake waits only on those sharing its lock, such as a Kerberos
+/// handshake of the same user waiting on the KDC.
+static HANDSHAKE_LOCKS: [Mutex<()>; 16] = [const { Mutex::new(()) }; 16];
 
 /// The security package a [`ClientContext`] authenticates with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +103,9 @@ pub struct InitializeStep {
 pub struct ClientContext {
     credentials: SecHandle,
     context: Option<SecHandle>,
+    /// INVARIANT: every `AcquireCredentialsHandleW`, `InitializeSecurityContextW`, and `CompleteAuthToken` call for
+    /// this identity runs while holding this lock, one of [`HANDSHAKE_LOCKS`].
+    handshake_lock: &'static Mutex<()>,
     package: Package,
     requirements: ClientRequestFlags,
     /// The service principal name, null-terminated.
@@ -135,32 +149,37 @@ impl ClientContext {
         requirements: ClientRequestFlags,
     ) -> sspi::Result<Self> {
         let mut auth_data = AuthData::new(identity, package)?;
+        let handshake_lock = auth_data.handshake_lock();
         let auth_identity = auth_data.identity()?;
         let package_name = match package {
             Package::Ntlm => w!("NTLM"),
             Package::Negotiate | Package::Kerberos => w!("Negotiate"),
         };
         let mut credentials = SecHandle::default();
-        // SAFETY: `auth_identity` points into `auth_data`, which outlives the call, and `credentials` is writable.
-        unsafe {
-            AcquireCredentialsHandleW(
-                None,
-                package_name,
-                SECPKG_CRED_OUTBOUND,
-                None,
-                Some(ptr::from_ref(&auth_identity).cast()),
-                None,
-                None,
-                &mut credentials,
-                None,
-            )
-        }
-        .map_err(|error| windows_error("acquire Windows credentials", error.code()))?;
+        let acquired = {
+            let _handshake = handshake_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            // SAFETY: `auth_identity` points into `auth_data`, which outlives the call, and `credentials` is writable.
+            unsafe {
+                AcquireCredentialsHandleW(
+                    None,
+                    package_name,
+                    SECPKG_CRED_OUTBOUND,
+                    None,
+                    Some(ptr::from_ref(&auth_identity).cast()),
+                    None,
+                    None,
+                    &mut credentials,
+                    None,
+                )
+            }
+        };
+        acquired.map_err(|error| windows_error("acquire Windows credentials", error.code()))?;
         debug!(?package, "Acquired Windows SSPI credentials");
 
         Ok(Self {
             credentials,
             context: None,
+            handshake_lock,
             package,
             requirements: requirements - ClientRequestFlags::ALLOCATE_MEMORY,
             target_name: target_name.map(|name| name.encode_utf16().chain(core::iter::once(0)).collect()),
@@ -192,6 +211,7 @@ impl ClientContext {
         let mut output_desc = descriptor(core::slice::from_mut(&mut output_buffer));
         let mut attributes = 0;
         let mut new_context = self.context.unwrap_or_default();
+        let handshake = self.handshake_lock.lock().unwrap_or_else(PoisonError::into_inner);
 
         // SAFETY: the handles are valid, every descriptor points to buffers that live through the call, and SSPI
         // allocates the output token because of ISC_REQ_ALLOCATE_MEMORY.
@@ -223,6 +243,7 @@ impl ClientContext {
         } else {
             Err(windows_error("initialize Windows security context", status))
         };
+        drop(handshake);
         if !output_buffer.pvBuffer.is_null() {
             // SAFETY: SSPI allocated the output token, which nothing references after the copy above.
             if let Err(error) = unsafe { FreeContextBuffer(output_buffer.pvBuffer) } {
@@ -445,6 +466,15 @@ impl AuthData {
             password: Zeroizing::new(wide(password)),
             package_list,
         })
+    }
+
+    /// The lock of [`HANDSHAKE_LOCKS`] for this identity, regardless of letter case.
+    fn handshake_lock(&self) -> &'static Mutex<()> {
+        let mut hasher = DefaultHasher::new();
+        for part in [&self.user, &self.domain] {
+            String::from_utf16_lossy(part).to_lowercase().hash(&mut hasher);
+        }
+        &HANDSHAKE_LOCKS[usize::from(hasher.finish().to_le_bytes()[0]) % HANDSHAKE_LOCKS.len()]
     }
 
     /// The identity, which points into `self`.
