@@ -1745,7 +1745,8 @@ fn a_planar_region_is_sent_at_its_rectangle(#[case] client_caps: CapabilitySet) 
     }
 }
 
-// oracle: spec MS-RDPEGFX §2.2.2.5, §3.3.5.5, and §3.3.5.1 (copy, Planar regions, and optional Alpha share one logical frame).
+// oracle: spec MS-RDPEGFX §2.2.2.5 (SurfaceToSurface fields) and §3.3.5.1 (WireToSurface1 Planar and Alpha)
+// oracle: mutant splitting copy, Planar regions, and Alpha across separate frames or reordering them
 #[test]
 fn planar_update_combines_copy_planar_regions_and_alpha_in_one_frame() {
     let (mut server, _) = planar_server();
@@ -1834,7 +1835,7 @@ fn decode_alpha(stream: &[u8], region: &ExclusiveRectangle) -> Vec<u8> {
     decoded
 }
 
-// oracle: mutant empty update (copy: None, regions: empty) queues an empty frame or consumes a frame slot.
+// oracle: mutant empty update (copy: None, regions: empty) queues an empty frame or consumes a frame slot
 #[test]
 fn planar_update_rejects_empty_update_without_queuing() {
     let (mut server, _) = planar_server();
@@ -1849,8 +1850,8 @@ fn planar_update_rejects_empty_update_without_queuing() {
     assert_eq!(server.frames_in_flight(), 0);
 }
 
-// oracle: spec MS-RDPEGFX §2.2.1.1 and §2.2.2.5 (invalid or out-of-bounds copies are invalid).
-// oracle: mutant a rejected copy queues nothing and consumes no frame slot.
+// oracle: spec MS-RDPEGFX §2.2.1.1 and §2.2.2.5 (invalid or out-of-bounds copies are invalid)
+// oracle: mutant a rejected copy queues nothing and consumes no frame slot
 #[rstest]
 #[case::empty_copy_source(
     ExclusiveRectangle { left: 2, top: 0, right: 2, bottom: 2 },
@@ -1881,7 +1882,7 @@ fn planar_update_rejects_invalid_copy_without_queuing(#[case] src: ExclusiveRect
     assert_eq!(server.frames_in_flight(), 0);
 }
 
-// oracle: mutant validating copy arguments after prepare_with lets backpressure mask InvalidFrame.
+// oracle: mutant validating copy arguments after prepare_with lets backpressure mask InvalidFrame
 #[test]
 fn planar_update_rejects_argument_invalid_copy_before_backpressure() {
     let (mut server, surface) = planar_server();
@@ -1908,9 +1909,9 @@ fn planar_update_rejects_argument_invalid_copy_before_backpressure() {
     assert!(!server.has_pending_output());
 }
 
-// oracle: spec MS-RDPEGFX §2.2.4.3 (the decoded alpha pixel count must equal the bitmap area).
-// oracle: spec MS-RDPEGFX §2.2.1.4 (XRGB has no valid alpha).
-// oracle: mutant a rejected opacity plane queues the color update or consumes a frame slot.
+// oracle: spec MS-RDPEGFX §2.2.4.3 (the decoded alpha pixel count must equal the bitmap area)
+// oracle: spec MS-RDPEGFX §2.2.1.4 (XRGB has no valid alpha)
+// oracle: mutant a rejected opacity plane queues the color update or consumes a frame slot
 #[rstest]
 #[case::short(PixelFormat::ARgb, 5)]
 #[case::long(PixelFormat::ARgb, 7)]
@@ -2355,7 +2356,8 @@ fn avc420_alpha_server(
     (server, surface)
 }
 
-// oracle: spec MS-RDPEGFX §2.2.3.7, §2.2.4.3, and §3.3.5.1 (V10.4+ allows AVC420 and Alpha in one ARgb frame consuming one slot).
+// oracle: spec MS-RDPEGFX §2.2.3.7, §2.2.4.3, and §3.3.5.1 (V10.4+ allows AVC420 and Alpha in one ARgb frame)
+// oracle: mutant splitting AVC420 and Alpha into separate frames or dropping the alpha command
 #[test]
 fn avc420_with_alpha_sends_color_and_opacity_in_one_frame() {
     let (mut server, surface) = avc420_alpha_server(
@@ -2402,8 +2404,8 @@ fn avc420_with_alpha_sends_color_and_opacity_in_one_frame() {
     assert!(matches!(pdus[3], GfxPdu::EndFrame(_)));
 }
 
-// oracle: spec MS-RDPEGFX §2.2.3.7 (mixed AVC420 frames require V10.4+).
-// oracle: mutant pre-V10.4 capability sets accept mixed AVC420+Alpha frames or consume a frame slot.
+// oracle: spec MS-RDPEGFX §2.2.3.7 (mixed AVC420 frames require V10.4+)
+// oracle: mutant pre-V10.4 capability sets accept mixed AVC420+Alpha frames or consume a frame slot
 #[rstest]
 #[case::v8_1(CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::AVC420_ENABLED })]
 #[case::v10(CapabilitySet::V10 { flags: CapabilitiesV10Flags::empty() })]
@@ -2432,7 +2434,7 @@ fn avc420_with_alpha_rejects_pre_v10_4_caps(#[case] client_caps: CapabilitySet) 
     assert_eq!(server.frames_in_flight(), 0);
 }
 
-// oracle: spec MS-RDPEGFX §2.2.3.7 (AVC_DISABLED disables AVC420 on V10.4+).
+// oracle: spec MS-RDPEGFX §2.2.3.7 (AVC_DISABLED disables AVC420 on V10.4+)
 #[test]
 fn avc420_with_alpha_rejects_avc_disabled() {
     let (mut server, surface) = avc420_alpha_server(
@@ -2465,8 +2467,8 @@ fn avc420_with_alpha_rejects_avc_disabled() {
     assert_eq!(server.frames_in_flight(), 0);
 }
 
-// oracle: spec MS-RDPEGFX §2.2.4.3 and §2.2.1.4 (alpha length/bounds must match and XRGB has no alpha).
-// oracle: mutant a rejected alpha plane still queues the AVC420 color update or consumes a frame slot.
+// oracle: spec MS-RDPEGFX §2.2.4.3 and §2.2.1.4 (alpha length/bounds must match and XRGB has no alpha)
+// oracle: mutant a rejected alpha plane still queues the AVC420 color update or consumes a frame slot
 #[rstest]
 #[case::xrgb_surface(PixelFormat::XRgb, 16, 16, 16 * 16)]
 #[case::short_alpha(PixelFormat::ARgb, 16, 16, 16 * 16 - 1)]
@@ -2502,8 +2504,8 @@ fn invalid_avc420_alpha_is_rejected_before_queuing_color(
     assert_eq!(server.frames_in_flight(), 0);
 }
 
-// oracle: spec MS-RDPEGFX §2.2.4.4.2 (AVC420 region bounds, QP 0..=51, quality 0..=100).
-// oracle: mutant QP 64 panics encode_avc420_bitmap_stream after consuming a frame slot, or invalid regions are queued.
+// oracle: spec MS-RDPEGFX §2.2.4.4.2 (AVC420 region bounds, QP 0..=51, quality 0..=100)
+// oracle: mutant QP 64 panics encode_avc420_bitmap_stream after consuming a frame slot, or invalid regions are queued
 #[rstest]
 #[case::empty_region(Avc420Region::new(4, 0, 4, 16, 22, 100))]
 #[case::inverted_region(Avc420Region::new(16, 0, 4, 16, 22, 100))]
@@ -2542,7 +2544,7 @@ fn invalid_avc420_regions_are_rejected_before_queuing_frame(#[case] region: Avc4
     assert_eq!(server.frames_in_flight(), 0);
 }
 
-// oracle: mutant rejecting empty regions breaks callers relying on full-surface fallback.
+// oracle: mutant rejecting empty regions breaks callers relying on full-surface fallback
 #[test]
 fn avc420_with_alpha_preserves_empty_regions_full_surface_fallback() {
     let (mut server, surface) = avc420_alpha_server(
@@ -3311,7 +3313,8 @@ fn uncompressed_region_is_placed_at_its_rectangle() {
 
 #[test]
 fn bgra_region_sends_uncompressed_color_and_extracted_alpha_in_one_frame() {
-    // oracle: spec MS-RDPEGFX §2.2.1.3 (RDPGFX_COLOR32 stores alpha in byte 3) and §3.3.5.1 (Alpha follows Uncompressed in one frame).
+    // oracle: spec MS-RDPEGFX §2.2.1.3 (RDPGFX_COLOR32 stores alpha in byte 3) and §3.3.5.1 (Alpha sets window opacity)
+    // oracle: mutant splitting Uncompressed and Alpha into separate frames or extracting the wrong BGRA byte
     let (mut server, _) = mixed_frame_server(CapabilitySet::V8 {
         flags: CapabilitiesV8Flags::SMALL_CACHE,
     });
@@ -3365,8 +3368,8 @@ fn bgra_region_sends_uncompressed_color_and_extracted_alpha_in_one_frame() {
 
 #[test]
 fn bgra_region_rejects_an_opaque_surface_without_queuing_color() {
-    // oracle: spec MS-RDPEGFX §2.2.1.4 (XRGB has no valid alpha).
-    // oracle: mutant a rejected BGRA update queues color or consumes the last frame slot.
+    // oracle: spec MS-RDPEGFX §2.2.1.4 (XRGB has no valid alpha)
+    // oracle: mutant a rejected BGRA update queues color or consumes the last frame slot
     let (mut server, surface_id) = mixed_frame_server(CapabilitySet::V8 {
         flags: CapabilitiesV8Flags::SMALL_CACHE,
     });
@@ -5342,6 +5345,7 @@ fn surface_mapped_to_a_window_is_announced_with_its_window_and_size() {
 }
 
 // oracle: spec MS-RDPEGFX §1.5.1 Client Implementation Requirements and §2.2.2.23 RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU
+// oracle: mutant dropping StartFrame/EndFrame wrapping around MapSurfaceToScaledWindow or skipping frame-slot accounting
 #[rstest]
 #[case::v10_5(CapabilitySet::V10_5 { flags: CapabilitiesV104Flags::empty() })]
 #[case::v10_6(CapabilitySet::V10_6 { flags: CapabilitiesV104Flags::empty() })]
@@ -5400,9 +5404,9 @@ fn scaled_window_mapping_rejects_empty_target_and_unknown_surface(
     assert_eq!(server.frames_in_flight(), 0);
 }
 
-// oracle: mutant queuing a scaled mapping frame while backpressured or closed
+// oracle: mutant queuing a scaled mapping frame while backpressured
 #[test]
-fn scaled_window_mapping_rejects_backpressure_and_closed_channel() {
+fn scaled_window_mapping_rejects_backpressure() {
     let (mut server, surface) = mixed_frame_server(CapabilitySet::V10_7 {
         flags: CapabilitiesV107Flags::empty(),
     });
@@ -5414,7 +5418,14 @@ fn scaled_window_mapping_rejects_backpressure_and_closed_channel() {
     assert!(!server.map_surface_to_scaled_window(surface, 7, 128, 96));
     assert!(server.drain_output().is_empty());
     assert_eq!(server.frames_in_flight(), 1);
+}
 
+// oracle: mutant queuing a scaled mapping frame after the channel is closed
+#[test]
+fn scaled_window_mapping_rejects_closed_channel() {
+    let (mut server, surface) = mixed_frame_server(CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::empty(),
+    });
     server.close(0);
     assert!(!server.is_ready());
     assert!(!server.map_surface_to_scaled_window(surface, 7, 128, 96));
