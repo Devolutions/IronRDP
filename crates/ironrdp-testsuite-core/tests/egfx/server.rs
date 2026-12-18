@@ -2342,6 +2342,32 @@ fn test_close_reopen_clears_stale_frame_window_and_output() {
     );
 }
 
+// oracle: spec MS-RDPEGFX §2.2.4.4.2 (AVC420 region bounds, QP 0..=51, quality 0..=100)
+// oracle: mutant try_send_avc420_frame skips region validation, queuing invalid regions or panicking on QP 64
+#[rstest]
+#[case::out_of_bounds_width(Avc420Region::new(0, 0, 40, 16, 22, 100))]
+#[case::empty_rect(Avc420Region::new(4, 0, 4, 16, 22, 100))]
+#[case::inverted_rect(Avc420Region::new(16, 0, 4, 16, 22, 100))]
+#[case::qp_above_max(Avc420Region::new(0, 0, 32, 32, 52, 100))]
+#[case::qp_64(Avc420Region::new(0, 0, 32, 32, 64, 100))]
+#[case::quality_above_max(Avc420Region::new(0, 0, 32, 32, 22, 101))]
+fn try_send_avc420_frame_rejects_invalid_and_out_of_bounds_regions(#[case] region: Avc420Region) {
+    let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
+    let caps = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V8_1 {
+        flags: CapabilitiesV81Flags::AVC420_ENABLED,
+    }]));
+    server.process(0, &encode_pdu(&caps)).unwrap();
+    let surface = server.create_surface(32, 32).unwrap();
+    server.drain_output();
+
+    assert_eq!(
+        server.try_send_avc420_frame(surface, &[0, 0, 0, 1, 0x65], &[region], 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
 fn avc420_alpha_server(
     client_caps: CapabilitySet,
     width: u16,

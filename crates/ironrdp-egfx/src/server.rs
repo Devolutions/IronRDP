@@ -2160,6 +2160,9 @@ impl GraphicsPipelineServer {
     }
 
     /// Queue an H.264 AVC420 frame for transmission with a typed rejection.
+    ///
+    /// Rejects invalid or out-of-bounds regions and out-of-range QP or quality values before queuing any PDUs.
+    /// An empty `regions` slice falls back to the full surface bounds.
     pub fn try_send_avc420_frame(
         &mut self,
         surface_id: u16,
@@ -2167,7 +2170,19 @@ impl GraphicsPipelineServer {
         regions: &[Avc420Region],
         timestamp_ms: u32,
     ) -> Result<u32, FrameSubmissionError> {
+        if regions
+            .iter()
+            .any(|region| Self::avc_region_args_refusal(region).is_some())
+        {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
         let surface = self.prepare_submission(surface_id, false)?;
+        if !regions
+            .iter()
+            .all(|region| Self::rect_fits_surface(&surface, &region.to_rectangle()))
+        {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
         Ok(self.queue_avc420_frame(&surface, h264_data, regions, None, timestamp_ms))
     }
 
