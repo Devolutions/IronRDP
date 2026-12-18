@@ -760,12 +760,12 @@ pub struct DynamicTimeZone {
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct TimezoneInfo {
     pub bias: i32,
-    /// Preserves UTF-16 units on decode and rejects more than 32 WCHARs on encode.
+    /// Descriptive name for standard time on the client, such as `Pacific Standard Time`.
     #[cfg_attr(feature = "arbitrary", arbitrary(with = TimezoneInfo::arbitrary_name))]
     pub standard_name: UnframedString,
     pub standard_date: OptionalSystemTime,
     pub standard_bias: i32,
-    /// Preserves UTF-16 units on decode and rejects more than 32 WCHARs on encode.
+    /// Descriptive name for daylight saving time on the client, such as `Pacific Daylight Time`.
     #[cfg_attr(feature = "arbitrary", arbitrary(with = TimezoneInfo::arbitrary_name))]
     pub daylight_name: UnframedString,
     pub daylight_date: OptionalSystemTime,
