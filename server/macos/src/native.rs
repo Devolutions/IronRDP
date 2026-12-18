@@ -278,6 +278,7 @@ fn window_info(pids: &[i32], scope: CGWindowListOption) -> anyhow::Result<Vec<Na
 struct AxWindow {
     bounds: Bounds,
     title: Option<String>,
+    role: Option<String>,
     minimized: Option<bool>,
 }
 
@@ -286,6 +287,7 @@ impl AxWindow {
         Ok(Self {
             bounds: ax_bounds(element)?,
             title: ax_string(element, "AXTitle"),
+            role: ax_string(element, "AXRole"),
             minimized: ax_attribute(element, "AXMinimized")
                 .ok()
                 .and_then(|value| value.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool)),
@@ -326,7 +328,21 @@ pub(crate) fn reconcile_windows(pid: i32, windows: &mut Vec<NativeWindow>) -> an
     limit_window_query_wait(&app)?;
 
     let has_inset = windows.iter().any(|w| w.pid == pid && w.is_title_bar_inset(windows));
-    if has_inset || windows.iter().any(|window| window.pid == pid && window.minimized) {
+    let has_minimized = windows.iter().any(|window| window.pid == pid && window.minimized);
+    let has_untitled_auxiliary = windows
+        .iter()
+        .filter(|window| window.pid == pid && window.layer == 0 && !window.minimized)
+        .count()
+        > 1
+        && windows.iter().any(|window| {
+            window.pid == pid
+                && window.layer == 0
+                && window.owner.is_none()
+                && !window.minimized
+                && window.title.is_none()
+        });
+    let mut ax_windows = None;
+    if has_inset || has_minimized || has_untitled_auxiliary {
         let elements = ax_attribute(&app, "AXWindows")?;
         // SAFETY: AXWindows is a CFArray of AXUIElement.
         let elements: &CFArray<AXUIElement> = unsafe { &*(core::ptr::from_ref::<CFType>(&elements).cast()) };
@@ -351,23 +367,31 @@ pub(crate) fn reconcile_windows(pid: i32, windows: &mut Vec<NativeWindow>) -> an
                 }
             }
         }
-        if windows.iter().any(|window| window.pid == pid && window.minimized) {
-            let ax_windows = elements
+        if has_minimized || has_untitled_auxiliary {
+            let parsed = elements
                 .iter()
                 .map(|element| AxWindow::read(&element))
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            let closed: Vec<_> = windows
-                .iter()
-                .filter(|window| window.pid == pid && window.minimized)
-                .filter(|window| !ax_windows.iter().any(|ax| ax.matches(window, windows)))
-                .map(|window| window.id)
-                .collect();
-            windows.retain(|window| !closed.contains(&window.id));
+            if has_minimized {
+                let closed: Vec<_> = windows
+                    .iter()
+                    .filter(|window| window.pid == pid && window.minimized)
+                    .filter(|window| !parsed.iter().any(|ax| ax.matches(window, windows)))
+                    .map(|window| window.id)
+                    .collect();
+                windows.retain(|window| !closed.contains(&window.id));
+            }
+            ax_windows = Some(parsed);
         }
     }
 
-    // Panels and menus belong with the application's main document, not the first window in the list.
-    if windows.iter().any(|window| window.pid == pid && window.layer != 0)
+    // Panels, menus, and level-0 non-AXWindow popups belong with the application's main document,
+    // not as standalone taskbar windows.
+    let has_non_window_ax = ax_windows.as_ref().is_some_and(|list| {
+        list.iter()
+            .any(|ax| ax.role.as_deref().is_some_and(|role| role != "AXWindow"))
+    });
+    if (windows.iter().any(|window| window.pid == pid && window.layer != 0) || has_non_window_ax)
         && let Ok(main) = ax_attribute(&app, "AXMainWindow")
         && let Some(main) = main.downcast_ref::<AXUIElement>()
         && let Some(index) = unique_window(windows, pid, ax_bounds(main)?, || ax_string(main, "AXTitle"))
@@ -379,6 +403,9 @@ pub(crate) fn reconcile_windows(pid: i32, windows: &mut Vec<NativeWindow>) -> an
             .filter(|window| window.pid == pid && window.layer != 0)
         {
             window.owner = Some(id);
+        }
+        if let Some(ax_windows) = &ax_windows {
+            assign_auxiliary_owners(windows, pid, id, ax_windows);
         }
     }
     let Ok(mut element) = ax_attribute(&app, "AXFocusedWindow") else {
@@ -411,6 +438,32 @@ pub(crate) fn reconcile_windows(pid: i32, windows: &mut Vec<NativeWindow>) -> an
         windows[..=index].rotate_right(1);
     }
     Ok(())
+}
+
+fn assign_auxiliary_owners(windows: &mut [NativeWindow], pid: i32, main_id: u32, ax_windows: &[AxWindow]) {
+    let auxiliary_ids: Vec<u32> = windows
+        .iter()
+        .filter(|window| {
+            window.pid == pid
+                && window.id != main_id
+                && window.layer == 0
+                && window.owner.is_none()
+                && !window.minimized
+                && window.title.is_none()
+                && !ax_windows
+                    .iter()
+                    .any(|ax| ax.role.as_deref() == Some("AXWindow") && ax.matches(window, windows))
+                && ax_windows.iter().any(|ax| {
+                    ax.role.as_deref().is_some_and(|role| role != "AXWindow") && window.bounds.contains(ax.bounds)
+                })
+        })
+        .map(|window| window.id)
+        .collect();
+    for window in windows.iter_mut() {
+        if auxiliary_ids.contains(&window.id) {
+            window.owner = Some(main_id);
+        }
+    }
 }
 
 fn remove_sharing_controls(windows: &mut Vec<NativeWindow>, pid: i32, indicator: Bounds, title: Option<&str>) {
@@ -1830,6 +1883,7 @@ mod tests {
         let ax = AxWindow {
             bounds: document.bounds,
             title: Some("Scroll7e9f.pdf \u{2013} Page 1 of 14".into()),
+            role: Some("AXWindow".into()),
             minimized: Some(false),
         };
         let snapshot = [document, other];
@@ -1863,6 +1917,7 @@ mod tests {
         let mut ax = AxWindow {
             bounds: snapshot[0].bounds,
             title: snapshot[0].title.clone(),
+            role: Some("AXWindow".into()),
             minimized: Some(false),
         };
         assert!(ax.matches(&snapshot[0], &snapshot));
@@ -1870,5 +1925,85 @@ mod tests {
         ax.minimized = Some(true);
         assert!(!ax.matches(&snapshot[0], &snapshot));
         assert!(ax.matches(&snapshot[1], &snapshot));
+    }
+
+    // oracle: reference Safari autocomplete window 10763 (layer 0, untitled, AXScrollArea inset inside CG bounds)
+    #[test]
+    fn non_window_ax_role_assigns_main_window_as_owner() {
+        let main = NativeWindow {
+            id: 10758,
+            pid: 91578,
+            owner: None,
+            layer: 0,
+            bounds: Bounds {
+                x: 264,
+                y: 38,
+                width: 1323,
+                height: 744,
+            },
+            minimized: false,
+            title: Some("Devolutions".into()),
+        };
+        let autocomplete = NativeWindow {
+            id: 10763,
+            pid: 91578,
+            owner: None,
+            layer: 0,
+            bounds: Bounds {
+                x: 577,
+                y: 82,
+                width: 699,
+                height: 337,
+            },
+            minimized: false,
+            title: None,
+        };
+        let untitled_doc = NativeWindow {
+            id: 10770,
+            pid: 91578,
+            owner: None,
+            layer: 0,
+            bounds: Bounds {
+                x: 100,
+                y: 100,
+                width: 600,
+                height: 400,
+            },
+            minimized: false,
+            title: None,
+        };
+        let ax_windows = [
+            AxWindow {
+                bounds: main.bounds,
+                title: main.title.clone(),
+                role: Some("AXWindow".into()),
+                minimized: Some(false),
+            },
+            AxWindow {
+                bounds: Bounds {
+                    x: 577,
+                    y: 90,
+                    width: 699,
+                    height: 321,
+                },
+                title: None,
+                role: Some("AXScrollArea".into()),
+                minimized: None,
+            },
+            AxWindow {
+                bounds: untitled_doc.bounds,
+                title: None,
+                role: Some("AXWindow".into()),
+                minimized: Some(false),
+            },
+        ];
+        let mut windows = [main, autocomplete, untitled_doc];
+        assign_auxiliary_owners(&mut windows, 91578, 10758, &ax_windows);
+
+        assert_eq!(windows[0].owner, None);
+        assert_eq!(windows[1].owner, Some(10758));
+        assert!(windows[1].is_popup());
+        assert_eq!(windows[2].owner, None);
+        assert!(!windows[2].is_popup());
     }
 }

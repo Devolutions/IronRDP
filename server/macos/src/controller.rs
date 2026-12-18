@@ -277,7 +277,7 @@ struct RemoteWindow {
     streaming: bool,
     surface: Option<(u16, u32, u32)>,
     /// Keep the scaled image mapped while the replacement surface fills in bounded batches.
-    preview: Option<u16>,
+    preview: Option<ResizePreview>,
     /// Pixels last sent, for damage detection.
     sent: Vec<u8>,
     /// Whether each horizontal strip of `sent` reached the client.
@@ -290,6 +290,15 @@ struct RemoteWindow {
     restore: Option<RestorePlacement>,
     /// Last window and work area checked outside a drag, so a fixed-size window is not moved every poll.
     checked_placement: Option<(Bounds, Bounds)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResizePreview {
+    surface_id: u16,
+    width: u32,
+    height: u32,
+    /// True once the replacement AVC420 surface has queued its first frame and awaits the swap frame.
+    avc_ready: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -490,28 +499,48 @@ impl RemoteWindow {
     }
 
     fn preview_resize(&mut self, gfx: &GfxServerHandle, bounds: Bounds) {
-        let Some(surface) = self.preview.or_else(|| self.surface.map(|s| s.0)) else {
+        let Some((surface, width, height)) = self.preview.map(|p| (p.surface_id, p.width, p.height)).or(self.surface)
+        else {
             return;
         };
         let mapped = gfx
             .lock()
             .expect("graphics pipeline lock poisoned")
-            .map_surface_to_scaled_window(surface, u64::from(self.rail_id), bounds.width, bounds.height);
-        if mapped && self.preview.is_none() {
-            self.preview = Some(surface);
-            self.surface = None;
-            self.reset_avc_encoder();
+            .map_surface_region_to_scaled_window(
+                surface,
+                u64::from(self.rail_id),
+                width,
+                height,
+                bounds.width,
+                bounds.height,
+            );
+        if mapped {
+            if let Some(preview) = self.preview.as_mut() {
+                preview.avc_ready = false;
+            } else {
+                self.preview = Some(ResizePreview {
+                    surface_id: surface,
+                    width,
+                    height,
+                    avc_ready: false,
+                });
+                self.surface = None;
+                self.reset_avc_encoder();
+            }
         }
     }
 
-    fn finish_resize(&mut self, gfx: &mut GraphicsPipelineServer, surface: u16, capture: &Capture) {
-        // Present the complete replacement in its own frame so mstsc repaints the entire window.
+    fn finish_resize(&mut self, gfx: &mut GraphicsPipelineServer, surface: u16, width: u32, height: u32) -> bool {
+        // Present the complete replacement in its own frame so mstsc repaints the entire window
+        // and resets any prior scaled-window transform to 1:1.
         if let Some(preview) = self.preview
-            && gfx.map_surface_to_scaled_window(surface, u64::from(self.rail_id), capture.width, capture.height)
+            && gfx.map_surface_region_to_scaled_window(surface, u64::from(self.rail_id), width, height, width, height)
         {
-            gfx.delete_surface(preview);
+            gfx.delete_surface(preview.surface_id);
             self.preview = None;
+            return true;
         }
+        false
     }
 }
 
@@ -696,19 +725,32 @@ pub(crate) struct InputState {
 impl Drop for InputState {
     fn drop(&mut self) {
         let mut flags = CGEventFlags::from_bits_retain(u64::MAX);
-        for release in mouse_button_release_events(self.pressed_buttons, self.pointer)
-            .into_iter()
-            .chain(self.pressed_keys.release_events())
-        {
+        for release in mouse_button_release_events(self.pressed_buttons, self.pointer) {
             let modifiers = self.pressed_keys.command_flags(release, None);
             if let Err(error) = native::post_input(release, &mut self.pressed_buttons, 1, modifiers, Some(&mut flags)) {
                 warn!(%error, "Could not release held input");
             }
         }
+        self.release_keys_with_flags(&mut flags);
     }
 }
 
 impl InputState {
+    pub(crate) fn release_keys(&mut self) {
+        let mut flags = CGEventFlags::from_bits_retain(u64::MAX);
+        self.release_keys_with_flags(&mut flags);
+    }
+
+    fn release_keys_with_flags(&mut self, flags: &mut CGEventFlags) {
+        self.high_surrogates = [None; 2];
+        for release in self.pressed_keys.release_events() {
+            let modifiers = self.pressed_keys.command_flags(release, None);
+            if let Err(error) = native::post_input(release, &mut self.pressed_buttons, 1, modifiers, Some(flags)) {
+                warn!(%error, "Could not release held input");
+            }
+        }
+        self.pressed_keys.clear_held();
+    }
     fn map_buttons(&mut self, event: &mut MouseEvent, swap: bool) {
         let MouseEvent::Button { button, pressed, .. } = event else {
             return;
@@ -768,6 +810,8 @@ impl InputState {
                 InputEvent::Unicode { units, len, pressed }
             }
             KeyboardEvent::Synchronize(flags) => {
+                // [MS-RDPBCGR] §2.2.8.1.1.3.1.1.5 resets the server key state to all keys up.
+                self.release_keys();
                 self.pressed_keys.caps_lock = flags.contains(SynchronizeFlags::CAPS_LOCK);
                 return None;
             }
@@ -1845,6 +1889,8 @@ impl Controller {
                     self.local_focus = true;
                     self.alt_owner = None;
                     self.system_menu = None;
+                    // Switching to a local client window can drop key-up events, so release held keys immediately.
+                    self.input.release_keys();
                     if let Some(menu) = &self.menu
                         && let Some((index, _)) = menu.selected
                         && !self.menu_stale
@@ -3835,7 +3881,7 @@ impl Controller {
                         gfx.delete_surface(surface);
                     }
                     if let Some(preview) = window.preview {
-                        gfx.delete_surface(preview);
+                        gfx.delete_surface(preview.surface_id);
                     }
                 }
                 orders.push(WindowingOrder::Window(WindowOrder {
@@ -4382,6 +4428,18 @@ impl Controller {
                     window.clear_surface_state();
                 }
             }
+            // Retry any AVC420 replacement swap that was deferred by frame backpressure.
+            for &id in &window_ids {
+                let Some(window) = self.windows.get_mut(&id) else {
+                    continue;
+                };
+                if window.preview.is_some_and(|preview| preview.avc_ready)
+                    && let Some((surface_id, width, height)) = window.surface
+                    && window.finish_resize(&mut gfx, surface_id, width, height)
+                {
+                    flushed_avc = true;
+                }
+            }
             for &id in &window_ids {
                 let Some(window) = self.windows.get_mut(&id) else {
                     continue;
@@ -4403,7 +4461,7 @@ impl Controller {
                 ) else {
                     gfx.delete_surface(pending.surface_id);
                     if let Some(preview) = window.preview.take() {
-                        gfx.delete_surface(preview);
+                        gfx.delete_surface(preview.surface_id);
                     }
                     window.clear_surface_state();
                     continue;
@@ -4447,15 +4505,11 @@ impl Controller {
                 };
                 match submit {
                     Ok(_) => {
-                        // Swap to the newly painted replacement surface only after the frame is queued.
-                        if let Some(preview) = window.preview.take() {
-                            gfx.map_surface_to_window(
-                                pending.surface_id,
-                                u64::from(window.rail_id),
-                                pending.width,
-                                pending.height,
-                            );
-                            gfx.delete_surface(preview);
+                        // Swap to the newly painted replacement surface in its own scaled-window frame
+                        // so mstsc presents it immediately and resets any prior resize scale transform.
+                        if let Some(preview) = window.preview.as_mut() {
+                            preview.avc_ready = true;
+                            window.finish_resize(&mut gfx, pending.surface_id, pending.width, pending.height);
                         }
                         if captured_alpha.is_some() {
                             window.avc_alpha_applied = true;
@@ -4485,7 +4539,7 @@ impl Controller {
                         debug!(?error, window = window.native.id, "AVC420 frame submission rejected");
                         gfx.delete_surface(pending.surface_id);
                         if let Some(preview) = window.preview.take() {
-                            gfx.delete_surface(preview);
+                            gfx.delete_surface(preview.surface_id);
                         }
                         window.clear_surface_state();
                     }
@@ -4606,7 +4660,9 @@ impl Controller {
                         let Some(sid) = gfx.create_surface_with_format(aligned_w, aligned_h, PixelFormat::ARgb) else {
                             continue;
                         };
-                        if window.preview.is_none() {
+                        if let Some(preview) = window.preview.as_mut() {
+                            preview.avc_ready = false;
+                        } else {
                             gfx.map_surface_to_window(sid, u64::from(window.rail_id), frame.width, frame.height);
                         }
                         window.surface = Some((sid, frame.width, frame.height));
@@ -5036,7 +5092,7 @@ impl Controller {
                 *remaining -= u32::try_from(paint.bytes.div_ceil(MAX_REGION_BYTES)).expect("bounded strip count");
                 window.sent.copy_from_slice(&capture.bgra);
                 window.valid.fill(true);
-                window.finish_resize(gfx, surface, capture);
+                window.finish_resize(gfx, surface, capture.width, capture.height);
                 return;
             }
             // A narrow scrolling column can span dozens of full-width strips.
@@ -5102,7 +5158,7 @@ impl Controller {
 
         // The replacement fills top to bottom, so its last strip completes the image.
         if window.valid[strips - 1] {
-            window.finish_resize(gfx, surface, capture);
+            window.finish_resize(gfx, surface, capture.width, capture.height);
         }
     }
 }
@@ -8557,9 +8613,15 @@ mod tests {
         let ack_replies = receive_graphics(&mut client, first_batch);
 
         // Simulate an in-progress resize whose replacement IDR arrives while backpressured.
+        let preview = ResizePreview {
+            surface_id: preview_sid,
+            width: 250,
+            height: 200,
+            avc_ready: false,
+        };
         {
             let entry = controller.windows.get_mut(&42).unwrap();
-            entry.preview = Some(preview_sid);
+            entry.preview = Some(preview);
             entry.surface = Some((replacement_sid, 310, 230));
             entry.reset_avc_encoder();
         }
@@ -8580,17 +8642,52 @@ mod tests {
         );
         assert_eq!(
             controller.windows[&42].preview,
-            Some(preview_sid),
+            Some(preview),
             "preview must remain mapped while replacement submission is backpressured"
         );
         assert!(controller.windows[&42].pending_encoded.is_some());
 
-        // Once FrameAcknowledge arrives, the replacement submits and retires the preview.
+        // Once FrameAcknowledge arrives, the replacement IDR submits; with a 1-frame window the
+        // swap frame waits for that IDR's acknowledgement before retiring the preview.
         send_graphics_replies(&gfx, ack_replies);
         controller.pump_video();
-        assert!(controller.windows[&42].preview.is_none());
         assert!(controller.windows[&42].pending_encoded.is_none());
-        assert!(rx.try_recv().is_ok());
+        assert_eq!(
+            controller.windows[&42].preview,
+            Some(ResizePreview {
+                avc_ready: true,
+                ..preview
+            })
+        );
+        let replacement_batch = rx.try_recv().expect("replacement IDR sent");
+        let replacement_acks = receive_graphics(&mut client, replacement_batch);
+
+        // Once the replacement IDR is acknowledged, finish_resize sends a 1:1 scaled mapping
+        // for the unpadded (310x230) region wrapped in StartFrame..EndFrame and deletes preview_sid.
+        send_graphics_replies(&gfx, replacement_acks);
+        controller.pump_video();
+        assert!(controller.windows[&42].preview.is_none());
+        let swap_batch = rx.try_recv().expect("swap frame sent");
+        let swap_pdus = decode_graphics_batch(swap_batch);
+        assert!(
+            swap_pdus.iter().any(|pdu| matches!(
+                pdu,
+                ironrdp_egfx::pdu::GfxPdu::MapSurfaceToScaledWindow(map)
+                    if map.surface_id == replacement_sid
+                        && map.mapped_width == 310
+                        && map.mapped_height == 230
+                        && map.target_width == 310
+                        && map.target_height == 230
+            )),
+            "expected 1:1 unpadded MapSurfaceToScaledWindow swap, got {swap_pdus:?}"
+        );
+        assert!(
+            swap_pdus.iter().any(|pdu| matches!(
+                pdu,
+                ironrdp_egfx::pdu::GfxPdu::DeleteSurface(del) if del.surface_id == preview_sid
+            )),
+            "expected preview surface deletion, got {swap_pdus:?}"
+        );
     }
 
     // oracle: mutant calling send_graphics while graphics_permit is busy fails with no permits available
@@ -8711,6 +8808,41 @@ mod tests {
         replies
     }
 
+    fn decode_graphics_batch(event: ServerEvent) -> Vec<ironrdp_egfx::pdu::GfxPdu> {
+        let ServerEvent::DynamicChannelWithCompletion { batch, completion, .. } = event else {
+            panic!("expected a graphics write");
+        };
+        let mut decompressor = ironrdp_graphics::zgfx::Decompressor::new();
+        let mut pdus = Vec::new();
+        let mut payload = Vec::new();
+        let mut length = 0;
+        for message in batch.into_messages() {
+            let packet = decode::<DrdynvcServerPdu>(&message.encode_unframed_pdu().unwrap()).unwrap();
+            match packet {
+                DrdynvcServerPdu::Data(DrdynvcDataPdu::DataFirst(first)) => {
+                    length = usize::try_from(first.length()).unwrap();
+                    payload = first.into_data();
+                }
+                DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(data)) => payload.extend_from_slice(data.data()),
+                _ => panic!("expected graphics data"),
+            }
+            if payload.len() < length {
+                continue;
+            }
+            let mut decoded = Vec::new();
+            decompressor.decompress(&payload, &mut decoded).unwrap();
+            let mut cursor = ironrdp_core::ReadCursor::new(&decoded);
+            while !cursor.is_empty() {
+                pdus.push(<ironrdp_egfx::pdu::GfxPdu as ironrdp_core::Decode>::decode(&mut cursor).unwrap());
+            }
+            payload.clear();
+            length = 0;
+        }
+        assert!(payload.is_empty());
+        completion.send(()).unwrap();
+        pdus
+    }
+
     // oracle: spec MS-RDPEGFX §3.2.5.18 Processing an RDPGFX_CAPS_ADVERTISE_PDU message
     #[test]
     fn graphics_reset_retires_an_unwritten_batch_before_surface_ids_restart() {
@@ -8827,6 +8959,71 @@ mod tests {
                 pressed: false,
             }]
         );
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.8.1.1.3.1.1.5 Synchronize Event (TS_SYNC_EVENT) resets server key state to all keys up.
+    #[test]
+    fn synchronize_releases_held_keys_and_updates_caps_lock() {
+        let mut input = InputState::default();
+        input.pressed_keys.record(
+            InputEvent::Key {
+                keycode: 0x3A,
+                pressed: true,
+            },
+            false,
+        );
+        input.pressed_keys.record(
+            InputEvent::Unicode {
+                units: [0x0041, 0],
+                len: 1,
+                pressed: true,
+            },
+            false,
+        );
+        input.high_surrogates[1] = Some(0xD83E);
+
+        assert!(
+            input
+                .keyboard(KeyboardEvent::Synchronize(SynchronizeFlags::CAPS_LOCK))
+                .is_none()
+        );
+        assert!(input.pressed_keys.release_events().next().is_none());
+        assert_eq!(input.high_surrogates, [None; 2]);
+        assert!(input.pressed_keys.caps_lock);
+
+        assert!(
+            input
+                .keyboard(KeyboardEvent::Synchronize(SynchronizeFlags::empty()))
+                .is_none()
+        );
+        assert!(!input.pressed_keys.caps_lock);
+    }
+
+    // oracle: spec MS-RDPERP §3.3.5.2.5.1 Processing Activate PDU when focus switches to a local client window.
+    #[tokio::test]
+    async fn local_focus_releases_held_keys() {
+        let mut controller = controller();
+        controller.desktop_synchronized();
+        controller.marker = Some(99);
+        controller.alt_owner = Some(42);
+        controller.input.pressed_keys.record(
+            InputEvent::Key {
+                keycode: 0x3A,
+                pressed: true,
+            },
+            false,
+        );
+
+        controller
+            .on_rail(RailPdu::Activate(ironrdp_rail::ActivatePdu {
+                window_id: 99,
+                enabled: true,
+            }))
+            .await;
+
+        assert!(controller.local_focus);
+        assert!(controller.alt_owner.is_none());
+        assert!(controller.input.pressed_keys.release_events().next().is_none());
     }
 
     #[test]

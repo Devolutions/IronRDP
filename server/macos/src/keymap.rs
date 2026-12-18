@@ -100,6 +100,11 @@ impl PressedKeys {
         }
     }
 
+    pub(crate) fn clear_held(&mut self) {
+        self.physical.clear();
+        self.unicode_release = None;
+    }
+
     pub(crate) fn release_events(&self) -> impl Iterator<Item = InputEvent> + '_ {
         self.physical
             .keys()
