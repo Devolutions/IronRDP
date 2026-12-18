@@ -3385,18 +3385,46 @@ fn stepping_a_failed_finalization_returns_an_error() {
     sequence.step(&vc_frame, None, &mut WriteBuf::new()).unwrap_err();
 }
 
-// oracle: spec MS-RDPBCGR §2.2.12.1 (the pduSource field of the Monitor Layout PDU MUST be set to zero)
-#[test]
-fn monitor_layout_pdu_source_is_zero() {
-    let mut acceptor = multitransport_acceptor(None);
-    let mut client_blocks = client_gcc_with_message_channel_and_multitransport(None);
+fn one_primary() -> Monitor {
+    Monitor {
+        left: 0,
+        top: 0,
+        right: i32::from(DESKTOP_SIZE.width) - 1,
+        bottom: i32::from(DESKTOP_SIZE.height) - 1,
+        flags: MonitorFlags::PRIMARY,
+    }
+}
+
+pub(super) fn dual_monitors() -> Vec<Monitor> {
+    vec![
+        Monitor {
+            left: -800,
+            top: -120,
+            right: -1,
+            bottom: 479,
+            flags: MonitorFlags::empty(),
+        },
+        Monitor {
+            left: 0,
+            top: 0,
+            right: 1119,
+            bottom: 959,
+            flags: MonitorFlags::PRIMARY,
+        },
+    ]
+}
+
+fn advertised_monitors(acceptor: &mut Acceptor, monitors: Option<Vec<Monitor>>) -> (u16, u16, Vec<Monitor>) {
+    let mut client_blocks = client_blocks_with_monitors(monitors);
+    client_blocks.core.desktop_width = DESKTOP_SIZE.width;
+    client_blocks.core.desktop_height = DESKTOP_SIZE.height;
     client_blocks
         .core
         .optional_data
         .early_capability_flags
         .get_or_insert_with(ClientEarlyCapabilityFlags::empty)
         .insert(ClientEarlyCapabilityFlags::SUPPORT_MONITOR_LAYOUT_PDU);
-    drive_to_secure_settings_exchange(&mut acceptor, client_blocks);
+    let (user, io, ..) = drive_to_secure_settings_exchange(acceptor, client_blocks);
 
     acceptor.step(&[], None, &mut WriteBuf::new()).unwrap(); // LicensingExchange
     acceptor.step(&[], None, &mut WriteBuf::new()).unwrap(); // MultitransportBootstrapping
@@ -3407,13 +3435,149 @@ fn monitor_layout_pdu_source_is_zero() {
     let indication = mcs::decode_send_data_indication(output.filled()).unwrap();
     let share_control = decode_share_control(indication).unwrap();
     let ShareControlPdu::Data(ShareDataHeader {
-        share_data_pdu: ShareDataPdu::MonitorLayout(_),
+        share_data_pdu: ShareDataPdu::MonitorLayout(layout),
         ..
     }) = share_control.pdu
     else {
         panic!("expected a Monitor Layout PDU");
     };
+    // oracle: spec MS-RDPBCGR §2.2.12.1 (the pduSource field of the Monitor Layout PDU MUST be set to zero)
     assert_eq!(share_control.pdu_source, 0);
+    (user, io, layout.monitors)
+}
+
+// oracle: mutant a server that does not honor the client layout announces the client's two monitors.
+#[test]
+fn monitor_layout_defaults_to_one_primary() {
+    let (_, _, monitors) = advertised_monitors(&mut tls_acceptor(), Some(dual_monitors()));
+    assert_eq!(monitors, [one_primary()]);
+}
+
+// oracle: mutant honoring client monitor layouts announces zero monitors when the client omitted Client Monitor Data.
+#[test]
+fn monitor_layout_falls_back_to_one_primary_without_client_monitor_data() {
+    let mut acceptor = tls_acceptor();
+    acceptor.set_honor_client_monitor_layout(true);
+    let (_, _, monitors) = advertised_monitors(&mut acceptor, None);
+    assert_eq!(monitors, [one_primary()]);
+}
+
+// oracle: spec MS-RDPBCGR §2.2.12.1 and §2.2.1.3.6.1 (the session's monitors in primary-relative coordinates).
+#[test]
+fn monitor_layout_preserves_the_accepted_desktop() {
+    let mut acceptor = Acceptor::new(
+        SecurityProtocol::SSL,
+        DesktopSize {
+            width: 1280,
+            height: 720,
+        },
+        Vec::new(),
+        None,
+    );
+    acceptor.set_honor_client_desktop_size(Some(DESKTOP_SIZE));
+    acceptor.set_honor_client_monitor_layout(true);
+    let (_, _, monitors) = advertised_monitors(&mut acceptor, Some(dual_monitors()));
+    assert_eq!(monitors, dual_monitors());
+}
+
+// oracle: spec MS-RDPEDISP §3.1.5.2 (monitors adjacent only at a corner are valid).
+#[test]
+fn monitor_layout_accepts_corner_adjacent_monitors() {
+    let mut acceptor = tls_acceptor();
+    acceptor.set_honor_client_monitor_layout(true);
+    let corner_adjacent = vec![
+        Monitor {
+            left: -800,
+            top: -120,
+            right: -1,
+            bottom: -1,
+            flags: MonitorFlags::empty(),
+        },
+        Monitor {
+            left: 0,
+            top: 0,
+            right: 1119,
+            bottom: 959,
+            flags: MonitorFlags::PRIMARY,
+        },
+    ];
+    let (_, _, monitors) = advertised_monitors(&mut acceptor, Some(corner_adjacent.clone()));
+    assert_eq!(monitors, corner_adjacent);
+}
+
+// oracle: mutant a reactivation replays the GCC layout after a live layout change, or replaces it with one primary.
+#[test]
+fn monitor_layout_is_not_replayed_on_reactivation() {
+    let mut acceptor = tls_acceptor();
+    acceptor.set_honor_client_monitor_layout(true);
+    let (user, io, _) = advertised_monitors(&mut acceptor, Some(dual_monitors()));
+    complete_activation(&mut acceptor, user, io);
+    let mut reactivation = Acceptor::new_deactivation_reactivation(acceptor, DESKTOP_SIZE).unwrap();
+
+    // Stepping CapabilitiesSendServer emits Demand Active and skips MonitorLayoutSend directly.
+    let mut output = WriteBuf::new();
+    reactivation.step(&[], None, &mut output).unwrap();
+    let indication = mcs::decode_send_data_indication(output.filled()).unwrap();
+    let share_control = decode_share_control(indication).unwrap();
+    assert!(matches!(share_control.pdu, ShareControlPdu::ServerDemandActive(_)));
+    assert_eq!(reactivation.state().name(), "CapabilitiesWaitConfirm");
+
+    complete_activation(&mut reactivation, user, io);
+    let result = reactivation.get_result().expect("a connected acceptor has a result");
+    assert_eq!(result.client_monitors, dual_monitors());
+}
+
+#[rstest::rstest]
+// oracle: spec MS-RDPBCGR §2.2.1.3.6 (the minimum virtual desktop is 200 x 200 pixels).
+#[case::empty(Vec::clear)]
+// oracle: spec MS-RDPBCGR §2.2.1.3.6.1 (one primary monitor whose upper-left corner is (0, 0)).
+#[case::no_primary(|m: &mut Vec<Monitor>| m[1].flags = MonitorFlags::empty())]
+// oracle: spec MS-RDPBCGR §2.2.1.3.6.1 (only one monitor may carry TS_MONITOR_PRIMARY).
+#[case::two_primaries(|m: &mut Vec<Monitor>| m[0].flags = MonitorFlags::PRIMARY)]
+// oracle: spec MS-RDPBCGR §2.2.1.3.6.1 (the primary monitor upper-left corner MUST be (0, 0)).
+#[case::displaced_primary(|m: &mut Vec<Monitor>| m[1].top = 1)]
+// oracle: spec MS-RDPEDISP §3.1.5.2 (monitors must not overlap).
+#[case::overlap(|m: &mut Vec<Monitor>| m[0].right = 0)]
+// oracle: spec MS-RDPEDISP §3.1.5.2 (each monitor must be adjacent to another, even at a corner).
+#[case::gap(|m: &mut Vec<Monitor>| m[0].right = -2)]
+// oracle: spec MS-RDPBCGR §2.2.1.3.6.1 (inclusive edges require right >= left and bottom >= top).
+#[case::inverted(|m: &mut Vec<Monitor>| m[0].bottom = -121)]
+// oracle: mutant announcing monitors whose inclusive bounding height exceeds the negotiated desktop.
+#[case::too_tall(|m: &mut Vec<Monitor>| m[0].top = -121)]
+// oracle: mutant announcing monitors whose inclusive bounding width falls short of the negotiated desktop.
+#[case::too_narrow(|m: &mut Vec<Monitor>| m[0].left = -799)]
+// oracle: mutant subtracting signed i32 monitor edges without widening before computing spans.
+#[case::extreme_coordinate(|m: &mut Vec<Monitor>| m[0].left = i32::MIN)]
+fn monitor_layout_rejects_invalid_geometry(#[case] change: fn(&mut Vec<Monitor>)) {
+    let mut monitors = dual_monitors();
+    change(&mut monitors);
+    assert_layout_rejected(monitors, DESKTOP_SIZE);
+}
+
+// oracle: mutant validating the monitors against the client's request before applying the operator ceiling.
+#[test]
+fn monitor_layout_cannot_exceed_the_clamped_desktop() {
+    assert_layout_rejected(
+        dual_monitors(),
+        DesktopSize {
+            width: 1600,
+            height: 1080,
+        },
+    );
+}
+
+fn assert_layout_rejected(monitors: Vec<Monitor>, maximum: DesktopSize) {
+    let mut acceptor = tls_acceptor();
+    acceptor.set_honor_client_desktop_size(Some(maximum));
+    acceptor.set_honor_client_monitor_layout(true);
+    connection_confirm_flags(&mut acceptor);
+    acceptor.mark_security_upgrade_as_done();
+    let mut blocks = client_blocks_with_monitors(Some(monitors));
+    blocks.core.desktop_width = DESKTOP_SIZE.width;
+    blocks.core.desktop_height = DESKTOP_SIZE.height;
+    let mut request = WriteBuf::new();
+    encode_x224_packet(&ConnectInitial::with_gcc_blocks(blocks).unwrap(), &mut request).unwrap();
+    acceptor.step(request.filled(), None, &mut WriteBuf::new()).unwrap_err();
 }
 
 async fn accept_spnego_credssp(

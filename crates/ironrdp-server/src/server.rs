@@ -301,10 +301,8 @@ pub struct ConnectionInfo {
     /// The client came back with an auto-reconnect cookie the server
     /// verified, in place of its credentials.
     pub auto_reconnect: bool,
-    /// See [`ironrdp_acceptor::AcceptorResult::client_monitors`]. Taken from the
-    /// GCC Client Monitor Data (MS-RDPBCGR 2.2.1.3.6), not Client Core Data, and
-    /// empty when the client sent none. It doesn't change the Monitor Layout PDU
-    /// the acceptor sends, which still describes one monitor.
+    /// See [`ironrdp_acceptor::AcceptorResult::client_monitors`].
+    /// The server announces this layout only when `with_honor_client_monitor_layout` is enabled on [`RdpServer::builder`].
     pub client_monitors: Vec<ironrdp_pdu::gcc::Monitor>,
     /// See [`ironrdp_acceptor::AcceptorResult::client_desktop_size`].
     /// It doesn't size the session, which [`RdpServerDisplay`] does, along with
@@ -992,6 +990,9 @@ pub struct RdpServerOptions {
     /// server-provided size. Set via
     /// [`RdpServerBuilder::with_honor_client_desktop_size`](crate::RdpServerBuilder::with_honor_client_desktop_size).
     pub honor_client_desktop_size: Option<DesktopSize>,
+    /// Whether to announce the client's monitor layout at initial activation.
+    /// Set with `with_honor_client_monitor_layout` on [`RdpServer::builder`].
+    pub honor_client_monitor_layout: bool,
     /// What to do with a second connection while a session is being served.
     /// Defaults to [`ConnectionPolicy::default_for`] the selected security
     /// mode. Set via
@@ -2304,23 +2305,22 @@ impl Drop for BoundConnectionGuard {
 
 impl PendingConnection {
     fn new(
-        security: RdpServerSecurity,
+        opts: &RdpServerOptions,
         desktop_size: DesktopSize,
-        capabilities: Vec<CapabilitySet>,
         creds: Option<Vec<Credentials>>,
-        honor_client_desktop_size: Option<DesktopSize>,
-        udp_bind_addr: Option<SocketAddr>,
         credentials_handler: ServerCredentialsHandler,
     ) -> Self {
-        let mut acceptor = Acceptor::new(security.flag(), desktop_size, capabilities, None);
+        let capabilities = capabilities::capabilities(opts, desktop_size);
+        let mut acceptor = Acceptor::new(opts.security.flag(), desktop_size, capabilities, None);
         if let Some(creds) = creds {
             acceptor.set_credential_list(creds);
         }
-        acceptor.set_honor_client_desktop_size(honor_client_desktop_size);
+        acceptor.set_honor_client_desktop_size(opts.honor_client_desktop_size);
+        acceptor.set_honor_client_monitor_layout(opts.honor_client_monitor_layout);
         // Multitransport requires Enhanced Security: `RdpServerSecurity::None`
         // has nothing to authenticate the sideband transport's TLS with, and
         // matches the reference client's own Enhanced-Security-only gate.
-        if udp_bind_addr.is_some() && security.tls_acceptor().is_some() {
+        if opts.udp_bind_addr.is_some() && opts.security.tls_acceptor().is_some() {
             // SOFT_SYNC_TCP_TO_UDP is included alongside the transport type
             // itself: Without it, Soft-Sync is never negotiated (MS-RDPEDYC
             // 3.1.5.3 requires both peers to advertise it), and
@@ -2332,7 +2332,7 @@ impl PendingConnection {
             ));
         }
         Self {
-            security,
+            security: opts.security.clone(),
             acceptor,
             credentials_handler,
             negotiation_timeout: None,
@@ -2991,14 +2991,10 @@ where
         tag,
     } = incoming;
     let size = ctx.display.lock().await.size().await;
-    let capabilities = capabilities::capabilities(&ctx.opts, size);
     let mut pending = PendingConnection::new(
-        ctx.opts.security.clone(),
+        &ctx.opts,
         size,
-        capabilities,
         ctx.creds.clone(),
-        ctx.opts.honor_client_desktop_size,
-        ctx.opts.udp_bind_addr,
         ServerCredentialsHandler {
             validator: ctx.credential_validator.clone(),
             require_authenticated: ctx.requires_authenticated_credentials,
@@ -4148,14 +4144,10 @@ impl RdpServer {
         self.discard_stale_session_events().await;
 
         let size = self.display.lock().await.size().await;
-        let capabilities = capabilities::capabilities(&self.opts, size);
         let mut pending = PendingConnection::new(
-            self.opts.security.clone(),
+            &self.opts,
             size,
-            capabilities,
             self.creds.clone(),
-            self.opts.honor_client_desktop_size,
-            self.opts.udp_bind_addr,
             ServerCredentialsHandler {
                 validator: self.credential_validator.clone(),
                 require_authenticated: self.connection_binder.is_some(),
@@ -7700,6 +7692,7 @@ mod preempt_tests {
                 codecs: BitmapCodecs(Vec::new()),
                 max_request_size: 8 * 1024 * 1024,
                 honor_client_desktop_size: None,
+                honor_client_monitor_layout: false,
                 connection_policy: ConnectionPolicy::Preempt,
                 remotefx_quant: Quant::default(),
                 remotefx_entropy_coder: None,
