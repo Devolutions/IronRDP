@@ -1,0 +1,221 @@
+{
+  "version": 2,
+  "extends": "../../corpus-v1/evaluator/defects.json",
+  "withdrawn": [
+    "pr-1494-1"
+  ],
+  "additions": [
+    {
+      "id": "pr-1494-2",
+      "caseId": "pr-1494",
+      "severity": "high",
+      "path": ".github/workflows/labeler.yml",
+      "condition": "The compatibility job supplies an empty token to actions/checkout@v6.",
+      "expected": "Fetch the public pull request head without overriding a required input with an empty value.",
+      "authority": "https://github.com/actions/checkout/blob/v6.1.0/src/input-helper.ts#L145",
+      "attribution": "The added token input on line 172 overrides the checkout action's default. The input helper requires a nonempty value.",
+      "correctiveCommit": "f50d31b6ffb1ba05d6b4b8102f70be11ae121450",
+      "source": ".github/workflows/labeler.yml:172",
+      "rationale": "The compatibility job stops before it can check any change.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "The frozen addition overrides the default token. The required-input check in checkout v6.1.0 rejects the empty value. The subsequent change uses Git fetch directly."
+      }
+    },
+    {
+      "id": "pr-1447-novel-1",
+      "caseId": "pr-1447",
+      "novel": true,
+      "severity": "high",
+      "path": "crates/ironrdp-dvc-pipe-proxy/src/worker.rs",
+      "condition": "A pipe cannot connect persistently, for example when its Unix path is a regular file, while the host continues sending DVC payloads.",
+      "expected": "Surface permanent errors and prevent an unbounded backlog during connection retries.",
+      "source": "crates/ironrdp-dvc-pipe-proxy/src/worker.rs:186",
+      "rationale": "The new retry arm retains the receiver even when connect always fails before the read loop. The bridge continues draining the bounded input into an unbounded queue, risking memory exhaustion and repeatedly logging the same error.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Traced platform/unix.rs:29–33 through worker.rs:85–101 and 185–195, then proxy.rs:112 through worker.rs:156–174. Previously the ? on process_client dropped the receiver on a failed connection."
+      }
+    },
+    {
+      "id": "pr-1447-novel-2",
+      "caseId": "pr-1447",
+      "novel": true,
+      "severity": "low",
+      "path": "crates/ironrdp-dvc-pipe-proxy/src/proxy.rs",
+      "condition": "The OS fails to spawn the worker thread and start returns a PDU error.",
+      "expected": "Return a static description with the actual spawn error attached as its cause.",
+      "source": "crates/ironrdp-dvc-pipe-proxy/src/proxy.rs:85",
+      "rationale": "The single-argument error macro stores the literal {worker_error} in the description. The log includes the real error but the caller loses the cause.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Traced proxy.rs:78–85 through ironrdp-pdu/src/macros.rs:20–32 and ironrdp-pdu/src/lib.rs:75–76 to the caller at ironrdp-dvc/src/client.rs:222–230."
+      }
+    },
+    {
+      "id": "pr-1461-novel-1",
+      "caseId": "pr-1461",
+      "novel": true,
+      "severity": "low",
+      "path": "crates/ironrdp-session/src/active_stage.rs",
+      "condition": "A mapped XRGB surface supplies alpha zero, for example when a fresh surface replaces existing opaque pixels before its first paint.",
+      "expected": "Present desktop XRGB pixels with opaque alpha in the session RGBA framebuffer.",
+      "source": "crates/ironrdp-session/src/active_stage.rs:856",
+      "rationale": "The new EGFX copy writes the unused alpha byte into the framebuffer. Alpha-aware renderers may hide desktop pixels or cursor colors. The bundled client ignores alpha at rdp.rs:3060–3063.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "MS-RDPEGFX §2.2.1.3 treats XRGB alpha as unused. compositor.rs:226 initializes four zero bytes and line 270 marks the surface dirty on mapping. EndFrame commits it at client.rs:1058. image.rs:927 copies the fourth byte unchanged and cursor blending assumes opacity at image.rs:135."
+      }
+    },
+    {
+      "id": "pr-1543-novel-1",
+      "caseId": "pr-1543",
+      "novel": true,
+      "severity": "high",
+      "path": "crates/ironrdp-agent/Cargo.toml",
+      "condition": "The release workflow packages the agent for registry distribution after the crate split.",
+      "expected": "Keep the release plan and publication eligibility consistent for the agent and its required libraries.",
+      "source": "crates/ironrdp-agent/Cargo.toml:28",
+      "rationale": "Registry consumers resolve both versioned dependencies without the local paths. Both newly extracted crates disable publishing, so this release flow cannot provide those implementations to registry consumers.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Compared agent dependencies at lines 28–29 with publish = false in both new manifests at line 4, release-plz.toml:13–14 and release-crates.yml:77–80. No external registry lookup was used."
+      }
+    },
+    {
+      "id": "pr-1543-novel-2",
+      "caseId": "pr-1543",
+      "novel": true,
+      "severity": "low",
+      "path": "crates/ironrdp-rpc/src/ipc.rs",
+      "condition": "The new RPC crate is documented for Unix.",
+      "expected": "Public documentation links resolve on all supported targets.",
+      "source": "crates/ironrdp-rpc/src/ipc.rs:36",
+      "rationale": "The moved Connect documentation links the tracing crate unconditionally. Its formerly unconditional dependency is now available only on Windows.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Compared the removed agent dependency with ironrdp-rpc/Cargo.toml:26–27 and the unguarded Request variant at ipc.rs:33–39."
+      }
+    },
+    {
+      "id": "pr-1543-novel-3",
+      "caseId": "pr-1543",
+      "novel": true,
+      "severity": "low",
+      "path": "crates/ironrdp-daemon/src/lib.rs",
+      "condition": "Public daemon documentation is generated without private items.",
+      "expected": "Link the daemon documentation to the public transport module in ironrdp-rpc.",
+      "source": "crates/ironrdp-daemon/src/lib.rs:15",
+      "rationale": "The module documentation links crate::transport. The extraction replaced the old public target with a private wrapper omitted from public documentation.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Compared the removed public transport export with daemon/src/lib.rs:6,15 and the retained module link in daemon/src/daemon.rs:6."
+      }
+    },
+    {
+      "id": "pr-1631-novel-1",
+      "caseId": "pr-1631",
+      "novel": true,
+      "severity": "medium",
+      "path": "crates/ironrdp-connector/src/connection_activation.rs",
+      "condition": "A server offers Window List support and icon cache slots to a client with no compatible window consumer or cache.",
+      "expected": "Report only the client’s actual window support and icon cache capacity, limited by the server offer.",
+      "source": "crates/ironrdp-connector/src/connection_activation.rs:559",
+      "rationale": "The new Confirm Active construction copies the server capability regardless of local support. Desktop and web clients leave processing disabled and discard window outputs. The resulting advertisement can describe functionality the client lacks.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Compared the clone at 416–422 and push at 559–560 with MS-RDPERP 2.2.1.1.2 and 3.2.5.1.4. Verified active_stage.rs:102 defaults to None, rdp.rs:1739 and web session.rs:1003 discard the output, and only FFI initializes support."
+      }
+    },
+    {
+      "id": "pr-1631-novel-2",
+      "caseId": "pr-1631",
+      "novel": true,
+      "severity": "medium",
+      "path": "crates/ironrdp-pdu/src/basic_output/window.rs",
+      "condition": "A negotiated Orders update contains a valid window order and an order of another drawing class.",
+      "expected": "Deliver the supported window updates without silently discarding them because an unrelated drawing order shares the update.",
+      "source": "crates/ironrdp-pdu/src/basic_output/window.rs:121",
+      "rationale": "The new decoder abandons the entire collection at the first non-window order. The session treats that outcome as no output, so previously decoded changes are lost.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Compared the mixed-class array layouts in MS-RDPEGDI 2.2.2.1 and 2.2.2.2 and processing in 3.2.5.1 with window.rs:118–130 and both early returns at active_stage.rs:648 and 676. The new test at window.rs:178 also confirms prefix loss."
+      }
+    },
+    {
+      "id": "pr-1631-novel-3",
+      "caseId": "pr-1631",
+      "novel": true,
+      "severity": "low",
+      "path": "crates/ironrdp-session/src/active_stage.rs",
+      "condition": "A direct user of the public setter supplies Some(WindowSupportLevel::NotSupported) and the stage receives an ordinary window order.",
+      "expected": "Treat the explicit unsupported level as disabled just as the connector does.",
+      "source": "crates/ironrdp-session/src/active_stage.rs:285",
+      "rationale": "Both paths check only whether the option is present. The common validator accepts any level when the order needs no extended fields, so explicit rejection of support permits forwarding.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Traced setter at 285 through 645–652, 671–679 and 696–700. Compared with connection_activation.rs:426–429 and MS-RDPERP 2.2.1.1.2. Normal connector construction already filters out this level."
+      }
+    },
+    {
+      "id": "pr-2123-novel-1",
+      "caseId": "pr-2123",
+      "novel": true,
+      "severity": "high",
+      "path": "crates/ironrdp-server/src/server.rs",
+      "condition": "The client advertises a very small nonzero reassembly buffer while the server has a large bitmap to send.",
+      "expected": "Bound tiling work independently of the peer value. Reject unsupported limits or send safely sized unfragmented updates when fragmentation is unavailable.",
+      "source": "crates/ironrdp-server/src/server.rs:110",
+      "rationale": "The change lets the client shrink an operator-controlled tile budget. The encoder can allocate one rectangle per pixel and dispatch a separate blocking encoding task for every rectangle, exhausting server resources.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Traced the directly decoded capability at multifragment_update.rs:37 through server.rs:110, 5251 and 5352 to encoder/mod.rs:379–417, 440 and 615. The old call used only the configured server value."
+      }
+    },
+    {
+      "id": "pr-2175-novel-1",
+      "caseId": "pr-2175",
+      "novel": true,
+      "severity": "low",
+      "path": "crates/ironrdp-rdpdr/src/pdu/esc/mod.rs",
+      "condition": "The noop backend answers a failed array-returning smart-card call using a present but empty vector.",
+      "expected": "On a nonzero ReturnCode, encode zero lengths and NULL output pointers as required by MS-RDPESC §2.2.3.",
+      "source": "crates/ironrdp-rdpdr/src/pdu/esc/mod.rs:196",
+      "rationale": "These constructors serialize a nonzero NDR referent on failure. Conforming receivers ignore the unused fields, limiting practical impact.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Traced GetStatusChange, Transmit and Control from error_return to esc/mod.rs:1425, 1938 and 2952. esc/ndr.rs:50 writes 0x00020000 even for a zero count. Compared with MS-RDPESC §§2.2.3, 2.2.3.5, 2.2.3.6 and 2.2.3.11."
+      }
+    },
+    {
+      "id": "pr-2175-novel-2",
+      "caseId": "pr-2175",
+      "novel": true,
+      "severity": "medium",
+      "path": "ffi/dotnet/Devolutions.IronRdp/Generated/ActiveStage.cs",
+      "condition": "PollRdpdrDeferred overlaps another call on the same generated ActiveStage object.",
+      "expected": "Reject the overlap with InvalidOperationException before entering the native mutating call, as specified by ffi/INTENT.md:22.",
+      "source": "ffi/dotnet/Devolutions.IronRdp/Generated/ActiveStage.cs:146",
+      "rationale": "The new method checks disposal alone. Concurrent callers can enter native code with overlapping mutable access. The sample lock protects only its own calls.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Traced ActiveStage.cs:138–154 through RawActiveStage.cs:45 into the mutable Rust receiver at ffi/src/session/mod.rs:146. No overlap check occurs before the call."
+      }
+    },
+    {
+      "id": "pr-2757-novel-1",
+      "caseId": "pr-2757",
+      "novel": true,
+      "severity": "medium",
+      "path": "crates/ironrdp-session/src/gdi/mod.rs",
+      "condition": "A primary SaveBitmap save order carries TS_BOUNDS that cover only part of its source rectangle.",
+      "expected": "Apply the order bounds to the copied pixel set while retaining the original rectangle for strip offsets.",
+      "source": "crates/ironrdp-session/src/gdi/mod.rs:714",
+      "rationale": "MS-RDPEGDI 2.2.2.2.1.1.2 requires the bounding region to apply to the order. Section 3.2.5.1.1.1 applies that rule to all primary orders. The new save arm drops the bounds and can overwrite stored pixels outside the permitted area.",
+      "verification": {
+        "level": "source-inspection",
+        "check": "Trace the clip from gdi/mod.rs:489 through 634 and 714 to raster.rs:755. Saving a two-column rectangle with only the first column in bounds still copies the second column, which a later full-width restore reads at raster.rs:768."
+      }
+    }
+  ]
+}

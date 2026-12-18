@@ -165,8 +165,10 @@ test("main masks the key immediately, rejects redirects, and emits only bounded 
     ]) {
       assert.doesNotMatch(logs, new RegExp(forbidden));
     }
-    const completion = core.events.filter((event) => event[0] === "info").map((event) => JSON.parse(event[1]))
-      .find((event) => event.event === "openai-agent.complete");
+    const diagnostics = core.events.filter((event) => event[0] === "info").map((event) => JSON.parse(event[1]));
+    const start = diagnostics.find((event) => event.event === "openai-agent.start");
+    assert.equal(start.reasoningEffort, "high");
+    const completion = diagnostics.find((event) => event.event === "openai-agent.complete");
     assert.equal(completion.ignoredPostFinishEmptyDeltaChoices, 1);
     assert.equal(completion.ignoredRepeatedTerminalChoices, 0);
   } finally {

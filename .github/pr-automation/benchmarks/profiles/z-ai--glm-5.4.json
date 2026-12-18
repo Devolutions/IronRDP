@@ -1,0 +1,31 @@
+{
+  "id": "z-ai/glm-5.4",
+  "source": "https://openrouter.ai/api/v1/models/z-ai/glm-5.4/endpoints",
+  "observedOn": "2026-12-17",
+  "fields": [
+    "name",
+    "tag",
+    "provider_name",
+    "pricing",
+    "service_tier",
+    "context_length",
+    "max_prompt_tokens",
+    "max_completion_tokens",
+    "supported_parameters",
+    "supports_tool_choice"
+  ],
+  "rows": [
+    ["PrimeIntellect | z-ai/glm-5.4-20261202","primeintellect","PrimeIntellect",{"prompt":"0.0000012","completion":"0.000004","input_cache_read":"0.00000022","discount":0},null,1048576,null,943718,["reasoning","response_format","structured_outputs","tools","tool_choice","reasoning_effort"],{"none":true,"auto":true,"required":true,"function":true}],
+    ["Amazon Bedrock | z-ai/glm-5.4-20261202","amazon-bedrock/global","Amazon Bedrock",{"prompt":"0.0000014","completion":"0.0000044","input_cache_read":"0.00000026","input_cache_write":"0.00000175","discount":0},null,1048576,null,131072,["reasoning","tools","tool_choice","response_format","structured_outputs","reasoning_effort"],{"none":true,"auto":true,"required":true,"function":true}],
+    ["Mistral | z-ai/glm-5.4-20261202","mistral/nvfp4","Mistral",{"prompt":"0.0000014","completion":"0.0000044","input_cache_read":"0.00000018","discount":0},null,1048576,null,131072,["reasoning","response_format","structured_outputs","tools","tool_choice","reasoning_effort"],{"none":true,"auto":true,"required":true,"function":true}],
+    ["Modal | z-ai/glm-5.4-20261202","modal","Modal",{"prompt":"0.0000014","completion":"0.0000044","input_cache_read":"0.00000026","discount":0},null,1048576,null,943718,["reasoning","response_format","structured_outputs","tools","tool_choice","reasoning_effort"],{"none":true,"auto":true,"required":true,"function":true}],
+    ["Friendli | z-ai/glm-5.4-20261202","friendli","Friendli",{"prompt":"0.0000014","completion":"0.0000044","input_cache_read":"0.00000026","discount":0},null,1048576,null,943718,["reasoning","response_format","structured_outputs","tools","tool_choice","reasoning_effort"],{"none":true,"auto":true,"required":false,"function":true}],
+    ["Crusoe | z-ai/glm-5.4-20261202","crusoe","Crusoe",{"prompt":"0.0000014","completion":"0.0000044","input_cache_read":"0.00000026","discount":0},null,1048576,null,943718,["reasoning","response_format","structured_outputs","tools","tool_choice","reasoning_effort"],{"none":true,"auto":true,"required":true,"function":true}],
+    ["BaseTen | z-ai/glm-5.4-20261202","baseten/fp8","BaseTen",{"prompt":"0.0000014","completion":"0.0000044","input_cache_read":"0.00000018","discount":0},null,1048576,null,262144,["reasoning","tools","tool_choice","reasoning_effort"],{"none":true,"auto":true,"required":true,"function":true}],
+    ["Z.AI | z-ai/glm-5.4-20261202","z-ai/fp8","Z.AI",{"prompt":"0.0000014","completion":"0.0000044","input_cache_read":"0.00000026","discount":0},null,1048576,null,131072,["reasoning","tools","tool_choice","response_format","structured_outputs","reasoning_effort"],{"none":false,"auto":true,"required":false,"function":false}],
+    ["Amazon Bedrock | z-ai/glm-5.4-20261202","amazon-bedrock/us","Amazon Bedrock",{"prompt":"0.00000154","completion":"0.00000484","input_cache_read":"0.000000286","input_cache_write":"0.000001925","discount":0},null,1048576,null,131072,["reasoning","tools","tool_choice","response_format","structured_outputs","reasoning_effort"],{"none":true,"auto":true,"required":true,"function":true}],
+    ["Alibaba | z-ai/glm-5.4-20261202","alibaba","Alibaba",{"prompt":"0.00000161","completion":"0.00000506","input_cache_read":"0.000000322","discount":0},null,1048576,null,131072,["reasoning","response_format","structured_outputs","tools","tool_choice","reasoning_effort"],{"none":true,"auto":true,"required":true,"function":true}],
+    ["Inferact vLLM | z-ai/glm-5.4-20261202","inferact-vllm/openrouter","Inferact vLLM",{"prompt":"0.0000022","completion":"0.0000065","input_cache_read":"0.0000005","discount":0},null,1048576,null,943718,["reasoning","response_format","tools","tool_choice","structured_outputs","reasoning_effort"],{"none":true,"auto":true,"required":true,"function":true}],
+    ["Inferact vLLM | z-ai/glm-5.4-20261202","inferact-vllm","Inferact vLLM",{"prompt":"0.0000022","completion":"0.0000065","input_cache_read":"0.0000005","discount":0},null,1048576,null,943718,["reasoning","response_format","tools","tool_choice","structured_outputs","reasoning_effort"],{"none":true,"auto":true,"required":true,"function":true}]
+  ]
+}
