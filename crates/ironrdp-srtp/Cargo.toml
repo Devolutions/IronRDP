@@ -21,7 +21,7 @@ aes = "0.8"
 aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
 ctr = "0.9"
 hmac = { version = "0.12", default-features = false }
-sha1 = { version = "0.10", default-features = false }
+sha1 = { version = "0.11", default-features = false }
 
 [lints]
 workspace = true

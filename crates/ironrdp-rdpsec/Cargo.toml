@@ -16,7 +16,7 @@ doctest = false
 test = false
 
 [dependencies]
-md-5 = "0.10"
+md-5 = "0.11"
 rc4 = "0.2"
 sha1 = "0.11"
 subtle = { version = "2", default-features = false }
