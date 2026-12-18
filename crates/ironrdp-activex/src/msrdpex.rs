@@ -100,11 +100,15 @@ impl Capture {
             .unwrap_or_else(|error| error.into_inner())
     }
 
-    pub(super) fn clear(&self) {
+    pub(super) fn clear_frame(&self) {
         self.position.set((0, 0));
         self.shadow().bitmap = None;
-        if let Err(error) = self.recorder.borrow_mut().stop() {
-            tracing::error!(code = error.code().0, "Unable to finalize ActiveX recording");
+    }
+
+    pub(super) fn end_session(&self) {
+        self.mirror.set(false);
+        if let Err(error) = self.recorder.borrow_mut().end_session() {
+            tracing::error!(error = error.code().0, "Unable to finalize ActiveX recording");
         }
     }
 }

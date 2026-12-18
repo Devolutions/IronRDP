@@ -101,7 +101,10 @@ Listen before enabling video and accept a new connection for each segment.
 Bitmap dumps write full top-down 32-bit `frame_NNNN.bmp` images and `frame_meta.psv` independently of video.
 Use a fresh GUID for a new recording; existing output files are not replaced.
 
-Set each output switch to false to stop and finalize it, or disconnect to finalize both.
+Set each output switch to false to stop and finalize it.
+Disconnecting finalizes both outputs and turns off recording, bitmap dumps and mirroring.
+Before the next connection, choose a fresh `RecordingSessionId` for disk output and explicitly re-enable capture.
+An automatic reconnect within the same session keeps capture running.
 Changing an output switch closes the current segment.
 Stop both before changing destination or encoding settings, or before disabling the mirror.
 The worker queues two frames; under load it skips excess video frames but reports an error rather than silently omitting bitmap dumps.

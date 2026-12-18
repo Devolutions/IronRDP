@@ -12617,8 +12617,7 @@ impl Control {
                     self.clipboard_state.connected.set(false);
                     self.remote_size.set(None);
                     self.active_monitor_topology.borrow_mut().take();
-                    self.clear_frame();
-                    self.rail_windows.borrow_mut().stop();
+                    self.clear_session_output();
                     self.fire_event(DISPID_ON_FATAL_ERROR, &[FATAL_ERROR_UNKNOWN]);
                     self.fire_event(DISPID_ON_DISCONNECTED, &[disconnect.event_reason]);
                     self.show_connection_failure_dialog();
@@ -12636,8 +12635,7 @@ impl Control {
                     self.clipboard_state.connected.set(false);
                     self.remote_size.set(None);
                     self.active_monitor_topology.borrow_mut().take();
-                    self.clear_frame();
-                    self.rail_windows.borrow_mut().stop();
+                    self.clear_session_output();
                     self.fire_event(DISPID_ON_DISCONNECTED, &[disconnect.event_reason]);
                 }
                 WorkerEvent::StaticChannelData { channel_name, data, .. } => {
@@ -12669,8 +12667,7 @@ impl Control {
                     self.remote_size.set(None);
                     self.active_monitor_topology.borrow_mut().take();
                     self.configured_monitor_topology.borrow_mut().take();
-                    self.clear_frame();
-                    self.rail_windows.borrow_mut().stop();
+                    self.clear_session_output();
                     self.state.set(ConnectionState::Disconnected);
                     self.native_mstsc_preflight.set(NativeMstscPreflight::Idle);
                     self.compatibility.borrow_mut().connection_settings_sealed = false;
@@ -14925,10 +14922,16 @@ impl Control {
         self.rail_windows.borrow().invalidate_presentation();
     }
 
+    fn clear_session_output(&self) {
+        self.capture.end_session();
+        self.clear_frame();
+        self.rail_windows.borrow_mut().stop();
+    }
+
     fn clear_frame(&self) {
         msrdpex::stop_jiggler(self);
         self.presentation_surface.borrow_mut().take();
-        self.capture.clear();
+        self.capture.clear_frame();
         self.pointer_warp.set(None);
         self.replace_pointer(crate::cursor::Pointer::Default);
         self.screen_updates_suspended.set(false);
@@ -16216,7 +16219,7 @@ impl Drop for Control {
             rpc.stop();
         }
         let _ = self.stop_connection();
-        self.capture.clear();
+        self.capture.end_session();
         self.compatibility.borrow_mut().advanced_compat.set_session(None);
         self.stop_clipboard_redirection();
         if let Err(error) = self.destroy_connection_bar() {
@@ -27929,6 +27932,49 @@ try {
             3
         );
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2872#discussion_r4980010024
+    #[test]
+    fn msrdpex_disconnect_disarms_capture_before_the_next_session() {
+        let control = windows_core::ComObject::new(Control::new());
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        let instance: msrdpex::IMsRdpExInstance = control.to_interface();
+        let source: msrdpex::IMsRdpExFrameSource = control.to_interface();
+        let mut id = GUID::zeroed();
+        unsafe { instance.GetSessionId(&mut id) }.unwrap();
+        let folder = std::env::temp_dir().join(format!("{id:?}"));
+        let mut path = variant_bstr(std::env::temp_dir().to_string_lossy().into_owned());
+        unsafe { extended.put_Property(BSTR::from("RecordingPath").as_ptr(), &mut path) }.unwrap();
+        free_owned_bstr_variant(&mut path);
+        unsafe { instance.SetDumpBitmapUpdates(true) }.unwrap();
+        control.clear_frame();
+        control.state.set(ConnectionState::Connected);
+        control.present_frame(full_frame_update(2, 2, 0));
+        let version = unsafe { source.GetFrameVersion() };
+        let generation = control.connection_generation.get();
+        control.events.events.lock().unwrap().extend([
+            WorkerEvent::Disconnected {
+                generation,
+                disconnect: DisconnectInfo::api_initiated(),
+            },
+            WorkerEvent::Stopped { generation },
+        ]);
+        control.dispatch_pending_events();
+        let (mut dumping, mut mirroring) = (true, true);
+        unsafe { instance.GetDumpBitmapUpdates(&mut dumping) }.unwrap();
+        unsafe { instance.GetOutputMirrorEnabled(&mut mirroring) }.unwrap();
+        control.state.set(ConnectionState::Connected);
+        control.present_frame(full_frame_update(2, 2, 0x00ff_ffff));
+        control.clear_session_output();
+        let first = folder.join("frame_0000.bmp").exists();
+        let second = folder.join("frame_0001.bmp").exists();
+        std::fs::remove_dir_all(folder).unwrap();
+        assert!(first);
+        assert!(!dumping && !mirroring);
+        assert!(!second);
+        assert_eq!(unsafe { source.GetFrameVersion() }, version);
+        unsafe { instance.SetOutputMirrorEnabled(false) }.unwrap();
     }
 
     #[test]

@@ -141,9 +141,19 @@ impl Recorder {
 
     pub(super) fn fail(&mut self, code: HRESULT) {
         self.failure.store(code.0, Ordering::Release);
-        let _ = self.stop();
+        let _ = self.end_session();
+    }
+
+    pub(super) fn end_session(&mut self) -> Result<()> {
+        let result = self.stop();
+        self.disarm();
+        result
+    }
+
+    fn disarm(&mut self) {
         self.settings.video = false;
         self.settings.dump = false;
+        self.session = Session::default();
     }
 
     pub(super) fn set_output(&mut self, video: bool, enabled: bool) -> Result<()> {
@@ -209,7 +219,7 @@ impl Recorder {
         }
     }
 
-    pub(super) fn stop(&mut self) -> Result<()> {
+    fn stop(&mut self) -> Result<()> {
         if let Some(Worker { frames, thread }) = self.worker.take() {
             drop(frames);
             match thread.join() {
@@ -218,9 +228,7 @@ impl Recorder {
             }
             if let Err(error) = self.error().ok() {
                 // A partial segment does not establish ownership of an existing manifest.
-                self.session = Session::default();
-                self.settings.video = false;
-                self.settings.dump = false;
+                self.disarm();
                 return Err(error);
             }
         }
