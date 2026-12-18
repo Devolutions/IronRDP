@@ -595,6 +595,15 @@ pub fn lock_files(sh: &Shell) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    // oracle: mutant a sorted array with one entry per line, closed inside an inline table, is rejected
+    #[test]
+    fn accepts_sorted_entries_one_per_line() {
+        let manifest =
+            "dep = { path = \"../dep\", features = [\n    \"__test\",\n    \"nano\",\n    \"nano-side\",\n] }\n";
+
+        assert!(check_sorted_array(manifest, "dep = { path = \"../dep\", features = [").is_ok());
+    }
+
     // oracle: mutant an entry appended after the last one instead of at its sorted place is accepted
     #[test]
     fn rejects_an_entry_out_of_order() {
