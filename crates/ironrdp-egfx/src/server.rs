@@ -2167,6 +2167,60 @@ impl GraphicsPipelineServer {
         Ok(frame_id)
     }
 
+    /// Queue an H.264 AVC420 frame and an opacity plane in the same logical frame.
+    ///
+    /// Bundling `RDPGFX_CODECID_ALPHA` after `RDPGFX_CODECID_AVC420` inside one
+    /// `StartFrame..EndFrame` initializes a mapped [`PixelFormat::ARgb`] surface's opacity
+    /// atomically without an extra frame slot; later `AVC420` frames preserve that alpha channel
+    /// ([MS-RDPEGFX] 2.2.4.3 and 3.3.5.1).
+    ///
+    /// Invalid rectangles, mismatched alpha lengths, out-of-bounds regions, and non-`ARgb`
+    /// surfaces reject the entire frame before queuing any PDUs.
+    ///
+    /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
+    pub fn try_send_avc420_frame_with_alpha(
+        &mut self,
+        surface_id: u16,
+        h264_data: &[u8],
+        regions: &[Avc420Region],
+        alpha: &[u8],
+        alpha_region: ExclusiveRectangle,
+        timestamp_ms: u32,
+    ) -> Result<u32, FrameSubmissionError> {
+        if !(alpha_region.left < alpha_region.right && alpha_region.top < alpha_region.bottom) {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+        // INVARIANT: the check above established that both extents are positive.
+        let area =
+            usize::from(alpha_region.right - alpha_region.left) * usize::from(alpha_region.bottom - alpha_region.top);
+        if area != alpha.len() {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+        let surface = self.prepare_submission(surface_id, false)?;
+        if surface.pixel_format != PixelFormat::ARgb || !Self::rect_fits_surface(&surface, &alpha_region) {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+
+        let timestamp = Self::make_timestamp(timestamp_ms);
+        let frame_id = self.frames.begin_frame(timestamp);
+        let encoded_stream = encode_avc420_bitmap_stream(regions, h264_data);
+        let target_rect = Self::compute_dest_rect(regions, surface.width, surface.height);
+
+        self.output_queue
+            .push_back(GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id }));
+        self.output_queue.push_back(GfxPdu::WireToSurface1(WireToSurface1Pdu {
+            surface_id,
+            codec_id: Codec1Type::Avc420,
+            pixel_format: surface.pixel_format,
+            destination_rectangle: target_rect,
+            bitmap_data: encoded_stream,
+        }));
+        self.queue_alpha(&surface, alpha, alpha_region);
+        self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
+
+        Ok(frame_id)
+    }
+
     /// Compatibility wrapper returning `None` for any submission rejection.
     pub fn send_avc420_frame(
         &mut self,

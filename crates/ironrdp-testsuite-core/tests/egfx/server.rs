@@ -2177,6 +2177,88 @@ fn test_close_reopen_clears_stale_frame_window_and_output() {
     );
 }
 
+// oracle: spec MS-RDPEGFX §2.2.4.3 and §3.3.5.1 (AVC420 and Alpha in one ARgb frame consume one slot).
+#[test]
+fn avc420_with_alpha_sends_color_and_opacity_in_one_frame() {
+    let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
+    let caps = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V8_1 {
+        flags: CapabilitiesV81Flags::AVC420_ENABLED,
+    }]));
+    server.process(0, &encode_pdu(&caps)).unwrap();
+    let surface = server.create_surface_with_format(32, 32, PixelFormat::ARgb).unwrap();
+    server.drain_output();
+
+    let regions = [Avc420Region::full_frame(32, 32, 22)];
+    let alpha_rect = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 20,
+        bottom: 18,
+    };
+    let alpha = vec![0xFFu8; 20 * 18];
+    server
+        .try_send_avc420_frame_with_alpha(surface, &[0, 0, 0, 1, 0x65], &regions, &alpha, alpha_rect.clone(), 16)
+        .unwrap();
+    assert_eq!(server.frames_in_flight(), 1);
+
+    let messages = server.drain_output();
+    let pdus = decode_pdus(&messages);
+    assert_eq!(pdus.len(), 4);
+    assert!(matches!(pdus[0], GfxPdu::StartFrame(_)));
+    assert!(matches!(
+        &pdus[1],
+        GfxPdu::WireToSurface1(pdu)
+            if pdu.surface_id == surface
+                && pdu.codec_id == Codec1Type::Avc420
+                && pdu.pixel_format == PixelFormat::ARgb
+    ));
+    assert!(matches!(
+        &pdus[2],
+        GfxPdu::WireToSurface1(pdu)
+            if pdu.surface_id == surface
+                && pdu.codec_id == Codec1Type::Alpha
+                && pdu.pixel_format == PixelFormat::ARgb
+                && pdu.destination_rectangle == alpha_rect
+    ));
+    assert!(matches!(pdus[3], GfxPdu::EndFrame(_)));
+}
+
+// oracle: spec MS-RDPEGFX §2.2.4.3 and §2.2.1.4 (alpha length/bounds must match and XRGB has no alpha).
+// oracle: mutant a rejected alpha plane still queues the AVC420 color update or consumes a frame slot.
+#[rstest]
+#[case::xrgb_surface(PixelFormat::XRgb, 16, 16, 16 * 16)]
+#[case::short_alpha(PixelFormat::ARgb, 16, 16, 16 * 16 - 1)]
+#[case::out_of_bounds(PixelFormat::ARgb, 40, 16, 40 * 16)]
+#[case::empty_rect(PixelFormat::ARgb, 0, 16, 0)]
+fn invalid_avc420_alpha_is_rejected_before_queuing_color(
+    #[case] format: PixelFormat,
+    #[case] right: u16,
+    #[case] bottom: u16,
+    #[case] count: usize,
+) {
+    let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
+    let caps = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V8_1 {
+        flags: CapabilitiesV81Flags::AVC420_ENABLED,
+    }]));
+    server.process(0, &encode_pdu(&caps)).unwrap();
+    let surface = server.create_surface_with_format(32, 32, format).unwrap();
+    server.drain_output();
+
+    let regions = [Avc420Region::full_frame(32, 32, 22)];
+    let rect = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right,
+        bottom,
+    };
+    assert_eq!(
+        server.try_send_avc420_frame_with_alpha(surface, &[0, 0, 0, 1, 0x65], &regions, &vec![0xFF; count], rect, 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
 #[test]
 fn acknowledged_duplicates_cannot_resume_a_later_suspension() {
     let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
