@@ -1823,6 +1823,12 @@ pub enum ServerEvent {
     /// the given reason and an MCS Disconnect Provider Ultimatum. See
     /// [`ErrorInfoDisconnectHandle::disconnect`].
     Disconnect(ErrorInfo),
+    /// End the active connection at the user's request on the server, without reporting an error or logging off.
+    ///
+    /// Sends `rn-user-requested` as specified in [MS-RDPBCGR 3.1.5.1.1] Sending of MCS Disconnect Provider Ultimatum PDU.
+    ///
+    /// [MS-RDPBCGR 3.1.5.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/3efcb3f7-8fa5-488b-8388-bf4d32004b8c
+    UserRequestedDisconnect,
     /// Redirect the active client with a Server Redirection PDU, then close the connection.
     /// See [`ServerRedirectionHandle::redirect`].
     Redirect(Box<ServerRedirectionPdu>),
@@ -2008,6 +2014,7 @@ impl fmt::Debug for ServerEvent {
             Self::Shutdown(reason) => f.debug_tuple("Shutdown").field(reason).finish(),
             Self::EvictedByOtherConnection => f.write_str("EvictedByOtherConnection"),
             Self::Disconnect(error) => f.debug_tuple("Disconnect").field(error).finish(),
+            Self::UserRequestedDisconnect => f.write_str("UserRequestedDisconnect"),
             Self::Redirect(redirection) => f.debug_tuple("Redirect").field(redirection).finish(),
             Self::Clipboard(..) => f.write_str("Clipboard(..)"),
             Self::ClipboardWithCompletion(..) => f.write_str("ClipboardWithCompletion(..)"),
@@ -5336,6 +5343,11 @@ impl RdpServer {
                     *events = pending.collect();
                     return Ok(ControlFlow::Break(LoopExit::Disconnect));
                 }
+                ServerEvent::UserRequestedDisconnect => {
+                    send_disconnect_ultimatum(writer, mcs::DisconnectReason::UserRequested).await;
+                    *events = pending.collect();
+                    return Ok(ControlFlow::Break(LoopExit::Disconnect));
+                }
                 ServerEvent::Redirect(redirection) => {
                     debug!(?redirection, "Got redirect event");
                     let data = conn
@@ -7016,18 +7028,18 @@ async fn send_reason_and_ultimatum(
     reason: &str,
 ) {
     send_error_info(stage, writer, error_info, reason).await;
-    send_disconnect_ultimatum(writer).await;
+    send_disconnect_ultimatum(writer, mcs::DisconnectReason::ProviderInitiated).await;
 }
 
-/// Sends an MCS Disconnect Provider Ultimatum with reason rn-provider-initiated, as [MS-RDPBCGR 3.1.5.1.1] Sending of
-/// MCS Disconnect Provider Ultimatum PDU requires for an administrator-initiated disconnection, best-effort.
+/// Sends the reason for closing the connection, best-effort ([MS-RDPBCGR 3.1.5.1.1] Sending of MCS Disconnect Provider
+/// Ultimatum PDU).
 ///
 /// It tells a client that gets no Set Error Info PDU that the server ended the session on purpose.
 /// FreeRDP takes a connection that closes without it for a network failure and reconnects.
 ///
 /// [MS-RDPBCGR 3.1.5.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/3efcb3f7-8fa5-488b-8388-bf4d32004b8c
-async fn send_disconnect_ultimatum(writer: &mut impl FramedWrite) {
-    match encode_disconnect_provider_ultimatum(mcs::DisconnectReason::ProviderInitiated) {
+async fn send_disconnect_ultimatum(writer: &mut impl FramedWrite, reason: mcs::DisconnectReason) {
+    match encode_disconnect_provider_ultimatum(reason) {
         Ok(bytes) => {
             if let Err(error) = writer.write_all(&bytes).await {
                 debug!(%error, "Could not send the Disconnect Provider Ultimatum; disconnecting anyway");
@@ -7134,7 +7146,7 @@ async fn send_access_denied(acceptor: &Acceptor, writer: &mut impl FramedWrite) 
             .await
             .map_err(|e| ServerError::io("write access denied", e))?;
     }
-    send_disconnect_ultimatum(writer).await;
+    send_disconnect_ultimatum(writer, mcs::DisconnectReason::ProviderInitiated).await;
     Ok(())
 }
 
