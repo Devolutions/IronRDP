@@ -3278,6 +3278,7 @@ fn demand_active_uses_rdp_source_descriptor() {
     let ShareControlPdu::ServerDemandActive(demand_active) = decode_share_control(indication).unwrap().pdu else {
         panic!("expected a Server Demand Active PDU");
     };
+    // oracle: mutant. Dropping the terminal zero changes the acceptor identifier.
     assert_eq!(demand_active.pdu.source_descriptor, b"RDP\0");
 }
 

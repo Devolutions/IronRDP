@@ -411,6 +411,8 @@ fn confirm_active_capabilities_with_codecs(drawing_orders: bool, codecs: Vec<Cod
     let ShareControlPdu::ClientConfirmActive(confirm) = header.share_control_pdu else {
         panic!("expected a Confirm Active PDU");
     };
+    // oracle: mutant. Changing the connector identifier or dropping its trailing zero changes the wire bytes.
+    assert_eq!(confirm.pdu.source_descriptor, b"IRONRDP\0");
     confirm.pdu.capability_sets
 }
 

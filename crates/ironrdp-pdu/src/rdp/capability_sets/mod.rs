@@ -156,7 +156,7 @@ impl<'de> Decode<'de> for ClientConfirmActive {
     }
 }
 
-/// 2.2.1.13.1.1 Demand Active PDU Data (TS_DEMAND_ACTIVE_PDU)
+/// [2.2.1.13.1.1] Demand Active PDU Data (TS_DEMAND_ACTIVE_PDU)
 ///
 /// [2.2.1.13.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/bd612af5-cb54-43a2-9646-438bc3ecf5db
 #[derive(Debug, Clone, PartialEq, Eq)]

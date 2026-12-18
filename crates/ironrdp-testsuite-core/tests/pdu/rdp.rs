@@ -916,3 +916,13 @@ fn source_descriptor_round_trips_as_bytes(#[case] wire: &[u8]) {
     let pdu = decode::<DemandActive>(wire).unwrap();
     assert_eq!(encode_vec(&pdu).unwrap(), wire);
 }
+
+proptest::proptest! {
+    // oracle: property round-trip
+    #[test]
+    fn arbitrary_source_descriptors_round_trip(bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..256)) {
+        let packet = DemandActive { source_descriptor: bytes, capability_sets: Vec::new() };
+        let wire = encode_vec(&packet).unwrap();
+        proptest::prop_assert_eq!(decode::<DemandActive>(&wire).unwrap(), packet);
+    }
+}
