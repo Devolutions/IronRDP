@@ -11,7 +11,7 @@ use ironrdp_pdu::rdp::server_license::ServerCertificate;
 use ironrdp_pdu::rdp::server_license::cert::CertificateType;
 use md5::{Digest as _, Md5};
 use rc4::{KeyInit as _, Rc4, StreamCipher as _};
-use sha1::{Digest as _, Sha1};
+use sha1::Sha1;
 use subtle::ConstantTimeEq as _;
 
 mod framing;

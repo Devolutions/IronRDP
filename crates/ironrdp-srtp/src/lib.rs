@@ -13,7 +13,7 @@ use aes::cipher::{KeyInit as _, KeyIvInit as _, StreamCipher as _};
 use aes::{Aes128, Aes256};
 use aes_gcm::aead::AeadInPlace as _;
 use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce, Tag};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, Mac as _};
 use sha1::Sha1;
 
 type Aes128Ctr = ctr::Ctr128BE<Aes128>;
@@ -399,7 +399,7 @@ impl SessionKeys {
                 auth_key,
             } => {
                 cm_keystream(cipher_key, salt, ssrc, roc, seq, &mut packet[header_len..]);
-                let mut mac = <HmacSha1 as Mac>::new_from_slice(auth_key).map_err(|_| SrtpError::Authentication)?;
+                let mut mac = new_hmac_sha1(auth_key)?;
                 mac.update(packet);
                 mac.update(&auth_roc.to_be_bytes());
                 let tag = mac.finalize().into_bytes();
@@ -434,7 +434,7 @@ impl SessionKeys {
                 salt,
                 auth_key,
             } => {
-                let mut mac = <HmacSha1 as Mac>::new_from_slice(auth_key).map_err(|_| SrtpError::Authentication)?;
+                let mut mac = new_hmac_sha1(auth_key)?;
                 mac.update(protected);
                 mac.update(&auth_roc.to_be_bytes());
                 mac.verify_truncated_left(tag).map_err(|_| SrtpError::Authentication)?;
@@ -466,7 +466,7 @@ impl SessionKeys {
                 let (high, low) = split_index(index);
                 cm_keystream(cipher_key, salt, ssrc, high, low, &mut out[SRTCP_HEADER_LEN..]);
                 out.extend_from_slice(&e_index);
-                let mut mac = <HmacSha1 as Mac>::new_from_slice(auth_key).map_err(|_| SrtpError::Authentication)?;
+                let mut mac = new_hmac_sha1(auth_key)?;
                 mac.update(&out);
                 let tag = mac.finalize().into_bytes();
                 out.extend_from_slice(&tag[..AUTH_TAG_LEN]);
@@ -495,7 +495,7 @@ impl SessionKeys {
                 auth_key,
             } => {
                 let (authenticated, tag) = packet.split_at(packet.len() - AUTH_TAG_LEN);
-                let mut mac = <HmacSha1 as Mac>::new_from_slice(auth_key).map_err(|_| SrtpError::Authentication)?;
+                let mut mac = new_hmac_sha1(auth_key)?;
                 mac.update(authenticated);
                 mac.verify_truncated_left(tag).map_err(|_| SrtpError::Authentication)?;
                 let (body, e_index) = authenticated.split_at(authenticated.len() - SRTCP_INDEX_LEN);
@@ -555,6 +555,13 @@ fn gcm_rtcp_iv(salt: &[u8; GCM_SALT_LEN], ssrc: u32, index: u32) -> [u8; GCM_SAL
         *byte ^= salt_byte;
     }
     iv
+}
+
+/// Keys the HMAC-SHA1 authentication of the AES-CM profile ([RFC 3711] section 4.2.1).
+///
+/// [RFC 3711]: https://www.rfc-editor.org/rfc/rfc3711#section-4.2.1
+fn new_hmac_sha1(auth_key: &[u8]) -> Result<HmacSha1, SrtpError> {
+    <HmacSha1 as hmac::KeyInit>::new_from_slice(auth_key).map_err(|_| SrtpError::Authentication)
 }
 
 /// Applies the AES-CM keystream of one packet ([RFC 3711] section 4.1.1).

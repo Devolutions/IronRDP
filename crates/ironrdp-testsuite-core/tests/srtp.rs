@@ -1,7 +1,7 @@
 //! Expected bytes come from the test vectors of RFC 3711, RFC 6188 and RFC 7714, and from the validation vectors of
 //! libsrtp, the reference SRTP implementation; expected behavior comes from RFC 3711, RFC 5764 and RFC 7714.
 
-use hmac::{Hmac, Mac as _};
+use hmac::{Hmac, KeyInit as _, Mac as _};
 use ironrdp_srtp::{
     DtlsSide, MAX_STREAMS, SrtcpReceiver, SrtcpSender, SrtpError, SrtpPacketCipher, SrtpProfile, SrtpReceiver,
     SrtpSender, derive_session_key,

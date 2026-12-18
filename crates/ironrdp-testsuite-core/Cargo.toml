@@ -42,7 +42,7 @@ anyhow = "1"
 async-trait = "0.1"
 expect-test.workspace = true
 hex = "0.4"
-hmac = "0.12" # an HMAC-SHA1 independent of ironrdp-srtp for the authenticated roll-over counter
+hmac = "0.13" # an HMAC-SHA1 independent of ironrdp-srtp for the authenticated roll-over counter
 secrecy = "0.10"
 sha1 = "0.11"
 ironrdp-cliprdr-format.path = "../ironrdp-cliprdr-format"
@@ -105,7 +105,7 @@ ironrdp-session = { path = "../ironrdp-session", features = ["qoi", "qoiz-zrip",
 ironrdp-cfg.path = "../ironrdp-cfg"
 ironrdp-propertyset.path = "../ironrdp-propertyset"
 ironrdp-rdpfile.path = "../ironrdp-rdpfile"
-md5 = { package = "md-5", version = "0.10" }
+md5 = { package = "md-5", version = "0.11" }
 png = "0.18"
 pretty_assertions = "1.4"
 proptest.workspace = true

@@ -4153,7 +4153,7 @@ dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
  "ctr 0.9.2",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "sha1 0.11.0",
 ]
 
@@ -4250,7 +4250,7 @@ dependencies = [
  "async-trait",
  "expect-test",
  "hex",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "ironrdp-acceptor",
  "ironrdp-ainput",
  "ironrdp-assistance",
@@ -4316,7 +4316,7 @@ dependencies = [
  "ironrdp-tokio",
  "ironrdp-usb",
  "ironrdp-w365",
- "md-5 0.10.6",
+ "md-5 0.11.0",
  "openh264",
  "paste",
  "png",
