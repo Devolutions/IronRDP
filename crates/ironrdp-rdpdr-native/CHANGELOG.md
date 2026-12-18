@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.10.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpdr-native-v0.9.1...ironrdp-rdpdr-native-v0.10.0)] - 2026-12-18
+
+### <!-- 1 -->Features
+
+- Add `WindowsPrinterDriverHandler` and `EasyPrintPrinters`, which answer Easy Print (MS-RDPEXPS) print ticket, capabilities and properties dialog requests through the local printer drivers ([#2754](https://github.com/Devolutions/IronRDP/issues/2754)) ([5505178ba6](https://github.com/Devolutions/IronRDP/commit/5505178ba62f46bd930b844191d2e4cfd70e8bbc))
+
+- Add download-only drives, where the server can only create new flat files: `new_download_sink` and `with_download_sink` on Unix, and `WindowsDownloadSinkFactory` on Windows ([#2843](https://github.com/Devolutions/IronRDP/issues/2843)) ([cbc74d3a1f](https://github.com/Devolutions/IronRDP/commit/cbc74d3a1fedef8c2497a7342d2a1b9a05df9f9b))
+
+### <!-- 4 -->Bug Fixes
+
+- [**breaking**] Volume labels and file system names are reported as UTF-16, preserving unpaired surrogates, and a label is limited to 32 characters counting a surrogate pair once ([#2834](https://github.com/Devolutions/IronRDP/issues/2834)) ([3af767d094](https://github.com/Devolutions/IronRDP/commit/3af767d094332af41c3670140c91c71045cdbe87))
+
+- The Unix backend reports the low 32 bits of the file system ID as the volume serial number, instead of the number of free blocks ([#2710](https://github.com/Devolutions/IronRDP/issues/2710)) ([5e48b08233](https://github.com/Devolutions/IronRDP/commit/5e48b082332f9e22518308afbff17d4af6a35627))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.12
+
+- [**breaking**] Update `ironrdp-svc` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-rdpdr` public dependency to 0.10
+
+- Add `ironrdp-rdpexps` as a public dependency
+
+
+
 ## [[0.9.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpdr-native-v0.9.0...ironrdp-rdpdr-native-v0.9.1)] - 2026-12-11
 
 ### <!-- 0 -->Security

@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.10.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpsnd-native-v0.9.0...ironrdp-rdpsnd-native-v0.10.0)] - 2026-12-18
+
+### <!-- 1 -->Features
+
+- Add the `endpoints` module and `NativeEndpointProvider`, which redirect several local audio devices at once over the audio endpoint channels of `ironrdp-rdpaudio`, and `select_device`, which switches the device of a running stream ([#2767](https://github.com/Devolutions/IronRDP/issues/2767)) ([0fcfde2f08](https://github.com/Devolutions/IronRDP/commit/0fcfde2f08824cee90ca02ce69128fbc2ef892fb)) ([#2773](https://github.com/Devolutions/IronRDP/issues/2773)) ([9b1f82d8ee](https://github.com/Devolutions/IronRDP/commit/9b1f82d8ee385e6919430a8104e4c0f85df631b6))
+
+- Capture opens the microphone in its own format and converts the input to the negotiated format, so a microphone with a fixed sample rate or channel layout works and a format change no longer interrupts capture ([#2763](https://github.com/Devolutions/IronRDP/issues/2763)) ([09a5068ed9](https://github.com/Devolutions/IronRDP/commit/09a5068ed9e4df0670d5751e21643ebe9cd4b42b))
+
+### <!-- 4 -->Bug Fixes
+
+- Playback goes back to the previous output when switching to another device fails, instead of retrying the unavailable output in silence ([#2772](https://github.com/Devolutions/IronRDP/issues/2772)) ([d65f03ce19](https://github.com/Devolutions/IronRDP/commit/d65f03ce19f1dd98f5ac33887dba5ef4c44388fb))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-rdpsnd` public dependency to 0.12
+
+- [**breaking**] Update `ironrdp-rdpeai` public dependency to 0.4
+
+- Add `ironrdp-rdpaudio` as a public dependency
+
+
+
 ## [[0.9.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpsnd-native-v0.8.0...ironrdp-rdpsnd-native-v0.9.0)] - 2026-12-11
 
 ### <!-- 1 -->Features

@@ -41,7 +41,7 @@ ironrdp-rdpeusb-native = { path = "../ironrdp-rdpeusb-native", version = "0.2" }
 ironrdp-rdpfile = { path = "../ironrdp-rdpfile", version = "0.1.1" }
 ironrdp-propertyset = { path = "../ironrdp-propertyset", version = "0.1" }
 ironrdp-rail = { path = "../ironrdp-rail", version = "0.4" }
-ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.9" }
+ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.10" }
 ironrdp-rpc = { path = "../ironrdp-rpc", version = "0.4" }
 ironrdp-session = { path = "../ironrdp-session", version = "0.15" }
 ironrdp-svc = { path = "../ironrdp-svc", version = "0.11" }
