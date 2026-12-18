@@ -17,6 +17,7 @@ mod pr;
 mod prelude;
 mod release;
 mod section;
+mod sorted_feature_arrays;
 mod test_inventory;
 mod wasm;
 mod web;
