@@ -10,5 +10,5 @@ This library includes:
 
 Minimum supported codec: `WAVE_FORMAT_PCM` (0x0001).
 
-[1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/2eb8be0c-4f17-418b-9911-edb8d2ffcde5
+[1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/
 [2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/3bd53020-9b64-4c9a-97fc-90a79e7e1e06

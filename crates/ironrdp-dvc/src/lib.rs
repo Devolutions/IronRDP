@@ -30,6 +30,9 @@ pub use server::*;
 
 pub mod pdu;
 
+mod svc_over_dvc;
+pub use svc_over_dvc::{SvcOverDvc, svc_messages_to_dvc};
+
 /// Represents a message that, when encoded, forms a complete PDU for a given dynamic virtual channel.
 /// This means a message that is ready to be wrapped in [`pdu::DataFirstPdu`] and [`pdu::DataPdu`] PDUs
 /// (being split into multiple of such PDUs if necessary).

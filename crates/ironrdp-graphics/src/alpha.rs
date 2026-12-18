@@ -6,6 +6,7 @@
 //!
 //! [`decode`] hands the opacity to the caller run by run instead of materializing it: a twelve-byte
 //! stream can describe billions of pixels, and the caller knows which of them actually exist.
+//! [`encode`] writes a stream, run-length encoded unless raw values are smaller.
 //!
 //! [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
 //! [2.2.4.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/4c14f2a6-a025-476f-aa33-30f1718bd015
@@ -64,6 +65,52 @@ impl AlphaRun<'_> {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// Encode opacity, one byte per pixel in row-major order, as an `ALPHACODEC_BITMAP_STREAM` for a
+/// bitmap of `alpha.len()` pixels: run-length encoded, or raw when the runs would take more bytes.
+pub fn encode(alpha: &[u8]) -> Vec<u8> {
+    let mut stream = Vec::with_capacity(HEADER_SIZE + 2);
+    stream.extend_from_slice(&ALPHA_SIGNATURE.to_le_bytes());
+    stream.extend_from_slice(&1u16.to_le_bytes());
+    let mut rest = alpha;
+    while let Some(&value) = rest.first() {
+        let len = rest.iter().take_while(|&&other| other == value).count();
+        write_segment(&mut stream, value, len);
+        rest = &rest[len..];
+        if stream.len() > HEADER_SIZE + alpha.len() {
+            break;
+        }
+    }
+    if stream.len() <= HEADER_SIZE + alpha.len() {
+        return stream;
+    }
+    let mut raw = Vec::with_capacity(HEADER_SIZE + alpha.len());
+    raw.extend_from_slice(&ALPHA_SIGNATURE.to_le_bytes());
+    raw.extend_from_slice(&0u16.to_le_bytes());
+    raw.extend_from_slice(alpha);
+    raw
+}
+
+/// Write one `CLEARCODEC_ALPHA_RLE_SEGMENT` (2.2.4.3.1), the narrowest that holds `len`.
+fn write_segment(stream: &mut Vec<u8>, value: u8, len: usize) {
+    stream.push(value);
+    if let Ok(len) = u8::try_from(len)
+        && len < 0xFF
+    {
+        stream.push(len);
+        return;
+    }
+    stream.push(0xFF);
+    if let Ok(len) = u16::try_from(len)
+        && len < 0xFFFF
+    {
+        stream.extend_from_slice(&len.to_le_bytes());
+        return;
+    }
+    stream.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    // A bitmap has at most 65535 x 65535 pixels, which fits.
+    stream.extend_from_slice(&u32::try_from(len).unwrap_or(u32::MAX).to_le_bytes());
 }
 
 /// Decode an `ALPHACODEC_BITMAP_STREAM` for a `width` x `height` bitmap.

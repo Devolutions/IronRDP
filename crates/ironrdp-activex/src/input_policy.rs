@@ -6,19 +6,21 @@
 
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use ironrdp_pdu::input::mouse_rel::{MouseRelPdu, PointerRelFlags};
+use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_ADD, VK_DELETE, VK_DOWN, VK_END, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_OEM_5, VK_PRIOR, VK_RIGHT,
-    VK_SUBTRACT, VK_UP,
+    GetFocus, VK_ADD, VK_DELETE, VK_DOWN, VK_END, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_NEXT, VK_OEM_5, VK_PRIOR,
+    VK_RIGHT, VK_RWIN, VK_SUBTRACT, VK_UP,
 };
 use windows::Win32::UI::Input::{
-    GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
-    RIDEV_CAPTUREMOUSE, RIDEV_NOLEGACY, RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
+    GetRawInputData, GetRegisteredRawInputDevices, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE,
+    RAWINPUTHEADER, RID_INPUT, RIDEV_CAPTUREMOUSE, RIDEV_NOLEGACY, RIDEV_REMOVE, RIM_TYPEMOUSE,
+    RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ClipCursor, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP,
-    RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN,
-    RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL, SetCursorPos,
-    ShowCursor, WM_SYSCHAR,
+    CallNextHookEx, ClipCursor, HHOOK, KBDLLHOOKSTRUCT, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP,
+    RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP,
+    RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP,
+    RI_MOUSE_WHEEL, SetWindowsHookExW, ShowCursor, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_SYSCHAR,
 };
 
 use super::*;
@@ -31,8 +33,8 @@ const DISPID_ON_MOUSE_INPUT_MODE_CHANGED: i32 = 26;
 /// `RNS_US_SAS_DEL_ALT_CTRL`, the only secure attention sequence the hotkey translation sends.
 pub(super) const SAS_SEQUENCE_CTRL_ALT_DEL: i32 = 0xAA03;
 
-/// mstscax clamps `SuperPanAccelerationFactor` to this value; it is also the factor's default.
 const DEFAULT_SUPER_PAN_ACCELERATION_FACTOR: u32 = 1;
+pub(super) const WM_UPDATE_INPUT_POLICY: u32 = WM_APP + 0x55;
 
 const LEFT_CONTROL: Scancode = Scancode::from_u8(false, 0x1d);
 const RIGHT_CONTROL: Scancode = Scancode::from_u8(true, 0x1d);
@@ -45,6 +47,129 @@ const SPACE: Scancode = Scancode::from_u8(false, 0x39);
 const DELETE: Scancode = Scancode::from_u8(true, 0x53);
 /// mstscax injects Print Screen as the Alt+SysRq scancode, with and without Alt.
 const SYSTEM_REQUEST: Scancode = Scancode::from_u8(false, 0x54);
+
+thread_local! {
+    static WINDOWS_KEY_HOOK: Cell<Option<(HHOOK, HWND, HMODULE)>> = const { Cell::new(None) };
+}
+
+pub(super) fn capture_windows_keys(window: HWND) -> Result<()> {
+    WINDOWS_KEY_HOOK.with(|slot| {
+        if let Some((hook, _, module)) = slot.get() {
+            slot.set(Some((hook, window, module)));
+            return Ok(());
+        }
+        let module = com::retain_module_reference()?;
+        match unsafe {
+            SetWindowsHookExW(
+                WH_KEYBOARD_LL,
+                Some(windows_key_hook),
+                Some(windows::Win32::Foundation::HINSTANCE(module.0)),
+                0,
+            )
+        } {
+            Ok(hook) => {
+                slot.set(Some((hook, window, module)));
+                Ok(())
+            }
+            Err(error) => {
+                com::release_module_reference(module);
+                Err(error)
+            }
+        }
+    })
+}
+
+pub(super) fn release_windows_key_hook(window: HWND) {
+    WINDOWS_KEY_HOOK.with(|slot| {
+        let Some((hook, target, module)) = slot.get().filter(|(_, target, _)| *target == window) else {
+            return;
+        };
+        match unsafe { UnhookWindowsHookEx(hook) } {
+            Ok(()) => {
+                slot.set(None);
+                com::release_module_reference(module);
+            }
+            Err(error) => {
+                // UNTESTED: a failed unhook keeps the hook tracked for the next focus loss or window destruction.
+                // Keep the module reference even after the final retry fails so callbacks cannot enter unloaded code.
+                // Check callback and module lifetimes before changing this failure path.
+                tracing::error!(?error, ?target, "Unable to remove the ActiveX Windows-key hook");
+            }
+        }
+    });
+}
+
+// UNTESTED: the hook acts only for its focused renderer in the foreground window, and WM_SETFOCUS, WM_KILLFOCUS and
+// WM_NCDESTROY install and remove it. Tests cannot install a system-wide low-level hook without a message pump, so
+// check focus changes, foreground switches and renderer destruction on Windows when changing this gate.
+unsafe extern "system" fn windows_key_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if 0 <= code && lparam.0 != 0 {
+        let target = WINDOWS_KEY_HOOK.with(|slot| slot.get().map(|(_, window, _)| window));
+        if let Some(window) = target
+            && unsafe { GetFocus() } == window
+            && unsafe { GetAncestor(window, GA_ROOT) } == unsafe { GetForegroundWindow() }
+            && let Some(owner) = unsafe { control_from_window(window).as_ref() }
+        {
+            let _keep_alive: IUnknown = owner.to_interface();
+            let key = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+            if forward_hooked_windows_key(owner, wparam.0 as u32, key.vkCode) {
+                return LRESULT(1);
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+fn forward_hooked_windows_key(control: &Control, message: u32, virtual_key: u32) -> bool {
+    let scancode = if virtual_key == u32::from(VK_LWIN.0) {
+        Scancode::from_u8(true, 0x5b)
+    } else if virtual_key == u32::from(VK_RWIN.0) {
+        Scancode::from_u8(true, 0x5c)
+    } else {
+        return false;
+    };
+    if control.state.get() != ConnectionState::Connected
+        || !matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP)
+    {
+        return false;
+    }
+
+    // A nested message loop can dispatch the hook while the control is already borrowed.
+    // Pass the event through rather than unwinding across the Windows callback.
+    let key_down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+    if key_down {
+        let (Ok(compatibility), Ok(settings)) = (control.compatibility.try_borrow(), control.settings.try_borrow())
+        else {
+            return false;
+        };
+        if !windows_keys_route_remotely(&compatibility, settings.fullscreen) {
+            return false;
+        }
+    }
+
+    let Ok(Some(sender)) = control.input_sender.try_borrow().map(|sender| sender.clone()) else {
+        return false;
+    };
+    let Ok(mut database) = control.input_database.try_borrow_mut() else {
+        return false;
+    };
+    let held = database.is_key_pressed(scancode);
+    if !key_down && !held {
+        // A release without a forwarded press belongs to the local system and the other hooks.
+        return false;
+    }
+
+    if key_down && held {
+        drop(database);
+        send_key_repeats(&sender, scancode, 1);
+        return true;
+    }
+
+    let events = database.apply([key_operation(message, scancode)]);
+    drop(database);
+    send_input_event(&sender, RdpInputEvent::FastPath(events));
+    true
+}
 
 /// The virtual-key codes of the `IMsRdpClientAdvancedSettings` hotkeys.
 ///
@@ -99,6 +224,11 @@ pub(super) struct InputPolicy {
     pub(super) relative_mouse_allowed: bool,
     /// `IgnoreClientSideMouseInput`.
     pub(super) ignore_client_mouse_input: bool,
+    pub(super) ignore_server_mouse_moves: bool,
+    pub(super) keyboard_hook_toggle_enabled: bool,
+    pub(super) keyboard_hook_toggle_key: u16,
+    pub(super) super_pan_enabled: bool,
+    pub(super) super_pan_acceleration_factor: u32,
 }
 
 impl Default for InputPolicy {
@@ -111,6 +241,11 @@ impl Default for InputPolicy {
             sas_transmission: true,
             relative_mouse_allowed: false,
             ignore_client_mouse_input: false,
+            ignore_server_mouse_moves: false,
+            keyboard_hook_toggle_enabled: false,
+            keyboard_hook_toggle_key: 0x20,
+            super_pan_enabled: false,
+            super_pan_acceleration_factor: DEFAULT_SUPER_PAN_ACCELERATION_FACTOR,
         }
     }
 }
@@ -212,6 +347,7 @@ impl KeyInjection {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HotkeyAction {
+    FocusConnectionBar,
     ToggleFullScreen,
     ReleaseFocus(FocusReleaseDirection),
     ToggleRelativeMouse,
@@ -220,13 +356,15 @@ pub(super) enum HotkeyAction {
 
 /// Maps a key press to the hotkey it triggers, if any.
 ///
-/// mstscax turns the Alt replacements off while its low-level keyboard hook sends the real Alt
-/// combinations to the server. IronRDP installs no such hook, so the replacements apply in every
-/// `KeyboardHookMode`.
+/// IronRDP does not intercept local Alt shortcuts, so their replacements apply in every `KeyboardHookMode`.
 pub(super) fn translate_hotkey(policy: &InputPolicy, key: HotkeyInput) -> Option<HotkeyAction> {
     let hotkeys = &policy.hotkeys;
     let virtual_key = u32::from(key.virtual_key);
     let control_alt = key.control && key.alt;
+
+    if control_alt && key.virtual_key == VK_HOME.0 {
+        return Some(HotkeyAction::FocusConnectionBar);
+    }
 
     if control_alt && !policy.full_screen_hotkey_disabled {
         // Ctrl+Break reports VK_CANCEL, but keyboards without a Break key send Pause instead.
@@ -298,6 +436,7 @@ pub(super) struct RelativeMouse {
 }
 
 struct RelativeMouseCapture {
+    raw_input: RawMouseRegistration,
     restore_position: Option<POINT>,
     /// Buttons the server saw go down through relative events and has not seen released.
     pressed: PointerRelFlags,
@@ -380,6 +519,204 @@ fn register_raw_mouse(window: HWND, flags: windows::Win32::UI::Input::RAWINPUTDE
     unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RawMouseDevice {
+    window: usize,
+    flags: windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS,
+}
+
+impl RawMouseDevice {
+    fn from_device(device: RAWINPUTDEVICE) -> Self {
+        Self {
+            window: device.hwndTarget.0 as usize,
+            flags: device.dwFlags,
+        }
+    }
+
+    fn to_device(self) -> RAWINPUTDEVICE {
+        RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x02,
+            dwFlags: self.flags,
+            hwndTarget: HWND(self.window as *mut _),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RawMouseOwner {
+    token: u64,
+    device: RawMouseDevice,
+}
+
+struct RawMouseRegistrationState {
+    next_token: u64,
+    original: Option<RawMouseDevice>,
+    owners: Vec<RawMouseOwner>,
+}
+
+static RAW_MOUSE_REGISTRATION_STATE: Mutex<RawMouseRegistrationState> = Mutex::new(RawMouseRegistrationState {
+    next_token: 1,
+    original: None,
+    owners: Vec::new(),
+});
+
+#[derive(Clone, Copy)]
+pub(super) struct RawMouseRegistration {
+    token: u64,
+}
+
+impl RawMouseRegistration {
+    fn acquire(window: HWND, flags: windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS) -> Result<Self> {
+        let mut state = RAW_MOUSE_REGISTRATION_STATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let previous = registered_raw_mouse()?.map(RawMouseDevice::from_device);
+        if state.owners.last().is_some_and(|owner| Some(owner.device) != previous) {
+            state.owners.clear();
+            state.original = previous;
+        } else if state.owners.is_empty() {
+            state.original = previous;
+        }
+        let token = state.next_token;
+        state.next_token = state
+            .next_token
+            .checked_add(1)
+            .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+        register_raw_mouse(window, flags)?;
+        state.owners.push(RawMouseOwner {
+            token,
+            device: RawMouseDevice {
+                window: window.0 as usize,
+                flags,
+            },
+        });
+        Ok(Self { token })
+    }
+
+    fn release(&self) -> Result<()> {
+        let mut state = RAW_MOUSE_REGISTRATION_STATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(index) = state.owners.iter().position(|owner| owner.token == self.token) else {
+            return Ok(());
+        };
+        let Some(current_owner) = state.owners.last().copied() else {
+            return Ok(());
+        };
+        let current = registered_raw_mouse()?.map(RawMouseDevice::from_device);
+        if current != Some(current_owner.device) {
+            state.owners.clear();
+            state.original = None;
+            return Ok(());
+        }
+        if index + 1 < state.owners.len() {
+            state.owners.remove(index);
+            return Ok(());
+        }
+        let previous = index
+            .checked_sub(1)
+            .and_then(|previous_index| state.owners.get(previous_index))
+            .map(|owner| owner.device)
+            .or(state.original);
+        if let Some(previous) = previous {
+            unsafe { RegisterRawInputDevices(&[previous.to_device()], size_of::<RAWINPUTDEVICE>() as u32) }?;
+        } else {
+            register_raw_mouse(HWND::default(), RIDEV_REMOVE)?;
+        }
+        state.owners.pop();
+        if state.owners.is_empty() {
+            state.original = None;
+        }
+        Ok(())
+    }
+}
+
+fn registered_raw_mouse() -> Result<Option<RAWINPUTDEVICE>> {
+    let mut count = 0;
+    let size = size_of::<RAWINPUTDEVICE>() as u32;
+    if unsafe { GetRegisteredRawInputDevices(None, &mut count, size) } == u32::MAX {
+        let error = Error::from_thread();
+        if error.code() != HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0) {
+            return Err(error);
+        }
+    }
+    if count == 0 {
+        return Ok(None);
+    }
+    let mut devices = vec![RAWINPUTDEVICE::default(); count as usize];
+    let written = unsafe { GetRegisteredRawInputDevices(Some(devices.as_mut_ptr()), &mut count, size) };
+    if written == u32::MAX {
+        return Err(Error::from_thread());
+    }
+    Ok(devices
+        .into_iter()
+        .take(written as usize)
+        .find(|device| device.usUsagePage == 0x01 && device.usUsage == 0x02))
+}
+
+pub(super) fn super_pan_enabled(control: &Control) -> bool {
+    let compatibility = control.compatibility.borrow();
+    compatibility.input_policy.super_pan_enabled
+        && !compatibility.smart_sizing
+        && !compatibility.use_multimon
+        && !compatibility.remote_program_mode
+        && control.settings.borrow().fullscreen
+}
+
+pub(super) fn local_input_enabled(control: &Control, window: HWND) -> bool {
+    control.compatibility.borrow().allow_background_input != 0 || !window.0.is_null() && unsafe { GetFocus() } == window
+}
+
+pub(super) fn post_input_policy_update(window: HWND) -> Result<()> {
+    invalidate_renderer(window);
+    if !window.0.is_null() {
+        unsafe { PostMessageW(Some(window), WM_UPDATE_INPUT_POLICY, WPARAM(0), LPARAM(0)) }?;
+    }
+    Ok(())
+}
+
+pub(super) fn update_super_pan(control: &Control, window: HWND) {
+    let enabled = super_pan_enabled(control);
+    if enabled {
+        control.discard_pending_display_resize(window);
+    }
+    if control.relative_mouse.borrow().capture.is_some() {
+        return;
+    }
+    if !enabled && control.super_pan_offset.replace((0, 0)) != (0, 0) {
+        invalidate_renderer(window);
+    }
+    let register = enabled
+        && control.state.get() == ConnectionState::Connected
+        && !window.0.is_null()
+        && unsafe { IsWindowEnabled(window) }.as_bool()
+        && unsafe { IsWindowVisible(window) }.as_bool()
+        && unsafe { GetFocus() } == window;
+    if control.super_pan_raw_input.get().is_some() == register {
+        return;
+    }
+    if register {
+        // UNTESTED: check focus transfers between controls and relative-mode transitions in a live host.
+        // Raw mouse registration is process-wide, so its restoration must preserve the host's input routing.
+        match RawMouseRegistration::acquire(window, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0)) {
+            Ok(registration) => control.super_pan_raw_input.set(Some(registration)),
+            Err(error) => tracing::warn!(%error, "Unable to update ActiveX SuperPan raw mouse input"),
+        }
+    } else {
+        release_super_pan(control);
+    }
+}
+
+pub(super) fn release_super_pan(control: &Control) {
+    if let Some(registration) = control.super_pan_raw_input.get() {
+        match registration.release() {
+            Ok(()) => control.super_pan_raw_input.set(None),
+            Err(error) => tracing::warn!(%error, "Unable to release ActiveX SuperPan raw mouse input"),
+        }
+    }
+}
+
 /// Runs the hotkey bound to a key press. Returns `true` when the key press was consumed.
 pub(super) fn handle_hotkey(control: &Control, window: HWND, key: HotkeyInput) -> bool {
     let policy = control.compatibility.borrow().input_policy;
@@ -388,6 +725,11 @@ pub(super) fn handle_hotkey(control: &Control, window: HWND, key: HotkeyInput) -
     };
 
     match action {
+        HotkeyAction::FocusConnectionBar => {
+            control.connection_bar_hotkey_down.set(true);
+            control.focus_connection_bar();
+            true
+        }
         HotkeyAction::ToggleFullScreen => {
             trace_host_call("IMsTscAx::FullScreenHotKey");
             control.request_fullscreen_toggle();
@@ -419,8 +761,27 @@ pub(super) fn offers_accelerator_to_container(policy: &InputPolicy, message: u32
     !(policy.accelerator_passthrough && matches!(message, WM_SYSKEYDOWN | WM_SYSKEYUP | WM_SYSCHAR))
 }
 
-/// Reads the modifier state for a `WM_KEYDOWN` or `WM_SYSKEYDOWN` and runs its hotkey.
-pub(super) fn handle_hotkey_message(control: &Control, window: HWND, wparam: WPARAM, lparam: LPARAM) -> bool {
+/// Runs a key message's hotkey, suppressing repeats of a reserved Home press.
+pub(super) fn handle_hotkey_message(
+    control: &Control,
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> bool {
+    let key_down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+    if wparam.0 == usize::from(VK_HOME.0) && control.connection_bar_hotkey_down.get() {
+        if key_down && lparam.0 as u32 & 0x4000_0000 != 0 {
+            return true;
+        }
+        // The input database discards unmatched releases but releases any previously forwarded Home.
+        // Focus may have moved to the bar before Home was released, so a fresh press ends suppression.
+        control.connection_bar_hotkey_down.set(false);
+    }
+    if !key_down {
+        return false;
+    }
+
     let key = HotkeyInput {
         virtual_key: wparam.0 as u16,
         extended: lparam.0 as u32 & 0x0100_0000 != 0,
@@ -430,10 +791,89 @@ pub(super) fn handle_hotkey_message(control: &Control, window: HWND, wparam: WPA
     handle_hotkey(control, window, key)
 }
 
+pub(super) fn handle_keyboard_hook_toggle(control: &Control, wparam: WPARAM) {
+    let mut compatibility = control.compatibility.borrow_mut();
+    let policy = &compatibility.input_policy;
+    if policy.keyboard_hook_toggle_enabled
+        && wparam.0 == usize::from(policy.keyboard_hook_toggle_key)
+        && unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0
+        && unsafe { GetKeyState(i32::from(VK_MENU.0)) } < 0
+    {
+        compatibility.keyboard_hook_mode = if compatibility.keyboard_hook_mode == 0 { 1 } else { 0 };
+    }
+}
+
+fn keyboard_hook_toggle_key(name: &str) -> Option<u16> {
+    let name = name.to_ascii_lowercase();
+    if name.len() == 1 && name.as_bytes()[0].is_ascii_alphanumeric() {
+        return Some(u16::from(name.as_bytes()[0].to_ascii_uppercase()));
+    }
+    if let Some(number) = name.strip_prefix('f').and_then(|value| value.parse::<u16>().ok())
+        && (1..=12).contains(&number)
+        && name == format!("f{number}")
+    {
+        return Some(0x70 + number - 1);
+    }
+    if let Some(number) = name.strip_prefix("numpad")
+        && number.len() == 1
+        && number.as_bytes()[0].is_ascii_digit()
+    {
+        return Some(0x60 + u16::from(number.as_bytes()[0] - b'0'));
+    }
+    Some(match name.as_str() {
+        "alt" => 0x12,
+        "backspace" => 0x08,
+        "capslock" => 0x14,
+        "ctrl" => 0x11,
+        "delete" => 0x2e,
+        "downarrow" => 0x28,
+        "end" => 0x23,
+        "enter" => 0x0d,
+        "escape" => 0x1b,
+        "home" => 0x24,
+        "insert" => 0x2d,
+        "leftarrow" => 0x25,
+        "numlock" => 0x90,
+        "numpad_add" => 0x6b,
+        "numpad_clear" => 0x0c,
+        "numpad_decimal" => 0x6e,
+        "numpad_divide" => 0x6f,
+        "numpad_separator" => 0x6c,
+        "numpad_subtract" => 0x6d,
+        "pagedown" => 0x22,
+        "pageup" => 0x21,
+        "pausebreak" => 0x13,
+        "rightarrow" => 0x27,
+        "scrolllock" => 0x91,
+        "shift" => 0x10,
+        "sleep" => 0x5f,
+        "space" => 0x20,
+        "tab" => 0x09,
+        "uparrow" => 0x26,
+        ";" => 0xba,
+        "=" => 0xbb,
+        "," => 0xbc,
+        "-" => 0xbd,
+        "." => 0xbe,
+        "/" => 0xbf,
+        "`" => 0xc0,
+        "[" => 0xdb,
+        "\\" => 0xdc,
+        "]" => 0xdd,
+        "'" => 0xde,
+        _ => return None,
+    })
+}
+
 /// Whether local mouse messages reach the session.
 pub(super) fn local_mouse_input_enabled(control: &Control) -> bool {
     let compatibility = control.compatibility.borrow();
     compatibility.enable_mouse && !compatibility.input_policy.ignore_client_mouse_input
+}
+
+pub(super) fn server_mouse_moves_enabled(control: &Control) -> bool {
+    !control.compatibility.borrow().input_policy.ignore_server_mouse_moves
+        && control.relative_mouse.borrow().capture.is_none()
 }
 
 /// Records the server's Input Capability Set flags for the current activation.
@@ -462,10 +902,14 @@ fn toggle_relative_mouse(control: &Control, window: HWND) -> bool {
 
     // The pointer's absolute position stops tracking the local cursor, so drop pressed buttons first.
     control.release_input();
-    if let Err(error) = register_raw_mouse(window, RIDEV_NOLEGACY | RIDEV_CAPTUREMOUSE) {
-        tracing::debug!(?error, "Unable to capture the mouse for relative pointer input");
-        return false;
-    }
+    let raw_input = match RawMouseRegistration::acquire(window, RIDEV_NOLEGACY | RIDEV_CAPTUREMOUSE) {
+        Ok(registration) => registration,
+        Err(error) => {
+            tracing::debug!(?error, "Unable to capture the mouse for relative pointer input");
+            update_super_pan(control, window);
+            return false;
+        }
+    };
 
     let mut restore_position = POINT::default();
     let restore_position = unsafe { GetCursorPos(&mut restore_position) }
@@ -483,6 +927,7 @@ fn toggle_relative_mouse(control: &Control, window: HWND) -> bool {
     unsafe { ShowCursor(false) };
     trace_host_call("IMsTscAx::RelativeMouseCaptured");
     control.relative_mouse.borrow_mut().capture = Some(RelativeMouseCapture {
+        raw_input,
         restore_position,
         pressed: PointerRelFlags::empty(),
     });
@@ -497,10 +942,9 @@ pub(super) fn release_relative_mouse(control: &Control) {
     };
 
     send_relative_events(control, relative_releases(capture.pressed));
-    // UNTESTED: removing the registration restores legacy mouse messages for the whole host process, and
-    // releasing the clip and restoring the position give the user their cursor back where it was. Verify
-    // manually with a server that advertises relative mouse support.
-    if let Err(error) = register_raw_mouse(HWND(ptr::null_mut()), RIDEV_REMOVE) {
+    // UNTESTED: releasing the clip and restoring the position give the user their cursor back where it was.
+    // Verify manually with a server that advertises relative mouse support.
+    if let Err(error) = capture.raw_input.release() {
         tracing::debug!(?error, "Unable to release the relative pointer capture");
     }
     unsafe {
@@ -511,6 +955,7 @@ pub(super) fn release_relative_mouse(control: &Control) {
         }
     }
     trace_host_call("IMsTscAx::RelativeMouseReleased");
+    update_super_pan(control, control.compatibility.borrow().renderer_window);
     // mstscax reports mode changes of a live session, not the teardown of one.
     if control.state.get() == ConnectionState::Connected {
         control.fire_event_values(DISPID_ON_MOUSE_INPUT_MODE_CHANGED, vec![VariantValue::Bool(false)]);
@@ -518,8 +963,11 @@ pub(super) fn release_relative_mouse(control: &Control) {
 }
 
 /// Handles `WM_INPUT` while relative pointer input is active.
-pub(super) fn handle_raw_input(control: &Control, lparam: LPARAM) {
-    if control.relative_mouse.borrow().capture.is_none() || !local_mouse_input_enabled(control) {
+pub(super) fn handle_raw_input(control: &Control, window: HWND, lparam: LPARAM) {
+    update_super_pan(control, window);
+    if (control.relative_mouse.borrow().capture.is_none() && control.super_pan_raw_input.get().is_none())
+        || !local_mouse_input_enabled(control)
+    {
         return;
     }
 
@@ -538,7 +986,56 @@ pub(super) fn handle_raw_input(control: &Control, lparam: LPARAM) {
         return;
     }
 
-    let mouse = unsafe { input.data.mouse };
+    let mut client = RECT::default();
+    let mut position = POINT::default();
+    let viewport = (unsafe { GetClientRect(window, &mut client) }.is_ok()
+        && unsafe { GetCursorPos(&mut position) }.is_ok()
+        && unsafe { ScreenToClient(window, &mut position) }.as_bool())
+    .then_some((client, position));
+    handle_raw_mouse_report(control, viewport, unsafe { input.data.mouse });
+}
+
+fn handle_raw_mouse_report(
+    control: &Control,
+    viewport: Option<(RECT, POINT)>,
+    mouse: windows::Win32::UI::Input::RAWMOUSE,
+) {
+    if control.relative_mouse.borrow().capture.is_none() {
+        if super_pan_enabled(control)
+            && mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 == 0
+            && let Some((client, position)) = viewport
+            && let Some(frame) = control.frame.borrow().as_ref()
+        {
+            let (x, y, width, height) = control.frame_viewport(&client, frame.width, frame.height);
+            let factor = i64::from(
+                control
+                    .compatibility
+                    .borrow()
+                    .input_policy
+                    .super_pan_acceleration_factor,
+            );
+            let next_x = i64::from(-x) + i64::from(mouse.lLastX) * factor;
+            let next_y = i64::from(-y) + i64::from(mouse.lLastY) * factor;
+            let pan_x = (position.x == 0 && mouse.lLastX < 0 || position.x == client.right - 1 && 0 < mouse.lLastX)
+                && 0 <= next_x
+                && next_x <= i64::from(width - client.right);
+            let pan_y = (position.y == 0 && mouse.lLastY < 0 || position.y == client.bottom - 1 && 0 < mouse.lLastY)
+                && 0 <= next_y
+                && next_y <= i64::from(height - client.bottom);
+            if pan_x || pan_y {
+                control.super_pan_offset.set((
+                    if pan_x { next_x as i32 } else { (-x).max(0) },
+                    if pan_y { next_y as i32 } else { (-y).max(0) },
+                ));
+                let window = control.compatibility.borrow().renderer_window;
+                invalidate_renderer(window);
+                if let Some(position) = control.mouse_position(window, position.x, position.y) {
+                    control.apply_input([Operation::MouseMove(position)]);
+                }
+            }
+        }
+        return;
+    }
     let (button_flags, button_data) = unsafe {
         (
             u32::from(mouse.Anonymous.Anonymous.usButtonFlags),
@@ -714,37 +1211,43 @@ pub(super) unsafe extern "system" fn advanced_get_relative_mouse_mode(_this: *mu
     write_out(value, VARIANT_FALSE.0).map_or_else(|error| error.code(), |_| S_OK)
 }
 
-pub(super) unsafe extern "system" fn advanced_put_enable_super_pan(_this: *mut c_void, value: i16) -> HRESULT {
-    // The renderer scales or centers the remote desktop and never pans it.
-    if value == VARIANT_FALSE.0 {
-        S_OK
-    } else {
-        trace_host_call("E_NOTIMPL:AdvancedSettings::EnableSuperPan");
-        E_NOTIMPL
-    }
+pub(super) unsafe extern "system" fn advanced_put_enable_super_pan(this: *mut c_void, value: i16) -> HRESULT {
+    let enabled = match normalize_variant_bool(value) {
+        Ok(value) => value == VARIANT_TRUE.0,
+        Err(error) => return error.code(),
+    };
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    let window = {
+        let mut settings = object.settings.borrow_mut();
+        if enabled && (settings.use_multimon || settings.remote_program_mode) {
+            return E_NOTIMPL;
+        }
+        settings.input_policy.super_pan_enabled = enabled;
+        settings.renderer_window
+    };
+    post_input_policy_update(window).map_or_else(|error| error.code(), |_| S_OK)
 }
 
-pub(super) unsafe extern "system" fn advanced_get_enable_super_pan(_this: *mut c_void, value: *mut i16) -> HRESULT {
-    write_out(value, VARIANT_FALSE.0).map_or_else(|error| error.code(), |_| S_OK)
+pub(super) unsafe extern "system" fn advanced_get_enable_super_pan(this: *mut c_void, value: *mut i16) -> HRESULT {
+    write_out(value, variant_bool_i16(input_policy(this).super_pan_enabled)).map_or_else(|error| error.code(), |_| S_OK)
 }
 
 pub(super) unsafe extern "system" fn advanced_put_super_pan_acceleration_factor(
-    _this: *mut c_void,
-    _value: u32,
+    this: *mut c_void,
+    value: u32,
 ) -> HRESULT {
-    trace_host_call("E_NOTIMPL:AdvancedSettings::SuperPanAccelerationFactor");
-    E_NOTIMPL
+    if value == 0 {
+        return E_INVALIDARG;
+    }
+    input_policy_mut(this, |policy| policy.super_pan_acceleration_factor = value.min(50));
+    S_OK
 }
 
 pub(super) unsafe extern "system" fn advanced_get_super_pan_acceleration_factor(
-    _this: *mut c_void,
+    this: *mut c_void,
     value: *mut u32,
 ) -> HRESULT {
-    if let Err(error) = write_out(value, DEFAULT_SUPER_PAN_ACCELERATION_FACTOR) {
-        return error.code();
-    }
-    trace_host_call("E_NOTIMPL:AdvancedSettings::SuperPanAccelerationFactor");
-    E_NOTIMPL
+    write_out(value, input_policy(this).super_pan_acceleration_factor).map_or_else(|error| error.code(), |_| S_OK)
 }
 
 /// The `IMsRdpExtendedSettings` properties that configure local input.
@@ -756,6 +1259,7 @@ enum InputExtendedProperty {
     DisableFullScreenHotkey,
     IgnoreClientSideMouseInput,
     IgnoreServerGeneratedMouseMoves,
+    KeyboardHookToggleShortcutEnabled,
 }
 
 impl InputExtendedProperty {
@@ -767,6 +1271,10 @@ impl InputExtendedProperty {
             ("DisableFullScreenHotkey", Self::DisableFullScreenHotkey),
             ("IgnoreClientSideMouseInput", Self::IgnoreClientSideMouseInput),
             ("IgnoreServerGeneratedMouseMoves", Self::IgnoreServerGeneratedMouseMoves),
+            (
+                "KeyboardHookToggleShortcutEnabled",
+                Self::KeyboardHookToggleShortcutEnabled,
+            ),
         ]
         .into_iter()
         .find_map(|(candidate, property)| name.eq_ignore_ascii_case(candidate).then_some(property))
@@ -779,37 +1287,48 @@ impl InputExtendedProperty {
             Self::AllowSasSequenceTransmission => policy.sas_transmission,
             Self::DisableFullScreenHotkey => policy.full_screen_hotkey_disabled,
             Self::IgnoreClientSideMouseInput => policy.ignore_client_mouse_input,
-            // The control never moves the local cursor for server pointer position updates.
-            Self::IgnoreServerGeneratedMouseMoves => true,
+            Self::IgnoreServerGeneratedMouseMoves => policy.ignore_server_mouse_moves,
+            Self::KeyboardHookToggleShortcutEnabled => policy.keyboard_hook_toggle_enabled,
         }
     }
 
-    fn put(self, policy: &mut InputPolicy, value: bool) -> Result<()> {
+    fn put(self, policy: &mut InputPolicy, value: bool) {
         match self {
             Self::AllowAxToContainerEvents => policy.focus_release_events = value,
             Self::AllowRelativeMouseMode => policy.relative_mouse_allowed = value,
             Self::AllowSasSequenceTransmission => policy.sas_transmission = value,
             Self::DisableFullScreenHotkey => policy.full_screen_hotkey_disabled = value,
             Self::IgnoreClientSideMouseInput => policy.ignore_client_mouse_input = value,
-            Self::IgnoreServerGeneratedMouseMoves if value => {}
-            Self::IgnoreServerGeneratedMouseMoves => return Err(Error::from_hresult(E_NOTIMPL)),
+            Self::IgnoreServerGeneratedMouseMoves => policy.ignore_server_mouse_moves = value,
+            Self::KeyboardHookToggleShortcutEnabled => policy.keyboard_hook_toggle_enabled = value,
         }
-        Ok(())
     }
 }
 
 /// Handles `IMsRdpExtendedSettings::put_Property` for the input properties; `None` for other names.
 pub(super) fn put_input_extended_property(control: &Control, name: &str, value: *mut VARIANT) -> Option<Result<()>> {
+    if name.eq_ignore_ascii_case("KeyboardHookToggleShortcutKey") {
+        return Some((|| {
+            if value.is_null() {
+                return Err(Error::from_hresult(E_POINTER));
+            }
+            let name = variant_string(unsafe { &*value }, ptr::null_mut())?;
+            let key = keyboard_hook_toggle_key(&name).ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
+            let mut compatibility = control.compatibility.borrow_mut();
+            compatibility.input_policy.keyboard_hook_toggle_key = key;
+            compatibility.keyboard_hook_toggle_key_name = name;
+            Ok(())
+        })());
+    }
     let property = InputExtendedProperty::from_name(name)?;
     if value.is_null() {
         return Some(Err(Error::from_hresult(E_POINTER)));
     }
-    let result = variant_bool(unsafe { &*value }, ptr::null_mut()).and_then(|value| {
-        property.put(&mut control.compatibility.borrow_mut().input_policy, value)?;
+    let result = variant_bool(unsafe { &*value }, ptr::null_mut()).map(|value| {
+        property.put(&mut control.compatibility.borrow_mut().input_policy, value);
         if property == InputExtendedProperty::AllowRelativeMouseMode && !value {
             release_relative_mouse(control);
         }
-        Ok(())
     });
     trace_host_call(if result.is_ok() {
         "IMsRdpExtendedSettings::put_InputPolicy"
@@ -821,6 +1340,12 @@ pub(super) fn put_input_extended_property(control: &Control, name: &str, value: 
 
 /// Handles `IMsRdpExtendedSettings::get_Property` for the input properties; `None` for other names.
 pub(super) fn get_input_extended_property(control: &Control, name: &str, value: *mut VARIANT) -> Option<Result<()>> {
+    if name.eq_ignore_ascii_case("KeyboardHookToggleShortcutKey") {
+        return Some(write_out(
+            value,
+            variant_bstr(control.compatibility.borrow().keyboard_hook_toggle_key_name.clone()),
+        ));
+    }
     let property = InputExtendedProperty::from_name(name)?;
     let current = property.get(&control.compatibility.borrow().input_policy);
     trace_host_call("IMsRdpExtendedSettings::get_InputPolicy");
@@ -829,9 +1354,35 @@ pub(super) fn get_input_extended_property(control: &Control, name: &str, value: 
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
+    use ironrdp_pdu::input::fast_path::KeyboardFlags;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, SetKeyboardState, VIRTUAL_KEY};
+    use windows::Win32::UI::WindowsAndMessaging::WM_CHAR;
 
     use super::*;
+
+    struct ThreadKeyboardState([u8; 256]);
+
+    impl ThreadKeyboardState {
+        fn new() -> Self {
+            let mut saved = [0; 256];
+            unsafe { GetKeyboardState(&mut saved) }.expect("save test thread keyboard state");
+            Self(saved)
+        }
+
+        fn modifiers(control: bool, alt: bool) {
+            let mut state = [0; 256];
+            state[usize::from(VK_CONTROL.0)] = if control { 0x80 } else { 0 };
+            state[usize::from(VK_MENU.0)] = if alt { 0x80 } else { 0 };
+            // SetKeyboardState changes only this thread's state; it injects no system input.
+            unsafe { SetKeyboardState(&state) }.expect("set test thread modifiers");
+        }
+    }
+
+    impl Drop for ThreadKeyboardState {
+        fn drop(&mut self) {
+            let _ = unsafe { SetKeyboardState(&self.0) };
+        }
+    }
 
     fn key(virtual_key: VIRTUAL_KEY, extended: bool, control: bool, alt: bool) -> HotkeyInput {
         HotkeyInput {
@@ -844,6 +1395,265 @@ mod tests {
 
     fn translate(policy: &InputPolicy, input: HotkeyInput) -> Option<HotkeyAction> {
         translate_hotkey(policy, input)
+    }
+
+    fn key_message(control: &Control, message: u32, virtual_key: VIRTUAL_KEY, key_data: u32) {
+        control.compatibility.borrow_mut().allow_background_input = 1;
+        assert!(control.handle_activex_window_message(
+            HWND::default(),
+            message,
+            WPARAM(usize::from(virtual_key.0)),
+            LPARAM(key_data as isize),
+        ));
+    }
+
+    fn windows_key_control(
+        state: ConnectionState,
+        enabled: bool,
+        mode: i32,
+        fullscreen: bool,
+    ) -> (Control, mpsc::Receiver<RdpInputEvent>) {
+        let control = Control::new();
+        control.state.set(state);
+        control.settings.borrow_mut().fullscreen = fullscreen;
+        {
+            let mut compatibility = control.compatibility.borrow_mut();
+            compatibility.enable_windows_key = enabled;
+            compatibility.keyboard_hook_mode = mode;
+        }
+        let (sender, receiver) = RdpInputSender::channel(8);
+        *control.input_sender.borrow_mut() = Some(sender);
+        (control, receiver)
+    }
+
+    #[rstest::rstest]
+    #[case::left_windowed(1, false, VK_LWIN, 0x5b, WM_KEYDOWN, WM_KEYUP)]
+    #[case::right_windowed(1, false, VK_RWIN, 0x5c, WM_KEYDOWN, WM_KEYUP)]
+    #[case::left_system_fullscreen(2, true, VK_LWIN, 0x5b, WM_SYSKEYDOWN, WM_SYSKEYUP)]
+    #[case::right_system_fullscreen(1, true, VK_RWIN, 0x5c, WM_SYSKEYDOWN, WM_SYSKEYUP)]
+    fn hooked_windows_keys_forward_extended_press_and_release(
+        #[case] mode: i32,
+        #[case] fullscreen: bool,
+        #[case] virtual_key: VIRTUAL_KEY,
+        #[case] code: u8,
+        #[case] down: u32,
+        #[case] up: u32,
+    ) {
+        // oracle: spec Microsoft Learn "Keyboard Input Overview" §scan-codes (Left GUI E05B and Right GUI E05C).
+        // oracle: spec MS-RDPBCGR §2.2.8.1.2.2.1 (fast-path extended and release flags).
+        // oracle: reference mstscax KeyboardHookMode 1 routes Windows keys remotely, and 2 does so in full screen.
+        let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, mode, fullscreen);
+
+        for (message, flags) in [
+            (down, KeyboardFlags::EXTENDED),
+            (up, KeyboardFlags::EXTENDED | KeyboardFlags::RELEASE),
+        ] {
+            assert!(forward_hooked_windows_key(&control, message, u32::from(virtual_key.0)));
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(RdpInputEvent::FastPath(events))
+                    if events.as_slice() == [FastPathInputEvent::KeyboardEvent(flags, code)]
+            ));
+        }
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn hooked_windows_key_repeat_sends_a_make_without_a_break() {
+        // oracle: regression Devolutions/IronRDP#2739 (no break between Windows-key repeats).
+        // oracle: spec MS-RDPBCGR §2.2.8.1.2.2.1 (fast-path extended and release flags).
+        let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, 1, false);
+
+        for (message, flags) in [
+            (WM_KEYDOWN, KeyboardFlags::EXTENDED),
+            (WM_KEYDOWN, KeyboardFlags::EXTENDED),
+            (WM_KEYUP, KeyboardFlags::EXTENDED | KeyboardFlags::RELEASE),
+        ] {
+            assert!(forward_hooked_windows_key(&control, message, u32::from(VK_LWIN.0)));
+            let RdpInputEvent::FastPath(events) = receiver.try_recv().expect("Windows-key input") else {
+                panic!("expected fast-path input");
+            };
+            assert_eq!(events.as_slice(), [FastPathInputEvent::KeyboardEvent(flags, 0x5b)]);
+        }
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn hooked_windows_key_passes_through_while_the_control_is_borrowed() {
+        // oracle: regression Devolutions/IronRDP#2739 (hook reentry while input state is borrowed).
+        // oracle: spec Microsoft Learn "LowLevelKeyboardProc" §returns.
+        // A callback that cannot process the event must pass it along the hook chain.
+        let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, 1, false);
+        let key = u32::from(VK_LWIN.0);
+        {
+            let _guard = control.compatibility.borrow_mut();
+            assert!(!forward_hooked_windows_key(&control, WM_KEYDOWN, key));
+        }
+        {
+            let _guard = control.settings.borrow_mut();
+            assert!(!forward_hooked_windows_key(&control, WM_KEYDOWN, key));
+        }
+        {
+            let _guard = control.input_database.borrow();
+            assert!(!forward_hooked_windows_key(&control, WM_KEYDOWN, key));
+        }
+        {
+            let _guard = control.input_sender.borrow_mut();
+            assert!(!forward_hooked_windows_key(&control, WM_KEYDOWN, key));
+        }
+        assert!(!forward_hooked_windows_key(&control, WM_KEYUP, key));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[rstest::rstest]
+    #[case::local_windowed(true, 0, false)]
+    #[case::local_fullscreen(true, 0, true)]
+    #[case::fullscreen_only_while_windowed(true, 2, false)]
+    #[case::disabled_remote_windowed(false, 1, false)]
+    #[case::disabled_remote_fullscreen(false, 1, true)]
+    #[case::disabled_fullscreen_only(false, 2, true)]
+    fn hooked_windows_keys_decline_disabled_or_local_policy(
+        #[case] enabled: bool,
+        #[case] mode: i32,
+        #[case] fullscreen: bool,
+    ) {
+        // oracle: reference mstscax EnableWindowsKey and KeyboardHookMode keep Windows keys local unless both route them remotely.
+        let (control, mut receiver) = windows_key_control(ConnectionState::Connected, enabled, mode, fullscreen);
+
+        for virtual_key in [VK_LWIN, VK_RWIN] {
+            for message in [WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP] {
+                assert!(!forward_hooked_windows_key(&control, message, u32::from(virtual_key.0)));
+            }
+        }
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[rstest::rstest]
+    #[case::control_key(WM_KEYDOWN, VK_CONTROL)]
+    #[case::alt_home(WM_SYSKEYDOWN, VK_HOME)]
+    #[case::character(WM_CHAR, VK_LWIN)]
+    #[case::system_character(WM_SYSCHAR, VK_RWIN)]
+    fn hooked_windows_keys_ignore_other_keys_and_messages(#[case] message: u32, #[case] virtual_key: VIRTUAL_KEY) {
+        // oracle: regression Devolutions/IronRDP#2739 (Windows-key-only hook scope).
+        // oracle: spec Microsoft Learn "LowLevelKeyboardProc" §wparam-in (key-down and key-up messages only).
+        let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, 1, false);
+
+        assert!(!forward_hooked_windows_key(&control, message, u32::from(virtual_key.0)));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[rstest::rstest]
+    #[case::disconnected(ConnectionState::Disconnected)]
+    #[case::connecting(ConnectionState::Connecting)]
+    #[case::stopping(ConnectionState::Stopping)]
+    fn hooked_windows_keys_require_connected_session(#[case] state: ConnectionState) {
+        // oracle: regression Devolutions/IronRDP#2739 (hook input only while the ActiveX session is connected).
+        let (control, mut receiver) = windows_key_control(state, true, 1, false);
+
+        for virtual_key in [VK_LWIN, VK_RWIN] {
+            for message in [WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP] {
+                assert!(!forward_hooked_windows_key(&control, message, u32::from(virtual_key.0)));
+            }
+        }
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[rstest::rstest]
+    #[case::left(VK_LWIN, WM_KEYUP)]
+    #[case::right(VK_RWIN, WM_SYSKEYUP)]
+    fn hooked_windows_keys_pass_through_releases_without_a_forwarded_press(
+        #[case] virtual_key: VIRTUAL_KEY,
+        #[case] up: u32,
+    ) {
+        // oracle: spec Microsoft Learn "LowLevelKeyboardProc" §returns.
+        // A nonzero return would withhold the release from the system and the rest of the hook chain.
+        let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, 1, false);
+
+        assert!(!forward_hooked_windows_key(&control, up, u32::from(virtual_key.0)));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[rstest::rstest]
+    #[case::disable_left(VK_LWIN, 0x5b, false, 2, true, WM_KEYUP)]
+    #[case::disable_right(VK_RWIN, 0x5c, false, 2, true, WM_SYSKEYUP)]
+    #[case::local_mode_left(VK_LWIN, 0x5b, true, 0, true, WM_SYSKEYUP)]
+    #[case::local_mode_right(VK_RWIN, 0x5c, true, 0, true, WM_KEYUP)]
+    #[case::leave_fullscreen_left(VK_LWIN, 0x5b, true, 2, false, WM_KEYUP)]
+    #[case::leave_fullscreen_right(VK_RWIN, 0x5c, true, 2, false, WM_SYSKEYUP)]
+    fn hooked_windows_keys_release_after_policy_changes(
+        #[case] virtual_key: VIRTUAL_KEY,
+        #[case] code: u8,
+        #[case] enabled: bool,
+        #[case] mode: i32,
+        #[case] fullscreen: bool,
+        #[case] up: u32,
+    ) {
+        // oracle: regression Devolutions/IronRDP#2739 (preserve the release of a key held across a policy change).
+        // oracle: spec MS-RDPBCGR §2.2.8.1.2.2.1 (fast-path extended and release flags).
+        let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, 2, true);
+
+        assert!(forward_hooked_windows_key(
+            &control,
+            WM_KEYDOWN,
+            u32::from(virtual_key.0)
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(RdpInputEvent::FastPath(events))
+                if events.as_slice() == [FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED, code)]
+        ));
+        control.settings.borrow_mut().fullscreen = fullscreen;
+        {
+            let mut compatibility = control.compatibility.borrow_mut();
+            compatibility.enable_windows_key = enabled;
+            compatibility.keyboard_hook_mode = mode;
+        }
+
+        assert!(forward_hooked_windows_key(&control, up, u32::from(virtual_key.0)));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(RdpInputEvent::FastPath(events))
+                if events.as_slice() == [
+                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED | KeyboardFlags::RELEASE, code),
+                ]
+        ));
+        assert!(!forward_hooked_windows_key(&control, up, u32::from(virtual_key.0)));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn hooked_windows_keys_release_on_focus_loss_without_a_hook() {
+        // oracle: mutant omit the held Windows-key releases when the renderer loses keyboard focus.
+        // oracle: spec Microsoft Learn "Keyboard Input Overview" §keyboard-focus-and-activation (WM_KILLFOCUS).
+        // oracle: spec MS-RDPBCGR §2.2.8.1.2.2.1 (fast-path extended and release flags).
+        assert!(WINDOWS_KEY_HOOK.with(|slot| slot.get().is_none()));
+        let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, 1, false);
+
+        for (virtual_key, code) in [(VK_LWIN, 0x5b), (VK_RWIN, 0x5c)] {
+            assert!(forward_hooked_windows_key(
+                &control,
+                WM_KEYDOWN,
+                u32::from(virtual_key.0)
+            ));
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(RdpInputEvent::FastPath(events))
+                    if events.as_slice() == [FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED, code)]
+            ));
+        }
+        assert!(control.handle_activex_window_message(HWND::default(), WM_KILLFOCUS, WPARAM(0), LPARAM(0)));
+        let Ok(RdpInputEvent::FastPath(events)) = receiver.try_recv() else {
+            panic!("focus loss did not release the held Windows keys");
+        };
+        assert_eq!(events.len(), 2);
+        for code in [0x5b, 0x5c] {
+            assert!(events.contains(&FastPathInputEvent::KeyboardEvent(
+                KeyboardFlags::EXTENDED | KeyboardFlags::RELEASE,
+                code,
+            )));
+        }
+        assert!(control.handle_activex_window_message(HWND::default(), WM_KILLFOCUS, WPARAM(0), LPARAM(0)));
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]
@@ -1102,6 +1912,30 @@ mod tests {
     }
 
     #[test]
+    fn server_mouse_moves_obey_the_extended_property_and_relative_capture() {
+        // oracle: user requirement to preserve server pointer positioning; MS-RDPBCGR relative pointer input.
+        let control = Control::new();
+        assert!(server_mouse_moves_enabled(&control));
+        let mut value = variant_bool_value(true);
+        put_input_extended_property(&control, "IgnoreServerGeneratedMouseMoves", &mut value)
+            .unwrap()
+            .unwrap();
+        assert!(!server_mouse_moves_enabled(&control));
+        let mut value = variant_bool_value(false);
+        put_input_extended_property(&control, "IgnoreServerGeneratedMouseMoves", &mut value)
+            .unwrap()
+            .unwrap();
+        assert!(server_mouse_moves_enabled(&control));
+        control.relative_mouse.borrow_mut().capture = Some(RelativeMouseCapture {
+            raw_input: RawMouseRegistration { token: 0 },
+            restore_position: None,
+            pressed: PointerRelFlags::empty(),
+        });
+        assert!(!server_mouse_moves_enabled(&control));
+        control.relative_mouse.borrow_mut().capture.take();
+    }
+
+    #[test]
     fn extended_input_properties_round_trip() {
         let control = Control::new();
         for name in [
@@ -1110,6 +1944,7 @@ mod tests {
             "AllowSasSequenceTransmission",
             "DisableFullScreenHotkey",
             "IgnoreClientSideMouseInput",
+            "IgnoreServerGeneratedMouseMoves",
         ] {
             for expected in [true, false] {
                 let mut value = variant_bool_value(expected);
@@ -1128,11 +1963,6 @@ mod tests {
             }
         }
 
-        let mut value = variant_bool_value(false);
-        let error = put_input_extended_property(&control, "IgnoreServerGeneratedMouseMoves", &mut value)
-            .expect("input property")
-            .expect_err("server pointer moves are never applied");
-        assert_eq!(error.code(), E_NOTIMPL);
         let mut value = variant_i32(1);
         let error = put_input_extended_property(&control, "allowrelativemousemode", &mut value)
             .expect("names are case-insensitive")
@@ -1250,6 +2080,739 @@ mod tests {
     }
 
     #[test]
+    fn extended_keyboard_toggle_matches_msrdpex_and_forwards_the_shortcut() {
+        // oracle: reference Devolutions/MsRdpEx@5b601f2f6d75:dll/ApiHooks.cpp and dll/RdpSettings.cpp.
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, SetKeyboardState};
+
+        struct KeyboardState([u8; 256]);
+        impl Drop for KeyboardState {
+            fn drop(&mut self) {
+                unsafe { SetKeyboardState(&self.0) }.expect("restore keyboard state");
+            }
+        }
+
+        let control: IMsRdpClient10 = Control::new().into();
+        let extended = control.cast::<IMsRdpExtendedSettings>().expect("extended settings");
+        let enabled = BSTR::from("KeyboardHookToggleShortcutEnabled");
+        let shortcut = BSTR::from("KeyboardHookToggleShortcutKey");
+        let mut value = VARIANT::default();
+        unsafe { extended.get_Property(enabled.as_ptr(), &mut value) }.expect("read toggle default");
+        assert!(!variant_bool(&value, ptr::null_mut()).expect("boolean default"));
+        value = VARIANT::default();
+        unsafe { extended.get_Property(shortcut.as_ptr(), &mut value) }.expect("read default shortcut");
+        assert_eq!(variant_string(&value, ptr::null_mut()).expect("key name"), "Space");
+
+        let control = unsafe { AsImpl::<Control>::as_impl(&control) };
+        control.compatibility.borrow_mut().allow_background_input = 1;
+        let mut original = KeyboardState([0; 256]);
+        unsafe { GetKeyboardState(&mut original.0) }.expect("save keyboard state");
+        let mut keys = [0; 256];
+        keys[usize::from(VK_CONTROL.0)] = 0x80;
+        keys[usize::from(VK_MENU.0)] = 0x80;
+        unsafe { SetKeyboardState(&keys) }.expect("hold Ctrl+Alt");
+        let window = HWND::default();
+        let press = |key| control.handle_activex_window_message(window, WM_KEYDOWN, WPARAM(key), LPARAM(0x0039_0001));
+
+        press(0x20);
+        assert_eq!(
+            control.compatibility.borrow().keyboard_hook_mode,
+            2,
+            "disabled by default"
+        );
+        let mut value = variant_bool_value(true);
+        unsafe { extended.put_Property(enabled.as_ptr(), &mut value) }.expect("enable toggle");
+        press(0x20);
+        assert_eq!(
+            control.compatibility.borrow().keyboard_hook_mode,
+            0,
+            "fullscreen-only mode becomes local"
+        );
+        assert!(
+            control.input_database.borrow().is_key_pressed(SPACE),
+            "the shortcut still reaches the session"
+        );
+        press(0x20);
+        assert_eq!(
+            control.compatibility.borrow().keyboard_hook_mode,
+            1,
+            "local mode becomes remote"
+        );
+        press(0x20);
+        assert_eq!(
+            control.compatibility.borrow().keyboard_hook_mode,
+            0,
+            "remote mode becomes local"
+        );
+
+        let mut value = variant_bstr("f12".to_owned());
+        unsafe { extended.put_Property(shortcut.as_ptr(), &mut value) }.expect("set case-insensitive key name");
+        press(0x20);
+        assert_eq!(
+            control.compatibility.borrow().keyboard_hook_mode,
+            0,
+            "old key no longer toggles"
+        );
+        keys[usize::from(VK_CONTROL.0)] = 0;
+        unsafe { SetKeyboardState(&keys) }.expect("release Ctrl");
+        press(0x7b);
+        assert_eq!(
+            control.compatibility.borrow().keyboard_hook_mode,
+            0,
+            "both modifiers are required"
+        );
+        keys[usize::from(VK_CONTROL.0)] = 0x80;
+        unsafe { SetKeyboardState(&keys) }.expect("hold Ctrl again");
+        press(0x7b);
+        assert_eq!(control.compatibility.borrow().keyboard_hook_mode, 1);
+    }
+
+    #[test]
+    fn background_input_controls_host_delivered_keys_without_focus() {
+        // oracle: spec Microsoft IMsTscAdvancedSettings::allowBackgroundInput, Property value.
+        let control = Control::new();
+        let mut object = advanced_settings_object(&control.compatibility);
+        let this = (&mut object as *mut AdvancedSettingsObject).cast::<c_void>();
+        let (sender, mut receiver) = RdpInputSender::channel(8);
+        *control.input_sender.borrow_mut() = Some(sender);
+        control.state.set(ConnectionState::Connected);
+        let key = Scancode::from_u8(false, 0x1e);
+        let window = HWND::default();
+        let key_data = LPARAM(0x001e_0001);
+
+        control.handle_activex_window_message(window, WM_KEYDOWN, WPARAM(0x41), key_data);
+        assert!(receiver.try_recv().is_err(), "unfocused input is disabled by default");
+        assert!(!control.input_database.borrow().is_key_pressed(key));
+
+        assert_eq!(unsafe { advanced_put_allow_background_input(this, 1) }, S_OK);
+        control.handle_activex_window_message(window, WM_KEYDOWN, WPARAM(0x41), key_data);
+        assert!(matches!(receiver.try_recv(), Ok(RdpInputEvent::FastPath(_))));
+        assert!(control.input_database.borrow().is_key_pressed(key));
+
+        control.handle_activex_window_message(window, WM_KILLFOCUS, WPARAM(0), LPARAM(0));
+        assert!(matches!(receiver.try_recv(), Ok(RdpInputEvent::FastPath(_))));
+        assert!(!control.input_database.borrow().is_key_pressed(key));
+
+        assert_eq!(unsafe { advanced_put_allow_background_input(this, 0) }, S_OK);
+        control.handle_activex_window_message(window, WM_KEYDOWN, WPARAM(0x41), key_data);
+        assert!(
+            receiver.try_recv().is_err(),
+            "disabling the property takes effect immediately"
+        );
+
+        assert_eq!(unsafe { advanced_put_allow_background_input(this, -1) }, S_OK);
+        control.handle_activex_window_message(window, WM_KEYDOWN, WPARAM(0x41), key_data);
+        assert!(matches!(receiver.try_recv(), Ok(RdpInputEvent::FastPath(_))));
+        assert_eq!(unsafe { advanced_put_allow_background_input(this, 0) }, S_OK);
+        control.handle_activex_window_message(window, WM_UPDATE_INPUT_POLICY, WPARAM(0), LPARAM(0));
+        assert!(
+            !control.input_database.borrow().is_key_pressed(key),
+            "disabling background input releases held keys"
+        );
+        assert!(matches!(receiver.try_recv(), Ok(RdpInputEvent::FastPath(_))));
+    }
+
+    #[test]
+    fn unfocused_top_edge_hover_reveals_the_connection_bar_without_forwarding_the_mouse() {
+        // oracle: spec Microsoft IMsTscAdvancedSettings::allowBackgroundInput governs remote input, not local connection bar UI.
+        let control = Control::new();
+        let (sender, mut receiver) = RdpInputSender::channel(8);
+        *control.input_sender.borrow_mut() = Some(sender);
+        control.state.set(ConnectionState::Connected);
+        let bar = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create hidden connection bar");
+        control.connection_bar.set(bar);
+
+        control.handle_activex_window_message(HWND::default(), WM_MOUSEMOVE, WPARAM(0), LPARAM(0x0000_0010));
+        let revealed = control.connection_bar_visible.get();
+        control.connection_bar.set(HWND::default());
+        unsafe { DestroyWindow(bar) }.expect("destroy hidden connection bar");
+
+        assert!(revealed, "top-edge hover must reveal the auto-hidden connection bar");
+        assert!(receiver.try_recv().is_err(), "unfocused mouse input stays local");
+    }
+
+    #[test]
+    fn super_pan_com_setting_exposes_the_oversized_fullscreen_desktop() {
+        // oracle: spec Microsoft IMsRdpClientAdvancedSettings7::EnableSuperPan, oversized fullscreen desktop navigation.
+        let control = Control::new();
+        let mut object = advanced_settings_object(&control.compatibility);
+        let this = (&mut object as *mut AdvancedSettingsObject).cast::<c_void>();
+        let client = RECT {
+            left: 0,
+            top: 0,
+            right: 200,
+            bottom: 100,
+        };
+        assert_eq!(unsafe { advanced_put_enable_super_pan(this, VARIANT_TRUE.0) }, S_OK);
+        let mut enabled = VARIANT_FALSE.0;
+        assert_eq!(unsafe { advanced_get_enable_super_pan(this, &mut enabled) }, S_OK);
+        assert_eq!(enabled, VARIANT_TRUE.0);
+        assert_eq!(control.frame_viewport(&client, 400, 200), (-100, -50, 400, 200));
+        control.settings.borrow_mut().fullscreen = true;
+        assert_eq!(control.frame_viewport(&client, 400, 200), (0, 0, 400, 200));
+        assert_eq!(unsafe { advanced_put_enable_super_pan(this, VARIANT_FALSE.0) }, S_OK);
+        assert_eq!(control.frame_viewport(&client, 400, 200), (-100, -50, 400, 200));
+    }
+
+    #[test]
+    fn super_pan_scrolls_at_edges_without_reaching_past_the_desktop() {
+        // oracle: reference mstscax.dll 10.0.26100.8875 CUI::UISuperPan applies outward raw deltas times the factor.
+        let control = Control::new();
+        let mut object = advanced_settings_object(&control.compatibility);
+        let this = (&mut object as *mut AdvancedSettingsObject).cast::<c_void>();
+        assert_eq!(unsafe { advanced_put_enable_super_pan(this, VARIANT_TRUE.0) }, S_OK);
+        assert_eq!(unsafe { advanced_put_super_pan_acceleration_factor(this, 2) }, S_OK);
+        control.settings.borrow_mut().fullscreen = true;
+        *control.frame.borrow_mut() = Frame::new(400, 200, 1);
+        let client = RECT {
+            left: 0,
+            top: 0,
+            right: 200,
+            bottom: 100,
+        };
+        let report = |point, dx, dy| {
+            handle_raw_mouse_report(
+                &control,
+                Some((client, point)),
+                windows::Win32::UI::Input::RAWMOUSE {
+                    lLastX: dx,
+                    lLastY: dy,
+                    ..Default::default()
+                },
+            );
+        };
+        report(POINT { x: 199, y: 99 }, 10, 5);
+        assert_eq!(control.frame_viewport(&client, 400, 200), (-20, -10, 400, 200));
+        report(POINT { x: 100, y: 50 }, 10, 5);
+        assert_eq!(
+            control.frame_viewport(&client, 400, 200),
+            (-20, -10, 400, 200),
+            "interior motion does not pan"
+        );
+        report(POINT { x: 199, y: 99 }, -5, -5);
+        assert_eq!(
+            control.frame_viewport(&client, 400, 200),
+            (-20, -10, 400, 200),
+            "inward motion does not pan"
+        );
+        report(POINT { x: 199, y: 99 }, 10_000, 10_000);
+        let (_, _, width, height) = control.frame_viewport(&client, 400, 200);
+        let (x, y, _, _) = control.frame_viewport(&client, 400, 200);
+        assert!(0 <= x + width - client.right && 0 <= y + height - client.bottom);
+        report(POINT { x: 0, y: 0 }, -10, -5);
+        assert_eq!(control.frame_viewport(&client, 400, 200), (0, 0, 400, 200));
+    }
+
+    #[test]
+    fn super_pan_keeps_remote_pointer_coordinates_in_the_visible_viewport() {
+        // oracle: spec Microsoft IMsRdpClientAdvancedSettings7::EnableSuperPan; pixel coordinates are hand-derived.
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                unsafe { DestroyWindow(self.0) }.expect("destroy test renderer");
+            }
+        }
+        let window = TestWindow(
+            unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    200,
+                    100,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("create hidden renderer"),
+        );
+        let control = Control::new();
+        let (sender, mut receiver) = RdpInputSender::channel(4);
+        *control.input_sender.borrow_mut() = Some(sender);
+        *control.frame.borrow_mut() = Frame::new(400, 200, 1);
+        control.compatibility.borrow_mut().renderer_window = window.0;
+        control.compatibility.borrow_mut().input_policy.super_pan_enabled = true;
+        control.settings.borrow_mut().fullscreen = true;
+        let client = RECT {
+            left: 0,
+            top: 0,
+            right: 200,
+            bottom: 100,
+        };
+        handle_raw_mouse_report(
+            &control,
+            Some((client, POINT { x: 199, y: 99 })),
+            windows::Win32::UI::Input::RAWMOUSE {
+                lLastX: 10,
+                lLastY: 5,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            control.mouse_position(window.0, 199, 99),
+            Some(MousePosition { x: 209, y: 104 })
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(RdpInputEvent::FastPath(events))
+                if matches!(events.as_slice(), [FastPathInputEvent::MouseEvent(event)] if event.x_position == 209 && event.y_position == 104)
+        ));
+    }
+
+    #[test]
+    fn relative_capture_keeps_the_panned_viewport() {
+        let control = Control::new();
+        control.compatibility.borrow_mut().input_policy.super_pan_enabled = true;
+        control.settings.borrow_mut().fullscreen = true;
+        control.super_pan_offset.set((25, 10));
+        let client = RECT {
+            right: 200,
+            bottom: 100,
+            ..Default::default()
+        };
+        control.relative_mouse.borrow_mut().capture = Some(RelativeMouseCapture {
+            raw_input: RawMouseRegistration { token: 0 },
+            restore_position: None,
+            pressed: PointerRelFlags::empty(),
+        });
+        let viewport = control.frame_viewport(&client, 400, 200);
+        control.relative_mouse.borrow_mut().capture = None;
+        assert_eq!(viewport, (-25, -10, 400, 200));
+    }
+
+    #[test]
+    fn raw_mouse_registration_restores_live_owner_after_cross_thread_release() {
+        // oracle: RegisterRawInputDevices assigns one process-wide target for each raw input device.
+        use std::sync::mpsc;
+        use windows::Win32::UI::Input::{GetRegisteredRawInputDevices, RIDEV_INPUTSINK};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        if std::env::var_os("IRONRDP_TEST_RAW_MOUSE_REGISTRATION_HANDOFF").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "control::input_policy::tests::raw_mouse_registration_restores_live_owner_after_cross_thread_release",
+                ])
+                .env("IRONRDP_TEST_RAW_MOUSE_REGISTRATION_HANDOFF", "1")
+                .status()
+                .expect("run process-wide registration handoff test in isolation");
+            assert!(status.success());
+            return;
+        }
+
+        let host = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                -30_000,
+                -30_000,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create host target");
+        register_raw_mouse(host, RIDEV_INPUTSINK).expect("register host input");
+
+        let (a_ready_sender, a_ready_receiver) = mpsc::channel();
+        let (a_release_command, a_release_receiver) = mpsc::channel();
+        let (a_release_acknowledged, a_acknowledged_receiver) = mpsc::channel();
+        let a = std::thread::spawn(move || {
+            let window = create_raw_input_test_window();
+            let registration =
+                RawMouseRegistration::acquire(window, Default::default()).expect("register first renderer");
+            a_ready_sender.send(window.0 as usize).expect("report first renderer");
+            a_release_receiver.recv().expect("wait for release");
+            registration.release().expect("release first renderer");
+            a_release_acknowledged.send(()).expect("report first release");
+            unsafe { DestroyWindow(window) }.expect("destroy first renderer");
+        });
+        let a_window = a_ready_receiver.recv().expect("first renderer is ready");
+
+        let (b_ready_sender, b_ready_receiver) = mpsc::channel();
+        let (b_release_command, b_release_receiver) = mpsc::channel();
+        let (b_release_acknowledged, b_acknowledged_receiver) = mpsc::channel();
+        let b = std::thread::spawn(move || {
+            let window = create_raw_input_test_window();
+            let registration =
+                RawMouseRegistration::acquire(window, Default::default()).expect("register second renderer");
+            b_ready_sender.send(window.0 as usize).expect("report second renderer");
+            b_release_receiver.recv().expect("wait for release");
+            registration.release().expect("release second renderer");
+            b_release_acknowledged.send(()).expect("report second release");
+            unsafe { DestroyWindow(window) }.expect("destroy second renderer");
+        });
+        let b_window = b_ready_receiver.recv().expect("second renderer is ready");
+        assert_ne!(a_window, b_window);
+        assert_raw_mouse_registration(HWND(b_window as *mut _), Default::default());
+
+        a_release_command.send(()).expect("release first renderer");
+        a_acknowledged_receiver.recv().expect("first renderer released");
+        assert_raw_mouse_registration(HWND(b_window as *mut _), Default::default());
+
+        b_release_command.send(()).expect("release second renderer");
+        b_acknowledged_receiver.recv().expect("second renderer released");
+        assert_raw_mouse_registration(host, RIDEV_INPUTSINK);
+
+        a.join().expect("first renderer thread");
+        b.join().expect("second renderer thread");
+        register_raw_mouse(HWND::default(), RIDEV_REMOVE).expect("remove isolated registration");
+        unsafe { DestroyWindow(host) }.expect("destroy host target");
+
+        fn create_raw_input_test_window() -> HWND {
+            unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    -30_000,
+                    -30_000,
+                    1,
+                    1,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("create renderer target")
+        }
+
+        fn assert_raw_mouse_registration(target: HWND, flags: windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS) {
+            let mut device = RAWINPUTDEVICE::default();
+            let mut count = 1;
+            assert_eq!(
+                unsafe {
+                    GetRegisteredRawInputDevices(Some(&mut device), &mut count, size_of::<RAWINPUTDEVICE>() as u32)
+                },
+                1,
+            );
+            assert_eq!(device.hwndTarget, target);
+            assert_eq!(device.dwFlags, flags);
+        }
+    }
+
+    #[test]
+    fn super_pan_registration_survives_input_cancel_and_resumes_after_reenable() {
+        // oracle: Microsoft EnableSuperPan documents edge panning; RegisterRawInputDevices documents process-wide registration ownership.
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+        use windows::Win32::UI::Input::{GetRegisteredRawInputDevices, RIDEV_INPUTSINK};
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};
+
+        if std::env::var_os("IRONRDP_TEST_SUPER_PAN_REGISTRATION").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "control::input_policy::tests::super_pan_registration_survives_input_cancel_and_resumes_after_reenable",
+                ])
+                .env("IRONRDP_TEST_SUPER_PAN_REGISTRATION", "1")
+                .status()
+                .expect("run process-wide registration test in isolation");
+            assert!(status.success());
+            return;
+        }
+        let host = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                -30_000,
+                -30_000,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create host target");
+        let renderer = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                -30_000,
+                -30_000,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create renderer target");
+        unsafe { SetFocus(Some(renderer)) }.expect("focus isolated renderer");
+        register_raw_mouse(host, RIDEV_INPUTSINK).expect("register host input");
+        let control = Control::new();
+        control.compatibility.borrow_mut().renderer_window = renderer;
+        control.compatibility.borrow_mut().input_policy.super_pan_enabled = true;
+        control.settings.borrow_mut().fullscreen = true;
+        control.state.set(ConnectionState::Connected);
+
+        update_super_pan(&control, renderer);
+        assert_registration(renderer, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0));
+        control.handle_activex_window_message(renderer, WM_CANCELMODE, WPARAM(0), LPARAM(0));
+        assert_registration(renderer, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0));
+        control.handle_activex_window_message(renderer, WM_ENABLE, WPARAM(0), LPARAM(0));
+        assert_registration(host, RIDEV_INPUTSINK);
+        control.handle_activex_window_message(renderer, WM_ENABLE, WPARAM(1), LPARAM(0));
+        assert_registration(renderer, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0));
+        // WM_SHOWWINDOW announces the hide before the visible style changes.
+        control.handle_activex_window_message(renderer, WM_SHOWWINDOW, WPARAM(0), LPARAM(0));
+        assert_registration(host, RIDEV_INPUTSINK);
+        control.handle_activex_window_message(renderer, WM_SHOWWINDOW, WPARAM(1), LPARAM(0));
+        assert_registration(host, RIDEV_INPUTSINK);
+        let mut refresh = MSG::default();
+        assert!(
+            unsafe {
+                PeekMessageW(
+                    &mut refresh,
+                    Some(renderer),
+                    WM_UPDATE_INPUT_POLICY,
+                    WM_UPDATE_INPUT_POLICY,
+                    PM_REMOVE,
+                )
+            }
+            .as_bool()
+        );
+        control.handle_activex_window_message(renderer, refresh.message, refresh.wParam, refresh.lParam);
+        assert_registration(renderer, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0));
+
+        unsafe {
+            SetCapture(renderer);
+            SetFocus(None).expect("move focus away from the renderer");
+        }
+        control.handle_activex_window_message(renderer, WM_KILLFOCUS, WPARAM(0), LPARAM(0));
+        assert_ne!(unsafe { GetCapture() }, renderer);
+        assert_registration(host, RIDEV_INPUTSINK);
+        let _ = unsafe { SetFocus(Some(renderer)) };
+        assert_eq!(unsafe { GetFocus() }, renderer);
+        update_super_pan(&control, renderer);
+
+        release_super_pan(&control);
+        assert_registration(host, RIDEV_INPUTSINK);
+
+        update_super_pan(&control, renderer);
+        register_raw_mouse(host, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0))
+            .expect("host takes registration back");
+        release_super_pan(&control);
+        assert_registration(host, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0));
+        register_raw_mouse(HWND::default(), RIDEV_REMOVE).expect("remove isolated registration");
+        unsafe { DestroyWindow(renderer) }.expect("destroy renderer");
+        unsafe { DestroyWindow(host) }.expect("destroy host");
+        return;
+
+        fn assert_registration(target: HWND, flags: windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS) {
+            let mut device = RAWINPUTDEVICE::default();
+            let mut count = 1;
+            assert_eq!(
+                unsafe {
+                    GetRegisteredRawInputDevices(Some(&mut device), &mut count, size_of::<RAWINPUTDEVICE>() as u32)
+                },
+                1,
+            );
+            assert_eq!(device.hwndTarget, target);
+            assert_eq!(device.dwFlags, flags);
+        }
+    }
+
+    #[test]
+    fn changing_smart_sizing_posts_a_super_pan_policy_update() {
+        // oracle: spec Microsoft IMsRdpClientAdvancedSettings7::EnableSuperPan, oversized fullscreen navigation.
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};
+
+        let window = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create hidden renderer");
+        let settings = Rc::new(RefCell::new(CompatibilitySettings::default()));
+        settings.borrow_mut().renderer_window = window;
+        settings.borrow_mut().smart_sizing = true;
+        settings.borrow_mut().input_policy.super_pan_enabled = true;
+        let mut object = advanced_settings_object(&settings);
+        let this = (&mut object as *mut AdvancedSettingsObject).cast::<c_void>();
+        assert_eq!(unsafe { advanced_put_smart_sizing(this, VARIANT_FALSE.0) }, S_OK);
+        let mut message = MSG::default();
+        assert!(
+            unsafe {
+                PeekMessageW(
+                    &mut message,
+                    Some(window),
+                    WM_UPDATE_INPUT_POLICY,
+                    WM_UPDATE_INPUT_POLICY,
+                    PM_REMOVE,
+                )
+            }
+            .as_bool(),
+            "input registration must update without another focus or geometry event"
+        );
+        unsafe { DestroyWindow(window) }.expect("destroy hidden renderer");
+    }
+
+    #[test]
+    fn super_pan_acceleration_factor_round_trips_and_caps_at_fifty() {
+        // oracle: reference mstscax.dll 10.0.26100.8875 rejects zero through COM and caps values above 50.
+        let settings = Rc::new(RefCell::new(CompatibilitySettings::default()));
+        let mut object = advanced_settings_object(&settings);
+        let this = (&mut object as *mut AdvancedSettingsObject).cast::<c_void>();
+        let mut factor = 0;
+        assert_eq!(
+            unsafe { advanced_get_super_pan_acceleration_factor(this, &mut factor) },
+            S_OK
+        );
+        assert_eq!(factor, 1);
+        assert_eq!(
+            unsafe { advanced_put_super_pan_acceleration_factor(this, 0) },
+            E_INVALIDARG
+        );
+        assert_eq!(
+            unsafe { advanced_get_super_pan_acceleration_factor(this, &mut factor) },
+            S_OK
+        );
+        assert_eq!(factor, 1);
+        for value in [1, 2, 50, 51, u32::MAX] {
+            assert_eq!(unsafe { advanced_put_super_pan_acceleration_factor(this, value) }, S_OK);
+            assert_eq!(
+                unsafe { advanced_get_super_pan_acceleration_factor(this, &mut factor) },
+                S_OK
+            );
+            assert_eq!(factor, value.min(50));
+        }
+        assert_eq!(
+            unsafe { advanced_get_super_pan_acceleration_factor(this, ptr::null_mut()) },
+            E_POINTER
+        );
+    }
+
+    #[test]
+    fn keyboard_toggle_rejects_unmapped_names_and_wrong_variant_types() {
+        // oracle: reference Devolutions/MsRdpEx@5b601f2f6d75:dll/KeyMaps.cpp defines the mapped key names.
+        let control: IMsRdpExtendedSettings = Control::new().into();
+        let key = BSTR::from("KeyboardHookToggleShortcutKey");
+        let enabled = BSTR::from("KeyboardHookToggleShortcutEnabled");
+        for name in [
+            "",
+            "None",
+            "PrintScreen",
+            "F0",
+            "F13",
+            "F01",
+            "space\0ignored",
+            "NumPad_Enter",
+            "unknown",
+        ] {
+            let mut value = variant_bstr(name.to_owned());
+            assert_eq!(
+                unsafe { control.put_Property(key.as_ptr(), &mut value) }
+                    .expect_err("unmapped shortcut")
+                    .code(),
+                E_INVALIDARG,
+                "{name:?}",
+            );
+        }
+        let mut value = variant_bool_value(true);
+        assert_eq!(
+            unsafe { control.put_Property(key.as_ptr(), &mut value) }
+                .expect_err("key must be a BSTR")
+                .code(),
+            DISP_E_TYPEMISMATCH,
+        );
+        let mut value = variant_bstr("space".to_owned());
+        assert_eq!(
+            unsafe { control.put_Property(enabled.as_ptr(), &mut value) }
+                .expect_err("enabled must be a BOOL")
+                .code(),
+            DISP_E_TYPEMISMATCH,
+        );
+        assert_eq!(
+            unsafe { control.put_Property(key.as_ptr(), ptr::null_mut()) }
+                .expect_err("null input")
+                .code(),
+            E_POINTER,
+        );
+        assert_eq!(
+            unsafe { control.get_Property(key.as_ptr(), ptr::null_mut()) }
+                .expect_err("null output")
+                .code(),
+            E_POINTER,
+        );
+        let mut value = VARIANT::default();
+        unsafe { control.get_Property(key.as_ptr(), &mut value) }.expect("failed writes preserve the key");
+        assert_eq!(variant_string(&value, ptr::null_mut()).expect("BSTR"), "Space");
+    }
+
+    #[test]
+    fn super_pan_rejects_invalid_flags_and_unsupported_session_modes() {
+        // oracle: spec Microsoft IMsRdpClientAdvancedSettings7::EnableSuperPan, VARIANT_BOOL and single-desktop limits.
+        let settings = Rc::new(RefCell::new(CompatibilitySettings::default()));
+        let mut object = advanced_settings_object(&settings);
+        let this = (&mut object as *mut AdvancedSettingsObject).cast::<c_void>();
+        assert_eq!(unsafe { advanced_put_enable_super_pan(this, 1) }, E_INVALIDARG);
+        assert_eq!(
+            unsafe { advanced_get_enable_super_pan(this, ptr::null_mut()) },
+            E_POINTER
+        );
+        settings.borrow_mut().use_multimon = true;
+        assert_eq!(
+            unsafe { advanced_put_enable_super_pan(this, VARIANT_TRUE.0) },
+            E_NOTIMPL
+        );
+        assert_eq!(unsafe { advanced_put_enable_super_pan(this, VARIANT_FALSE.0) }, S_OK);
+        settings.borrow_mut().use_multimon = false;
+        settings.borrow_mut().remote_program_mode = true;
+        assert_eq!(
+            unsafe { advanced_put_enable_super_pan(this, VARIANT_TRUE.0) },
+            E_NOTIMPL
+        );
+        let mut enabled = VARIANT_TRUE.0;
+        assert_eq!(unsafe { advanced_get_enable_super_pan(this, &mut enabled) }, S_OK);
+        assert_eq!(enabled, VARIANT_FALSE.0);
+    }
+
+    #[test]
     fn unsupported_input_settings_accept_only_the_value_ironrdp_implements() {
         let settings = Rc::new(RefCell::new(CompatibilitySettings::default()));
         let mut object = advanced_settings_object(&settings);
@@ -1269,15 +2832,6 @@ mod tests {
             unsafe { advanced_put_relative_mouse_mode(this, VARIANT_TRUE.0) },
             E_NOTIMPL
         );
-        assert_eq!(unsafe { advanced_put_enable_super_pan(this, VARIANT_FALSE.0) }, S_OK);
-        assert_eq!(
-            unsafe { advanced_put_enable_super_pan(this, VARIANT_TRUE.0) },
-            E_NOTIMPL
-        );
-        assert_eq!(
-            unsafe { advanced_put_super_pan_acceleration_factor(this, 2) },
-            E_NOTIMPL
-        );
 
         let mut value = 0;
         assert_eq!(unsafe { advanced_get_sas_sequence(this, &mut value) }, S_OK);
@@ -1289,20 +2843,16 @@ mod tests {
         let mut flag = VARIANT_TRUE.0;
         assert_eq!(unsafe { advanced_get_relative_mouse_mode(this, &mut flag) }, S_OK);
         assert_eq!(flag, VARIANT_FALSE.0);
-        let mut factor = 0;
-        assert_eq!(
-            unsafe { advanced_get_super_pan_acceleration_factor(this, &mut factor) },
-            E_NOTIMPL
-        );
-        assert_eq!(factor, DEFAULT_SUPER_PAN_ACCELERATION_FACTOR);
     }
+
+    type HotkeyEvents = Arc<Mutex<Vec<(i32, Vec<i32>)>>>;
 
     #[implement(IDispatch)]
-    struct FocusReleasedSink {
-        seen: Arc<Mutex<Vec<(i32, i32)>>>,
+    struct HotkeySink {
+        seen: HotkeyEvents,
     }
 
-    impl IDispatch_Impl for FocusReleasedSink_Impl {
+    impl IDispatch_Impl for HotkeySink_Impl {
         fn GetTypeInfoCount(&self) -> Result<u32> {
             Ok(0)
         }
@@ -1334,22 +2884,302 @@ mod tests {
             _argument_error: *mut u32,
         ) -> Result<()> {
             let params = unsafe { params.as_ref() }.ok_or_else(|| Error::from_hresult(E_POINTER))?;
-            assert_eq!(params.cArgs, 1);
-            let argument = variant_i32_value(unsafe { &*params.rgvarg }, ptr::null_mut())?;
-            self.seen.lock().expect("events are available").push((dispid, argument));
+            let arguments = (0..params.cArgs)
+                .map(|index| variant_i32_value(unsafe { &*params.rgvarg.add(index as usize) }, ptr::null_mut()))
+                .collect::<Result<Vec<_>>>()?;
+            self.seen
+                .lock()
+                .expect("events are available")
+                .push((dispid, arguments));
             Ok(())
         }
+    }
+
+    fn record_hotkey_events(control: &Control) -> HotkeyEvents {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let dispatch: IDispatch = HotkeySink {
+            seen: Arc::clone(&seen),
+        }
+        .into();
+        control.sinks.borrow_mut().insert(1, EventSink { cookie: 1, dispatch });
+        seen
+    }
+
+    #[test]
+    fn connection_bar_hotkey_notifies_host_before_remote_alt_home_translation() {
+        // oracle: reference mstscax.dll 10.0.26100.8875 CTSInput::IHPostMessageToMainWindow reserves Ctrl+Alt+Home.
+        let _keyboard = ThreadKeyboardState::new();
+        ThreadKeyboardState::modifiers(true, true);
+        let control = Control::new();
+        control.set_fullscreen(true).expect("enter fullscreen");
+        control.state.set(ConnectionState::Connected);
+        control.compatibility.borrow_mut().display_connection_bar = VARIANT_FALSE.0;
+        control.compatibility.borrow_mut().allow_background_input = 1;
+        let seen = record_hotkey_events(&control);
+        let (sender, mut receiver) = RdpInputSender::channel(8);
+        *control.input_sender.borrow_mut() = Some(sender);
+
+        assert!(control.handle_activex_window_message(
+            HWND::default(),
+            WM_KEYDOWN,
+            WPARAM(usize::from(VK_HOME.0)),
+            LPARAM(0x0147_0001),
+        ));
+
+        // oracle: reference mstscax.dll 10.0.26100.8875 CUI::UI_OnAxToBBar forwards host-owned-bar focus as DISPID 30.
+        assert_eq!(*seen.lock().expect("hotkey events"), [(30, Vec::new())]);
+        assert!(
+            receiver.try_recv().is_err(),
+            "the reserved chord sends no remote Home or Start"
+        );
+    }
+
+    #[test]
+    fn connection_bar_hotkey_suppresses_repeats_and_keyup_after_modifiers_are_released() {
+        // oracle: reference mstscax.dll 10.0.26100.8875 CTSInput reserves Home before remote hotkey translation.
+        let _keyboard = ThreadKeyboardState::new();
+        let control = Control::new();
+        control.set_fullscreen(true).expect("enter fullscreen");
+        control.state.set(ConnectionState::Connected);
+        control.compatibility.borrow_mut().display_connection_bar = VARIANT_FALSE.0;
+        let seen = record_hotkey_events(&control);
+        let (sender, mut receiver) = RdpInputSender::channel(8);
+        *control.input_sender.borrow_mut() = Some(sender);
+
+        ThreadKeyboardState::modifiers(true, false);
+        key_message(&control, WM_KEYDOWN, VK_CONTROL, 0x001d_0001);
+        ThreadKeyboardState::modifiers(true, true);
+        key_message(&control, WM_SYSKEYDOWN, VK_MENU, 0x2038_0001);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(RdpInputEvent::FastPath(events))
+                if events.as_slice() == [FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1d)]
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(RdpInputEvent::FastPath(events))
+                if events.as_slice() == [FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x38)]
+        ));
+
+        key_message(&control, WM_KEYDOWN, VK_HOME, 0x0147_0001);
+        assert_eq!(*seen.lock().expect("hotkey events"), [(30, Vec::new())]);
+        key_message(&control, WM_KEYDOWN, VK_HOME, 0x4147_0001);
+        assert!(
+            receiver.try_recv().is_err(),
+            "repeating the reserved chord sends no remote input"
+        );
+
+        ThreadKeyboardState::modifiers(false, true);
+        key_message(&control, WM_KEYUP, VK_CONTROL, 0xc01d_0001);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(RdpInputEvent::FastPath(events))
+                if events.as_slice() == [FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x1d)]
+        ));
+        key_message(&control, WM_SYSKEYDOWN, VK_HOME, 0x6147_0001);
+        assert!(
+            receiver.try_recv().is_err(),
+            "releasing Ctrl must not turn a held Home into remote Alt+Home"
+        );
+        ThreadKeyboardState::modifiers(false, false);
+        key_message(&control, WM_SYSKEYUP, VK_MENU, 0xe038_0001);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(RdpInputEvent::FastPath(events))
+                if events.as_slice() == [FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x38)]
+        ));
+
+        key_message(&control, WM_KEYDOWN, VK_HOME, 0x4147_0001);
+        key_message(&control, WM_KEYUP, VK_HOME, 0xc147_0001);
+        assert!(
+            receiver.try_recv().is_err(),
+            "Home stays reserved after the modifiers are released"
+        );
+
+        key_message(&control, WM_KEYDOWN, VK_HOME, 0x0147_0001);
+        key_message(&control, WM_KEYUP, VK_HOME, 0xc147_0001);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(RdpInputEvent::FastPath(events))
+                if events.as_slice() == [FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED, 0x47)]
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(RdpInputEvent::FastPath(events))
+                if events.as_slice()
+                    == [FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED | KeyboardFlags::RELEASE, 0x47)]
+        ));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn connection_bar_hotkey_is_consumed_without_notifying_the_host_in_windowed_mode() {
+        // oracle: reference mstscax.dll 10.0.26100.8875 CTSInput consumes Ctrl+Alt+Home outside fullscreen.
+        let _keyboard = ThreadKeyboardState::new();
+        ThreadKeyboardState::modifiers(true, true);
+        let control = Control::new();
+        control.compatibility.borrow_mut().display_connection_bar = VARIANT_FALSE.0;
+        let seen = record_hotkey_events(&control);
+        let (sender, mut receiver) = RdpInputSender::channel(8);
+        *control.input_sender.borrow_mut() = Some(sender);
+
+        key_message(&control, WM_KEYDOWN, VK_HOME, 0x0147_0001);
+        key_message(&control, WM_KEYDOWN, VK_HOME, 0x4147_0001);
+        key_message(&control, WM_KEYUP, VK_HOME, 0xc147_0001);
+
+        assert!(seen.lock().expect("hotkey events").is_empty());
+        assert!(
+            receiver.try_recv().is_err(),
+            "windowed Ctrl+Alt+Home never becomes remote Start"
+        );
+    }
+
+    #[test]
+    fn connection_bar_hotkey_raises_no_host_event_without_a_connection() {
+        // oracle: reference mstscax.dll 10.0.26100.8875 shows the connection bar only for a connected full-screen session.
+        let _keyboard = ThreadKeyboardState::new();
+        ThreadKeyboardState::modifiers(true, true);
+        let control = Control::new();
+        control.set_fullscreen(true).expect("enter fullscreen");
+        control.compatibility.borrow_mut().display_connection_bar = VARIANT_FALSE.0;
+        let seen = record_hotkey_events(&control);
+        let (sender, mut receiver) = RdpInputSender::channel(8);
+        *control.input_sender.borrow_mut() = Some(sender);
+
+        key_message(&control, WM_KEYDOWN, VK_HOME, 0x0147_0001);
+        key_message(&control, WM_KEYUP, VK_HOME, 0xc147_0001);
+
+        assert!(seen.lock().expect("hotkey events").is_empty());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn connection_bar_hotkey_precedes_configured_shortcuts_without_the_extended_key_flag() {
+        // oracle: regression Devolutions/IronRDP#2739 (reserve Ctrl+Alt+VK_HOME before configurable shortcuts).
+        let _keyboard = ThreadKeyboardState::new();
+        ThreadKeyboardState::modifiers(true, true);
+        let control = Control::new();
+        control.set_fullscreen(true).expect("enter fullscreen");
+        control.state.set(ConnectionState::Connected);
+        {
+            let mut compatibility = control.compatibility.borrow_mut();
+            compatibility.display_connection_bar = VARIANT_FALSE.0;
+            compatibility.container_handled_fullscreen = 1;
+            compatibility.input_policy.hotkeys.full_screen = u32::from(VK_HOME.0);
+            compatibility.input_policy.focus_release_events = true;
+            compatibility.input_policy.hotkeys.focus_release_left = u32::from(VK_HOME.0);
+        }
+        let seen = record_hotkey_events(&control);
+        let (sender, mut receiver) = RdpInputSender::channel(8);
+        *control.input_sender.borrow_mut() = Some(sender);
+
+        key_message(&control, WM_KEYDOWN, VK_HOME, 0x0047_0001);
+        key_message(&control, WM_KEYUP, VK_HOME, 0xc047_0001);
+        control
+            .compatibility
+            .borrow_mut()
+            .input_policy
+            .full_screen_hotkey_disabled = true;
+        key_message(&control, WM_KEYDOWN, VK_HOME, 0x0047_0001);
+        key_message(&control, WM_KEYUP, VK_HOME, 0xc047_0001);
+
+        assert_eq!(
+            *seen.lock().expect("hotkey events"),
+            [(30, Vec::new()), (30, Vec::new())]
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn connection_bar_hotkey_preserves_alt_home_after_focus_moves_before_keyup() {
+        // oracle: spec Microsoft Learn "Remote Desktop Services Shortcut Keys" §remote-desktop-services-shortcut-keys
+        // (Alt+Home invokes remote Start as Ctrl+Esc).
+        // oracle: spec Microsoft Learn "Keyboard Input Overview" §scan-codes (Left Ctrl 001D and Escape 0001).
+        let _keyboard = ThreadKeyboardState::new();
+        ThreadKeyboardState::modifiers(true, true);
+        let control = Control::new();
+        control.set_fullscreen(true).expect("enter fullscreen");
+        control.state.set(ConnectionState::Connected);
+        control.compatibility.borrow_mut().display_connection_bar = VARIANT_FALSE.0;
+        let seen = record_hotkey_events(&control);
+        let (sender, mut receiver) = RdpInputSender::channel(8);
+        *control.input_sender.borrow_mut() = Some(sender);
+
+        key_message(&control, WM_KEYDOWN, VK_HOME, 0x0147_0001);
+        assert!(control.handle_activex_window_message(HWND::default(), WM_KILLFOCUS, WPARAM(0), LPARAM(0)));
+        assert!(receiver.try_recv().is_err());
+
+        // The bar received Home's release; the next renderer key press must not remain suppressed.
+        ThreadKeyboardState::modifiers(false, true);
+        key_message(&control, WM_SYSKEYDOWN, VK_MENU, 0x2038_0001);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(RdpInputEvent::FastPath(events))
+                if events.as_slice() == [FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x38)]
+        ));
+        key_message(&control, WM_SYSKEYDOWN, VK_HOME, 0x2147_0001);
+        let RdpInputEvent::FastPath(events) = receiver.try_recv().expect("Alt+Home sends remote Ctrl+Esc") else {
+            panic!("expected fast-path input");
+        };
+        assert!(events.contains(&FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1d)));
+        assert!(events.contains(&FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x01)));
+        assert_eq!(
+            *seen.lock().expect("hotkey events"),
+            [(DISPID_ON_CONNECTION_BAR_PULL_DOWN, Vec::new())]
+        );
+    }
+
+    #[test]
+    fn connection_bar_hotkey_keeps_control_alt_break_as_the_fullscreen_shortcut() {
+        // oracle: reference mstscax.dll 10.0.26100.8875 Ctrl+Alt+Break requests fullscreen, not bar focus.
+        // oracle: spec Microsoft Learn "IMsTscAxEvents::OnRequestGoFullScreen method" §imstscaxeventsonrequestgofullscreen-method.
+        // oracle: spec Microsoft Learn "IMsTscAxEvents::OnRequestLeaveFullScreen method" §imstscaxeventsonrequestleavefullscreen-method.
+        // oracle: reference mstscax.dll 10.0.26100.8875 CUI::UI_OnAxToBBar forwards host-owned-bar focus.
+        let _keyboard = ThreadKeyboardState::new();
+        ThreadKeyboardState::modifiers(true, true);
+        let control = Control::new();
+        {
+            let mut compatibility = control.compatibility.borrow_mut();
+            compatibility.display_connection_bar = VARIANT_FALSE.0;
+            compatibility.container_handled_fullscreen = 1;
+        }
+        let seen = record_hotkey_events(&control);
+        let (sender, mut receiver) = RdpInputSender::channel(8);
+        *control.input_sender.borrow_mut() = Some(sender);
+
+        key_message(&control, WM_KEYDOWN, VK_CANCEL, 0x0146_0001);
+        key_message(&control, WM_KEYUP, VK_CANCEL, 0xc146_0001);
+        key_message(&control, WM_KEYDOWN, VK_HOME, 0x0147_0001);
+        key_message(&control, WM_KEYUP, VK_HOME, 0xc147_0001);
+        assert_eq!(
+            *seen.lock().expect("hotkey events"),
+            [(DISPID_ON_REQUEST_GO_FULL_SCREEN, Vec::new())]
+        );
+
+        control.set_fullscreen(true).expect("host confirms fullscreen");
+        control.state.set(ConnectionState::Connected);
+        seen.lock().expect("hotkey events").clear();
+        key_message(&control, WM_KEYDOWN, VK_HOME, 0x0147_0001);
+        key_message(&control, WM_KEYDOWN, VK_CANCEL, 0x0146_0001);
+        key_message(&control, WM_KEYUP, VK_CANCEL, 0xc146_0001);
+        key_message(&control, WM_KEYUP, VK_HOME, 0xc147_0001);
+        assert_eq!(
+            *seen.lock().expect("hotkey events"),
+            [
+                (DISPID_ON_CONNECTION_BAR_PULL_DOWN, Vec::new()),
+                (DISPID_ON_REQUEST_LEAVE_FULL_SCREEN, Vec::new()),
+            ]
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "both local shortcuts consume their key releases"
+        );
     }
 
     #[test]
     fn focus_release_hotkey_raises_on_focus_released_with_its_direction() {
         let control = Control::new();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let dispatch: IDispatch = FocusReleasedSink {
-            seen: Arc::clone(&seen),
-        }
-        .into();
-        control.sinks.borrow_mut().insert(1, EventSink { cookie: 1, dispatch });
+        let seen = record_hotkey_events(&control);
 
         assert!(!handle_hotkey(
             &control,
@@ -1366,7 +3196,10 @@ mod tests {
 
         assert_eq!(
             *seen.lock().expect("events are available"),
-            [(DISPID_ON_FOCUS_RELEASED, 1), (DISPID_ON_FOCUS_RELEASED, -2)]
+            [
+                (DISPID_ON_FOCUS_RELEASED, vec![1]),
+                (DISPID_ON_FOCUS_RELEASED, vec![-2])
+            ]
         );
     }
 

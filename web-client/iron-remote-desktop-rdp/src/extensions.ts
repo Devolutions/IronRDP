@@ -122,17 +122,20 @@ export function printers(list: RedirectedPrinter[]): Extension {
 
 // Drive redirection (RDPDR)
 //
-// `drives` announces folders of the local computer as drives on the host.
+// `driveRequestCallback` turns drive redirection on. `drives` announces
+// folders of the local computer as drives on the host at connect, and
+// `addDrive` and `removeDrive` add and withdraw one during the session.
 // The browser cannot open local files, so every filesystem request of the
 // host goes to `driveRequestCallback`; answer each one that has a nonzero
 // `id` with `Session.invokeExtension(driveReply({...}))`. Requests may be
 // answered in any order but must be carried out in the order they arrive: a
-// `close` with `id` 0 (a handle that changed nothing) takes no reply. Directory
+// `close` with `id` 0 (a handle that changed nothing) takes no reply, and only
+// a handle that changed something is flushed (`flush`). Directory
 // listings are fetched whole (`list`) and enumerated from memory, and the `stat`
 // of a `create` reply answers metadata queries until the drive changes. Times are Unix milliseconds; statuses are NTSTATUS
 // values (0 is success).
 
-/** A folder announced with {@link drives}. */
+/** A folder announced with {@link drives} or {@link addDrive}. */
 export interface RedirectedDrive {
     /** RDPDR device ID, unique among drives and printers. */
     deviceId: number;
@@ -168,7 +171,7 @@ export type DriveRequest = { id: number; deviceId: number; fileId: number } & (
           attributes: number;
           shareAccess: number;
       }
-    | { op: 'close' | 'stat' | 'volume' | 'reset' }
+    | { op: 'close' | 'flush' | 'stat' | 'volume' | 'reset' }
     | { op: 'read'; offset: number; length: number }
     | { op: 'write'; offset: number; data: Uint8Array }
     /** `path` is `\dir\pattern`, where the pattern may hold `*` and `?`. */
@@ -212,6 +215,19 @@ export function driveRequestCallback(cb: (request: DriveRequest) => void): Exten
 
 export function driveReply(reply: DriveReply): Extension {
     return new Extension('drive_reply', reply as unknown);
+}
+
+/**
+ * Announces a drive during the session, through `Session.invokeExtension`. The host's answer
+ * arrives as an `announced` request for its `deviceId`. Needs {@link driveRequestCallback} at connect.
+ */
+export function addDrive(drive: RedirectedDrive): Extension {
+    return new Extension('add_drive', drive as unknown);
+}
+
+/** Withdraws a drive announced with {@link drives} or {@link addDrive}, through `Session.invokeExtension`. */
+export function removeDrive(deviceId: number): Extension {
+    return new Extension('remove_drive', { deviceId } as unknown);
 }
 
 // Runtime operation extensions (invoked via Session.invokeExtension())

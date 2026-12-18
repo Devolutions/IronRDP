@@ -21,4 +21,8 @@ public enum ActiveStageOutputType : int
     ServerRedirection = 16,
     LogonErrors = 17,
     SessionId = 18,
+    KeyboardIndicators = 19,
+    KeyboardImeStatus = 20,
+    PlaySound = 21,
+    ServerStatus = 22,
 }

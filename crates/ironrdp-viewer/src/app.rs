@@ -8,14 +8,18 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Context as _;
-use ironrdp::client::rail::RailInputEvent;
+use ironrdp::client::rail::{RailControlEvent, RailInputEvent};
 use ironrdp::client::rdp::{
-    AutoReconnectDecision, RDPEI_MAX_TOUCH_CONTACTS, RdpInputEvent, RdpInputSender, RdpOutputEvent,
+    AutoReconnectDecision, RDPEI_MAX_TOUCH_CONTACTS, RdpInputEvent, RdpInputSender, RdpOutputEvent, TextInputArea,
 };
+#[cfg(feature = "teams")]
+use ironrdp::client::teams::overlay::TeamsVideoOverlay;
 use ironrdp::rdpei::RdpeiInputState;
 use ironrdp::rdpei::contact::{TouchFrameBuilder, TouchPhase};
 use ironrdp_daemon::daemon::{Daemon, ResizeError};
-use ironrdp_rail::pdu::{ActivatePdu, SystemCommand, SystemCommandPdu};
+use ironrdp_rail::pdu::{ActivatePdu, LocalMoveSizePdu, SystemCommand, SystemCommandPdu};
+#[cfg(windows)]
+use ironrdp_rail::pdu::{LanguageImeInfoPdu, LanguageProfileType, RailGuid};
 use raw_window_handle::{DisplayHandle, HasDisplayHandle as _};
 use smallvec::SmallVec;
 use tracing::{debug, error, info, trace, warn};
@@ -23,7 +27,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, PhysicalPosition, PhysicalSize};
 use winit::event::{self, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::PhysicalKey;
+use winit::keyboard::{Key, NamedKey, PhysicalKey};
 use winit::window::{Cursor, CursorIcon, CustomCursor, Window, WindowAttributes};
 
 use crate::keymap::{is_modifier, map_key_code};
@@ -92,9 +96,47 @@ pub struct RpcApp {
     /// Whether releasing every held key and button after a focus loss waits for room in the
     /// session input queue.
     release_pending: bool,
+    /// Text the local input method committed, which waits for room in the session input queue:
+    /// the input method already took the keys it was typed with.
+    pending_ime_text: String,
+    /// Where the server's focused edit control takes text, in the server's screen coordinates.
+    text_input_area: Option<TextInputArea>,
+    /// The RemoteApp window holding local keyboard focus.
+    focused_rail_window: Option<u32>,
+    /// The local keyboard layout the server last heard of, which RemoteApp windows report again
+    /// when it changes.
+    #[cfg(windows)]
+    keyboard_layout: Option<u32>,
+    /// The event loop thread's MMCSS registration while the session host raises the composition priority over
+    /// RemoteApp auxiliary redirection; the thread presents the session frames.
+    #[cfg(windows)]
+    presentation_mmcss: Option<ironrdp::client::rdsredir::MmcssThread>,
+    /// Teams call video drawn over the session image.
+    ///
+    /// UNTESTED: `draw` and the RemoteApp windows' `draw` composite the overlay after copying the session image, and
+    /// `TeamsVideo` events and the events ending a connection request a redraw of the desktop and RemoteApp windows.
+    /// Keep them wired together, or video freezes or stays on screen after its element is gone.
+    #[cfg(feature = "teams")]
+    teams_video: TeamsVideoOverlay,
 }
 
 impl App {
+    /// Tags RemoteApp windows for WSLg's client plug-in with `provider`, the first field of WSLg's
+    /// service ID, as msrdc does.
+    #[must_use]
+    pub fn with_server_window_tag(mut self, provider: Option<u32>) -> Self {
+        self.inner.rail_windows.set_server_window_tag(provider);
+        self
+    }
+
+    /// Lets RemoteApp windows take text from the local input method, which goes to the server as
+    /// Unicode input instead of the keys typed into the input method.
+    #[must_use]
+    pub fn with_local_ime(mut self, enabled: bool) -> Self {
+        self.inner.rail_windows.set_local_ime(enabled);
+        self
+    }
+
     /// Creates the viewer; with `remote_app`, each RemoteApp window opens as a local window
     /// instead of a desktop window.
     pub fn new(
@@ -103,6 +145,10 @@ impl App {
         initial_window_size: PhysicalSize<u32>,
         remote_app: bool,
     ) -> anyhow::Result<Self> {
+        #[cfg(windows)]
+        if remote_app {
+            crate::rail::system_commands::set_sender(input_event_sender.clone());
+        }
         let inner = RpcApp::new_inner(
             event_loop,
             InputTarget::Direct(input_event_sender.clone()),
@@ -115,6 +161,17 @@ impl App {
             #[cfg(target_os = "macos")]
             clipboard: None,
         })
+    }
+
+    /// Sets the top-left corner of the client desktop from the primary monitor's: pointer
+    /// positions are relative to it, and RemoteApp window positions and Teams video placements
+    /// to the primary monitor.
+    #[must_use]
+    pub fn with_desktop_origin(mut self, origin: (i32, i32)) -> Self {
+        self.inner.rail_windows.set_desktop_origin(origin);
+        #[cfg(feature = "teams")]
+        self.inner.teams_video.set_desktop_origin(origin);
+        self
     }
 
     /// Attaches a macOS clipboard bridge owned by the window event loop.
@@ -182,6 +239,16 @@ impl RpcApp {
             rail_windows: RailWindows::default(),
             pending_rail_inputs: std::collections::VecDeque::new(),
             release_pending: false,
+            pending_ime_text: String::new(),
+            text_input_area: None,
+            focused_rail_window: None,
+            // The connection advertised the layout active at startup in Client Core Data.
+            #[cfg(windows)]
+            keyboard_layout: crate::desktop::keyboard_layout(),
+            #[cfg(windows)]
+            presentation_mmcss: None,
+            #[cfg(feature = "teams")]
+            teams_video: TeamsVideoOverlay::default(),
         })
     }
 
@@ -334,6 +401,19 @@ impl RpcApp {
         let Some(size) = self.last_size else {
             return;
         };
+        // A minimized window has no client area.
+        // The session keeps its size rather than shrinking to the smallest monitor the layout allows,
+        // and the restored window's Resized event sends its size.
+        //
+        // UNTESTED: no automated test checks that minimizing sends no layout, so the server keeps its
+        // desktop size instead of shrinking it to 200x200 and squeezing the windows on it.
+        // It was checked by hand against a running server, since only a live winit window reports the
+        // empty client area.
+        // When changing this, check that minimizing logs no server resize, restoring resends the
+        // window's size, and dragging the window to a new size still resizes the session.
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
         let Some((window, _)) = self.window.as_mut() else {
             return;
         };
@@ -415,19 +495,23 @@ impl RpcApp {
         };
         let mut sb_buffer = surface.buffer_mut().expect("surface buffer");
         sb_buffer.copy_from_slice(self.buffer.as_slice());
+        #[cfg(feature = "teams")]
+        self.teams_video.composite(&mut sb_buffer, self.buffer_size, None);
         sb_buffer.present().expect("buffer present");
     }
     fn on_about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.send_touch_frames();
         self.send_touch_mouse();
         self.send_pending_rail_input();
+        self.send_ime_text();
         // Input that found the session input queue full is retried shortly, since draining the queue
         // does not wake the event loop.
         // Frames held for a suspended server wait for the resume event, which wakes the loop.
         let touch_pending = (self.touch_frames.has_pending_frames() && !self.rdpei_input_state.suspended)
             || !self.pending_touch_mouse.is_empty()
             || self.release_pending
-            || !self.pending_rail_inputs.is_empty();
+            || !self.pending_rail_inputs.is_empty()
+            || !self.pending_ime_text.is_empty();
         let touch_retry = touch_pending.then(|| Instant::now() + Duration::from_millis(10));
         let deadline = touch_retry.into_iter().chain(self.resize_deadline()).min();
         event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
@@ -579,10 +663,37 @@ impl RpcApp {
         }
     }
 
+    /// Registers the event loop thread, which presents the session frames, with MMCSS while the session host raises
+    /// the composition priority.
+    #[cfg_attr(
+        not(windows),
+        expect(clippy::unused_self, reason = "the priority is only adjusted on Windows")
+    )]
+    fn set_presentation_priority(&mut self, raised: bool) {
+        #[cfg(windows)]
+        {
+            if !raised {
+                self.presentation_mmcss = None;
+            } else if self.presentation_mmcss.is_none() {
+                use ironrdp::client::rdsredir::{MmcssThread, PRESENTATION_TASK};
+                match MmcssThread::join(PRESENTATION_TASK) {
+                    Ok(registration) => self.presentation_mmcss = Some(registration),
+                    Err(error) => debug!(%error, "Unable to raise the presentation thread's priority"),
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        debug!(raised, "Not adjusting the presentation thread's priority off Windows");
+    }
+
     /// Handles input and painting for a local RemoteApp window.
     fn on_rail_window_event(&mut self, rail_window_id: u32, event: WindowEvent) {
         match event {
             WindowEvent::RedrawRequested | WindowEvent::Resized(_) => {
+                #[cfg(feature = "teams")]
+                self.rail_windows
+                    .draw(&self.teams_video, rail_window_id, &self.buffer, self.buffer_size);
+                #[cfg(not(feature = "teams"))]
                 self.rail_windows.draw(rail_window_id, &self.buffer, self.buffer_size);
             }
             WindowEvent::ScaleFactorChanged {
@@ -605,6 +716,17 @@ impl RpcApp {
                 }));
             }
             WindowEvent::Focused(focused) => {
+                // Windows keeps a layout per app or thread, so focus may bring another one.
+                #[cfg(windows)]
+                if focused {
+                    self.sync_keyboard_layout();
+                }
+                if focused {
+                    self.focused_rail_window = Some(rail_window_id);
+                    self.place_ime_area();
+                } else if self.focused_rail_window == Some(rail_window_id) {
+                    self.focused_rail_window = None;
+                }
                 self.send_rail_input(RailInputEvent::Activate(ActivatePdu {
                     window_id: rail_window_id,
                     enabled: focused,
@@ -616,15 +738,121 @@ impl RpcApp {
                     self.send_pending_rail_input();
                 }
             }
-            input if is_input_event(&input) => {
-                // A pending release goes out before any later input.
+            // The local input method took this key; its text comes as a commit.
+            WindowEvent::KeyboardInput { event, .. }
+                if self.rail_windows.local_ime() && event.logical_key == Key::Named(NamedKey::Process) => {}
+            WindowEvent::Ime(event::Ime::Commit(text)) => {
                 self.send_pending_rail_input();
+                self.pending_ime_text.push_str(&text);
+                self.send_ime_text();
+            }
+            input if is_input_event(&input) => {
+                // A layout switch reaches the server before the keys typed with it.
+                #[cfg(windows)]
+                if matches!(input, WindowEvent::KeyboardInput { .. }) {
+                    self.sync_keyboard_layout();
+                }
+                // A pending release and committed text go out before any later input.
+                self.send_pending_rail_input();
+                self.send_ime_text();
                 // A RemoteApp window shows its server rectangle 1:1 at the server position.
-                let origin = self.rail_windows.model(rail_window_id).map(|model| (model.x, model.y));
+                let origin = self.rail_windows.session_origin(rail_window_id);
                 let to_session = |x: f64, y: f64| origin.and_then(|origin| window_point_to_desktop(origin, x, y));
                 forward_input_event(&self.input_target, &mut self.input_database, &input, &to_session);
             }
             _ => {}
+        }
+    }
+
+    /// Moves or resizes a local window for the server (MS-RDPERP 3.2.5.2.7).
+    ///
+    /// At a Move/Size Start, as when an app with client-side decorations is dragged by its title
+    /// bar, the local window manager runs its own move or size loop until the user lets go. The
+    /// window's new place then goes back in a Client Window Move PDU, and the button release the
+    /// loop took goes to the server, which needs it to end the move. At a Move/Size End, the
+    /// window goes where the server puts it.
+    fn on_local_move_size(&mut self, pdu: LocalMoveSizePdu) {
+        let (x, y) = (i32::from(pdu.x), i32::from(pdu.y));
+        if !pdu.is_start {
+            if let Some(window) = self.rail_windows.local_window(pdu.window_id) {
+                window.set_outer_position(PhysicalPosition::new(x, y));
+            }
+            self.rail_windows.set_origin(pdu.window_id, x, y);
+            self.place_ime_area();
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let Some(window) = self.rail_windows.local_window(pdu.window_id) else {
+                return;
+            };
+            let Some(rectangle) = win32::run_move_size_loop(&window, pdu.move_size_type) else {
+                debug!(?pdu, "Unable to run a local move or resize");
+                return;
+            };
+            self.rail_windows
+                .set_origin(pdu.window_id, i32::from(rectangle.left), i32::from(rectangle.top));
+            // The area stays where it is on the screen when the window holding it moves.
+            self.place_ime_area();
+            self.send_rail_input(RailInputEvent::WindowMove(ironrdp_rail::pdu::WindowMovePdu {
+                window_id: pdu.window_id,
+                rectangle,
+            }));
+            self.release_pending = true;
+            self.send_pending_rail_input();
+        }
+        #[cfg(not(windows))]
+        debug!(?pdu, x, y, "Local move and resize are only supported on Windows");
+    }
+
+    /// Reports a switch of the local keyboard layout to the server (MS-RDPERP 3.2.5.2.6.2), which
+    /// reads scan codes with it.
+    #[cfg(windows)]
+    fn sync_keyboard_layout(&mut self) {
+        let Some(layout) = crate::desktop::keyboard_layout() else {
+            return;
+        };
+        if self.keyboard_layout.replace(layout) == Some(layout) {
+            return;
+        }
+        debug!(layout = format_args!("{layout:08X}"), "Local keyboard layout changed");
+        self.send_rail_input(RailInputEvent::LanguageImeInfo(LanguageImeInfoPdu {
+            profile_type: LanguageProfileType::KeyboardLayout,
+            language_id: u16::try_from(layout & 0xFFFF).expect("masked to 16 bits"),
+            language_profile_clsid: RailGuid::NULL,
+            profile_guid: RailGuid::NULL,
+            keyboard_layout: layout,
+        }));
+    }
+
+    /// Opens the local input method's windows at the server's focused edit control, over the
+    /// RemoteApp window holding keyboard focus.
+    ///
+    /// The area is left in place when no remote edit control has focus, since the input method
+    /// then has no composition to show.
+    ///
+    /// UNTESTED: that the input method's windows open at the area, which only a real input method
+    /// over a real window shows.
+    fn place_ime_area(&self) {
+        if let (Some(area), Some(window_id)) = (self.text_input_area, self.focused_rail_window) {
+            self.rail_windows.set_ime_cursor_area(window_id, area);
+        }
+    }
+
+    /// Sends the text the local input method committed as Unicode keyboard events, keeping it while
+    /// the session input queue is full.
+    fn send_ime_text(&mut self) {
+        if self.pending_ime_text.is_empty() {
+            return;
+        }
+        let operations = self.pending_ime_text.chars().flat_map(|c| {
+            [
+                ironrdp::input::Operation::UnicodeKeyPressed(c),
+                ironrdp::input::Operation::UnicodeKeyReleased(c),
+            ]
+        });
+        if apply_and_send_fast_path_events(&self.input_target, &mut self.input_database, operations) {
+            self.pending_ime_text.clear();
         }
     }
 
@@ -663,6 +891,15 @@ impl RpcApp {
         }
     }
 
+    /// Redraws the Teams call video: the desktop window, or the RemoteApp windows, which show the session image.
+    #[cfg(feature = "teams")]
+    fn request_teams_video_redraw(&self) {
+        if let Some((window, _)) = &self.window {
+            window.request_redraw();
+        }
+        self.rail_windows.request_redraw_all();
+    }
+
     /// Applies a server pointer shape to every local window and shows the pointer.
     fn set_cursor(&mut self, cursor: Cursor) {
         if let Some((window, _)) = &self.window {
@@ -673,7 +910,12 @@ impl RpcApp {
     }
 
     fn handle_output_event(&mut self, event_loop: &ActiveEventLoop, event: RdpOutputEvent) {
+        #[cfg(feature = "teams")]
+        if ironrdp::client::teams::overlay::ends_elements(&event) && self.teams_video.clear() {
+            self.request_teams_video_redraw();
+        }
         match event {
+            RdpOutputEvent::Authentication { .. } => {}
             RdpOutputEvent::Connected => {
                 self.close_requested = false;
                 info!("RDP session connected");
@@ -687,6 +929,8 @@ impl RpcApp {
             RdpOutputEvent::LoginComplete => info!("RDP login complete"),
             // The viewer sends absolute pointer events only, so no input depends on these flags.
             RdpOutputEvent::ServerInputFlags(_) => {}
+            // The window follows the desktop image, which carries its own size.
+            RdpOutputEvent::DesktopSize(_) => {}
             RdpOutputEvent::RemoteSessionId(session_id) => debug!(session_id, "Remote session ID"),
             RdpOutputEvent::PostLogonDisplayRedraw => info!("Requested post-logon display redraw"),
             RdpOutputEvent::MalformedBitmapDisplayRedraw => {
@@ -786,6 +1030,24 @@ impl RpcApp {
             RdpOutputEvent::LogonError(errors) => {
                 debug!(?errors, "Server logon error notification");
             }
+            RdpOutputEvent::KeyboardIndicators(indicators) => {
+                debug!(?indicators, "Remote keyboard indicators");
+            }
+            RdpOutputEvent::KeyboardImeStatus(status) => debug!(?status, "Remote IME status"),
+            RdpOutputEvent::PlaySound(sound) => {
+                debug!(
+                    duration_ms = sound.duration,
+                    frequency_hz = sound.frequency,
+                    "Server requested a beep"
+                );
+            }
+            RdpOutputEvent::ServerStatus(status) => {
+                debug!(
+                    code = status.0,
+                    description = status.description().unwrap_or("unknown status"),
+                    "Server status"
+                );
+            }
             RdpOutputEvent::NetworkCharacteristics {
                 base_rtt_ms,
                 bandwidth_kbps,
@@ -852,13 +1114,21 @@ impl RpcApp {
                     ?process_image_name,
                     "RAIL application identity received"
                 );
+                self.rail_windows.set_app_id(window_id, &application_id);
             }
+            RdpOutputEvent::RailControl(RailControlEvent::PowerDisplayRequest(pdu)) => {
+                debug!(active = pdu.active, "RAIL power display request");
+                keep_display_on(pdu.active);
+            }
+            RdpOutputEvent::RailControl(RailControlEvent::LocalMoveSize(pdu)) => self.on_local_move_size(pdu),
             RdpOutputEvent::RailControl(control) => {
                 debug!(?control, "RAIL control received");
             }
             RdpOutputEvent::WindowingOrders(orders) => {
                 if self.remote_app {
                     self.rail_windows.apply_orders(event_loop, &self.context, orders);
+                    // The area stays where it is on the screen when the window holding it moves.
+                    self.place_ime_area();
                 } else {
                     debug!("Ignoring windowing orders outside RemoteApp mode");
                 }
@@ -876,6 +1146,16 @@ impl RpcApp {
             // Only produced when the client is built with `.with_desktop_updates()`, which the
             // viewer does not opt into: it always presents full-frame `Image` snapshots instead.
             RdpOutputEvent::DesktopUpdate(_) => {}
+            #[cfg(feature = "teams")]
+            RdpOutputEvent::TeamsVideo(event) => {
+                trace!(?event, "Teams call video");
+                if self.teams_video.apply(event) {
+                    self.request_teams_video_redraw();
+                }
+            }
+            // Only produced when Teams WebRTC redirection is offered, which needs the `teams` feature.
+            #[cfg(not(feature = "teams"))]
+            RdpOutputEvent::TeamsVideo(_) => {}
             // Only produced when the virtual desktop control channel is configured, which the viewer does not do.
             RdpOutputEvent::SwitchToLocalRequested => debug!("Cloud PC requested a switch to the local desktop"),
             RdpOutputEvent::LocalActionRequested(action) => debug!(?action, "Cloud PC requested a local action"),
@@ -904,6 +1184,18 @@ impl RpcApp {
             }
             // Only produced when the MultiPoint persistence channels are configured, which the viewer does not do.
             RdpOutputEvent::MultipointSettingsChanged => debug!("MultiPoint session settings changed"),
+            RdpOutputEvent::RemoteAssistance(event) => debug!(?event, "Remote Assistance event"),
+            RdpOutputEvent::TextInputArea(area) => {
+                trace!(?area, "Text input area changed");
+                self.text_input_area = area;
+                self.place_ime_area();
+            }
+            // The viewer leaves `UriRedirectionConfig::confirm` off: like Windows App, it opens a URI the `.rdp` file's
+            // allow-list covers without asking, so the request only reports the launch.
+            RdpOutputEvent::UriRedirectionRequested(request) => {
+                debug!(request_id = request.request_id(), state = ?request.state(), "Session host asked to open a URI");
+            }
+            RdpOutputEvent::PresentationPriorityChanged { raised } => self.set_presentation_priority(raised),
         }
     }
 }
@@ -1075,6 +1367,16 @@ fn forward_input_event(
     to_session: &dyn Fn(f64, f64) -> Option<ironrdp::input::MousePosition>,
 ) {
     match event {
+        WindowEvent::KeyboardInput { event, .. }
+            if matches!(input_target, InputTarget::Direct(_)) && is_connection_bar_shortcut(input_database, event) =>
+        {
+            // Without the notify channel, the session drops the notification.
+            if let InputTarget::Direct(input_event_sender) = input_target
+                && let Err(error) = input_event_sender.try_send(RdpInputEvent::UiAutomationNotify)
+            {
+                debug!(%error, "Dropping the UI Automation notification");
+            }
+        }
         WindowEvent::KeyboardInput { event, .. } => {
             if let Some(operations) = keyboard_operations(event) {
                 apply_and_send_fast_path_events(input_target, input_database, operations);
@@ -1152,6 +1454,25 @@ fn forward_input_event(
     }
 }
 
+/// Whether `event` presses Home while Ctrl and Alt are held: the shortcut with which Windows App activates its
+/// connection bar and notifies the session over the UI Automation notify channel.
+///
+/// For a session the viewer drives itself, the key stays local, as Ctrl+Alt+Home does in the Remote Desktop clients,
+/// so the session never sees Home pressed and ignores its release. The RPC daemon cannot forward the notification, so
+/// its sessions get the key.
+///
+/// UNTESTED: winit key events cannot be built outside winit, so no test presses the shortcut.
+fn is_connection_bar_shortcut(input_database: &ironrdp::input::Database, event: &event::KeyEvent) -> bool {
+    const CONTROL_LEFT: ironrdp::input::Scancode = ironrdp::input::Scancode::from_u8(false, 0x1D);
+    const ALT_LEFT: ironrdp::input::Scancode = ironrdp::input::Scancode::from_u8(false, 0x38);
+
+    event.physical_key == PhysicalKey::Code(winit::keyboard::KeyCode::Home)
+        && event.state == event::ElementState::Pressed
+        // `ModifiersChanged` reports both modifiers as their left keys.
+        && input_database.is_key_pressed(CONTROL_LEFT)
+        && input_database.is_key_pressed(ALT_LEFT)
+}
+
 /// Releases every key and mouse button the session still holds pressed.
 ///
 /// Returns false when the session input queue is full and nothing was released.
@@ -1223,4 +1544,85 @@ fn mouse_button_operation(state: event::ElementState, button: event::MouseButton
         event::ElementState::Pressed => ironrdp::input::Operation::MouseButtonPressed(mouse_button),
         event::ElementState::Released => ironrdp::input::Operation::MouseButtonReleased(mouse_button),
     })
+}
+
+/// Keeps the local display on while the server's session is active ([MS-RDPERP] 2.2.2.13.1 Power
+/// Display Request), and lets it sleep again when the session goes idle. The request belongs to the
+/// event loop's thread, and ends with the process.
+fn keep_display_on(active: bool) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, SetThreadExecutionState};
+        let state = if active {
+            ES_CONTINUOUS | ES_DISPLAY_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        };
+        // SAFETY: No preconditions; it only changes this thread's power request.
+        if unsafe { SetThreadExecutionState(state) }.0 == 0 {
+            debug!(active, "Unable to change the display power request");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = active;
+}
+
+/// The Windows move and size loops behind RAIL local move and resize.
+#[cfg(windows)]
+mod win32 {
+    use ironrdp_rail::pdu::{MoveSizeType, Rectangle};
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SC_MOVE, SC_SIZE, SendMessageW, WM_SYSCOMMAND};
+    use winit::window::Window;
+
+    /// `HTCAPTION`: a move with the mouse, as when the title bar is dragged.
+    const HTCAPTION: usize = 2;
+
+    /// Runs the window manager's modal move or size loop on `window`, which returns once the
+    /// user lets go, and returns the window's rectangle then.
+    pub(super) fn run_move_size_loop(window: &Window, kind: MoveSizeType) -> Option<Rectangle> {
+        let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else {
+            return None;
+        };
+        let hwnd = HWND(core::ptr::with_exposed_provenance_mut(
+            handle.hwnd.get().cast_unsigned(),
+        ));
+        let (sc_move, sc_size) = (usize::try_from(SC_MOVE).ok()?, usize::try_from(SC_SIZE).ok()?);
+        // SC_SIZE plus the edge, numbered as WMSZ_LEFT (1) to WMSZ_BOTTOMRIGHT (8).
+        let command = match kind {
+            MoveSizeType::Move => sc_move | HTCAPTION,
+            MoveSizeType::KeyMove => sc_move,
+            MoveSizeType::KeySize => sc_size,
+            MoveSizeType::Left => sc_size + 1,
+            MoveSizeType::Right => sc_size + 2,
+            MoveSizeType::Top => sc_size + 3,
+            MoveSizeType::TopLeft => sc_size + 4,
+            MoveSizeType::TopRight => sc_size + 5,
+            MoveSizeType::Bottom => sc_size + 6,
+            MoveSizeType::BottomLeft => sc_size + 7,
+            MoveSizeType::BottomRight => sc_size + 8,
+        };
+        // The window holds the mouse since the button press that led here (winit captures it),
+        // and a mouse move or size loop ends at once unless the capture is released first.
+        //
+        // SAFETY: No preconditions; it releases this thread's mouse capture, if any.
+        if let Err(error) = unsafe { ReleaseCapture() } {
+            tracing::debug!(%error, "Unable to release the mouse capture");
+        }
+        // SAFETY: `hwnd` is a window of this thread, alive while `window` is borrowed; the loop
+        // dispatches messages and returns when the move or resize ends.
+        unsafe { SendMessageW(hwnd, WM_SYSCOMMAND, Some(WPARAM(command)), Some(LPARAM(0))) };
+        let mut rect = RECT::default();
+        // SAFETY: as above, and `rect` is a valid out pointer.
+        unsafe { GetWindowRect(hwnd, &raw mut rect) }.ok()?;
+        let clamp = |value: i32| i16::try_from(value).unwrap_or(if value < 0 { i16::MIN } else { i16::MAX });
+        Some(Rectangle {
+            left: clamp(rect.left),
+            top: clamp(rect.top),
+            right: clamp(rect.right),
+            bottom: clamp(rect.bottom),
+        })
+    }
 }

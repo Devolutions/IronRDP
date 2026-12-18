@@ -1,6 +1,6 @@
 [package]
 name = "ironrdp-graphics"
-version = "0.11.0"
+version = "0.11.2"
 readme = "README.md"
 description = "RDP image processing primitives"
 edition.workspace = true
@@ -20,24 +20,26 @@ doctest = false
 # Internal (PRIVATE!) features used to aid testing.
 # Don't rely on these whatsoever. They may disappear at any time.
 __test = ["dep:visibility"]
+__bench = []
 
 [dependencies]
 bit_field = "0.10"
 bitflags = "2.11"
 bitvec = "1.0"
 ironrdp-core = { path = "../ironrdp-core", version = "0.3" } # public
-ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11", features = ["std"] } # public
+ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11.1", features = ["std"] } # public
 byteorder = "1.5" # TODO: remove
 num-derive.workspace = true # TODO: remove
 num-traits.workspace = true # TODO: remove
 yuv = { version = "0.8", features = ["rdp"] }
-wide = "0.7" # portable SIMD for the inverse DWT (wasm/x86/ARM); `std::simd` is still nightly-only
+wide = "0.7.31" # portable SIMD for the inverse DWT (wasm/x86/ARM); `std::simd` is still nightly-only
 visibility = { version = "0.1", optional = true }
 
 [dev-dependencies]
 bmp = "0.5"
 bytemuck = "1.24"
 expect-test.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true

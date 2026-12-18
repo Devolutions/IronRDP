@@ -57,11 +57,10 @@ Read `ActiveStage.DisplayControlState` after each `Process` call: it moves from 
 `Unavailable` means the channel was not requested.
 `ActiveStage.DisplayControlCapabilities` exposes the server's monitor count and area limits once `Ready`.
 
-## Windows drive redirection
+## Drive redirection
 
-Select one or more directories on the `ConfigBuilder` before building the configuration.
+Select the directories to redirect on the `ConfigBuilder` before building the configuration.
 Each selected directory is announced as a remote drive during RDPDR channel initialization.
-Set `readOnly` to reject remote writes to that drive.
 Drive selection changes require a new connector and connection.
 Replace the example paths and credentials with values for your session.
 The connector advertises a silent RDPSND channel for RDPDR compatibility; it does not play audio.
@@ -75,27 +74,40 @@ builder.SetDesktopSize(1080, 1920);
 builder.ClientName = "IronRdp";
 builder.ClientDir = @"C:\";
 builder.PerformanceFlags = PerformanceFlags.NewDefault();
-builder.AddRedirectedDrive("Projects", @"C:\Users\me\Projects", readOnly: true);
-builder.AddRedirectedDrive("Data", @"D:\Data", readOnly: false);
+if (OperatingSystem.IsWindows())
+{
+    builder.AddRedirectedDrive("Projects", @"C:\Users\me\Projects", readOnly: true);
+    builder.AddRedirectedDrive("Data", @"D:\Data", readOnly: false);
+}
+else
+{
+    builder.AddRedirectedDrive("Shared", "/home/me/Shared", readOnly: false);
+}
 var config = builder.Build();
 var connector = ClientConnector.New(config, "127.0.0.1:3389");
 ```
 
-The root must be an absolute, normalized drive-letter path.
-Relative, parent-directory, UNC, device and verbatim paths are rejected.
-Drive names must be distinct after device-name sanitization and Unicode uppercase conversion.
 The path syntax is checked when adding the drive.
 The directory must exist and be accessible when the server requests file I/O; it is not opened during configuration.
-Remote opens do not follow reparse points, so a root reached through a junction, symbolic link or mount point fails at that time; select the resolved directory instead.
-Drive redirection is supported only on Windows; other platforms return an error.
+Drive redirection is supported only on Windows, Linux and macOS; other platforms return an error.
 
-Call `ActiveStage.PollRdpdrDeferred()` on a short timer, such as every 50 ms, even while the server sends no frames.
+On Windows, the root must be an absolute, normalized drive-letter path.
+Relative, parent-directory, UNC, device and verbatim paths are rejected.
+Drive names must be distinct after device-name sanitization and Unicode uppercase conversion.
+Set `readOnly` to reject remote writes to a drive.
+Remote opens do not follow reparse points, so a root reached through a junction, symbolic link or mount point fails when the server requests file I/O; select the resolved directory instead.
+
+On Linux and macOS, only one drive can be selected, its root must be an absolute path, and `readOnly: true` is rejected.
+Symbolic links on the path of the root are followed, but the server cannot follow one below the root.
+
+On Windows, call `ActiveStage.PollRdpdrDeferred()` on a short timer, such as every 50 ms, even while the server sends no frames.
 Directory notifications and waiting file locks can complete asynchronously, and `Process` drains completions only after incoming frames.
 Serialize polling and `Process` with their transport writes, and write all returned response frames in order before the next operation.
 Dispose each output iterator, output and response frame after use.
 
 Call `ClientConnector.WithStaticChannelRdpdr(computerName, smartCardDeviceId)` to add smartcard redirection.
 That call keeps the drives selected in the configuration.
+On Linux and macOS it fails when a drive is selected.
 Drive IDs start at one, so choose a smartcard device ID that does not match a selected drive.
 Native audio playback can be attached before or after RDPDR without dropping its drive or smartcard configuration.
 
@@ -166,6 +178,25 @@ Linux builds require ALSA development headers.
 The native FFI library requires `libasound` at runtime even when audio is disabled.
 Android audio is unsupported so that the Android API 21 baseline remains usable.
 
+## Native clipboard
+
+Create the clipboard backend for the current system: `WinCliprdr` on Windows, `LinuxCliprdr` on Linux or `MacCliprdr` on macOS.
+On any other system, `New()` throws an `IronRdpException` of kind `WrongOs`.
+Pass `BackendFactory()` to `Connection.Connect`, or attach `BackendFactory().BuildCliprdr()` with `ClientConnector.AttachStaticCliprdr`.
+Pass each message from `NextClipboardMessage()`, which returns null when none is waiting, to `ActiveStage.SubmitClipboardMessage` and write the returned frame.
+Dispose the backend when the session ends.
+
+`LinuxCliprdr` exchanges text and images, not files, over the Wayland data-control protocol or X11.
+`New()` throws when neither can be opened, or when the clipboard does not open within 10 seconds.
+Its messages come from a thread of its own, so read them on a short timer.
+
+`MacCliprdr` exchanges text, images and files.
+Create it, call `Poll()` and dispose it on the main thread; `New()` and `Poll()` throw on any other thread.
+Call `Poll()` every few tens of milliseconds, read the messages after each call, and call `ActiveStage.DriveClipboardTimeouts` every few seconds, writing the frame it returns.
+Disposed on another thread or left to its finalizer, it leaves the content it published on the clipboard and its staged files on disk.
+`Dispose()` waits up to five minutes for Finder to finish copying a pasted file.
+Keep one `MacCliprdr` alive at a time: Finder's file reads reach only the one created last, so files pasted from an earlier one are incomplete.
+
 ## Touch and pen input (MS-RDPEI)
 
 - Attach the channel before connecting: `connector.WithDynamicChannelRdpei(maxTouchContacts, showTouchVisuals)`.
@@ -180,7 +211,7 @@ Android audio is unsupported so that the Android API 21 baseline remains usable.
 ## Migrating from 2026.10.19
 
 - Properties replace the `GetX()` and `SetX()` methods they duplicated.
-- These types are `IDisposable`: `ActiveStage`, `ActiveStageOutput`, `ActiveStageOutputIterator`, `ClientConnectorState`, `ClipboardMessage`, `ClipboardSvcMessage`, `ConnectionResult`, `CredsspProcessGenerator`, `DecodedImage`, `DecodedPointer`, `DirectDvcEvent`, `DirectDvcEventQueue`, `FfiFileContentsResponse`, `FormatDataResponse`, `NativeAudio`, `PenFrameBuilder`, `TouchFrameBuilder`, `VecU8`, `WinCliprdr` and `WriteBuf`.
+- These types are `IDisposable`: `ActiveStage`, `ActiveStageOutput`, `ActiveStageOutputIterator`, `ClientConnectorState`, `ClipboardMessage`, `ClipboardSvcMessage`, `ConnectionResult`, `CredsspProcessGenerator`, `DecodedImage`, `DecodedPointer`, `DirectDvcEvent`, `DirectDvcEventQueue`, `FfiFileContentsResponse`, `FormatDataResponse`, `LinuxCliprdr`, `MacCliprdr`, `NativeAudio`, `PenFrameBuilder`, `TouchFrameBuilder`, `VecU8`, `WinCliprdr` and `WriteBuf`.
   Every other type is released by its finalizer, so drop `using` and `Dispose()` on it.
 - Dispose `WinCliprdr` on the thread that created it, because only that thread can remove its window subclass.
 - Dispose a `CredsspProcessGenerator` before the next call on its `CredsspSequence`.

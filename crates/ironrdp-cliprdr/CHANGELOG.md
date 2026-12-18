@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.9.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-v0.9.0...ironrdp-cliprdr-v0.9.1)] - 2026-12-11
+
+### <!-- 0 -->Security
+
+- Deliver at most the first 1024 formats of a remote Format List to the backend, stopping before the first name longer than 1024 UTF-16 code units or ANSI bytes; `FormatList::get_formats` still decodes the whole list ([#2346](https://github.com/Devolutions/IronRDP/issues/2346)) ([1720fa1958](https://github.com/Devolutions/IronRDP/commit/1720fa1958c91f5fe57a08f8a68dcc286a57f596))
+
+### <!-- 4 -->Bug Fixes
+
+- Keep an incoming locked file list until the peer unlocks it instead of expiring it after upload inactivity, evict the oldest lock past `MAX_LOCKED_FILE_LISTS` instead of refusing the new one, and fail a FileContentsRequest naming an unknown or released lock instead of reading the current clipboard ([#2267](https://github.com/Devolutions/IronRDP/issues/2267)) ([3f9a1149b3](https://github.com/Devolutions/IronRDP/commit/3f9a1149b3f4d5d288106d1f8c502b5f4215276b))
+
+- `Cliprdr::initiate_file_copy` keeps an outgoing lock a download is still using, so the download no longer fails; the lock is released once it has been quiet for 10 seconds and reported through `on_outgoing_locks_cleared` ([#2399](https://github.com/Devolutions/IronRDP/issues/2399)) ([6b32516dde](https://github.com/Devolutions/IronRDP/commit/6b32516dde360b2dadac74db8a7ab72d5b8ade2c))
+
+- Truncate short format names that do not fit their 32-byte field, as MS-RDPECLIP 2.2.3.1.1.1 requires, instead of failing to encode the Format List ([#2621](https://github.com/Devolutions/IronRDP/issues/2621)) ([a17d9355a8](https://github.com/Devolutions/IronRDP/commit/a17d9355a837bc0be5ab63d7f58e3035a70b867b))
+
+
+
 ## [[0.9.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-v0.8.0...ironrdp-cliprdr-v0.9.0)] - 2026-10-27
 
 ### <!-- 7 -->Build

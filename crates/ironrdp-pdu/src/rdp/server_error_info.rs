@@ -69,7 +69,10 @@ impl ErrorInfo {
         }
     }
 
-    fn as_u32(self) -> u32 {
+    /// Returns `errorInfo` from [MS-RDPBCGR] section 2.2.5.1.1, "Set Error Info PDU Data (TS_SET_ERROR_INFO_PDU)".
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/openspecs/windows_protocols/ms-rdpbcgr/a21a1bd9-2303-49c1-90ec-3932435c248c
+    pub fn as_u32(self) -> u32 {
         match self {
             Self::ProtocolIndependentCode(c) => c.as_u32(),
             Self::ProtocolIndependentLicensingCode(c) => c.as_u32(),

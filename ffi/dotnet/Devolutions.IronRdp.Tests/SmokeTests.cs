@@ -109,14 +109,27 @@ internal static class SmokeTests
                 AssertConnectorChannels(connector, "rdpdr", "rdpsnd", "drdynvc");
             });
         }
-        else
+        else if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
         {
-            // oracle: mutant allow redirected drives on unsupported platforms
-            yield return ("drive redirection rejects unsupported platforms", () =>
+            // oracle: mutant discard the drive configured before connector creation
+            yield return ("Unix config with a redirected drive advertises rdpdr and rdpsnd", () =>
             {
-                var builder = ConfigBuilder.New();
-                var error = Throws<IronRdpException>(() => builder.AddRedirectedDrive("Shared", @"C:\shared", true));
-                True(error.Message.Contains("drive redirection is supported only on Windows"), $"error message: {error.Message}");
+                var builder = TlsConfigBuilder();
+                builder.AddRedirectedDrive("Shared", Path.GetTempPath(), false);
+                var connector = ClientConnector.New(builder.Build(), "127.0.0.1:33890");
+
+                AssertConnectorChannels(connector, "rdpdr", "rdpsnd");
+            });
+
+            // oracle: mutant accept a second Unix drive
+            yield return ("Unix config rejects a second redirected drive", () =>
+            {
+                var builder = TlsConfigBuilder();
+                builder.AddRedirectedDrive("Shared", Path.GetTempPath(), false);
+
+                ThrowsWithMessage<IronRdpException>(
+                    () => builder.AddRedirectedDrive("Second", Path.GetTempPath(), false),
+                    "only one redirected drive is supported on Linux and macOS");
             });
         }
 
@@ -742,8 +755,8 @@ internal static class SmokeTests
             var error = Throws<IronRdpLibException>(() =>
                 Connection.SendKdcProxyRequest(client, new Uri(prefix), [0x30, 0x00], timeout.Token).GetAwaiter().GetResult());
             Equal(IronRdpLibExceptionType.KdcRequestFailed, error.ErrorType, "error type");
-            listener.Stop();
-            proxy.GetAwaiter().GetResult();
+            // Closing the chunked response still needs the listener's request queue on Windows.
+            proxy.WaitAsync(timeout.Token).GetAwaiter().GetResult();
         });
 
         // oracle: spec MS-KKDCP 3.1.5.3, a 403 from the proxy is distinguishable from other failures
@@ -1187,6 +1200,53 @@ internal static class SmokeTests
                 var clipboard = WinCliprdr.NewWithFileTransfer(true);
                 True(clipboard.BackendFactory() != null, "backend factory");
                 True(clipboard.NextClipboardMessageTimeout(10) == null, "no message before a session");
+            });
+        }
+
+        if (OperatingSystem.IsLinux())
+        {
+            // The Wayland client opens WAYLAND_SOCKET or else WAYLAND_DISPLAY, and the X11 client opens DISPLAY.
+            bool desktop = new[] { "DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET" }
+                .Any(name => Environment.GetEnvironmentVariable(name) is not null);
+
+            // oracle: mutant LinuxCliprdr::new aborts or returns a clipboard when neither Wayland nor X11 opens
+            if (!desktop)
+            {
+                yield return ("linux clipboard without a desktop is refused", () =>
+                    Throws<IronRdpException>(() => LinuxCliprdr.New()));
+            }
+        }
+        else
+        {
+            // oracle: mutant LinuxCliprdr::new reports another error kind off Linux
+            yield return ("linux clipboard is refused on another system", () =>
+            {
+                var error = Throws<IronRdpException>(() => LinuxCliprdr.New());
+                Equal(IronRdpErrorKind.WrongOs, error.Inner.Kind, "error kind");
+            });
+        }
+
+        if (!OperatingSystem.IsMacOS())
+        {
+            // oracle: mutant MacCliprdr::new reports another error kind off macOS
+            yield return ("macos clipboard is refused on another system", () =>
+            {
+                var error = Throws<IronRdpException>(() => MacCliprdr.New());
+                Equal(IronRdpErrorKind.WrongOs, error.Inner.Kind, "error kind");
+            });
+        }
+
+        if (OperatingSystem.IsMacOS())
+        {
+            // oracle: mutant MacCliprdr::new calls MacClipboard::new outside the main thread, which aborts the process
+            yield return ("macos clipboard is refused outside the main thread", () =>
+                Throws<IronRdpException>(() => Task.Run(() => MacCliprdr.New().Dispose()).GetAwaiter().GetResult()));
+
+            // oracle: mutant MacCliprdr::poll reaches MacClipboard::poll outside the main thread
+            yield return ("macos clipboard poll is refused outside the main thread", () =>
+            {
+                using var clipboard = MacCliprdr.New();
+                Throws<IronRdpException>(() => Task.Run(clipboard.Poll).GetAwaiter().GetResult());
             });
         }
 

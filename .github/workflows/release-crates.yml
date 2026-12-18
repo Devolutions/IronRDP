@@ -1,138 +1,62 @@
 name: Release crates
 
+# Publishes a release prepared with the release-crates skill: run it on the release branch, once its PR is reviewed,
+# with `gh workflow run release-crates.yml --ref <release branch>`.
+# The crates are published from that branch's head, the commit the PR's versions and changelogs describe,
+# so commits landing on master meanwhile belong to the next release; the per-crate tags keep the commit after the branch is gone.
 on:
-  # A merged release PR is published right away.
-  push:
-    branches:
-      - master
-  # The release PR is regenerated once a day, from the head of master at that time.
-  # Regenerating it on every push would close it and discard the review edits it carries.
-  schedule:
-    - cron: '17 4 * * *' # 4:17 AM UTC every day
   workflow_dispatch:
-    inputs:
-      commit:
-        description: Commit to prepare the release PR from (defaults to the head of the selected branch)
-        required: false
-        type: string
+
+# Git asks `gh` for credentials, which hands it the `GH_TOKEN` of the current step, so the bot token reaches only
+# the step that pushes, never a step that builds crates and runs their build scripts.
+env:
+  GIT_CONFIG_COUNT: 2
+  GIT_CONFIG_KEY_0: credential.helper
+  GIT_CONFIG_VALUE_0: ''
+  GIT_CONFIG_KEY_1: credential.helper
+  GIT_CONFIG_VALUE_1: '!gh auth git-credential'
 
 jobs:
-  # Create a PR with the new versions and changelog, preparing the next release.
-  open-pr:
-    name: Open release PR
-    if: ${{ github.event_name != 'push' }}
-    environment: cratesio-publish
-    runs-on: ubuntu-latest
-    concurrency:
-      group: release-plz-${{ github.ref }}
-      cancel-in-progress: false
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ inputs.commit || github.sha }}
-          fetch-depth: 512
-
-      # release-plz bases the release PR on the checked-out branch, so a pinned commit
-      # must not leave HEAD detached.
-      # UNTESTED: release-plz must prepare the PR from this local branch even when it lags
-      # the remote branch; after changing this step, dispatch a run with an older commit
-      # and check that the release PR lists only the changes up to that commit.
-      - name: Check out the pinned commit as the base branch
-        run: git checkout -B '${{ github.ref_name }}'
-
-      - name: Run release-plz
-        id: release-plz
-        uses: Devolutions/actions-public/release-plz@v1
-        with:
-          command: release-pr
-          git-name: Devolutions Bot
-          git-email: bot@devolutions.net
-          github-token: ${{ secrets.DEVOLUTIONSBOT_WRITE_TOKEN }}
-
-      # release-plz chooses each version from the crate's own changes, so a crate that exposes a dependency
-      # taking a breaking release would otherwise get a non-breaking one.
-      - name: Fix versions and update fuzz/Cargo.lock
-        if: ${{ steps.release-plz.outputs.did-open-pr == 'true' }}
-        run: |
-          $prRaw = '${{ steps.release-plz.outputs.pr }}'
-          Write-Host "prRaw: $prRaw"
-
-          $pr = $prRaw | ConvertFrom-Json
-          Write-Host "pr: $pr"
-
-          Write-Host "Fetch branch $($pr.head_branch)"
-          git fetch origin "$($pr.head_branch)"
-
-          Write-Host "Switch to branch $($pr.head_branch)"
-          git checkout "$($pr.head_branch)"
-
-          Write-Host "Fetch release tags"
-          git fetch --tags origin
-
-          Write-Host "Give a breaking release to crates whose public dependencies take one"
-          cargo xtask release check-public-deps --fix
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          Write-Host "Update ./fuzz/Cargo.lock"
-          cargo update --manifest-path ./fuzz/Cargo.toml
-
-          Write-Host "Update last commit"
-          git add --update
-          git commit --amend --no-edit
-
-          Write-Host "Update the release pull request"
-          git push --force
-        shell: pwsh
-
-  # Publish the crates of a merged release PR from the PR's own head commit, the one its
-  # versions and changelogs describe. Master may already hold later changes, which belong
-  # to the next release PR.
   release:
     name: Release crates
-    if: ${{ github.event_name == 'push' }}
     environment: cratesio-publish
     runs-on: ubuntu-latest
+    # One publication at a time: two runs would race to publish and tag the same versions.
+    concurrency:
+      group: release-crates-publish
+      cancel-in-progress: false
     permissions:
       id-token: write
       contents: write
 
     steps:
-      - name: Find the merged release PR
-        id: release-pr
-        env:
-          GH_TOKEN: ${{ secrets.DEVOLUTIONSBOT_WRITE_TOKEN }}
-        run: |
-          $pr = gh api 'repos/${{ github.repository }}/commits/${{ github.sha }}/pulls' --jq '[.[] | select(.merged_at != null and (.head.ref | startswith("release-plz/")))][0].number'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($pr) {
-            Write-Host "Publish release PR #$pr"
-            echo "number=$pr" >> $Env:GITHUB_OUTPUT
-          } else {
-            Write-Host "Not a release PR merge; nothing to publish"
-          }
-        shell: pwsh
-
-      # UNTESTED: release-plz must publish from this detached PR head and tag it, and the next
-      # release PR must still list the changes merged after the PR's base commit; after changing
-      # this job, check both on the first release that follows.
-      - name: Checkout the release PR head
-        if: ${{ steps.release-pr.outputs.number }}
+      # UNTESTED: the next release must still list the changes merged to master after the release branch was cut,
+      # since the tags land on the release branch, outside master's history; check it on the release that follows.
+      - name: Checkout the release branch
         uses: actions/checkout@v6
         with:
-          ref: refs/pull/${{ steps.release-pr.outputs.number }}/head
+          # The existing tags tell which versions are already released, and master tells where the release branch starts.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/install-build-deps
 
       - name: Authenticate with crates.io
-        if: ${{ steps.release-pr.outputs.number }}
         id: auth
         uses: rust-lang/crates-io-auth-action@v1
 
-      - name: Run release-plz
-        if: ${{ steps.release-pr.outputs.number }}
-        uses: Devolutions/actions-public/release-plz@v1
-        with:
-          command: release
-          registry-token: ${{ steps.auth.outputs.token }}
-          # Ensure the published GitHub Release triggers release-binaries.yml.
-          github-token: ${{ secrets.DEVOLUTIONSBOT_WRITE_TOKEN }}
+      - name: Publish the crates
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo xtask release publish -v
+
+      # Runs after a failed publication too, so that the versions it did publish are tagged.
+      # UNTESTED: the tags and GitHub Releases must be pushed with the bot token through `gh auth git-credential`;
+      # after changing this step, check that the next release's GitHub Releases start release-binaries.yml.
+      - name: Tag the published versions
+        if: ${{ !cancelled() }}
+        env:
+          # Pushing as the bot lets the GitHub Releases trigger release-binaries.yml.
+          GH_TOKEN: ${{ secrets.DEVOLUTIONSBOT_WRITE_TOKEN }}
+        run: cargo xtask release tag -v

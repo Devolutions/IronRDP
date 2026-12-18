@@ -19,6 +19,9 @@ Over a TURN relay candidate, the outer network path must carry the 1232-byte RDP
 The relay-only integration test uses a local UDP TURN fixture and verifies an RDPEUDP2 transfer over a nominated relay-to-relay pair.
 Interoperability with a deployed TURN service has not been validated.
 
+`connect_tunnel_over_stream` and `accept_tunnel_over_stream` run the same TLS and tunnel layers over any byte stream the caller already opened, such as the AVD Nano side transport's stream.
+Set `StreamTunnelConfig::main_server_certificate` to require the certificate of the main transport, as the Windows App client does on the side transport.
+
 For a one-shot STUN probe, use `query_server_reflexive_address` and pass the same bound socket to `connect_udp_with_socket`.
 The probe sends one request without retransmission and reports a mapping, not proof that a remote peer can reach that address through its NAT.
 

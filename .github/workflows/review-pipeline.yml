@@ -263,8 +263,6 @@ jobs:
     environment: llm-providers
     strategy:
       fail-fast: false
-      # Provider allocation, not a reviewer cap: more selected IDs simply run in further batches.
-      max-parallel: 3
       matrix:
         reviewer: ${{ fromJSON(inputs.specialist-reviewers) }}
     steps:
@@ -312,8 +310,8 @@ jobs:
         continue-on-error: true
         uses: ./.github/actions/openai-agent
         with:
-          api-key: ${{ secrets.HELMCODE_GLM_API_KEY }}
-          base-url: https://api.helmcode.com/v1
+          api-key: ${{ secrets.OPENROUTER_API_KEY }}
+          base-url: https://openrouter.ai/api/v1
           config-file: .github/pr-automation/agents/${{ matrix.reviewer }}.json
           normalizer: .github/pr-automation/output-normalizer.js#normalizeSpecialist
           validator: .github/pr-automation/agent-validator.js#validateSpecialist
@@ -602,8 +600,8 @@ jobs:
         continue-on-error: true
         uses: ./.github/actions/openai-agent
         with:
-          api-key: ${{ secrets.HELMCODE_GLM_API_KEY }}
-          base-url: https://api.helmcode.com/v1
+          api-key: ${{ secrets.OPENROUTER_API_KEY }}
+          base-url: https://openrouter.ai/api/v1
           config-file: .github/pr-automation/agents/general-reviewer.json
           prompt-context: ${{ steps.plan.outputs.prompt-context }}
           normalizer: .github/pr-automation/output-normalizer.js#normalizeGeneral

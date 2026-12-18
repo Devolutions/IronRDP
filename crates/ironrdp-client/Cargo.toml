@@ -1,6 +1,6 @@
 [package]
 name = "ironrdp-client"
-version = "0.1.0"
+version = "0.2.0"
 readme = "README.md"
 description = "Portable RDP client engine without GPU acceleration"
 edition.workspace = true
@@ -26,7 +26,8 @@ rustls = [
     "ironrdp-tls/rustls",
     "tokio-tungstenite/rustls-tls-native-roots",
     "ironrdp-mstsgu?/rustls",
-    "reqwest?/rustls-tls-native-roots-no-provider",
+    "reqwest?/rustls-no-provider",
+    "ironrdp-tokio/reqwest-rustls-aws-lc-rs",
 ]
 
 native-tls = [
@@ -34,6 +35,7 @@ native-tls = [
     "tokio-tungstenite/native-tls",
     "ironrdp-mstsgu?/native-tls",
     "reqwest?/native-tls",
+    "ironrdp-tokio/reqwest-native-tls",
 ]
 
 sound = [
@@ -41,18 +43,21 @@ sound = [
     "dep:ironrdp-rdpsnd-native",
     "ironrdp-rdpsnd-native/capture",
     "dep:ironrdp-rdpeai",
+    "ironrdp-rdpev-native?/audio",
 ]
 clipboard = ["dep:ironrdp-cliprdr", "dep:ironrdp-cliprdr-native"]
 rdpdr = ["dep:ironrdp-rdpdr", "dep:ironrdp-rdpsnd"]
-smartcard = ["rdpdr"]
+smartcard = ["rdpdr", "ironrdp-mstsgu?/smartcard"]
 gateway = ["dep:ironrdp-mstsgu"]
+# RDP over the UDP side of a Nano TCP/UDP channel bridge, opted into with `.rdp` properties.
+nano = ["dep:ironrdp-rdpnano-tokio", "dep:rand"]
 remote-guard = ["ironrdp-connector/remote-guard", "ironrdp-tokio/remote-guard"]
 qoi = ["ironrdp-connector/qoi", "ironrdp-session/qoi"]
 qoiz = ["qoiz-zstd"]
 qoiz-zrip = ["ironrdp-connector/qoiz", "ironrdp-session/qoiz-zrip"]
 qoiz-zstd = ["ironrdp-connector/qoiz", "ironrdp-session/qoiz-zstd"]
 dvc-pipe-proxy = ["dep:ironrdp-dvc-pipe-proxy"]
-dvc-com-plugin = ["dep:ironrdp-dvc-com-plugin"]
+dvc-com-plugin = ["dep:ironrdp-dvc-com-plugin", "windows/Win32_System_Registry"]
 # Prefer System32\webauthn.dll via the DVC COM plugin host (MSTSC parity / hash-only hosts).
 # Keep the pure-Rust RDPEWA path as a fallback when the COM plugin is unavailable.
 webauthn = ["dep:ironrdp-rdpewa", "dep:ironrdp-rdpewa-native", "dvc-com-plugin"]
@@ -64,9 +69,11 @@ telemetry = ["dep:ironrdp-rdpet"]
 text-input = ["dep:ironrdp-rdpetxt"]
 # Windows MultiPoint audio level and drive letter persistence channels (MS-RDPADRV).
 multipoint = ["dep:ironrdp-rdpadrv"]
+# Windows Remote Assistance as the expert: invitations, the remdesk channel and the encomsp channel.
+remote-assistance = ["dep:ironrdp-assistance"]
 core-input = ["dep:ironrdp-rdpeci"]
 # Windows 365 battery status, power request, screen capture redirection, and virtual desktop control channels.
-w365 = ["dep:ironrdp-w365"]
+w365 = ["dep:ironrdp-w365", "windows/Win32_System_Registry"]
 # MS-RDPEVOR video optimized remoting with MS-RDPEGT geometry tracking. The channels are only
 # registered when an H.264 decoder is available: Media Foundation's on Windows by default.
 video = ["dep:ironrdp-rdpevor", "dep:ironrdp-rdpegt"]
@@ -79,6 +86,25 @@ camera = ["dep:ironrdp-rdpecam", "dep:ironrdp-rdpecam-native"]
 usb = ["dep:ironrdp-rdpeusb", "dep:ironrdp-rdpeusb-native"]
 # MS-RDPEPNP Plug and Play device redirection through an embedder-supplied backend.
 pnp = ["dep:ironrdp-rdpepnp"]
+# Audio endpoint redirection (RDPAUDIO_DEVICE_ENUMERATOR, RDPAUDIO_OUTPUT_DATA, RDPAUDIO_INPUT_DATA): playback and
+# capture on several local devices, registered only when enabled in the configuration.
+audio-endpoints = ["sound", "dep:ironrdp-rdpaudio", "ironrdp-rdpsnd-native/endpoints"]
+# TWAIN scanner redirection through the 64-bit TWAIN data source manager. Windows only.
+twain = ["dep:ironrdp-rdptwain", "dep:ironrdp-rdptwain-native"]
+# MS-RDPEXPS Easy Print: redirected printers print XPS through the local drivers. Windows only.
+easy-print = ["rdpdr", "dep:ironrdp-rdpexps", "dep:ironrdp-rdpdr-native"]
+# Windows App's ShellExecute redirection (URI launch within an allow-list) and RemoteApp auxiliary redirection
+# channels, each registered only when enabled in the configuration.
+rdsredir = ["dep:ironrdp-rdsext", "dep:ironrdp-rdsext-native"]
+# Windows App's UI Automation notify, named pipe redirection and monitor configuration channels, each registered only
+# when enabled in the configuration.
+rdsext = ["dep:ironrdp-rdsext", "dep:ironrdp-rdsext-native"]
+# MS-RDPEV TSMF video redirection, registered only when enabled in the configuration. Media Foundation decodes on
+# Windows; elsewhere every format is reported as unsupported and the server keeps rendering the media.
+tsmf = ["dep:ironrdp-rdpev", "dep:ironrdp-rdpev-native"]
+# Azure Virtual Desktop multimedia redirection (com.microsoft.rdc.dvc.mmr.1), registered only when enabled in the
+# configuration and when the platform has media decoders (Media Foundation on Windows).
+mmr = ["dep:ironrdp-mmr", "dep:ironrdp-rdpev", "dep:ironrdp-rdpev-native", "ironrdp-rdpev-native/mmr"]
 cloud = [
     "dep:base64",
     "dep:picky",
@@ -92,6 +118,18 @@ udp = [
     "dep:ironrdp-rdpeudp-tokio",
     "ironrdp-rdpeudp-tokio/rustls-aws-lc-rs",
 ]
+# MS-RDPEMT tunnel over the AVD Nano side transport (ICE) beside a gateway connection, opted into with the
+# `ironrdp_nano_side_transport:i:1` property.
+nano-side = ["nano", "udp", "gateway", "dep:ironrdp-rdpnano", "dep:rand", "ironrdp-rdpeudp-tokio/ice"]
+# Nano transport capability during Azure Virtual Desktop orchestration, opted into with the `ironrdp_nano_transport:i:1`
+# property.
+avd-nano = ["gateway", "entra-auth", "dep:ironrdp-rdpnano"]
+# DirectStream transport during Azure Virtual Desktop orchestration, opted into with the `ironrdp_avd_directstream:i:1`
+# property: the session runs over a data channel the calling service sets up, falling back to the gateway.
+avd-directstream = ["gateway", "entra-auth", "dep:ironrdp-directstream", "dep:ironrdp-directstream-tokio"]
+# DirectStream graphics (Microsoft::Windows::RDS::DsGfx): video of an Azure Virtual Desktop session over DirectStream,
+# decoded with the H.264 decoder, registered only when enabled in the configuration.
+dsgfx = ["avd-directstream"]
 entra-auth = [
     "dep:base64",
     "dep:picky",
@@ -99,11 +137,38 @@ entra-auth = [
     "dep:reqwest",
     "dep:serde",
     "dep:serde_json",
-    "dep:windows",
     "dep:zeroize",
+    "windows/Foundation_Collections",
+    "windows/Security_Authentication_Web_Core",
+    "windows/Security_Credentials",
+    "windows/Win32_System_Console",
+    "windows/Win32_System_WinRT",
+    "windows/Win32_UI_WindowsAndMessaging",
 ]
 
+# RemoteApp over the Microsoft::Windows::RDS::RAIL dynamic channel, registered only when enabled in the configuration.
+rail-dvc = ["ironrdp-rail/dvc"]
+
+# WSLg's shared-memory RemoteApp windows (graphics redirection); Windows only.
+wslg = ["dep:ironrdp-gfxredir", "windows/Win32_System_Memory"]
+
+# Microsoft Teams media optimization channels, each registered only when enabled in the configuration:
+# WebRTC redirection on the webrtc-rs stack, with video placed through MS-RDPEGT geometry tracking and no audio devices,
+teams-webrtc = [
+    "dep:ironrdp-teamsredir-native",
+    "ironrdp-teamsredir-native/webrtc",
+    "dep:ironrdp-rdpegt",
+]
+# WebRTC redirection with the microphones and speakers offered to calls, through the sound devices,
+teams-webrtc-audio = ["teams-webrtc", "ironrdp-teamsredir-native/audio"]
+# the call remoting page in WebView2 (Windows only),
+teams-webview = ["dep:ironrdp-teamsredir-native", "ironrdp-teamsredir-native/webview"]
+# and the SlimCore handshake, which declines to load SlimCore.
+teams-slimcore = ["dep:ironrdp-teamsredir-native"]
+
 all = [
+    "wslg",
+    "rail-dvc",
     "sound",
     "clipboard",
     "rdpdr",
@@ -117,13 +182,29 @@ all = [
     "telemetry",
     "text-input",
     "multipoint",
+    "remote-assistance",
     "core-input",
     "w365",
     "camera",
     "video",
     "udp",
+    "nano",
+    "nano-side",
+    "avd-nano",
+    "avd-directstream",
+    "dsgfx",
     "usb",
     "pnp",
+    "audio-endpoints",
+    "twain",
+    "easy-print",
+    "rdsredir",
+    "rdsext",
+    "tsmf",
+    "teams-webrtc-audio",
+    "teams-webview",
+    "teams-slimcore",
+    "mmr",
     "cloud",
     "entra-auth",
 ]
@@ -134,22 +215,22 @@ ironrdp-core = { path = "../ironrdp-core", version = "0.3", features = ["alloc"]
 ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11" } # public
 ironrdp-svc = { path = "../ironrdp-svc", version = "0.10" } # public
 ironrdp-dvc = { path = "../ironrdp-dvc", version = "0.10" } # public
-ironrdp-connector = { path = "../ironrdp-connector", version = "0.12" } # public
-ironrdp-session = { path = "../ironrdp-session", version = "0.13" } # public
-ironrdp-graphics = { path = "../ironrdp-graphics", version = "0.11" } # public
-ironrdp-displaycontrol = { path = "../ironrdp-displaycontrol", version = "0.10" }
+ironrdp-connector = { path = "../ironrdp-connector", version = "0.13.0" } # public
+ironrdp-session = { path = "../ironrdp-session", version = "0.14.1" } # public
+ironrdp-graphics = { path = "../ironrdp-graphics", version = "0.11.2" } # public
+ironrdp-displaycontrol = { path = "../ironrdp-displaycontrol", version = "0.11" }
 ironrdp-echo = { path = "../ironrdp-echo", version = "0.6" }
 ironrdp-egfx = { path = "../ironrdp-egfx", version = "0.5" } # public
 ironrdp-rdpei = { path = "../ironrdp-rdpei", version = "0.3" } # public
 ironrdp-rdpeudp = { path = "../ironrdp-rdpeudp", version = "0.1", optional = true }
-ironrdp-rdpeudp-tokio = { path = "../ironrdp-rdpeudp-tokio", version = "0.2", optional = true }
+ironrdp-rdpeudp-tokio = { path = "../ironrdp-rdpeudp-tokio", version = "0.3.0", optional = true } # public
 ironrdp-tls = { path = "../ironrdp-tls", version = "0.3" } # public
-ironrdp-tokio = { path = "../ironrdp-tokio", version = "0.12", features = ["reqwest"] }
+ironrdp-tokio = { path = "../ironrdp-tokio", version = "0.13.0", features = ["reqwest"] }
 ironrdp-rdcleanpath = { path = "../ironrdp-rdcleanpath", version = "0.3" }
-ironrdp-vmconnect = { path = "../ironrdp-vmconnect", version = "0.2", optional = true }
-ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.3" } # public
+ironrdp-vmconnect = { path = "../ironrdp-vmconnect", version = "0.2.0", optional = true }
+ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.4" } # public
 ironrdp-propertyset = { path = "../ironrdp-propertyset", version = "0.1" } # public
-ironrdp-rail = { path = "../ironrdp-rail", version = "0.3" }
+ironrdp-rail = { path = "../ironrdp-rail", version = "0.3" } # public
 ironrdp-rdpemsc = { path = "../ironrdp-rdpemsc", version = "0.1.0" }
 ironrdp-rdpeci = { path = "../ironrdp-rdpeci", version = "0.1.0", optional = true }
 
@@ -157,23 +238,32 @@ ironrdp-rdpeci = { path = "../ironrdp-rdpeci", version = "0.1.0", optional = tru
 ironrdp-cliprdr = { path = "../ironrdp-cliprdr", version = "0.9", optional = true } # public
 ironrdp-rdpdr = { path = "../ironrdp-rdpdr", version = "0.9", optional = true } # public
 ironrdp-rdpsnd = { path = "../ironrdp-rdpsnd", version = "0.11", optional = true }
-ironrdp-rdpeai = { path = "../ironrdp-rdpeai", version = "0.2", optional = true }
-ironrdp-rdpel = { path = "../ironrdp-rdpel", version = "0.0.2", optional = true }
+ironrdp-rdpeai = { path = "../ironrdp-rdpeai", version = "0.3", optional = true }
+ironrdp-rdpel = { path = "../ironrdp-rdpel", version = "0.0.3", optional = true }
 ironrdp-rdpet = { path = "../ironrdp-rdpet", version = "0.1", optional = true } # public
 ironrdp-rdpetxt = { path = "../ironrdp-rdpetxt", version = "0.1.0", optional = true }
 ironrdp-rdpadrv = { path = "../ironrdp-rdpadrv", version = "0.1.0", optional = true } # public
+ironrdp-assistance = { path = "../ironrdp-assistance", version = "0.1.0", optional = true } # public
 ironrdp-w365 = { path = "../ironrdp-w365", version = "0.1", optional = true } # public
 ironrdp-rdpegt = { path = "../ironrdp-rdpegt", version = "0.2", optional = true }
 ironrdp-rdpevor = { path = "../ironrdp-rdpevor", version = "0.2", optional = true }
 ironrdp-rdpeusb = { path = "../ironrdp-rdpeusb", version = "0.2", optional = true }
 ironrdp-rdpepnp = { path = "../ironrdp-rdpepnp", version = "0.1", optional = true } # public
+ironrdp-rdpaudio = { path = "../ironrdp-rdpaudio", version = "0.1.0", optional = true }
+ironrdp-rdptwain = { path = "../ironrdp-rdptwain", version = "0.1.0", optional = true }
 
 # Optional backend crates (activated by features above)
-ironrdp-rdpsnd-native = { path = "../ironrdp-rdpsnd-native", version = "0.8", optional = true } # public
+ironrdp-rdpsnd-native = { path = "../ironrdp-rdpsnd-native", version = "0.9", optional = true } # public
 ironrdp-cliprdr-native = { path = "../ironrdp-cliprdr-native", version = "0.9", optional = true }
-ironrdp-mstsgu = { path = "../ironrdp-mstsgu", version = "0.1.0", optional = true }
+ironrdp-mstsgu = { path = "../ironrdp-mstsgu", version = "0.1.1", optional = true } # public
+ironrdp-rdpnano = { path = "../ironrdp-rdpnano", version = "0.1.0", optional = true }
+ironrdp-rdpnano-tokio = { path = "../ironrdp-rdpnano-tokio", version = "0.1.0", optional = true }
+ironrdp-directstream = { path = "../ironrdp-directstream", version = "0.1.0", optional = true } # public
+ironrdp-directstream-tokio = { path = "../ironrdp-directstream-tokio", version = "0.1.0", optional = true }
 ironrdp-dvc-pipe-proxy = { path = "../ironrdp-dvc-pipe-proxy", version = "0.7", optional = true }
 ironrdp-rdpeusb-native = { path = "../ironrdp-rdpeusb-native", version = "0.1", optional = true } # public
+ironrdp-rdptwain-native = { path = "../ironrdp-rdptwain-native", version = "0.1.0", optional = true } # public
+ironrdp-teamsredir-native = { path = "../ironrdp-teamsredir-native", version = "0.1.0", optional = true } # public
 
 # Logging
 tracing = { version = "0.1", features = ["log"] }
@@ -188,34 +278,45 @@ anyhow = "1"
 smallvec = "1.15"
 url = "2" # public
 x509-cert = { version = "0.3", default-features = false, features = ["std"] }
-reqwest = { version = "0.12.28", default-features = false, features = ["system-proxy"], optional = true } # public
+reqwest = { version = "0.13", default-features = false, features = ["system-proxy"], optional = true } # public
 rustls-native-certs = { version = "0.8", optional = true }
-picky = { version = "=7.0.0-rc.27", features = ["time_conversion"], optional = true }
+picky = { version = "=7.0.0-rc.31", features = ["time_conversion"], optional = true }
 base64 = { version = "0.22", optional = true }
 rand = { version = "0.9", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
-serde_json = { version = "1", optional = true } # public
+serde_json = { version = "1.0.50", optional = true } # public
 zeroize = { version = "1", optional = true }
 
+# RDS extension channels
+ironrdp-rdsext = { path = "../ironrdp-rdsext", version = "0.1.0", optional = true } # public
+ironrdp-rdsext-native = { path = "../ironrdp-rdsext-native", version = "0.1.0", optional = true } # public
+# TSMF video redirection
+ironrdp-rdpev = { path = "../ironrdp-rdpev", version = "0.1.0", optional = true }
+ironrdp-rdpev-native = { path = "../ironrdp-rdpev-native", version = "0.1.0", optional = true }
+ironrdp-mmr = { path = "../ironrdp-mmr", version = "0.1.0", optional = true }
+
 [target.'cfg(windows)'.dependencies]
+# WSLg maps its shared memory sections with Win32 APIs.
+ironrdp-gfxredir = { path = "../ironrdp-gfxredir", version = "0.1.0", optional = true }
 ironrdp-dvc-com-plugin = { path = "../ironrdp-dvc-com-plugin", version = "0.3", optional = true }
-ironrdp-rdpewa = { path = "../ironrdp-rdpewa", version = "0.2", optional = true }
-ironrdp-rdpewa-native = { path = "../ironrdp-rdpewa-native", version = "0.2", optional = true }
+ironrdp-rdpewa = { path = "../ironrdp-rdpewa", version = "0.3", optional = true }
+ironrdp-rdpewa-native = { path = "../ironrdp-rdpewa-native", version = "0.3", optional = true }
 ironrdp-rdpecam = { path = "../ironrdp-rdpecam", version = "0.2", optional = true }
 ironrdp-rdpecam-native = { path = "../ironrdp-rdpecam-native", version = "0.2", optional = true }
 ironrdp-egfx-native = { path = "../ironrdp-egfx-native", version = "0.2" }
-windows = { version = "0.62", features = [
-    "Foundation_Collections",
-    "Security_Authentication_Web_Core",
-    "Security_Credentials",
-    "Win32_Foundation",
-    "Win32_System_Console",
-    "Win32_System_WinRT",
-    "Win32_UI_WindowsAndMessaging",
-], optional = true }
+ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.9", optional = true }
+ironrdp-rdpexps = { path = "../ironrdp-rdpexps", version = "0.1.0", optional = true }
+socket2 = "0.6"
+uuid = "1"
+# The local time zone comes from Win32; the features that need more of the API add it.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Time"] }
 
 [dev-dependencies]
 rstest.workspace = true
 
 [lints]
 workspace = true
+
+[package.metadata.release]
+# ironrdp-tls, which this crate depends on without a default backend, does not compile without one.
+publish-features = ["rustls"]

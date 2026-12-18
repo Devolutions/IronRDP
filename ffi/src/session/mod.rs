@@ -721,6 +721,18 @@ pub mod ffi {
         /// The ID of the remote session, reported with a completed logon.
         /// Use `get_session_id()` to retrieve it.
         SessionId = 18,
+        /// The toggle keys that are on in the session.
+        /// Use `get_keyboard_indicators()` to retrieve the `ledFlags` value.
+        KeyboardIndicators = 19,
+        /// The state of the session's Input Method Editor.
+        /// Use `get_ime_state()` and `get_ime_conversion_mode()` to retrieve it.
+        KeyboardImeStatus = 20,
+        /// The server asked for a beep.
+        /// Use `get_sound_duration()` and `get_sound_frequency()` to retrieve it.
+        PlaySound = 21,
+        /// Progress of a broker preparing the session.
+        /// Use `get_server_status_code()` to retrieve the status code.
+        ServerStatus = 22,
     }
 
     impl ActiveStageOutput {
@@ -752,6 +764,10 @@ pub mod ffi {
                 ironrdp::session::ActiveStageOutput::LogonErrors(_) => ActiveStageOutputType::LogonErrors,
                 ironrdp::session::ActiveStageOutput::SessionId(_) => ActiveStageOutputType::SessionId,
                 ironrdp::session::ActiveStageOutput::ServerRedirection(_) => ActiveStageOutputType::ServerRedirection,
+                ironrdp::session::ActiveStageOutput::KeyboardIndicators(_) => ActiveStageOutputType::KeyboardIndicators,
+                ironrdp::session::ActiveStageOutput::KeyboardImeStatus(_) => ActiveStageOutputType::KeyboardImeStatus,
+                ironrdp::session::ActiveStageOutput::PlaySound(_) => ActiveStageOutputType::PlaySound,
+                ironrdp::session::ActiveStageOutput::ServerStatus(_) => ActiveStageOutputType::ServerStatus,
             }
         }
 
@@ -830,6 +846,73 @@ pub mod ffi {
             match &self.0 {
                 ironrdp::session::ActiveStageOutput::SessionId(session_id) => Ok(*session_id),
                 _ => Err(IncorrectEnumTypeError::on_variant("SessionId")
+                    .of_enum("ActiveStageOutput")
+                    .into()),
+            }
+        }
+
+        /// The `ledFlags` of a Set Keyboard Indicators PDU: scroll lock 0x1, num lock 0x2,
+        /// caps lock 0x4 and kana lock 0x8.
+        #[diplomat::attr(auto, getter = "keyboard_indicators")]
+        pub fn get_keyboard_indicators(&self) -> Result<u16, Box<IronRdpError>> {
+            match &self.0 {
+                ironrdp::session::ActiveStageOutput::KeyboardIndicators(indicators) => Ok(indicators.bits()),
+                _ => Err(IncorrectEnumTypeError::on_variant("KeyboardIndicators")
+                    .of_enum("ActiveStageOutput")
+                    .into()),
+            }
+        }
+
+        /// `IME_STATE_CLOSED` (0) or `IME_STATE_OPEN` (1).
+        #[diplomat::attr(auto, getter = "ime_state")]
+        pub fn get_ime_state(&self) -> Result<u32, Box<IronRdpError>> {
+            match &self.0 {
+                ironrdp::session::ActiveStageOutput::KeyboardImeStatus(status) => Ok(status.ime_state),
+                _ => Err(IncorrectEnumTypeError::on_variant("KeyboardImeStatus")
+                    .of_enum("ActiveStageOutput")
+                    .into()),
+            }
+        }
+
+        /// The IME conversion mode flags (`IME_CMODE_*`).
+        #[diplomat::attr(auto, getter = "ime_conversion_mode")]
+        pub fn get_ime_conversion_mode(&self) -> Result<u32, Box<IronRdpError>> {
+            match &self.0 {
+                ironrdp::session::ActiveStageOutput::KeyboardImeStatus(status) => Ok(status.ime_conv_mode),
+                _ => Err(IncorrectEnumTypeError::on_variant("KeyboardImeStatus")
+                    .of_enum("ActiveStageOutput")
+                    .into()),
+            }
+        }
+
+        /// The beep duration in milliseconds.
+        #[diplomat::attr(auto, getter = "sound_duration")]
+        pub fn get_sound_duration(&self) -> Result<u32, Box<IronRdpError>> {
+            match &self.0 {
+                ironrdp::session::ActiveStageOutput::PlaySound(sound) => Ok(sound.duration),
+                _ => Err(IncorrectEnumTypeError::on_variant("PlaySound")
+                    .of_enum("ActiveStageOutput")
+                    .into()),
+            }
+        }
+
+        /// The beep frequency in hertz.
+        #[diplomat::attr(auto, getter = "sound_frequency")]
+        pub fn get_sound_frequency(&self) -> Result<u32, Box<IronRdpError>> {
+            match &self.0 {
+                ironrdp::session::ActiveStageOutput::PlaySound(sound) => Ok(sound.frequency),
+                _ => Err(IncorrectEnumTypeError::on_variant("PlaySound")
+                    .of_enum("ActiveStageOutput")
+                    .into()),
+            }
+        }
+
+        /// The `statusCode` of a Status Info PDU (MS-RDPBCGR 2.2.5.2).
+        #[diplomat::attr(auto, getter = "server_status_code")]
+        pub fn get_server_status_code(&self) -> Result<u32, Box<IronRdpError>> {
+            match &self.0 {
+                ironrdp::session::ActiveStageOutput::ServerStatus(status) => Ok(status.0),
+                _ => Err(IncorrectEnumTypeError::on_variant("ServerStatus")
                     .of_enum("ActiveStageOutput")
                     .into()),
             }
@@ -1049,5 +1132,91 @@ mod tests {
         assert_eq!(monitor.get_bottom(), 599);
         assert!(monitor.is_primary());
         assert!(monitors.next().is_none());
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.8.2.1.1 (ledFlags)
+    #[test]
+    fn active_stage_output_exposes_keyboard_indicators() {
+        use ironrdp::pdu::rdp::server_notifications::KeyboardIndicators;
+
+        let output = ActiveStageOutput(ironrdp::session::ActiveStageOutput::KeyboardIndicators(
+            KeyboardIndicators::NUM_LOCK | KeyboardIndicators::CAPS_LOCK,
+        ));
+
+        assert!(matches!(
+            output.get_enum_type(),
+            ActiveStageOutputType::KeyboardIndicators
+        ));
+        assert_eq!(output.get_keyboard_indicators().ok(), Some(0x0006));
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.8.2.2.1 (imeState, imeConvMode)
+    #[test]
+    fn active_stage_output_exposes_ime_status() {
+        use ironrdp::pdu::rdp::server_notifications::SetKeyboardImeStatusPdu;
+
+        let output = ActiveStageOutput(ironrdp::session::ActiveStageOutput::KeyboardImeStatus(
+            SetKeyboardImeStatusPdu {
+                unit_id: 0,
+                ime_state: 1,
+                ime_conv_mode: 0x19,
+            },
+        ));
+
+        assert!(matches!(
+            output.get_enum_type(),
+            ActiveStageOutputType::KeyboardImeStatus
+        ));
+        assert_eq!(output.get_ime_state().ok(), Some(1));
+        assert_eq!(output.get_ime_conversion_mode().ok(), Some(0x19));
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.9.1.1.5.1 (duration, frequency)
+    #[test]
+    fn active_stage_output_exposes_play_sound() {
+        use ironrdp::pdu::rdp::server_notifications::PlaySoundPdu;
+
+        let output = ActiveStageOutput(ironrdp::session::ActiveStageOutput::PlaySound(PlaySoundPdu {
+            duration: 250,
+            frequency: 440,
+        }));
+
+        assert!(matches!(output.get_enum_type(), ActiveStageOutputType::PlaySound));
+        assert_eq!(output.get_sound_duration().ok(), Some(250));
+        assert_eq!(output.get_sound_frequency().ok(), Some(440));
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.5.2 (statusCode)
+    #[test]
+    fn active_stage_output_exposes_server_status() {
+        use ironrdp::pdu::rdp::server_notifications::StatusCode;
+
+        let output = ActiveStageOutput(ironrdp::session::ActiveStageOutput::ServerStatus(StatusCode(0x0403)));
+
+        assert!(matches!(output.get_enum_type(), ActiveStageOutputType::ServerStatus));
+        assert_eq!(output.get_server_status_code().ok(), Some(0x0403));
+    }
+
+    // oracle: mutant guard against a notification getter reading another output; the kind comes from
+    // `From<IncorrectEnumTypeError> for Box<IronRdpError>` in ffi/src/error.rs
+    #[test]
+    fn notification_getters_reject_other_outputs() {
+        let output = ActiveStageOutput(ironrdp::session::ActiveStageOutput::ResponseFrame(vec![1]));
+
+        let kinds = [
+            ("keyboard_indicators", output.get_keyboard_indicators().err()),
+            ("ime_state", output.get_ime_state().err()),
+            ("ime_conversion_mode", output.get_ime_conversion_mode().err()),
+            ("sound_duration", output.get_sound_duration().err()),
+            ("sound_frequency", output.get_sound_frequency().err()),
+            ("server_status_code", output.get_server_status_code().err()),
+        ]
+        .map(|(getter, error)| (getter, error.map(|error| error.get_kind())));
+
+        let wrong: Vec<_> = kinds
+            .iter()
+            .filter(|(_, kind)| !matches!(kind, Some(IronRdpErrorKind::IncorrectEnumType)))
+            .collect();
+        assert!(wrong.is_empty(), "getters that accepted another output: {wrong:?}");
     }
 }

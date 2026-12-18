@@ -98,6 +98,17 @@ impl UrbdrcControlServerBackend for UsbControlHandle {
 }
 
 /// Handle used by a device backend to send server-to-client requests.
+///
+/// # Completion order
+///
+/// Within one device, the completions of submitted requests become available,
+/// each request's [`CompletionFut`] becoming ready, in the order the client
+/// reports them; the handle never reorders them. USB completes the transfers of
+/// one pipe in submission order, so as long as the client reports completions
+/// as USB completes them, the completions of one pipe become available in
+/// submission order.
+///
+/// Requests that end because the device channel closes are not ordered.
 #[derive(Debug, Clone)]
 pub struct UsbDeviceHandle {
     sender: UnboundedSender<ServerEvent>,
@@ -1385,7 +1396,7 @@ struct RawPending {
 
 /// Identity and completion channel of one in-flight I/O request.
 #[derive(Debug)]
-pub(crate) struct PendingIo {
+pub struct PendingIo {
     pub(super) rx: oneshot::Receiver<CompletionData>,
     pub(super) id: RequestId,
 }

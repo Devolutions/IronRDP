@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.3.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-format-v0.3.0...ironrdp-cliprdr-format-v0.3.1)] - 2026-12-11
+
+### <!-- 4 -->Bug Fixes
+
+- `dib_to_png` and `validate_dib` accept a 32-bit `CF_DIB` with `BI_BITFIELDS` compression and the standard color masks, as Windows commonly supplies ([#2374](https://github.com/Devolutions/IronRDP/issues/2374)) ([4134dc272f](https://github.com/Devolutions/IronRDP/commit/4134dc272f6baa2fad86cd0301bdf1a7ce895847))
+
+- `dibv5_to_png` and `validate_dibv5` skip the color masks Windows repeats after the `BITMAPV5HEADER`, instead of reading them as the first three pixels and cutting off the end of the bitmap ([#2556](https://github.com/Devolutions/IronRDP/issues/2556)) ([de06d44ed4](https://github.com/Devolutions/IronRDP/commit/de06d44ed4c792f744c89e160098ac48315d9ac5))
+
+- `cf_html_to_plain_html` and `validate_cf_html` accept whitespace before the `-->` of the fragment markers, as the Windows 11 Photos app writes them ([#2522](https://github.com/Devolutions/IronRDP/issues/2522)) ([e0922382ee](https://github.com/Devolutions/IronRDP/commit/e0922382ee4ee641044e88befd3613fcc7ac56f9))
+
+
+
 ## [[0.3.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-format-v0.2.0...ironrdp-cliprdr-format-v0.3.0)] - 2026-10-23
 
 ### <!-- 1 -->Features

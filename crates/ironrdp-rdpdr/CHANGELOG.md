@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.9.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpdr-v0.9.0...ironrdp-rdpdr-v0.9.1)] - 2026-12-11
+
+### <!-- 1 -->Features
+
+- `RdpdrServer` sends the Server User Logged On PDU after the Client Core Capability Response when the client advertises `RDPDR_USER_LOGGEDON_PDU`, so clients that wait for logon before announcing drives can redirect them ([#2440](https://github.com/Devolutions/IronRDP/issues/2440)) ([2e65d08181](https://github.com/Devolutions/IronRDP/commit/2e65d08181c59f13af7c6783df244b59ce2b0aa5))
+
+- Add `RdpdrServerBackend::max_message_size`, `try_on_device_remove` and `on_reinitialize`, with defaults that keep the previous behavior, so a server backend can bound static-channel reassembly and end the channel when it cannot release removed devices ([#2440](https://github.com/Devolutions/IronRDP/issues/2440)) ([2e65d08181](https://github.com/Devolutions/IronRDP/commit/2e65d08181c59f13af7c6783df244b59ce2b0aa5))
+
+- Add `CoreCapability::supports_user_logged_on`, `DeviceAnnounceHeader::device_type`, `ClientDriveSetInformationResponse::device_io_reply` and `ClientDriveSetInformationResponse::length` ([#2440](https://github.com/Devolutions/IronRDP/issues/2440)) ([2e65d08181](https://github.com/Devolutions/IronRDP/commit/2e65d08181c59f13af7c6783df244b59ce2b0aa5))
+
+- Add `DeviceAnnounceHeader::announced_drive_name`, which returns the name a drive announce carries in DeviceData for a given drive name ([#2542](https://github.com/Devolutions/IronRDP/issues/2542)) ([681beda4d5](https://github.com/Devolutions/IronRDP/commit/681beda4d56300212c8dbea32eb56c665d8036dc))
+
+- Add `RdpdrServer::drive_request`, which returns a `RegisteredDriveRequest` holding the CompletionId assigned to a drive request with its encoded messages, so a completion can be matched to its request ([#2645](https://github.com/Devolutions/IronRDP/issues/2645)) ([cbaef504ee](https://github.com/Devolutions/IronRDP/commit/cbaef504ee0615c24b483868993dae186a848a77))
+
+### <!-- 4 -->Bug Fixes
+
+- Announce a drive's name in DeviceData as null-terminated UTF-8 instead of UTF-16, so Windows shows the whole name instead of its first letter; NUL, a colon before the end and the characters MS-RDPEFS forbids in PreferredDosName become `_` ([#2342](https://github.com/Devolutions/IronRDP/issues/2342)) ([4cd9d45060](https://github.com/Devolutions/IronRDP/commit/4cd9d45060df01c731f5d814537ecd86d425190d)) ([#2383](https://github.com/Devolutions/IronRDP/issues/2383)) ([16866d1272](https://github.com/Devolutions/IronRDP/commit/16866d127221faa28605fd8e95592beea4e68cb7))
+
+- Send an empty Device List Announce after the Client ID Confirm when no device is ready, as MS-RDPEFS 3.1.3 requires, so Windows servers start audio playback in sessions without redirected devices ([#2480](https://github.com/Devolutions/IronRDP/issues/2480)) ([e62f01c824](https://github.com/Devolutions/IronRDP/commit/e62f01c824a0f450bd3267879a3d3682bfb1c1a2))
+
+
+
 ## [[0.9.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpdr-v0.8.0...ironrdp-rdpdr-v0.9.0)] - 2026-10-27
 
 ### <!-- 4 -->Bug Fixes

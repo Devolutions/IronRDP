@@ -7,11 +7,15 @@ mod autodetect;
 mod credssp_auth;
 mod debug_redaction;
 mod display_data;
+mod dynamic_time_zone;
 mod early_capabilities;
+mod enhanced_remoteapp;
 mod entra;
 mod license_exchange;
+mod rdstls;
 #[cfg(feature = "remote-guard")]
 mod remote_guard;
+mod restricted_admin;
 mod server_core_data;
 
 #[expect(
@@ -66,6 +70,7 @@ fn test_config() -> ironrdp_connector::Config {
         rdp_version: gcc::RdpVersion::V5_PLUS,
         performance_flags: Default::default(),
         timezone_info: Default::default(),
+        dynamic_time_zone: None,
         alternate_shell: String::new(),
         work_dir: String::new(),
         remote_application_mode: false,

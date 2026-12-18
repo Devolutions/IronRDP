@@ -6,6 +6,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.11.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-pdu-v0.11.0...ironrdp-pdu-v0.11.1)] - 2026-12-11
+
+### <!-- 0 -->Security
+
+- The `Debug` output of the licensing PDUs and `LicenseEncryptionData` shows the length of the keys, randoms, encrypted blobs, license, user and machine names and server certificate instead of their bytes ([#2344](https://github.com/Devolutions/IronRDP/issues/2344)) ([5c4dcfa7b1](https://github.com/Devolutions/IronRDP/commit/5c4dcfa7b1160a64ec0578f71c947b3bce5982ef))
+
+### <!-- 1 -->Features
+
+- Add the `orders` module, whose `OrderDecoder` decodes the primary, secondary and alternate secondary drawing orders of an Orders update into `DrawingOrder`, and `ClientCacheLimits` for the order caches a client advertises ([#2678](https://github.com/Devolutions/IronRDP/issues/2678)) ([b9a728df8b](https://github.com/Devolutions/IronRDP/commit/b9a728df8bc047d1593b45c518d80ce34d64bd4e)) ([#2696](https://github.com/Devolutions/IronRDP/issues/2696)) ([44b9971749](https://github.com/Devolutions/IronRDP/commit/44b9971749a9f747986a450b054eadcf0c046548))
+
+- Add the `rdp::rdstls` module with the RDSTLS Capabilities, Password Authentication Request and Authentication Response PDUs ([#2498](https://github.com/Devolutions/IronRDP/issues/2498)) ([90d07834c6](https://github.com/Devolutions/IronRDP/commit/90d07834c674981cb35b50ad3e8634cf978825cb))
+
+- Add the `rdp::server_notifications` module with `SetKeyboardIndicatorsPdu`, `SetKeyboardImeStatusPdu`, `PlaySoundPdu` and `StatusInfoPdu` ([#2673](https://github.com/Devolutions/IronRDP/issues/2673)) ([db11a07872](https://github.com/Devolutions/IronRDP/commit/db11a07872d4e5bd41cef241361ce87d00e02c32))
+
+- Add `CODEC_ID_NSCODEC` and an `nscodec` option, off by default, to `client_codecs_capabilities` ([#2674](https://github.com/Devolutions/IronRDP/issues/2674)) ([40d2e32cfd](https://github.com/Devolutions/IronRDP/commit/40d2e32cfd1970cf6c8a96c2b87003093baaa117))
+
+### <!-- 4 -->Bug Fixes
+
+- Deprecate `ProgressiveContextPdu::uses_reduce_extrapolate`, which reads the sub-band diffing bit now named `CONTEXT_FLAG_SUBBAND_DIFFING` rather than the DWT variant given by `ProgressiveRegion::uses_reduce_extrapolate` ([#2085](https://github.com/Devolutions/IronRDP/issues/2085)) ([43d75cd48e](https://github.com/Devolutions/IronRDP/commit/43d75cd48e8f2dee6ffa6388346dc53790fc7bb8))
+
+- `LogonInfoVersion1` and `LogonInfoVersion2` declare name sizes in UTF-16 bytes, so non-ASCII names encode correctly, and refuse to encode a name too long for its field instead of cutting it short ([#2377](https://github.com/Devolutions/IronRDP/issues/2377)) ([26f7e4c0c8](https://github.com/Devolutions/IronRDP/commit/26f7e4c0c8ac7929048062f899e6ab62f1dbc82c))
+
+- `ClientLicenseInfo` writes the encrypted HWID as a `BB_DATA_BLOB`, as the specification requires, instead of a `BB_ENCRYPTED_DATA_BLOB` ([#2386](https://github.com/Devolutions/IronRDP/issues/2386)) ([0f4f0026d2](https://github.com/Devolutions/IronRDP/commit/0f4f0026d285b9c22e5115ffb1b836d30bf9149c))
+
+- Decode the pointer shape updates of VirtualBox's VRDP server, whose `totalLength` stops at `VRDP_POINTER_DECLARED_LENGTH`, instead of rejecting them ([#1536](https://github.com/Devolutions/IronRDP/issues/1536)) ([6cdd9cc206](https://github.com/Devolutions/IronRDP/commit/6cdd9cc206e8753b8462e0d045639215cc1bfb91))
+
+- Accept a Server Redirection PDU with PDU version 1, as gnome-remote-desktop and other FreeRDP-based servers send it ([#2495](https://github.com/Devolutions/IronRDP/issues/2495)) ([8fa6bdea82](https://github.com/Devolutions/IronRDP/commit/8fa6bdea82f28b27dd39e86d5cd6d80a99685077))
+
+- Decode the window support level 3 that FreeRDP servers, including WSLg, send as `WindowSupportLevel::SupportedEx` ([#2570](https://github.com/Devolutions/IronRDP/issues/2570)) ([0da9d48ecc](https://github.com/Devolutions/IronRDP/commit/0da9d48eccb560a8cab1e27cf527ddacdcb7aabf))
+
+- `ChannelName::new` and `ChannelName::from_utf8` clear the bytes after the null terminator, so a channel name msrdc pads with leftover bytes matches its processor, and `ChannelName::from_static` panics on a name with non-null bytes after its terminator ([#2643](https://github.com/Devolutions/IronRDP/issues/2643)) ([e8dc29ad3b](https://github.com/Devolutions/IronRDP/commit/e8dc29ad3bb7c109abb38ae985cdbbf68e4eab16))
+
+- `ProgressiveRegion`, `ProgressiveContextPdu`, `ComponentCodecQuant` and `ProgressiveCodecQuant` return an error when encoding values the specification forbids, such as a tile size other than 64, more than seven quantization tables or a quantization value above 15, instead of writing an invalid or altered stream ([#2627](https://github.com/Devolutions/IronRDP/issues/2627)) ([4a8058580e](https://github.com/Devolutions/IronRDP/commit/4a8058580e1968e0a0894ff292c39cafbbac9c26))
+
+- Encode the `ShareDataPdu` variants that carry raw bytes, such as `Update`, `Pointer` and `StatusInfoPdu`, instead of returning an error, and refuse a nonzero `pduSource` in the `ShareControlHeader` of an Auto-Reconnect Status or Status Info PDU ([#2671](https://github.com/Devolutions/IronRDP/issues/2671)) ([4f3662034e](https://github.com/Devolutions/IronRDP/commit/4f3662034ed7ad51ea135c32206f4728cb121285))
+
+- Decoding a `FastPathInputHeader` whose length is smaller than the header returns an error instead of panicking ([#1216](https://github.com/Devolutions/IronRDP/issues/1216)) ([0eb2d9d6b7](https://github.com/Devolutions/IronRDP/commit/0eb2d9d6b75221a0b6ff26d5c8a34febeac766a7))
+
+- `ClientCoreData` no longer encodes a client name or IME file name cut in the middle of a UTF-16 surrogate pair ([#2424](https://github.com/Devolutions/IronRDP/issues/2424)) ([24abb00fbb](https://github.com/Devolutions/IronRDP/commit/24abb00fbb8406ad838e0d96a818dd45b40d6b07))
+
+
+
 ## [[0.11.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-pdu-v0.10.0...ironrdp-pdu-v0.11.0)] - 2026-10-27
 
 ### <!-- 0 -->Security

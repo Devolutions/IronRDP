@@ -361,6 +361,60 @@ pub async fn accept_udp_with_ice(
     Ok(transport)
 }
 
+/// A datagram path selected by ICE, for protocols other than RDPEUDP2 that run over it.
+///
+/// The connection keeps the ICE agent alive for consent freshness and TURN allocation refreshes; dropping it closes
+/// the agent.
+pub struct IceConnection {
+    io: IceDatagramIo,
+    _agent: IceAgentGuard,
+}
+
+impl fmt::Debug for IceConnection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IceConnection")
+            .field("local", &self.local_addr())
+            .field("peer", &self.peer_addr())
+            .finish_non_exhaustive()
+    }
+}
+
+impl IceConnection {
+    /// Local address of the selected candidate pair.
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.io.local_addr()
+    }
+
+    /// Remote address of the selected candidate pair.
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        self.io.peer_addr()
+    }
+
+    /// Sends one datagram to the peer.
+    pub async fn send(&self, buf: &[u8]) -> io::Result<usize> {
+        DatagramIo::send(&self.io, buf).await
+    }
+
+    /// Receives one datagram from the peer.
+    pub async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        DatagramIo::recv(&self.io, buf).await
+    }
+}
+
+/// Runs ICE connectivity checks against the remote description and returns the selected datagram path ([RFC 8445] §6
+/// "Performing Connectivity Checks").
+///
+/// [RFC 8445]: https://www.rfc-editor.org/rfc/rfc8445#section-6
+pub async fn connect_ice(
+    local: IceGatheredCandidates,
+    remote: RemoteIceDescription,
+    role: IceRole,
+    timeout: Duration,
+) -> Result<IceConnection, IceTransportError> {
+    let (io, agent) = connect_ice_candidates(local, remote, role, timeout).await?;
+    Ok(IceConnection { io, _agent: agent })
+}
+
 async fn connect_ice_candidates(
     local: IceGatheredCandidates,
     remote: RemoteIceDescription,
@@ -709,6 +763,26 @@ mod tests {
         right_agent.close().await;
     }
 
+    /// Installs ring as the process-level default, which the client configuration takes,
+    /// and returns that default for the server configuration.
+    ///
+    /// Both tunnel tests call this, so ring may already be installed.
+    #[cfg(feature = "rustls-ring")]
+    fn install_ring_default() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
+        use tokio_rustls::rustls::crypto::CryptoProvider;
+
+        #[expect(deprecated, reason = "the tunnel tests exercise the `rustls-ring` feature")]
+        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let provider = Arc::clone(CryptoProvider::get_default().expect("process default"));
+        // rustls' ring provider is the only one whose random source is its `Ring` unit struct.
+        assert_eq!(
+            format!("{:?}", provider.secure_random),
+            "Ring",
+            "the process-level default is ring"
+        );
+        provider
+    }
+
     // oracle: spec MS-RDPEUDP2 §3.1.3
     #[cfg(feature = "rustls-ring")]
     #[tokio::test]
@@ -719,13 +793,15 @@ mod tests {
         use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, RequestedProtocol};
         use tokio_rustls::rustls;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let provider = install_ring_default();
         let certified_key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("certificate");
         let certificate = rustls::pki_types::CertificateDer::from(certified_key.cert.der().to_vec());
         let key =
             rustls::pki_types::PrivateKeyDer::try_from(certified_key.signing_key.serialize_der()).expect("private key");
         let tls_config = Arc::new(
-            rustls::ServerConfig::builder()
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("default protocol versions")
                 .with_no_client_auth()
                 .with_single_cert(vec![certificate], key)
                 .expect("server TLS config"),
@@ -868,12 +944,13 @@ mod tests {
         .await?;
 
         let scenario = async {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let provider = install_ring_default();
             let certified_key = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
             let certificate = rustls::pki_types::CertificateDer::from(certified_key.cert.der().to_vec());
             let key = rustls::pki_types::PrivateKeyDer::try_from(certified_key.signing_key.serialize_der())?;
             let tls_config = Arc::new(
-                rustls::ServerConfig::builder()
+                rustls::ServerConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()?
                     .with_no_client_auth()
                     .with_single_cert(vec![certificate], key)?,
             );

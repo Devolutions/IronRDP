@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.13.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-async-v0.12.0...ironrdp-async-v0.13.0)] - 2026-12-11
+
+### <!-- 1 -->Features
+
+- Add the `remote-guard` feature, which lets `connect_finalize` use Remote Credential Guard, and `perform_credssp_with_context`, which returns the authenticated `CredsspSequence` to pass to `ClientConnector::complete_credssp`. `perform_credssp` returns an error for a sequence with Remote Credential Guard enabled ([#2256](https://github.com/Devolutions/IronRDP/issues/2256)) ([376eb8f566](https://github.com/Devolutions/IronRDP/commit/376eb8f56634e5c92d7137886e62ddeb6bbb280f))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-connector` public dependency to 0.13
+
+
+
 ## [[0.12.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-async-v0.11.0...ironrdp-async-v0.12.0)] - 2026-10-27
 
 ### <!-- 7 -->Build

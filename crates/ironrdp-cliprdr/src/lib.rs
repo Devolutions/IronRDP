@@ -564,6 +564,17 @@ pub struct Cliprdr<R: Role> {
     _marker: core::marker::PhantomData<R>,
 }
 
+/// Name of the dynamic virtual channel that carries the clipboard PDUs in place of the `cliprdr` static channel.
+///
+/// Each DVC message carries one complete clipboard PDU, so a [`Cliprdr`] processor runs on this channel unchanged,
+/// for example through `ironrdp_dvc::SvcOverDvc`.
+/// No capability announces the channel: the Windows App client omits the `cliprdr` static channel and listens on this one instead.
+/// See [`PROTOCOL.md`] for the observed client behavior.
+///
+/// [`PROTOCOL.md`]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-cliprdr/PROTOCOL.md
+// UNTESTED: that a server opens this channel when the client network data lacks `cliprdr`, without other configuration.
+pub const DVC_CHANNEL_NAME: &str = "CLIPRDR_DVC";
+
 pub type CliprdrClient = Cliprdr<Client>;
 pub type CliprdrServer = Cliprdr<Server>;
 
@@ -676,6 +687,12 @@ impl<R: Role> Cliprdr<R> {
         self.capabilities
             .flags()
             .contains(ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES)
+    }
+
+    fn is_locking_negotiated(&self) -> bool {
+        self.capabilities
+            .flags()
+            .contains(ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA)
     }
 
     fn build_format_list(&self, formats: &[ClipboardFormat]) -> EncodeResult<FormatList<'static>> {
@@ -841,10 +858,14 @@ impl<R: Role> Cliprdr<R> {
         // because the remote rejected our clipboard and no further responses for
         // those requests will arrive.
 
-        let formats = format_list.received_formats(self.are_long_format_names_enabled())?;
-
-        // Notify backend of available formats
-        self.backend.on_remote_copy(&formats);
+        let formats = if format_list.is_empty() {
+            self.backend.on_remote_empty_copy();
+            Vec::new()
+        } else {
+            let formats = format_list.received_formats(self.are_long_format_names_enabled())?;
+            self.backend.on_remote_copy(&formats);
+            formats
+        };
 
         // [MS-RDPECLIP] 1.3.1.2 - Detect if FormatList contains FileGroupDescriptorW by name.
         // [MS-RDPECLIP] 1.3.2.2.3 - "The Local Clipboard Owner first requests the list of files
@@ -1064,11 +1085,7 @@ impl<R: Role> Cliprdr<R> {
         }
 
         // Check if locking capability is supported
-        if !self
-            .capabilities
-            .flags()
-            .contains(ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA)
-        {
+        if !self.is_locking_negotiated() {
             return None;
         }
 
@@ -1473,11 +1490,7 @@ impl<R: Role> Cliprdr<R> {
         if request.data_id.is_none() {
             if let Some(clip_data_id) = self.current_lock_id {
                 request.data_id = Some(clip_data_id);
-            } else if self
-                .capabilities
-                .flags()
-                .contains(ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA)
-            {
+            } else if self.is_locking_negotiated() {
                 // Locking was negotiated but no lock is active (e.g. all locks
                 // expired). The request will proceed without a clipDataId, which
                 // means the server may serve it from the current (possibly changed)
@@ -1657,13 +1670,14 @@ impl<R: Role> Cliprdr<R> {
         let validated_files: Vec<FileDescriptor> = files
             .into_iter()
             .filter(|file| {
-                // Compute wire name length without allocating: the wire name is
+                // Compute the wire name length in UTF-16 code units without allocating,
+                // matching FileDescriptor::encode. The wire name is
                 // "relative_path\name" (or just "name" when there is no path).
                 let wire_len = match &file.relative_path {
                     Some(path) if !path.is_empty() => {
-                        path.chars().count() + 1 /* backslash */ + file.name.chars().count()
+                        path.encode_utf16().count() + 1 /* backslash */ + file.name.encode_utf16().count()
                     }
-                    _ => file.name.chars().count(),
+                    _ => file.name.encode_utf16().count(),
                 };
 
                 // The wire name's absolute-path prefix comes from the first
@@ -1764,6 +1778,10 @@ impl<R: Role> Cliprdr<R> {
 impl<R: Role> SvcProcessor for Cliprdr<R> {
     fn channel_name(&self) -> ChannelName {
         Self::CHANNEL_NAME
+    }
+
+    fn max_message_size(&self) -> Option<usize> {
+        self.backend.max_message_size()
     }
 
     fn start(&mut self) -> PduResult<Vec<SvcMessage>> {
@@ -1993,7 +2011,7 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
                     Ok(Vec::new())
                 }
             }
-            ClipboardPdu::FileContentsRequest(request) => {
+            ClipboardPdu::FileContentsRequest(mut request) => {
                 // [MS-RDPECLIP] 2.2.2.1.1.1 - CB_STREAM_FILECLIP_ENABLED must be negotiated
                 if !self
                     .capabilities
@@ -2012,6 +2030,19 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
                 // [MS-RDPECLIP] 3.1.5.4.6 - Processing a File Contents Request PDU
                 // Per MS-RDPECLIP 3.1.5.4.6: "If the clipDataId field is present, then the locked
                 // File Stream data associated with the ID MUST be used to service the request."
+
+                // [MS-RDPECLIP] 2.2.2.1.1.1 and 2.2.5.3 - without negotiated CB_CAN_LOCK_CLIPDATA, a
+                // clipDataId cannot refer to a lock both peers agreed on, so it is ignored and the
+                // current file list is served (xrdp sends clipDataId 0 without locking).
+                // Gating incoming Lock Clipboard Data PDUs themselves is left to a separate change.
+                if !self.is_locking_negotiated() {
+                    if let Some(clip_data_id) = request.data_id.take() {
+                        trace!(
+                            stream_id = request.stream_id,
+                            clip_data_id, "Ignoring clipDataId because CB_CAN_LOCK_CLIPDATA is not negotiated"
+                        );
+                    }
+                }
 
                 // Determine which file list to use based on clipDataId presence
                 let file_list_to_use = if let Some(clip_data_id) = request.data_id {

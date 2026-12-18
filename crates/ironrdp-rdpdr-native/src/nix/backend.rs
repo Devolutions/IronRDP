@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
+use std::sync::{Arc, Mutex};
 
 use ironrdp_core::impl_as_any;
 use ironrdp_pdu::{PduResult, encode_err};
@@ -25,6 +26,9 @@ use super::locks::{ByteRangeLocks, file_lock_conflict};
 use super::path::{InvalidPath, RelativePath, Root, io_to_errno};
 use super::printer::{PrintTarget, PrinterSpooler, unsupported_response, write_response};
 use super::wildcard::{contains_wildcards, is_name_in_expression};
+
+#[path = "download.rs"]
+mod download;
 
 /// The most files the server may hold open at once, however high the descriptor limit is.
 const MAX_OPEN_FILES: usize = 1_024;
@@ -55,6 +59,10 @@ pub struct NixRdpdrBackend {
     locks: ByteRangeLocks,
     /// Print-job handling for the virtual printer, when one is announced.
     printer: Option<Printer>,
+    download_root: Option<Arc<DownloadRoot>>,
+    /// The devices a download sink creates files for, when a factory listed them; `None` serves every filesystem
+    /// device the channel announces.
+    download_devices: Option<HashSet<u32>>,
 }
 
 impl Default for NixRdpdrBackend {
@@ -66,6 +74,8 @@ impl Default for NixRdpdrBackend {
 #[derive(Debug)]
 struct OpenFile {
     file: std::fs::File,
+    /// The redirected device that owns this handle.
+    device_id: u32,
     path: RelativePath,
     identity: FileIdentity,
     /// The directories from the shared directory down to the one holding this file, as the server last reached it.
@@ -78,6 +88,125 @@ struct OpenFile {
     delete_on_close: bool,
     /// The enumeration the last initial query-directory request started on this file.
     listing: Option<DirectoryListing>,
+    published: bool,
+}
+
+#[derive(Debug)]
+struct DownloadRoot {
+    directory: Root,
+    max_open_files: usize,
+    files: Mutex<DownloadFiles>,
+}
+
+#[derive(Debug, Default)]
+struct DownloadFiles {
+    /// INVARIANT: counts open files, pending cleanups, and creates in progress without exceeding the root's limit.
+    reserved: usize,
+    pending_cleanup: Vec<PendingDownload>,
+}
+
+#[derive(Debug)]
+struct PendingDownload {
+    file: std::fs::File,
+    path: RelativePath,
+    identity: Option<FileIdentity>,
+}
+
+impl DownloadRoot {
+    fn open(file_base: &str) -> std::io::Result<Self> {
+        Ok(Self {
+            directory: Root::open(file_base).map_err(std::io::Error::from)?,
+            max_open_files: open_file_limit(),
+            files: Mutex::new(DownloadFiles::default()),
+        })
+    }
+
+    fn retry_cleanup(&self) -> nix::Result<()> {
+        self.retry_cleanup_locked(&mut self.files.lock().unwrap())
+    }
+
+    fn retry_cleanup_locked(&self, files: &mut DownloadFiles) -> nix::Result<()> {
+        let before = files.pending_cleanup.len();
+        let mut failure = None;
+        files.pending_cleanup.retain_mut(|file| {
+            let identity = match file.identity {
+                Some(identity) => Ok(identity),
+                None => fstat(file.file.as_fd()).map(|stat| {
+                    let identity = FileIdentity::of(&stat);
+                    file.identity = Some(identity);
+                    identity
+                }),
+            };
+            let result = identity.and_then(|identity| download::remove_owned(&self.directory, &file.path, identity));
+            match result {
+                Ok(()) => false,
+                Err(_) if fstat(file.file.as_fd()).is_ok_and(|stat| stat.st_nlink == 0) => false,
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    true
+                }
+            }
+        });
+        files.reserved = files
+            .reserved
+            .checked_sub(before - files.pending_cleanup.len())
+            .expect("pending cleanups have reserved handles");
+        failure.map_or(Ok(()), Err)
+    }
+
+    fn reserve_file(&self) -> nix::Result<()> {
+        let mut files = self.files.lock().unwrap();
+        self.retry_cleanup_locked(&mut files)?;
+        if self.max_open_files <= files.reserved {
+            return Err(Errno::EMFILE);
+        }
+        files.reserved += 1;
+        Ok(())
+    }
+
+    fn release_file(&self) {
+        let mut files = self.files.lock().unwrap();
+        files.reserved = files.reserved.checked_sub(1).expect("download has a reserved handle");
+    }
+
+    fn retain_created_file(&self, file: OwnedFd, path: RelativePath) {
+        let mut files = self.files.lock().unwrap();
+        files.pending_cleanup.push(PendingDownload {
+            file: file.into(),
+            path,
+            identity: None,
+        });
+        if let Err(error) = self.retry_cleanup_locked(&mut files) {
+            warn!(%error, "Failed to clean up a newly created download");
+        }
+    }
+
+    fn close_file(&self, file: OpenFile) -> nix::Result<()> {
+        let mut files = self.files.lock().unwrap();
+        if !file.published
+            && let Err(error) = download::remove_owned(&self.directory, &file.path, file.identity)
+        {
+            warn!(%error, path = ?file.path, "Failed to clean up an incomplete download");
+            files.pending_cleanup.push(PendingDownload {
+                file: file.file,
+                path: file.path,
+                identity: Some(file.identity),
+            });
+            Err(error)
+        } else {
+            drop(file);
+            files.reserved = files.reserved.checked_sub(1).expect("download has a reserved handle");
+            Ok(())
+        }
+    }
+}
+
+impl Drop for DownloadRoot {
+    fn drop(&mut self) {
+        if let Err(error) = self.retry_cleanup() {
+            warn!(%error, "Failed to clean up incomplete downloads");
+        }
+    }
 }
 
 /// Identifies a file independently of its name, so a rename does not lose track of it.
@@ -176,6 +305,18 @@ struct Printer {
     spooler: PrinterSpooler,
 }
 
+fn open_file_limit() -> usize {
+    match getrlimit(Resource::RLIMIT_NOFILE) {
+        Ok((soft_limit, _)) => usize::try_from(soft_limit / 4)
+            .unwrap_or(usize::MAX)
+            .min(MAX_OPEN_FILES),
+        Err(error) => {
+            warn!(%error, "Failed to read the descriptor limit");
+            MAX_OPEN_FILES
+        }
+    }
+}
+
 impl NixRdpdrBackend {
     /// Creates a backend that serves drive requests from the `file_base` directory.
     ///
@@ -185,29 +326,47 @@ impl NixRdpdrBackend {
             file_id: 0,
             file_base,
             open_files: HashMap::new(),
-            max_open_files: match getrlimit(Resource::RLIMIT_NOFILE) {
-                Ok((soft_limit, _)) => usize::try_from(soft_limit / 4)
-                    .unwrap_or(usize::MAX)
-                    .min(MAX_OPEN_FILES),
-                Err(error) => {
-                    warn!(%error, "Failed to read the descriptor limit");
-                    MAX_OPEN_FILES
-                }
-            },
+            max_open_files: open_file_limit(),
             pending_deletes: HashMap::new(),
             locks: ByteRangeLocks::default(),
             printer: None,
+            download_root: None,
+            download_devices: None,
         }
+    }
+
+    /// Opens a download-only directory and pins it for this channel's lifetime.
+    ///
+    /// Only exclusively created flat files can be written, published without replacement, or removed.
+    /// File IDs are valid only for the device that created them.
+    /// Closing an unpublished file, resetting the channel, or dropping the backend attempts to remove that file.
+    /// Cleanup failures are logged, reported by close, reset, and device removal, and can leave incomplete files.
+    /// Publication commits the file and makes its handle immutable to further protocol mutations.
+    /// The pre-reassembly message limit applies only when the channel has no other device types.
+    /// A [2.2.1.4.1] Device Create Request makes only new files, and a [2.2.1.4.4] Device Write Request writes at
+    /// most 1 MiB at a time.
+    ///
+    /// [2.2.1.4.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/5f71f6d2-d9ff-40c2-bdb5-a739447d3c3e
+    /// [2.2.1.4.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/2e25f0aa-a4ce-4ff3-ad62-ab6098280a3a
+    pub fn new_download_sink(file_base: String) -> std::io::Result<Self> {
+        let root = Arc::new(DownloadRoot::open(&file_base)?);
+        let mut backend = Self::new(file_base);
+        backend.download_root = Some(root);
+        Ok(backend)
     }
 
     /// Closes `file_id`, deleting the file when it is marked for deletion and no other handle holds it.
     ///
-    /// Returns the responses to lock requests that closing the file cancels or lets proceed.
-    fn close_file(&mut self, file_id: u32) -> Vec<SvcMessage> {
+    /// Returns lock responses and any download cleanup error.
+    fn close_file(&mut self, file_id: u32) -> (Vec<SvcMessage>, Option<Errno>) {
         let responses = self.locks.close(file_id);
         let Some(open_file) = self.open_files.remove(&file_id) else {
-            return responses;
+            return (responses, None);
         };
+        if let Some(root) = &self.download_root {
+            self.pending_deletes.remove(&open_file.identity);
+            return (responses, root.close_file(open_file).err());
+        }
         // [MS-FSA] 2.1.5.5 marks a file opened with FILE_DELETE_ON_CLOSE for deletion when that handle closes, but a directory only while it is empty.
         if open_file.delete_on_close {
             match holds_entries(&open_file.file) {
@@ -228,7 +387,7 @@ impl NixRdpdrBackend {
         {
             warn!(%error, "Delete on close error");
         }
-        responses
+        (responses, None)
     }
 
     /// Returns an ID no open file holds, counting up and wrapping around after the last one.
@@ -285,6 +444,7 @@ pub struct NixRdpdrBackendFactory {
     file_base: String,
     drives: Vec<(u32, String)>,
     printer: Option<(String, PrintTarget)>,
+    download_root: Option<Arc<DownloadRoot>>,
 }
 
 impl NixRdpdrBackendFactory {
@@ -293,6 +453,7 @@ impl NixRdpdrBackendFactory {
             file_base,
             drives: Vec::new(),
             printer: None,
+            download_root: None,
         }
     }
 
@@ -300,6 +461,18 @@ impl NixRdpdrBackendFactory {
     pub fn with_drive(mut self, device_id: u32, name: String) -> Self {
         self.drives.push((device_id, name));
         self
+    }
+
+    /// Restricts filesystem requests to new downloads, pinning the directory for all channels.
+    ///
+    /// The backends serve requests as [`NixRdpdrBackend::new_download_sink`] does: a [2.2.1.4.1] Device Create
+    /// Request makes only new files, and only for the drives of this factory: a create for any other device fails
+    /// with `STATUS_INVALID_PARAMETER`.
+    ///
+    /// [2.2.1.4.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/5f71f6d2-d9ff-40c2-bdb5-a739447d3c3e
+    pub fn with_download_sink(mut self) -> std::io::Result<Self> {
+        self.download_root = Some(Arc::new(DownloadRoot::open(&self.file_base)?));
+        Ok(self)
     }
 
     #[must_use]
@@ -327,7 +500,13 @@ impl RdpdrBackendFactory for NixRdpdrBackendFactory {
             }
         }
 
+        if let Some(root) = &self.download_root {
+            root.retry_cleanup()?;
+        }
         let mut backend = NixRdpdrBackend::new(self.file_base.clone());
+        backend.download_root = self.download_root.clone();
+        // Only the factory's own drives write into the pinned directory, whatever else the channel announces.
+        backend.download_devices = self.download_root.is_some().then(|| device_ids.clone());
         let mut printer = None;
         if let Some((name, target)) = &self.printer {
             if !is_valid_device_name(name) {
@@ -402,13 +581,44 @@ impl core::fmt::Display for NixRdpdrBackendFactoryError {
 impl core::error::Error for NixRdpdrBackendFactoryError {}
 
 impl RdpdrBackend for NixRdpdrBackend {
+    fn max_filesystem_message_size(&self) -> Option<usize> {
+        self.download_root.as_ref()?;
+        Some(crate::download_policy::MAX_DOWNLOAD_MESSAGE_SIZE)
+    }
+
     fn reset(&mut self) -> PduResult<()> {
         if let Some(printer) = self.printer.as_mut() {
             printer.spooler.reset();
         }
         // The server forgets its handles when the channel restarts, so they are closed as if it had closed them, which releases their locks and lock requests.
         self.close_all_files();
+        if let Some(root) = &self.download_root {
+            root.retry_cleanup()
+                .map_err(|error| ironrdp_pdu::pdu_other_err!("retrying incomplete download cleanup", source: error))?;
+        }
         Ok(())
+    }
+    fn remove_drive(&mut self, device_id: u32) -> PduResult<Vec<SvcMessage>> {
+        if self.download_root.is_none() {
+            return Err(ironrdp_pdu::pdu_other_err!(
+                "dynamic drive removal is not supported by this RDPDR backend"
+            ));
+        }
+        let files = self
+            .open_files
+            .iter()
+            .filter_map(|(&file_id, file)| (file.device_id == device_id).then_some(file_id))
+            .collect::<Vec<_>>();
+        let responses = files
+            .into_iter()
+            .flat_map(|file_id| self.close_file(file_id).0)
+            .collect();
+        self.download_root
+            .as_ref()
+            .expect("download mode")
+            .retry_cleanup()
+            .map_err(|error| ironrdp_pdu::pdu_other_err!("retrying incomplete download cleanup", source: error))?;
+        Ok(responses)
     }
     fn handle_server_device_announce_response(&mut self, pdu: ServerDeviceAnnounceResponse) -> PduResult<()> {
         if self
@@ -444,6 +654,9 @@ impl RdpdrBackend for NixRdpdrBackend {
         Ok(Vec::new())
     }
     fn handle_drive_io_request(&mut self, req: ServerDriveIoRequest) -> PduResult<Vec<SvcMessage>> {
+        if self.download_root.is_some() {
+            return download::handle(self, req);
+        }
         debug!("handle_drive_io_request:{:?}", req);
         match req {
             ServerDriveIoRequest::DeviceWriteRequest(req_inner) => write_device(self, req_inner),
@@ -671,11 +884,12 @@ pub(crate) fn lock_control(
 }
 
 pub(crate) fn close_device(backend: &mut NixRdpdrBackend, req_inner: DeviceCloseRequest) -> PduResult<Vec<SvcMessage>> {
-    // A failed delete on close is only logged, and the close still reports success.
-    // [MS-FSA] 2.1.5.5 Server Requests Closing an Open defines no failure status, and Windows does not report a failed delete on close to the caller closing the handle either.
-    let lock_responses = backend.close_file(req_inner.device_io_request.file_id);
+    // [MS-FSA] 2.1.5.5 defines no failure status for close; ordinary drive cleanup errors are logged.
+    // The download-only policy reports a failure when it cannot remove an incomplete file.
+    let (lock_responses, cleanup_error) = backend.close_file(req_inner.device_io_request.file_id);
+    let status = cleanup_error.map_or(NtStatus::SUCCESS, status_from_errno);
     let res = RdpdrPdu::DeviceCloseResponse(DeviceCloseResponse {
-        device_io_response: DeviceIoResponse::new(req_inner.device_io_request, NtStatus::SUCCESS),
+        device_io_response: DeviceIoResponse::new(req_inner.device_io_request, status),
     });
     let mut messages = vec![SvcMessage::from(res)];
     messages.extend(lock_responses);
@@ -821,15 +1035,12 @@ pub(crate) fn query_volume_information(
                                 buffer: Some(FileSystemInformationClass::FileFsVolumeInformation(
                                     FileFsVolumeInformation {
                                         volume_creation_time: transform_to_filetime(file.metadata().unwrap().ctime()),
-                                        // blocks_available() may have different integer type on different platforms.
-                                        // so we need to cast it to u32 uniformly. so if it is u32, it will emit 'useless conversion'
-                                        // warning, i choose to mute it.
-                                        #[expect(
-                                            clippy::allow_attributes,
-                                            reason = "we have to use allow as the useless_conversion isn't triggered on some platforms"
-                                        )]
-                                        #[allow(clippy::useless_conversion)]
-                                        volume_serial_number: u32::try_from(statvfs.blocks_available()).unwrap(),
+                                        // The filesystem ID is 32 or 64 bits wide depending on the platform;
+                                        // the serial number keeps its low 32 bits.
+                                        volume_serial_number: {
+                                            let [b0, b1, b2, b3, ..] = statvfs.filesystem_id().to_le_bytes();
+                                            u32::from_le_bytes([b0, b1, b2, b3])
+                                        },
                                         supports_objects: Boolean::False,
                                         volume_label: "IRON_RDP".to_owned(),
                                     },
@@ -1000,6 +1211,9 @@ pub(crate) fn set_information(
 /// An existing `to` is a collision unless `replace_if_exists` is set.
 /// A directory `to`, or one with open handles, is never replaced, and one marked for deletion fails with STATUS_DELETE_PENDING.
 /// A `to` naming the source itself, as a case-only rename on a case-insensitive filesystem does, is not a collision, and a `to` naming another hard link of the source removes the source link.
+/// In one directory the two are told apart by the names their entries are stored under, and both links stay where a stored name cannot be told, as for another spelling in a case-insensitive directory on Linux, or one that differs in normalization on macOS.
+/// The link that stays takes the spelling of `to` where its stored name can be told and its directory lets it.
+/// A source name kept that way still names the file, so a later create of that name opens or overwrites it.
 /// The existence check and the rename are separate calls, so a local process creating `to` in between is overwritten.
 /// The target directory is opened as a create opens it, so a path through a directory marked for deletion is refused with STATUS_DELETE_PENDING.
 ///
@@ -1031,17 +1245,37 @@ fn rename(
         Ok(target) if FileIdentity::of(&target) == open_file.identity => {
             // `to` is either the source link under another spelling, as a case- or normalization-insensitive filesystem resolves it, or another hard link of the same file.
             // POSIX rename leaves two hard links of one file both in place, while [MS-FSA] removes the source link.
-            // A link lives in one directory, so in another directory `to` is another link; in the same one it is only if an entry is stored under exactly that name.
-            // Otherwise the rename goes ahead, which at most changes the spelling of the only link and never removes it.
+            // A link lives in one directory, so in another directory `to` is another link.
+            // In the same one it is another link when the two names resolve to entries stored under different names.
+            // Where the stored name of either cannot be told, both may be spellings of one entry, and unlinking the handle's name would remove that entry.
+            // The rename goes ahead then, which at most changes the spelling of a link and never removes one.
             let same_directory =
                 FileIdentity::of(&fstat(from_parent.as_fd()).map_err(status_from_errno)?) == to_parent_identity;
-            let is_another_link = source.st_nlink >= 2
-                && (!same_directory
-                    || from_name != to_name
-                        && contains_entry(to_parent.as_fd(), to_name).map_err(status_from_errno)?);
-            if is_another_link {
-                unlinkat(from_parent.as_fd(), from_name, UnlinkatFlags::NoRemoveDir).map_err(status_from_errno)?;
-                return Ok(to_ancestors);
+            if source.st_nlink >= 2 && (!same_directory || from_name != to_name) {
+                // Only macOS tells a stored name other than `to` itself, which is all a link in another directory needs it for.
+                let to_stored = if same_directory || cfg!(target_os = "macos") {
+                    stored_name(to_parent.as_fd(), to_name).map_err(status_from_errno)?
+                } else {
+                    None
+                };
+                let is_another_link = !same_directory
+                    || {
+                        let from_stored = stored_name(from_parent.as_fd(), from_name).map_err(status_from_errno)?;
+                        matches!((&from_stored, &to_stored), (Some(from_stored), Some(to_stored)) if from_stored != to_stored)
+                    };
+                if is_another_link {
+                    unlinkat(from_parent.as_fd(), from_name, UnlinkatFlags::NoRemoveDir).map_err(status_from_errno)?;
+                    // [MS-FSA] names the link that stays as `to` spells it.
+                    // The source link is gone by now, so a spelling that cannot be changed is kept rather than failing the rename, which would leave the handle on a removed name.
+                    if let Some(to_stored) = to_stored
+                        && to_stored != to_name.as_bytes()
+                        && let Err(error) =
+                            renameat(to_parent.as_fd(), to_stored.as_slice(), to_parent.as_fd(), to_name)
+                    {
+                        warn!(%error, "Failed to respell the link a rename kept");
+                    }
+                    return Ok(to_ancestors);
+                }
             }
         }
         Ok(_) if !replace_if_exists => return Err(NtStatus::OBJECT_NAME_COLLISION),
@@ -1057,8 +1291,82 @@ fn rename(
     Ok(to_ancestors)
 }
 
+/// The name under which `directory` stores the entry that `name` resolves to, or `None` where that cannot be told.
+///
+/// A case- or normalization-insensitive filesystem resolves spellings other than the stored one.
+/// A name the directory lists is the stored one, and for any other, macOS reports the name of the entry a lookup found.
+fn stored_name(directory: BorrowedFd<'_>, name: &str) -> nix::Result<Option<Vec<u8>>> {
+    if contains_entry(directory, name.as_bytes())? {
+        return Ok(Some(name.as_bytes().to_vec()));
+    }
+    // UNTESTED: a reported name counts only when it is `name` up to case and the directory lists it, and `rename` removes no link for a name that is unknown.
+    // A report that names another link of the file, or repeats the spelling asked for, would otherwise make two spellings of one entry look like two links, and the rename would remove that entry.
+    // On the volumes the tests run on, every report names the entry looked up, so after changing either, check that such a report yields `None` and that `rename` then keeps both links.
+    #[cfg(target_os = "macos")]
+    if let Some(reported) = looked_up_name(directory, name)?
+        && core::str::from_utf8(&reported).is_ok_and(|reported| reported.to_lowercase() == name.to_lowercase())
+        && contains_entry(directory, &reported)?
+    {
+        return Ok(Some(reported));
+    }
+    Ok(None)
+}
+
+/// The name of the entry that `name` resolves to in `directory`, as the filesystem reports it, or `None` where it reports none.
+#[cfg(target_os = "macos")]
+fn looked_up_name(directory: BorrowedFd<'_>, name: &str) -> nix::Result<Option<Vec<u8>>> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd as _;
+
+    use nix::libc;
+
+    // `getattrlistat` answers ATTR_CMN_NAME with the length of its answer, a reference to the name, and the NUL-terminated name.
+    const REFERENCE: usize = 4 /* length */;
+    const NAME: usize = REFERENCE + 4 /* attr_dataoffset */ + 4 /* attr_length */;
+    // A name holds at most 255 UTF-16 code units, each at most three bytes of UTF-8.
+    let mut buffer = [0u8; NAME + 255 * 3 /* name */ + 1 /* NUL */];
+    let name = CString::new(name).map_err(|_| Errno::EINVAL)?;
+    let mut attributes = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_NAME,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    // SAFETY: `directory` is an open descriptor, `name` is NUL-terminated, `attributes` is an initialized attribute list, and the call writes at most `buffer.len()` bytes to `buffer`.
+    let result = unsafe {
+        libc::getattrlistat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            (&raw mut attributes).cast(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            libc::c_ulong::from(libc::FSOPT_NOFOLLOW),
+        )
+    };
+    match Errno::result(result) {
+        Ok(_) => {}
+        // UNTESTED: a volume that does not answer the query is no error, and the stored name is then unknown.
+        // Failing here would refuse every rename onto another spelling of a name of the same file on such a volume, where listing and renaming work.
+        // No volume the tests run on refuses the query, so after changing this, check that these two errors yield `None` and every other error is returned.
+        Err(Errno::ENOTSUP | Errno::EOPNOTSUPP) => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    // `attr_dataoffset` counts from the reference itself, and `attr_length` includes the NUL.
+    let field = |at: usize| buffer.get(at..)?.first_chunk::<4>().copied();
+    let stored = (|| {
+        let offset = usize::try_from(i32::from_ne_bytes(field(REFERENCE)?)).ok()?;
+        let length = usize::try_from(u32::from_ne_bytes(field(REFERENCE + 4 /* attr_dataoffset */)?)).ok()?;
+        let start = REFERENCE.checked_add(offset)?;
+        buffer.get(start..start.checked_add(length)?.checked_sub(1)?)
+    })();
+    Ok(stored.map(<[u8]>::to_vec))
+}
+
 /// Whether `directory` holds an entry stored under exactly the bytes of `name`, whatever spellings the filesystem treats as equal.
-fn contains_entry(directory: BorrowedFd<'_>, name: &str) -> nix::Result<bool> {
+fn contains_entry(directory: BorrowedFd<'_>, name: &[u8]) -> nix::Result<bool> {
     // A fresh descriptor reads the directory from its start without moving the caller's read position.
     let directory = nix::fcntl::openat(
         directory,
@@ -1067,7 +1375,7 @@ fn contains_entry(directory: BorrowedFd<'_>, name: &str) -> nix::Result<bool> {
         Mode::empty(),
     )?;
     for entry in Dir::from_fd(directory)? {
-        if entry?.file_name().to_bytes() == name.as_bytes() {
+        if entry?.file_name().to_bytes() == name {
             return Ok(true);
         }
     }
@@ -1374,6 +1682,7 @@ pub(crate) fn create_drive(
                 file_id,
                 OpenFile {
                     file,
+                    device_id: req_inner.device_io_request.device_id,
                     path,
                     identity,
                     ancestors,
@@ -1384,6 +1693,7 @@ pub(crate) fn create_drive(
                     ),
                     delete_on_close: req_inner.create_options.contains(CreateOptions::FILE_DELETE_ON_CLOSE),
                     listing: None,
+                    published: false,
                 },
             );
             make_create_drive_resp(req_inner.device_io_request, req_inner.create_disposition, file_id)

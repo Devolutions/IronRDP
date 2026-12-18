@@ -356,6 +356,81 @@ fn format_list_all_encodings() {
     fake_format_list(false, true);
 }
 
+fn short_format_names(formats: &[ClipboardFormat], use_ascii: bool) -> Vec<String> {
+    let list = if use_ascii {
+        FormatList::new_ascii(formats, false).unwrap()
+    } else {
+        FormatList::new_unicode(formats, false).unwrap()
+    };
+    let decoded = list.get_formats(false).unwrap();
+    assert_eq!(decoded.len(), formats.len());
+    decoded
+        .iter()
+        .zip(formats)
+        .map(|(decoded, format)| {
+            assert_eq!(decoded.id, format.id);
+            decoded
+                .name
+                .as_ref()
+                .map(|name| name.value().to_owned())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+// A short format name is a 32-byte null-terminated block, and a name that does not fit MUST be
+// truncated ([MS-RDPECLIP] 2.2.3.1.1.1): 15 UTF-16 units or 31 ANSI bytes, before the terminator.
+// Each entry stays in its own 36 bytes, so the formats after a long name keep their IDs and names.
+#[test]
+fn short_format_names_truncate_long_names() {
+    let formats = [
+        ClipboardFormat::new(ClipboardFormatId::new(0xC001))
+            .with_name(ClipboardFormatName::new("FileGroupDescriptorW")),
+        ClipboardFormat::new(ClipboardFormatId::new(0xC002))
+            .with_name(ClipboardFormatName::new("application/x-moz-nativehtml-long")),
+        ClipboardFormat::new(ClipboardFormatId::new(0xC003)).with_name(ClipboardFormatName::new("HTML Format")),
+        ClipboardFormat::new(ClipboardFormatId::new(13)),
+    ];
+
+    expect![[r#"
+        [
+            "FileGroupDescri",
+            "application/x-m",
+            "HTML Format",
+            "",
+        ]
+    "#]]
+    .assert_debug_eq(&short_format_names(&formats, false));
+    expect![[r#"
+        [
+            "FileGroupDescriptorW",
+            "application/x-moz-nativehtml-lo",
+            "HTML Format",
+            "",
+        ]
+    "#]]
+    .assert_debug_eq(&short_format_names(&formats, true));
+}
+
+// Truncation cuts between characters: a character whose encoding would cross the 32-byte block's
+// terminator is dropped whole, so the name never ends in half a surrogate pair or UTF-8 sequence.
+#[test]
+fn short_format_names_truncate_between_characters() {
+    // 14 UTF-16 units, then a surrogate pair that would take the 15th and 16th.
+    let unicode = format!("{}😀", "a".repeat(14));
+    // 30 bytes, then a two-byte character that would take the 31st and 32nd.
+    let ansi = format!("{}é", "a".repeat(30));
+    let formats = [
+        ClipboardFormat::new(ClipboardFormatId::new(0xC001)).with_name(ClipboardFormatName::new(unicode)),
+        ClipboardFormat::new(ClipboardFormatId::new(0xC002)).with_name(ClipboardFormatName::new(ansi)),
+    ];
+
+    let unicode_names = short_format_names(&formats, false);
+    assert_eq!(unicode_names[0], "a".repeat(14));
+    let ansi_names = short_format_names(&formats, true);
+    assert_eq!(ansi_names[1], "a".repeat(30));
+}
+
 #[test]
 fn metafile_pdu_ms() {
     // Test blob from [MS-RDPECLIP]

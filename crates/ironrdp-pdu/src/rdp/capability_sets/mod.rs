@@ -31,9 +31,9 @@ pub use self::bitmap_cache::{
     BITMAP_CACHE_ENTRIES_NUM, BitmapCache, BitmapCacheRev2, CacheEntry, CacheFlags, CellInfo,
 };
 pub use self::bitmap_codecs::{
-    BitmapCodecs, CODEC_ID_NONE, CODEC_ID_QOI, CODEC_ID_QOIZ, CODEC_ID_REMOTEFX, CaptureFlags, Codec, CodecId,
-    CodecProperty, EntropyBits, Guid, NsCodec, RemoteFxContainer, RfxCaps, RfxCapset, RfxClientCapsContainer, RfxICap,
-    RfxICapFlags, client_codecs_capabilities, server_codecs_capabilities,
+    BitmapCodecs, CODEC_ID_NONE, CODEC_ID_NSCODEC, CODEC_ID_QOI, CODEC_ID_QOIZ, CODEC_ID_REMOTEFX, CaptureFlags, Codec,
+    CodecId, CodecProperty, EntropyBits, Guid, NsCodec, RemoteFxContainer, RfxCaps, RfxCapset, RfxClientCapsContainer,
+    RfxICap, RfxICapFlags, client_codecs_capabilities, server_codecs_capabilities,
 };
 pub use self::brush::{Brush, SupportLevel};
 pub use self::frame_acknowledge::FrameAcknowledge;

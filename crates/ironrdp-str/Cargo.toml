@@ -12,11 +12,13 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
+arbitrary = ["std", "dep:arbitrary"]
 default = ["std"]
 std = ["alloc", "ironrdp-core/std"]
-alloc = ["ironrdp-core/alloc", "bytemuck/extern_crate_alloc"]
+alloc = ["ironrdp-core/alloc"]
 
 [dependencies]
+arbitrary = { version = "1", optional = true } # public
 bytemuck = { version = "1", default-features = false }
 ironrdp-core = { path = "../ironrdp-core", version = "0.3" } # public
 

@@ -9,6 +9,10 @@ updates:
     assignees:
       - "CBenoit"
     open-pull-requests-limit: 3
+    # Titles become `build: bump ...`. The PR conventions check rejects
+    # `deps` as a scope, and with no `include: "scope"` Dependabot adds none.
+    commit-message:
+      prefix: "build"
     groups:
       crypto:
         patterns:

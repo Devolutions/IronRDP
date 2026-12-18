@@ -1475,17 +1475,13 @@ pub fn encode_slow_path_windowing_orders_update(
 
 /// Parses a slow-path Orders update after its `updateType` field.
 pub fn try_decode_slow_path_windowing_orders(src: &mut ReadCursor<'_>) -> DecodeResult<WindowingOrdersUpdate> {
-    ensure_size!(in: src, size: 2 /* pad2OctetsA */ + 2 /* numberOrders */ + 2 /* pad2OctetsB */);
-    src.advance(2);
-    let order_count = usize::from(src.read_u16());
-    src.advance(2);
+    let order_count = super::orders::read_slow_path_order_count(src)?;
     decode_orders(src, order_count)
 }
 
 /// Parses a Fast-Path Orders update after its Fast-Path framing.
 pub fn try_decode_fast_path_windowing_orders(src: &mut ReadCursor<'_>) -> DecodeResult<WindowingOrdersUpdate> {
-    ensure_size!(in: src, size: 2 /* numberOrders */);
-    let order_count = usize::from(src.read_u16());
+    let order_count = super::orders::read_fast_path_order_count(src)?;
     decode_orders(src, order_count)
 }
 

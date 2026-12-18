@@ -478,6 +478,39 @@ fn server_hands_over_each_received_layout_once_in_order() {
     assert!(server.take_monitor_layouts().is_empty());
 }
 
+// oracle: mutant leaving DisplayControlServer without a 64 KiB DVC message size bound.
+#[test]
+fn display_control_bounds_inbound_dvc_messages() {
+    let server = DisplayControlServer::new(pdu::DisplayControlCapabilities::single_monitor());
+    assert_eq!(server.max_message_size(), Some(64 * 1024));
+}
+
+/// MS-RDPEDISP [2.2.2.2] DISPLAYCONTROL_MONITOR_LAYOUT_PDU is an 8-byte header, `MonitorLayoutSize` and `NumMonitors`,
+/// then 40 bytes per monitor, up to the `MaxNumMonitors` the server advertises.
+/// The server's bound holds a layout of the most monitors its capabilities can advertise.
+///
+/// [2.2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/22741217-12a0-4fb8-b5a0-df43905aaf06
+// oracle: spec MS-RDPEDISP §2.2.2.2
+#[test]
+fn display_control_bound_holds_a_layout_of_the_most_monitors_it_can_advertise() {
+    // The most monitors `DisplayControlCapabilities` accepts.
+    let capabilities = pdu::DisplayControlCapabilities::new(1024, 1024, 1024).unwrap();
+    let monitors: Vec<_> = (0..1024)
+        .map(|index| match index {
+            0 => primary(200, 200),
+            _ => secondary(200, 200, index * 200, 0),
+        })
+        .collect();
+    let layout = pdu::DisplayControlPdu::MonitorLayout(pdu::DisplayControlMonitorLayout::new(&monitors).unwrap());
+    let layout = ironrdp_core::encode_vec(&layout).unwrap();
+    let mut server = DisplayControlServer::new(capabilities);
+
+    assert_eq!(layout.len(), 8 + 4 + 4 + 1024 * 40);
+    assert!(layout.len() <= server.max_message_size().unwrap());
+    server.process(0, &layout).unwrap();
+    assert_eq!(server.take_monitor_layouts().len(), 1);
+}
+
 #[test]
 fn client_reopened_by_the_server_waits_for_new_caps() {
     use ironrdp_core::encode_vec;
@@ -543,4 +576,59 @@ fn client_reopened_by_the_server_waits_for_new_caps() {
 
     client.process(&caps(2, 2)).expect("caps should be processed");
     assert_eq!(max_num_monitors(&client), Some(2), "the reopened channel's own caps");
+}
+
+/// A server sends only DISPLAYCONTROL_CAPS_PDU ([MS-RDPEDISP 2.2.2.1]), which is 20 bytes,
+/// so the client refuses to reassemble a Display Control message declared larger than 4 KiB.
+///
+/// [MS-RDPEDISP 2.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/8989a211-984e-4ecc-80f3-60694fc4b476
+// oracle: regression #2782
+// oracle: spec MS-RDPEDISP §2.2.2.1
+#[test]
+fn client_refuses_a_data_first_declaring_more_than_its_bound() {
+    use ironrdp_core::encode_vec;
+    use ironrdp_dvc::pdu::{CreateRequestPdu, DataFirstPdu, DrdynvcDataPdu, DrdynvcServerPdu};
+    use ironrdp_svc::SvcProcessor as _;
+
+    let mut client =
+        ironrdp_dvc::DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_caps| Ok(Vec::new())));
+    let create = encode_vec(&DrdynvcServerPdu::Create(CreateRequestPdu::new(
+        1,
+        ironrdp_displaycontrol::CHANNEL_NAME.to_owned(),
+    )))
+    .expect("Create Request should encode");
+    client.process(&create).expect("Create Request should be processed");
+
+    let caps = encode_vec(&pdu::DisplayControlPdu::Caps(
+        pdu::DisplayControlCapabilities::new(2, 1920, 1080).unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(caps.len(), 20);
+    let data_first = |total_size: u32| {
+        encode_vec(&DrdynvcServerPdu::Data(DrdynvcDataPdu::DataFirst(DataFirstPdu::new(
+            1,
+            total_size,
+            caps.clone(),
+        ))))
+        .expect("DataFirst should encode")
+    };
+    let ready = |client: &ironrdp_dvc::DrdynvcClient| {
+        client
+            .get_dvc::<DisplayControlClient>()
+            .expect("open")
+            .processor()
+            .ready()
+    };
+
+    assert!(client.process(&data_first(4 * 1024 + 1)).is_err());
+    assert!(!ready(&client));
+
+    // A message of exactly the bound is still reassembled.
+    assert!(client.process(&data_first(4 * 1024)).unwrap().is_empty());
+    assert!(!ready(&client));
+
+    client
+        .process(&data_first(20))
+        .expect("a complete caps PDU should be processed");
+    assert!(ready(&client));
 }

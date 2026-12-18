@@ -23,15 +23,21 @@ use ironrdp::pdu::rdp::client_info::{ClientInfoFlags, CompressionType as PduComp
 use ironrdp::pdu::rdp::headers::{
     CompressionFlags, ShareControlHeader, ShareControlPdu, ShareDataHeader, ShareDataPdu,
 };
-use ironrdp::pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
+use ironrdp::pdu::rdp::refresh_rectangle::RefreshRectanglePdu;
+use ironrdp::pdu::rdp::server_error_info::{
+    ErrorInfo, ProtocolIndependentCode, ProtocolIndependentConnectionBrokerCode, ProtocolIndependentLicensingCode,
+    RdpSpecificCode,
+};
 use ironrdp::pdu::rdp::session_info::{
     InfoData, InfoType, LogonInfoVersion1, LogonInfoVersion2, SaveSessionInfoPdu, ServerAutoReconnect,
 };
 use ironrdp::pdu::x224::{X224, X224Data};
 use ironrdp::pdu::{self, gcc};
-use ironrdp::rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
-use ironrdp::rdpsnd::pdu::AudioFormat;
-use ironrdp::rdpsnd::server::{NegotiatedFormat, RdpsndError, RdpsndServer, RdpsndServerHandler};
+use ironrdp::rdpsnd::client::{NoopRdpsndBackend, Rdpsnd, RdpsndClientHandler, RdpsndDvc};
+use ironrdp::rdpsnd::pdu::{AudioFormat, PitchPdu, VolumePdu, WaveFormat};
+use ironrdp::rdpsnd::server::{
+    NegotiatedFormat, RdpsndError, RdpsndServer, RdpsndServerHandler, RdpsndServerMessage, RdpsndTransport,
+};
 use ironrdp::server::{
     self, Acceptor, DesktopSize, DisplayContext, DisplayUpdate, KeyboardEvent, MouseEvent, PixelFormat, RdpServer,
     RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerErrorExt as _, ServerEvent, ServerResult,
@@ -39,7 +45,7 @@ use ironrdp::server::{
 };
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{self, ActiveStage, ActiveStageBuilder, ActiveStageOutput};
-use ironrdp::svc::{StaticChannelSet, SvcMessage, SvcProcessor, SvcServerProcessor};
+use ironrdp::svc::{StaticChannelSet, SvcMessage, SvcProcessor, SvcProcessorMessages, SvcServerProcessor};
 use ironrdp_async::{Framed, FramedWrite as _};
 use ironrdp_bulk::{BulkCompressor, CompressionType as BulkCompressionType, flags as bulk_flags};
 use ironrdp_core::{ReadCursor, decode, decode_cursor};
@@ -53,14 +59,34 @@ use ironrdp_rdpdr::pdu::efs::{
 };
 use ironrdp_rdpdr::pdu::esc::{ScardCall, ScardIoCtlCode};
 use ironrdp_rdpdr::{Rdpdr, RdpdrBackend, RdpdrBackendFactory, RdpdrBackendProduct, RdpdrDrive};
-use ironrdp_server::{GfxContext, GfxServerFactory, MAX_FASTPATH_UPDATE_SIZE, ServerEventSender};
+use ironrdp_rdpeusb::client::{
+    DeviceManagerBackend, UrbdrcControlClient, UrbdrcDeviceBackend, UrbdrcDeviceClient, UrbdrcListener,
+};
+use ironrdp_rdpeusb::io::device::{
+    DeviceInfo, UsbClassCodes, UsbConnectionSpeed, UsbDeviceDescriptorInfo, UsbDeviceLocation,
+};
+use ironrdp_rdpeusb::io::{
+    DeviceText, InternalIoControlPacket, IoControlCompletionResult, IoControlPacket, RequestId,
+    TransferInCompletionResult, TransferInPacket, TransferOutCompletionResult, TransferOutPacket,
+};
+use ironrdp_rdpeusb::pdu::completion::ts_urb_result::{TsUrbResult, TsUrbResultHeader};
+use ironrdp_server::{
+    DeviceFactory, GfxContext, GfxServerFactory, MAX_FASTPATH_UPDATE_SIZE, RdpUsbDeviceAnnounceInfo, ServerEventSender,
+    SoundServerFactory, UsbDeviceHandle, UsbRedirDevice, UsbRequestCompletion,
+};
 use ironrdp_testsuite_extra as _;
 use ironrdp_tls::TlsStream;
 use ironrdp_tokio::TokioStream;
+use ironrdp_usb::BcdVersion;
+use ironrdp_usb::control::{GetDescriptorRequest, Recipient};
+use ironrdp_usb::descriptor::descriptor_type;
+use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Mutex, oneshot};
+use tokio_rustls::rustls::NamedGroup;
+use tokio_rustls::rustls::crypto::{SupportedKxGroup, aws_lc_rs::kx_group};
 use tracing::debug;
 
 const DESKTOP_WIDTH: u16 = 1024;
@@ -84,6 +110,275 @@ async fn server_handle_quit_stops_the_listener() {
         .await
         .expect("quit must stop the listener")
         .unwrap();
+}
+
+// oracle: mutant shutdown not queuing ServerEvent::Shutdown, or the accept loop ignoring it
+#[tokio::test]
+async fn server_handle_shutdown_stops_an_idle_listener() {
+    let mut server = server_for_handle_tests(None);
+    let handle = server.handle().clone();
+    handle.shutdown("shutdown requested").unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), server.run())
+        .await
+        .expect("shutdown must stop the listener")
+        .unwrap();
+}
+
+// oracle: mutant session handling ServerEvent::Shutdown like ServerEvent::Quit, which leaves the listener running
+#[tokio::test]
+async fn server_handle_shutdown_during_a_session_also_stops_the_listener() {
+    let (mut server, _display_tx) = hybrid_server();
+    let handle = server.handle().clone();
+
+    let local = tokio::task::LocalSet::new();
+    let test = Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move { server.run().await });
+        let addr = handle.local_addr().await.unwrap().unwrap();
+        let (mut client, _) = connect_client(addr, |client_addr| {
+            connector::ClientConnector::new(hybrid_client_config(), client_addr)
+        })
+        .await;
+
+        handle.shutdown("stop serving").unwrap();
+        while client.read_pdu().await.is_ok() {}
+        // A client closes its side once it has read the end of the stream, which ends the server's wait for it.
+        drop(client);
+        server_task.await.unwrap().unwrap();
+    }));
+    tokio::time::timeout(Duration::from_secs(15), test)
+        .await
+        .expect("one shutdown must disconnect the client and stop the listener");
+}
+
+// oracle: mutant serve going on to the connection that took the session over after a shutdown
+#[tokio::test]
+async fn server_handle_shutdown_drops_a_connection_that_takes_the_session_over() {
+    // Hybrid security defaults to ConnectionPolicy::Preempt.
+    let (mut server, _display_tx) = hybrid_server();
+    let handle = server.handle().clone();
+
+    let local = tokio::task::LocalSet::new();
+    let test = Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move { server.run().await });
+        let addr = handle.local_addr().await.unwrap().unwrap();
+        let (mut first, _) = connect_client(addr, |client_addr| {
+            connector::ClientConnector::new(hybrid_client_config(), client_addr)
+        })
+        .await;
+
+        // The session reads the shutdown and ends its side, then waits for this client to close, which it does not.
+        handle.shutdown("stop serving").unwrap();
+        while first.read_pdu().await.is_ok() {}
+
+        // A client that authenticates meanwhile takes the session over, and is dropped with it.
+        let second = connect_client_with(
+            addr,
+            |client_addr| connector::ClientConnector::new(hybrid_client_config(), client_addr),
+            |stream| stream,
+        )
+        .await;
+        assert!(
+            second.is_err(),
+            "the connection that took the session over must not get a session of its own"
+        );
+
+        server_task.await.unwrap().unwrap();
+        drop(first);
+    }));
+    tokio::time::timeout(Duration::from_secs(15), test)
+        .await
+        .expect("shutdown must stop the server and drop the connection that took the session over");
+}
+
+// oracle: mutant client loop reading no server events while writes are stalled
+#[tokio::test]
+async fn server_handle_shutdown_does_not_wait_for_a_client_that_stopped_reading() {
+    let (mut server, display_tx) = hybrid_server();
+    let handle = server.handle().clone();
+    let (mut source, addr, paused, _unpaused) = gated_listener_source().await;
+    let blocked = Arc::clone(&source.blocked);
+
+    let local = tokio::task::LocalSet::new();
+    let test = Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move { server.serve(&mut source).await });
+        let (client, _) = connect_client(addr, |client_addr| {
+            connector::ClientConnector::new(hybrid_client_config(), client_addr)
+        })
+        .await;
+
+        // The client stops reading, so the server's next write never completes.
+        paused.store(true, Ordering::Release);
+        display_tx
+            .send(DisplayUpdate::HidePointer)
+            .expect("send pointer update");
+        assert!(
+            poll_until(|| blocked.load(Ordering::Acquire)).await,
+            "the display update write stalled"
+        );
+
+        handle.shutdown("stop serving").unwrap();
+        server_task.await.unwrap().unwrap();
+        drop(client);
+    }));
+    // The server gives a client that does not read five seconds to take the last PDUs.
+    tokio::time::timeout(Duration::from_secs(15), test)
+        .await
+        .expect("shutdown must stop the server while a write to the client is stalled");
+}
+
+// oracle: mutant stalled client loop waiting for a new event while a shutdown is already staged
+#[tokio::test]
+async fn server_handle_shutdown_staged_behind_a_deferred_event_stops_a_stalled_session() {
+    let (mut server, _display_tx) = hybrid_server();
+    let events = server.event_sender().clone();
+    let (mut source, addr, paused, _unpaused) = gated_listener_source().await;
+
+    let local = tokio::task::LocalSet::new();
+    let test = Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move { server.serve(&mut source).await });
+        let (client, _) = connect_client(addr, |client_addr| {
+            connector::ClientConnector::new(hybrid_client_config(), client_addr)
+        })
+        .await;
+
+        // One batch: the cookie's write stalls, the sound event waits for it, and the shutdown is staged behind the
+        // sound event.
+        paused.store(true, Ordering::Release);
+        events
+            .send(ServerEvent::SetAutoReconnectCookie(Some(ServerAutoReconnect {
+                logon_id: 1,
+                random_bits: [0x11; 16],
+            })))
+            .unwrap();
+        events
+            .send(ServerEvent::Rdpsnd(RdpsndServerMessage::SetVolume {
+                left: 1,
+                right: 1,
+            }))
+            .unwrap();
+        events.send(ServerEvent::Shutdown("stop serving".to_owned())).unwrap();
+
+        server_task.await.unwrap().unwrap();
+        drop(client);
+    }));
+    // The server gives a client that does not read five seconds to take the last PDUs.
+    tokio::time::timeout(Duration::from_secs(15), test)
+        .await
+        .expect("a staged shutdown must stop the server while a write to the client is stalled");
+}
+
+// oracle: mutant client loop dropping or reordering server events it reads while writes are stalled
+#[tokio::test]
+async fn events_read_while_writes_are_stalled_are_dispatched_in_order() {
+    let (mut server, display_tx) = hybrid_server();
+    let handle = server.handle().clone();
+    let events = server.event_sender().clone();
+    let (mut source, addr, paused, unpaused) = gated_listener_source().await;
+    let blocked = Arc::clone(&source.blocked);
+
+    let local = tokio::task::LocalSet::new();
+    let test = Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move { server.serve(&mut source).await });
+        let (mut client, _) = connect_client(addr, |client_addr| {
+            connector::ClientConnector::new(hybrid_client_config(), client_addr)
+        })
+        .await;
+
+        paused.store(true, Ordering::Release);
+        display_tx
+            .send(DisplayUpdate::HidePointer)
+            .expect("send pointer update");
+        assert!(
+            poll_until(|| blocked.load(Ordering::Acquire)).await,
+            "the display update write stalled"
+        );
+        for logon_id in [1, 2] {
+            events
+                .send(ServerEvent::SetAutoReconnectCookie(Some(ServerAutoReconnect {
+                    logon_id,
+                    random_bits: [0x22; 16],
+                })))
+                .unwrap();
+        }
+        // The sends woke the server task, and this wait lets it read them on this single-threaded runtime.
+        // Its write cannot resume before the gate opens below, so it reads them while the write is stalled.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        paused.store(false, Ordering::Release);
+        unpaused.notify_waiters();
+        // A request wakes the server, whose stalled write then goes on.
+        handle.local_addr().await.unwrap();
+
+        let mut logon_ids = Vec::new();
+        while logon_ids.len() < 2 {
+            let (_, frame) = client.read_pdu().await.expect("read PDU");
+            if let Some(SaveSessionInfoPdu {
+                info_data: InfoData::LogonExtended(extended),
+                ..
+            }) = save_session_info(&frame)
+            {
+                logon_ids.extend(extended.auto_reconnect.map(|cookie| cookie.logon_id));
+            }
+        }
+        assert_eq!(logon_ids, [1, 2], "the cookies arrive in the order they were queued");
+
+        handle.shutdown("test done").unwrap();
+        while client.read_pdu().await.is_ok() {}
+        drop(client);
+        server_task.await.unwrap().unwrap();
+    }));
+    tokio::time::timeout(Duration::from_secs(15), test)
+        .await
+        .expect("the events read during the stall must be dispatched once it ends");
+}
+
+/// A [`GatedListenerSource`] on an ephemeral port, with its address, its pause flag and its resume notification.
+async fn gated_listener_source() -> (
+    GatedListenerSource,
+    SocketAddr,
+    Arc<AtomicBool>,
+    Arc<tokio::sync::Notify>,
+) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let paused = Arc::new(AtomicBool::new(false));
+    let unpaused = Arc::new(tokio::sync::Notify::new());
+    let source = GatedListenerSource {
+        listener,
+        paused: Arc::clone(&paused),
+        blocked: Arc::new(AtomicBool::new(false)),
+        unpaused: Arc::clone(&unpaused),
+    };
+    (source, addr, paused, unpaused)
+}
+
+/// A [`server::ConnectionSource`] over a TCP listener whose connections stall their writes while `paused` is set.
+struct GatedListenerSource {
+    listener: TcpListener,
+    paused: Arc<AtomicBool>,
+    blocked: Arc<AtomicBool>,
+    unpaused: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl server::ConnectionSource for GatedListenerSource {
+    type Stream = WriteGate<TcpStream>;
+
+    async fn accept(&mut self) -> std::io::Result<Option<server::IncomingConnection<Self::Stream>>> {
+        let (stream, peer) = self.listener.accept().await?;
+        let gated = WriteGate {
+            inner: stream,
+            paused: Arc::clone(&self.paused),
+            blocked: Arc::clone(&self.blocked),
+            unpaused: Arc::clone(&self.unpaused),
+        };
+        Ok(Some(server::IncomingConnection::new(
+            gated,
+            server::TransportTls::Managed,
+            Some(peer),
+        )))
+    }
 }
 
 // oracle: mutant local_addr discarding the event loop's address reply
@@ -179,6 +474,55 @@ async fn connection_result_reports_the_rdp_version_the_server_announced() {
     tokio::time::timeout(Duration::from_secs(15), test)
         .await
         .expect("connection and shutdown must finish");
+}
+
+// oracle: mutant set_credential_list not queuing ServerEvent::SetCredentialList,
+// or CredSSP checking only the first entry
+#[tokio::test]
+async fn server_handle_set_credential_list_accepts_any_listed_account() {
+    let (mut server, _display_tx) = hybrid_server();
+    let handle = server.handle().clone();
+    handle
+        .set_credential_list(vec![
+            server::Credentials {
+                username: "alice".to_owned(),
+                password: "alice password".to_owned(),
+                domain: None,
+            },
+            server::Credentials {
+                username: "bob".to_owned(),
+                password: "bob password".to_owned(),
+                domain: None,
+            },
+        ])
+        .unwrap();
+
+    let local = tokio::task::LocalSet::new();
+    let test = Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move { server.run().await });
+        let addr = handle.local_addr().await.unwrap().unwrap();
+        let (mut client, _) = connect_client(addr, |client_addr| {
+            connector::ClientConnector::new(
+                connector::Config {
+                    credentials: connector::Credentials::UsernamePassword {
+                        username: "bob".to_owned(),
+                        password: "bob password".to_owned(),
+                    },
+                    ..hybrid_client_config()
+                },
+                client_addr,
+            )
+        })
+        .await;
+
+        handle.quit("disconnect authenticated client").unwrap();
+        while client.read_pdu().await.is_ok() {}
+        handle.quit("stop idle listener").unwrap();
+        server_task.await.unwrap().unwrap();
+    }));
+    tokio::time::timeout(Duration::from_secs(15), test)
+        .await
+        .expect("the second listed account must connect");
 }
 
 // oracle: mutant local_addr fabricating an address when none is bound
@@ -669,6 +1013,60 @@ fn rewrite_heartbeat_capability(buf: &[u8]) -> Option<Vec<u8>> {
     Some(replacement)
 }
 
+// The IronRDP client sets NO_BITMAP_COMPRESSION_HDR in its General Capability Set.
+// oracle: spec MS-RDPBCGR §2.2.7.1.1 and §2.2.9.1.1.3.1.2.2 (bitmapComprHdr is absent when the flag is set)
+// oracle: mutant RdpServer not telling its encoder what the client's General Capability Set says
+#[tokio::test]
+async fn a_client_that_takes_bitmaps_without_the_compression_header_gets_them_without_it() {
+    client_server(
+        default_client_config(),
+        |mut stage, _, mut framed, display_tx| async move {
+            // Small enough to arrive as one fast-path update.
+            display_tx
+                .send(DisplayUpdate::Bitmap(incompressible_frame(32, 32)))
+                .unwrap();
+
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+            loop {
+                let (action, payload) = tokio::time::timeout(Duration::from_secs(10), framed.read_pdu())
+                    .await
+                    .expect("the bitmap update arrives")
+                    .expect("valid PDU");
+                for output in stage
+                    .process(&mut image, action, &payload, None)
+                    .expect("stage process")
+                {
+                    if let ActiveStageOutput::ResponseFrame(frame) = output {
+                        framed.write_all(&frame).await.expect("write frame");
+                    }
+                }
+                if action != pdu::Action::FastPath {
+                    continue;
+                }
+                let mut cursor = ReadCursor::new(&payload);
+                let _: FastPathHeader = decode_cursor(&mut cursor).expect("fast-path header");
+                let update: FastPathUpdatePdu<'_> = decode_cursor(&mut cursor).expect("fast-path update");
+                if update.update_code != UpdateCode::Bitmap {
+                    continue;
+                }
+                assert_eq!(update.fragmentation, Fragmentation::Single);
+                assert!(update.compression_flags.is_none());
+                let bitmaps: BitmapUpdateData<'_> = decode(update.data).expect("bitmap update data");
+                for bitmap in &bitmaps.rectangles {
+                    assert_eq!(
+                        bitmap.compression_flags,
+                        Compression::BITMAP_COMPRESSION | Compression::NO_BITMAP_COMPRESSION_HDR
+                    );
+                }
+                break;
+            }
+
+            (stage, framed)
+        },
+    )
+    .await;
+}
+
 /// A frame of pixels with no runs or repeats for an encoder to exploit.
 fn incompressible_frame(width: u16, height: u16) -> server::BitmapUpdate {
     let len = usize::from(width) * usize::from(height) * 4;
@@ -690,6 +1088,595 @@ fn incompressible_frame(width: u16, height: u16) -> server::BitmapUpdate {
         format: PixelFormat::BgrA32,
         data: data.into(),
         stride: NonZeroUsize::new(usize::from(width) * 4).unwrap(),
+    }
+}
+
+const DESKTOP_AREA: InclusiveRectangle = InclusiveRectangle {
+    left: 0,
+    top: 0,
+    right: DESKTOP_WIDTH - 1,
+    bottom: DESKTOP_HEIGHT - 1,
+};
+
+/// A client that lost part of what it shows asks for it with a Refresh Rect PDU, and gets it from the last frame.
+///
+/// [MS-RDPBCGR] 2.2.11.2 gives the case: "The client can use it to repaint sections of the client window that were
+/// obscured by local applications."
+/// [MS-RDPBCGR] 3.3.5.11.1 gives the answer: "Once this PDU has been processed, the server MUST send updated graphics
+/// data for the region specified by the PDU."
+/// The display sent a single frame, so what the server sends after the PDU must draw each pixel of the areas as that
+/// frame did.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+// oracle: spec MS-RDPBCGR §3.3.5.11.1 (the server MUST send updated graphics data for the region specified by the PDU)
+#[tokio::test]
+async fn a_refresh_rect_has_each_area_drawn_again() {
+    // One area crosses tile edges, and the other runs past the desktop's corner, so only part of it is on the desktop.
+    let areas = [
+        InclusiveRectangle {
+            left: 40,
+            top: 30,
+            right: 139,
+            bottom: 109,
+        },
+        InclusiveRectangle {
+            left: DESKTOP_WIDTH - 80,
+            top: DESKTOP_HEIGHT - 50,
+            right: DESKTOP_WIDTH + 20,
+            bottom: DESKTOP_HEIGHT + 10,
+        },
+    ];
+    let on_desktop: Vec<InclusiveRectangle> = areas.iter().filter_map(|area| area.intersect(&DESKTOP_AREA)).collect();
+    client_server(
+        default_client_config(),
+        move |mut stage, _, mut framed, display_tx| async move {
+            let mut shown = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+            display_tx
+                .send(DisplayUpdate::Bitmap(incompressible_frame(
+                    DESKTOP_WIDTH,
+                    DESKTOP_HEIGHT,
+                )))
+                .unwrap();
+            draw_until_covered(&mut stage, &mut framed, &mut shown, &[DESKTOP_AREA]).await;
+
+            write_refresh_rect(&stage, &mut framed, &areas).await;
+            let mut redrawn = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+            draw_until_covered(&mut stage, &mut framed, &mut redrawn, &on_desktop).await;
+
+            for area in &on_desktop {
+                for y in area.top..=area.bottom {
+                    let row = InclusiveRectangle {
+                        top: y,
+                        bottom: y,
+                        ..area.clone()
+                    };
+                    assert!(
+                        redrawn.data_for_rect(&row) == shown.data_for_rect(&row),
+                        "row {y} of {area:?} isn't drawn as the frame drew it"
+                    );
+                }
+            }
+            (stage, framed)
+        },
+    )
+    .await;
+}
+
+/// A Refresh Rect PDU naming the whole desktop as often as it can is answered with one redraw of the desktop.
+///
+/// The PDU counts its areas in one byte ([MS-RDPBCGR] [2.2.11.2.1]), so it can name 255.
+/// A small area in a second PDU marks where the answer to the first ends, since the server takes the PDUs in order.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+/// [2.2.11.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/fe04a39d-dc10-489f-bea7-08dad5538547
+#[tokio::test]
+async fn a_refresh_rect_of_many_areas_has_the_desktop_drawn_once() {
+    // Off the 64 pixel tile grid, so no tile of the first answer can pass for it.
+    let marker = InclusiveRectangle {
+        left: 68,
+        top: 68,
+        right: 119,
+        bottom: 119,
+    };
+    client_server(
+        default_client_config(),
+        move |mut stage, _, mut framed, display_tx| async move {
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+            display_tx
+                .send(DisplayUpdate::Bitmap(incompressible_frame(
+                    DESKTOP_WIDTH,
+                    DESKTOP_HEIGHT,
+                )))
+                .unwrap();
+            draw_until_covered(&mut stage, &mut framed, &mut image, &[DESKTOP_AREA]).await;
+
+            write_refresh_rect(&stage, &mut framed, &[DESKTOP_AREA; 255]).await;
+            write_refresh_rect(&stage, &mut framed, core::slice::from_ref(&marker)).await;
+            let mut drawn = 0;
+            'answered: loop {
+                let (action, payload) = tokio::time::timeout(Duration::from_secs(10), framed.read_pdu())
+                    .await
+                    .expect("the server answers both PDUs")
+                    .expect("read PDU");
+                for output in stage
+                    .process(&mut image, action, &payload, None)
+                    .expect("stage process")
+                {
+                    if let ActiveStageOutput::ResponseFrame(frame) = &output {
+                        framed.write_all(frame).await.expect("write response frame");
+                    }
+                    let ActiveStageOutput::GraphicsUpdate(region) = output else {
+                        continue;
+                    };
+                    if region == marker {
+                        break 'answered;
+                    }
+                    drawn += usize::from(region.width()) * usize::from(region.height());
+                }
+            }
+
+            let desktop = usize::from(DESKTOP_WIDTH) * usize::from(DESKTOP_HEIGHT);
+            // oracle: spec MS-RDPBCGR §3.3.5.11.1 (updated graphics data for the region specified by the PDU)
+            assert!(
+                desktop <= drawn,
+                "the answer drew {drawn} pixels, fewer than the desktop's {desktop}"
+            );
+            // oracle: mutant one redraw per area instead of one around them all
+            assert!(
+                drawn <= desktop,
+                "the answer drew {drawn} pixels, more than the desktop's {desktop}"
+            );
+            (stage, framed)
+        },
+    )
+    .await;
+}
+
+/// Before the display has sent a whole frame, the server has no desktop to redraw from, so it sends nothing itself and
+/// asks the display.
+// oracle: mutant the server taking a smaller update for the desktop it redraws from, or dropping the request
+#[tokio::test]
+async fn a_refresh_rect_before_any_whole_frame_goes_to_the_display() {
+    const SIDE: u16 = 128;
+    let asked = Arc::new(StdMutex::new(Vec::new()));
+    let asked_in_test = Arc::clone(&asked);
+    client_server_with_display(
+        move |rx| RedrawRecorder {
+            display: TestDisplay {
+                rx,
+                offers_display_control: true,
+            },
+            areas: asked,
+        },
+        None,
+        default_client_config(),
+        Vec::new(),
+        TestServerOptions::default(),
+        |connector| connector,
+        move |mut stage, _, mut framed, display_tx, _| async move {
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+            display_tx
+                .send(DisplayUpdate::Bitmap(incompressible_frame(SIDE, SIDE)))
+                .unwrap();
+            let drawn = InclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: SIDE - 1,
+                bottom: SIDE - 1,
+            };
+            draw_until_covered(&mut stage, &mut framed, &mut image, &[drawn]).await;
+
+            write_refresh_rect(&stage, &mut framed, &[DESKTOP_AREA]).await;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while asked_in_test.lock().unwrap().is_empty() {
+                assert!(Instant::now() < deadline, "the display was not asked to redraw");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                !serve_one_pdu(&mut stage, &mut framed, &mut image).await,
+                "the server answered with no whole frame to redraw from"
+            );
+            assert_eq!(*asked_in_test.lock().unwrap(), [DESKTOP_AREA]);
+            (stage, framed)
+        },
+    )
+    .await;
+}
+
+/// While graphics pipeline surfaces draw the screen, a Refresh Rect PDU goes to the display, and the server sends the
+/// whole frame it answers with, though it's the one sent before.
+/// After the surfaces are gone the server asks again, sends that frame again, and then redraws from it.
+///
+/// [MS-RDPBCGR] 3.3.5.11.1 says "the server MUST send updated graphics data for the region specified by the PDU".
+/// The server keeps none of what the surfaces show, so only the display has that data, and the server's copy of the
+/// earlier bitmap updates is out of date until a whole frame replaces it.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+// oracle: spec MS-RDPBCGR §3.3.5.11.1 (the display, which has the surfaces' pixels, is asked for the region)
+// oracle: mutant the server answers from its copy while surfaces draw the screen, or after they are gone
+// oracle: mutant the server compares the frame sent again with its outdated copy, or leaves it marked outdated
+#[tokio::test]
+async fn a_refresh_rect_over_the_graphics_pipeline_goes_to_the_display() {
+    let cert_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-cert.pem");
+    let key_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-key.pem");
+    let identity = TlsIdentityCtx::init_from_paths(&cert_path, &key_path).expect("failed to init TLS identity");
+    let acceptor = identity.make_acceptor().expect("failed to build TLS acceptor");
+
+    let handles = Arc::new(StdMutex::new(Vec::new()));
+    let asked = Arc::new(StdMutex::new(Vec::new()));
+    let asked_in_test = Arc::clone(&asked);
+    let (display_tx, display_rx) = mpsc::unbounded_channel();
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_tls(acceptor)
+        .with_input_handler(TestInputHandler)
+        .with_display_handler(RedrawRecorder {
+            display: TestDisplay {
+                rx: Arc::new(Mutex::new(display_rx)),
+                offers_display_control: true,
+            },
+            areas: Arc::clone(&asked),
+        })
+        .with_gfx_factory(Some(Box::new(WindowGfxFactory {
+            handles: Arc::clone(&handles),
+        })))
+        .build();
+    server.set_credentials(Some(server::Credentials {
+        username: USERNAME.into(),
+        password: PASSWORD.into(),
+        domain: None,
+    }));
+    let ev = server.event_sender().clone();
+    let client_config = connector::Config {
+        support_dyn_vc_gfx_protocol: true,
+        ..default_client_config()
+    };
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(Box::pin(async move {
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.run().await;
+            });
+
+            let server_addr = local_addr_of(&ev).await;
+            let (mut framed, connection_result) = connect_client(server_addr, |client_addr| {
+                connector::ClientConnector::new(client_config, client_addr)
+                    .with_static_channel(DrdynvcClient::new().with_dynamic_channel(TestEgfxClient::default()))
+            })
+            .await;
+            let mut stage = ActiveStageBuilder {
+                static_channels: connection_result.static_channels,
+                user_channel_id: connection_result.user_channel_id,
+                io_channel_id: connection_result.io_channel_id,
+                message_channel_id: connection_result.message_channel_id,
+                share_id: connection_result.share_id,
+                compression_type: connection_result.compression_type,
+                enable_server_pointer: connection_result.enable_server_pointer,
+                pointer_software_rendering: connection_result.pointer_software_rendering,
+            }
+            .build();
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+
+            // The pipeline is ready once it has the capabilities the client sends when the server creates the channel.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !handles
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|pipeline| pipeline.lock().unwrap().is_ready())
+            {
+                assert!(Instant::now() < deadline, "the graphics pipeline did not get ready");
+                serve_one_pdu(&mut stage, &mut framed, &mut image).await;
+            }
+
+            display_tx
+                .send(DisplayUpdate::Bitmap(incompressible_frame(
+                    DESKTOP_WIDTH,
+                    DESKTOP_HEIGHT,
+                )))
+                .unwrap();
+            draw_until_covered(&mut stage, &mut framed, &mut image, &[DESKTOP_AREA]).await;
+            let pipeline = Arc::clone(handles.lock().unwrap().last().expect("an EGFX pipeline"));
+            let channel_id = pipeline.lock().unwrap().channel_id().expect("an EGFX channel");
+            let (surface, queued) = {
+                let mut pipeline = pipeline.lock().unwrap();
+                let surface = pipeline
+                    .create_surface(DESKTOP_WIDTH, DESKTOP_HEIGHT)
+                    .expect("create a surface");
+                assert!(pipeline.map_surface_to_output(surface, 0, 0));
+                (surface, pipeline.drain_output())
+            };
+            send_pipeline_output(&ev, channel_id, queued);
+            // The server has taken the event once its messages arrive.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !serve_one_pdu(&mut stage, &mut framed, &mut image).await {
+                assert!(Instant::now() < deadline, "the pipeline messages did not arrive");
+            }
+
+            // By the second request a whole frame has replaced the server's copy, and the display is still asked.
+            for requests in 1..=2 {
+                write_refresh_rect(&stage, &mut framed, &[DESKTOP_AREA]).await;
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while asked_in_test.lock().unwrap().len() < requests {
+                    assert!(Instant::now() < deadline, "the display was not asked to redraw");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                display_tx
+                    .send(DisplayUpdate::Bitmap(incompressible_frame(
+                        DESKTOP_WIDTH,
+                        DESKTOP_HEIGHT,
+                    )))
+                    .unwrap();
+                draw_until_covered(&mut stage, &mut framed, &mut image, &[DESKTOP_AREA]).await;
+            }
+
+            let queued = {
+                let mut pipeline = pipeline.lock().unwrap();
+                assert!(pipeline.delete_surface(surface));
+                pipeline.drain_output()
+            };
+            send_pipeline_output(&ev, channel_id, queued);
+            // The server has taken the event once its messages arrive.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !serve_one_pdu(&mut stage, &mut framed, &mut image).await {
+                assert!(Instant::now() < deadline, "the pipeline messages did not arrive");
+            }
+
+            write_refresh_rect(&stage, &mut framed, &[DESKTOP_AREA]).await;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while asked_in_test.lock().unwrap().len() < 3 {
+                assert!(Instant::now() < deadline, "the display was not asked to redraw again");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Pipeline messages may still be queued, so only a graphics update would be an answer from the copy.
+            while let Ok(Ok((action, payload))) =
+                tokio::time::timeout(Duration::from_millis(150), framed.read_pdu()).await
+            {
+                for output in stage
+                    .process(&mut image, action, &payload, None)
+                    .expect("stage process")
+                {
+                    match output {
+                        ActiveStageOutput::ResponseFrame(frame) => {
+                            framed.write_all(&frame).await.expect("write response frame");
+                        }
+                        ActiveStageOutput::GraphicsUpdate(_) => panic!("the server answered from an outdated copy"),
+                        _ => {}
+                    }
+                }
+            }
+
+            display_tx
+                .send(DisplayUpdate::Bitmap(incompressible_frame(
+                    DESKTOP_WIDTH,
+                    DESKTOP_HEIGHT,
+                )))
+                .unwrap();
+            draw_until_covered(&mut stage, &mut framed, &mut image, &[DESKTOP_AREA]).await;
+            write_refresh_rect(&stage, &mut framed, &[DESKTOP_AREA]).await;
+            draw_until_covered(&mut stage, &mut framed, &mut image, &[DESKTOP_AREA]).await;
+
+            drop(framed);
+            server_task.abort();
+        }))
+        .await;
+
+    // Two requests came while a surface existed, and the third while the server's copy was out of date.
+    assert_eq!(*asked.lock().unwrap(), [DESKTOP_AREA, DESKTOP_AREA, DESKTOP_AREA]);
+}
+
+/// A client that stopped display updates and resumes them has the desktop sent again, from the last frame.
+///
+/// [MS-RDPBCGR] 3.3.5.11.2 says "the server MUST stop or resume sending graphics updates", and says nothing of drawing
+/// the desktop again, so that's the server's choice.
+/// The IronRDP client asks for a whole redraw by sending this pair of PDUs.
+/// Product behavior note 38 of [MS-RDPBCGR] 2.2.11.2 gives the pair as the workaround for Refresh Rect on Microsoft
+/// servers.
+/// The display sent a single frame, so what the server sends after the resume must draw each pixel as that frame did.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+// oracle: mutant the server resuming display updates without drawing the desktop again (MS-RDPBCGR 2.2.11.2 product
+// behavior note 38 gives a Suppress Output PDU that suppresses display updates, followed by one that resumes them, as
+// the way to force a refresh of the entire virtual desktop on Microsoft RDP 8.0 and 8.1 servers, but no sentence
+// requires the redraw)
+#[tokio::test]
+async fn resuming_display_updates_has_the_desktop_drawn_again() {
+    client_server(
+        default_client_config(),
+        move |mut stage, _, mut framed, display_tx| async move {
+            let mut shown = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+            display_tx
+                .send(DisplayUpdate::Bitmap(incompressible_frame(
+                    DESKTOP_WIDTH,
+                    DESKTOP_HEIGHT,
+                )))
+                .unwrap();
+            draw_until_covered(&mut stage, &mut framed, &mut shown, &[DESKTOP_AREA]).await;
+
+            write_suppress_output(&stage, &mut framed, None).await;
+            write_suppress_output(&stage, &mut framed, Some((DESKTOP_WIDTH, DESKTOP_HEIGHT))).await;
+            let mut redrawn = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+            draw_until_covered(&mut stage, &mut framed, &mut redrawn, &[DESKTOP_AREA]).await;
+
+            assert!(
+                redrawn.data_for_rect(&DESKTOP_AREA) == shown.data_for_rect(&DESKTOP_AREA),
+                "the desktop isn't drawn as the frame drew it"
+            );
+            (stage, framed)
+        },
+    )
+    .await;
+}
+
+/// While graphics pipeline surfaces draw the screen, the server keeps none of their pixels, so when a client resumes
+/// display updates it asks the display for the desktop instead of drawing its copy of the earlier bitmap updates.
+// oracle: mutant the server resuming display updates without asking the display while a surface exists
+// oracle: mutant the server answering a resume from its copy while surfaces draw the screen
+#[tokio::test]
+async fn resuming_display_updates_over_the_graphics_pipeline_goes_to_the_display() {
+    let handles = Arc::new(StdMutex::new(Vec::new()));
+    let asked = Arc::new(StdMutex::new(Vec::new()));
+    let asked_in_display = Arc::clone(&asked);
+    let asked_in_client = Arc::clone(&asked);
+    let handles_in_factory = Arc::clone(&handles);
+    client_server_with_display(
+        move |rx| RedrawRecorder {
+            display: TestDisplay {
+                rx,
+                offers_display_control: true,
+            },
+            areas: asked_in_display,
+        },
+        None,
+        connector::Config {
+            support_dyn_vc_gfx_protocol: true,
+            ..default_client_config()
+        },
+        Vec::new(),
+        TestServerOptions {
+            gfx_factory: Some(Box::new(WindowGfxFactory {
+                handles: handles_in_factory,
+            })),
+            ..Default::default()
+        },
+        |connector| connector.with_static_channel(DrdynvcClient::new().with_dynamic_channel(TestEgfxClient::default())),
+        move |mut stage, _, mut framed, display_tx, _| async move {
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+
+            // The pipeline is ready once it has the capabilities the client sends when the server creates the channel.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !handles
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|pipeline| pipeline.lock().unwrap().is_ready())
+            {
+                assert!(Instant::now() < deadline, "the graphics pipeline did not get ready");
+                serve_one_pdu(&mut stage, &mut framed, &mut image).await;
+            }
+
+            // The server has a whole frame to draw from, so only the surface sends it to the display.
+            display_tx
+                .send(DisplayUpdate::Bitmap(incompressible_frame(
+                    DESKTOP_WIDTH,
+                    DESKTOP_HEIGHT,
+                )))
+                .unwrap();
+            draw_until_covered(&mut stage, &mut framed, &mut image, &[DESKTOP_AREA]).await;
+            {
+                let pipeline = Arc::clone(handles.lock().unwrap().last().expect("an EGFX pipeline"));
+                let mut pipeline = pipeline.lock().unwrap();
+                let surface = pipeline
+                    .create_surface(DESKTOP_WIDTH, DESKTOP_HEIGHT)
+                    .expect("create a surface");
+                assert!(pipeline.map_surface_to_output(surface, 0, 0));
+            }
+
+            write_suppress_output(&stage, &mut framed, None).await;
+            write_suppress_output(&stage, &mut framed, Some((DESKTOP_WIDTH, DESKTOP_HEIGHT))).await;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while asked_in_client.lock().unwrap().is_empty() {
+                assert!(Instant::now() < deadline, "the display was not asked to redraw");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Pipeline messages may still be queued, so only a graphics update would be an answer from the copy.
+            while let Ok(Ok((action, payload))) =
+                tokio::time::timeout(Duration::from_millis(150), framed.read_pdu()).await
+            {
+                for output in stage
+                    .process(&mut image, action, &payload, None)
+                    .expect("stage process")
+                {
+                    match output {
+                        ActiveStageOutput::ResponseFrame(frame) => {
+                            framed.write_all(&frame).await.expect("write response frame");
+                        }
+                        ActiveStageOutput::GraphicsUpdate(_) => panic!("the server answered from its copy"),
+                        _ => {}
+                    }
+                }
+            }
+            (stage, framed)
+        },
+    )
+    .await;
+
+    assert_eq!(*asked.lock().unwrap(), [DESKTOP_AREA]);
+}
+
+/// Sends what a graphics pipeline queued to the client, as an embedder does.
+fn send_pipeline_output(ev: &UnboundedSender<ServerEvent>, channel_id: u32, queued: Vec<DvcMessage>) {
+    let messages = ironrdp_dvc::encode_dvc_messages(channel_id, queued, ironrdp::svc::ChannelFlags::empty())
+        .expect("encode graphics pipeline messages");
+    ev.send(ServerEvent::Egfx(ironrdp_server::EgfxServerMessage::SendMessages {
+        messages,
+    }))
+    .unwrap();
+}
+
+/// Sends a Refresh Rect PDU asking for `areas`.
+async fn write_refresh_rect(
+    stage: &ActiveStage,
+    framed: &mut Framed<TokioStream<TlsStream<TcpStream>>>,
+    areas: &[InclusiveRectangle],
+) {
+    let mut frame = pdu::WriteBuf::new();
+    stage
+        .encode_static(
+            &mut frame,
+            ShareDataPdu::RefreshRectangle(RefreshRectanglePdu {
+                areas_to_refresh: areas.to_vec(),
+            }),
+        )
+        .expect("encode Refresh Rect PDU");
+    framed.write_all(frame.filled()).await.expect("write Refresh Rect PDU");
+}
+
+/// Sends a Suppress Output PDU that stops display updates, or resumes them for a desktop of `resume`'s size.
+async fn write_suppress_output(
+    stage: &ActiveStage,
+    framed: &mut Framed<TokioStream<TlsStream<TcpStream>>>,
+    resume: Option<(u16, u16)>,
+) {
+    let frame = stage
+        .encode_suppress_output(resume)
+        .expect("encode Suppress Output PDU");
+    framed.write_all(&frame).await.expect("write Suppress Output PDU");
+}
+
+/// Serves the client, decoding into `image`, until its graphics updates have drawn every pixel of `areas`.
+///
+/// Fails when no PDU comes for 10 seconds before that.
+async fn draw_until_covered(
+    stage: &mut ActiveStage,
+    framed: &mut Framed<TokioStream<TlsStream<TcpStream>>>,
+    image: &mut DecodedImage,
+    areas: &[InclusiveRectangle],
+) {
+    let mut undrawn: Vec<usize> = areas
+        .iter()
+        .map(|area| usize::from(area.width()) * usize::from(area.height()))
+        .collect();
+    while undrawn.iter().any(|pixels| *pixels != 0) {
+        let (action, payload) = tokio::time::timeout(Duration::from_secs(10), framed.read_pdu())
+            .await
+            .expect("the server draws every area")
+            .expect("read PDU");
+        for output in stage.process(image, action, &payload, None).expect("stage process") {
+            if let ActiveStageOutput::ResponseFrame(frame) = &output {
+                framed.write_all(frame).await.expect("write response frame");
+            }
+            let ActiveStageOutput::GraphicsUpdate(region) = output else {
+                continue;
+            };
+            for (area, pixels) in areas.iter().zip(&mut undrawn) {
+                let drawn = region
+                    .intersect(area)
+                    .map_or(0, |drawn| usize::from(drawn.width()) * usize::from(drawn.height()));
+                *pixels = pixels.saturating_sub(drawn);
+            }
+        }
     }
 }
 
@@ -883,6 +1870,10 @@ async fn serve_one_pdu(
 
 /// Sends echo requests and serves the client session until the server reports
 /// the round trip for `payload`, or five seconds pass.
+///
+/// The server drops a request sent before the client has opened the ECHO channel, so a request sent then is sent
+/// again as soon as the channel is open, instead of after the next 20 PDUs: with no PDUs to serve, those take three
+/// of the five seconds.
 async fn drive_echo_round_trip(
     stage: &mut ActiveStage,
     framed: &mut Framed<TokioStream<TlsStream<TcpStream>>>,
@@ -893,6 +1884,7 @@ async fn drive_echo_round_trip(
     let deadline = Instant::now() + Duration::from_secs(5);
 
     while Instant::now() < deadline {
+        let sent_while_open = echo_handle.is_channel_open();
         echo_handle.send_request(payload.to_vec()).expect("send echo request");
 
         for _ in 0..20 {
@@ -905,6 +1897,9 @@ async fn drive_echo_round_trip(
             }
 
             serve_one_pdu(stage, framed, &mut image).await;
+            if !sent_while_open && echo_handle.is_channel_open() {
+                break;
+            }
         }
     }
 
@@ -930,6 +1925,324 @@ async fn test_echo_virtual_channel_end_to_end() {
             assert_eq!(measurement.payload, echo_payload);
             // oracle: spec MS-RDPEDYC §2.2.2.2
             assert!(echo_handle.is_channel_open(), "the client accepted the ECHO channel");
+
+            (stage, framed)
+        },
+    )
+    .await
+}
+
+/// Client side of the redirected test device: what the URBDRC listener assigned, and the
+/// transfer-in requests the device received, in arrival order.
+#[derive(Default)]
+struct UsbClientState {
+    capability_exchanged: bool,
+    control_channel: Option<u32>,
+    device_channel: Option<u32>,
+    transfer_in_requests: Vec<RequestId>,
+}
+
+type SharedUsbClientState = Arc<StdMutex<UsbClientState>>;
+
+/// Hands the test device to the first device channel the server creates.
+struct TestUsbDeviceManager {
+    state: SharedUsbClientState,
+    device: Option<Box<dyn UrbdrcDeviceBackend>>,
+}
+
+impl DeviceManagerBackend for TestUsbDeviceManager {
+    fn control_channel_assigned(&mut self, channel_id: u32) {
+        self.state.lock().unwrap().control_channel = Some(channel_id);
+    }
+
+    fn take_device_for_channel(&mut self, channel_id: u32) -> Option<Box<dyn UrbdrcDeviceBackend>> {
+        self.state.lock().unwrap().device_channel = Some(channel_id);
+        self.device.take()
+    }
+}
+
+/// A device that leaves every request pending, so the test decides when each one completes.
+struct TestUsbDevice(SharedUsbClientState);
+
+impl UrbdrcDeviceBackend for TestUsbDevice {
+    fn device_info(&mut self, _: u32) -> pdu::PduResult<DeviceInfo> {
+        Ok(DeviceInfo {
+            location: UsbDeviceLocation {
+                bus_number: 1,
+                address: 1,
+                port_numbers: vec![1],
+            },
+            descriptor: UsbDeviceDescriptorInfo {
+                vendor_id: 0x1234,
+                product_id: 0x5678,
+                device_version: 0x0100,
+                usb_version: BcdVersion::from_raw(0x0200),
+                class_codes: UsbClassCodes::PER_INTERFACE,
+                num_configurations: 1,
+            },
+            active_config: None,
+            speed: UsbConnectionSpeed::Full,
+            isochronous: false,
+        })
+    }
+
+    fn cancel_request(&mut self, _: RequestId, _: u32) {}
+
+    fn query_device_text(&mut self, _: u32, _: u32, _: u32) -> pdu::PduResult<DeviceText> {
+        Ok(DeviceText {
+            hresult: 0,
+            description: String::new(),
+        })
+    }
+
+    fn io_control(
+        &mut self,
+        _: u32,
+        _: RequestId,
+        _: IoControlPacket,
+    ) -> pdu::PduResult<Option<IoControlCompletionResult>> {
+        Ok(None)
+    }
+
+    fn internal_io_control(
+        &mut self,
+        _: u32,
+        _: RequestId,
+        _: InternalIoControlPacket,
+    ) -> pdu::PduResult<Option<IoControlCompletionResult>> {
+        Ok(None)
+    }
+
+    fn transfer_in(
+        &mut self,
+        _: u32,
+        request_id: RequestId,
+        _: TransferInPacket,
+    ) -> pdu::PduResult<Option<TransferInCompletionResult>> {
+        self.0.lock().unwrap().transfer_in_requests.push(request_id);
+        Ok(None)
+    }
+
+    fn transfer_out(
+        &mut self,
+        _: u32,
+        _: RequestId,
+        _: TransferOutPacket,
+    ) -> pdu::PduResult<Option<TransferOutCompletionResult>> {
+        Ok(None)
+    }
+
+    fn transfer_out_no_ack(&mut self, _: u32, _: RequestId, _: TransferOutPacket) -> pdu::PduResult<()> {
+        Ok(())
+    }
+
+    fn retract(&mut self, _: u32) -> pdu::PduResult<()> {
+        Ok(())
+    }
+}
+
+/// Passes the handle of each device the client announces to the test.
+struct TestUsbFactory(UnboundedSender<UsbDeviceHandle>);
+
+impl DeviceFactory for TestUsbFactory {
+    fn create_device(&mut self) -> Option<Box<dyn UsbRedirDevice>> {
+        Some(Box::new(TestUsbServerDevice(self.0.clone())))
+    }
+}
+
+struct TestUsbServerDevice(UnboundedSender<UsbDeviceHandle>);
+
+impl UsbRedirDevice for TestUsbServerDevice {
+    fn device_added(&mut self, info: RdpUsbDeviceAnnounceInfo) {
+        self.0.send(info.usb_handle).unwrap();
+    }
+
+    fn device_text(&mut self, _: DeviceText) {}
+}
+
+/// Logs `label` when the completion it waits on wakes it.
+struct WakeRecorder {
+    label: &'static str,
+    log: Arc<StdMutex<Vec<&'static str>>>,
+    woken: Arc<tokio::sync::Notify>,
+}
+
+impl std::task::Wake for WakeRecorder {
+    fn wake(self: Arc<Self>) {
+        self.log.lock().unwrap().push(self.label);
+        self.woken.notify_one();
+    }
+}
+
+/// Serves the client session until `ready` yields a value, or five seconds pass.
+async fn serve_until<T>(
+    stage: &mut ActiveStage,
+    framed: &mut Framed<TokioStream<TlsStream<TcpStream>>>,
+    mut ready: impl FnMut() -> Option<T>,
+) -> T {
+    let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(value) = ready() {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the session did not reach the expected state"
+        );
+        serve_one_pdu(stage, framed, &mut image).await;
+    }
+}
+
+/// Sends `messages` on the DRDYNVC channel `channel_id`.
+async fn send_dvc_messages(
+    stage: &ActiveStage,
+    framed: &mut Framed<TokioStream<TlsStream<TcpStream>>>,
+    channel_id: u32,
+    messages: Vec<DvcMessage>,
+) {
+    let messages = ironrdp_dvc::encode_dvc_messages(channel_id, messages, ironrdp::svc::ChannelFlags::empty())
+        .expect("encode DVC messages");
+    let frame = stage
+        .process_svc_processor_messages(SvcProcessorMessages::<DrdynvcClient>::new(messages))
+        .expect("frame DVC messages");
+    framed.write_all(&frame).await.expect("write DVC messages");
+}
+
+fn usb_descriptor_request() -> GetDescriptorRequest {
+    GetDescriptorRequest {
+        recipient: Recipient::DEVICE,
+        descriptor_type: descriptor_type::DEVICE,
+        descriptor_index: 0,
+        index: 0,
+        requested_length: 18,
+    }
+}
+
+/// A successful transfer-in completion returning `data`.
+fn usb_transfer_in_completion(data: &[u8]) -> TransferInCompletionResult {
+    TransferInCompletionResult {
+        ts_urb_result: TsUrbResult {
+            header: TsUrbResultHeader {
+                usbd_status: 0, // USBD_STATUS_SUCCESS
+            },
+            payload: None,
+        },
+        hresult: 0, // S_OK
+        output_buffer: data.to_vec(),
+    }
+}
+
+fn usb_descriptor(completion: ServerResult<UsbRequestCompletion>) -> Vec<u8> {
+    let Ok(UsbRequestCompletion::Descriptor(Ok(data))) = completion else {
+        unreachable!("the completion is a successful descriptor: {completion:?}");
+    };
+    data
+}
+
+// oracle: reference crates/ironrdp-server/src/urbdrc.rs UsbDeviceHandle "Completion order" docs
+// oracle: mutant USB completions of one device made ready out of the order the client sends them, held back behind
+// requests submitted earlier, or delivered to another request.
+#[tokio::test]
+async fn usb_completions_become_ready_in_the_order_the_client_sends_them() {
+    let state = SharedUsbClientState::default();
+    let listener = UrbdrcListener::new(
+        Box::new({
+            let state = Arc::clone(&state);
+            move || {
+                state.lock().unwrap().capability_exchanged = true;
+                Ok(Vec::new())
+            }
+        }),
+        Box::new(TestUsbDeviceManager {
+            state: Arc::clone(&state),
+            device: Some(Box::new(TestUsbDevice(Arc::clone(&state)))),
+        }),
+    );
+    let (handle_tx, mut handle_rx) = mpsc::unbounded_channel();
+
+    client_server_with_display(
+        |rx| TestDisplay {
+            rx,
+            offers_display_control: true,
+        },
+        None,
+        default_client_config(),
+        Vec::new(),
+        TestServerOptions {
+            usb_factory: Some(Box::new(TestUsbFactory(handle_tx))),
+            ..Default::default()
+        },
+        |connector| connector.with_static_channel(DrdynvcClient::new().with_listener(listener)),
+        move |mut stage, _activation_factory, mut framed, display_tx, _echo_handle| async move {
+            let _display_tx = display_tx;
+
+            let control_channel = serve_until(&mut stage, &mut framed, || {
+                let state = state.lock().unwrap();
+                state.capability_exchanged.then(|| state.control_channel.unwrap())
+            })
+            .await;
+            let announcement = stage
+                .get_svc_processor_mut::<DrdynvcClient>()
+                .unwrap()
+                .get_dvc_by_channel_id::<UrbdrcControlClient>(control_channel)
+                .unwrap()
+                .processor()
+                .add_virtual_channel()
+                .unwrap();
+            send_dvc_messages(&stage, &mut framed, control_channel, vec![announcement]).await;
+            let handle = serve_until(&mut stage, &mut framed, || handle_rx.try_recv().ok()).await;
+
+            let mut first = handle.get_descriptor(usb_descriptor_request()).await.unwrap().wait();
+            let mut second = handle.get_descriptor(usb_descriptor_request()).await.unwrap().wait();
+            let (device_channel, first_id, second_id) = serve_until(&mut stage, &mut framed, || {
+                let state = state.lock().unwrap();
+                match *state.transfer_in_requests.as_slice() {
+                    [first_id, second_id] => Some((state.device_channel.unwrap(), first_id, second_id)),
+                    _ => None,
+                }
+            })
+            .await;
+
+            let log = Arc::new(StdMutex::new(Vec::new()));
+            let woken = Arc::new(tokio::sync::Notify::new());
+            for (future, label) in [(&mut first, "first"), (&mut second, "second")] {
+                let waker = Waker::from(Arc::new(WakeRecorder {
+                    label,
+                    log: Arc::clone(&log),
+                    woken: Arc::clone(&woken),
+                }));
+                assert!(Pin::new(future).poll(&mut Context::from_waker(&waker)).is_pending());
+            }
+
+            // Both completions travel in one write, so the server receives them back to back.
+            let completions = {
+                let drdynvc = stage.get_svc_processor_mut::<DrdynvcClient>().unwrap();
+                let mut channel = drdynvc
+                    .get_dvc_by_channel_id_mut::<UrbdrcDeviceClient>(device_channel)
+                    .unwrap();
+                let device = channel.processor_mut();
+                vec![
+                    device
+                        .transfer_in_completion(second_id, usb_transfer_in_completion(b"second"))
+                        .unwrap(),
+                    device
+                        .transfer_in_completion(first_id, usb_transfer_in_completion(b"first"))
+                        .unwrap(),
+                ]
+            };
+            send_dvc_messages(&stage, &mut framed, device_channel, completions).await;
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while log.lock().unwrap().len() < 2 {
+                    woken.notified().await;
+                }
+            })
+            .await
+            .expect("both completions became ready");
+            assert_eq!(*log.lock().unwrap(), ["second", "first"]);
+            assert_eq!(usb_descriptor(second.await), b"second");
+            assert_eq!(usb_descriptor(first.await), b"first");
 
             (stage, framed)
         },
@@ -1028,123 +2341,70 @@ async fn a_new_connection_starts_without_the_previous_sessions_events() {
 
 /// A display that cannot start returns a `ServerErrorKind::ErrorInfo` error, and the client gets that code in a Set
 /// Error Info PDU, so it can tell the user why the session ended instead of reporting a lost connection.
+/// The Disconnect Provider Ultimatum follows the reason.
 // oracle: spec MS-RDPBCGR §2.2.5.1.1
+// oracle: spec MS-RDPBCGR §1.3.1.4.3
 // oracle: regression #2301
 #[tokio::test]
 async fn a_display_that_cannot_start_tells_the_client_why() {
     let error_info = ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::ServerInsufficientPrivileges);
 
-    let (reason, close) = Box::pin(run_failing_display_probe(Some(error_info), false)).await;
+    let reasons = Box::pin(run_disconnect_probe(
+        true,
+        SessionEnd::DisplayFails(Some(error_info)),
+        false,
+    ))
+    .await;
 
-    assert_reason(reason, error_info);
-    // The server closes the TLS session (close_notify) after the reason, as on a normal disconnect.
-    assert!(matches!(close, Some(Ok(0))), "{close:?}");
+    assert_reason_then_ultimatum(&reasons, error_info);
 }
 
-/// A client that is still sending when the display fails gets the reason too.
+/// A client that is still sending when the display fails gets the reason and the ultimatum too.
 /// The server reads what the client sends until the client closes the connection, so the client's writes don't fail
-/// before it has read the reason.
+/// before it has read them.
+// oracle: spec MS-RDPBCGR §1.3.1.4.3
 // oracle: mutant closing the connection as soon as the last PDU is written
 // oracle: reference FreeRDP/FreeRDP@1845130fb53e:libfreerdp/core/transport.c
 #[tokio::test]
-async fn a_client_still_sending_when_the_display_fails_gets_the_reason() {
+async fn a_client_still_sending_when_the_display_fails_gets_the_reason_and_the_ultimatum() {
     let error_info = ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::ServerInsufficientPrivileges);
 
-    let (reason, _) = Box::pin(run_failing_display_probe(Some(error_info), true)).await;
+    let reasons = Box::pin(run_disconnect_probe(
+        true,
+        SessionEnd::DisplayFails(Some(error_info)),
+        true,
+    ))
+    .await;
 
-    assert_reason(reason, error_info);
+    assert_reason_then_ultimatum(&reasons, error_info);
 }
 
-/// Other display errors close the connection as before, with no Set Error Info PDU.
-// oracle: mutant a display error without ErrorInfo sending a Set Error Info PDU
+/// A client that did not set `RNS_UD_CS_SUPPORT_ERRINFO_PDU`, as FreeRDP 3 does not, gets no reason when the display
+/// cannot start, but still a provider-initiated Disconnect Provider Ultimatum, so it does not take the end of the
+/// session for a lost connection and reconnect.
+// oracle: spec MS-RDPBCGR §3.1.5.1.1
+// oracle: regression #2388
+#[tokio::test]
+async fn a_display_that_cannot_start_tells_a_client_without_error_info_that_the_server_ended_the_session() {
+    let error_info = ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::ServerInsufficientPrivileges);
+
+    let reasons = Box::pin(run_disconnect_probe(
+        false,
+        SessionEnd::DisplayFails(Some(error_info)),
+        false,
+    ))
+    .await;
+
+    assert_ultimatum_only(&reasons);
+}
+
+/// Other display errors close the connection with nothing sent.
+// oracle: mutant sending a Set Error Info PDU or the Disconnect Provider Ultimatum for a display error that carries no
+// error code
 #[tokio::test]
 async fn a_display_error_without_error_info_sends_no_reason() {
-    let (reason, _) = Box::pin(run_failing_display_probe(None, false)).await;
-    assert!(reason.is_none(), "{reason:?}");
-}
-
-/// Connects a client to a server whose display fails to start with `error_info`, or with a plain error. Returns the
-/// reason the client got for the end of the session, and, when it got one, the result of the next read on the TLS
-/// stream: `Ok(0)` when the server closed the TLS session with close_notify.
-///
-/// With `client_keeps_sending`, the client sends input while the server ends the connection, before it reads anything
-/// past the connection finalization, as [`keep_sending`] describes.
-async fn run_failing_display_probe(
-    error_info: Option<ErrorInfo>,
-    client_keeps_sending: bool,
-) -> (
-    Option<session::GracefulDisconnectReason>,
-    Option<std::io::Result<usize>>,
-) {
-    let cert_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-cert.pem");
-    let key_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-key.pem");
-    let identity = TlsIdentityCtx::init_from_paths(&cert_path, &key_path).expect("failed to init TLS identity");
-    let acceptor = identity.make_acceptor().expect("failed to build TLS acceptor");
-
-    let mut server = RdpServer::builder()
-        .with_addr(([127, 0, 0, 1], 0))
-        .with_tls(acceptor)
-        .with_input_handler(TestInputHandler)
-        .with_display_handler(FailingDisplay { error_info })
-        .build();
-    server.set_credentials(Some(server::Credentials {
-        username: USERNAME.into(),
-        password: PASSWORD.into(),
-        domain: None,
-    }));
-    if client_keeps_sending {
-        server.set_close_timeout_for_test(UNHURRIED_CLOSE);
-    }
-    let ev = server.event_sender().clone();
-
-    let local = tokio::task::LocalSet::new();
-    Box::pin(local.run_until(async move {
-        let server_task = tokio::task::spawn_local(async move {
-            let _ = server.run().await;
-        });
-
-        let server_addr = local_addr_of(&ev).await;
-        let (mut framed, connection_result) = connect_client(server_addr, |client_addr| {
-            connector::ClientConnector::new(default_client_config(), client_addr)
-        })
-        .await;
-        let mut stage = ActiveStageBuilder {
-            static_channels: connection_result.static_channels,
-            user_channel_id: connection_result.user_channel_id,
-            io_channel_id: connection_result.io_channel_id,
-            message_channel_id: connection_result.message_channel_id,
-            share_id: connection_result.share_id,
-            compression_type: connection_result.compression_type,
-            enable_server_pointer: connection_result.enable_server_pointer,
-            pointer_software_rendering: connection_result.pointer_software_rendering,
-        }
-        .build();
-        let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
-
-        if client_keeps_sending {
-            keep_sending(&mut framed)
-                .await
-                .expect("the client's input failed while the server ended the connection");
-        }
-
-        // The server closes the connection right after the display fails.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let reason = read_reason(&mut stage, &mut image, &mut framed, deadline).await;
-
-        let close = if reason.is_some() {
-            use tokio::io::AsyncReadExt as _;
-
-            let (mut stream, _) = framed.into_inner();
-            let mut buf = [0u8; 1];
-            tokio::time::timeout_at(deadline, stream.read(&mut buf)).await.ok()
-        } else {
-            None
-        };
-
-        server_task.abort();
-        (reason, close)
-    }))
-    .await
+    let reasons = Box::pin(run_disconnect_probe(true, SessionEnd::DisplayFails(None), false)).await;
+    assert!(reasons.is_empty(), "{reasons:?}");
 }
 
 /// Sends a mouse move every 10 ms for 500 ms, and returns the first write error.
@@ -1185,13 +2445,23 @@ const UNHURRIED_CLOSE: Duration = Duration::from_secs(60);
 fn assert_reason(reason: Option<session::GracefulDisconnectReason>, expected: ErrorInfo) {
     let got = match &reason {
         Some(session::GracefulDisconnectReason::Other(description)) => Some(description.as_str()),
-        _ => None,
+        Some(session::GracefulDisconnectReason::UserInitiated | session::GracefulDisconnectReason::ServerInitiated)
+        | None => None,
     };
     // oracle: property round-trip
     assert_eq!(
         got,
         Some(expected.description().as_str()),
         "the client did not get the reason, it got {reason:?}"
+    );
+}
+
+/// Asserts that the client got the Disconnect Provider Ultimatum and no reason before it.
+#[track_caller]
+fn assert_ultimatum_only(reasons: &[session::GracefulDisconnectReason]) {
+    assert!(
+        matches!(reasons, [session::GracefulDisconnectReason::ServerInitiated]),
+        "the client did not get the ultimatum alone, it got {reasons:?}"
     );
 }
 
@@ -1206,12 +2476,15 @@ fn assert_reason_then_ultimatum(reasons: &[session::GracefulDisconnectReason], e
 }
 
 /// Reads until the reason the server gives for the end of the session, the end of the stream, or `deadline`.
-async fn read_reason(
+async fn read_reason<S>(
     stage: &mut ActiveStage,
     image: &mut DecodedImage,
-    framed: &mut Framed<TokioStream<TlsStream<TcpStream>>>,
+    framed: &mut Framed<TokioStream<S>>,
     deadline: tokio::time::Instant,
-) -> Option<session::GracefulDisconnectReason> {
+) -> Option<session::GracefulDisconnectReason>
+where
+    S: AsyncRead + Send + Sync + Unpin,
+{
     loop {
         let Ok(Ok((action, frame))) = tokio::time::timeout_at(deadline, framed.read_pdu()).await else {
             return None;
@@ -1419,10 +2692,7 @@ impl RdpServerDisplay for FailingDisplay {
 #[tokio::test]
 async fn a_disconnect_tells_a_client_without_error_info_that_the_server_ended_the_session() {
     let reasons = Box::pin(run_disconnect_probe(false, SessionEnd::Disconnect, false)).await;
-    assert!(
-        matches!(reasons.as_slice(), [session::GracefulDisconnectReason::ServerInitiated]),
-        "{reasons:?}"
-    );
+    assert_ultimatum_only(&reasons);
 }
 
 /// A client that set `RNS_UD_CS_SUPPORT_ERRINFO_PDU` gets the reason in a Set Error Info PDU, then the Disconnect
@@ -1432,6 +2702,109 @@ async fn a_disconnect_tells_a_client_without_error_info_that_the_server_ended_th
 async fn a_disconnect_tells_an_error_info_client_the_reason_before_the_ultimatum() {
     let reasons = Box::pin(run_disconnect_probe(true, SessionEnd::Disconnect, false)).await;
     assert_reason_then_ultimatum(&reasons, DISCONNECT_REASON);
+}
+
+// oracle: property round-trip
+#[rstest::rstest]
+#[case::user_logoff(ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::LogoffByUser))]
+#[case::api_logoff(ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::RpcInitiatedLogoff))]
+#[case::idle_timeout(ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::IdleTimeout))]
+#[case::insufficient_privileges(ErrorInfo::ProtocolIndependentCode(
+    ProtocolIndependentCode::ServerInsufficientPrivileges
+))]
+#[case::no_license_server(ErrorInfo::ProtocolIndependentLicensingCode(
+    ProtocolIndependentLicensingCode::NoLicenseServer
+))]
+#[case::broker_destination_not_found(ErrorInfo::ProtocolIndependentConnectionBrokerCode(
+    ProtocolIndependentConnectionBrokerCode::DestinationNotFound
+))]
+#[case::invalid_channel_id(ErrorInfo::RdpSpecificCode(RdpSpecificCode::InvalidChannelId))]
+#[tokio::test]
+async fn server_disconnect_reason_remains_typed_through_tls(#[case] reason: ErrorInfo) {
+    let (legacy_reason, metadata) = run_client_server_disconnect(reason).await;
+    assert_reason(Some(legacy_reason), reason);
+    assert_eq!(metadata, vec![reason], "typed metadata precedes legacy termination");
+}
+
+// oracle: regression Devolutions/IronRDP#2744 (do not reuse metadata for an unclassified disconnect)
+#[tokio::test]
+async fn server_disconnect_without_error_info_does_not_invoke_handler() {
+    let (legacy_reason, metadata) =
+        run_client_server_disconnect(ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::None)).await;
+    assert!(matches!(
+        legacy_reason,
+        session::GracefulDisconnectReason::ServerInitiated
+    ));
+    assert!(metadata.is_empty());
+}
+
+// oracle: regression Devolutions/IronRDP#2744 (local termination has no server metadata)
+#[tokio::test]
+async fn locally_closed_client_does_not_invoke_server_error_info_handler() {
+    use ironrdp_client::rdp::{RdpClient, RdpOutputEvent};
+
+    let config = shutdown_test_client_config(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), USERNAME, PASSWORD, false);
+    let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(1);
+    let (metadata_tx, metadata_rx) = std::sync::mpsc::channel();
+    let client = RdpClient::new(config, output_tx).with_server_error_info_handler(Box::new(move |info| {
+        metadata_tx.send(info).expect("record server error info");
+    }));
+    client.input_sender().request_close();
+    // With every client feature this suite enables, the run future is over clippy's large_futures limit.
+    Box::pin(client.run()).await;
+    assert!(matches!(
+        output_rx.recv().await,
+        Some(RdpOutputEvent::Terminated(Ok(
+            session::GracefulDisconnectReason::UserInitiated
+        )))
+    ));
+    assert_eq!(metadata_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
+}
+
+async fn run_client_server_disconnect(reason: ErrorInfo) -> (session::GracefulDisconnectReason, Vec<ErrorInfo>) {
+    use ironrdp_client::rdp::{RdpClient, RdpOutputEvent};
+
+    let (display_tx, display_rx) = mpsc::unbounded_channel();
+    let server = tls_server(TestDisplay {
+        rx: Arc::new(Mutex::new(display_rx)),
+        offers_display_control: false,
+    });
+    let events = server.event_sender().clone();
+    with_server(server, display_tx, move |address, _, _, display_tx| async move {
+        let _display_tx = display_tx;
+        let config = shutdown_test_client_config(address, USERNAME, PASSWORD, false);
+        let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
+        let (metadata_tx, metadata_rx) = std::sync::mpsc::channel();
+        let client = RdpClient::new(config, output_tx).with_server_error_info_handler(Box::new(move |info| {
+            metadata_tx.send(info).expect("record server error info");
+        }));
+        let client_task = tokio::task::spawn_local(client.run());
+        let result = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match output_rx.recv().await.expect("client output") {
+                    RdpOutputEvent::Connected => {
+                        events.send(ServerEvent::Disconnect(reason)).expect("disconnect client");
+                    }
+                    RdpOutputEvent::Terminated(result) => {
+                        break Ok((result, metadata_rx.try_iter().collect()));
+                    }
+                    RdpOutputEvent::ConnectionFailure(error) => return Err(error),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("client terminates")
+        .expect("client connects");
+        client_task.await.expect("client task");
+        assert_eq!(
+            metadata_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected),
+            "metadata must be delivered exactly once"
+        );
+        (result.0.expect("legacy graceful termination"), result.1)
+    })
+    .await
 }
 
 /// A client that is behind on reading when the server disconnects it, and still sending input, gets the reason and
@@ -1472,7 +2845,7 @@ async fn a_client_still_sending_on_a_plain_connection_gets_the_reason_and_the_ul
     let ev = server.event_sender().clone();
 
     let local = tokio::task::LocalSet::new();
-    let reasons = Box::pin(local.run_until(async move {
+    let session = Box::pin(local.run_until(async move {
         let server_task = tokio::task::spawn_local(async move {
             let _ = server.run().await;
         });
@@ -1534,8 +2907,10 @@ async fn a_client_still_sending_on_a_plain_connection_gets_the_reason_and_the_ul
         drop(display_tx);
         server_task.abort();
         reasons
-    }))
-    .await;
+    }));
+    let reasons = tokio::time::timeout(SESSION_TIMEOUT, session)
+        .await
+        .expect("the client and server sessions ended");
 
     assert_reason_then_ultimatum(&reasons, DISCONNECT_REASON);
 }
@@ -1552,10 +2927,7 @@ async fn a_refused_reconnect_tells_a_client_without_error_info_that_the_server_e
     #[case] end: SessionEnd,
 ) {
     let reasons = Box::pin(run_disconnect_probe(false, end, false)).await;
-    assert!(
-        matches!(reasons.as_slice(), [session::GracefulDisconnectReason::ServerInitiated]),
-        "{reasons:?}"
-    );
+    assert_ultimatum_only(&reasons);
 }
 
 /// A client that set `RNS_UD_CS_SUPPORT_ERRINFO_PDU` and whose reconnect the server refuses gets the reason, then the
@@ -1593,12 +2965,40 @@ async fn a_refused_reconnect_still_reaches_a_client_that_keeps_sending(#[case] e
     );
 }
 
+/// A client that another client takes the session from, and that did not set `RNS_UD_CS_SUPPORT_ERRINFO_PDU`, gets no
+/// reason, but still a provider-initiated Disconnect Provider Ultimatum, so it does not reconnect and take the session
+/// back.
+// oracle: spec MS-RDPBCGR §3.1.5.1.1
+// oracle: spec MS-RDPBCGR §3.3.5.7.1
+#[tokio::test]
+async fn a_takeover_tells_a_client_without_error_info_that_the_server_ended_the_session() {
+    let reasons = Box::pin(run_disconnect_probe(false, SessionEnd::Takeover, false)).await;
+    assert_ultimatum_only(&reasons);
+}
+
+/// A client that another client takes the session from gets `ERRINFO_DISCONNECTED_BY_OTHERCONNECTION` in a Set Error
+/// Info PDU, then the Disconnect Provider Ultimatum.
+/// MS-RDPBCGR 2.2.5.1.1 defines that code as "another user connected to the server, forcing the disconnection of the
+/// current connection".
+// oracle: spec MS-RDPBCGR §1.3.1.4.3
+// oracle: spec MS-RDPBCGR §2.2.5.1.1
+#[tokio::test]
+async fn a_takeover_tells_an_error_info_client_the_reason_before_the_ultimatum() {
+    let reasons = Box::pin(run_disconnect_probe(true, SessionEnd::Takeover, false)).await;
+    assert_reason_then_ultimatum(
+        &reasons,
+        ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::DisconnectedByOtherconnection),
+    );
+}
+
 const DISCONNECT_REASON: ErrorInfo =
     ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::RpcInitiatedDisconnectByuser);
 
 /// How [`run_disconnect_probe`] ends the session.
 #[derive(Clone, Copy, Debug)]
 enum SessionEnd {
+    /// The display fails to start with this code, or with a plain error.
+    DisplayFails(Option<ErrorInfo>),
     /// `ServerEvent::Disconnect(DISCONNECT_REASON)` once the client is connected.
     Disconnect,
     /// The client presents an auto-reconnect cookie the server doesn't hold, and the credential validator rejects its
@@ -1608,10 +3008,13 @@ enum SessionEnd {
     /// The client presents the auto-reconnect cookie the server holds, but the server has a connection binder, and it
     /// refuses an auto-reconnect it can't restore to a credential-bound connection before any binding.
     ReconnectWithConnectionBinder,
+    /// A second client logs in and takes the session over.
+    Takeover,
 }
 
 /// Connects a client that sets `RNS_UD_CS_SUPPORT_ERRINFO_PDU` when `error_info` is true, ends the session as `end`
 /// says, and returns every reason the client got for the end, in order.
+/// It asserts that the server then closes the TLS session with close_notify before the deadline.
 ///
 /// With `client_keeps_sending`, the client sends input while the server ends the session, before it reads anything,
 /// as [`keep_sending`] describes.
@@ -1620,27 +3023,30 @@ async fn run_disconnect_probe(
     end: SessionEnd,
     client_keeps_sending: bool,
 ) -> Vec<session::GracefulDisconnectReason> {
-    let identity = test_tls_identity();
-    let (display_tx, display_rx) = mpsc::unbounded_channel();
-    let mut server = RdpServer::builder()
-        .with_addr(([127, 0, 0, 1], 0))
-        .with_tls(identity.make_acceptor().expect("failed to build TLS acceptor"))
-        .with_input_handler(TestInputHandler)
-        .with_display_handler(TestDisplay {
-            rx: Arc::new(Mutex::new(display_rx)),
-            offers_display_control: false,
-        })
-        .build();
-    server.set_credentials(Some(server::Credentials {
-        username: USERNAME.into(),
-        password: PASSWORD.into(),
-        domain: None,
-    }));
+    let (mut server, display_tx, config) = match end {
+        SessionEnd::DisplayFails(code) => (
+            tls_server(FailingDisplay { error_info: code }),
+            None,
+            default_client_config(),
+        ),
+        SessionEnd::Disconnect | SessionEnd::RefusedReconnect | SessionEnd::ReconnectWithConnectionBinder => {
+            let (display_tx, display_rx) = mpsc::unbounded_channel();
+            let display = TestDisplay {
+                rx: Arc::new(Mutex::new(display_rx)),
+                offers_display_control: false,
+            };
+            (tls_server(display), Some(display_tx), default_client_config())
+        }
+        SessionEnd::Takeover => {
+            let (server, display_tx) = hybrid_server();
+            (server, Some(display_tx), hybrid_client_config())
+        }
+    };
     if client_keeps_sending {
         server.set_close_timeout_for_test(UNHURRIED_CLOSE);
     }
     match end {
-        SessionEnd::Disconnect => {}
+        SessionEnd::DisplayFails(_) | SessionEnd::Disconnect | SessionEnd::Takeover => {}
         SessionEnd::RefusedReconnect => {
             server.set_auto_reconnect_cookie(Some(HELD_COOKIE));
             server.set_credential_validator(Some(Arc::new(RejectingValidator)));
@@ -1654,7 +3060,7 @@ async fn run_disconnect_probe(
     let opted_out = Arc::new(AtomicBool::new(false));
 
     let local = tokio::task::LocalSet::new();
-    let reasons = Box::pin(local.run_until({
+    let (reasons, close) = Box::pin(local.run_until({
         let opted_out = Arc::clone(&opted_out);
         async move {
             let server_task = tokio::task::spawn_local(async move {
@@ -1663,9 +3069,9 @@ async fn run_disconnect_probe(
 
             let server_addr = local_addr_of(&ev).await;
             let make_connector = |client_addr| {
-                let connector = connector::ClientConnector::new(default_client_config(), client_addr);
+                let connector = connector::ClientConnector::new(config.clone(), client_addr);
                 match end {
-                    SessionEnd::Disconnect => connector,
+                    SessionEnd::DisplayFails(_) | SessionEnd::Disconnect | SessionEnd::Takeover => connector,
                     SessionEnd::RefusedReconnect => connector.with_auto_reconnect_cookie(ServerAutoReconnect {
                         logon_id: 1,
                         random_bits: [0x66; 16],
@@ -1694,22 +3100,53 @@ async fn run_disconnect_probe(
             .build();
             let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
 
-            if matches!(end, SessionEnd::Disconnect) {
-                ev.send(ServerEvent::Disconnect(DISCONNECT_REASON)).unwrap();
-            }
+            let _second = match end {
+                SessionEnd::Disconnect => {
+                    ev.send(ServerEvent::Disconnect(DISCONNECT_REASON)).unwrap();
+                    None
+                }
+                SessionEnd::DisplayFails(_)
+                | SessionEnd::RefusedReconnect
+                | SessionEnd::ReconnectWithConnectionBinder => None,
+                // The second client holds the session until the probe ends.
+                SessionEnd::Takeover => {
+                    let connect = connect_client(server_addr, |client_addr| {
+                        connector::ClientConnector::new(hybrid_client_config(), client_addr)
+                    });
+                    let second = tokio::time::timeout(Duration::from_secs(10), connect)
+                        .await
+                        .expect("the authenticated newcomer must be served (Preempt), not queued");
+                    Some(second)
+                }
+            };
             if client_keeps_sending {
                 keep_sending(&mut framed)
                     .await
                     .expect("the client's input failed while the server ended the session");
             }
 
-            // Read until the server closes the connection or the deadline passes.
+            // Read until the ultimatum, the end of the stream, or the deadline.
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            let reasons = read_reasons(&mut stage, &mut image, &mut framed, deadline).await;
+            let mut reasons = Vec::new();
+            while !matches!(reasons.last(), Some(session::GracefulDisconnectReason::ServerInitiated)) {
+                let Some(reason) = read_reason(&mut stage, &mut image, &mut framed, deadline).await else {
+                    break;
+                };
+                reasons.push(reason);
+            }
+
+            // `None` when the deadline passes before the server closes the connection.
+            let close = {
+                use tokio::io::AsyncReadExt as _;
+
+                let (mut stream, _) = framed.into_inner();
+                let mut buf = [0u8; 1];
+                tokio::time::timeout_at(deadline, stream.read(&mut buf)).await.ok()
+            };
 
             drop(display_tx);
             server_task.abort();
-            reasons
+            (reasons, close)
         }
     }))
     .await;
@@ -1719,7 +3156,32 @@ async fn run_disconnect_probe(
         !error_info,
         "the client's RNS_UD_CS_SUPPORT_ERRINFO_PDU was not cleared"
     );
+    // oracle: spec RFC 8446 §6.1
+    assert!(
+        matches!(close, Some(Ok(0))),
+        "the server did not close the TLS session with close_notify after {reasons:?}, the next read gave {close:?}"
+    );
     reasons
+}
+
+/// A server on loopback that takes TLS logins with [`USERNAME`] and [`PASSWORD`] and shows `display`.
+fn tls_server(display: impl RdpServerDisplay + 'static) -> RdpServer {
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_tls(
+            test_tls_identity()
+                .make_acceptor()
+                .expect("failed to build TLS acceptor"),
+        )
+        .with_input_handler(TestInputHandler)
+        .with_display_handler(display)
+        .build();
+    server.set_credentials(Some(server::Credentials {
+        username: USERNAME.into(),
+        password: PASSWORD.into(),
+        domain: None,
+    }));
+    server
 }
 
 /// The auto-reconnect cookie the server in [`run_disconnect_probe`] holds for a reconnect.
@@ -2256,6 +3718,258 @@ impl RdpsndServerHandler for RdpsndProbe {
     fn stop(&mut self) {}
 }
 
+/// The audio sample the test server streams once a format is negotiated.
+const AUDIO_SAMPLE: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+/// The one format both the test server and the test client offer.
+const AUDIO_FORMAT: AudioFormat = AudioFormat {
+    format: WaveFormat::PCM,
+    n_channels: 2,
+    n_samples_per_sec: 44100,
+    n_avg_bytes_per_sec: 176_400,
+    n_block_align: 4,
+    bits_per_sample: 16,
+    data: None,
+};
+
+static AUDIO_FORMATS: [AudioFormat; 1] = [AUDIO_FORMAT];
+
+/// What the client played on each audio channel, and the blocks the server saw confirmed.
+#[derive(Debug, Default)]
+struct AudioProbe {
+    dvc_waves: Vec<Vec<u8>>,
+    static_waves: Vec<Vec<u8>>,
+    confirmed_blocks: Vec<u8>,
+}
+
+/// A client that joins `RDPSND`, joins `DRDYNVC` only when `drdynvc` holds, and listens on `AUDIO_PLAYBACK_DVC` only when `audio_dvc` holds.
+#[derive(Debug, Clone, Copy)]
+struct AudioClient {
+    drdynvc: bool,
+    audio_dvc: bool,
+}
+
+/// Connects `client` to a server streaming one audio sample over `transport`, and serves the session until the server sees the sample confirmed or five seconds pass.
+async fn run_audio_probe(transport: RdpsndTransport, client: AudioClient) -> AudioProbe {
+    let probe = Arc::new(StdMutex::new(AudioProbe::default()));
+    let connector_probe = Arc::clone(&probe);
+    let session_probe = Arc::clone(&probe);
+
+    let mut client_config = default_client_config();
+    client_config.audio_playback_mode = Some(connector::AudioPlaybackMode::Client);
+
+    client_server_with_display(
+        |rx| TestDisplay {
+            rx,
+            offers_display_control: false,
+        },
+        None,
+        client_config,
+        Vec::new(),
+        TestServerOptions {
+            sound_factory: Some(Box::new(AudioSourceFactory {
+                transport,
+                sender: Arc::new(StdMutex::new(None)),
+                probe: Arc::clone(&probe),
+            })),
+            ..Default::default()
+        },
+        move |connector| {
+            let connector = connector.with_static_channel(Rdpsnd::new(Box::new(AudioSink {
+                probe: Arc::clone(&connector_probe),
+                dynamic: false,
+            })));
+            if !client.drdynvc {
+                return connector;
+            }
+            let drdynvc = DrdynvcClient::new();
+            let drdynvc = if client.audio_dvc {
+                drdynvc.with_dynamic_channel(RdpsndDvc::new(Box::new(AudioSink {
+                    probe: connector_probe,
+                    dynamic: true,
+                })))
+            } else {
+                drdynvc
+            };
+            connector.with_static_channel(drdynvc)
+        },
+        move |mut stage, _activation_factory, mut framed, display_tx, _echo_handle| async move {
+            let _display_tx = display_tx;
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while session_probe.lock().unwrap().confirmed_blocks.is_empty() && Instant::now() < deadline {
+                serve_one_pdu(&mut stage, &mut framed, &mut image).await;
+            }
+
+            (stage, framed)
+        },
+    )
+    .await;
+
+    let probe = probe.lock().unwrap();
+    AudioProbe {
+        dvc_waves: probe.dvc_waves.clone(),
+        static_waves: probe.static_waves.clone(),
+        confirmed_blocks: probe.confirmed_blocks.clone(),
+    }
+}
+
+// oracle: spec MS-RDPEA §2.1 (AUDIO_PLAYBACK_DVC carries the same PDUs) and §3.1.3 (Windows tries the dynamic channel
+// first and the static one only if that fails)
+#[tokio::test]
+async fn the_dynamic_transport_streams_audio_over_audio_playback_dvc() {
+    let probe = run_audio_probe(
+        RdpsndTransport::Dynamic,
+        AudioClient {
+            drdynvc: true,
+            audio_dvc: true,
+        },
+    )
+    .await;
+
+    assert_eq!(probe.dvc_waves, [AUDIO_SAMPLE.to_vec()]);
+    assert!(probe.static_waves.is_empty());
+    assert_eq!(probe.confirmed_blocks, [0]);
+}
+
+// oracle: spec MS-RDPEA §3.1.3 (if creating the dynamic channel fails, Windows tries the static channel)
+#[tokio::test]
+async fn the_dynamic_transport_falls_back_to_rdpsnd_when_the_client_declines_the_dvc() {
+    let probe = run_audio_probe(
+        RdpsndTransport::Dynamic,
+        AudioClient {
+            drdynvc: true,
+            audio_dvc: false,
+        },
+    )
+    .await;
+
+    assert_eq!(probe.static_waves, [AUDIO_SAMPLE.to_vec()]);
+    assert_eq!(probe.confirmed_blocks, [0]);
+}
+
+// oracle: spec MS-RDPEA §3.1.3 (a client without DRDYNVC cannot create the dynamic channel, so the static one is tried)
+#[tokio::test]
+async fn the_dynamic_transport_uses_rdpsnd_for_a_client_without_drdynvc() {
+    let probe = run_audio_probe(
+        RdpsndTransport::Dynamic,
+        AudioClient {
+            drdynvc: false,
+            audio_dvc: false,
+        },
+    )
+    .await;
+
+    assert_eq!(probe.static_waves, [AUDIO_SAMPLE.to_vec()]);
+    assert_eq!(probe.confirmed_blocks, [0]);
+}
+
+// oracle: mutant the default transport moving audio off the static channel for existing sound factories
+#[tokio::test]
+async fn the_default_transport_streams_audio_over_rdpsnd() {
+    let probe = run_audio_probe(
+        RdpsndTransport::default(),
+        AudioClient {
+            drdynvc: true,
+            audio_dvc: true,
+        },
+    )
+    .await;
+
+    assert_eq!(probe.static_waves, [AUDIO_SAMPLE.to_vec()]);
+    assert!(probe.dvc_waves.is_empty());
+}
+
+struct AudioSourceFactory {
+    transport: RdpsndTransport,
+    sender: Arc<StdMutex<Option<UnboundedSender<ServerEvent>>>>,
+    probe: Arc<StdMutex<AudioProbe>>,
+}
+
+impl ServerEventSender for AudioSourceFactory {
+    fn set_sender(&mut self, sender: UnboundedSender<ServerEvent>) {
+        *self.sender.lock().unwrap() = Some(sender);
+    }
+}
+
+impl SoundServerFactory for AudioSourceFactory {
+    fn build_backend(&self) -> Box<dyn RdpsndServerHandler> {
+        Box::new(AudioSource {
+            formats: vec![AUDIO_FORMAT],
+            sender: Arc::clone(&self.sender),
+            probe: Arc::clone(&self.probe),
+        })
+    }
+
+    fn transport(&self) -> RdpsndTransport {
+        self.transport
+    }
+}
+
+/// Streams [`AUDIO_SAMPLE`] once the stream starts, and records the confirmed blocks.
+#[derive(Debug)]
+struct AudioSource {
+    formats: Vec<AudioFormat>,
+    sender: Arc<StdMutex<Option<UnboundedSender<ServerEvent>>>>,
+    probe: Arc<StdMutex<AudioProbe>>,
+}
+
+impl RdpsndServerHandler for AudioSource {
+    fn get_formats(&self) -> &[AudioFormat] {
+        &self.formats
+    }
+
+    fn choose_format<'a>(&mut self, common: &'a [NegotiatedFormat]) -> Option<&'a NegotiatedFormat> {
+        common.first()
+    }
+
+    fn start(&mut self, _format: &NegotiatedFormat) -> Result<(), Box<dyn RdpsndError>> {
+        let sender = self.sender.lock().unwrap();
+        let sender = sender.as_ref().expect("the server hands its sender to the factory");
+        sender
+            .send(ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(AUDIO_SAMPLE.to_vec(), 0)))
+            .expect("the server receives its events");
+        Ok(())
+    }
+
+    fn stop(&mut self) {}
+
+    fn wave_confirm(&mut self, block_no: u8, _timestamp: u16) {
+        self.probe.lock().unwrap().confirmed_blocks.push(block_no);
+    }
+}
+
+/// Records the waves a client audio channel plays.
+#[derive(Debug)]
+struct AudioSink {
+    probe: Arc<StdMutex<AudioProbe>>,
+    dynamic: bool,
+}
+
+impl RdpsndClientHandler for AudioSink {
+    fn get_formats(&self) -> &[AudioFormat] {
+        &AUDIO_FORMATS
+    }
+
+    fn wave(&mut self, format: &AudioFormat, _ts: u32, data: std::borrow::Cow<'_, [u8]>) {
+        assert_eq!(*format, AUDIO_FORMAT);
+        let mut probe = self.probe.lock().unwrap();
+        let waves = if self.dynamic {
+            &mut probe.dvc_waves
+        } else {
+            &mut probe.static_waves
+        };
+        waves.push(data.into_owned());
+    }
+
+    fn set_volume(&mut self, _volume: VolumePdu) {}
+
+    fn set_pitch(&mut self, _pitch: PitchPdu) {}
+
+    fn close(&mut self) {}
+}
+
 #[tokio::test]
 async fn rdpdr_static_channel_announces_a_drive_and_completes_an_unsupported_create() {
     let fixture = RdpdrFixtureFactory::new(RdpdrFixtureOperation::UnsupportedCreate);
@@ -2326,13 +4040,14 @@ async fn the_server_refuses_a_static_channel_message_over_its_limit() {
             );
             assert!(session_ended, "the session went on");
             poll_until(|| ended_with.lock().unwrap().is_some()).await;
-            let error = ended_with
+            let Disconnection { length_error, error } = ended_with
                 .lock()
                 .unwrap()
                 .clone()
                 .expect("the server reported how the connection ended");
-            assert!(
-                error.contains("exceeds configured maximum size"),
+            assert_eq!(
+                length_error,
+                Some("static channel message exceeds configured maximum size"),
                 "the session ended for another reason: {error}"
             );
 
@@ -2342,8 +4057,17 @@ async fn the_server_refuses_a_static_channel_message_over_its_limit() {
     .await;
 }
 
-/// Records how the server's last connection ended: the error's debug form, or empty without one.
-struct RecordDisconnection(Arc<StdMutex<Option<String>>>);
+/// How the server's last connection ended.
+#[derive(Clone)]
+struct Disconnection {
+    /// The reason of the first invalid `length` field in the error's source chain.
+    length_error: Option<&'static str>,
+    /// The error's debug form, or empty without one.
+    error: String,
+}
+
+/// Records how the server's last connection ended.
+struct RecordDisconnection(Arc<StdMutex<Option<Disconnection>>>);
 
 impl server::ConnectionHandler for RecordDisconnection {
     fn on_disconnected(
@@ -2352,7 +4076,24 @@ impl server::ConnectionHandler for RecordDisconnection {
         _duration: Duration,
         error: Option<&server::ServerError>,
     ) -> server::PostConnectionAction {
-        *self.0.lock().unwrap() = Some(error.map(|error| format!("{error:?}")).unwrap_or_default());
+        let chain = core::iter::successors(error.map(|error| -> &dyn core::error::Error { error }), |&error| {
+            error.source()
+        });
+        let length_error =
+            chain.into_iter().find_map(
+                |error| match error.downcast_ref::<ironrdp_core::DecodeError>()?.kind() {
+                    ironrdp_core::DecodeErrorKind::InvalidField {
+                        field: "length",
+                        reason,
+                        ..
+                    } => Some(*reason),
+                    _ => None,
+                },
+            );
+        *self.0.lock().unwrap() = Some(Disconnection {
+            length_error,
+            error: error.map(|error| format!("{error:?}")).unwrap_or_default(),
+        });
         server::PostConnectionAction::Continue
     }
 }
@@ -2432,6 +4173,50 @@ async fn rdpdr_static_channel_preserves_large_read_response_lengths() {
     fs::remove_dir_all(root).expect("remove redirected-drive root");
 }
 
+#[rstest::rstest]
+// oracle: reference rustls/rustls@caa8b108a545:rustls/src/crypto/aws_lc_rs/mod.rs (DEFAULT_KX_GROUPS).
+#[case::hybrid_peer(
+    &[kx_group::SECP256R1, kx_group::SECP384R1, kx_group::X25519, kx_group::X25519MLKEM768],
+    NamedGroup::X25519MLKEM768,
+)]
+// oracle: spec RFC 8446 §4.2.8 (the server selects a key exchange group the client supports).
+#[case::classical_peer(&[kx_group::X25519], NamedGroup::X25519)]
+#[tokio::test]
+async fn tls_negotiates_the_expected_key_exchange(
+    #[case] peer_groups: &[&'static dyn SupportedKxGroup],
+    #[case] expected_group: NamedGroup,
+) {
+    use tokio_rustls::rustls;
+    use tokio_rustls::rustls::pki_types::pem::PemObject as _;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    let cert = CertificateDer::from_pem_slice(include_bytes!("certs/server-cert.pem")).expect("parse test certificate");
+    let key = PrivateKeyDer::from_pem_slice(include_bytes!("certs/server-key.pem")).expect("parse test private key");
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = peer_groups.to_vec();
+    let server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("configure TLS 1.3")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .expect("configure the test certificate");
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let (client, server) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(ironrdp_tls::upgrade(client_io, "localhost"), acceptor.accept(server_io))
+    })
+    .await
+    .expect("TLS handshake completes before the deadline");
+    server.expect("complete server TLS handshake");
+    let (client, _) = client.expect("complete client TLS handshake");
+    let connection = client.get_ref().1;
+    assert_eq!(connection.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
+    assert_eq!(
+        connection.negotiated_key_exchange_group().map(|group| group.name()),
+        Some(expected_group)
+    );
+}
+
 #[tokio::test]
 async fn tls_validation_preserves_the_default_and_strict_is_explicit() {
     let cert_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-cert.pem");
@@ -2443,50 +4228,55 @@ async fn tls_validation_preserves_the_default_and_strict_is_explicit() {
         .expect("bind TLS test listener");
     let address = listener.local_addr().expect("TLS test listener address");
 
-    let server = tokio::spawn(async move {
-        for expected_success in [true, false, true] {
-            let (stream, _) = listener.accept().await.expect("accept TLS test connection");
-            let result = acceptor.accept(stream).await;
-            assert_eq!(result.is_ok(), expected_success);
-        }
-    });
+    // Every connection and handshake here waits on the network, so the test as a whole has a limit.
+    tokio::time::timeout(SESSION_TIMEOUT, async move {
+        let server = tokio::spawn(async move {
+            for expected_success in [true, false, true] {
+                let (stream, _) = listener.accept().await.expect("accept TLS test connection");
+                let result = acceptor.accept(stream).await;
+                assert_eq!(result.is_ok(), expected_success);
+            }
+        });
 
-    let (tls_stream, _) = ironrdp_tls::upgrade(
-        TcpStream::connect(address).await.expect("connect default TLS client"),
-        "localhost",
-    )
+        let (tls_stream, _) = ironrdp_tls::upgrade(
+            TcpStream::connect(address).await.expect("connect default TLS client"),
+            "localhost",
+        )
+        .await
+        .expect("default validation accepts the self-signed test certificate");
+        drop(tls_stream);
+
+        let strict_result = ironrdp_tls::upgrade_with_certificate_validation(
+            TcpStream::connect(address).await.expect("connect strict TLS client"),
+            "localhost",
+            ironrdp_tls::CertificateValidation::Strict,
+        )
+        .await;
+        assert!(
+            strict_result.is_err(),
+            "strict validation must reject the self-signed test certificate"
+        );
+
+        let callback_called = Arc::new(AtomicBool::new(false));
+        let callback_called_for_callback = Arc::clone(&callback_called);
+        let callback: ironrdp_tls::CertificateValidationCallback = Arc::new(move |certificate, server_name, reason| {
+            callback_called_for_callback.store(true, Ordering::Relaxed);
+            !certificate.is_empty() && server_name == "localhost" && !reason.is_empty()
+        });
+        let (tls_stream, _) = ironrdp_tls::upgrade_with_certificate_validation_callback(
+            TcpStream::connect(address).await.expect("connect callback TLS client"),
+            "localhost",
+            callback,
+        )
+        .await
+        .expect("TLS callback accepts the self-signed test certificate");
+        drop(tls_stream);
+
+        assert!(callback_called.load(Ordering::Relaxed));
+        server.await.expect("TLS test server task");
+    })
     .await
-    .expect("default validation accepts the self-signed test certificate");
-    drop(tls_stream);
-
-    let strict_result = ironrdp_tls::upgrade_with_certificate_validation(
-        TcpStream::connect(address).await.expect("connect strict TLS client"),
-        "localhost",
-        ironrdp_tls::CertificateValidation::Strict,
-    )
-    .await;
-    assert!(
-        strict_result.is_err(),
-        "strict validation must reject the self-signed test certificate"
-    );
-
-    let callback_called = Arc::new(AtomicBool::new(false));
-    let callback_called_for_callback = Arc::clone(&callback_called);
-    let callback: ironrdp_tls::CertificateValidationCallback = Arc::new(move |certificate, server_name, reason| {
-        callback_called_for_callback.store(true, Ordering::Relaxed);
-        !certificate.is_empty() && server_name == "localhost" && !reason.is_empty()
-    });
-    let (tls_stream, _) = ironrdp_tls::upgrade_with_certificate_validation_callback(
-        TcpStream::connect(address).await.expect("connect callback TLS client"),
-        "localhost",
-        callback,
-    )
-    .await
-    .expect("TLS callback accepts the self-signed test certificate");
-    drop(tls_stream);
-
-    assert!(callback_called.load(Ordering::Relaxed));
-    server.await.expect("TLS test server task");
+    .expect("the TLS clients and the server finished");
 }
 
 /// The display backend gets the handles the server writes, the same ones again
@@ -2536,6 +4326,10 @@ async fn each_connection_gets_its_own_display_context() {
                 // sends 32 entries for both.
                 assert_eq!(first.pointer_cache_size, 32);
                 assert_eq!(first.color_pointer_cache_size, 32);
+                // oracle: spec MS-RDPBCGR 2.2.7.2.7 (LARGE_POINTER_FLAG_384x384 with a nonzero pointerCacheSize
+                // allows pointers up to 384x384); the IronRDP client offers LARGE_POINTER_FLAG_96x96 and
+                // LARGE_POINTER_FLAG_384x384 with a 32-entry pointer cache (ironrdp-connector connection_activation).
+                assert_eq!(first.max_pointer_size, 384);
 
                 // The client answers an RTT probe on its own, and the server
                 // records the result on the handles it gave the display.
@@ -2702,6 +4496,31 @@ impl RdpServerDisplay for TestDisplay {
 
     async fn offers_display_control(&mut self) -> bool {
         self.offers_display_control
+    }
+}
+
+/// A [`TestDisplay`] that records the areas the server asks it to redraw.
+struct RedrawRecorder {
+    display: TestDisplay,
+    areas: Arc<StdMutex<Vec<InclusiveRectangle>>>,
+}
+
+#[async_trait::async_trait]
+impl RdpServerDisplay for RedrawRecorder {
+    async fn size(&mut self) -> DesktopSize {
+        self.display.size().await
+    }
+
+    async fn updates(&mut self, ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+        self.display.updates(ctx).await
+    }
+
+    async fn offers_display_control(&mut self) -> bool {
+        self.display.offers_display_control().await
+    }
+
+    fn request_redraw(&mut self, area: InclusiveRectangle) {
+        self.areas.lock().unwrap().push(area);
     }
 }
 
@@ -3239,6 +5058,8 @@ struct TestServerOptions {
     connection_handler: Option<Box<dyn server::ConnectionHandler>>,
     gfx_factory: Option<Box<dyn GfxServerFactory>>,
     dynamic_channel_factory: Option<Box<dyn server::DynamicChannelFactory>>,
+    usb_factory: Option<Box<dyn DeviceFactory>>,
+    sound_factory: Option<Box<dyn SoundServerFactory>>,
 }
 
 async fn client_server_with_display<D, DF, F, Fut, C>(
@@ -3296,6 +5117,8 @@ async fn client_server_with_display<D, DF, F, Fut, C>(
     if let Some(factory) = server_options.dynamic_channel_factory {
         server_builder = server_builder.with_dynamic_channel_factory(factory);
     }
+    server_builder = server_builder.with_usb_factory(server_options.usb_factory);
+    server_builder = server_builder.with_sound_factory(server_options.sound_factory);
     let mut server = server_builder.build();
     server.set_credentials(Some(server::Credentials {
         username: USERNAME.into(),
@@ -3381,7 +5204,10 @@ async fn client_server_with_display<D, DF, F, Fut, C>(
                 let _ = ev.send(ServerEvent::Quit("bye".into()));
             });
 
-            tokio::try_join!(server, client).expect("join");
+            tokio::time::timeout(SESSION_TIMEOUT, async { tokio::try_join!(server, client) })
+                .await
+                .expect("the client and server sessions ended")
+                .expect("join");
         })
         .await;
 }
@@ -3478,6 +5304,11 @@ async fn connect_to_finalize(
 /// Soft-Sync has no tunnel type that moves a channel back to TCP (2.2.5.1),
 /// and the tunnel lasts as long as the connection (MS-RDPEMT 1.3.3), so when
 /// the tunnel closes under EGFX the server has to end the connection.
+/// The client closes its end without a word, so the server learns of it from
+/// the peer's silence, within the 16 seconds MS-RDPEUDP2 3.1.1.3 allows; the
+/// ICMP error a datagram to the closed port may draw is not guaranteed, and
+/// Windows drops some when many are due.
+// oracle: spec MS-RDPEUDP2 §3.1.1.3 (an endpoint that receives no keepalive for 16 seconds terminates the connection)
 #[tokio::test]
 async fn egfx_moves_onto_the_udp_tunnel_with_soft_sync() {
     let _ = tracing_subscriber::fmt()
@@ -3672,7 +5503,9 @@ async fn egfx_moves_onto_the_udp_tunnel_with_soft_sync() {
 
                 // With EGFX on the tunnel there is no way back to TCP, so the
                 // server ends the connection when the tunnel closes. Graphics
-                // still being sent is what shows the server the tunnel is gone.
+                // still being sent may show the server the tunnel is gone at
+                // once, through an ICMP error; otherwise the silence does,
+                // after 16 seconds.
                 drop(tunnel);
                 let messages = ironrdp_dvc::encode_dvc_messages(
                     egfx_channel_id,
@@ -3684,6 +5517,7 @@ async fn egfx_moves_onto_the_udp_tunnel_with_soft_sync() {
                     messages,
                 }))
                 .unwrap();
+                // The 16 seconds of silence, with room for a loaded machine.
                 tokio::time::timeout(Duration::from_secs(20), async {
                     while let Ok(pdu) = framed.read_pdu().await {
                         debug!(?pdu);
@@ -3726,8 +5560,9 @@ async fn a_reactivation_during_the_udp_handshake_keeps_the_udp_accept() {
     let ev = server.event_sender().clone();
 
     let local = tokio::task::LocalSet::new();
-    local
-        .run_until(Box::pin(async move {
+    tokio::time::timeout(
+        SESSION_TIMEOUT,
+        local.run_until(Box::pin(async move {
             let server_task = tokio::task::spawn_local(async move {
                 let _ = server.run().await;
             });
@@ -3881,8 +5716,10 @@ async fn a_reactivation_during_the_udp_handshake_keeps_the_udp_accept() {
             drop(tunnel);
             drop(framed);
             server_task.abort();
-        }))
-        .await;
+        })),
+    )
+    .await
+    .expect("the client and server sessions ended");
 }
 
 /// A client that tried to bring UDP up and then failed reports it with an Initiate Multitransport Response, and
@@ -3902,8 +5739,9 @@ async fn a_failure_after_a_reactivation_stops_the_udp_accept() {
     let ev = server.event_sender().clone();
 
     let local = tokio::task::LocalSet::new();
-    local
-        .run_until(Box::pin(async move {
+    tokio::time::timeout(
+        SESSION_TIMEOUT,
+        local.run_until(Box::pin(async move {
             let server_task = tokio::task::spawn_local(async move {
                 let _ = server.run().await;
             });
@@ -4008,8 +5846,10 @@ async fn a_failure_after_a_reactivation_stops_the_udp_accept() {
 
             drop(framed);
             server_task.abort();
-        }))
-        .await;
+        })),
+    )
+    .await
+    .expect("the client and server sessions ended");
 }
 
 /// The client's core Frame Acknowledge capability (MS-RDPRFX 2.2.1.3) is defined
@@ -4076,6 +5916,7 @@ async fn egfx_windows(core_frame_ack_limit: Option<bool>) -> (u32, u32) {
             lossy_compression: true,
             color_depth: 32,
             codecs: pdu::rdp::capability_sets::client_codecs_capabilities(&["remotefx:on"]).expect("codecs"),
+            drawing_orders: false,
         }),
         ..default_client_config()
     };
@@ -4197,6 +6038,246 @@ impl GfxServerFactory for WindowGfxFactory {
         self.handles.lock().unwrap().push(Arc::clone(&handle));
         Some((ironrdp_server::GfxDvcBridge::new(Arc::clone(&handle)), handle))
     }
+}
+
+/// Display that forwards each Display Control layout it receives, without applying it.
+struct LayoutDisplay {
+    display: TestDisplay,
+    layouts: UnboundedSender<(u16, u16)>,
+}
+
+#[async_trait::async_trait]
+impl RdpServerDisplay for LayoutDisplay {
+    async fn size(&mut self) -> DesktopSize {
+        self.display.size().await
+    }
+
+    async fn updates(&mut self, ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+        self.display.updates(ctx).await
+    }
+
+    fn request_layout(&mut self, layout: ironrdp::displaycontrol::pdu::DisplayControlMonitorLayout) {
+        let (width, height) = layout.desktop_size();
+        self.layouts
+            .send((u16::try_from(width).unwrap(), u16::try_from(height).unwrap()))
+            .unwrap();
+    }
+}
+
+/// An `ironrdp-client` session with RDPGFX and Display Control against a server whose
+/// graphics pipeline the test drives.
+struct GfxResizeSession {
+    pipelines: Arc<StdMutex<Vec<ironrdp_server::GfxServerHandle>>>,
+    events: UnboundedSender<ServerEvent>,
+    layouts: UnboundedReceiver<(u16, u16)>,
+    input: ironrdp_client::rdp::RdpInputSender,
+    output: ironrdp_client::output_channel::OutputEventReceiver,
+}
+
+impl GfxResizeSession {
+    async fn wait_for_graphics(&self) {
+        while !self
+            .pipelines
+            .lock()
+            .unwrap()
+            .first()
+            .is_some_and(|p| p.lock().unwrap().is_ready())
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn resize(&self, width: u16, height: u16) {
+        self.input
+            .try_send(ironrdp_client::rdp::RdpInputEvent::Resize {
+                width,
+                height,
+                scale_factor: 100,
+                physical_size: None,
+            })
+            .unwrap();
+    }
+}
+
+async fn with_gfx_resize_session<F, Fut>(timeout: Duration, body: F)
+where
+    F: FnOnce(GfxResizeSession) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    use ironrdp_client::config::{ClipboardType, ConfigBuilder, Destination};
+    use ironrdp_client::rdp::RdpClient;
+
+    let (layout_tx, layout_rx) = mpsc::unbounded_channel();
+    let (_display_tx, display_rx) = mpsc::unbounded_channel();
+    let pipelines = Arc::new(StdMutex::new(Vec::new()));
+    let identity = test_tls_identity();
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_tls(identity.make_acceptor().unwrap())
+        .with_input_handler(TestInputHandler)
+        .with_display_handler(LayoutDisplay {
+            display: TestDisplay {
+                rx: Arc::new(Mutex::new(display_rx)),
+                offers_display_control: true,
+            },
+            layouts: layout_tx,
+        })
+        .with_gfx_factory(Some(Box::new(WindowGfxFactory {
+            handles: Arc::clone(&pipelines),
+        })))
+        .build();
+    server.set_credentials(Some(server::Credentials {
+        username: USERNAME.into(),
+        password: PASSWORD.into(),
+        domain: None,
+    }));
+    let handle = server.handle().clone();
+    let events = server.event_sender().clone();
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let server_task = tokio::task::spawn_local(async move { server.run().await });
+            let address = handle.local_addr().await.unwrap().unwrap();
+            let config = ConfigBuilder::new()
+                .with_destination(Destination::from_parts("127.0.0.1", address.port()))
+                .with_username(USERNAME)
+                .with_password(PASSWORD)
+                .with_credssp(false)
+                .with_client_build(1)
+                .with_client_dir("C:\\")
+                .with_client_name("resize-test")
+                .with_platform(MajorPlatformType::WINDOWS)
+                .with_clipboard(ClipboardType::Disable)
+                .with_graphics_pipeline(true)
+                .with_certificate_validation(ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate)
+                .build()
+                .unwrap();
+            let (output_tx, output_rx) = ironrdp_client::output_channel::output_channel(64);
+            let client = RdpClient::new(config, output_tx);
+            let input = client.input_sender();
+            let client_task = tokio::task::spawn_local(client.run());
+            let result = tokio::time::timeout(
+                timeout,
+                body(GfxResizeSession {
+                    pipelines,
+                    events,
+                    layouts: layout_rx,
+                    input: input.clone(),
+                    output: output_rx,
+                }),
+            )
+            .await;
+            input.request_close();
+            let _ = tokio::time::timeout(Duration::from_secs(5), client_task).await;
+            server_task.abort();
+            result.expect("the resize scenario finishes in time");
+        })
+        .await;
+}
+
+// oracle: spec MS-RDPEDISP §1.3: RDPGFX sessions restart surfaces instead of deactivating/reactivating.
+#[tokio::test]
+async fn graphics_reset_completes_resize_and_releases_the_next_layout_without_reconnecting() {
+    use ironrdp_client::rdp::RdpOutputEvent;
+
+    with_gfx_resize_session(Duration::from_secs(15), |mut session| async move {
+        session.wait_for_graphics().await;
+        session.resize(1200, 800);
+        assert_eq!(session.layouts.recv().await, Some((1200, 800)));
+        session.resize(1600, 900);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The final reset is server-initiated, with no request outstanding.
+        for expected in [(1200, 800), (1600, 900), (1280, 720)] {
+            let messages = {
+                let handle = Arc::clone(&session.pipelines.lock().unwrap()[0]);
+                let mut gfx = handle.lock().unwrap();
+                gfx.resize(expected.0, expected.1);
+                ironrdp_dvc::encode_dvc_messages(
+                    gfx.channel_id().unwrap(),
+                    gfx.drain_output(),
+                    ironrdp_svc::ChannelFlags::empty(),
+                )
+                .unwrap()
+            };
+            session
+                .events
+                .send(ServerEvent::Egfx(ironrdp_server::EgfxServerMessage::SendMessages {
+                    messages,
+                }))
+                .unwrap();
+            loop {
+                match session.output.recv().await.expect("client remains connected") {
+                    RdpOutputEvent::DesktopSize(size) if (size.width, size.height) == expected => break,
+                    RdpOutputEvent::DisplayResizeFallback(reason) => panic!("unexpected reconnect: {reason:?}"),
+                    RdpOutputEvent::Terminated(result) => panic!("unexpected termination: {result:?}"),
+                    _ => {}
+                }
+            }
+            if expected == (1200, 800) {
+                loop {
+                    tokio::select! {
+                        layout = session.layouts.recv() => {
+                            assert_eq!(layout, Some((1600, 900)));
+                            break;
+                        }
+                        output = session.output.recv() => match output.expect("client remains connected") {
+                            RdpOutputEvent::DisplayResizeFallback(reason) => panic!("unexpected reconnect: {reason:?}"),
+                            RdpOutputEvent::Terminated(result) => panic!("unexpected termination: {result:?}"),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        assert!(matches!(
+            session.layouts.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        // Stay beyond the old fallback deadline, without sending even one frame.
+        let settle = tokio::time::sleep(Duration::from_secs(4));
+        tokio::pin!(settle);
+        loop {
+            tokio::select! {
+                () = &mut settle => break,
+                output = session.output.recv() => match output.expect("client remains connected") {
+                    RdpOutputEvent::DisplayResizeFallback(reason) => panic!("unexpected reconnect: {reason:?}"),
+                    RdpOutputEvent::Connected => panic!("unexpected second connection"),
+                    RdpOutputEvent::Terminated(result) => panic!("unexpected termination: {result:?}"),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(session.pipelines.lock().unwrap().len(), 1);
+    })
+    .await;
+}
+
+/// Negative control: a server that accepts the layout but never resets its graphics still gets the
+/// reconnect fallback, so a reset is what completes the resize, not the layout being received.
+// oracle: spec MS-RDPEDISP §1.3
+#[tokio::test]
+async fn graphics_resize_without_a_reset_falls_back_to_reconnecting() {
+    use ironrdp_client::rdp::{DisplayResizeFallbackReason, RdpOutputEvent};
+
+    with_gfx_resize_session(Duration::from_secs(15), |mut session| async move {
+        session.wait_for_graphics().await;
+        session.resize(1200, 800);
+        assert_eq!(session.layouts.recv().await, Some((1200, 800)));
+        loop {
+            match session.output.recv().await.expect("client reports the fallback") {
+                RdpOutputEvent::DisplayResizeFallback(reason) => {
+                    assert_eq!(reason, DisplayResizeFallbackReason::ReactivationTimedOut);
+                    break;
+                }
+                RdpOutputEvent::DesktopSize(size) if (size.width, size.height) == (1200, 800) => {
+                    panic!("the resize completed without a graphics reset")
+                }
+                RdpOutputEvent::Terminated(result) => panic!("unexpected termination: {result:?}"),
+                _ => {}
+            }
+        }
+    })
+    .await;
 }
 
 /// Server EGFX handler that reports the client's advertised capabilities.
@@ -4607,9 +6688,10 @@ async fn a_logon_signal_for_a_replaced_connection_does_not_reach_its_replacement
                 (stale, fresh)
             });
 
-            let (server, client) = tokio::join!(server, client);
-            server.expect("server task");
-            client.expect("client task")
+            // The server task waits for the client's connection, so a client that fails before it connects must end
+            // the test instead of leaving it waiting on the server.
+            let ((), client) = tokio::try_join!(server, client).expect("server and client tasks");
+            client
         })
         .await;
 
@@ -5032,6 +7114,101 @@ async fn connect_active_client(
     (active_stage, activation_factory, upgraded_framed)
 }
 
+/// A validator that counts its checks and refuses every one.
+struct CountingRefusal(Arc<AtomicUsize>);
+
+#[async_trait::async_trait]
+impl server::CredentialValidator for CountingRefusal {
+    async fn validate(
+        &self,
+        _: &server::Credentials,
+    ) -> Result<server::CredentialDecision, server::CredentialValidationError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(server::CredentialDecision::Reject)
+    }
+}
+
+/// `frame` unchanged, if it is a Confirm Active PDU: with [`ClientFrameRewrite`], it records that the client sent one.
+fn confirm_active_as_is(frame: &[u8]) -> Option<Vec<u8>> {
+    let request = decode::<X224<pdu::mcs::SendDataRequest<'_>>>(frame).ok()?.0;
+    let header = decode::<ShareControlHeader>(&request.user_data).ok()?;
+    matches!(header.share_control_pdu, ShareControlPdu::ClientConfirmActive(_)).then(|| frame.to_vec())
+}
+
+/// A server that never issued a cookie can't match an auto-reconnect packet, so the packet
+/// must not defer the Client Info credential check to activation.
+// oracle: mutant acceptor taking the packet as an auto-reconnect attempt without a cookie, refused only after the
+// client's Confirm Active by the cookie fallback at activation
+#[tokio::test]
+async fn an_auto_reconnect_packet_to_a_server_without_a_cookie_has_its_credentials_checked() {
+    let cert_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-cert.pem");
+    let key_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-key.pem");
+    let identity = TlsIdentityCtx::init_from_paths(&cert_path, &key_path).expect("failed to init TLS identity");
+    let checks = Arc::new(AtomicUsize::new(0));
+    let confirmed_active = Arc::new(AtomicBool::new(false));
+    let client_confirmed_active = Arc::clone(&confirmed_active);
+    let (_display_tx, display_rx) = mpsc::unbounded_channel();
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_tls(identity.make_acceptor().expect("failed to build TLS acceptor"))
+        .with_input_handler(TestInputHandler)
+        .with_display_handler(TestDisplay {
+            rx: Arc::new(Mutex::new(display_rx)),
+            offers_display_control: false,
+        })
+        .with_credential_validator(Some(Arc::new(CountingRefusal(Arc::clone(&checks)))))
+        .build();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind listener");
+    let server_addr = listener.local_addr().expect("listener address");
+
+    let local = tokio::task::LocalSet::new();
+    let connected = local
+        .run_until(async move {
+            let server = tokio::task::spawn_local(async move {
+                let (stream, _) = listener.accept().await.expect("accept connection");
+                let _ = Box::pin(server.run_connection(stream)).await;
+            });
+            let client = tokio::task::spawn_local(async move {
+                let mut config = default_client_config();
+                config.enable_credssp = false;
+                connect_client_with(
+                    server_addr,
+                    |client_addr| {
+                        connector::ClientConnector::new(config, client_addr)
+                            .with_auto_reconnect_cookie(stale_auto_reconnect_cookie())
+                    },
+                    |stream| {
+                        ClientFrameRewrite::new(
+                            stream,
+                            Some::<FrameRewrite>(confirm_active_as_is),
+                            client_confirmed_active,
+                        )
+                    },
+                )
+                .await
+                .is_ok()
+            });
+            let (server, client) =
+                tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(server, client) })
+                    .await
+                    .expect("the server neither refused nor admitted the client");
+            server.expect("server task");
+            client.expect("client task")
+        })
+        .await;
+
+    assert!(!connected, "the refused login does not connect");
+    let checks = checks.load(Ordering::SeqCst);
+    // oracle: spec MS-RDPBCGR §3.3.5.3.11 (the Client Info credentials are used when logon with the cookie fails)
+    assert!(1 <= checks, "the credentials were checked");
+    // oracle: mutant the validator running twice on the same credentials
+    assert_eq!(checks, 1, "the credentials were checked once");
+    assert!(
+        !confirmed_active.load(Ordering::SeqCst),
+        "the login is refused at Client Info, before the client's Confirm Active"
+    );
+}
+
 /// A server that holds an auto-reconnect cookie and whose cookies are issued on request or at
 /// activation, with the channel that feeds its display.
 fn auto_reconnect_server(on_request: bool) -> (RdpServer, UnboundedSender<DisplayUpdate>) {
@@ -5103,7 +7280,7 @@ where
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async move {
-            let server = tokio::task::spawn_local(async move {
+            let mut server = tokio::task::spawn_local(async move {
                 server.run().await.unwrap();
             });
 
@@ -5120,8 +7297,24 @@ where
             // Stop the server once the client is done, also when it panicked, so a failing assertion fails the test
             // instead of leaving it waiting on the server.
             let client = client.await;
-            let _ = ev.send(ServerEvent::Quit("bye".into()));
-            server.await.expect("server task");
+
+            // A `Quit` that a live session reads ends that session only, and the server goes back to listening.
+            // That happens when the client returns without disconnecting, so `Quit` is sent again until the server
+            // task ends.
+            // The first tick completes at once.
+            let mut resend = tokio::time::interval(Duration::from_millis(50));
+            loop {
+                tokio::select! {
+                    result = &mut server => {
+                        result.expect("server task");
+                        break;
+                    }
+                    _ = resend.tick() => {
+                        let _ = ev.send(ServerEvent::Quit("bye".into()));
+                    }
+                }
+            }
+
             client.expect("client task")
         })
         .await
@@ -5216,20 +7409,24 @@ impl CookieProbe {
                 height: 2048,
             }))
             .expect("resize the server display");
-        loop {
-            let (action, frame) = self.framed.read_pdu().await.expect("read PDU");
-            let outputs = self
-                .stage
-                .process(&mut self.image, action, &frame, None)
-                .expect("stage process");
-            if outputs
-                .iter()
-                .any(|output| matches!(output, ActiveStageOutput::DeactivateAll))
-            {
-                run_reactivation(&mut self.stage, &self.activation_factory, &mut self.framed).await;
-                return;
+        tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, async {
+            loop {
+                let (action, frame) = self.framed.read_pdu().await.expect("read PDU");
+                let outputs = self
+                    .stage
+                    .process(&mut self.image, action, &frame, None)
+                    .expect("stage process");
+                if outputs
+                    .iter()
+                    .any(|output| matches!(output, ActiveStageOutput::DeactivateAll))
+                {
+                    run_reactivation(&mut self.stage, &self.activation_factory, &mut self.framed).await;
+                    return;
+                }
             }
-        }
+        })
+        .await
+        .expect("the server ran a Deactivation-Reactivation Sequence");
     }
 
     /// Whether the server accepts the cookie this client presented.
@@ -5246,9 +7443,15 @@ impl CookieProbe {
                 self.framed.write_all(&frame).await.expect("write frame");
             }
         }
-        while let Ok(pdu) = self.framed.read_pdu().await {
-            debug!(?pdu);
-        }
+        // Reads until the server closes the connection. The limit ends the reading and does not fail the test: it
+        // keeps a connection whose server end is gone from holding the test, and a test that paused time may see the
+        // clock jump to it.
+        let drain = async {
+            while let Ok(pdu) = self.framed.read_pdu().await {
+                debug!(?pdu);
+            }
+        };
+        let _ = tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, drain).await;
     }
 }
 
@@ -5440,8 +7643,8 @@ async fn an_unverifiable_auto_reconnect_cookie_logs_on_with_credentials_the_vali
     ))));
     let client_config = connector::Config {
         credentials: connector::Credentials::UsernamePassword {
-            username: credentials.username,
-            password: credentials.password,
+            username: credentials.username.clone(),
+            password: credentials.password.clone(),
         },
         ..default_client_config()
     };
@@ -5655,8 +7858,8 @@ async fn an_auto_reconnect_attempt_is_refused_with_a_connection_binder(#[case] c
     let (mut server, display_tx) = auto_reconnect_server(false);
     let _bound_tx = install_test_binder(&mut server);
 
-    // A server that admits the attempt doesn't always end the run, so the run is bounded and running out of time counts
-    // as admitted.
+    // The run is bounded, and running out of time counts as admitted, so a server that admits the attempt and then
+    // doesn't stop on `Quit` still fails the test.
     let ended = tokio::time::timeout(
         Duration::from_secs(20),
         with_server(
@@ -5797,9 +8000,10 @@ async fn a_vouch_for_a_replaced_connection_does_not_reach_its_replacement() {
                 (stale, fresh)
             });
 
-            let (server, client) = tokio::join!(server, client);
-            server.expect("server task");
-            client.expect("client task")
+            // The server task waits for the client's connection, so a client that fails before it connects must end
+            // the test instead of leaving it waiting on the server.
+            let ((), client) = tokio::try_join!(server, client).expect("server and client tasks");
+            client
         })
         .await;
 
@@ -5888,6 +8092,7 @@ pub(super) fn default_client_config() -> connector::Config {
         rdp_version: gcc::RdpVersion::V5_PLUS,
         performance_flags: Default::default(),
         timezone_info: Default::default(),
+        dynamic_time_zone: None,
         alternate_shell: String::new(),
         work_dir: String::new(),
         remote_application_mode: false,
@@ -5935,6 +8140,22 @@ where
     Box::pin(client.finalize(wrap)).await
 }
 
+/// How long a test client waits for the server through each part of its handshake: the X.224 negotiation and the
+/// TLS upgrade, then the rest of the connection sequence.
+///
+/// A connection whose server side is gone without the client hearing of it would otherwise leave the client waiting
+/// forever. On Windows that happens on loopback under heavy connection churn: the server's end of a new connection is
+/// reset, or its packets are dropped, while the client's end stays open. Each part takes milliseconds when the server
+/// answers.
+const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a whole client and server session of a test may take, handshake included, before the test fails instead of
+/// waiting on.
+///
+/// It leaves room for both parts of the client's handshake to reach [`CLIENT_HANDSHAKE_TIMEOUT`], so a stalled
+/// handshake fails with its own message.
+const SESSION_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// A client that has done X.224 and the TLS upgrade, and not yet the rest of
 /// the connection sequence.
 struct UpgradedClient {
@@ -5966,13 +8187,12 @@ async fn pending_session_exposes_delegated_identity_before_session_start() {
     let server_handshake = async {
         let (stream, _) = listener.accept().await.unwrap();
         let pending = server.run_connection_handshake(stream).await.unwrap();
+        let identity = pending.captured_identity().expect("CredSSP identity captured");
         assert_eq!(
-            pending.captured_identity(),
-            Some(&server::CredsspAuthIdentity {
-                username: connector::sspi::Username::new("ALICE", Some("CORP")).unwrap(),
-                password: "secret".to_owned().into(),
-            })
+            identity.username,
+            connector::sspi::Username::new("ALICE", Some("CORP")).unwrap()
         );
+        assert_eq!(identity.password.expose_secret(), "secret");
         drop(pending);
     };
     let client_handshake = async {
@@ -6109,17 +8329,22 @@ impl UpgradedClient {
         let client_addr = tcp_stream.local_addr().expect("local_addr");
         let mut framed = ironrdp_tokio::TokioFramed::new(tcp_stream);
         let mut connector = make_connector(client_addr);
-        let should_upgrade = ironrdp_async::connect_begin(&mut framed, &mut connector)
+        let (should_upgrade, stream, tls_cert) = tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, async {
+            let should_upgrade = ironrdp_async::connect_begin(&mut framed, &mut connector)
+                .await
+                .expect("begin connection");
+            let initial_stream = framed.into_inner_no_leftover();
+            let (stream, tls_cert) = ironrdp_tls::upgrade_with_certificate_validation(
+                initial_stream,
+                "localhost",
+                ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate,
+            )
             .await
-            .expect("begin connection");
-        let initial_stream = framed.into_inner_no_leftover();
-        let (stream, tls_cert) = ironrdp_tls::upgrade_with_certificate_validation(
-            initial_stream,
-            "localhost",
-            ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate,
-        )
+            .expect("TLS upgrade");
+            (should_upgrade, stream, tls_cert)
+        })
         .await
-        .expect("TLS upgrade");
+        .expect("the server neither took the client through the TLS upgrade nor closed the connection");
         let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
         let server_public_key = ironrdp_tls::extract_tls_server_public_key(&tls_cert)
             .expect("extract server public key")
@@ -6152,17 +8377,20 @@ impl UpgradedClient {
         S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
     {
         let mut upgraded_framed = ironrdp_tokio::TokioFramed::new(wrap(self.stream));
-        let connection_result = ironrdp_async::connect_finalize(
+        let mut network_client = ironrdp_tokio::reqwest::ReqwestNetworkClient::new();
+        let finalize = Box::pin(ironrdp_async::connect_finalize(
             self.upgraded,
             self.connector,
             &mut upgraded_framed,
-            &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+            &mut network_client,
             "localhost".into(),
             self.server_public_key,
             None,
-        )
-        .await
-        .and_then(connector::ConnectionOutcome::into_connected)?;
+        ));
+        let connection_result = tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, finalize)
+            .await
+            .expect("the server neither finished the connection sequence nor closed the connection")
+            .and_then(connector::ConnectionOutcome::into_connected)?;
         Ok((upgraded_framed, connection_result))
     }
 }
@@ -6997,12 +9225,12 @@ async fn hooks_reaching_handler_under(policy: server::ConnectionPolicy) -> (bool
 /// `(desktop, device)` scale factors as `ConnectionInfo` reports them.
 type ScaleFactors = (Option<u32>, Option<u32>);
 
-/// Records the scale factors `on_connection_info` reports.
-struct ScaleRecorder(Arc<StdMutex<Option<ScaleFactors>>>);
+/// Records the `ConnectionInfo` that `on_connection_info` reports.
+struct ConnectionInfoRecorder(Arc<StdMutex<Option<server::ConnectionInfo>>>);
 
-impl server::ConnectionHandler for ScaleRecorder {
+impl server::ConnectionHandler for ConnectionInfoRecorder {
     fn on_connection_info(&mut self, info: &server::ConnectionInfo) {
-        *self.0.lock().unwrap() = Some((info.desktop_scale_factor, info.device_scale_factor));
+        *self.0.lock().unwrap() = Some(info.clone());
     }
 }
 
@@ -7313,9 +9541,22 @@ async fn client_session_config_callback_rejection_stops_real_connection_setup() 
 /// `device_scale_factor`, when given) and report the `(desktop, device)` scale
 /// factors `on_connection_info` received.
 async fn scale_factors_reported_for(desktop_scale_factor: u32, device_scale_factor: Option<u32>) -> ScaleFactors {
+    let info = Box::pin(connection_info_reported_for(move |config| {
+        config.desktop_scale_factor = desktop_scale_factor;
+        config.device_scale_factor = device_scale_factor;
+    }))
+    .await;
+    (info.desktop_scale_factor, info.device_scale_factor)
+}
+
+/// Connect a real client whose configuration `configure` adjusts and report the `ConnectionInfo` that
+/// `on_connection_info` received.
+async fn connection_info_reported_for(
+    configure: impl FnOnce(&mut connector::Config) + 'static,
+) -> server::ConnectionInfo {
     let seen = Arc::new(StdMutex::new(None));
     let (mut server, _display_tx) = handler_server(
-        Box::new(ScaleRecorder(Arc::clone(&seen))),
+        Box::new(ConnectionInfoRecorder(Arc::clone(&seen))),
         server::ConnectionPolicy::Queue,
     );
     let ev = server.event_sender().clone();
@@ -7330,8 +9571,7 @@ async fn scale_factors_reported_for(desktop_scale_factor: u32, device_scale_fact
             let server_addr = local_addr_of(&ev).await;
             let (client, _) = connect_client(server_addr, |client_addr| {
                 let mut config = default_client_config();
-                config.desktop_scale_factor = desktop_scale_factor;
-                config.device_scale_factor = device_scale_factor;
+                configure(&mut config);
                 connector::ClientConnector::new(config, client_addr)
             })
             .await;
@@ -7342,9 +9582,79 @@ async fn scale_factors_reported_for(desktop_scale_factor: u32, device_scale_fact
             );
             drop(client);
             server_task.abort();
-            seen.lock().unwrap().expect("checked above")
+            seen.lock().unwrap().take().expect("checked above")
         })
         .await
+}
+
+/// The client's name, RDP version and build from its GCC Client Core Data, MS-RDPBCGR [2.2.1.3.2], and the General
+/// Capability Set from its Confirm Active PDU, [2.2.7.1.1], reach `ConnectionInfo`.
+///
+/// [2.2.1.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/00f1da4a-ee9c-421a-852f-c19f92343d73
+/// [2.2.7.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/41dc6845-07dc-4af6-bc14-d8281acd4877
+// oracle: spec MS-RDPBCGR §2.2.1.3.2 (clientName, version, clientBuild) and §2.2.7.1.1 (osMajorType)
+// oracle: mutant RdpServer leaving the client identity fields at their defaults, or reporting the server's own version
+#[tokio::test]
+async fn connection_info_reports_the_client_identity() {
+    let info = Box::pin(connection_info_reported_for(|config| {
+        config.client_name = "KIOSK-7".to_owned();
+        config.client_build = 26100;
+        config.rdp_version = gcc::RdpVersion::V10_9;
+        config.platform = MajorPlatformType::ANDROID;
+    }))
+    .await;
+
+    assert_eq!(info.client_name, "KIOSK-7");
+    assert_eq!(info.client_build, 26100);
+    assert_eq!(info.client_version, gcc::RdpVersion::V10_9);
+    let general = info
+        .client_general_capabilities
+        .expect("the client sends a General Capability Set");
+    assert_eq!(general.major_platform_type, MajorPlatformType::ANDROID);
+}
+
+/// The client's `AlternateShell` and `WorkingDir`, MS-RDPBCGR [2.2.1.11.1.1], reach `ConnectionInfo` each in its own
+/// field.
+///
+/// [2.2.1.11.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
+// oracle: spec MS-RDPBCGR §2.2.1.11.1.1
+// oracle: mutant RdpServer filling ConnectionInfo::alternate_shell from the working directory, or the reverse
+#[tokio::test]
+async fn connection_info_reports_the_client_alternate_shell_and_work_dir() {
+    let info = Box::pin(connection_info_reported_for(|config| {
+        config.alternate_shell = "curtain".to_owned();
+        config.work_dir = "/Users/shared".to_owned();
+    }))
+    .await;
+
+    assert_eq!(info.alternate_shell, "curtain");
+    assert_eq!(info.work_dir, "/Users/shared");
+}
+
+// oracle: spec MS-RDPBCGR §2.2.1.3.2 (desktopWidth, desktopHeight) and §2.2.7.1.2 (preferredBitsPerPixel)
+// oracle: mutant RdpServer reporting its own desktop size or Bitmap Capability Set as the client's
+#[tokio::test]
+async fn connection_info_reports_the_desktop_size_the_client_asked_for() {
+    // Never the size the server serves.
+    let asked = (DESKTOP_WIDTH + 576, DESKTOP_HEIGHT + 132);
+    let info = Box::pin(connection_info_reported_for(move |config| {
+        config.desktop_size.width = asked.0;
+        config.desktop_size.height = asked.1;
+        // The server's own Bitmap Capability Set says 32.
+        config.bitmap = Some(connector::BitmapConfig {
+            lossy_compression: false,
+            color_depth: 16,
+            codecs: pdu::rdp::capability_sets::client_codecs_capabilities(&[]).expect("codecs"),
+            drawing_orders: false,
+        });
+    }))
+    .await;
+
+    assert_eq!((info.client_desktop_size.width, info.client_desktop_size.height), asked);
+    let bitmap = info
+        .client_bitmap_capabilities
+        .expect("the client sends a Bitmap Capability Set");
+    assert_eq!(bitmap.pref_bits_per_pix, 16);
 }
 
 // oracle: spec MS-RDPBCGR §2.2.1.3.2 (a desktopScaleFactor in 100..=500 with a deviceScaleFactor of 100/140/180 is reported)
@@ -7374,6 +9684,15 @@ fn connection_info_scale_factors_can_be_set_downstream() {
 #[test]
 fn connection_info_new_defaults_client_session_fields() {
     let info = server::ConnectionInfo::new(0, gcc::KeyboardType::IBM_ENHANCED, String::new());
+    assert!(info.client_name.is_empty());
+    assert_eq!(info.client_version, gcc::RdpVersion(0));
+    assert_eq!(info.client_build, 0);
+    assert!(info.client_general_capabilities.is_none());
+    assert!(info.client_bitmap_capabilities.is_none());
+    assert_eq!(
+        (info.client_desktop_size.width, info.client_desktop_size.height),
+        (0, 0)
+    );
     assert_eq!(info.keyboard_subtype, 0);
     assert_eq!(info.keyboard_functional_keys_count, 0);
     assert_eq!(info.performance_flags, PerformanceFlags::empty());
@@ -7758,6 +10077,13 @@ const HYBRID_PASSWORD: &str = "password";
 /// test: once it drops, the display stream ends and the server closes the
 /// session.
 pub(super) fn hybrid_server() -> (RdpServer, UnboundedSender<DisplayUpdate>) {
+    hybrid_server_with(None)
+}
+
+/// A [`hybrid_server`] with `handler` as its connection handler.
+fn hybrid_server_with(
+    handler: Option<Box<dyn server::ConnectionHandler>>,
+) -> (RdpServer, UnboundedSender<DisplayUpdate>) {
     let identity = test_tls_identity();
     let acceptor = identity.make_acceptor().expect("failed to build TLS acceptor");
 
@@ -7770,6 +10096,7 @@ pub(super) fn hybrid_server() -> (RdpServer, UnboundedSender<DisplayUpdate>) {
             rx: Arc::new(Mutex::new(display_rx)),
             offers_display_control: true,
         })
+        .with_connection_handler(handler)
         .build();
     server.set_credentials(Some(server::Credentials {
         username: HYBRID_USER.into(),
@@ -8294,6 +10621,7 @@ async fn rdp_client_follows_a_server_redirection_to_its_target() {
             .with_destination(Destination::from_parts("127.0.0.1", server_addr.port()))
             .with_username(HYBRID_USER)
             .with_password(HYBRID_PASSWORD)
+            .with_tls(false)
             .with_client_build(1)
             .with_client_dir("C:\\")
             .with_platform(MajorPlatformType::WINDOWS)
@@ -8307,10 +10635,19 @@ async fn rdp_client_follows_a_server_redirection_to_its_target() {
         let client_task = tokio::task::spawn_local(client.run());
 
         let mut events = Vec::new();
+        let mut authentication = None;
         let mut wait_for = async |wanted: fn(&RdpOutputEvent) -> bool| {
             tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
                     let event = output_rx.recv().await.expect("the client is running");
+                    // oracle: regression authentication outcomes for TLS and NTLM, including server redirection.
+                    match &event {
+                        RdpOutputEvent::Authentication { certificate, kerberos } => {
+                            authentication = Some((*certificate, *kerberos));
+                        }
+                        RdpOutputEvent::Connected => assert_eq!(authentication.take(), Some((true, false))),
+                        _ => {}
+                    }
                     if !matches!(event, RdpOutputEvent::Image { .. } | RdpOutputEvent::DesktopUpdate(_)) {
                         events.push(format!("{event:?}"));
                     }
@@ -8371,6 +10708,221 @@ async fn rdp_client_follows_a_server_redirection_to_its_target() {
         input.request_close();
         let _ = tokio::time::timeout(Duration::from_secs(5), client_task).await;
         server_task.abort();
+    }))
+    .await;
+}
+
+// Redirection preserves the client's port, so route requests by the protocols they offer.
+async fn redirection_proxy(broker: SocketAddr, target: SocketAddr) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    use ironrdp::pdu::nego::{ConnectionRequest, SecurityProtocol};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                Some(result) = connections.join_next(), if !connections.is_empty() => result.unwrap(),
+                incoming = listener.accept() => {
+                    let (mut client, _) = incoming.unwrap();
+                    connections.spawn(async move {
+                        let mut header = [0; 4];
+                        client.read_exact(&mut header).await.unwrap();
+                        let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+                        let mut request = vec![0; length];
+                        request[..4].copy_from_slice(&header);
+                        client.read_exact(&mut request[4..]).await.unwrap();
+                        let protocol = decode::<X224<ConnectionRequest>>(&request).unwrap().0.protocol;
+                        let destination = if protocol.contains(SecurityProtocol::RDSTLS) {
+                            target
+                        } else {
+                            broker
+                        };
+                        let mut server = TcpStream::connect(destination).await.unwrap();
+                        server.write_all(&request).await.unwrap();
+                        if let Err(error) = tokio::io::copy_bidirectional(&mut client, &mut server).await {
+                            assert!(matches!(
+                                error.kind(),
+                                std::io::ErrorKind::ConnectionAborted
+                                    | std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::BrokenPipe
+                                    | std::io::ErrorKind::UnexpectedEof
+                            ));
+                        }
+                    });
+                }
+            }
+        }
+    });
+    (address, task)
+}
+
+// oracle: spec MS-RDPBCGR §5.4.5.3.1
+// The reported certificate authenticates the target before the RDSTLS password is sent.
+#[tokio::test]
+async fn rdstls_redirection_rejects_an_unreported_tls_certificate_before_authentication() {
+    use ironrdp::pdu::nego::{ConnectionConfirm, ConnectionRequest, ResponseFlags, SecurityProtocol};
+    use ironrdp::pdu::rdp::rdstls::{RDSTLS_VERSION_1, RdstlsCapabilities};
+    use ironrdp::pdu::rdp::server_redirection::{
+        ServerRedirectionFlags, ServerRedirectionPdu, TargetCertificateContainer,
+    };
+    use ironrdp_client::config::{ConfigBuilder, Destination};
+    use ironrdp_client::rdp::{RdpClient, RdpOutputEvent};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let identity = test_tls_identity();
+    let reported_certificate = identity.certs[0].to_vec();
+    let acceptor = identity.make_acceptor().unwrap();
+    let (_display_tx, display_rx) = mpsc::unbounded_channel();
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_hybrid(acceptor, identity.pub_key)
+        .with_input_handler(TestInputHandler)
+        .with_display_handler(TestDisplay {
+            rx: Arc::new(Mutex::new(display_rx)),
+            offers_display_control: true,
+        })
+        .build();
+    server.set_credentials(Some(server::Credentials {
+        username: HYBRID_USER.into(),
+        password: HYBRID_PASSWORD.into(),
+        domain: None,
+    }));
+    let redirection_handle = server.server_redirection_handle();
+    let ev = server.event_sender().clone();
+
+    let local = tokio::task::LocalSet::new();
+    Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move { server.run().await.unwrap() });
+        let server_addr = local_addr_of(&ev).await;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (proxy_addr, proxy_task) = redirection_proxy(server_addr, listener.local_addr().unwrap()).await;
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let key = tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
+            tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()),
+        );
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(
+            tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(
+                tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+                .with_single_cert(vec![certified.cert.der().clone()], key)
+                .unwrap(),
+        ));
+        let target = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0; 4];
+            stream.read_exact(&mut header).await.unwrap();
+            let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+            let mut request = vec![0; length];
+            request[..4].copy_from_slice(&header);
+            stream.read_exact(&mut request[4..]).await.unwrap();
+            assert_eq!(
+                decode::<X224<ConnectionRequest>>(&request).unwrap().0.protocol,
+                SecurityProtocol::RDSTLS | SecurityProtocol::SSL
+            );
+            stream
+                .write_all(
+                    &encode_vec(&X224(ConnectionConfirm::Response {
+                        flags: ResponseFlags::empty(),
+                        protocol: SecurityProtocol::RDSTLS,
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let mut stream = tls.accept(stream).await.unwrap();
+            if let Err(error) = stream
+                .write_all(
+                    &encode_vec(&RdstlsCapabilities {
+                        supported_versions: RDSTLS_VERSION_1,
+                    })
+                    .unwrap(),
+                )
+                .await
+            {
+                assert!(matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                ));
+                return;
+            }
+
+            let mut request = [0; 256];
+            match tokio::time::timeout(Duration::from_secs(10), stream.read(&mut request)).await {
+                Ok(Ok(0)) => {}
+                Ok(Err(error))
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::UnexpectedEof
+                    ) => {}
+                other => panic!("target received authentication data or did not disconnect: {other:?}"),
+            }
+        });
+
+        let config = ConfigBuilder::new()
+            .with_destination(Destination::from_parts("127.0.0.1", proxy_addr.port()))
+            .with_username(HYBRID_USER)
+            .with_password(HYBRID_PASSWORD)
+            .with_client_build(1)
+            .with_client_dir("C:\\")
+            .with_platform(MajorPlatformType::WINDOWS)
+            .with_client_name("client")
+            .with_clipboard(ironrdp_client::config::ClipboardType::Disable)
+            .with_certificate_validation(ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate)
+            .build()
+            .unwrap();
+        let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
+        let client = RdpClient::new(config, output_tx);
+        let client_task = tokio::task::spawn_local(client.run());
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match output_rx.recv().await.unwrap() {
+                    RdpOutputEvent::Connected => {
+                        redirection_handle
+                            .redirect(ServerRedirectionPdu {
+                                session_id: 7,
+                                flags: ServerRedirectionFlags::PASSWORD_IS_PK_ENCRYPTED,
+                                target_net_address: Some("127.0.0.1".to_owned()),
+                                password: Some(b"encrypted-password".to_vec()),
+                                redirection_guid: Some(b"guid".to_vec()),
+                                target_certificate: Some(TargetCertificateContainer::from_certificate_der(
+                                    reported_certificate.clone(),
+                                )),
+                                ..ServerRedirectionPdu::default()
+                            })
+                            .unwrap();
+                    }
+                    RdpOutputEvent::ConnectionFailure(error) => {
+                        assert!(
+                            matches!(
+                                error.kind(),
+                                ironrdp_connector::ConnectorErrorKind::Reason(reason)
+                                    if reason == "the RDSTLS redirection target presented a certificate other than the one the redirecting server reported"
+                            ),
+                            "unexpected connection failure: {error:?}"
+                        );
+                        break;
+                    }
+                    RdpOutputEvent::Terminated(result) => panic!("client terminated: {result:?}"),
+                    _ => {}
+                }
+            }
+            target.await.unwrap();
+        })
+        .await
+        .expect("client rejects the target promptly");
+        client_task.await.unwrap();
+        server_task.abort();
+        proxy_task.abort();
+        assert!(proxy_task.await.unwrap_err().is_cancelled());
     }))
     .await;
 }
@@ -8713,4 +11265,410 @@ async fn a_server_fault_is_not_logged_as_an_error_and_reaches_on_disconnected() 
     .await;
     assert_not_logged_as_an_error(&log);
     assert_eq!(*errors.lock().unwrap(), [true]);
+}
+
+// oracle: reference FreeRDP/FreeRDP@12d8399cf44c:libfreerdp/core/connection.c
+// A reconnection after an RDSTLS redirection starts at the first server to obtain a fresh password.
+#[tokio::test]
+async fn resize_after_rdstls_redirection_reconnects_to_the_broker() {
+    use ironrdp::pdu::rdp::server_redirection::{
+        ServerRedirectionFlags, ServerRedirectionPdu, TargetCertificateContainer,
+    };
+    use ironrdp_client::config::{ConfigBuilder, Destination};
+    use ironrdp_client::rdp::{RdpClient, RdpInputEvent, RdpOutputEvent};
+
+    let identity = test_tls_identity();
+    let certificate = identity.certs[0].to_vec();
+    let (broker_connections, mut broker_rx) = mpsc::unbounded_channel();
+    let (_broker_display_tx, broker_display_rx) = mpsc::unbounded_channel();
+    let mut broker = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_hybrid(identity.make_acceptor().unwrap(), identity.pub_key)
+        .with_input_handler(TestInputHandler)
+        .with_display_handler(TestDisplay {
+            rx: Arc::new(Mutex::new(broker_display_rx)),
+            offers_display_control: false,
+        })
+        .with_connection_handler(Some(Box::new(RedirectionRecorder(broker_connections))))
+        .build();
+    broker.set_credentials(Some(server::Credentials {
+        username: HYBRID_USER.into(),
+        password: HYBRID_PASSWORD.into(),
+        domain: None,
+    }));
+    let redirection_handle = broker.server_redirection_handle();
+    let broker_events = broker.event_sender().clone();
+
+    let local = tokio::task::LocalSet::new();
+    Box::pin(local.run_until(async move {
+        let broker_task = tokio::task::spawn_local(async move { broker.run().await.unwrap() });
+        let address = local_addr_of(&broker_events).await;
+        let identity = test_tls_identity();
+        let (target_connections, mut target_rx) = mpsc::unbounded_channel();
+        let (_target_display_tx, target_display_rx) = mpsc::unbounded_channel();
+        let mut target = RdpServer::builder()
+            .with_addr(([127, 0, 0, 1], 0))
+            .with_tls(identity.make_acceptor().unwrap())
+            .with_input_handler(TestInputHandler)
+            .with_display_handler(TestDisplay {
+                rx: Arc::new(Mutex::new(target_display_rx)),
+                offers_display_control: false,
+            })
+            .with_connection_handler(Some(Box::new(RedirectionRecorder(target_connections))))
+            .build();
+        let target_events = target.event_sender().clone();
+        let target_task = tokio::task::spawn_local(async move { target.run().await.unwrap() });
+        let target_address = local_addr_of(&target_events).await;
+        let (proxy_address, proxy_task) = redirection_proxy(address, target_address).await;
+
+        let config = ConfigBuilder::new()
+            .with_destination(Destination::from_parts("127.0.0.1", proxy_address.port()))
+            .with_username(HYBRID_USER)
+            .with_password(HYBRID_PASSWORD)
+            .with_client_build(1)
+            .with_client_dir("C:\\")
+            .with_platform(MajorPlatformType::WINDOWS)
+            .with_client_name("client")
+            .with_clipboard(ironrdp_client::config::ClipboardType::Disable)
+            .with_certificate_validation(ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate)
+            .build()
+            .unwrap();
+        let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
+        let client = RdpClient::new(config, output_tx);
+        let input = client.input_sender();
+        let client_task = tokio::task::spawn_local(client.run());
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut connections = 0;
+            loop {
+                match output_rx.recv().await.unwrap() {
+                    RdpOutputEvent::Connected => {
+                        connections += 1;
+                        match connections {
+                            1 => {
+                                broker_rx.recv().await.unwrap();
+                                redirection_handle
+                                    .redirect(ServerRedirectionPdu {
+                                        session_id: 7,
+                                        flags: ServerRedirectionFlags::PASSWORD_IS_PK_ENCRYPTED,
+                                        target_net_address: Some("127.0.0.1".to_owned()),
+                                        password: Some(b"encrypted-password".to_vec()),
+                                        redirection_guid: Some(b"guid".to_vec()),
+                                        target_certificate: Some(TargetCertificateContainer::from_certificate_der(
+                                            certificate.clone(),
+                                        )),
+                                        ..ServerRedirectionPdu::default()
+                                    })
+                                    .unwrap();
+                            }
+                            2 => {
+                                assert_eq!(target_rx.recv().await.unwrap().redirected_session_id, Some(7));
+                                input
+                                    .try_send(RdpInputEvent::Resize {
+                                        width: 1280,
+                                        height: 720,
+                                        scale_factor: 100,
+                                        physical_size: None,
+                                    })
+                                    .unwrap();
+                            }
+                            3 => {
+                                let connection = broker_rx.recv().await.unwrap();
+                                assert_eq!(connection.redirected_session_id, None);
+                                assert_eq!(connection.password_cookie, None);
+                                break;
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    RdpOutputEvent::ConnectionFailure(error) => panic!("connection failed: {error:?}"),
+                    RdpOutputEvent::Terminated(result) => panic!("session terminated: {result:?}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("client reconnects through the broker");
+        input.request_close();
+        client_task.await.unwrap();
+        target_task.abort();
+        broker_task.abort();
+        proxy_task.abort();
+        assert!(proxy_task.await.unwrap_err().is_cancelled());
+    }))
+    .await;
+}
+
+/// Records each `on_authenticated` call, and counts `on_connection_info` calls.
+#[derive(Default)]
+struct AuthOutcomes {
+    outcomes: StdMutex<Vec<(bool, Option<String>)>>,
+    activations: AtomicUsize,
+}
+
+struct AuthRecorder(Arc<AuthOutcomes>);
+
+impl server::ConnectionHandler for AuthRecorder {
+    fn on_authenticated(&mut self, success: bool, reason: Option<&str>) {
+        self.0
+            .outcomes
+            .lock()
+            .unwrap()
+            .push((success, reason.map(str::to_owned)));
+    }
+
+    fn on_connection_info(&mut self, _info: &server::ConnectionInfo) {
+        self.0.activations.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl AuthOutcomes {
+    fn outcomes(&self) -> Vec<(bool, Option<String>)> {
+        self.outcomes.lock().unwrap().clone()
+    }
+}
+
+/// Runs `server` and one `client` against it, then returns what the handler recorded once `done` holds.
+async fn auth_outcomes_for<F, Fut>(
+    mut server: RdpServer,
+    recorded: Arc<AuthOutcomes>,
+    done: impl Fn(&AuthOutcomes) -> bool,
+    client: F,
+) -> (Vec<(bool, Option<String>)>, usize)
+where
+    F: FnOnce(SocketAddr) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let handle = server.handle().clone();
+    let local = tokio::task::LocalSet::new();
+    let test = Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move { server.run().await });
+        let addr = handle.local_addr().await.unwrap().unwrap();
+        client(addr).await;
+        let called = poll_until(|| done(&recorded)).await;
+        server_task.abort();
+        assert!(
+            called,
+            "the handler was not called in time: {:?}, {} activation(s)",
+            recorded.outcomes(),
+            recorded.activations.load(Ordering::SeqCst)
+        );
+        (recorded.outcomes(), recorded.activations.load(Ordering::SeqCst))
+    }));
+    tokio::time::timeout(Duration::from_secs(15), test)
+        .await
+        .expect("test timed out")
+}
+
+// oracle: mutant dropping the `on_authenticated` call after `accept_credssp_with`, or reporting the wrong outcome.
+#[tokio::test]
+async fn on_authenticated_reports_a_successful_credssp_logon() {
+    let recorded = Arc::new(AuthOutcomes::default());
+    let (server, _display_tx) = hybrid_server_with(Some(Box::new(AuthRecorder(Arc::clone(&recorded)))));
+    let (outcomes, activations) = auth_outcomes_for(
+        server,
+        recorded,
+        |r| !r.outcomes().is_empty() && r.activations.load(Ordering::SeqCst) == 1,
+        |addr| async move {
+            let (client, _) = connect_client(addr, |client_addr| {
+                connector::ClientConnector::new(hybrid_client_config(), client_addr)
+            })
+            .await;
+            // Keep the session until the handler has seen the activation.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(client);
+        },
+    )
+    .await;
+    assert_eq!(outcomes, vec![(true, None)]);
+    assert_eq!(activations, 1);
+}
+
+// oracle: mutant reporting only successes (the audit gap `on_connection_info` leaves), or reporting no reason.
+#[tokio::test]
+async fn on_authenticated_reports_a_refused_credssp_logon_with_a_reason() {
+    let recorded = Arc::new(AuthOutcomes::default());
+    let (server, _display_tx) = hybrid_server_with(Some(Box::new(AuthRecorder(Arc::clone(&recorded)))));
+    let (outcomes, activations) = auth_outcomes_for(
+        server,
+        recorded,
+        |r| !r.outcomes().is_empty(),
+        |addr| async move {
+            let result = connect_client_with(
+                addr,
+                |client_addr| connector::ClientConnector::new(wrong_password_client_config(), client_addr),
+                |stream| stream,
+            )
+            .await;
+            assert!(result.is_err(), "the logon is refused");
+        },
+    )
+    .await;
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    let (success, reason) = &outcomes[0];
+    assert!(!success);
+    assert!(
+        reason.as_deref().is_some_and(|r| !r.is_empty()),
+        "a refusal carries a reason"
+    );
+    assert_eq!(activations, 0, "a refused client never activates");
+}
+
+// oracle: mutant calling `on_authenticated` outside the CredSSP branch (TLS-only security has no verdict).
+#[tokio::test]
+async fn on_authenticated_is_not_called_without_credssp() {
+    let recorded = Arc::new(AuthOutcomes::default());
+    let (server, _display_tx) = handler_server(
+        Box::new(AuthRecorder(Arc::clone(&recorded))),
+        server::ConnectionPolicy::Queue,
+    );
+    let (outcomes, activations) = auth_outcomes_for(
+        server,
+        recorded,
+        |r| r.activations.load(Ordering::SeqCst) == 1,
+        |addr| async move {
+            let (client, _) = connect_client(addr, |client_addr| {
+                connector::ClientConnector::new(default_client_config(), client_addr)
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(client);
+        },
+    )
+    .await;
+    assert_eq!(activations, 1);
+    assert!(outcomes.is_empty(), "{outcomes:?}");
+}
+
+// oracle: mutant setting the observer only on the accept-loop path, leaving embedders that call
+// `run_connection` directly without the hook (#1484, point 3).
+#[tokio::test]
+async fn on_authenticated_reaches_an_embedder_calling_run_connection() {
+    let recorded = Arc::new(AuthOutcomes::default());
+    let (mut server, _display_tx) = hybrid_server_with(Some(Box::new(AuthRecorder(Arc::clone(&recorded)))));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let local = tokio::task::LocalSet::new();
+    let test = Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ = server.run_connection(stream).await;
+        });
+        let result = connect_client_with(
+            addr,
+            |client_addr| connector::ClientConnector::new(wrong_password_client_config(), client_addr),
+            |stream| stream,
+        )
+        .await;
+        assert!(result.is_err(), "the logon is refused");
+        assert!(
+            poll_until(|| !recorded.outcomes().is_empty()).await,
+            "not called in time"
+        );
+        server_task.abort();
+        recorded.outcomes()
+    }));
+    let outcomes = tokio::time::timeout(Duration::from_secs(15), test)
+        .await
+        .expect("test timed out");
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    assert!(!outcomes[0].0);
+}
+
+/// Refuses every logon as locked out, and records the peers it was asked about.
+struct LockOut(Arc<StdMutex<Vec<SocketAddr>>>);
+
+impl server::ConnectionHandler for LockOut {
+    fn logon_refusal(&mut self, peer: SocketAddr) -> Option<server::NStatusCode> {
+        self.0.lock().unwrap().push(peer);
+        Some(server::NStatusCode::ACCOUNT_LOCKED_OUT)
+    }
+}
+
+/// Refuses every logon but the first as locked out.
+struct LockOutAfterFirst(Arc<AtomicUsize>);
+
+impl server::ConnectionHandler for LockOutAfterFirst {
+    fn logon_refusal(&mut self, _peer: SocketAddr) -> Option<server::NStatusCode> {
+        (self.0.fetch_add(1, Ordering::SeqCst) > 0).then_some(server::NStatusCode::ACCOUNT_LOCKED_OUT)
+    }
+}
+
+/// The NTSTATUS code that the server sent in the CredSSP error that ended a client's logon.
+fn credssp_status<T>(result: connector::ConnectorResult<T>) -> Option<server::NStatusCode> {
+    match result.err()?.kind() {
+        ironrdp_connector::ConnectorErrorKind::Credssp(error) => error.nstatus,
+        _ => None,
+    }
+}
+
+// oracle: spec MS-CSSP §2.2.1 (errorCode carries the NTSTATUS failure code to the client)
+// oracle: mutant not asking `logon_refusal` for a connection from the accept loop
+#[tokio::test]
+async fn logon_refusal_refuses_a_correct_password_with_its_status() {
+    let asked = Arc::new(StdMutex::new(Vec::new()));
+    let (mut server, _display_tx) = hybrid_server_with(Some(Box::new(LockOut(Arc::clone(&asked)))));
+    let handle = server.handle().clone();
+    let local = tokio::task::LocalSet::new();
+    let test = Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move { server.run().await });
+        let addr = handle.local_addr().await.unwrap().unwrap();
+        let result = connect_client_with(
+            addr,
+            |client_addr| connector::ClientConnector::new(hybrid_client_config(), client_addr),
+            |stream| stream,
+        )
+        .await;
+        server_task.abort();
+        assert_eq!(credssp_status(result), Some(server::NStatusCode::ACCOUNT_LOCKED_OUT));
+    }));
+    tokio::time::timeout(Duration::from_secs(15), test)
+        .await
+        .expect("test timed out");
+
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(
+        asked[0].ip().is_loopback(),
+        "asked with the client's address: {asked:?}"
+    );
+}
+
+// oracle: mutant not asking `logon_refusal` for a newcomer that would preempt the live session
+#[tokio::test]
+async fn logon_refusal_refuses_a_preempting_newcomer() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (mut server, _display_tx) = hybrid_server_with(Some(Box::new(LockOutAfterFirst(Arc::clone(&asked)))));
+    let handle = server.handle().clone();
+    let local = tokio::task::LocalSet::new();
+    let test = Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move { server.run().await });
+        let addr = handle.local_addr().await.unwrap().unwrap();
+        let (mut first, _) = connect_client(addr, |client_addr| {
+            connector::ClientConnector::new(hybrid_client_config(), client_addr)
+        })
+        .await;
+        first
+            .read_pdu()
+            .await
+            .expect("the incumbent's logon notification, sent at activation");
+
+        let second = connect_client_with(
+            addr,
+            |client_addr| connector::ClientConnector::new(hybrid_client_config(), client_addr),
+            |stream| stream,
+        )
+        .await;
+        assert_eq!(credssp_status(second), Some(server::NStatusCode::ACCOUNT_LOCKED_OUT));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), first.read_pdu())
+                .await
+                .is_err(),
+            "the live session must carry on"
+        );
+        server_task.abort();
+    }));
+    tokio::time::timeout(Duration::from_secs(15), test)
+        .await
+        .expect("test timed out");
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
 }

@@ -1790,3 +1790,238 @@ fn server_gates_h264_selection_on_decoder_opt_in() {
     );
     assert_eq!(*frames.lock().unwrap(), [(h264, annex_b)]);
 }
+
+fn device_message(pdu: DevicePdu) -> Vec<u8> {
+    encode_vec(&DeviceMessage::new(ProtocolVersion::V2, pdu)).unwrap()
+}
+
+fn decode_pdus(messages: &[ironrdp_dvc::DvcMessage]) -> Vec<DevicePdu> {
+    messages
+        .iter()
+        .map(|message| decode::<DeviceMessage>(&encode_vec(&**message).unwrap()).unwrap().pdu)
+        .collect()
+}
+
+/// A camera server with the samples it delivered and the number of failures it reported.
+struct RecordingServer {
+    server: DeviceServer,
+    frames: Arc<Mutex<Vec<Vec<u8>>>>,
+    failures: Arc<core::sync::atomic::AtomicUsize>,
+}
+
+fn recording_server(configure: fn(DeviceServer) -> DeviceServer) -> RecordingServer {
+    let device = DeviceDescriptor::new("Camera".into(), "RDCamera_Device_0".into()).unwrap();
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::clone(&frames);
+    let failures = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+    let reported = Arc::clone(&failures);
+    let server = DeviceServer::with_failure_handler(
+        &device,
+        ProtocolVersion::V2,
+        DesiredCameraFormat {
+            width: 640,
+            height: 480,
+            frame_rate: 30.0,
+            max_width: 4096,
+            max_height: 4096,
+        },
+        Box::new(move |_, sample| received.lock().unwrap().push(sample.to_vec())),
+        Box::new(move || {
+            reported.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        }),
+    );
+    RecordingServer {
+        server: configure(server),
+        frames,
+        failures,
+    }
+}
+
+fn three_outstanding(server: DeviceServer) -> DeviceServer {
+    server.with_outstanding_sample_requests(core::num::NonZeroU8::new(3).unwrap())
+}
+
+/// Opens the device channel, answers activation, stream discovery and Start Streams, and returns what the server sends
+/// once the stream has started.
+fn start_streaming(server: &mut DeviceServer, streams: Vec<StreamDescription>) -> Vec<DevicePdu> {
+    let success = device_message(DevicePdu::SuccessResponse);
+    server.start(1).unwrap();
+    server.process(1, &success).unwrap();
+    server
+        .process(1, &device_message(DevicePdu::StreamListResponse(streams)))
+        .unwrap();
+    let media_type = MediaType::new(MediaFormat::Mjpg, 640, 480, 30, 1, 1, 1, 0).unwrap();
+    server
+        .process(1, &device_message(DevicePdu::MediaTypeListResponse(vec![media_type])))
+        .unwrap();
+    decode_pdus(&server.process(1, &success).unwrap())
+}
+
+fn sample(stream_index: u8, marker: u8) -> Vec<u8> {
+    device_message(DevicePdu::SampleResponse {
+        stream_index,
+        sample: vec![0xFF, 0xD8, marker],
+    })
+}
+
+fn sample_error(stream_index: u8) -> Vec<u8> {
+    device_message(DevicePdu::SampleErrorResponse {
+        stream_index,
+        error: ErrorCode::Unexpected,
+    })
+}
+
+// oracle: mutant opening a stream with other than the configured number of Sample Requests.
+// oracle: mutant following an answer with other than one new Sample Request.
+#[rstest::rstest]
+// oracle: mutant default of other than one outstanding Sample Request.
+#[case::default(core::convert::identity, 1)]
+#[case::three(three_outstanding, 3)]
+#[case::maximum(|server: DeviceServer| server.with_outstanding_sample_requests(core::num::NonZeroU8::MAX), 255)]
+fn server_keeps_the_configured_sample_requests_outstanding(
+    #[case] configure: fn(DeviceServer) -> DeviceServer,
+    #[case] outstanding: u8,
+) {
+    let RecordingServer { mut server, frames, .. } = recording_server(configure);
+
+    let opening = start_streaming(&mut server, vec![StreamDescription::color(true, false)]);
+    assert_eq!(opening, vec![DevicePdu::SampleRequest(0); usize::from(outstanding)]);
+
+    for marker in 0..=outstanding {
+        assert_eq!(
+            decode_pdus(&server.process(1, &sample(0, marker)).unwrap()),
+            [DevicePdu::SampleRequest(0)]
+        );
+    }
+    // oracle: spec MS-RDPECAM §3.3.5.14
+    let expected: Vec<Vec<u8>> = (0..=outstanding).map(|marker| vec![0xFF, 0xD8, marker]).collect();
+    assert_eq!(*frames.lock().unwrap(), expected);
+}
+
+// oracle: spec MS-RDPECAM §2.2.3.14, §2.2.3.15, §3.1.5
+#[test]
+fn server_ignores_answers_naming_a_stream_it_did_not_start() {
+    let RecordingServer {
+        mut server,
+        frames,
+        failures,
+    } = recording_server(three_outstanding);
+    let infrared = StreamDescription {
+        frame_source_types: StreamDescription::INFRARED,
+        selected: false,
+        can_be_shared: false,
+    };
+
+    let opening = start_streaming(&mut server, vec![infrared, StreamDescription::color(true, false)]);
+    assert_eq!(opening, vec![DevicePdu::SampleRequest(1); 3]);
+
+    assert!(server.process(1, &sample(0, 0xAA)).unwrap().is_empty());
+    assert!(server.process(1, &sample_error(0)).unwrap().is_empty());
+    assert!(!server.is_terminated());
+
+    for marker in 0..3 {
+        assert_eq!(
+            decode_pdus(&server.process(1, &sample(1, marker)).unwrap()),
+            [DevicePdu::SampleRequest(1)]
+        );
+    }
+    assert_eq!(
+        *frames.lock().unwrap(),
+        [vec![0xFF, 0xD8, 0], vec![0xFF, 0xD8, 1], vec![0xFF, 0xD8, 2]]
+    );
+    assert_eq!(failures.load(core::sync::atomic::Ordering::SeqCst), 0);
+}
+
+// oracle: spec MS-RDPECAM §1.3.5, §3.3.5.13
+#[test]
+fn server_discards_samples_answered_after_stop_streams() {
+    let RecordingServer {
+        mut server,
+        frames,
+        failures,
+    } = recording_server(three_outstanding);
+    let success = device_message(DevicePdu::SuccessResponse);
+
+    assert_eq!(
+        start_streaming(&mut server, vec![StreamDescription::color(true, false)]),
+        vec![DevicePdu::SampleRequest(0); 3]
+    );
+    assert_eq!(
+        decode_pdus(&server.process(1, &sample(0, 0)).unwrap()),
+        [DevicePdu::SampleRequest(0)]
+    );
+
+    let stop = server.stop().expect("a streaming camera must stop its streams");
+    assert_eq!(
+        decode_pdus(core::slice::from_ref(&stop)),
+        [DevicePdu::StopStreamsRequest]
+    );
+    assert!(server.process(1, &sample(0, 1)).unwrap().is_empty());
+    assert!(server.process(1, &sample_error(0)).unwrap().is_empty());
+    assert!(server.process(1, &sample(0, 2)).unwrap().is_empty());
+    // oracle: mutant delivering a sample after Stop Streams.
+    assert_eq!(*frames.lock().unwrap(), [vec![0xFF, 0xD8, 0]]);
+
+    assert_eq!(
+        decode_pdus(&server.process(1, &success).unwrap()),
+        [DevicePdu::DeactivateDeviceRequest]
+    );
+    assert!(server.process(1, &success).unwrap().is_empty());
+    // oracle: mutant failing a stopped stream on a Sample Error Response sent before Stop Streams.
+    assert!(server.is_stopped());
+    assert!(!server.is_failed());
+    assert_eq!(failures.load(core::sync::atomic::Ordering::SeqCst), 0);
+}
+
+// oracle: spec MS-RDPECAM §1.3.5, §3.3.5.13, §3.3.5.21
+#[test]
+fn server_stops_once_when_a_sample_fails_with_requests_outstanding() {
+    let RecordingServer {
+        mut server,
+        frames,
+        failures,
+    } = recording_server(three_outstanding);
+    let success = device_message(DevicePdu::SuccessResponse);
+
+    assert_eq!(
+        start_streaming(&mut server, vec![StreamDescription::color(true, false)]),
+        vec![DevicePdu::SampleRequest(0); 3]
+    );
+    assert_eq!(
+        decode_pdus(&server.process(1, &sample_error(0)).unwrap()),
+        [DevicePdu::StopStreamsRequest]
+    );
+    assert!(server.process(1, &sample(0, 0)).unwrap().is_empty());
+    assert!(server.process(1, &sample_error(0)).unwrap().is_empty());
+    // oracle: mutant delivering a sample after the stream failed.
+    assert!(frames.lock().unwrap().is_empty());
+
+    assert_eq!(
+        decode_pdus(&server.process(1, &success).unwrap()),
+        [DevicePdu::DeactivateDeviceRequest]
+    );
+    assert!(server.process(1, &success).unwrap().is_empty());
+    assert!(server.is_failed());
+    // oracle: mutant reporting one failure more than once.
+    assert_eq!(failures.load(core::sync::atomic::Ordering::SeqCst), 1);
+}
+
+// oracle: mutant carrying requests outstanding on a closed channel into the next one.
+#[test]
+fn server_reopens_a_closed_channel_with_the_configured_sample_requests() {
+    let RecordingServer { mut server, frames, .. } = recording_server(three_outstanding);
+
+    assert_eq!(
+        start_streaming(&mut server, vec![StreamDescription::color(true, false)]),
+        vec![DevicePdu::SampleRequest(0); 3]
+    );
+    server.close(1);
+    assert!(server.is_terminated());
+    assert!(server.process(1, &sample(0, 0)).unwrap().is_empty());
+    assert!(frames.lock().unwrap().is_empty());
+
+    assert_eq!(
+        start_streaming(&mut server, vec![StreamDescription::color(true, false)]),
+        vec![DevicePdu::SampleRequest(0); 3]
+    );
+}

@@ -5,7 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## [[0.1.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-mstsgu-v0.1.0...ironrdp-mstsgu-v0.1.1)] - 2026-12-11
+
+### <!-- 4 -->Bug Fixes
+
+- Gateway smart-card sign-in no longer pins an empty KDC URL when `SSPI_KDC_URL` is unset: sspi finds the KDC from `SSPI_KDC_URL[_<REALM>]`, the Windows Kerberos domain registry or DNS SRV records ([#2617](https://github.com/Devolutions/IronRDP/issues/2617)) ([b07461fd06](https://github.com/Devolutions/IronRDP/commit/b07461fd0687a0d6e3765f9ddb78ae9478e348a9))
+
+### <!-- 5 -->Performance
+
+- Disable Nagle's algorithm on gateway sockets before TLS and proxy negotiation, so small writes are sent at once; failing to set the option fails the connection ([#2302](https://github.com/Devolutions/IronRDP/issues/2302)) ([bc3c09f6d4](https://github.com/Devolutions/IronRDP/commit/bc3c09f6d48541503ecc604bf3f9a72d42a7f809))
+
+### <!-- 7 -->Build
+
+- Update `sspi` to 0.24 and `picky` to 7.0.0-rc.31 ([#2699](https://github.com/Devolutions/IronRDP/issues/2699)) ([64e7e5af29](https://github.com/Devolutions/IronRDP/commit/64e7e5af293e117e352512a9243f2941d90226b9))
+
+
 
 ## [[0.1.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-mstsgu-v0.0.2...ironrdp-mstsgu-v0.1.0)] - 2026-10-27
 

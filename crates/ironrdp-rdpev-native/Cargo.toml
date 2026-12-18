@@ -1,0 +1,42 @@
+[package]
+name = "ironrdp-rdpev-native"
+version = "0.1.0"
+readme = "README.md"
+description = "Native media pipeline for the IronRDP TSMF (MS-RDPEV) and multimedia redirection clients"
+edition.workspace = true
+rust-version = "1.94"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+doctest = false
+test = false
+
+[features]
+default = []
+# Plays the audio streams on the default output device, with NativeAudioOutput.
+audio = ["dep:ironrdp-rdpsnd", "dep:ironrdp-rdpsnd-native"]
+# Plays Azure Virtual Desktop multimedia redirection, with mmr::mmr_handler.
+mmr = ["dep:ironrdp-mmr"]
+
+[dependencies]
+ironrdp-mmr = { path = "../ironrdp-mmr", version = "0.1", optional = true } # public
+ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11" } # public
+ironrdp-rdpev = { path = "../ironrdp-rdpev", version = "0.1" } # public
+ironrdp-rdpsnd = { path = "../ironrdp-rdpsnd", version = "0.11", optional = true }
+ironrdp-rdpsnd-native = { path = "../ironrdp-rdpsnd-native", version = "0.9", default-features = false, optional = true }
+tracing = { version = "0.1", features = ["log"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+] }
+
+[lints]
+workspace = true

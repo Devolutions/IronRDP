@@ -9,6 +9,7 @@ pub mod diff;
 pub mod dwt;
 pub mod dwt_extrapolate;
 pub mod image_processing;
+pub mod nscodec;
 pub mod pointer;
 pub mod progressive;
 pub mod quantization;
@@ -22,7 +23,6 @@ pub mod subband_reconstruction;
 pub mod zgfx;
 
 mod bit_reader;
-mod utils;
 
 #[cfg(feature = "__test")]
 pub use bit_reader::BitReader;

@@ -9,6 +9,13 @@ consumed by `ironrdp-viewer` (the portable GUI client binary) and by any other e
 
 The optional `udp` feature enables reliable RDP-UDP2 multitransport for direct enhanced-security connections.
 Opt in with `ConfigBuilder::with_udp_transport(true)`.
+
+The optional `nano` feature runs a direct connection over the UDP side of a Nano TCP/UDP channel bridge named by the `ironrdp_nano_bridge:s:<host>:<port>` property, falling back to TCP when the bridge does not open.
+With the `avd-nano` feature, `ironrdp_nano_transport:i:1` advertises the Nano transport capability during Azure Virtual Desktop orchestration and repeats the orchestration without it if the service selects it.
+The `nano-side` feature, opted into with `ironrdp_nano_side_transport:i:1`, opens an MS-RDPEMT tunnel over the AVD Nano side transport beside a gateway connection when the session host's multitransport request carries an ICE description.
+Both properties are experimental: they follow a reading of the Windows App and session host binaries, and no Azure Virtual Desktop session host or service was reached with them.
+The side transport may spend up to 30 seconds per step in the background before the session stays on the gateway.
+None of these paths are tested against a Microsoft session host or bridge.
 The client negotiates Soft-Sync and routes only selected dynamic channels over reliable UDP.
 Bootstrap failures and sideband loss before channel migration disable UDP and continue over TCP.
 After Soft-Sync migrates a channel, sideband loss ends the connection so automatic reconnect can create fresh security, cookie, correlation, and socket state.
@@ -29,14 +36,21 @@ Entra authentication also rejects certificate-validation override callbacks.
 Certificate validation uses platform trust and the server's DNS name; Entra P2P certificate validation using tenant roots and a device ID is not implemented.
 The embedder owns browser UI and must choose the target host name or device ID that matches the RDP server.
 
-With `entra-auth`, `ConfigBuilder::with_interactive_entra_auth` also enables the undocumented `Microsoft::Windows::RDS::InteractiveEntraAuth` dynamic channel, which Windows App leaves off by default.
+With `entra-auth`, `ConfigBuilder::with_interactive_entra_auth` or the `.rdp` property `redirectwebsignin` also enables web sign-in redirection, the undocumented `Microsoft::Windows::RDS::WebSignInRedirection` dynamic channel that Windows App 2.0.1485.0 named `Microsoft::Windows::RDS::InteractiveEntraAuth`, which Windows App leaves off by default.
+Like the other channel setters, `with_interactive_entra_auth` writes the property it stands for, so `Config::properties` reports `redirectwebsignin` as set.
 Through it, the session host asks for a fresh Entra sign-in during the session: the client runs TLS inside the channel, reads the host's Entra device ID from its certificate's common name, and raises `RdpOutputEvent::InteractiveEntraAuthRequested`.
 The embedder answers with an `EntraAuthSession` for that device and the tenant's DER-encoded Entra P2P root certificates; the host certificate must be issued by one of those roots before the RDS AAD exchange runs inside the channel.
 The interactive Entra authentication section of `crates/ironrdp-w365/PROTOCOL.md` describes the exchange.
-The channel follows the Windows App 2.0.1485.0 client and has not been verified against a live session host.
+The channel follows the Windows App 2.0.1485.0 and 2.0.1747.0 clients and has not been verified against a live session host.
 This flow uses Microsoft's documented public-cloud authority and requires a new authorization flow after the access token expires.
 When combined with `gateway`, `gatewaybrokeringtype:i:1` enables Azure Virtual Desktop orchestration over WebSocket, acquiring gateway and session-host PoP tokens through Windows Web Account Manager on Windows, `OAuthAvdTokenProvider` (loopback PKCE, device code, and refresh-token cache) across platforms, or a custom `AvdTokenProvider` set with `ConfigBuilder::with_avd_token_provider`.
 Live Entra host interoperability has not been verified.
+
+With the `avd-directstream` feature, `ironrdp_avd_directstream:i:1` advertises DirectStream during Azure Virtual Desktop orchestration, with a fresh DTLS certificate the service pins.
+When the service selects it, the client signals the session through the Microsoft calling service, opens a data channel over ICE and pinned DTLS, and runs RDP over it; any failure falls back to the gateway.
+The optional `dsgfx` feature receives the video of such a session, selected with `ConfigBuilder::with_direct_stream_graphics` or the `.rdp` property `ironrdp_avd_directstream_media:i:1`.
+It registers the `Microsoft::Windows::RDS::DsGfx` channel, decodes the H.264 video with the configured H.264 decoder, and paints each stream's latest picture into the session image at the rectangle the server gives it.
+Both follow a reading of the Windows App client, described in `crates/ironrdp-directstream/PROTOCOL.md`, and have not been verified against the calling service or a live session host.
 
 TLS peer-certificate validation remains disabled by default for compatibility with
 existing deployments. `ConfigBuilder` exposes an explicit
@@ -61,6 +75,12 @@ Raw camera frames are encoded to H.264 unless the camera produces H.264 or MJPEG
 The graphics pipeline (MS-RDPEGFX) and video optimized remoting share one H.264 decoder: on Windows the one shipped with Windows, through Media Foundation; the `openh264` feature switches the default to a decoder built from the bundled OpenH264 sources, which is the only default elsewhere. `ConfigBuilder::with_h264_decoder` replaces it, or removes it with `None`. The graphics pipeline's decoder starts during the connection sequence and is awaited when the graphics channel opens, so a slow decoder start does not delay connecting; if it fails, no AVC capability set is advertised.
 Each further surface sending H.264 gets its own decoder when its first update arrives, created on the thread processing the channel.
 With a decoder, the graphics pipeline is advertised by default with capability versions 10.7 down to 10 (AVC444 and AVC444v2), 8.1 (AVC420) and 8; `ConfigBuilder::with_graphics_pipeline(false)` or the `ironrdp_egfx:i:0` `.rdp` property opts out, as mstsc has no `.rdp` key for it. Without a decoder the graphics pipeline is off unless enabled the same way, and then only offers the codecs that need no H.264 decoder.
+
+The Client Info PDU carries the local time zone, so a server with time zone redirection enabled shows the local time in the session.
+On Windows it comes from `GetDynamicTimeZoneInformation`; elsewhere from `TZ` or `/etc/localtime`, mapped to the Windows time zone through the Unicode CLDR table.
+The Windows time zone key name is sent too when the server supports Dynamic DST.
+`ConfigBuilder::with_time_zone` sets another time zone, and `ConfigBuilder::with_local_time_zone(false)` or the `ironrdp_timezone_redirection:i:0` `.rdp` property sends UTC instead.
+
 The optional `video` feature accepts MS-RDPEVOR video optimized remoting and MS-RDPEGT geometry tracking when the H.264 decoder is available. Without a decoder, or with `videoplaybackmode:i:0` as in mstsc, the client keeps declining these channels.
 Windows servers only keep the video channels open when the graphics pipeline is enabled.
 Decoded pictures are shown at their presentation time, scaled and clipped to the tracked geometry, and composited into the framebuffer like graphics pipeline updates.
@@ -85,6 +105,30 @@ Through an RD Gateway, USB redirection follows the gateway's Plug and Play devic
 
 The optional `pnp` feature redirects Plug and Play devices over MS-RDPEPNP with [`ironrdp-rdpepnp`](../ironrdp-rdpepnp).
 No native backend exists: the embedder passes the device descriptions and a `PnpBackend` factory to `ConfigBuilder::with_pnp_redirection`.
+
+The optional `audio-endpoints` feature registers the audio endpoint redirection channels (`RDPAUDIO_DEVICE_ENUMERATOR`, `RDPAUDIO_OUTPUT_DATA` and `RDPAUDIO_INPUT_DATA`) from [`ironrdp-rdpaudio`](../ironrdp-rdpaudio), through which the server plays and records on several local devices at once.
+It is off by default; `ConfigBuilder::with_audio_endpoint_redirection` or the `ironrdp_redirectmultipleaudiodevices:i:1` `.rdp` property enables it, and `with_sync_server_default_audio_device` or `ironrdp_syncserverdefaultaudiodevice:i:1` remembers the default device the server picks.
+Each data channel gets its own playback or capture backend from [`ironrdp-rdpsnd-native`](../ironrdp-rdpsnd-native), which switches to the device the server selects.
+The optional `twain` feature redirects a TWAIN scanner over `Microsoft::Windows::RDS::TWAINRedirection` with [`ironrdp-rdptwain-native`](../ironrdp-rdptwain-native), turned on with `ConfigBuilder::with_twain_redirection`.
+Windows App has no `.rdp` property for it, only a group policy, so neither does this client.
+
+The optional `tsmf` and `mmr` features decode redirected media on this computer with [`ironrdp-rdpev-native`](../ironrdp-rdpev-native): `tsmf` the MS-RDPEV TSMF video redirection channel, and `mmr` Azure Virtual Desktop multimedia redirection (`com.microsoft.rdc.dvc.mmr.1`).
+Both are off by default; `ConfigBuilder::with_tsmf` and `with_multimedia_redirection`, or the `ironrdp_tsmf:i:1` and `ironrdp_multimediaredirection:i:1` `.rdp` properties, enable them.
+Media Foundation decodes on Windows, and the pictures are composited into the framebuffer like video optimized remoting's. Elsewhere the channels are not offered, so the server renders the media itself.
+WebRTC redirection, which shares the multimedia redirection channel, is answered as unsupported.
+
+The optional `easy-print` feature prints on the redirected printers with Easy Print (MS-RDPEXPS), turned on with `ConfigBuilder::with_easy_print`.
+The printers are announced in XPS mode, and each one gets a `TSVCTKT` and an `XPSRD` channel answered by the local driver through the handlers of [`ironrdp-rdpdr-native`](../ironrdp-rdpdr-native).
+It works only on Windows, with the printers and RDPDR backend of `WindowsRdpdrBackendFactory`, which prints the XPS jobs.
+
+The optional `rdsext` and `rdsredir` features register Windows App's own RDS channels from [`ironrdp-rdsext`](../ironrdp-rdsext), each off until the configuration turns it on.
+With `rdsext`, `ConfigBuilder::with_uia_notify` lets the client tell the session when the user moves to its own controls, `with_named_pipes` shares local pipes with the session, and `with_monitor_configuration` describes the local monitors next to display control; the `.rdp` properties `enablemonitorincrementalupdates`, `enablemonitoredid` and `enablemonitorhdr` set its options.
+With `rdsredir`, `with_uri_redirection` or the `.rdp` properties `uriredirection`, `uriallowliststate` and `uriallowlist` let the session host open URIs on this computer within an allow-list, raising `RdpOutputEvent::UriRedirectionRequested`, and `with_remoteapp_aux_redirection` lets a RemoteApp session raise the priority of desktop composition, raising `RdpOutputEvent::PresentationPriorityChanged`.
+The optional `teams-webrtc`, `teams-webview` and `teams-slimcore` features offer the Microsoft Teams media optimization channels with [`ironrdp-teamsredir-native`](../ironrdp-teamsredir-native), each enabled with `ConfigBuilder::with_teams`; Windows App has no `.rdp` property for them.
+`teams-webrtc` runs the session's Teams calls on this computer with the webrtc-rs stack: media and ICE traffic leave the endpoint directly, and remote video is decoded with the configured H.264 decoder and raised as `RdpOutputEvent::TeamsVideo` events, placed by the MS-RDPEGT geometry tracking channel.
+It offers calls no audio devices; the `teams-webrtc-audio` feature adds the local microphones and speakers, through the sound devices.
+`teams-webview` hosts the call remoting page in a hidden WebView2 (Windows only), and `teams-slimcore` answers the SlimCore handshake by declining to load SlimCore.
+None of the channels has been verified against a live session host.
 
 For the end-user RDP client binary, see [`ironrdp-viewer`](../ironrdp-viewer).
 

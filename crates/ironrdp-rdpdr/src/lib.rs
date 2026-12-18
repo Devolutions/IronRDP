@@ -12,8 +12,8 @@ use pdu::efs::{
     ClientDriveSetVolumeInformationResponse, ClientNameRequest, ClientNameRequestUnicodeFlag, CoreCapability,
     CoreCapabilityKind, DEFAULT_PRINTER_DRIVER_NAME, DeviceAnnounceHeader, DeviceCloseResponse, DeviceControlRequest,
     DeviceControlResponse, DeviceCreateResponse, DeviceIoRequest, DeviceIoResponse, DeviceType, Devices, Information,
-    MajorFunction, NtStatus, PrinterIoRequest, ServerDeviceAnnounceResponse, UnsupportedDriveIoRequest,
-    VERSION_MINOR_12, VERSION_MINOR_RDP51, VersionAndIdPdu, VersionAndIdPduKind,
+    MajorFunction, NtStatus, PrinterIoRequest, ServerDeviceAnnounceResponse, UnknownMajorFunctionRequest,
+    UnsupportedDriveIoRequest, VERSION_MINOR_12, VERSION_MINOR_RDP51, VersionAndIdPdu, VersionAndIdPduKind,
 };
 use pdu::epc::{PrinterCacheData, PrinterUsingXps};
 use pdu::esc::{ScardCall, ScardIoCtlCode};
@@ -104,6 +104,17 @@ impl_as_any!(Rdpdr);
 
 impl Rdpdr {
     pub const NAME: ChannelName = ChannelName::from_static(b"rdpdr\0\0\0");
+
+    /// Name of the dynamic virtual channel that carries the device redirection PDUs in place of the `rdpdr` static channel.
+    ///
+    /// Each DVC message carries one complete PDU, starting with its `RDPDR_HEADER`, so this processor runs on the channel
+    /// unchanged, for example through `ironrdp_dvc::SvcOverDvc`.
+    /// No capability announces the channel: the Windows App client omits the `rdpdr` static channel and listens on this one instead.
+    /// See [`PROTOCOL.md`] for the observed client behavior.
+    ///
+    /// [`PROTOCOL.md`]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-rdpdr/PROTOCOL.md
+    // UNTESTED: that a server opens this channel when the client network data lacks `rdpdr`, without other configuration.
+    pub const DVC_CHANNEL_NAME: &str = "RDPDR";
 
     /// Creates a new [`Rdpdr`].
     pub fn new(backend: Box<dyn RdpdrBackend>, computer_name: String) -> Self {
@@ -1138,6 +1149,39 @@ impl Rdpdr {
         message
     }
 
+    /// Completes a Device I/O Request whose MajorFunction this crate does not know, for a device
+    /// that is announced and not rejected; for any other device it is ignored like other requests.
+    fn handle_unknown_major_function(&self, req: UnknownMajorFunctionRequest) -> Vec<SvcMessage> {
+        if self.device_list.for_device_type(req.device_id).is_err()
+            || self.rejected_device_ids.contains(&req.device_id)
+            || !self.device_is_announced(req.device_id)
+        {
+            warn!(
+                device_id = req.device_id,
+                completion_id = req.completion_id,
+                major_function = format_args!("{:#010x}", req.major_function),
+                "Ignoring IRP with an unknown MajorFunction for a device that is not served"
+            );
+            return Vec::new();
+        }
+        debug!(
+            device_id = req.device_id,
+            completion_id = req.completion_id,
+            major_function = format_args!("{:#010x}", req.major_function),
+            "Completing IRP with an unknown MajorFunction"
+        );
+
+        // > If the request contains MajorFunction or MinorFunction fields that are not described by this
+        // > protocol, the request SHOULD be completed with a Device I/O Response message that has the
+        // > IoStatus field set to STATUS_UNSUCCESSFUL.
+        // source: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/9925f2e4-8d5a-4777-a41a-7ba6ef6e8bff
+        vec![SvcMessage::from(DeviceIoCompletion::Bare(DeviceIoResponse {
+            device_id: req.device_id,
+            completion_id: req.completion_id,
+            io_status: NtStatus::UNSUCCESSFUL,
+        }))]
+    }
+
     /// Persists a `PAKID_PRN_CACHE_DATA` message ([MS-RDPEPC 3.2.5.1.3] to 3.2.5.1.6).
     ///
     /// Entries are keyed by the local queue name and record the name the server gave the
@@ -1149,10 +1193,13 @@ impl Rdpdr {
     /// [MS-RDPEPC 3.2.5.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/
     fn handle_printer_cache_data(&mut self, pdu: PrinterCacheData) {
         let Some(store) = self.printer_cache_store.clone() else {
-            debug!(
-                printer = pdu.printer_name(),
-                "Ignoring printer cache data without a cache store"
-            );
+            debug!("Ignoring printer cache data without a cache store");
+            return;
+        };
+        // Client policy: skip an unusable identity without disrupting other devices on this channel.
+        // A lossy name can alias another queue, and an empty name can replace a queue matched by port.
+        let Some(server_name) = cache_name(pdu.printer_name()).filter(|name| !name.is_empty()) else {
+            warn!("Ignoring printer cache data with an invalid queue name");
             return;
         };
         // An add event names the queue a user created on the redirected port, which may differ
@@ -1164,7 +1211,7 @@ impl Rdpdr {
         let Some(index) = self
             .printers
             .iter()
-            .position(|redirected| redirected.server_name == pdu.printer_name())
+            .position(|redirected| redirected.server_name == server_name)
             .or_else(|| {
                 let port_dos_name = port_dos_name?;
                 self.printers.iter().position(|redirected| {
@@ -1175,7 +1222,7 @@ impl Rdpdr {
             })
         else {
             warn!(
-                printer = pdu.printer_name(),
+                printer = %server_name,
                 "Ignoring printer cache data for a printer this client did not announce"
             );
             return;
@@ -1187,17 +1234,21 @@ impl Rdpdr {
 
         let result = match &pdu {
             PrinterCacheData::Add(pdu) if pdu.config_data.len() <= MAX_PRINTER_CACHE_DATA_BYTES => {
-                let driver_name = (!pdu.driver_name.is_empty()).then(|| pdu.driver_name.clone());
+                let Some(driver_name) = cache_name(&pdu.driver_name) else {
+                    warn!(printer = %server_name, "Ignoring printer cache data with an invalid driver name");
+                    return;
+                };
+                let driver_name = (!driver_name.is_empty()).then(|| driver_name.into_owned());
                 // The server queue now uses the manually installed driver and name, so later
                 // messages refer to it, and the next connection announces it (MS-RDPEPC 3.2.5.1.3).
                 if let Some(driver_name) = &driver_name {
                     redirected.announced_driver.clone_from(driver_name);
                 }
-                redirected.server_name.clone_from(&pdu.printer_name);
+                server_name.as_ref().clone_into(&mut redirected.server_name);
                 store.0.save(
                     &printer_name,
                     &RdpdrPrinterCacheEntry {
-                        printer_name: recorded_name(&pdu.printer_name),
+                        printer_name: recorded_name(&server_name),
                         config_driver_name: Some(
                             driver_name
                                 .clone()
@@ -1229,29 +1280,33 @@ impl Rdpdr {
             }
             PrinterCacheData::Add(_) | PrinterCacheData::Update(_) => {
                 warn!(
-                    printer = pdu.printer_name(),
+                    printer = %server_name,
                     limit = MAX_PRINTER_CACHE_DATA_BYTES,
                     "Ignoring oversized printer cache data"
                 );
                 return;
             }
             PrinterCacheData::Delete(_) => store.0.delete(&printer_name),
-            PrinterCacheData::Rename(pdu) if pdu.new_printer_name.is_empty() => {
-                warn!(printer = %pdu.old_printer_name, "Ignoring a rename to an empty printer name");
-                return;
-            }
             PrinterCacheData::Rename(pdu) => {
-                redirected.server_name.clone_from(&pdu.new_printer_name);
+                let Some(new_name) = cache_name(&pdu.new_printer_name).filter(|name| !name.is_empty()) else {
+                    warn!(printer = %server_name, "Ignoring a rename to an invalid printer name");
+                    return;
+                };
+                new_name.as_ref().clone_into(&mut redirected.server_name);
                 store.0.load(&printer_name).and_then(|entry| {
                     let mut entry = entry.unwrap_or_default();
-                    entry.printer_name = recorded_name(&pdu.new_printer_name);
+                    entry.printer_name = recorded_name(&new_name);
                     store.0.save(&printer_name, &entry)
                 })
             }
         };
-        match result {
-            Ok(()) => debug!(printer = pdu.printer_name(), "Updated printer cache data"),
-            Err(error) => warn!(%error, printer = pdu.printer_name(), "Failed to update printer cache data"),
+        return match result {
+            Ok(()) => debug!(printer = %server_name, "Updated printer cache data"),
+            Err(error) => warn!(%error, printer = %server_name, "Failed to update printer cache data"),
+        };
+
+        fn cache_name(name: &ironrdp_str::unframed::UnframedString) -> Option<std::borrow::Cow<'_, str>> {
+            name.to_native().ok().filter(|name| !name.contains('\0'))
         }
     }
 
@@ -1270,12 +1325,26 @@ fn printer_announce_flags(printer: &RdpdrPrinter) -> u32 {
     if printer.network() {
         flags |= pdu::efs::RDPDR_PRINTER_ANNOUNCE_FLAG_NETWORKPRINTER;
     }
+    if printer.xps() {
+        flags |= pdu::efs::RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT;
+    }
     flags
 }
 
 impl SvcProcessor for Rdpdr {
     fn channel_name(&self) -> ChannelName {
         Self::NAME
+    }
+
+    fn max_message_size(&self) -> Option<usize> {
+        if self
+            .device_types
+            .iter()
+            .any(|(_, device_type)| *device_type != DeviceType::Filesystem)
+        {
+            return None;
+        }
+        self.backend.as_ref()?.max_filesystem_message_size()
     }
 
     fn compression_condition(&self) -> CompressionCondition {
@@ -1293,14 +1362,36 @@ impl SvcProcessor for Rdpdr {
                 return Ok(vec![]);
             }
             PacketId::PrnUsingXps => {
-                // [MS-RDPEPC 3.2.5.1.2] Only printers announced with XPSFORMAT can be switched to
-                // XPS mode, and this client never sets that flag.
+                // [MS-RDPEPC 3.2.5.1.2] Only printers announced with XPSFORMAT can be switched to XPS mode.
                 let pdu = PrinterUsingXps::decode_body(&mut src).map_err(|e| decode_err!(e))?;
-                warn!(
-                    printer_id = pdu.printer_id,
-                    "Ignoring XPS mode request for a printer announced without XPS support"
-                );
+                let announced_with_xps = self
+                    .printers
+                    .iter()
+                    .any(|redirected| redirected.printer.device_id() == pdu.printer_id && redirected.printer.xps());
+                if !announced_with_xps {
+                    warn!(
+                        printer_id = pdu.printer_id,
+                        "Ignoring XPS mode request for a printer announced without XPS support"
+                    );
+                    return Ok(vec![]);
+                }
+                debug!(printer_id = pdu.printer_id, "Server switched the printer to XPS mode");
+                if let Some(backend) = self.backend.as_mut() {
+                    backend.handle_printer_using_xps(pdu.printer_id)?;
+                }
                 return Ok(vec![]);
+            }
+            // [MS-RDPEFS] 3.1.5.2: a MajorFunction this crate does not know is completed, not a decode
+            // error that would end the session.
+            PacketId::CoreDeviceIoRequest => {
+                let req = DeviceIoRequest::decode_or_unknown(&mut src).map_err(|e| decode_err!(e))?;
+                return match req {
+                    Ok(req) => {
+                        debug!(?req, "Received DeviceIoRequest");
+                        self.handle_device_io_request(req, &mut src)
+                    }
+                    Err(unknown) => Ok(self.handle_unknown_major_function(unknown)),
+                };
             }
             _ => {}
         }

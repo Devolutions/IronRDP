@@ -21,4 +21,16 @@ internal partial struct DiplomatResultCredsspSequenceInitResultIronRdpError
     public DiplomatBool IsOk;
     public unsafe CredsspSequenceInitResult* Ok => IsOk ? _inner.ok : throw new InvalidOperationException("Result does not contain Ok value");
     public unsafe IronRdpError* Err => !IsOk ? _inner.err : throw new InvalidOperationException("Result does not contain Err value");
+
+    internal static unsafe DiplomatResultCredsspSequenceInitResultIronRdpError FromOk(CredsspSequenceInitResult* ok) => new DiplomatResultCredsspSequenceInitResultIronRdpError
+    {
+        _inner = new InnerUnion { ok = ok },
+        IsOk = true,
+    };
+
+    internal static unsafe DiplomatResultCredsspSequenceInitResultIronRdpError FromErr(IronRdpError* err) => new DiplomatResultCredsspSequenceInitResultIronRdpError
+    {
+        _inner = new InnerUnion { err = err },
+        IsOk = false,
+    };
 }

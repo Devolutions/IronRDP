@@ -3,6 +3,8 @@
 
 mod agent;
 mod async_framed;
+mod audio_endpoints;
+mod avd_nano_side;
 mod capture_helpers;
 mod client;
 #[cfg(any(target_os = "linux", windows))]
@@ -11,15 +13,27 @@ mod clipboard_completion;
 mod cliprdr_native;
 #[cfg(windows)]
 mod credssp_backend;
+mod daemon_teams_video;
+mod directstream;
+mod dsgfx;
 mod dvc_pipe_proxy;
 mod dynamic_channel;
 mod e2e;
 mod gateway_detect;
+mod media_redirection;
 mod outbound_queue;
+mod playback_device;
+mod rdpdr_completion;
 #[cfg(windows)]
 mod rdpei_native;
 mod rdpeudp_tokio;
+mod rdpnano_bridge;
+mod rdpnano_side_tunnel;
+mod rdptwain_native;
+mod rdsext_native;
 mod static_channel;
+mod teams_slimcore;
+mod teams_webrtc;
 mod vmconnect;
 mod volume;
 mod web_replay;

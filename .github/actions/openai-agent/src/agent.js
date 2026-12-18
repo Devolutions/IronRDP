@@ -84,6 +84,10 @@ class AgentFailure extends Error {
 function providerFailure(error) {
   const status = Number(error?.status);
   if (status === 401) return failure("provider credential rejected", "provider-credential");
+  // OpenRouter reserves credit for active requests until their costs settle.
+  if (status === 402 && error.error?.metadata?.reason === "in_flight_budget_exhausted") {
+    return failure("provider rate limit reached", "provider-rate-limit", true);
+  }
   if (status === 402) return failure("provider quota exhausted", "provider-quota");
   if (status === 403) return failure("provider access forbidden", "provider-access");
   if (status === 408) return failure("provider request timed out", "provider-timeout", true);
@@ -675,12 +679,7 @@ async function runAgent({
       request.tool_choice = "auto";
       request.parallel_tool_calls = false;
     } else if (schema.type === "object") {
-      // Strict schema output is a per-model, per-schema provider capability, not a property of the
-      // OpenAI-compatible protocol: the endpoint this action is configured against documents it in
-      // `components.schemas.ResponseFormat` of https://helmcode.com/openapi.json, which as of this
-      // writing claims it only for `qwen3.6` and `gemma4`, and says nothing about the models the
-      // review pipeline configures. Selecting it is therefore left to configuration, and a schema
-      // must also be expressible in the provider's strict subset before a profile turns it on.
+      // Enable strict output only for models that support the configured schema.
       request.response_format = config.output_format === "json_schema"
         ? {
           type: "json_schema",
@@ -750,7 +749,9 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
     });
   }
   const content = [];
+  const reasoningContent = [];
   const reasoning = [];
+  const reasoningDetails = [];
   const toolCalls = new Map();
   let contentBytes = 0;
   let modelDataBytes = 0;
@@ -774,8 +775,8 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
           !Array.isArray(chunk.choices)) {
         throw malformedStream(state, metrics, "chunk-invalid");
       }
-      if (chunk.usage !== null && typeof chunk.usage === "object" &&
-          !Array.isArray(chunk.usage)) {
+      const hasUsage = chunk.usage !== null && typeof chunk.usage === "object" && !Array.isArray(chunk.usage);
+      if (hasUsage) {
         usage = chunk.usage;
       }
       if (finishReason !== null && chunk.choices.length === 0) {
@@ -784,7 +785,8 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
       }
       for (const choice of chunk.choices) {
         if (finishReason !== null) {
-          const postFinishShape = classifyPostFinishChoice(chunk.choices, choice, finishReason);
+          const postFinishShape = classifyPostFinishChoice(chunk.choices, choice, finishReason, hasUsage);
+          if (postFinishShape === "usage") continue;
           if (postFinishShape === undefined) {
             metrics?.recordIgnoredPostFinishEmptyDeltaChoice(
               choice.finish_reason === finishReason,
@@ -821,7 +823,20 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
           throw malformedStream(state, metrics, "role-invalid");
         }
         append(delta.content, content, true);
-        append(delta.reasoning_content, reasoning);
+        append(delta.reasoning_content, reasoningContent);
+        append(delta.reasoning, reasoning);
+        if (delta.reasoning_details != null) {
+          if (!Array.isArray(delta.reasoning_details)) {
+            throw malformedStream(state, metrics, "delta-value-invalid");
+          }
+          for (const detail of delta.reasoning_details) {
+            if (!detail || typeof detail !== "object" || Array.isArray(detail)) {
+              throw malformedStream(state, metrics, "delta-value-invalid");
+            }
+            countModelBytes(JSON.stringify(detail));
+            appendReasoningDetail(detail);
+          }
+        }
         if (delta.tool_calls !== undefined) {
           if (!Array.isArray(delta.tool_calls)) {
             throw malformedStream(state, metrics, "tool-calls-invalid");
@@ -908,7 +923,9 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
   const message = {
     role: "assistant",
     content: content.length === 0 ? null : content.join(""),
-    ...(reasoning.length === 0 ? {} : { reasoning_content: reasoning.join("") }),
+    ...(reasoningContent.length === 0 ? {} : { reasoning_content: reasoningContent.join("") }),
+    ...(reasoning.length === 0 ? {} : { reasoning: reasoning.join("") }),
+    ...(reasoningDetails.length === 0 ? {} : { reasoning_details: reasoningDetails }),
     ...(calls.length === 0 ? {} : { tool_calls: calls }),
   };
   return {
@@ -919,6 +936,27 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
   function append(fragment, target, isContent = false) {
     const value = streamString(fragment, isContent);
     if (value !== undefined) target.push(value);
+  }
+
+  function appendReasoningDetail(detail) {
+    const last = reasoningDetails.at(-1);
+    const field = detail.type === "reasoning.text" ? "text"
+      : detail.type === "reasoning.summary" ? "summary" : undefined;
+    if (field && detail[field] != null && typeof detail[field] !== "string") {
+      throw malformedStream(state, metrics, "delta-value-invalid");
+    }
+    // A signature can arrive alone in the last delta. Never join across a
+    // signed boundary, different block identities, or opaque encrypted data.
+    if (field && last?.type === detail.type && !last.signature &&
+        ["id", "index", "format"].every((key) =>
+          last[key] == null || detail[key] == null || last[key] === detail[key])) {
+      if (detail[field] != null) last[field] = (last[field] ?? "") + detail[field];
+      for (const key of ["id", "index", "format", "signature"]) {
+        if (detail[key] != null) last[key] = detail[key];
+      }
+    } else {
+      reasoningDetails.push({ ...detail });
+    }
   }
 
   function appendToolCallFragment(call, fragment) {
@@ -942,6 +980,11 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
   function streamString(fragment, isContent = false) {
     if (fragment === undefined || fragment === null) return;
     if (typeof fragment !== "string") throw malformedStream(state, metrics, "delta-value-invalid");
+    countModelBytes(fragment, isContent);
+    return fragment;
+  }
+
+  function countModelBytes(fragment, isContent = false) {
     const bytes = Buffer.byteLength(fragment, "utf8");
     modelDataBytes += bytes;
     if (!Number.isSafeInteger(modelDataBytes) ||
@@ -958,11 +1001,10 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
         });
       }
     }
-    return fragment;
   }
 }
 
-function classifyPostFinishChoice(choices, choice, finishReason) {
+function classifyPostFinishChoice(choices, choice, finishReason, hasUsage) {
   if (choices.length !== 1) return "choice-count";
   if (choice === null || typeof choice !== "object" || Array.isArray(choice)) {
     return "choice-object";
@@ -991,6 +1033,11 @@ function classifyPostFinishChoice(choices, choice, finishReason) {
   if (hasReasoning && !emptyStreamText(delta.reasoning_content)) return "delta-reasoning";
   if (Object.hasOwn(delta, "tool_calls")) return "delta-tool-calls";
   const keys = Reflect.ownKeys(delta);
+  // OpenRouter repeats the finish marker on its final accounting frame.
+  if (hasUsage && choice.finish_reason === finishReason && keys.length === 2 &&
+      hasContent && delta.content === "" && Object.hasOwn(delta, "role") && delta.role === "assistant") {
+    return "usage";
+  }
   if (keys.some((key) => key !== "content" && key !== "reasoning_content")) {
     return "delta-extension";
   }
@@ -1038,6 +1085,8 @@ function firstMessage(response) {
     ...(message.reasoning_content === undefined
       ? {}
       : { reasoning_content: message.reasoning_content }),
+    ...(message.reasoning === undefined ? {} : { reasoning: message.reasoning }),
+    ...(message.reasoning_details === undefined ? {} : { reasoning_details: message.reasoning_details }),
     ...(message.tool_calls === undefined ? {} : { tool_calls: message.tool_calls }),
   };
 }

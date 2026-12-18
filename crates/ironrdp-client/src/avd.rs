@@ -23,8 +23,6 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-#[cfg(windows)]
-use tracing::warn;
 use tracing::{debug, info};
 use url::Url;
 use zeroize::Zeroizing;
@@ -440,18 +438,21 @@ impl OAuthAvdTokenProvider {
         claims: Option<&str>,
         req_cnf: Option<&str>,
     ) -> anyhow::Result<OAuthTokenResponse> {
-        let mut form = url::form_urlencoded::Serializer::new(String::new());
-        form.append_pair("client_id", client_id)
-            .append_pair("grant_type", "refresh_token")
-            .append_pair("refresh_token", refresh_token)
-            .append_pair("scope", scope);
-        if let Some(claims) = claims {
-            form.append_pair("claims", claims);
-        }
-        if let Some(req_cnf) = req_cnf {
-            form.append_pair("req_cnf", req_cnf).append_pair("token_type", "pop");
-        }
-        let body = Zeroizing::new(form.finish());
+        // The serializer is not `Send`; drop it before awaiting.
+        let body = {
+            let mut form = url::form_urlencoded::Serializer::new(String::new());
+            form.append_pair("client_id", client_id)
+                .append_pair("grant_type", "refresh_token")
+                .append_pair("refresh_token", refresh_token)
+                .append_pair("scope", scope);
+            if let Some(claims) = claims {
+                form.append_pair("claims", claims);
+            }
+            if let Some(req_cnf) = req_cnf {
+                form.append_pair("req_cnf", req_cnf).append_pair("token_type", "pop");
+            }
+            Zeroizing::new(form.finish())
+        };
         self.post_token_request(authority, &body, "send OAuth2 refresh_token request")
             .await
     }
@@ -573,17 +574,19 @@ impl OAuthAvdTokenProvider {
             "OAuth2 callback state mismatch"
         );
 
-        let mut form = url::form_urlencoded::Serializer::new(String::new());
-        form.append_pair("client_id", client_id)
-            .append_pair("grant_type", "authorization_code")
-            .append_pair("code", &code)
-            .append_pair("redirect_uri", &redirect_uri)
-            .append_pair("scope", scope)
-            .append_pair("code_verifier", &code_verifier);
-        if let Some(claims) = claims {
-            form.append_pair("claims", claims);
-        }
-        let body = Zeroizing::new(form.finish());
+        let body = {
+            let mut form = url::form_urlencoded::Serializer::new(String::new());
+            form.append_pair("client_id", client_id)
+                .append_pair("grant_type", "authorization_code")
+                .append_pair("code", &code)
+                .append_pair("redirect_uri", &redirect_uri)
+                .append_pair("scope", scope)
+                .append_pair("code_verifier", &code_verifier);
+            if let Some(claims) = claims {
+                form.append_pair("claims", claims);
+            }
+            Zeroizing::new(form.finish())
+        };
         self.post_token_request(authority, &body, "exchange OAuth2 authorization code")
             .await
     }
@@ -595,13 +598,15 @@ impl OAuthAvdTokenProvider {
         scope: &str,
         claims: Option<&str>,
     ) -> anyhow::Result<OAuthTokenResponse> {
-        let mut form = url::form_urlencoded::Serializer::new(String::new());
-        form.append_pair("client_id", client_id).append_pair("scope", scope);
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("client_id", client_id)
+            .append_pair("scope", scope)
+            .finish();
         let resp = self
             .http
             .post(format!("{authority}/oauth2/v2.0/devicecode"))
             .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(form.finish().into_bytes())
+            .body(body.into_bytes())
             .send()
             .await
             .context("send OAuth2 devicecode request")?;
@@ -634,15 +639,17 @@ impl OAuthAvdTokenProvider {
         while tokio::time::Instant::now() < deadline {
             tokio::time::sleep(poll_interval).await;
 
-            let mut poll_form = url::form_urlencoded::Serializer::new(String::new());
-            poll_form
-                .append_pair("client_id", client_id)
-                .append_pair("grant_type", "urn:ietf:params:oauth:grant-type:device_code")
-                .append_pair("device_code", &dc.device_code);
-            if let Some(claims) = claims {
-                poll_form.append_pair("claims", claims);
-            }
-            let poll_body = poll_form.finish();
+            let poll_body = {
+                let mut poll_form = url::form_urlencoded::Serializer::new(String::new());
+                poll_form
+                    .append_pair("client_id", client_id)
+                    .append_pair("grant_type", "urn:ietf:params:oauth:grant-type:device_code")
+                    .append_pair("device_code", &dc.device_code);
+                if let Some(claims) = claims {
+                    poll_form.append_pair("claims", claims);
+                }
+                poll_form.finish()
+            };
             let (poll_status, poll_bytes) = self
                 .send_token_form(authority, &poll_body, "poll OAuth2 devicecode token endpoint")
                 .await?;
@@ -781,6 +788,9 @@ struct AvdOrchestrationRequest<'a> {
     load_balance_info: Option<&'a str>,
     sso_logon_token: Option<&'a str>,
     protocol_config: &'a str,
+    #[cfg(feature = "avd-directstream")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direct_stream_version: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -801,6 +811,15 @@ struct AvdOrchestrationResponse {
     client_rendezvous_location: Option<String>,
     ice_servers_config: Option<serde_json::Value>,
     azure_instance_network_metadata: Option<serde_json::Value>,
+    #[cfg(feature = "avd-directstream")]
+    protocol_config_response_as_json: Option<String>,
+    #[cfg(feature = "avd-directstream")]
+    direct_stream_client_settings: Option<serde_json::Value>,
+    #[cfg_attr(
+        not(feature = "rdsredir"),
+        expect(dead_code, reason = "used by ShellExecute redirection")
+    )]
+    shell_execute_redirection_client_settings: Option<serde_json::Value>,
 }
 
 pub(crate) async fn connect_avd_gateway(
@@ -812,7 +831,14 @@ pub(crate) async fn connect_avd_gateway(
     rdpdr_factory: RdpdrFactoryRef<'_>,
     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
 ) -> ConnectorResult<ConnectOutput> {
-    let outcome = orchestrate_and_prepare(config, gw)
+    #[cfg_attr(
+        not(feature = "dsgfx"),
+        expect(
+            unused_mut,
+            reason = "DirectStream graphics register their channel in the configuration"
+        )
+    )]
+    let mut outcome = orchestrate_and_prepare(config, gw)
         .await
         .map_err(|e| ironrdp_connector::ConnectorError::reason("AVD gateway orchestration", format!("{e:#}")))?;
 
@@ -821,6 +847,36 @@ pub(crate) async fn connect_avd_gateway(
     config.redirection.clone_from(&outcome.avd_config.redirection);
     config.connector.credentials = outcome.avd_config.connector.credentials.clone();
     config.entra_auth.clone_from(&outcome.avd_config.entra_auth);
+
+    #[cfg(feature = "avd-directstream")]
+    if let Some((direct_stream, ice_servers)) = outcome.direct_stream {
+        let PreparedDirectStream {
+            plan,
+            acquire_token,
+            http,
+        } = direct_stream;
+        let mut signaling = crate::avd_directstream::ic3_signaling(http, acquire_token, AVD_USER_AGENT);
+        if let Some(connection) = plan.connect_or_fall_back(&mut signaling, &ice_servers).await {
+            info!(target = %outcome.avd_config.destination, "Connected over DirectStream");
+            #[cfg(feature = "dsgfx")]
+            crate::dsgfx::attach(&mut outcome.avd_config, &connection).await;
+            return finish_gateway_connection(
+                &outcome.avd_config,
+                connection.channel,
+                GatewayConnectionInfo {
+                    // The data channel has no socket address of its own.
+                    client_addr: core::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+                    tunnel_policy: GatewayTunnelPolicy::Http(ironrdp_mstsgu::GwTunnelPolicy::default()),
+                    udp_peer: None,
+                },
+                (input_sender, output_event_sender),
+                cliprdr_factory,
+                rdpdr_factory,
+                auto_reconnect_cookie,
+            )
+            .await;
+        }
+    }
 
     let ws_url = outcome.ws_url;
     let host = ws_url
@@ -915,6 +971,51 @@ struct PreparedAvdConnection {
     arm_path_b64: Option<String>,
     shortpath_peer: Option<core::net::SocketAddr>,
     avd_config: Config,
+    /// DirectStream selection and the orchestration's ICE servers, when the service selected DirectStream.
+    #[cfg(feature = "avd-directstream")]
+    direct_stream: Option<(PreparedDirectStream, Vec<AvdIceServer>)>,
+}
+
+#[cfg(feature = "avd-directstream")]
+struct PreparedDirectStream {
+    plan: crate::avd_directstream::DirectStreamPlan,
+    acquire_token: crate::avd_directstream::Ic3TokenAcquirer,
+    http: reqwest::Client,
+}
+
+/// Acquires a token for an arbitrary resource through the same providers as the gateway token.
+#[cfg(feature = "avd-directstream")]
+async fn acquire_token_for_challenge(
+    provider: Option<Arc<dyn AvdTokenProvider>>,
+    challenge: AvdGatewayChallenge,
+    oauth_mode: Option<AvdOAuthMode>,
+) -> anyhow::Result<String> {
+    if let Some(provider) = provider {
+        let (token, _) = tokio::task::spawn_blocking(move || provider.acquire_gateway_token(&challenge))
+            .await
+            .context("join custom AVD token provider")??;
+        return Ok(token);
+    }
+    #[cfg(windows)]
+    if oauth_mode.is_none() {
+        match acquire_gateway_token_via_wam(
+            challenge.authority.clone(),
+            challenge.client_id.clone(),
+            challenge.resource.clone(),
+            challenge.site_id.clone(),
+            challenge.username_hint.clone(),
+        )
+        .await
+        {
+            Ok((token, _)) => return Ok(token),
+            Err(error) => {
+                tracing::warn!(%error, "WAM token acquisition unavailable; falling back to the OAuth2 provider")
+            }
+        }
+    }
+    let provider = OAuthAvdTokenProvider::new(oauth_mode.unwrap_or_default())?;
+    let (token, _) = provider.acquire_gateway_token_async(&challenge).await?;
+    Ok(token)
 }
 
 async fn orchestrate_and_prepare(config: &Config, gw: &GatewayConfig) -> anyhow::Result<PreparedAvdConnection> {
@@ -951,12 +1052,38 @@ async fn orchestrate_and_prepare(config: &Config, gw: &GatewayConfig) -> anyhow:
         .build()
         .context("create AVD orchestration HTTPS client")?;
 
-    let req_body = serde_json::to_vec(&AvdOrchestrationRequest {
-        application: remote_app,
-        load_balance_info,
-        sso_logon_token,
-        protocol_config: PROTOCOL_CONFIG_JSON,
-    })?;
+    #[cfg(feature = "avd-nano")]
+    let nano = crate::avd_nano::NanoNegotiation::from_properties(ps);
+    // UNTESTED: the property is read like any other boolean `.rdp` property; no test checks this lookup.
+    #[cfg(feature = "avd-directstream")]
+    let direct_stream = if ps.get::<bool>(crate::avd_directstream::PROPERTY).unwrap_or(false) {
+        Some(crate::avd_directstream::DirectStreamOffer::new()?)
+    } else {
+        None
+    };
+    // The DirectStream capabilities go into every orchestration request, the repeated one included.
+    let orchestration_body = |protocol_config: &str| -> anyhow::Result<Vec<u8>> {
+        #[cfg(feature = "avd-directstream")]
+        let protocol_config = &match &direct_stream {
+            Some(offer) => offer.advertise(protocol_config)?,
+            None => protocol_config.to_owned(),
+        };
+        serde_json::to_vec(&AvdOrchestrationRequest {
+            application: remote_app,
+            load_balance_info,
+            sso_logon_token,
+            protocol_config,
+            #[cfg(feature = "avd-directstream")]
+            direct_stream_version: direct_stream
+                .is_some()
+                .then_some(crate::avd_directstream::DIRECT_STREAM_VERSION),
+        })
+        .context("encode AVD orchestration request")
+    };
+    #[cfg(feature = "avd-nano")]
+    let req_body = orchestration_body(&nano.protocol_config(PROTOCOL_CONFIG_JSON))?;
+    #[cfg(not(feature = "avd-nano"))]
+    let req_body = orchestration_body(PROTOCOL_CONFIG_JSON)?;
 
     let build_post = |token: Option<&str>| {
         let mut req = http
@@ -1055,7 +1182,7 @@ async fn orchestrate_and_prepare(config: &Config, gw: &GatewayConfig) -> anyhow:
             {
                 Ok(res) => Some(res),
                 Err(error) => {
-                    warn!(%error, "WAM gateway token acquisition unavailable; falling back to cross-platform OAuth2 provider");
+                    tracing::warn!(%error, "WAM gateway token acquisition unavailable; falling back to cross-platform OAuth2 provider");
                     None
                 }
             }
@@ -1075,16 +1202,46 @@ async fn orchestrate_and_prepare(config: &Config, gw: &GatewayConfig) -> anyhow:
         }
     };
 
+    // Sends an orchestration request with the gateway token; `what` names it in errors.
+    let send_orchestration = |body: Vec<u8>, what: &'static str| {
+        let request = build_post(Some(&gw_token)).body(body);
+        async move {
+            request
+                .send()
+                .await
+                .with_context(|| format!("send {what} AVD orchestration request"))
+        }
+    };
+
     debug!(url = %orchestration_url, user = %wam_username, "Sending authenticated AVD orchestration request");
-    let auth_resp = build_post(Some(&gw_token))
-        .send()
-        .await
-        .context("send authenticated AVD orchestration request")?;
+    let auth_resp = send_orchestration(req_body.clone(), "authenticated").await?;
     let status = auth_resp.status();
     let body_bytes = auth_resp
         .bytes()
         .await
         .context("read AVD orchestration response body")?;
+    // UNTESTED: no test serves an orchestration endpoint, so the repeated request and the check of its response are
+    // not exercised; the configuration it sends is tested on `avd_nano::withdraw_nano_capability`.
+    #[cfg(feature = "avd-nano")]
+    let body_bytes = if status.is_success() && nano.requires_fallback(&body_bytes) {
+        tracing::warn!("AVD orchestration selected the Nano transport stack; repeating it without the Nano capability");
+        let fallback_body = orchestration_body(&crate::avd_nano::fallback_config(PROTOCOL_CONFIG_JSON))?;
+        let body_bytes = send_orchestration(fallback_body, "fallback")
+            .await?
+            .error_for_status()
+            .context("fallback AVD orchestration request")?
+            .bytes()
+            .await
+            .context("read fallback AVD orchestration response body")?;
+        ensure!(
+            crate::avd_nano::selected_transport(&body_bytes)
+                != Some(ironrdp_rdpnano::orchestration::TransportType::NanoTransport),
+            "AVD orchestration selected the Nano transport stack again, without the client offering it"
+        );
+        body_bytes
+    } else {
+        body_bytes
+    };
     ensure!(
         status.is_success(),
         "AVD orchestration returned HTTP {status}: {}",
@@ -1093,6 +1250,31 @@ async fn orchestrate_and_prepare(config: &Config, gw: &GatewayConfig) -> anyhow:
 
     let orch: AvdOrchestrationResponse =
         serde_json::from_slice(&body_bytes).context("decode AVD orchestration response JSON")?;
+    #[cfg(feature = "avd-directstream")]
+    let direct_stream = direct_stream
+        .and_then(|offer| {
+            offer.select(
+                orch.protocol_config_response_as_json.as_deref(),
+                orch.direct_stream_client_settings.as_ref(),
+            )
+        })
+        .map(|plan| {
+            let challenge = AvdGatewayChallenge {
+                resource: ironrdp_directstream::ic3::TOKEN_RESOURCE_APP_ID.to_owned(),
+                ..gw_challenge.clone()
+            };
+            let provider = config.avd_token_provider.clone();
+            let acquire_token: crate::avd_directstream::Ic3TokenAcquirer = Arc::new(move || {
+                let challenge = challenge.clone();
+                let provider = provider.clone();
+                Box::pin(acquire_token_for_challenge(provider, challenge, oauth_mode))
+            });
+            PreparedDirectStream {
+                plan,
+                acquire_token,
+                http: http.clone(),
+            }
+        });
 
     let mut ws_url = Url::parse(&orch.gateway_location).context("parse AVD gatewayLocation URL")?;
     if ws_url.scheme() == "https" {
@@ -1156,6 +1338,8 @@ async fn orchestrate_and_prepare(config: &Config, gw: &GatewayConfig) -> anyhow:
         session_id: redirected_session_id,
         password_cookie,
         target_certificate,
+        rdstls_redirection_guid: None,
+        origin: None,
     });
     if let Some(auth_guid) = orch.redirected_auth_guid.as_deref().filter(|s| !s.is_empty()) {
         avd_config.properties.insert("redirectionguid", auth_guid.to_owned());
@@ -1164,6 +1348,11 @@ async fn orchestrate_and_prepare(config: &Config, gw: &GatewayConfig) -> anyhow:
         avd_config
             .properties
             .insert("uselogoncertificate", i64::from(logon_cert));
+    }
+    // Windows App takes the ShellExecute redirection allow-list from here when `UriAllowListState` is 2.
+    #[cfg(feature = "rdsredir")]
+    if let Some(settings) = &orch.shell_execute_redirection_client_settings {
+        avd_config.channels.uri_redirection.broker_allow_list = crate::rdsredir::broker_allow_list(settings);
     }
     avd_config.connector.credentials = match &config.connector.credentials {
         Credentials::UsernamePassword { password, .. } => Credentials::UsernamePassword {
@@ -1224,7 +1413,7 @@ async fn orchestrate_and_prepare(config: &Config, gw: &GatewayConfig) -> anyhow:
             {
                 Ok(tok) => Some(tok),
                 Err(error) => {
-                    warn!(%error, "WAM host PoP token acquisition unavailable; falling back to cross-platform OAuth2 provider");
+                    tracing::warn!(%error, "WAM host PoP token acquisition unavailable; falling back to cross-platform OAuth2 provider");
                     None
                 }
             };
@@ -1255,6 +1444,8 @@ async fn orchestrate_and_prepare(config: &Config, gw: &GatewayConfig) -> anyhow:
         arm_path_b64,
         shortpath_peer,
         avd_config,
+        #[cfg(feature = "avd-directstream")]
+        direct_stream: direct_stream.map(|prepared| (prepared, ice_servers)),
     })
 }
 

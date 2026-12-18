@@ -29,13 +29,15 @@ harness = true
 anyhow = "1.0"
 async-trait = "0.1"
 base64 = "0.22"
+secrecy = "0.10"
 ironrdp = { path = "../ironrdp", features = ["server", "pdu", "connector", "session", "svc", "dvc", "echo", "displaycontrol", "rdpsnd", "acceptor", "cliprdr"] }
 ironrdp-cfg.path = "../ironrdp-cfg"
+ironrdp-assistance.path = "../ironrdp-assistance"
 ironrdp-async.path = "../ironrdp-async"
 ironrdp-agent.path = "../ironrdp-agent"
-ironrdp-daemon.path = "../ironrdp-daemon"
+ironrdp-daemon = { path = "../ironrdp-daemon", features = ["teams"] }
 ironrdp-bulk.path = "../ironrdp-bulk"
-ironrdp-client = { path = "../ironrdp-client", features = ["__test", "camera", "cloud", "core-input", "entra-auth", "gateway", "multipoint", "rustls", "sound", "telemetry", "udp", "usb", "video"] }
+ironrdp-client = { path = "../ironrdp-client", features = ["__test", "audio-endpoints", "avd-directstream", "avd-nano", "camera", "clipboard", "cloud", "core-input", "dsgfx", "easy-print", "entra-auth", "gateway", "mmr", "multipoint", "nano", "nano-side", "rail-dvc", "rdpdr", "rdsext", "rdsredir", "remote-assistance", "rustls", "smartcard", "sound", "teams-webrtc", "telemetry", "text-input", "tsmf", "twain", "udp", "usb", "video", "w365", "wslg"] }
 ironrdp-connector = { path = "../ironrdp-connector", features = ["__test"] }
 ironrdp-core.path = "../ironrdp-core"
 ironrdp-dvc.path = "../ironrdp-dvc"
@@ -44,30 +46,49 @@ ironrdp-egfx.path = "../ironrdp-egfx"
 ironrdp-graphics.path = "../ironrdp-graphics"
 ironrdp-svc.path = "../ironrdp-svc"
 ironrdp-input.path = "../ironrdp-input"
+ironrdp-mmr.path = "../ironrdp-mmr"
+ironrdp-mstsgu.path = "../ironrdp-mstsgu"
 ironrdp-pdu.path = "../ironrdp-pdu"
 ironrdp-propertyset.path = "../ironrdp-propertyset"
 ironrdp-rail.path = "../ironrdp-rail"
 ironrdp-rdpadrv.path = "../ironrdp-rdpadrv"
+ironrdp-rdpaudio.path = "../ironrdp-rdpaudio"
+ironrdp-rdsext.path = "../ironrdp-rdsext"
+ironrdp-rdsext-native.path = "../ironrdp-rdsext-native"
+ironrdp-rdpev.path = "../ironrdp-rdpev"
+ironrdp-rdpev-native = { path = "../ironrdp-rdpev-native", features = ["mmr"] }
 ironrdp-rdpdr.path = "../ironrdp-rdpdr"
 ironrdp-rdpeai.path = "../ironrdp-rdpeai"
 ironrdp-rdpeci.path = "../ironrdp-rdpeci"
+ironrdp-rdpegt.path = "../ironrdp-rdpegt"
+ironrdp-directstream.path = "../ironrdp-directstream"
+ironrdp-directstream-tokio.path = "../ironrdp-directstream-tokio"
 ironrdp-rdpemt = { path = "../ironrdp-rdpemt", features = ["std"] }
 ironrdp-rdpeudp = { path = "../ironrdp-rdpeudp", features = ["std"] }
 ironrdp-rdpeudp-tokio.path = "../ironrdp-rdpeudp-tokio"
+ironrdp-rdpnano.path = "../ironrdp-rdpnano"
+ironrdp-rdpnano-tokio = { path = "../ironrdp-rdpnano-tokio", features = ["dtls"] }
+ironrdp-rdpeusb.path = "../ironrdp-rdpeusb"
+ironrdp-rdptwain.path = "../ironrdp-rdptwain"
+ironrdp-rdptwain-native = { path = "../ironrdp-rdptwain-native", features = ["__test"] }
 ironrdp-rdpet.path = "../ironrdp-rdpet"
+ironrdp-teamsredir.path = "../ironrdp-teamsredir"
+ironrdp-teamsredir-native = { path = "../ironrdp-teamsredir-native", features = ["webrtc"] }
 ironrdp-rdpsnd.path = "../ironrdp-rdpsnd"
-ironrdp-rdpsnd-native = { path = "../ironrdp-rdpsnd-native", features = ["capture"] }
+ironrdp-rdpsnd-native = { path = "../ironrdp-rdpsnd-native", features = ["capture", "endpoints"] }
 ironrdp-rpc = { path = "../ironrdp-rpc", features = ["__test"] }
 # The EGFX-over-UDP migration in ironrdp-server is behind its `egfx` feature,
 # which nothing else in the workspace enables.
-ironrdp-server = { path = "../ironrdp-server", features = ["egfx", "__test"] }
+ironrdp-server = { path = "../ironrdp-server", features = ["egfx", "usb", "__test"] }
+ironrdp-server-session.path = "../ironrdp-server-session"
 ironrdp-session.path = "../ironrdp-session"
-ironrdp-viewer = { path = "../ironrdp-viewer", features = ["__test"] }
+ironrdp-viewer = { path = "../ironrdp-viewer", features = ["__test", "teams"] }
 ironrdp-web-replay.path = "../ironrdp-web-replay"
 ironrdp-tokio.path = "../ironrdp-tokio"
 ironrdp-tls = { path = "../ironrdp-tls", features = ["rustls"] }
+ironrdp-usb.path = "../ironrdp-usb"
 ironrdp-vmconnect = { path = "../ironrdp-vmconnect", features = ["__test"] }
-picky = "=7.0.0-rc.27"
+picky = "=7.0.0-rc.31"
 proptest.workspace = true
 rcgen = "0.14"
 rstest.workspace = true
@@ -94,6 +115,7 @@ ironrdp-cliprdr.path = "../ironrdp-cliprdr"
 ironrdp-cliprdr-native = { path = "../ironrdp-cliprdr-native", features = ["__test"] }
 
 [target.'cfg(windows)'.dev-dependencies]
+ironrdp-gfxredir.path = "../ironrdp-gfxredir"
 ironrdp-rdpei.path = "../ironrdp-rdpei"
 ironrdp-rdpei-native = { path = "../ironrdp-rdpei-native", features = ["__test"] }
 ironrdp-cliprdr = { path = "../ironrdp-cliprdr", features = ["__test"] }
@@ -107,7 +129,9 @@ windows = { version = "0.62", features = [
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_Pointer",
 ] }

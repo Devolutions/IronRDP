@@ -8,7 +8,7 @@ use clap::Parser;
 use clap::clap_derive::ValueEnum;
 use ironrdp::client::config::{
     ClipboardType as ResolvedClipboardType, Config, ConfigBuilder, Destination, DriveRedirection, DvcProxyInfo,
-    MissingField, TransportKind, VmConnectMode,
+    MissingField, TransportKind, TwainRedirectionConfig, VmConnectMode,
 };
 use ironrdp::client::usb::UsbRedirectionConfig;
 use ironrdp::pdu::rdp::capability_sets::{MajorPlatformType, client_codecs_capabilities};
@@ -28,6 +28,18 @@ pub enum ClipboardType {
     Disable,
     /// Use a stub clipboard backend (for testing or headless usage).
     Stub,
+}
+
+/// A Microsoft Teams media optimization channel the viewer can offer (`--teams`).
+#[cfg(feature = "teams")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
+pub enum TeamsChannel {
+    /// WebRTC redirection: calls run on this endpoint and remote video is drawn over the session.
+    Webrtc,
+    /// The call remoting page in a hidden WebView2 (Windows only).
+    Webview,
+    /// The SlimCore handshake, answered by declining to load SlimCore.
+    Slimcore,
 }
 
 /// A single `--prop KEY:TYPE:VALUE` override, parsed with the same grammar as one `.rdp` file line
@@ -110,6 +122,11 @@ struct Args {
     /// Override the agent-compatible RPC endpoint (defaults to the per-user agent endpoint).
     #[clap(long, requires = "rpc")]
     rpc_endpoint: Option<String>,
+
+    /// Existing absolute directory exposed as the download-only RDPDR device DL.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[clap(long, requires = "rpc", value_name = "DIRECTORY")]
+    rdpdr_download_dir: Option<PathBuf>,
 
     #[clap(long, value_parser)]
     gw_endpoint: Option<String>,
@@ -194,6 +211,20 @@ struct Args {
     #[clap(long, value_name = "PATH")]
     egfx_cache: Option<PathBuf>,
 
+    /// Carry the clipboard on the CLIPRDR_DVC dynamic channel instead of the cliprdr static channel,
+    /// like Windows App's EnableClipboardDVC.
+    #[clap(long)]
+    clipboard_dvc: bool,
+
+    /// Carry device redirection on the RDPDR dynamic channel instead of the rdpdr static channel,
+    /// like Windows App's EnableRdpDrDVC.
+    #[clap(long)]
+    rdpdr_dvc: bool,
+
+    /// In RemoteApp sessions, also listen for the Microsoft::Windows::RDS::RAIL dynamic channel.
+    #[clap(long)]
+    rail_dvc: bool,
+
     /// The keyboard subtype (an original equipment manufacturer-dependent value)
     #[clap(long, default_value_t = 0)]
     keyboard_subtype: u32,
@@ -266,6 +297,32 @@ struct Args {
     #[clap(long = "no-webauthn", action = clap::ArgAction::SetTrue, overrides_with = "webauthn")]
     no_webauthn: bool,
 
+    /// Advertise and render MS-RDPEGDI drawing orders.
+    ///
+    /// Only servers that do not use the graphics pipeline (EGFX) send them, such as older Windows
+    /// versions and sessions with RemoteFX and EGFX turned off.
+    #[clap(long)]
+    drawing_orders: bool,
+
+    /// Answer a Windows Remote Assistance invitation (`.msrcincident` file) as the expert.
+    ///
+    /// The client connects to the novice's machine the invitation names, so no destination is needed.
+    #[clap(long, value_name = "FILE")]
+    assistance: Option<PathBuf>,
+
+    /// Password of the Remote Assistance invitation; prompted for when missing.
+    #[clap(
+        long,
+        env = "RDP_ASSISTANCE_PASSWORD",
+        hide_env_values = true,
+        requires = "assistance"
+    )]
+    assistance_password: Option<String>,
+
+    /// Ask the novice for control of the shared desktop as soon as the novice lets the expert view it.
+    #[clap(long, requires = "assistance")]
+    assistance_request_control: bool,
+
     /// Audio input (microphone)
     ///
     /// Enables the AUDIO_INPUT (MS-RDPEAI) dynamic virtual channel so the local microphone is
@@ -305,6 +362,14 @@ struct Args {
     /// by `;`. Capture is only available on Windows.
     #[clap(long = "camera", value_name = "CAMERA", allow_hyphen_values = true)]
     cameras: Vec<String>,
+
+    /// Offer Microsoft Teams media optimization channels (comma-separated: webrtc, webview, slimcore)
+    ///
+    /// Off by default; Windows App has no `.rdp` property for these channels. With `webrtc`, call
+    /// video is decoded locally and drawn where the session places each video element.
+    #[cfg(feature = "teams")]
+    #[clap(long, value_name = "CHANNELS", value_delimiter = ',')]
+    teams: Vec<TeamsChannel>,
 
     /// Send raw camera frames instead of encoding them to H.264
     ///
@@ -397,6 +462,23 @@ struct Args {
     #[clap(long, value_name = "QUEUE")]
     printer_default: Option<String>,
 
+    /// Redirect a local TWAIN scanner through the 64-bit TWAIN data source manager (`TWAINDSM.dll`).
+    ///
+    /// Windows only; elsewhere, every scanner request fails.
+    #[clap(long)]
+    twain: bool,
+
+    /// Product name of the TWAIN scanner to redirect; defaults to the data source manager's default.
+    #[clap(long, value_name = "PRODUCT", requires = "twain")]
+    twain_scanner: Option<String>,
+
+    /// Print on the redirected printers with Easy Print (MS-RDPEXPS) instead of `RAW` jobs.
+    ///
+    /// The server needs no driver matching the local one: it prints XPS, and the local driver
+    /// supplies print tickets, capabilities and properties dialogs. Windows only.
+    #[clap(long)]
+    easy_print: bool,
+
     /// Redirect a local directory as a drive named NAME (repeatable).
     ///
     /// PATH may be a volume root (`E:\`) or a directory on one. Windows only.
@@ -457,6 +539,16 @@ struct Args {
     /// Working directory of the RemoteApp program (`shell working directory`).
     #[clap(long, value_name = "DIR", requires = "remote_app")]
     remote_app_dir: Option<String>,
+
+    /// Object directory of WSLg's shared memory sections, such as `WSL\{VMId}\wslg`, like
+    /// `msrdc /wslgsharedmemorypath:` (`wslgsharedmemorypath`).
+    ///
+    /// RemoteApp windows are then presented from the shared memory the server maps, over the
+    /// RemoteApp graphics redirection channel; without it, or when the server does not open that
+    /// channel, they come through the graphics pipeline.
+    #[cfg(windows)]
+    #[clap(long, value_name = "DIRECTORY")]
+    wslg_shared_memory_path: Option<String>,
 }
 
 /// A local directory redirected as a named drive (`--drive NAME,PATH`).
@@ -618,6 +710,8 @@ pub struct ViewerConfig {
     dump_rdp: Option<PathBuf>,
     rpc: bool,
     rpc_endpoint: Option<String>,
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    rdpdr_download_dir: Option<PathBuf>,
     printers: Option<PrinterOptions>,
     named_drives: Vec<NamedDrive>,
     ports: PortOptions,
@@ -647,6 +741,8 @@ impl ViewerConfig {
                 dump_rdp: None,
                 rpc: false,
                 rpc_endpoint: None,
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                rdpdr_download_dir: None,
                 printers: None,
                 named_drives: Vec::new(),
                 ports: PortOptions::default(),
@@ -694,9 +790,22 @@ impl ViewerConfig {
                     "--rpc cannot be combined with printer options; pass redirectprinters in the connect properties"
                 );
             }
+            if args.twain {
+                anyhow::bail!("--rpc cannot be combined with --twain");
+            }
+            #[cfg(feature = "teams")]
+            if !args.teams.is_empty() {
+                anyhow::bail!("--rpc cannot be combined with --teams; pass ironrdp_teams in the connect properties");
+            }
             if !args.serial.is_empty() || !args.parallel.is_empty() {
                 anyhow::bail!(
                     "--rpc cannot be combined with port options; pass redirectcomports in the connect properties"
+                );
+            }
+            #[cfg(windows)]
+            if args.wslg_shared_memory_path.is_some() {
+                anyhow::bail!(
+                    "--rpc cannot be combined with --wslg-shared-memory-path; pass wslgsharedmemorypath in the connect properties"
                 );
             }
             return Ok(Self {
@@ -705,6 +814,8 @@ impl ViewerConfig {
                 dump_rdp: None,
                 rpc: true,
                 rpc_endpoint: args.rpc_endpoint,
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                rdpdr_download_dir: args.rdpdr_download_dir,
                 printers: None,
                 named_drives: Vec::new(),
                 ports: PortOptions::default(),
@@ -758,12 +869,22 @@ impl ViewerConfig {
         }
         let cli_drives = args.all_drives || args.dynamic_drives || !named_drives.is_empty();
 
+        let remote_assistance = args
+            .assistance
+            .take()
+            .map(|path| load_remote_assistance(&path, args.assistance_password.take(), args.assistance_request_control))
+            .transpose()?;
+
         if let Some(program) = args.remote_app.take() {
             properties.set_remote_application_mode(true);
             properties.set_remote_application_program(program);
         }
         if let Some(directory) = args.remote_app_dir.take() {
             properties.set_shell_working_directory(directory);
+        }
+        #[cfg(windows)]
+        if let Some(directory) = args.wslg_shared_memory_path.take() {
+            properties.set_wslg_shared_memory_path(directory);
         }
 
         // The library overlays everything expressible as a `.rdp` property: destination, credentials,
@@ -787,8 +908,50 @@ impl ViewerConfig {
             Some(usb)
         };
 
+        // A RemoteApp session mirrors the local desktop unless its size is set explicitly.
+        #[cfg(windows)]
+        let mirror_local_desktop = properties.remote_application_mode() == Some(true)
+            && args.desktop_width.is_none()
+            && args.desktop_height.is_none()
+            && matches!(properties.desktop_width(), Ok(None))
+            && matches!(properties.desktop_height(), Ok(None));
+        // The server draws for the primary monitor's scale, unless the scale is set explicitly.
+        #[cfg(windows)]
+        let keep_scale = args.scale_desktop.is_some() || matches!(properties.desktop_scale_factor(), Ok(Some(_)));
+
         // CLI arguments take precedence: apply them on top of the `.rdp`-derived builder.
         let mut builder = apply_cli_to_builder(builder, args, redirect_clipboard, redirect_webauthn);
+        // Scan codes name keys by position, so the server needs the local layout to read them.
+        #[cfg(windows)]
+        if let Some(layout) = crate::desktop::keyboard_layout() {
+            builder = builder.with_keyboard_layout(layout);
+        }
+        // RemoteApp windows report later layout switches in Language Profile Information PDUs,
+        // which both endpoints must advertise ([MS-RDPERP] 2.2.2.10.1).
+        #[cfg(windows)]
+        if properties.remote_application_mode() == Some(true) {
+            use ironrdp::pdu::rdp::capability_sets::RailSupportLevel;
+            builder = builder
+                .with_rail_support_level(RailSupportLevel::SUPPORTED | RailSupportLevel::LANGUAGE_IME_SYNC_SUPPORTED);
+        }
+        // A RemoteApp session typing through the local input method learns where the server's
+        // focused edit control takes text over the MS-RDPETXT channels, so that the composition
+        // and candidate windows open at its caret.
+        if properties.remote_application_mode() == Some(true) && properties.local_ime() == Some(true) {
+            builder = builder.with_text_input(true);
+        }
+        // The viewer sends the UI Automation notification on Ctrl+Alt+Home, as Windows App does.
+        builder = builder.with_uia_notify(true);
+        #[cfg(windows)]
+        if mirror_local_desktop {
+            match crate::desktop::LocalDesktop::query() {
+                Ok(desktop) => {
+                    tracing::debug!(?desktop, "Mirroring the local desktop");
+                    builder = desktop.apply(builder, keep_scale);
+                }
+                Err(error) => tracing::warn!(%error, "Unable to read the local desktop; using the default size"),
+            }
+        }
         if let Some(usb) = usb {
             builder = builder.with_usb_redirection(Some(usb));
         }
@@ -809,6 +972,10 @@ impl ViewerConfig {
         if ports.is_enabled() {
             builder = builder.with_rdpdr(true).with_ports(true);
         }
+        // Remote Assistance sets the destination and the logon fields the novice expects, so it comes last.
+        if let Some(assistance) = remote_assistance {
+            builder = builder.with_remote_assistance(assistance);
+        }
 
         Ok(Self {
             builder,
@@ -816,6 +983,8 @@ impl ViewerConfig {
             dump_rdp,
             rpc: false,
             rpc_endpoint: None,
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+            rdpdr_download_dir: None,
             printers,
             named_drives,
             ports,
@@ -881,6 +1050,32 @@ impl ViewerConfig {
     pub fn rpc_endpoint(&self) -> Option<&str> {
         self.rpc_endpoint.as_deref()
     }
+
+    /// Client directory exposed as a download-only RDPDR device by the RPC host.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    pub fn rdpdr_download_dir(&self) -> Option<&std::path::Path> {
+        self.rdpdr_download_dir.as_deref()
+    }
+}
+
+/// Reads a Remote Assistance invitation file and prepares the expert's answer to it.
+fn load_remote_assistance(
+    path: &std::path::Path,
+    password: Option<String>,
+    request_control: bool,
+) -> anyhow::Result<ironrdp::client::assistance::RemoteAssistance> {
+    let document = std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let password = match password {
+        Some(password) => password,
+        None => inquire::Password::new("Remote Assistance password:")
+            .without_confirmation()
+            .prompt()
+            .context("Remote Assistance password prompt")?,
+    };
+    Ok(
+        ironrdp::client::assistance::RemoteAssistance::from_invitation_file(&document, password)?
+            .with_request_control(request_control),
+    )
 }
 
 /// Print the local USB devices, with the values `--usb` rules match against.
@@ -950,6 +1145,10 @@ fn apply_cli_to_builder(
             _ => UdpVersion::V3,
         });
     }
+    builder = builder
+        .with_clipboard_dvc(args.clipboard_dvc)
+        .with_rdpdr_dvc(args.rdpdr_dvc)
+        .with_rail_dvc(args.rail_dvc);
     if let Some(enabled) = args.egfx {
         builder = builder.with_graphics_pipeline(enabled);
     }
@@ -1033,6 +1232,20 @@ fn apply_cli_to_builder(
     };
     builder = builder.with_webauthn(webauthn);
 
+    if args.drawing_orders {
+        builder = builder.with_drawing_orders(true);
+    }
+
+    if args.twain {
+        builder = builder.with_twain_redirection(Some(TwainRedirectionConfig {
+            scanner: args.twain_scanner,
+        }));
+    }
+
+    if args.easy_print {
+        builder = builder.with_easy_print(true);
+    }
+
     if args.microphone {
         builder = builder.with_audio_capture(true);
     }
@@ -1044,6 +1257,16 @@ fn apply_cli_to_builder(
     }
     if let Some(latency) = args.audio_latency {
         builder = builder.with_audio_latency(Duration::from_millis(latency));
+    }
+
+    #[cfg(feature = "teams")]
+    if !args.teams.is_empty() {
+        // The `teams` feature enables every Teams channel feature of the client through the daemon's.
+        builder = builder.with_teams(ironrdp::client::teams::TeamsConfig {
+            webrtc: args.teams.contains(&TeamsChannel::Webrtc),
+            webview: args.teams.contains(&TeamsChannel::Webview),
+            slimcore: args.teams.contains(&TeamsChannel::Slimcore),
+        });
     }
 
     if !args.cameras.is_empty() || args.camera_raw {

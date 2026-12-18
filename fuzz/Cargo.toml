@@ -16,7 +16,9 @@ debug = 1
 [dependencies]
 ironrdp-fuzzing = { path = "../crates/ironrdp-fuzzing" }
 ironrdp-graphics = { path = "../crates/ironrdp-graphics" }
+ironrdp-pdu = { path = "../crates/ironrdp-pdu" }
 ironrdp-session = { path = "../crates/ironrdp-session" }
+ironrdp-svc = { path = "../crates/ironrdp-svc" }
 ironrdp-web-replay = { path = "../crates/ironrdp-web-replay" }
 libfuzzer-sys = "0.4"
 
@@ -60,6 +62,20 @@ bench = false
 [[bin]]
 name = "cliprdr_channel_processing"
 path = "fuzz_targets/cliprdr_channel_processing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mmr_channel_processing"
+path = "fuzz_targets/mmr_channel_processing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rdpexps_channel_processing"
+path = "fuzz_targets/rdpexps_channel_processing.rs"
 test = false
 doc = false
 bench = false
@@ -109,6 +125,20 @@ bench = false
 [[bin]]
 name = "egfx_avc420_decode"
 path = "fuzz_targets/egfx_avc420_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "egfx_annex_b"
+path = "fuzz_targets/egfx_annex_b.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rdpev_h264"
+path = "fuzz_targets/rdpev_h264.rs"
 test = false
 doc = false
 bench = false
@@ -218,6 +248,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "egfx_progressive_decode"
+path = "fuzz_targets/egfx_progressive_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "egfx_surface_state"
 path = "fuzz_targets/egfx_surface_state.rs"
 test = false
@@ -227,6 +264,97 @@ bench = false
 [[bin]]
 name = "rdpsnd_codec_decode"
 path = "fuzz_targets/rdpsnd_codec_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keyboard_layout_events"
+path = "fuzz_targets/keyboard_layout_events.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nscodec_decode"
+path = "fuzz_targets/nscodec_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "encomsp_decode"
+path = "fuzz_targets/encomsp_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "drawing_orders_decode"
+path = "fuzz_targets/drawing_orders_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "drawing_orders_render"
+path = "fuzz_targets/drawing_orders_render.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "remdesk_decode"
+path = "fuzz_targets/remdesk_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rdpnano_pdu_round_trip"
+path = "fuzz_targets/rdpnano_pdu_round_trip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rdpnano_connection"
+path = "fuzz_targets/rdpnano_connection.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rdpnano_ice_parse"
+path = "fuzz_targets/rdpnano_ice_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "directstream_dsgfx"
+path = "fuzz_targets/directstream_dsgfx.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "directstream_signaling_parse"
+path = "fuzz_targets/directstream_signaling_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "directstream_media"
+path = "fuzz_targets/directstream_media.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "srtp"
+path = "fuzz_targets/srtp.rs"
 test = false
 doc = false
 bench = false

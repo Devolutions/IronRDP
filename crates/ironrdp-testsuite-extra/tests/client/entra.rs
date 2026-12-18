@@ -313,7 +313,10 @@ async fn entra_redirected_connection_rejects_self_signed_target_certificate() {
     let key_der = tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
         tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()),
     );
-    let server_config = tokio_rustls::rustls::ServerConfig::builder()
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+    let server_config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("default protocol versions")
         .with_no_client_auth()
         .with_single_cert(vec![certified.cert.der().clone()], key_der)
         .expect("build TLS server config");

@@ -26,21 +26,20 @@ const SERVER_CHANNEL_SIZE: usize = 2;
 pub struct ChannelName {
     /// INVARIANT: A null-terminated 8-byte array.
     /// INVARIANT: Contains at most seven ANSI characters.
+    /// INVARIANT: Every byte after the first null terminator is null, so that names compare by
+    /// their characters only.
     inner: Cow<'static, [u8; Self::SIZE]>,
 }
 
 #[cfg(feature = "arbitrary")]
 impl<'a> arbitrary::Arbitrary<'a> for ChannelName {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        // Generate up to seven ANSI characters then enforce the null terminator,
-        // preserving both INVARIANTs on the inner array.
+        // Generate up to seven ANSI characters; `new` enforces the INVARIANTs on the inner array.
         let len = u.int_in_range::<usize>(0..=Self::SIZE - 1)?;
         let mut bytes = [0u8; Self::SIZE];
         let payload = u.bytes(len)?;
         bytes[..len].copy_from_slice(payload);
-        Ok(Self {
-            inner: Cow::Owned(bytes),
-        })
+        Ok(Self::new(bytes))
     }
 }
 
@@ -48,8 +47,21 @@ impl ChannelName {
     pub const SIZE: usize = 8;
 
     /// Creates a channel name using the provided array, ensuring the last byte is always the null terminator.
+    ///
+    /// Bytes after the first null terminator are not part of the name and are cleared: msrdc sends
+    /// whatever its buffer held there, such as `rail\0\02\0`.
     pub const fn new(mut value: [u8; Self::SIZE]) -> Self {
         value[Self::SIZE - 1] = 0; // ensure the last byte is always the null terminator
+        let mut terminated = false;
+        let mut i = 0;
+        while i < Self::SIZE {
+            if terminated {
+                value[i] = 0;
+            } else if value[i] == 0 {
+                terminated = true;
+            }
+            i += 1;
+        }
 
         Self {
             inner: Cow::Owned(value),
@@ -57,6 +69,8 @@ impl ChannelName {
     }
 
     /// Converts an UTF-8 string into a channel name by copying up to 7 bytes.
+    ///
+    /// The name ends at the first null character, if `value` has one.
     pub fn from_utf8(value: &str) -> Option<Self> {
         let mut inner = [0; Self::SIZE];
 
@@ -69,18 +83,28 @@ impl ChannelName {
                 c.is_ascii().then(|| *dst = c)
             })?;
 
-        Some(Self {
-            inner: Cow::Owned(inner),
-        })
+        Some(Self::new(inner))
     }
 
     /// Converts a static u8 array into a channel name without copy.
     ///
     /// # Panics
     ///
-    /// Panics if input is not null-terminated.
+    /// Panics if input is not null-terminated, or has a non-null byte after its first null terminator.
     pub const fn from_static(value: &'static [u8; 8]) -> Self {
         assert!(value[Self::SIZE - 1] == 0, "channel name must be null-terminated");
+        let mut terminated = false;
+        let mut i = 0;
+        while i < Self::SIZE {
+            assert!(
+                !terminated || value[i] == 0,
+                "channel name must have only null bytes after its terminator"
+            );
+            if value[i] == 0 {
+                terminated = true;
+            }
+            i += 1;
+        }
 
         Self {
             inner: Cow::Borrowed(value),

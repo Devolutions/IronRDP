@@ -11,7 +11,7 @@ use ironrdp_core::{
     Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size,
     ensure_size, invalid_field_err, unsupported_value_err,
 };
-use ironrdp_pdu::utils::{CharacterSet, encoded_str_len, from_utf16_bytes, write_string_to_cursor};
+use ironrdp_str::unframed::UnframedString;
 
 use super::{Component, PacketId, SharedHeader};
 
@@ -47,11 +47,11 @@ pub struct AddPrinterCacheData {
     /// ASCII port name of at most 8 characters, without NUL padding.
     pub port_dos_name: String,
     /// Ignored on receipt.
-    pub pnp_name: String,
+    pub pnp_name: UnframedString,
     /// Server driver associated with the configuration data.
-    pub driver_name: String,
+    pub driver_name: UnframedString,
     /// Client printer name the configuration belongs to.
-    pub printer_name: String,
+    pub printer_name: UnframedString,
     /// Opaque `CachedPrinterConfigData` blob.
     pub config_data: Vec<u8>,
 }
@@ -60,7 +60,7 @@ pub struct AddPrinterCacheData {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdatePrinterCacheData {
     /// Client printer name the configuration belongs to.
-    pub printer_name: String,
+    pub printer_name: UnframedString,
     /// Opaque `CachedPrinterConfigData` blob.
     pub config_data: Vec<u8>,
 }
@@ -69,16 +69,16 @@ pub struct UpdatePrinterCacheData {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletePrinterCacheData {
     /// Client printer name whose cached configuration must be deleted.
-    pub printer_name: String,
+    pub printer_name: UnframedString,
 }
 
 /// Sent when the user renames a redirected queue on the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenamePrinterCacheData {
     /// Printer name before the rename.
-    pub old_printer_name: String,
+    pub old_printer_name: UnframedString,
     /// Printer name after the rename.
-    pub new_printer_name: String,
+    pub new_printer_name: UnframedString,
 }
 
 impl PrinterCacheData {
@@ -119,9 +119,9 @@ impl PrinterCacheData {
 
                 Ok(Self::Add(AddPrinterCacheData {
                     port_dos_name,
-                    pnp_name: read_unicode(src, pnp_name_len)?,
-                    driver_name: read_unicode(src, driver_name_len)?,
-                    printer_name: read_unicode(src, print_name_len)?,
+                    pnp_name: UnframedString::decode_from_byte_len(src, pnp_name_len)?,
+                    driver_name: UnframedString::decode_from_byte_len(src, driver_name_len)?,
+                    printer_name: UnframedString::decode_from_byte_len(src, print_name_len)?,
                     config_data: read_bytes(src, cached_fields_len)?,
                 }))
             }
@@ -131,7 +131,7 @@ impl PrinterCacheData {
                 let config_data_len = read_length(src, "ConfigDataLen")?;
 
                 Ok(Self::Update(UpdatePrinterCacheData {
-                    printer_name: read_unicode(src, printer_name_len)?,
+                    printer_name: UnframedString::decode_from_byte_len(src, printer_name_len)?,
                     config_data: read_bytes(src, config_data_len)?,
                 }))
             }
@@ -140,7 +140,7 @@ impl PrinterCacheData {
                 let printer_name_len = read_length(src, "PrinterNameLen")?;
 
                 Ok(Self::Delete(DeletePrinterCacheData {
-                    printer_name: read_unicode(src, printer_name_len)?,
+                    printer_name: UnframedString::decode_from_byte_len(src, printer_name_len)?,
                 }))
             }
             RDPDR_RENAME_PRINTER_EVENT => {
@@ -149,8 +149,8 @@ impl PrinterCacheData {
                 let new_printer_name_len = read_length(src, "NewPrinterNameLen")?;
 
                 Ok(Self::Rename(RenamePrinterCacheData {
-                    old_printer_name: read_unicode(src, old_printer_name_len)?,
-                    new_printer_name: read_unicode(src, new_printer_name_len)?,
+                    old_printer_name: UnframedString::decode_from_byte_len(src, old_printer_name_len)?,
+                    new_printer_name: UnframedString::decode_from_byte_len(src, new_printer_name_len)?,
                 }))
             }
             _ => Err(unsupported_value_err!(
@@ -164,7 +164,7 @@ impl PrinterCacheData {
     /// Returns the client printer name the message refers to.
     ///
     /// A rename refers to the name before the rename.
-    pub fn printer_name(&self) -> &str {
+    pub fn printer_name(&self) -> &UnframedString {
         match self {
             Self::Add(pdu) => &pdu.printer_name,
             Self::Update(pdu) => &pdu.printer_name,
@@ -209,7 +209,7 @@ impl Encode for PrinterCacheData {
                 write_length(dst, "DriverNameLen", unicode_len(&pdu.driver_name))?;
                 write_length(dst, "PrintNameLen", unicode_len(&pdu.printer_name))?;
                 write_length(dst, "CachedFieldsLen", pdu.config_data.len())?;
-                if !pdu.pnp_name.is_empty() {
+                if pdu.pnp_name.wire_size() != 0 {
                     write_unicode(dst, &pdu.pnp_name)?;
                 }
                 write_unicode(dst, &pdu.driver_name)?;
@@ -344,27 +344,13 @@ fn read_bytes(src: &mut ReadCursor<'_>, length: usize) -> DecodeResult<Vec<u8>> 
     Ok(src.read_slice(length).to_vec())
 }
 
-fn read_unicode(src: &mut ReadCursor<'_>, length: usize) -> DecodeResult<String> {
-    ensure_size!(ctx: PrinterCacheData::NAME, in: src, size: length);
-    if !length.is_multiple_of(2) {
-        return Err(invalid_field_err!(
-            "PrinterName",
-            "Unicode string length must be a multiple of two",
-            in: src
-        ));
-    }
-    Ok(from_utf16_bytes(src.read_slice(length))
-        .trim_end_matches('\0')
-        .to_owned())
-}
-
-fn unicode_len(value: &str) -> usize {
-    encoded_str_len(value, CharacterSet::Unicode, true)
+fn unicode_len(value: &UnframedString) -> usize {
+    value.wire_size() + 2 /* null terminator */
 }
 
 /// Length of a string that is omitted entirely when empty, like `PnPName` (MS-RDPEPC 2.2.2.1).
-fn optional_unicode_len(value: &str) -> usize {
-    if value.is_empty() { 0 } else { unicode_len(value) }
+fn optional_unicode_len(value: &UnframedString) -> usize {
+    if value.wire_size() == 0 { 0 } else { unicode_len(value) }
 }
 
 fn write_length(dst: &mut WriteCursor<'_>, field: &'static str, length: usize) -> EncodeResult<()> {
@@ -372,6 +358,8 @@ fn write_length(dst: &mut WriteCursor<'_>, field: &'static str, length: usize) -
     Ok(())
 }
 
-fn write_unicode(dst: &mut WriteCursor<'_>, value: &str) -> EncodeResult<()> {
-    write_string_to_cursor(dst, value, CharacterSet::Unicode, true)
+fn write_unicode(dst: &mut WriteCursor<'_>, value: &UnframedString) -> EncodeResult<()> {
+    value.encode_into(dst)?;
+    dst.write_u16(0);
+    Ok(())
 }

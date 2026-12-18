@@ -141,6 +141,19 @@ fn owned_windows_skip_the_taskbar() {
     assert!(model.skips_taskbar());
 }
 
+// oracle: WSLg's Weston names the desktop (0xFFFFFFFF) as the owner of windows without one, which
+// keep their taskbar buttons in Microsoft's client
+#[test]
+fn windows_owned_by_the_desktop_keep_their_taskbar_button() {
+    let model = model_with(WindowState {
+        owner_window_id: Some(0xFFFF_FFFF),
+        ..WindowState::default()
+    });
+
+    assert!(!model.skips_taskbar());
+    assert_eq!(model.owner_window_id, None);
+}
+
 // oracle: spec MS-RDPERP §2.2.1.3.1.2.1 (TaskbarButton 0x01 removes the window's taskbar tab, which
 // the viewer approximates by keeping the window off the taskbar)
 #[test]
@@ -258,8 +271,145 @@ fn crop_larger_than_the_frame_on_both_axes_surrounds_it_with_black() {
     );
 }
 
+/// The pixel the server draws at `(x, y)` on its screen, whose (0, 0) is the primary monitor's top-left corner.
+fn desktop_pixel(x: i32, y: i32) -> u32 {
+    let coordinate = |value: i32| u32::try_from(value + 1000).unwrap();
+    (coordinate(x) << 16) | coordinate(y)
+}
+
+/// The session image of a `width` by `height` desktop whose top-left corner is `origin` on the server's screen.
+fn session_image(origin: (i32, i32), (width, height): (u16, u16)) -> Vec<u32> {
+    (0..i32::from(height))
+        .flat_map(|y| (0..i32::from(width)).map(move |x| desktop_pixel(origin.0 + x, origin.1 + y)))
+        .collect()
+}
+
+fn window_at(x: i32, y: i32, width: u32, height: u32) -> RailWindowModel {
+    model_with(WindowState {
+        window_offset: Some(WindowPoint { x, y }),
+        window_size: Some(WindowSize { width, height }),
+        ..WindowState::default()
+    })
+}
+
+/// The pixels a window shows from the session image, as the viewer paints a window without graphics pipeline content.
+fn shown_pixels(model: &RailWindowModel, origin: (i32, i32), image: &[u32], image_size: (u16, u16)) -> Vec<u32> {
+    model.session_pixels(origin, image, image_size, (model.width, model.height))
+}
+
+// oracle: spec MS-RDPERP §2.2.1.3.1.2.1 (WindowOffset is from the primary monitor's top-left corner) and
+// MS-RDPBCGR §2.2.1.3.6.1 (a monitor left of or above the primary has negative coordinates), §2.2.8.1.1.3.1.1.3
+// (pointer coordinates are from the top-left corner of the server's desktop)
+#[test]
+fn windows_show_and_take_clicks_at_their_place_with_a_monitor_left_of_and_above_the_primary() {
+    // A 4x3 monitor at (-4, -3) and the 4x3 primary at (0, 0): an 8x6 desktop starting at (-4, -3).
+    let origin = (-4, -3);
+    let image = session_image(origin, (8, 6));
+    // A 3x2 window straddling both monitors.
+    let model = window_at(-2, -1, 3, 2);
+
+    assert_eq!(model.session_position(origin), (2, 2));
+    assert_eq!(
+        shown_pixels(&model, origin, &image, (8, 6)),
+        [
+            desktop_pixel(-2, -1),
+            desktop_pixel(-1, -1),
+            desktop_pixel(0, -1),
+            desktop_pixel(-2, 0),
+            desktop_pixel(-1, 0),
+            desktop_pixel(0, 0),
+        ]
+    );
+    // A click on the window's middle pixel lands on the session pixel the window shows there.
+    let click = window_point_to_desktop(model.session_position(origin), 1.5, 1.2).unwrap();
+    assert_eq!(click, MousePosition { x: 3, y: 3 });
+    assert_eq!(
+        image[usize::from(click.y) * 8 + usize::from(click.x)],
+        desktop_pixel(-1, 0)
+    );
+}
+
+// oracle: spec MS-RDPERP §2.2.1.3.1.2.1 and MS-RDPBCGR §2.2.1.3.6.1 (with no monitor left of or above the primary,
+// the desktop starts at the primary monitor's top-left corner, so window positions are session positions)
+#[test]
+fn windows_show_and_take_clicks_at_their_place_with_the_primary_monitor_top_left() {
+    let origin = (0, 0);
+    let image = session_image(origin, (4, 3));
+    // A 3x2 window reaching one pixel past the desktop's right edge.
+    let model = window_at(2, 1, 3, 2);
+    let shown = shown_pixels(&model, origin, &image, (4, 3));
+
+    assert_eq!(model.session_position(origin), (2, 1));
+    assert_eq!(
+        [shown[0], shown[1], shown[3], shown[4]],
+        [
+            desktop_pixel(2, 1),
+            desktop_pixel(3, 1),
+            desktop_pixel(2, 2),
+            desktop_pixel(3, 2),
+        ]
+    );
+    // oracle: mutant a crop that wraps to the next row or reads past the session image instead of painting black
+    assert_eq!([shown[2], shown[5]], [0, 0]);
+    assert_eq!(
+        window_point_to_desktop(model.session_position(origin), 1.0, 0.0),
+        Some(MousePosition { x: 3, y: 1 })
+    );
+}
+
+// oracle: mutant a window order position overflowing when the desktop origin is taken off it
+#[test]
+fn session_positions_saturate_at_the_coordinate_range() {
+    assert_eq!(
+        window_at(i32::MAX, i32::MIN, 1, 1).session_position((-10, 10)),
+        (i32::MAX, i32::MIN)
+    );
+}
+
+// oracle: spec MS-RDPERP §2.2.1.3.1.2.1 and MS-RDPBCGR §2.2.1.3.6.1, §2.2.8.1.1.3.1.1.3: every pixel a window shows
+// is the one the server drew at that place on its screen, and a click on it lands on that session pixel (the marker
+// sits outside `proptest!`, whose tokens `clippy::non_ascii_literal` checks)
+proptest! {
+    #[test]
+    fn windows_show_their_screen_pixels_and_take_clicks_on_them(
+        origin_x in -8i32..=0,
+        origin_y in -8i32..=0,
+        // The point of the server's screen under test, as a distance from the desktop's top-left corner.
+        screen_dx in 0i32..16,
+        screen_dy in 0i32..16,
+        local_x in 0u32..6,
+        local_y in 0u32..6,
+        // How far the window reaches right of and below the point.
+        extra_width in 1u32..4,
+        extra_height in 1u32..4,
+    ) {
+        let origin = (origin_x, origin_y);
+        // The desktop reaches 8 pixels right of and below the primary monitor's top-left corner.
+        let image_size = (u16::try_from(8 - origin_x).unwrap(), u16::try_from(8 - origin_y).unwrap());
+        let image = session_image(origin, image_size);
+        let (screen_x, screen_y) = (origin_x + screen_dx % (8 - origin_x), origin_y + screen_dy % (8 - origin_y));
+        // A window holding the point at (local_x, local_y).
+        let model = window_at(
+            screen_x - i32::try_from(local_x).unwrap(),
+            screen_y - i32::try_from(local_y).unwrap(),
+            local_x + extra_width,
+            local_y + extra_height,
+        );
+        let width = model.width;
+
+        let shown = shown_pixels(&model, origin, &image, image_size);
+        prop_assert_eq!(shown[usize::try_from(local_y * width + local_x).unwrap()], desktop_pixel(screen_x, screen_y));
+
+        let click = window_point_to_desktop(model.session_position(origin), f64::from(local_x), f64::from(local_y)).unwrap();
+        prop_assert_eq!(
+            image[usize::from(click.y) * usize::from(image_size.0) + usize::from(click.x)],
+            desktop_pixel(screen_x, screen_y)
+        );
+    }
+}
+
 // oracle: reference crates/ironrdp-egfx/src/compositor.rs WindowUpdate (tightly-packed RGBA8888) and
-// softbuffer's 0x00RRGGBB pixel format
+// WindowPixels' 0xAARRGGBB pixel format
 #[test]
 fn surface_updates_paint_their_region() {
     let mut pixels = WindowPixels::default();
@@ -272,7 +422,24 @@ fn surface_updates_paint_their_region() {
 
     pixels.apply((2, 2), &region, &[0x11, 0x22, 0x33, 0xFF, 0x44, 0x55, 0x66, 0xFF]);
 
-    assert_eq!(pixels.pixels, [0, 0x0011_2233, 0, 0x0044_5566]);
+    assert_eq!(pixels.pixels, [0, 0xFF11_2233, 0, 0xFF44_5566]);
+}
+
+// oracle: spec MS-RDPEGFX §3.3.5.1 (a window surface's alpha comes from the Alpha codec, which
+// crates/ironrdp-egfx/src/compositor.rs passes on in WindowUpdate)
+#[test]
+fn surface_updates_keep_their_alpha() {
+    let mut pixels = WindowPixels::default();
+    let region = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 2,
+        bottom: 1,
+    };
+
+    pixels.apply((2, 1), &region, &[0x11, 0x22, 0x33, 0x00, 0x44, 0x55, 0x66, 0x80]);
+
+    assert_eq!(pixels.pixels, [0x0011_2233, 0x8044_5566]);
 }
 
 // oracle: reference crates/ironrdp-egfx/src/compositor.rs WindowUpdate (an empty region carries no pixels)

@@ -1,8 +1,9 @@
 use ironrdp_async::{Framed, FramedRead, FramedWrite};
 use ironrdp_connector::sspi::credssp::{NStatusCode, TsRequest, read_ts_credentials};
-use ironrdp_connector::sspi::{AuthIdentity, CredentialsBuffers, Secret};
+use ironrdp_connector::sspi::{AuthIdentity, CredentialsBuffers};
 use ironrdp_connector::{ConnectorErrorExt as _, ConnectorResult, custom_err, general_err};
 use ironrdp_pdu::PduHint;
+use secrecy::{ExposeSecret as _, ExposeSecretMut as _, SecretSlice};
 use sha2::{Digest as _, Sha256};
 use windows::Win32::Foundation::{SEC_E_OK, SEC_I_COMPLETE_AND_CONTINUE, SEC_I_COMPLETE_NEEDED, SEC_I_CONTINUE_NEEDED};
 use windows::Win32::Security::Authentication::Identity::{
@@ -106,7 +107,7 @@ where
                 .ok_or_else(|| general_err!("native CredSSP TLS binding omitted the client nonce"))?;
             let plaintext = security.decrypt(binding, 0)?;
             let expected = binding_hash(CLIENT_BINDING_MAGIC, &nonce, public_key);
-            if plaintext.as_ref().as_slice() != expected {
+            if plaintext.expose_secret() != expected {
                 return Err(general_err!("native CredSSP client TLS binding mismatch"));
             }
             // MS-CSSP 3.1.5 omits negoTokens from the server's TLS-binding response.
@@ -129,9 +130,9 @@ where
                 .ok_or_else(|| general_err!("native CredSSP client omitted delegated password credentials"))?;
             // Each direction has its own sequence: client binding 0, credentials 1, server binding 0.
             let plaintext = security.decrypt(encrypted, 1)?;
-            validate_password_credentials(plaintext.as_ref())
+            validate_password_credentials(plaintext.expose_secret())
                 .map_err(|error| custom_err!("validate native CredSSP password credentials", error))?;
-            let credentials = read_ts_credentials(plaintext.as_ref().as_slice())
+            let credentials = read_ts_credentials(plaintext.expose_secret())
                 .map_err(|_| general_err!("invalid or unsupported native CredSSP password credentials"))?;
             let CredentialsBuffers::AuthIdentity(credentials) = credentials else {
                 return Err(general_err!("native CredSSP requires delegated password credentials"));
@@ -139,7 +140,7 @@ where
             if credentials.user.is_empty()
                 || credentials.user.as_slice().contains(&0u16)
                 || credentials.domain.as_slice().contains(&0u16)
-                || credentials.password.as_ref().as_ref().as_slice().contains(&0u16)
+                || credentials.password.expose_secret().as_ref().as_slice().contains(&0u16)
             {
                 return Err(general_err!(
                     "native CredSSP credentials contain an empty user or embedded NUL"
@@ -418,17 +419,17 @@ impl NativeSecurityContext {
         Ok(result)
     }
 
-    fn decrypt(&self, ciphertext: Vec<u8>, sequence: u32) -> ConnectorResult<Secret<Vec<u8>>> {
+    fn decrypt(&self, ciphertext: Vec<u8>, sequence: u32) -> ConnectorResult<SecretSlice<u8>> {
         if self.sizes.is_none() || ciphertext.is_empty() || MAX_SEALED_SIZE < ciphertext.len() {
             return Err(general_err!(
                 "native CredSSP requires a complete context and bounded ciphertext"
             ));
         }
-        let mut ciphertext = Secret::new(ciphertext);
+        let mut ciphertext = SecretSlice::from(ciphertext);
         // STREAM lets NTLM/Kerberos locate their own variable-length trailer without guessing a split.
         // UNTESTED: Kerberos wrapping must interoperate with a domain client; verify it when changing these buffers.
         let mut buffers = [
-            buffer(SECBUFFER_STREAM, ciphertext.as_mut())?,
+            buffer(SECBUFFER_STREAM, ciphertext.expose_secret_mut())?,
             SecBuffer {
                 BufferType: SECBUFFER_DATA,
                 ..SecBuffer::default()
@@ -451,8 +452,8 @@ impl NativeSecurityContext {
                 format!("SSPI reported quality of protection {quality:#010x}"),
             ));
         }
-        let plaintext = buffer_contents(ciphertext.as_ref(), &buffers[1], SECBUFFER_DATA)?;
-        Ok(Secret::new(plaintext.to_vec()))
+        let plaintext = buffer_contents(ciphertext.expose_secret(), &buffers[1], SECBUFFER_DATA)?;
+        Ok(SecretSlice::from(plaintext.to_vec()))
     }
 }
 

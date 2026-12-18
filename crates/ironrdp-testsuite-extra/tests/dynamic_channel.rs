@@ -16,10 +16,13 @@ use ironrdp_pdu::x224::X224;
 use ironrdp_server::{
     OutboundQueue, QueuedWriter, RdpServer, ServerEvent, ServerResult, dispatch_static_channel_events,
 };
+use ironrdp_server_session::ServerActiveStage;
 use ironrdp_svc::{StaticChannelSet, SvcProcessor as _};
 use ironrdp_tokio::TokioFramed;
 use rstest::rstest;
 use tokio::io::AsyncReadExt as _;
+
+use crate::static_channel::stage;
 
 const CHANNEL_ID: u16 = 1005;
 
@@ -109,11 +112,9 @@ fn close(channel_id: u32) -> ServerEvent {
     }
 }
 
-fn peer(channels: &mut StaticChannelSet, pdu: DrdynvcClientPdu) {
+fn peer(channels: &mut ServerActiveStage, pdu: DrdynvcClientPdu) {
     channels
-        .get_by_type_mut::<DrdynvcServer>()
-        .unwrap()
-        .channel_processor_downcast_mut::<DrdynvcServer>()
+        .get_svc_processor_mut::<DrdynvcServer>()
         .unwrap()
         .process(&encode_vec(&pdu).unwrap())
         .unwrap();
@@ -122,10 +123,10 @@ fn peer(channels: &mut StaticChannelSet, pdu: DrdynvcClientPdu) {
 /// Queues `events` as the client loop does, then writes the queue to `transport`.
 async fn dispatch_and_write(
     server: &mut RdpServer,
-    channels: StaticChannelSet,
+    channels: ServerActiveStage,
     mut events: Vec<ServerEvent>,
     transport: &mut TokioFramed<tokio::io::DuplexStream>,
-) -> ServerResult<StaticChannelSet> {
+) -> ServerResult<ServerActiveStage> {
     let queue = OutboundQueue::default();
     let channels =
         dispatch_static_channel_events(server, channels, &mut events, &mut QueuedWriter::new(&queue)).await?;
@@ -136,9 +137,9 @@ async fn dispatch_and_write(
 
 async fn dispatch(
     server: &mut RdpServer,
-    channels: StaticChannelSet,
+    channels: ServerActiveStage,
     events: Vec<ServerEvent>,
-) -> (StaticChannelSet, Vec<DrdynvcServerPdu>) {
+) -> (ServerActiveStage, Vec<DrdynvcServerPdu>) {
     let (stream, mut peer) = tokio::io::duplex(8192);
     let mut transport = TokioFramed::new(stream);
     let channels = dispatch_and_write(server, channels, events, &mut transport)
@@ -160,12 +161,10 @@ async fn dispatch(
     (channels, pdus)
 }
 
-async fn requested(server: &mut RdpServer, calls: &Calls) -> (StaticChannelSet, u32) {
-    let registered = channels(true, true);
+async fn requested(server: &mut RdpServer, calls: &Calls) -> (ServerActiveStage, u32) {
+    let registered = stage(channels(true, true));
     let existing_id = registered
-        .get_by_type::<DrdynvcServer>()
-        .unwrap()
-        .channel_processor_downcast_ref::<DrdynvcServer>()
+        .get_svc_processor::<DrdynvcServer>()
         .unwrap()
         .get_channel_id_by_type::<Processor>()
         .unwrap();
@@ -192,7 +191,7 @@ async fn requested(server: &mut RdpServer, calls: &Calls) -> (StaticChannelSet, 
 #[tokio::test]
 async fn creation_requires_joined_and_ready_drdynvc(#[case] joined: bool, #[case] ready: bool) {
     let calls = Calls::default();
-    let (_, pdus) = dispatch(&mut server(), channels(joined, ready), vec![create(&calls)]).await;
+    let (_, pdus) = dispatch(&mut server(), stage(channels(joined, ready)), vec![create(&calls)]).await;
     assert!(pdus.is_empty());
     assert_eq!(*calls.lock().unwrap(), [Call::Dropped]);
 }
@@ -201,7 +200,7 @@ async fn creation_requires_joined_and_ready_drdynvc(#[case] joined: bool, #[case
 #[tokio::test]
 async fn missing_drdynvc_discards_creation() {
     let calls = Calls::default();
-    let (_, pdus) = dispatch(&mut server(), StaticChannelSet::new(), vec![create(&calls)]).await;
+    let (_, pdus) = dispatch(&mut server(), stage(StaticChannelSet::new()), vec![create(&calls)]).await;
     assert!(pdus.is_empty());
     assert_eq!(*calls.lock().unwrap(), [Call::Dropped]);
 }
@@ -213,7 +212,7 @@ async fn missing_drdynvc_discards_creation() {
 #[case::unknown(channels(true, true))]
 #[tokio::test]
 async fn unavailable_channel_close_is_a_no_op(#[case] channels: StaticChannelSet) {
-    let (_, pdus) = dispatch(&mut server(), channels, vec![close(u32::MAX)]).await;
+    let (_, pdus) = dispatch(&mut server(), stage(channels), vec![close(u32::MAX)]).await;
     assert!(pdus.is_empty());
 }
 
@@ -348,9 +347,7 @@ async fn old_connection_close_submitted_after_queue_draining_cannot_close_the_re
     assert_eq!(*calls.lock().unwrap(), [Call::Built(id), Call::Started(id)]);
     assert!(
         channels
-            .get_by_type::<DrdynvcServer>()
-            .unwrap()
-            .channel_processor_downcast_ref::<DrdynvcServer>()
+            .get_svc_processor::<DrdynvcServer>()
             .unwrap()
             .is_channel_opened(id)
     );
@@ -413,6 +410,7 @@ mod completion {
     use ironrdp_rdpeai::server::{RdpeaiServer, RdpeaiServerBackend, RdpeaiServerMessage};
     use ironrdp_rdpsnd::pdu::AudioFormat;
     use ironrdp_server::{EchoDvcBridge, RdpServer, ServerEvent, drive_static_channel_events};
+    use ironrdp_server_session::ServerActiveStage;
     use ironrdp_svc::{StaticChannelSet, SvcMessage, SvcProcessor as _};
     use ironrdp_tokio::TokioFramed;
     use rstest::rstest;
@@ -420,6 +418,7 @@ mod completion {
     use tokio::sync::{Semaphore, oneshot};
 
     use super::dispatch_and_write;
+    use crate::static_channel::stage;
 
     const SVC_ID: u16 = 1004;
     const PAYLOAD: &[u8] = b"native channel data";
@@ -516,7 +515,7 @@ mod completion {
         let (event, processed) = write(channel_id);
         let (stream, mut peer) = tokio::io::duplex(128);
         let mut transport = TokioFramed::new(stream);
-        dispatch_and_write(&mut server, channels(drdynvc), vec![event], &mut transport)
+        dispatch_and_write(&mut server, stage(channels(drdynvc)), vec![event], &mut transport)
             .await
             .unwrap();
         processed.await.unwrap();
@@ -592,7 +591,7 @@ mod completion {
         let (event, processed) = write(channel_id);
         let (stream, mut peer) = tokio::io::duplex(128);
         let mut transport = TokioFramed::new(stream);
-        dispatch_and_write(&mut server, channels, vec![event], &mut transport)
+        dispatch_and_write(&mut server, stage(channels), vec![event], &mut transport)
             .await
             .unwrap();
         assert!(processed.await.is_err(), "an unsent batch was acknowledged");
@@ -614,7 +613,7 @@ mod completion {
         let mut transport = TokioFramed::new(stream);
         let mut bytes = Vec::new();
         {
-            let dispatch = dispatch_and_write(&mut server, channels(drdynvc), vec![event], &mut transport);
+            let dispatch = dispatch_and_write(&mut server, stage(channels(drdynvc)), vec![event], &mut transport);
             tokio::pin!(dispatch);
             assert_pending(dispatch.as_mut()).await;
             assert_eq!(processed.try_recv(), Err(oneshot::error::TryRecvError::Empty));
@@ -646,7 +645,7 @@ mod completion {
         let mut transport = TokioFramed::new(stream);
         let mut bytes = Vec::new();
         {
-            let dispatch = dispatch_and_write(&mut server, channels(drdynvc), vec![event], &mut transport);
+            let dispatch = dispatch_and_write(&mut server, stage(channels(drdynvc)), vec![event], &mut transport);
             tokio::pin!(dispatch);
             assert_pending(dispatch.as_mut()).await;
             let mut first_byte = [0];
@@ -690,7 +689,7 @@ mod completion {
     async fn behind_event(
         permits: &Semaphore,
         event: ServerEvent,
-        channels: StaticChannelSet,
+        channels: ServerActiveStage,
         channel_id: u32,
         after_wait: impl FnOnce(),
     ) -> Vec<u8> {
@@ -705,10 +704,10 @@ mod completion {
 
     async fn behind_stalled_event(
         event: ServerEvent,
-        channels: StaticChannelSet,
+        channels: ServerActiveStage,
         channel_id: u32,
         after_wait: impl FnOnce(),
-    ) -> (StaticChannelSet, Vec<u8>) {
+    ) -> (ServerActiveStage, Vec<u8>) {
         let (stream, mut peer) = tokio::io::duplex(1);
         let mut transport = TokioFramed::new(stream);
         let (blocker, mut blocker_done) = write(channel_id);
@@ -749,9 +748,14 @@ mod completion {
 
         let (stream, mut peer) = tokio::io::duplex(128);
         let mut transport = TokioFramed::new(stream);
-        dispatch_and_write(&mut server, channels(current_drdynvc), vec![event], &mut transport)
-            .await
-            .unwrap();
+        dispatch_and_write(
+            &mut server,
+            stage(channels(current_drdynvc)),
+            vec![event],
+            &mut transport,
+        )
+        .await
+        .unwrap();
         assert!(processed.await.is_err(), "a stale producer was acknowledged");
         // oracle: mutant retaining a discarded stale event's permit.
         assert_eq!(permits.available_permits(), 1);
@@ -769,7 +773,7 @@ mod completion {
         let permits = Arc::new(Semaphore::new(1));
         let (current, is_current) = current_producer();
         let (event, processed) = write_if_current(channel_id, &permits, is_current);
-        let bytes = behind_event(&permits, event, channels(drdynvc), channel_id, || {
+        let bytes = behind_event(&permits, event, stage(channels(drdynvc)), channel_id, || {
             current.store(false, Ordering::SeqCst)
         })
         .await;
@@ -786,7 +790,10 @@ mod completion {
         let (drdynvc, channel_id) = opened(&server);
         let permits = Arc::new(Semaphore::new(1));
         let (event, processed) = write_if_current(channel_id, &permits, Box::new(|| true));
-        let bytes = behind_event(&permits, event, channels(drdynvc), channel_id, || drop(processed)).await;
+        let bytes = behind_event(&permits, event, stage(channels(drdynvc)), channel_id, || {
+            drop(processed)
+        })
+        .await;
         assert!(bytes.is_empty(), "canceled data escaped after the preceding event");
         // oracle: mutant retaining a canceled event's permit.
         assert_eq!(permits.available_permits(), 1);
@@ -803,7 +810,7 @@ mod completion {
         drop(peer);
         let mut transport = TokioFramed::new(stream);
         assert!(
-            dispatch_and_write(&mut server, channels(drdynvc), vec![event], &mut transport)
+            dispatch_and_write(&mut server, stage(channels(drdynvc)), vec![event], &mut transport)
                 .await
                 .is_err()
         );
@@ -914,7 +921,7 @@ mod completion {
         let mut transport = TokioFramed::new(stream);
         dispatch_and_write(
             server,
-            channels(drdynvc),
+            stage(channels(drdynvc)),
             vec![ServerEvent::DynamicChannelWithCompletion {
                 batch,
                 completion,
@@ -1030,7 +1037,7 @@ mod completion {
             is_current,
         };
 
-        let (channels, bytes) = behind_stalled_event(event, channels(drdynvc), blocker_channel_id, || {
+        let (channels, bytes) = behind_stalled_event(event, stage(channels(drdynvc)), blocker_channel_id, || {
             current.store(false, Ordering::SeqCst);
         })
         .await;
@@ -1078,7 +1085,8 @@ mod completion {
             },
             is_current,
         };
-        let (mut channels, _) = behind_stalled_event(open_event, channels(drdynvc), blocker_channel_id, || {}).await;
+        let (mut channels, _) =
+            behind_stalled_event(open_event, stage(channels(drdynvc)), blocker_channel_id, || {}).await;
 
         for pdu in [
             RdpeaiPdu::FormatChange(FormatChangePdu::new(0)),
@@ -1087,9 +1095,7 @@ mod completion {
             }),
         ] {
             channels
-                .get_by_type_mut::<DrdynvcServer>()
-                .unwrap()
-                .channel_processor_downcast_mut::<DrdynvcServer>()
+                .get_svc_processor_mut::<DrdynvcServer>()
                 .unwrap()
                 .process(
                     &encode_vec(&DrdynvcClientPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(

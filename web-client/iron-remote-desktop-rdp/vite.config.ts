@@ -24,6 +24,7 @@ export default defineConfig({
         topLevelAwait(),
         dtsPlugin({
             rollupTypes: true,
+            bundledPackages: ['@devolutions/iron-remote-desktop'],
         }),
     ],
 });

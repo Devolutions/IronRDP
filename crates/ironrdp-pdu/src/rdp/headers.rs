@@ -316,6 +316,13 @@ impl Encode for ShareControlHeader {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(in: dst, size: self.size());
 
+        if self.pdu_source != 0 && self.share_control_pdu.requires_zero_pdu_source() {
+            return Err(invalid_field_err!(
+                "pduSource",
+                "must be zero for Auto-Reconnect Status and Status Info PDUs"
+            ));
+        }
+
         let pdu_version = if self.has_share_id() { PROTOCOL_VERSION } else { 0 };
         let pdu_type_with_version = pdu_version | self.share_control_pdu.share_header_type().as_u16();
 
@@ -461,6 +468,17 @@ pub enum ShareControlPdu {
 
 impl ShareControlPdu {
     const NAME: &'static str = "ShareControlPdu";
+
+    /// Whether the Share Control Header carrying this PDU MUST have a zero `pduSource`.
+    fn requires_zero_pdu_source(&self) -> bool {
+        matches!(
+            self,
+            ShareControlPdu::Data(ShareDataHeader {
+                share_data_pdu: ShareDataPdu::ArcStatusPdu(_) | ShareDataPdu::StatusInfoPdu(_),
+                ..
+            })
+        )
+    }
 
     pub fn as_short_name(&self) -> &str {
         match self {
@@ -641,7 +659,19 @@ pub enum ShareDataPdu {
     OffscreenCacheErrorPdu(Vec<u8>),
     DrawNineGridErrorPdu(Vec<u8>),
     DrawGdiPusErrorPdu(Vec<u8>),
+    /// [2.2.4.1.1] Auto-Reconnect Status PDU Data (TS_AUTORECONNECT_STATUS_PDU)
+    ///
+    /// The Share Control Header carrying it MUST have a zero `pduSource`, so `ShareControlHeader`
+    /// refuses to encode it with any other.
+    ///
+    /// [2.2.4.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/f96bf29c-bdcc-4ff1-9a37-b1d225a32c7a
     ArcStatusPdu(Vec<u8>),
+    /// [2.2.5.2] Server Status Info PDU
+    ///
+    /// The Share Control Header carrying it MUST have a zero `pduSource`, so `ShareControlHeader`
+    /// refuses to encode it with any other.
+    ///
+    /// [2.2.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/21cda270-0923-4302-898a-1b89f4c4904d
     StatusInfoPdu(Vec<u8>),
     /// A compressed Share Data PDU body that must be decompressed before decoding.
     Compressed {
@@ -784,8 +814,23 @@ impl Encode for ShareDataPdu {
             ShareDataPdu::ShutdownRequest | ShareDataPdu::ShutdownDenied => Ok(()),
             ShareDataPdu::SuppressOutput(pdu) => pdu.encode(dst),
             ShareDataPdu::RefreshRectangle(pdu) => pdu.encode(dst),
+            ShareDataPdu::Update(buffer)
+            | ShareDataPdu::Pointer(buffer)
+            | ShareDataPdu::PlaySound(buffer)
+            | ShareDataPdu::SetKeyboardIndicators(buffer)
+            | ShareDataPdu::BitmapCachePersistentList(buffer)
+            | ShareDataPdu::BitmapCacheErrorPdu(buffer)
+            | ShareDataPdu::SetKeyboardImeStatus(buffer)
+            | ShareDataPdu::OffscreenCacheErrorPdu(buffer)
+            | ShareDataPdu::DrawNineGridErrorPdu(buffer)
+            | ShareDataPdu::DrawGdiPusErrorPdu(buffer)
+            | ShareDataPdu::ArcStatusPdu(buffer)
+            | ShareDataPdu::StatusInfoPdu(buffer) => {
+                ensure_size!(in: dst, size: buffer.len());
+                dst.write_slice(buffer);
+                Ok(())
+            }
             ShareDataPdu::Compressed { .. } => Err(other_err!("Encoding compressed Share Data PDU is not implemented")),
-            _ => Err(other_err!("Encoding not implemented")),
         }
     }
 

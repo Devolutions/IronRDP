@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use tokio_rustls::rustls;
 use tokio_rustls::rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use tokio_rustls::rustls::crypto::CryptoProvider;
 use tokio_rustls::rustls::pki_types::ServerName;
 
 use crate::{CertificateValidation, CertificateValidationCallback};
@@ -12,16 +13,26 @@ use crate::{CertificateValidation, CertificateValidationCallback};
 /// A callback augments strict platform-root and server-name validation.
 /// Combining a callback with the dangerous policy is rejected because the callback would never observe a validation failure.
 ///
+/// The crypto provider is the process-level default if one is installed, otherwise the one this crate's features name:
+/// aws-lc-rs with `rustls-aws-lc-rs` (including when both provider features are on), ring with `rustls-ring` alone.
+/// That provider is passed to rustls explicitly and is not installed as the process-level default.
+/// Without either feature, rustls selects the provider from its own enabled provider features
+/// and installs it as the process-level default.
+///
 /// # Panics
 ///
-/// Panics if no process-level crypto provider is installed and rustls cannot unambiguously select one from the enabled provider features.
+/// Panics if no process-level crypto provider is installed, neither the `rustls-aws-lc-rs` nor the `rustls-ring`
+/// feature of this crate is enabled, and rustls cannot unambiguously select a provider from its enabled features.
 pub fn rustls_client_config(
     certificate_validation: CertificateValidation,
     endpoint: &str,
     callback: Option<CertificateValidationCallback>,
 ) -> io::Result<rustls::ClientConfig> {
-    let verifier = server_cert_verifier(certificate_validation, endpoint, callback)?;
-    let mut config = rustls::ClientConfig::builder()
+    let provider = crypto_provider();
+    let verifier = server_cert_verifier(&provider, certificate_validation, endpoint, callback)?;
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
@@ -30,7 +41,51 @@ pub fn rustls_client_config(
     Ok(config)
 }
 
+/// Returns the process-level default provider if one is installed,
+/// otherwise the provider named by this crate's features.
+fn crypto_provider() -> Arc<CryptoProvider> {
+    if let Some(provider) = CryptoProvider::get_default() {
+        return Arc::clone(provider);
+    }
+
+    feature_crypto_provider()
+}
+
+/// Passed to rustls explicitly, so providers compiled in by other dependencies do not affect it.
+#[cfg(feature = "rustls-aws-lc-rs")]
+fn feature_crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// Passed to rustls explicitly, so providers compiled in by other dependencies do not affect it.
+#[cfg(all(feature = "rustls-ring", not(feature = "rustls-aws-lc-rs")))]
+#[expect(
+    deprecated,
+    reason = "rustls deprecates its ring provider, which `rustls-ring` selects on purpose"
+)]
+fn feature_crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// Without a provider feature (`rustls-no-provider`, or `rustls-verifier` alone),
+/// rustls picks the provider from its own crate features and installs it as the process default,
+/// as `ClientConfig::builder()` always did for this crate.
+/// rustls offers no other public API for that choice:
+/// `CryptoProvider::get_default_or_install_from_crate_features` is crate-private.
+/// If a rustls release removes `ClientConfig::builder` without a public replacement,
+/// this branch must instead fail with an error asking for a provider feature or a process-level default,
+/// and `ironrdp-rdpeudp-tokio` must forward its provider features to this crate.
+#[cfg(not(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring")))]
+#[expect(
+    deprecated,
+    reason = "`ClientConfig::builder` is the only public API that selects a provider from rustls' crate features"
+)]
+fn feature_crypto_provider() -> Arc<CryptoProvider> {
+    Arc::clone(rustls::ClientConfig::builder().crypto_provider())
+}
+
 fn server_cert_verifier(
+    provider: &Arc<CryptoProvider>,
     certificate_validation: CertificateValidation,
     endpoint: &str,
     callback: Option<CertificateValidationCallback>,
@@ -43,11 +98,12 @@ fn server_cert_verifier(
     }
 
     let verifier: Arc<dyn ServerCertVerifier> = match certificate_validation {
-        CertificateValidation::Strict => {
-            rustls::client::WebPkiServerVerifier::builder(Arc::new(platform_root_certificates()?))
-                .build()
-                .map_err(io::Error::other)?
-        }
+        CertificateValidation::Strict => rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(platform_root_certificates()?),
+            Arc::clone(provider),
+        )
+        .build()
+        .map_err(io::Error::other)?,
         CertificateValidation::DangerouslyAcceptInvalidCertificate => Arc::new(NoCertificateVerification),
     };
 

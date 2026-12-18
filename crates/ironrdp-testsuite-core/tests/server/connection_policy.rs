@@ -185,7 +185,10 @@ impl ResolvesServerCert for NoCert {
 }
 
 fn tls_acceptor() -> TlsAcceptor {
-    let config = tokio_rustls::rustls::ServerConfig::builder()
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+    let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("default protocol versions")
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(NoCert));
     TlsAcceptor::from(Arc::new(config))

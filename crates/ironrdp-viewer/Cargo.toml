@@ -31,12 +31,15 @@ qoiz-zrip = ["ironrdp/qoiz-zrip"]
 qoiz-zstd = ["ironrdp/qoiz-zstd"]
 # Decode H.264 graphics and MS-RDPEVOR video with the bundled OpenH264 sources.
 openh264 = ["ironrdp/client-openh264"]
+# Microsoft Teams media optimization: the `--teams` option, the call video drawn over the session, and the
+# `ironrdp_teams` connect property of RPC sessions.
+teams = ["ironrdp-daemon/teams"]
 
 [dependencies]
 ironrdp-daemon = { path = "../ironrdp-daemon", version = "0.1" } # public
-ironrdp-rpc = { path = "../ironrdp-rpc", version = "0.2" }
-ironrdp = { path = "../ironrdp", version = "0.17", features = ["connector", "cliprdr", "input", "pdu", "rdpei", "client", "client-all", "client-vmconnect", "session"] } # public
-ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.3" }
+ironrdp-rpc = { path = "../ironrdp-rpc", version = "0.3" }
+ironrdp = { path = "../ironrdp", version = "0.18", features = ["connector", "cliprdr", "input", "pdu", "rdpei", "client", "client-all", "client-vmconnect", "session"] } # public
+ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.4" }
 ironrdp-propertyset = { path = "../ironrdp-propertyset", version = "0.1" }
 ironrdp-rdpfile = { path = "../ironrdp-rdpfile", version = "0.1" }
 ironrdp-rail = { path = "../ironrdp-rail", version = "0.3" }
@@ -52,7 +55,7 @@ proc-exit = "2"
 
 # Logging
 tracing = { version = "0.1", features = ["log"] }
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3.16", features = ["env-filter"] }
 
 # Async, futures
 tokio = { version = "1", features = ["full"] }
@@ -72,7 +75,11 @@ ironrdp-cliprdr-native = { path = "../ironrdp-cliprdr-native", version = "0.9" }
 [target.'cfg(windows)'.dependencies]
 ironrdp-cliprdr-native = { path = "../ironrdp-cliprdr-native", version = "0.9" }
 ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.9" }
-windows = { version = "0.62", features = ["Win32_System_Ole", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_EnhancedStorage", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Power", "Win32_System_Variant", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 
 [lints]
 workspace = true
+
+[package.metadata.release]
+# Each release gets a GitHub Release, to which release-binaries.yml attaches prebuilt binaries.
+github-release = true

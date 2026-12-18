@@ -4,7 +4,10 @@ use std::sync::{Arc, Mutex};
 
 use ironrdp_async::FramedWrite as _;
 use ironrdp_core::{WriteBuf, decode, encode_vec};
-use ironrdp_pdu::gcc::ClientNetworkData;
+use ironrdp_pdu::gcc::{
+    ClientEarlyCapabilityFlags, ClientGccBlocks, ClientMessageChannelData, ClientMonitorData,
+    ClientMonitorExtendedData, ClientNetworkData, ExtendedMonitorInfo, Monitor, MonitorFlags, MonitorOrientation,
+};
 use ironrdp_pdu::input::MousePdu;
 use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent};
 use ironrdp_pdu::input::mouse::PointerFlags;
@@ -14,8 +17,8 @@ use ironrdp_pdu::rdp::capability_sets::CapabilitySet;
 use ironrdp_pdu::rdp::headers::{ShareControlHeader, ShareControlPdu, ShareDataHeader, ShareDataPdu};
 use ironrdp_pdu::x224::{X224, X224Data};
 use ironrdp_server::{
-    DesktopSize, DisplayContext, DisplayUpdate, KeyboardEvent, MouseEvent, RdpServer, RdpServerDisplay,
-    RdpServerDisplayUpdates, RdpServerInputHandler, ServerResult, TransportTls,
+    ConnectionHandler, ConnectionInfo, DesktopSize, DisplayContext, DisplayUpdate, KeyboardEvent, MouseEvent,
+    RdpServer, RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerResult, TransportTls,
 };
 use ironrdp_testsuite_core::gcc::CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS;
 use ironrdp_testsuite_core::rdp::{
@@ -74,6 +77,64 @@ async fn input_backlog_observes_the_negotiated_display_size() {
     assert_eq!(state.pointers, vec![(1234, 700, CLIENT_SIZE)]);
 }
 
+#[tokio::test]
+async fn client_monitors_ex_reaches_connection_info() {
+    let monitors_ex = vec![
+        ExtendedMonitorInfo {
+            physical_width: 600,
+            physical_height: 340,
+            orientation: MonitorOrientation::Landscape,
+            desktop_scale_factor: 150,
+            device_scale_factor: 140,
+        },
+        ExtendedMonitorInfo {
+            physical_width: 300,
+            physical_height: 530,
+            orientation: MonitorOrientation::Portrait,
+            desktop_scale_factor: 100,
+            device_scale_factor: 100,
+        },
+    ];
+    let mut blocks = client_blocks(None);
+    blocks.monitor = Some(ClientMonitorData {
+        monitors: vec![
+            Monitor {
+                left: 0,
+                top: 0,
+                right: 639,
+                bottom: 719,
+                flags: MonitorFlags::PRIMARY,
+            },
+            Monitor {
+                left: 640,
+                top: 0,
+                right: 1279,
+                bottom: 719,
+                flags: MonitorFlags::empty(),
+            },
+        ],
+    });
+    blocks.monitor_extended = Some(ClientMonitorExtendedData {
+        extended_monitors_info: monitors_ex.clone(),
+    });
+    let recorded = Arc::new(Mutex::new(None));
+    let handler = MonitorsExRecorder(Arc::clone(&recorded));
+
+    activate_with(Some(Box::new(handler)), blocks, true, &[]).await;
+
+    // oracle: spec MS-RDPBCGR §2.2.1.3.10 (the Client Monitor Extended Data the client sent)
+    assert_eq!(*recorded.lock().unwrap(), Some(monitors_ex));
+}
+
+/// Keeps the extended monitor data the connection info carried.
+struct MonitorsExRecorder(Arc<Mutex<Option<Vec<ExtendedMonitorInfo>>>>);
+
+impl ConnectionHandler for MonitorsExRecorder {
+    fn on_connection_info(&mut self, info: &ConnectionInfo) {
+        *self.0.lock().unwrap() = Some(info.client_monitors_ex.clone());
+    }
+}
+
 #[derive(Debug)]
 struct DisplayState {
     size: DesktopSize,
@@ -129,6 +190,17 @@ impl RdpServerInputHandler for RecordingInput {
 }
 
 async fn activate(desktop_resize_flag: bool, input: &[u8]) -> DisplayState {
+    activate_with(None, client_blocks(None), desktop_resize_flag, input).await
+}
+
+/// Connects a client that sends `blocks` as its GCC blocks to a server with `connection_handler`, and returns the
+/// display's state once the server entered its client loop.
+async fn activate_with(
+    connection_handler: Option<Box<dyn ConnectionHandler>>,
+    blocks: ClientGccBlocks,
+    desktop_resize_flag: bool,
+    input: &[u8],
+) -> DisplayState {
     let state = Arc::new(Mutex::new(DisplayState {
         size: DesktopSize {
             width: 1920,
@@ -150,11 +222,13 @@ async fn activate(desktop_resize_flag: bool, input: &[u8]) -> DisplayState {
             width: 1920,
             height: 1080,
         }))
+        .with_connection_handler(connection_handler)
         .build();
     let (client, server_side) = tokio::io::duplex(65536);
     let client = async {
         let mut framed = TokioFramed::new(client);
-        play_client(&mut framed, desktop_resize_flag, input).await;
+        start_client_connection_request(&mut framed).await;
+        play_client_after_connection_request_with_blocks(&mut framed, desktop_resize_flag, input, None, blocks).await;
         activated_rx.await.expect("server entered the client loop");
     };
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -169,14 +243,11 @@ async fn activate(desktop_resize_flag: bool, input: &[u8]) -> DisplayState {
     Arc::try_unwrap(state).unwrap().into_inner().unwrap()
 }
 
-async fn play_client(framed: &mut TokioFramed<DuplexStream>, desktop_resize_flag: bool, input: &[u8]) {
-    play_client_with_capabilities(framed, desktop_resize_flag, input, None).await;
-}
-
 pub(super) struct ClientActivation {
     pub(super) capabilities: Vec<CapabilitySet>,
     pub(super) user_channel_id: u16,
     pub(super) static_channel_ids: Vec<u16>,
+    pub(super) message_channel_id: Option<u16>,
 }
 
 pub(super) async fn play_client_with_network<S>(
@@ -190,14 +261,60 @@ where
     S: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
 {
     start_client_connection_request(framed).await;
-    play_client_after_connection_request_with_network(
+    play_client_after_connection_request_with_blocks(
         framed,
         desktop_resize_flag,
         input,
         remote_capabilities,
-        client_network_data,
+        client_blocks(client_network_data),
     )
     .await
+}
+
+/// Like [`play_client_with_network`], for a client that joins the message channel and sets
+/// RNS_UD_CS_SUPPORT_HEARTBEAT_PDU in its Client Core Data ([MS-RDPBCGR] 2.2.1.3.2), so the server may send it
+/// Heartbeat PDUs.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+pub(super) async fn play_client_with_heartbeat_support<S>(framed: &mut TokioFramed<S>) -> ClientActivation
+where
+    S: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
+{
+    let mut blocks = client_blocks(None);
+    blocks.message_channel = Some(ClientMessageChannelData);
+    add_early_capability_flags(&mut blocks, ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU);
+    start_client_connection_request(framed).await;
+    play_client_after_connection_request_with_blocks(framed, true, &[], None, blocks).await
+}
+
+/// Like [`play_client_with_network`], for a client that sets RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL in its Client Core
+/// Data, so the server offers it the graphics pipeline ([MS-RDPEGFX 1.5.1]).
+///
+/// [MS-RDPEGFX 1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/f75a7d5c-141d-4bbc-8b27-3299378f8ac6
+pub(super) async fn play_client_with_graphics_pipeline<S>(
+    framed: &mut TokioFramed<S>,
+    client_network_data: ClientNetworkData,
+) -> ClientActivation
+where
+    S: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
+{
+    let mut blocks = client_blocks(Some(client_network_data));
+    add_early_capability_flags(&mut blocks, ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL);
+    start_client_connection_request(framed).await;
+    play_client_after_connection_request_with_blocks(framed, true, &[], None, blocks).await
+}
+
+/// The client's GCC blocks with no optional ones but `network`.
+fn client_blocks(network: Option<ClientNetworkData>) -> ClientGccBlocks {
+    let mut blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
+    blocks.network = network;
+    blocks
+}
+
+/// Adds `flags` to the early capability flags of the client's Client Core Data.
+fn add_early_capability_flags(blocks: &mut ClientGccBlocks, flags: ClientEarlyCapabilityFlags) {
+    let early = &mut blocks.core.optional_data.early_capability_flags;
+    *early = Some(early.unwrap_or_else(ClientEarlyCapabilityFlags::empty) | flags);
 }
 
 pub(super) async fn start_client_connection_request<S>(framed: &mut TokioFramed<S>)
@@ -223,20 +340,24 @@ pub(super) async fn play_client_after_connection_request<S>(
 where
     S: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
 {
-    play_client_after_connection_request_with_network(framed, desktop_resize_flag, input, remote_capabilities, None)
-        .await
-        .capabilities
+    play_client_after_connection_request_with_blocks(
+        framed,
+        desktop_resize_flag,
+        input,
+        remote_capabilities,
+        client_blocks(None),
+    )
+    .await
+    .capabilities
 }
 
-async fn play_client_after_connection_request_with_network(
+async fn play_client_after_connection_request_with_blocks(
     framed: &mut dyn ActivationFramed,
     desktop_resize_flag: bool,
     input: &[u8],
     remote_capabilities: Option<Vec<CapabilitySet>>,
-    client_network_data: Option<ClientNetworkData>,
+    mut blocks: ClientGccBlocks,
 ) -> ClientActivation {
-    let mut blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
-    blocks.network = client_network_data;
     blocks.core.desktop_width = CLIENT_SIZE.width;
     blocks.core.desktop_height = CLIENT_SIZE.height;
     let mut initial = WriteBuf::new();
@@ -248,6 +369,12 @@ async fn play_client_after_connection_request_with_network(
     let network = &response.conference_create_response.gcc_blocks().network;
     let io_channel_id = network.io_channel;
     let static_channel_ids = network.channel_ids.clone();
+    let message_channel_id = response
+        .conference_create_response
+        .gcc_blocks()
+        .message_channel
+        .as_ref()
+        .map(|data| data.mcs_message_channel_id);
 
     framed
         .write_frame(
@@ -268,6 +395,7 @@ async fn play_client_after_connection_request_with_network(
     for channel_id in [user_channel_id, io_channel_id]
         .into_iter()
         .chain(static_channel_ids.iter().copied())
+        .chain(message_channel_id)
     {
         framed
             .write_frame(
@@ -347,6 +475,7 @@ async fn play_client_after_connection_request_with_network(
         capabilities: demand.pdu.capability_sets,
         user_channel_id,
         static_channel_ids,
+        message_channel_id,
     }
 }
 

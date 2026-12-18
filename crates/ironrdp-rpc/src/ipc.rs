@@ -1399,6 +1399,11 @@ pub struct StatusInfo {
     /// It grows by one with every frame the daemon receives, so replies with the same number describe the same picture.
     /// [`Request::WaitFrame`] takes it as `after_frame`, and `0` when there is none yet.
     pub frame_number: Option<u64>,
+    /// Number of the session, if any: each session the daemon starts gets a new one, so a caller can
+    /// tell the session it started from one that replaced it.
+    ///
+    /// `None` without a session, and from a daemon that predates session numbers.
+    pub session_id: Option<u64>,
 }
 
 /// A server certificate rejected by strict validation.
@@ -1731,6 +1736,7 @@ impl Encode for StatusInfo {
             write_string(dst, &certificate.reason)?;
         }
         write_opt_u64(dst, self.frame_number)?;
+        write_opt_u64(dst, self.session_id)?;
         Ok(())
     }
 
@@ -1750,6 +1756,7 @@ impl Encode for StatusInfo {
                 string_size(&certificate.endpoint) + string_size(&certificate.sha256) + string_size(&certificate.reason)
             })
             + opt_u64_size(self.frame_number)
+            + opt_u64_size(self.session_id)
     }
 }
 
@@ -1775,6 +1782,8 @@ impl Decode<'_> for StatusInfo {
         };
         // A reply from a daemon that predates frame numbers ends here.
         let frame_number = if src.is_empty() { None } else { read_opt_u64(src)? };
+        // A reply from a daemon that predates session numbers ends here.
+        let session_id = if src.is_empty() { None } else { read_opt_u64(src)? };
         Ok(Self {
             state,
             destination,
@@ -1784,6 +1793,7 @@ impl Decode<'_> for StatusInfo {
             credentials_loaded,
             untrusted_certificate,
             frame_number,
+            session_id,
         })
     }
 }
@@ -3604,15 +3614,44 @@ mod tests {
             credentials_loaded: false,
             untrusted_certificate: None,
             frame_number: Some(7),
+            session_id: None,
         };
         let encoded = encode_vec(&status).expect("encode status");
         assert_eq!(decode::<super::StatusInfo>(&encoded).expect("decode status"), status);
 
-        let legacy_len = encoded.len() - 1 /* presence */ - 8 /* frame_number */;
+        let legacy_len = encoded.len() - 1 /* session_id presence */ - 1 /* presence */ - 8 /* frame_number */;
         assert_eq!(
             decode::<super::StatusInfo>(&encoded[..legacy_len]).expect("decode legacy status"),
             super::StatusInfo {
                 frame_number: None,
+                session_id: None,
+                ..status
+            }
+        );
+    }
+
+    // oracle: mutant a status decoder that requires the session number, rejecting an older daemon's reply
+    #[test]
+    fn status_decodes_legacy_reply_without_session_id() {
+        let status = super::StatusInfo {
+            state: super::ConnState::Connected,
+            destination: Some("host.example:3389".to_owned()),
+            width: None,
+            height: None,
+            message: None,
+            credentials_loaded: false,
+            untrusted_certificate: None,
+            frame_number: Some(7),
+            session_id: Some(3),
+        };
+        let encoded = encode_vec(&status).expect("encode status");
+        assert_eq!(decode::<super::StatusInfo>(&encoded).expect("decode status"), status);
+
+        let legacy_len = encoded.len() - 1 /* presence */ - 8 /* session_id */;
+        assert_eq!(
+            decode::<super::StatusInfo>(&encoded[..legacy_len]).expect("decode legacy status"),
+            super::StatusInfo {
+                session_id: None,
                 ..status
             }
         );
@@ -3665,6 +3704,7 @@ mod tests {
             credentials_loaded: false,
             untrusted_certificate: None,
             frame_number: None,
+            session_id: None,
         };
         let mut legacy = encode_vec(&status).expect("encode status");
         assert_eq!(legacy.pop(), Some(0), "frame number presence");

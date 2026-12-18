@@ -20,6 +20,8 @@ use ironrdp_tokio::TokioFramed;
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::Semaphore;
 
+use super::stage;
+
 /// Per MS-RDPBCGR [2.2.1.11.1.1] Info Packet (TS_INFO_PACKET), audio is redirected to the client only when its flags
 /// set neither INFO_NOAUDIOPLAYBACK, under which audio redirection MUST NOT take place, nor INFO_REMOTECONSOLEAUDIO,
 /// which asks for the audio to be played on the server.
@@ -128,7 +130,7 @@ async fn rdpsnd_validity_retains_permit_until_transport_write_completes() {
     let queue = OutboundQueue::default();
     let mut writer = QueuedWriter::new(&queue);
     let mut events = vec![event];
-    dispatch_static_channel_events(&mut server(), channels, &mut events, &mut writer)
+    dispatch_static_channel_events(&mut server(), stage(channels), &mut events, &mut writer)
         .await
         .unwrap();
     queue.finish();
@@ -185,7 +187,7 @@ async fn invalidated_wave_behind_stalled_write_neither_sends_nor_consumes_wave_k
     let mut server = server();
     let mut bytes = Vec::new();
     {
-        let dispatch = drive_static_channel_events(&mut server, channels, &mut events, &mut transport);
+        let dispatch = drive_static_channel_events(&mut server, stage(channels), &mut events, &mut transport);
         tokio::pin!(dispatch);
         core::future::poll_fn(|cx| {
             assert!(dispatch.as_mut().poll(cx).is_pending());
@@ -211,4 +213,38 @@ async fn invalidated_wave_behind_stalled_write_neither_sends_nor_consumes_wave_k
         vec![1, 2, 3, 4],
         "all 4 remaining current waves must be sent without the invalidated wave consuming a WAVE_KEEP slot"
     );
+}
+
+/// An `RDPSND` processor that was attached but never negotiated, joined under `channel_id` when it is `Some`.
+fn unnegotiated_rdpsnd(channel_id: Option<u16>) -> StaticChannelSet {
+    let mut channels = StaticChannelSet::new();
+    channels.insert(RdpsndServer::new(Box::new(WaveCounter {
+        formats: Vec::new(),
+        unconfirmed: Arc::new(Mutex::new(Vec::new())),
+    })));
+    if let Some(channel_id) = channel_id {
+        channels.attach_channel_id(TypeId::of::<RdpsndServer>(), channel_id);
+    }
+    channels
+}
+
+#[rstest::rstest]
+// oracle: mutant a Close event ending the connection because the client never joined RDPSND
+#[case::not_joined(None)]
+// oracle: spec MS-RDPEA §3.3.5.1.1.1 (the first message the server sends is the Server Audio Formats and Version PDU)
+#[case::joined(Some(1005))]
+#[tokio::test]
+async fn close_before_negotiation_sends_nothing(#[case] channel_id: Option<u16>) {
+    let queue = OutboundQueue::default();
+    let mut writer = QueuedWriter::new(&queue);
+    let mut events = vec![ServerEvent::Rdpsnd(RdpsndServerMessage::Close)];
+    dispatch_static_channel_events(
+        &mut server(),
+        stage(unnegotiated_rdpsnd(channel_id)),
+        &mut events,
+        &mut writer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(queue.queued_bytes(), (0, 0));
 }

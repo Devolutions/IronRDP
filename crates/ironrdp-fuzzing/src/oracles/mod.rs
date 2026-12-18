@@ -153,8 +153,8 @@ pub fn pdu_decode(data: &[u8]) {
     use ironrdp_pdu::mcs::{ConnectInitial, ConnectResponse, McsMessage};
     use ironrdp_pdu::nego::{ConnectionConfirm, ConnectionRequest};
     use ironrdp_pdu::rdp::{
-        ClientInfoPdu, capability_sets, headers, multitransport, server_error_info, server_license, server_redirection,
-        vc,
+        ClientInfoPdu, capability_sets, headers, multitransport, rdstls, server_error_info, server_license,
+        server_notifications, server_redirection, vc,
     };
     use ironrdp_pdu::x224::X224;
     use ironrdp_pdu::{bitmap, codecs, fast_path, gcc, input, pcb, surface_commands};
@@ -169,8 +169,15 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<headers::ShareControlHeader>(data);
     let _ = decode::<pcb::PreconnectionBlob>(data);
     let _ = decode::<server_error_info::ServerSetErrorInfoPdu>(data);
+    let _ = decode::<server_notifications::SetKeyboardIndicatorsPdu>(data);
+    let _ = decode::<server_notifications::SetKeyboardImeStatusPdu>(data);
+    let _ = decode::<server_notifications::PlaySoundPdu>(data);
+    let _ = decode::<server_notifications::StatusInfoPdu>(data);
     let _ = decode::<server_redirection::ServerRedirectionPdu>(data);
     let _ = decode::<server_redirection::StandardSecurityServerRedirection>(data);
+    let _ = decode::<rdstls::RdstlsCapabilities>(data);
+    let _ = decode::<rdstls::RdstlsPasswordAuthenticationRequest>(data);
+    let _ = decode::<rdstls::RdstlsAuthenticationResponse>(data);
 
     let _ = decode::<gcc::ClientGccBlocks>(data);
     let _ = decode::<gcc::ServerGccBlocks>(data);
@@ -247,6 +254,7 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<ironrdp_rdpel::pdu::LocationPdu>(data);
     let _ = decode::<ironrdp_rdpet::pdu::TelemetryPdu>(data);
     let _ = decode::<ironrdp_rdpemsc::pdu::MouseCursorPdu>(data);
+    let _ = decode::<ironrdp_gfxredir::pdu::GfxRedirPdu>(data);
     let _ = decode::<ironrdp_rdpetxt::pdu::ServerPdu>(data);
     let _ = decode::<ironrdp_rdpetxt::pdu::ClientPdu>(data);
     let _ = decode::<ironrdp_rdpadrv::pdu::AudioLevelPdu>(data);
@@ -264,6 +272,45 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<ironrdp_w365::battery::BatteryPdu>(data);
     let _ = decode::<ironrdp_w365::power_request::PowerRequestPdu>(data);
     let _ = decode::<ironrdp_w365::screen_capture::ScreenCapturePdu>(data);
+    let _ = decode::<ironrdp_rdpaudio::enumerator::ServerDeviceEnumeratorPdu>(data);
+    let _ = decode::<ironrdp_rdpaudio::enumerator::ClientDeviceEnumeratorPdu>(data);
+    let _ = decode::<ironrdp_rdpaudio::input::SetCaptureDevicePdu>(data);
+    let _ = decode::<ironrdp_rdpaudio::output::SetPlaybackDevicePdu>(data);
+    let _ = decode::<ironrdp_rdpev::pdu::ServerPdu>(data);
+    let _ = decode::<ironrdp_mmr::msg::MmrMessage>(data);
+    let _ = decode::<ironrdp_mmr::remoting::MediaFrame>(data);
+    let _ = decode::<ironrdp_rdptwain::pdu::TwainChannelPdu>(data);
+    let _ = decode::<ironrdp_rdptwain::twain::TwainRequest>(data);
+    let _ = decode::<ironrdp_rdptwain::twain::TwainResponse>(data);
+    let _ = decode::<ironrdp_rdsext::monitor_config::pdu::MonitorConfigPdu>(data);
+    let _ = decode::<ironrdp_rdsext::named_pipe::pdu::NamedPipePdu>(data);
+    let _ = decode::<ironrdp_rdsext::notify::NotifyPdu>(data);
+    let _ = decode::<ironrdp_rdsext::remoteapp_aux::RemoteAppAuxPdu>(data);
+    let _ = decode::<ironrdp_rdsext::shell_execute::ShellExecutePdu>(data);
+    let _ = decode::<ironrdp_rail::dvc::CapsAdvertisePdu>(data);
+    let _ = decode::<ironrdp_rail::dvc::CapsConfirmPdu>(data);
+    let _ = decode::<ironrdp_rail::dvc::V2CapsAdvertisePdu>(data);
+    let _ = decode::<ironrdp_rail::dvc::V2CapsConfirmPdu>(data);
+    let _ = decode::<ironrdp_teamsredir::webrtc::RpcRequest>(data);
+    let _ = decode::<ironrdp_teamsredir::webrtc::RpcResponse>(data);
+    let _ = decode::<ironrdp_teamsredir::webrtc::RpcEvent>(data);
+    let _ = decode::<ironrdp_teamsredir::slimcore::ServerMessage>(data);
+    let _ = decode::<ironrdp_teamsredir::webview::ServerMessage>(data);
+    let _ = decode::<ironrdp_rdpexps::pdu::ticket::TicketRequest>(data);
+    let _ = decode::<ironrdp_rdpexps::pdu::driver::DriverRequest>(data);
+    let _ = decode::<ironrdp_rdpexps::pdu::driver::CallbackResponse>(data);
+    let _ = decode::<ironrdp_rdpexps::pdu::InterfaceRelease>(data);
+    if let Some((&function_id, data)) = data.split_first() {
+        let function_id = 0x100 + u32::from(function_id & 0x0F);
+        let _ = ironrdp_rdpexps::pdu::ticket::TicketResponse::decode_reply(
+            function_id,
+            &mut ironrdp_core::ReadCursor::new(data),
+        );
+        let _ = ironrdp_rdpexps::pdu::driver::DriverResponse::decode_reply(
+            function_id,
+            &mut ironrdp_core::ReadCursor::new(data),
+        );
+    }
     let _ = decode::<ironrdp_rdpear::AuthRedirectionPdu>(data);
     let _ = decode::<ironrdp_rdpear::RemoteGuardInnerPacket<'_>>(data);
     let _ = decode::<ironrdp_rdpear::ndr::KerberosRequest>(data);
@@ -361,7 +408,7 @@ pub fn pdu_round_trip(data: &[u8]) {
     use ironrdp_pdu::rdp::capability_sets::CapabilitySet;
     use ironrdp_pdu::rdp::headers::ShareControlHeader;
     use ironrdp_pdu::rdp::{
-        self, ClientInfoPdu, multitransport, server_error_info, server_license, server_redirection, vc,
+        self, ClientInfoPdu, multitransport, rdstls, server_error_info, server_license, server_redirection, vc,
     };
     use ironrdp_pdu::x224::X224;
     use ironrdp_pdu::{bitmap, codecs, fast_path, gcc, input, pcb, surface_commands, window};
@@ -375,8 +422,15 @@ pub fn pdu_round_trip(data: &[u8]) {
     pdu_round_trip_one!(data, ClientInfoPdu);
     pdu_round_trip_one!(data, pcb::PreconnectionBlob);
     pdu_round_trip_one!(data, server_error_info::ServerSetErrorInfoPdu);
+    pdu_round_trip_one!(data, rdp::server_notifications::SetKeyboardIndicatorsPdu);
+    pdu_round_trip_one!(data, rdp::server_notifications::SetKeyboardImeStatusPdu);
+    pdu_round_trip_one!(data, rdp::server_notifications::PlaySoundPdu);
+    pdu_round_trip_one!(data, rdp::server_notifications::StatusInfoPdu);
     pdu_round_trip_one!(data, server_redirection::ServerRedirectionPdu);
     pdu_round_trip_one!(data, server_redirection::StandardSecurityServerRedirection);
+    pdu_round_trip_one!(data, rdstls::RdstlsCapabilities);
+    pdu_round_trip_one!(data, rdstls::RdstlsPasswordAuthenticationRequest);
+    pdu_round_trip_one!(data, rdstls::RdstlsAuthenticationResponse);
 
     // Capability sharing
     pdu_round_trip_one!(data, CapabilitySet);
@@ -453,6 +507,9 @@ pub fn pdu_round_trip(data: &[u8]) {
     // Mouse cursor
     pdu_round_trip_one!(data, ironrdp_rdpemsc::pdu::MouseCursorPdu);
 
+    // RemoteApp graphics redirection
+    pdu_round_trip_one!(data, ironrdp_gfxredir::pdu::GfxRedirPdu);
+
     // Text input
     pdu_round_trip_one!(data, ironrdp_rdpetxt::pdu::ServerPdu);
     pdu_round_trip_one!(data, ironrdp_rdpetxt::pdu::ClientPdu);
@@ -481,6 +538,43 @@ pub fn pdu_round_trip(data: &[u8]) {
     pdu_round_trip_one!(data, ironrdp_w365::battery::BatteryPdu);
     pdu_round_trip_one!(data, ironrdp_w365::power_request::PowerRequestPdu);
     pdu_round_trip_one!(data, ironrdp_w365::screen_capture::ScreenCapturePdu);
+    pdu_round_trip_one!(data, ironrdp_rdpexps::pdu::ticket::TicketRequest);
+    pdu_round_trip_one!(data, ironrdp_rdpexps::pdu::driver::DriverRequest);
+
+    // Audio endpoint redirection
+    pdu_round_trip_one!(data, ironrdp_rdpaudio::enumerator::ServerDeviceEnumeratorPdu);
+    pdu_round_trip_one!(data, ironrdp_rdpaudio::enumerator::ClientDeviceEnumeratorPdu);
+    pdu_round_trip_one!(data, ironrdp_rdpaudio::input::SetCaptureDevicePdu);
+    pdu_round_trip_one!(data, ironrdp_rdpaudio::output::SetPlaybackDevicePdu);
+    // TWAIN scanner redirection
+    pdu_round_trip_one!(data, ironrdp_rdptwain::pdu::TwainChannelPdu);
+    pdu_round_trip_one!(data, ironrdp_rdptwain::twain::TwainRequest);
+    pdu_round_trip_one!(data, ironrdp_rdptwain::twain::TwainResponse);
+
+    // Windows App RDS extension channels
+    pdu_round_trip_one!(data, ironrdp_rdsext::monitor_config::pdu::MonitorConfigPdu);
+    pdu_round_trip_one!(data, ironrdp_rdsext::named_pipe::pdu::NamedPipePdu);
+    pdu_round_trip_one!(data, ironrdp_rdsext::notify::NotifyPdu);
+    pdu_round_trip_one!(data, ironrdp_rdsext::remoteapp_aux::RemoteAppAuxPdu);
+    pdu_round_trip_one!(data, ironrdp_rdsext::shell_execute::ShellExecutePdu);
+    // TSMF video redirection
+    pdu_round_trip_one!(data, ironrdp_rdpev::pdu::ServerPdu);
+    // Azure Virtual Desktop multimedia redirection
+    pdu_round_trip_one!(data, ironrdp_mmr::msg::MmrMessage);
+    pdu_round_trip_one!(data, ironrdp_mmr::remoting::MediaFrame);
+
+    // RAIL over dynamic channels
+    pdu_round_trip_one!(data, ironrdp_rail::dvc::CapsAdvertisePdu);
+    pdu_round_trip_one!(data, ironrdp_rail::dvc::CapsConfirmPdu);
+    pdu_round_trip_one!(data, ironrdp_rail::dvc::V2CapsAdvertisePdu);
+    pdu_round_trip_one!(data, ironrdp_rail::dvc::V2CapsConfirmPdu);
+
+    // Teams media optimization
+    pdu_round_trip_one!(data, ironrdp_teamsredir::webrtc::RpcRequest);
+    pdu_round_trip_one!(data, ironrdp_teamsredir::webrtc::RpcResponse);
+    pdu_round_trip_one!(data, ironrdp_teamsredir::webrtc::RpcEvent);
+    pdu_round_trip_one!(data, ironrdp_teamsredir::slimcore::ServerMessage);
+    pdu_round_trip_one!(data, ironrdp_teamsredir::webview::ServerMessage);
 
     // RDPSND
     pdu_round_trip_one!(data, ironrdp_rdpsnd::pdu::ServerAudioOutputPdu<'_>);
@@ -604,6 +698,50 @@ pub fn egfx_avc420_decode(data: &[u8]) {
         if is_avc_format(stream.data) {
             let _ = avc_to_annex_b(stream.data);
         }
+    }
+}
+
+/// Reads arbitrary bytes as the `avc1` format block of a TSMF media type, as the `avcC` or `hvcC` record of a
+/// multimedia redirection video configuration, and as a length-prefixed sample, as the players do with server data
+/// before decoding it.
+pub fn rdpev_h264(data: &[u8]) {
+    use ironrdp_rdpev::h264::{parse_avcc, parse_hvcc, parse_mpeg2_video_info, to_annex_b};
+
+    if let Some(config) = parse_mpeg2_video_info(data) {
+        assert!(matches!(config.nal_length_size, 1 | 2 | 4));
+    }
+    if let Some(config) = parse_avcc(data) {
+        assert!(matches!(config.nal_length_size, 1 | 2 | 4));
+    }
+    if let Some(config) = parse_hvcc(data) {
+        assert!(matches!(config.nal_length_size, 1 | 2 | 4));
+        // Each unit trades its 2-byte length for a 4-byte start code, so the units take at most twice the record.
+        assert!(config.parameter_sets.len() <= 2 * data.len());
+    }
+    for nal_length_size in [1, 2, 4] {
+        let mut out = Vec::new();
+        if to_annex_b(data, nal_length_size, &mut out) && nal_length_size == 4 {
+            // A 4-byte length becomes a 4-byte start code.
+            assert_eq!(out.len(), data.len());
+        }
+    }
+}
+
+/// Reads arbitrary bytes as H.264 Annex B access units and NAL units, as the web client's
+/// WebCodecs backend does with server data before configuring a decoder.
+pub fn egfx_annex_b(data: &[u8]) {
+    use ironrdp_egfx::annex_b::{AccessUnit, NalUnits, ParameterSets, SequenceParameterSet};
+
+    for unit in NalUnits::new(data) {
+        let _ = SequenceParameterSet::parse(unit);
+    }
+    let _ = SequenceParameterSet::parse(data);
+    let mut sets = ParameterSets::default();
+    let unit = AccessUnit::parse(data);
+    sets.update(&unit);
+    if let Some(key) = sets.key_access_unit(&unit) {
+        assert!(0 < key.sps.width && 0 < key.sps.height);
+        assert!(data.len() <= key.data.len());
     }
 }
 
@@ -821,6 +959,139 @@ fn dvc_server_process(input: &[u8]) {
     }
 
     impl DvcServerProcessor for NoopServerDvc {}
+}
+
+/// Drives the Azure Virtual Desktop multimedia redirection processor, whose framing and message decoding parse what
+/// the server sends, with the writes `input` carries.
+///
+/// The input is a sequence of writes, each a 16-bit little-endian length then that many bytes, so messages split
+/// across writes reach the framing decoder.
+/// The handler accepts every renderer and answers each frame with a request, so the replies are encoded too.
+/// It checks that the processor keeps no more renderers than its limits allow, and releases only renderers it kept.
+pub fn mmr_channel_process(input: &[u8]) {
+    use std::collections::BTreeSet;
+
+    use ironrdp_dvc::DvcProcessor as _;
+    use ironrdp_mmr::client::{
+        ClientRequest, MAX_RENDERERS_PER_SOURCE, MAX_SOURCES, MmrClient, MmrHandler, Outbox, RendererId, StreamKind,
+    };
+    use ironrdp_mmr::msg::{Capabilities, SinkInitParams};
+    use ironrdp_mmr::remoting::{AudioDecoderConfig, MediaFrame, VideoDecoderConfig};
+    use ironrdp_mmr::webrtc::WebRtcControl;
+
+    const CHANNEL_ID: u32 = 1;
+
+    /// Accepts every renderer and asks for more after each frame, keeping the renderers the processor did not release.
+    struct AcceptingHandler(BTreeSet<RendererId>);
+
+    impl MmrHandler for AcceptingHandler {
+        fn sink_init(&mut self, _host_version: Option<i64>, _params: Option<&SinkInitParams>) -> Capabilities {
+            Capabilities::default()
+        }
+
+        fn renderer_created(&mut self, renderer: RendererId) {
+            self.0.insert(renderer);
+            assert!(self.0.len() <= MAX_SOURCES * MAX_RENDERERS_PER_SOURCE);
+        }
+
+        fn renderer_released(&mut self, renderer: RendererId) {
+            assert!(self.0.remove(&renderer));
+        }
+
+        fn channel_closed(&mut self) {
+            self.0.clear();
+        }
+
+        fn initialize_renderer(
+            &mut self,
+            _renderer: RendererId,
+            _audio: Option<&AudioDecoderConfig>,
+            _video: Option<&VideoDecoderConfig>,
+            _out: &mut Outbox,
+        ) -> bool {
+            true
+        }
+
+        fn media_frame(&mut self, renderer: RendererId, stream: StreamKind, _frame: MediaFrame, out: &mut Outbox) {
+            out.push(ClientRequest::ReadUntil {
+                renderer,
+                stream,
+                count: 1,
+            });
+        }
+
+        fn webrtc(&mut self, object_id: Option<u32>, control: WebRtcControl, out: &mut Outbox) {
+            if let Some(object_id) = object_id {
+                out.push(ClientRequest::WebRtc { object_id, control });
+            }
+        }
+    }
+
+    let mut client = MmrClient::new(Box::new(AcceptingHandler(BTreeSet::new())));
+    let _ = client.start(CHANNEL_ID);
+    let mut rest = input;
+    while let [low, high, tail @ ..] = rest {
+        let len = usize::from(u16::from_le_bytes([*low, *high])).min(tail.len());
+        let (write, after) = tail.split_at(len);
+        let _ = client.process(CHANNEL_ID, write);
+        rest = after;
+    }
+    client.close(CHANNEL_ID);
+}
+
+/// Drives the Easy Print ([MS-RDPEXPS]) processors, whose interface and dialog bookkeeping parses what the server
+/// sends, with the messages `input` carries.
+///
+/// The input is a sequence of messages, each a 16-bit little-endian length then that many bytes, so a run reaches
+/// state one message cannot: an initialized printer, an open dialog, and the callback reporting it.
+///
+/// [MS-RDPEXPS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
+pub fn rdpexps_channel_process(input: &[u8]) {
+    use ironrdp_dvc::DvcProcessor as _;
+    use ironrdp_rdpexps::driver::{PrinterDriverClient, PrinterDriverHandler};
+    use ironrdp_rdpexps::pdu::driver::DocumentPropertiesRequest;
+    use ironrdp_rdpexps::ticket::{PrintTicketClient, PrintTicketHandler};
+
+    const CHANNEL_ID: u32 = 1;
+
+    /// Accepts the printer and opens every dialog, so the requests reach the dialog bookkeeping.
+    struct AcceptingDriver;
+
+    impl PrinterDriverHandler for AcceptingDriver {
+        fn initialize_printer(&mut self, _client_printer_id: u32) -> u32 {
+            0
+        }
+
+        fn start_document_properties(&mut self, _channel_id: u32, _request: DocumentPropertiesRequest) -> u32 {
+            0
+        }
+
+        fn start_printer_properties(&mut self, _channel_id: u32, _flags: u32, _server_window: u64) -> u32 {
+            0
+        }
+    }
+
+    struct DefaultTicketHandler;
+
+    impl PrintTicketHandler for DefaultTicketHandler {}
+
+    let mut ticket = PrintTicketClient::new(Box::new(DefaultTicketHandler));
+    let mut driver = PrinterDriverClient::new(Box::new(AcceptingDriver));
+    let _ = ticket.start(CHANNEL_ID);
+    let _ = driver.start(CHANNEL_ID);
+    let mut rest = input;
+    while let [low, high, tail @ ..] = rest {
+        let len = usize::from(u16::from_le_bytes([*low, *high])).min(tail.len());
+        let (message, after) = tail.split_at(len);
+        let _ = ticket.process(CHANNEL_ID, message);
+        let _ = driver.process(CHANNEL_ID, message);
+        // Any dialog the message opened closes, and the server is told.
+        let _ = driver.complete_printer_properties(1, 0);
+        let _ = driver.complete_document_properties(1, 0, message.to_vec());
+        rest = after;
+    }
+    ticket.close(CHANNEL_ID);
+    driver.close(CHANNEL_ID);
 }
 
 pub fn cliprdr_channel_process(input: &[u8]) {
@@ -1487,7 +1758,7 @@ pub fn message_decoding_invariants(data: &[u8]) {
     use ironrdp_pdu::nego::{ConnectionConfirm, ConnectionRequest};
     use ironrdp_pdu::rdp::capability_sets::CapabilitySet;
     use ironrdp_pdu::rdp::headers::ShareControlHeader;
-    use ironrdp_pdu::rdp::{ClientInfoPdu, server_error_info, server_license, server_redirection, vc};
+    use ironrdp_pdu::rdp::{ClientInfoPdu, rdstls, server_error_info, server_license, server_redirection, vc};
     use ironrdp_pdu::x224::X224;
     use ironrdp_pdu::{bitmap, codecs, fast_path, gcc, input, pcb, surface_commands};
 
@@ -1502,6 +1773,9 @@ pub fn message_decoding_invariants(data: &[u8]) {
     decode_size_invariant_one!(data, server_error_info::ServerSetErrorInfoPdu);
     decode_size_invariant_one!(data, server_redirection::ServerRedirectionPdu);
     decode_size_invariant_one!(data, server_redirection::StandardSecurityServerRedirection);
+    decode_size_invariant_one!(data, rdstls::RdstlsCapabilities);
+    decode_size_invariant_one!(data, rdstls::RdstlsPasswordAuthenticationRequest);
+    decode_size_invariant_one!(data, rdstls::RdstlsAuthenticationResponse);
 
     // Capability sharing. `ShareControlHeader` transits through `CapabilitySet`'s
     // encoder via the Active variants, so the same encoder path exercises both.
@@ -1674,6 +1948,87 @@ pub fn egfx_rfx_decode(data: &[u8]) {
     }
 }
 
+/// Panic, sanitizer, and differential executor oracle for the RemoteFX Progressive decoder
+/// ([MS-RDPEGFX 2.2.4.2]).
+///
+/// The first four bytes choose the surface width and height, and the rest is fed as a progressive
+/// bitmap stream to the sequential decoder and two distinct [`TileExecutor`] implementations.
+///
+/// # Panics
+///
+/// Panics (reporting the bug to libFuzzer) when an executor decoder disagrees with the sequential
+/// decoder on success, decoded tiles, or error message.
+///
+/// [MS-RDPEGFX 2.2.4.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/fc5e73c6-5321-41f7-ac00-027f7517a7a5
+#[expect(clippy::panic, reason = "panic is the libFuzzer bug-reporting mechanism")]
+pub fn egfx_progressive_decode(data: &[u8]) {
+    use ironrdp_graphics::progressive::{ProgressiveDecoder, TileExecutor, TileJob};
+
+    struct ReverseExecutor;
+    impl TileExecutor for ReverseExecutor {
+        fn run(&self, jobs: &mut [TileJob<'_>]) {
+            for job in jobs.iter_mut().rev() {
+                job.run();
+            }
+        }
+    }
+
+    struct PartialDoubleExecutor;
+    impl TileExecutor for PartialDoubleExecutor {
+        fn run(&self, jobs: &mut [TileJob<'_>]) {
+            for job in jobs.iter_mut().step_by(2) {
+                job.run();
+                job.run();
+            }
+        }
+    }
+
+    let [w0, w1, h0, h1, stream @ ..] = data else {
+        return;
+    };
+    let width = u16::from_le_bytes([*w0, *w1]);
+    let height = u16::from_le_bytes([*h0, *h1]);
+
+    let mut serial = ProgressiveDecoder::new();
+    let mut reverse = ProgressiveDecoder::with_executor(Box::new(ReverseExecutor));
+    let mut partial = ProgressiveDecoder::with_executor(Box::new(PartialDoubleExecutor));
+
+    let expected = serial.decode_bitmap(1, 0, width, height, stream);
+    let results = [
+        ("reverse", reverse.decode_bitmap(1, 0, width, height, stream)),
+        ("partial_double", partial.decode_bitmap(1, 0, width, height, stream)),
+    ];
+
+    // oracle: mutant executor/serial decode divergence or wire-order error mismatch on untrusted input
+    for (name, res) in results {
+        match (&expected, res) {
+            (Ok(expected_tiles), Ok(actual_tiles)) => {
+                assert_eq!(actual_tiles.len(), expected_tiles.len(), "{name}: tile count mismatch");
+                for (a, b) in actual_tiles.iter().zip(expected_tiles.iter()) {
+                    assert_eq!(
+                        (a.x_idx, a.y_idx, &a.update_rectangles, &a.pixels),
+                        (b.x_idx, b.y_idx, &b.update_rectangles, &b.pixels),
+                        "{name}: decoded tile mismatch"
+                    );
+                }
+            }
+            (Err(expected_err), Err(actual_err)) => {
+                assert_eq!(
+                    actual_err.to_string(),
+                    expected_err.to_string(),
+                    "{name}: error mismatch"
+                );
+            }
+            (Ok(_), Err(actual_err)) => {
+                panic!("{name}: executor failed where serial succeeded: {actual_err}");
+            }
+            (Err(expected_err), Ok(_)) => {
+                panic!("{name}: executor succeeded where serial failed: {expected_err}");
+            }
+        }
+    }
+}
+
 /// Surface-lifecycle state-machine oracle for the EGFX graphics pipeline client.
 ///
 /// Sibling of [`egfx_multi_frame`] with two distinct properties:
@@ -1701,7 +2056,7 @@ pub fn egfx_rfx_decode(data: &[u8]) {
 ///
 /// - Client retains a surface after `DeleteSurface` (model removed it, client did not).
 /// - Client clobbers `is_mapped` on a surface that did not receive `MapSurfaceToOutput`.
-/// - Client fails to clear all surfaces on `ResetGraphics`.
+/// - Client drops a surface on `ResetGraphics`.
 /// - Client increments `total_frames_decoded` on a PDU other than `EndFrame`.
 ///
 /// The model encodes the implementation's current documented behavior (e.g.,
@@ -1799,9 +2154,9 @@ pub fn egfx_surface_state(data: &[u8]) {
         fn apply(&mut self, pdu: &GfxPdu) {
             match pdu {
                 GfxPdu::ResetGraphics(_) => {
-                    // Per `handle_reset_graphics`: implicitly destroys all surfaces.
-                    // `total_frames_decoded` is NOT reset (running counter survives).
-                    self.surfaces.clear();
+                    // MS-RDPEGFX 3.3.5.14: a reset resizes only the Graphics Output Buffer, so
+                    // surfaces outlive it with their mappings. `total_frames_decoded` is NOT reset
+                    // (running counter survives).
                 }
                 GfxPdu::CreateSurface(p) => {
                     // Per `handle_create_surface`: zero-dimension surfaces are silently
@@ -1963,5 +2318,723 @@ pub fn rdpsnd_codec_decode(data: &[u8]) {
     if let Ok(mut encoder) = AudioEncoder::new(&format) {
         let mut encoded = Vec::new();
         encoder.encode(&pcm, &mut encoded);
+    }
+}
+
+/// Panic oracle for the NSCodec decoder ([MS-RDPNSC 2.2.2]).
+///
+/// The first two bytes give the width and height, kept below 256 so the planes the decoder
+/// allocates stay small; the rest is the compressed bitmap stream.
+/// A successful decode must yield four bytes per pixel.
+///
+/// [MS-RDPNSC 2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpnsc/412416a7-6721-440d-ac4b-1d1311c85cb5
+pub fn nscodec_decode(data: &[u8]) {
+    let [width, height, stream @ ..] = data else {
+        return;
+    };
+    let (width, height) = (u16::from(*width), u16::from(*height));
+    if let Ok(pixels) = ironrdp_graphics::nscodec::decode(stream, width, height) {
+        assert_eq!(pixels.len(), usize::from(width) * usize::from(height) * 4);
+    }
+}
+
+/// Multiparty channel oracle ([MS-RDPEMC]).
+///
+/// Decodes the input as a channel message of packed orders and feeds it to the client and server
+/// processors; every order decoded must encode and decode back to an equal order.
+///
+/// [MS-RDPEMC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
+pub fn encomsp_decode(data: &[u8]) {
+    use ironrdp_assistance::encomsp::client::{EncomspClient, EncomspClientHandler};
+    use ironrdp_assistance::encomsp::pdu::{ChangeParticipantControlLevelPdu, EncomspOrder, decode_orders};
+    use ironrdp_assistance::encomsp::server::{EncomspServer, EncomspServerHandler};
+    use ironrdp_svc::SvcProcessor as _;
+
+    if let Ok(orders) = decode_orders(data) {
+        for order in orders {
+            // A decoded order is never larger than the bytes it came from, so its ORDER_HDR Length fits.
+            let encoded = ironrdp_core::encode_vec(&order).expect("a decoded encomsp order must encode");
+            let decoded: EncomspOrder = ironrdp_core::decode(&encoded).expect("an encoded encomsp order must decode");
+            assert_eq!(decoded, order, "an encomsp order changed across encoding and decoding");
+        }
+    }
+
+    let _ = EncomspClient::new(Box::new(FuzzEncomspHandler)).process(data);
+    let _ = EncomspServer::new(Box::new(FuzzEncomspHandler)).process(data);
+    return;
+
+    #[derive(Debug)]
+    struct FuzzEncomspHandler;
+
+    impl EncomspClientHandler for FuzzEncomspHandler {}
+
+    impl EncomspServerHandler for FuzzEncomspHandler {
+        fn change_participant_control_level(&mut self, _pdu: ChangeParticipantControlLevelPdu) -> Vec<EncomspOrder> {
+            Vec::new()
+        }
+    }
+}
+
+/// Keyboard layout oracle.
+///
+/// The first two bytes pick a layout; each following pair is a scancode and flags: bit 0 the `E0`
+/// prefix, bit 1 the `E1` prefix, bit 2 a release, and bit 3 a Synchronize event whose lock keys are
+/// bits 4 to 7. A key that types text is never also a pending dead key, and only held keys come up.
+pub fn keyboard_layout_events(data: &[u8]) {
+    use ironrdp_keyboard_layout::{Keyboard, Layout, LockKeys, Scancode};
+
+    let [high, low, events @ ..] = data else {
+        return;
+    };
+    let count = Layout::all().count();
+    let index = usize::from(u16::from_be_bytes([*high, *low])) % count;
+    let layout = Layout::all().nth(index).expect("the index is below the layout count");
+    let mut keyboard = Keyboard::new(layout);
+    let mut held = std::collections::HashSet::new();
+    for event in events.chunks_exact(2) {
+        let [code, flags] = [event[0], event[1]];
+        if flags & 0x08 != 0 {
+            keyboard.synchronize(LockKeys {
+                caps_lock: flags & 0x10 != 0,
+                num_lock: flags & 0x20 != 0,
+                scroll_lock: flags & 0x40 != 0,
+                kana_lock: flags & 0x80 != 0,
+            });
+            held.clear();
+            continue;
+        }
+        let scancode = Scancode {
+            code,
+            extended: flags & 0x01 != 0,
+            extended1: flags & 0x02 != 0,
+        };
+        // Both prefix flags name the E1 key, as they do for the keyboard.
+        if flags & 0x04 != 0 {
+            let released = keyboard.release(scancode).is_some();
+            assert_eq!(released, held.remove(&scancode.prefixed()));
+        } else if let Some(down) = keyboard.press(scancode) {
+            assert!(down.dead.is_none() || down.text.is_empty());
+            held.insert(scancode.prefixed());
+        }
+    }
+}
+
+/// Drawing order oracle ([MS-RDPEGDI] 2.2.2).
+///
+/// The first byte picks the framing (slow-path or Fast-Path Orders update). The rest is an orders
+/// update; one decoder then reads it a second time, so orders decode against the primary-order
+/// state the first pass left behind, as consecutive updates do. A first pass that fails leaves the
+/// decoder failed, so the decoder is reset before the second pass in that case.
+///
+/// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
+pub fn drawing_orders_decode(data: &[u8]) {
+    use ironrdp_core::ReadCursor;
+    use ironrdp_pdu::orders::OrderDecoder;
+
+    let Some((&selector, update)) = data.split_first() else {
+        return;
+    };
+    let mut decoder = OrderDecoder::new();
+    for _ in 0..2 {
+        let mut src = ReadCursor::new(update);
+        let result = if selector & 0x01 == 0 {
+            decoder.decode_slow_path_update(&mut src)
+        } else {
+            decoder.decode_fast_path_update(&mut src)
+        };
+        if result.is_err() {
+            decoder.reset();
+        }
+    }
+}
+
+/// Remote Assistance oracle ([MS-RA], [MS-RAI]).
+///
+/// Feeds the input to the invitation parser, as text and as bytes, to the expert blob parser, to the PassStub decryption,
+/// to the channel PDU decoder, and to both channel processors after their handshakes started.
+pub fn remdesk_decode(data: &[u8]) {
+    use ironrdp_assistance::invitation::{ExpertBlob, Invitation, decrypt_pass_stub};
+    use ironrdp_assistance::remdesk::{
+        RaErrorCode, RaProtocolVersion, RemdeskClient, RemdeskClientConfig, RemdeskClientHandler, RemdeskPdu,
+        RemdeskServer, RemdeskServerHandler,
+    };
+    use ironrdp_svc::SvcProcessor as _;
+
+    let _ = Invitation::parse_bytes(data, Some("password"));
+    if let Ok(text) = core::str::from_utf8(data) {
+        let _ = Invitation::parse(text, None);
+        let _ = ExpertBlob::parse(text);
+    }
+    let _ = decrypt_pass_stub("password", data);
+    let _ = ironrdp_core::decode::<RemdeskPdu>(data);
+
+    for version in [RaProtocolVersion::V1, RaProtocolVersion::V2] {
+        let config = RemdeskClientConfig {
+            version,
+            ra_connection_string: "connection".to_owned(),
+            expert_name: "expert".to_owned(),
+            encrypted_pass_stub: vec![0; 16],
+        };
+        let mut client = RemdeskClient::new(config, Box::new(FuzzRemdeskHandler));
+        let _ = client.start();
+        let _ = client.process(data);
+    }
+
+    let mut server = RemdeskServer::new(Box::new(FuzzRemdeskHandler));
+    let _ = server.start();
+    let _ = server.process(data);
+    return;
+
+    struct FuzzRemdeskHandler;
+
+    impl RemdeskClientHandler for FuzzRemdeskHandler {}
+
+    impl RemdeskServerHandler for FuzzRemdeskHandler {
+        fn authenticate(&mut self, _ra_connection_string: &str, _expert_blob: &str) -> RaErrorCode {
+            RaErrorCode::NO_ERROR
+        }
+
+        fn verify_password(&mut self, _expert_blob: &str, _encrypted_password: Option<&[u8]>) -> RaErrorCode {
+            RaErrorCode::NO_ERROR
+        }
+    }
+}
+
+/// Decodes hostile bytes as each Nano transport wire structure, and re-decodes what the encoder writes back.
+///
+/// A structure the decoder accepts must encode again into bytes it accepts and that read back the same.
+/// The encoder writes the structure alone; where the decoder also checks the bytes around it, they are added back as
+/// the wire carries them before the second decode.
+pub fn rdpnano_pdu_round_trip(data: &[u8]) {
+    use ironrdp_rdpnano::{
+        bridge, conctrl, fec, fin, handshake, keepalive, mux, prober, rate_init, rtp, sequencer, signaling, smiles,
+        stream_header, urcp,
+    };
+
+    /// A channel transfer request shorter than this is refused by the client, so a host pads a short one.
+    const CHANNEL_TRANSFER_REQUEST_MIN_SIZE: usize = 16;
+
+    macro_rules! round_trip {
+        ($payload:expr, $ty:ty) => {
+            round_trip!($payload, $ty, |_: &mut Vec<u8>| {})
+        };
+        ($payload:expr, $ty:ty, $frame:expr) => {{
+            if let Ok(pdu) = ironrdp_core::decode::<$ty>($payload) {
+                let mut encoded = ironrdp_core::encode_vec(&pdu)
+                    .unwrap_or_else(|e| panic!("{}: decoded value failed to encode: {e}", stringify!($ty)));
+                ($frame)(&mut encoded);
+                let again = ironrdp_core::decode::<$ty>(&encoded)
+                    .unwrap_or_else(|e| panic!("{}: encoded bytes failed to decode: {e}", stringify!($ty)));
+                assert_eq!(pdu, again, "{}: round trip changed the value", stringify!($ty));
+            }
+        }};
+    }
+
+    let Some((selector, payload)) = data.split_first() else {
+        return;
+    };
+
+    match selector % 28 {
+        0 => round_trip!(payload, bridge::SharedPortClose),
+        1 => round_trip!(payload, conctrl::CapsAdvertisePdu),
+        2 => round_trip!(payload, conctrl::CapsConfirmPdu),
+        3 => round_trip!(payload, conctrl::ChannelTransferRequestPdu, |encoded: &mut Vec<u8>| {
+            encoded.resize(encoded.len().max(CHANNEL_TRANSFER_REQUEST_MIN_SIZE), 0);
+        }),
+        4 => round_trip!(payload, conctrl::ChannelTransferResponsePdu),
+        5 => round_trip!(payload, conctrl::ConnectionControlCaps),
+        6 => round_trip!(payload, conctrl::MultitransportInitiate),
+        7 => round_trip!(payload, conctrl::MultitransportInitiatePdu),
+        8 => round_trip!(payload, conctrl::MultitransportResponsePdu),
+        // The header is followed by its symbol, which the decoder requires but does not keep.
+        9 => round_trip!(payload, fec::FecSymbolHeader, |encoded: &mut Vec<u8>| {
+            encoded.resize(fec::HEADER_SIZE + fec::SYMBOL_SIZE, 0);
+        }),
+        10 => round_trip!(payload, fin::FinPdu),
+        11 => round_trip!(payload, handshake::ConnectionHandshakePdu),
+        12 => round_trip!(payload, keepalive::KeepAlivePdu),
+        13 => round_trip!(payload, mux::MuxControlPdu),
+        14 => round_trip!(payload, prober::ProberPdu),
+        15 => round_trip!(payload, rate_init::RateControlInitPdu),
+        16 => round_trip!(payload, rtp::RtpPacket<'_>),
+        17 => round_trip!(payload, sequencer::SequencerHeader),
+        18 => round_trip!(payload, signaling::IceInfoPdu),
+        19 => round_trip!(payload, signaling::ListenerOpenRequest),
+        20 => round_trip!(payload, signaling::RendezvousOpen),
+        21 => round_trip!(payload, signaling::SideTransportConfigPdu),
+        22 => round_trip!(payload, smiles::SmilesHeader),
+        23 => round_trip!(payload, stream_header::StreamIntegrityHeader),
+        24 => round_trip!(payload, urcp::FecAck),
+        25 => round_trip!(payload, urcp::UrcpAck),
+        26 => round_trip!(payload, urcp::UrcpPacket),
+        _ => {
+            let mut packet = payload.to_vec();
+            let _ = ironrdp_rdpnano::raw_udp::decode_packet(&mut packet);
+        }
+    }
+}
+
+/// Feeds hostile datagrams to the Nano connection, the side transport connection and the side stream reader, which
+/// must neither panic nor stop answering.
+pub fn rdpnano_connection(data: &[u8]) {
+    use arbitrary::{Arbitrary as _, Unstructured};
+    use ironrdp_rdpnano::connection::{ConnectionConfig, NanoConnection, Role};
+    use ironrdp_rdpnano::side_connection::{SideTransportConfig, SideTransportConnection};
+    use ironrdp_rdpnano::side_stream::SideStreamReader;
+
+    #[derive(Debug, arbitrary::Arbitrary)]
+    enum Step {
+        /// A datagram for the Nano connection.
+        Nano(Vec<u8>),
+        /// A link packet for the side transport.
+        Side(Vec<u8>),
+        /// A payload for the side stream reader.
+        Stream(Vec<u8>),
+        /// Move the clock forward and let timers fire.
+        Advance(u16),
+    }
+
+    let mut unstructured = Unstructured::new(data);
+    let Ok(role) = bool::arbitrary(&mut unstructured) else {
+        return;
+    };
+    let role = if role { Role::Client } else { Role::Server };
+    let mut now_ms = 0u64;
+    let mut nano = NanoConnection::new(ConnectionConfig::new(role, 1));
+    if role == Role::Client {
+        let _ = nano.connect(now_ms);
+    }
+    let mut side = SideTransportConnection::new(SideTransportConfig::client([0; 32], [0; 16], 1), now_ms);
+    let _ = side.start(now_ms);
+    let mut stream = SideStreamReader::new(true);
+
+    let Ok(steps) = Vec::<Step>::arbitrary(&mut unstructured) else {
+        return;
+    };
+    for step in steps {
+        match step {
+            Step::Nano(datagram) => drop(nano.handle_datagram(now_ms, &datagram)),
+            Step::Side(packet) => drop(side.handle_link_packet(now_ms, &packet)),
+            Step::Stream(payload) => {
+                let _ = stream.push(&payload);
+                while stream.read().is_some() {}
+            }
+            Step::Advance(ms) => {
+                now_ms += u64::from(ms);
+                let _ = nano.handle_timeout(now_ms);
+                let _ = side.handle_timeout(now_ms);
+            }
+        }
+        while nano.poll_transmit().is_some() {}
+        while nano.poll_event().is_some() {}
+        while let Ok(Some(_)) = side.poll_transmit(now_ms) {}
+        while side.poll_event().is_some() {}
+        while side.read().is_some() {}
+    }
+}
+
+/// Feeds the ICE parsers of `ironrdp-rdpnano-tokio` text a session host or the orchestration service supplies.
+///
+/// The first byte picks the parser: the JSON session description of an ICE info PDU, an SDP candidate attribute, or
+/// the orchestration's `iceServersConfig`.
+/// What the session description and candidate parsers accept must write out again into text they accept, and whose
+/// second reading writes out the same text: the writers normalize, so the first reading may differ from the second.
+pub fn rdpnano_ice_parse(data: &[u8]) {
+    use ironrdp_rdpnano_tokio::ice::{IceCandidate, IceSessionDescription, parse_ice_servers};
+
+    let Some((&selector, rest)) = data.split_first() else {
+        return;
+    };
+    match selector % 3 {
+        0 => {
+            let Ok(description) = IceSessionDescription::from_json(rest) else {
+                return;
+            };
+            let written = description.to_json();
+            let reread =
+                IceSessionDescription::from_json(&written).expect("the written session description reads back");
+            assert_eq!(reread.to_json(), written, "the written session description is stable");
+            let _ = description.to_sdp_candidates();
+        }
+        1 => {
+            let Ok(attribute) = core::str::from_utf8(rest) else {
+                return;
+            };
+            let Some(candidate) = IceCandidate::from_sdp(attribute) else {
+                return;
+            };
+            let written = candidate.to_sdp().expect("a candidate read from SDP writes SDP");
+            let reread = IceCandidate::from_sdp(&written).expect("the written candidate reads back");
+            assert_eq!(
+                reread.to_sdp().as_deref(),
+                Some(written.as_str()),
+                "the written candidate is stable"
+            );
+        }
+        _ => {
+            let Ok(config) = serde_json::from_slice::<serde_json::Value>(rest) else {
+                return;
+            };
+            for server in parse_ice_servers(&config) {
+                assert!(!server.address.is_empty(), "a kept ICE server has an address");
+                let _ = server.url();
+            }
+        }
+    }
+}
+
+/// Feeds DirectStream graphics PDUs to the decoder and to the DsGfx client, which must neither panic nor stop
+/// answering.
+///
+/// Each PDU the decoder accepts must encode, and the encoded bytes must decode into the same PDU.
+pub fn directstream_dsgfx(data: &[u8]) {
+    use arbitrary::{Arbitrary as _, Unstructured};
+    use ironrdp_directstream::dsgfx::client::{DsGfxClient, DsGfxHandler, NegotiatedCapabilities, TargetRect};
+    use ironrdp_directstream::dsgfx::pdu::{DsGfxPdu, Size, StreamCreatePdu, StreamId};
+    use ironrdp_dvc::DvcProcessor as _;
+
+    #[derive(Debug, arbitrary::Arbitrary)]
+    enum Step {
+        /// A payload the server sends on the channel.
+        Pdu(Vec<u8>),
+        /// A media channel DirectStream reports available.
+        MediaChannel(Vec<u8>),
+        /// The channel closes, and opens again.
+        Reopen,
+    }
+
+    struct Ignore;
+
+    impl DsGfxHandler for Ignore {
+        fn capabilities_confirmed(&mut self, _: &NegotiatedCapabilities) {}
+        fn stream_announced(&mut self, _: &StreamCreatePdu) {}
+        fn present_stream(&mut self, _: StreamId, _: &[u8], _: TargetRect) {}
+        fn move_stream(&mut self, _: StreamId, _: TargetRect) {}
+        fn start_stream(&mut self, _: StreamId) {}
+        fn stop_stream(&mut self, _: StreamId) {}
+        fn destroy_stream(&mut self, _: StreamId) {}
+        fn resize_output(&mut self, _: Size) {}
+    }
+
+    let mut client = DsGfxClient::new(Box::new(Ignore));
+    let _ = client.start(1);
+    let Ok(steps) = Vec::<Step>::arbitrary(&mut Unstructured::new(data)) else {
+        return;
+    };
+    for step in steps {
+        match step {
+            Step::Pdu(payload) => {
+                if let Ok(pdu) = ironrdp_core::decode::<DsGfxPdu>(&payload) {
+                    let encoded = ironrdp_core::encode_vec(&pdu).expect("a decoded DsGfx PDU encodes");
+                    let again = ironrdp_core::decode::<DsGfxPdu>(&encoded).expect("an encoded DsGfx PDU decodes");
+                    assert_eq!(pdu, again, "a DsGfx PDU round trip changed the value");
+                }
+                client
+                    .process(1, &payload)
+                    .expect("the DsGfx client ignores malformed PDUs");
+            }
+            Step::MediaChannel(name) => client.media_channel_available(&name),
+            Step::Reopen => {
+                client.close(1);
+                let _ = client.start(1);
+            }
+        }
+    }
+}
+
+/// Feeds the DirectStream signalling parsers text the orchestration service, the calling service, or the session host's
+/// SDP answer supplies.
+///
+/// The first byte picks the parser.
+/// What the Trouter frame and SDP fingerprint parsers accept must write out into text they read back as the same value.
+pub fn directstream_signaling_parse(data: &[u8]) {
+    use ironrdp_directstream::ngc;
+    use ironrdp_directstream::orchestration::{self, ClientSettings, ServerCapabilities};
+    use ironrdp_directstream::pin::{CertificatePin, Fingerprint};
+    use ironrdp_directstream::sdp::{DataAnswer, DataProtocol, DataProtocols, IceCandidate, SessionDescription};
+    use ironrdp_directstream::trouter::{ConnectionInfo, Frame, TrouterRequest};
+
+    let Some((&selector, rest)) = data.split_first() else {
+        return;
+    };
+    let Ok(text) = core::str::from_utf8(rest) else {
+        return;
+    };
+    match selector % 6 {
+        0 => {
+            let Ok(Some(server)) = ServerCapabilities::from_protocol_config_response_str(text) else {
+                return;
+            };
+            let _ = server.skip_legacy_protocol_version();
+            for pinning_requested in [false, true] {
+                let _ = orchestration::negotiate(&server, &ClientSettings::default(), pinning_requested);
+            }
+        }
+        1 => {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+                let _ = ClientSettings::from_json(&value);
+                let _ = ConnectionInfo::from_json(&value);
+                if let Some(answer) = ngc::find_sdp_answer(&value) {
+                    let _ = DataAnswer::from_sdp(answer);
+                }
+            }
+            let _ = TrouterRequest::from_json(text);
+            let _ = ngc::callback_name(text, "call");
+        }
+        2 => {
+            let Ok(frame) = Frame::parse(text) else {
+                return;
+            };
+            let _ = frame.as_event();
+            let reread = Frame::parse(&frame.encode()).expect("a written Trouter frame reads back");
+            assert_eq!(reread, frame, "a Trouter frame round trip changed the value");
+        }
+        3 => {
+            let _ = SessionDescription::parse(text);
+            if let Ok(answer) = DataAnswer::from_sdp(text) {
+                for offered in [DataProtocols::SCTP, DataProtocols::RTP, DataProtocols::BOTH] {
+                    let _ = answer.selected_protocol(offered, DataProtocol::Sctp);
+                }
+            }
+        }
+        4 => {
+            let _ = DataProtocols::parse(text);
+            if let Some(candidate) = IceCandidate::parse(text) {
+                let _ = candidate.to_attribute_value();
+            }
+            if let Some(fingerprint) = Fingerprint::from_sdp_value(text) {
+                let reread = Fingerprint::from_sdp_value(&fingerprint.to_sdp_value())
+                    .expect("a written SDP fingerprint reads back");
+                assert_eq!(
+                    reread.as_bytes(),
+                    fingerprint.as_bytes(),
+                    "an SDP fingerprint round trip changed the value"
+                );
+            }
+        }
+        _ => {
+            if let Ok(pin) = CertificatePin::from_base64(text) {
+                let _ = pin.verify(rest);
+                let _ = pin.fingerprint();
+            }
+        }
+    }
+}
+
+/// Feeds the DirectStream media parsers datagrams a peer supplies: SRTP and SRTCP, the video's RTP and H.264
+/// payloads, and the RTP data mode's data packets, NACKs and retransmissions.
+///
+/// They must not panic, what an SRTP sender protects its receiver must unprotect into the same packet, and the H.264
+/// depacketizer must hold at most one access unit's budget.
+pub fn directstream_media(data: &[u8]) {
+    use arbitrary::{Arbitrary as _, Unstructured};
+    use core::time::Duration;
+    use ironrdp_directstream::rtp::{H264Depacketizer, MAX_ACCESS_UNIT, RtpPacket};
+    use ironrdp_directstream::srtp::{DtlsSide, SrtcpReceiver, SrtpProfile, SrtpReceiver, SrtpSender};
+    use ironrdp_directstream::xdata::{
+        DataDepacketizer, DataPacketHeader, GenericNack, ReceiverConfig, RtpDataReceiver, RtpDataSender, SenderConfig,
+        rtcp_packets,
+    };
+    use std::time::Instant;
+
+    #[derive(Debug, arbitrary::Arbitrary)]
+    enum Step {
+        /// An SRTP packet, and the same bytes as an RTP packet to protect and unprotect again.
+        Srtp(bool, Vec<u8>),
+        /// An SRTCP packet.
+        Srtcp(bool, Vec<u8>),
+        /// An RTP packet of the video media channel.
+        Video(Vec<u8>),
+        /// An RTP packet of the data channel in RTP mode.
+        Data(Vec<u8>),
+        /// An RTCP compound packet for the data channel's sender.
+        Rtcp(Vec<u8>),
+        /// A data packet for the depacketizer alone.
+        DataPacket(Vec<u8>),
+        /// Move the clock forward and let timers fire.
+        Advance(u16),
+    }
+
+    let material: Vec<u8> = (0..=u8::MAX).collect();
+    let profile = |gcm: bool| {
+        if gcm {
+            SrtpProfile::AeadAes256Gcm
+        } else {
+            SrtpProfile::Aes128CmHmacSha1_80
+        }
+    };
+    let mut now = Instant::now();
+    // Receivers that keep their sources across steps, up to their bound.
+    let mut srtp_receivers = [false, true].map(|gcm| {
+        SrtpReceiver::with_profile(
+            profile(gcm),
+            &material[..profile(gcm).keying_material_len()],
+            DtlsSide::Client,
+        )
+        .expect("SRTP keys")
+    });
+    let mut depacketizer = H264Depacketizer::new();
+    let mut data_depacketizer = DataDepacketizer::new();
+    let mut receiver = RtpDataReceiver::new(ReceiverConfig::new(1));
+    let Ok(mut sender) = RtpDataSender::new(SenderConfig {
+        ssrc: 2,
+        rtx_ssrc: 3,
+        data_id: 1,
+        initial_sequence: 0,
+        initial_rtx_sequence: 0,
+        history: 64,
+    }) else {
+        return;
+    };
+    let _ = sender.send(&[0; 4096], 0);
+
+    let Ok(steps) = Vec::<Step>::arbitrary(&mut Unstructured::new(data)) else {
+        return;
+    };
+    for step in steps {
+        match step {
+            Step::Srtp(gcm, packet) => {
+                let profile = profile(gcm);
+                let material = &material[..profile.keying_material_len()];
+                let receiver = || SrtpReceiver::with_profile(profile, material, DtlsSide::Client).expect("SRTP keys");
+                let persistent = &mut srtp_receivers[usize::from(gcm)];
+                let _ = receiver().unprotect(&packet);
+                let _ = persistent.unprotect(&packet);
+                let mut sender = SrtpSender::with_profile(profile, material, DtlsSide::Server).expect("SRTP keys");
+                if let Ok(protected) = sender.protect(&packet) {
+                    let _ = persistent.unprotect(&protected);
+                    let unprotected = receiver()
+                        .unprotect(&protected)
+                        .expect("an SRTP packet the peer protected unprotects");
+                    assert_eq!(unprotected, packet, "an SRTP round trip changed the packet");
+                }
+            }
+            Step::Srtcp(gcm, packet) => {
+                let profile = profile(gcm);
+                let material = &material[..profile.keying_material_len()];
+                let mut receiver =
+                    SrtcpReceiver::with_profile(profile, material, DtlsSide::Client).expect("SRTCP keys");
+                let _ = receiver.unprotect(&packet);
+            }
+            Step::Video(packet) => {
+                if let Some(packet) = RtpPacket::parse(&packet) {
+                    let _ = depacketizer.push(&packet);
+                    assert!(
+                        depacketizer.buffered_len() <= MAX_ACCESS_UNIT,
+                        "the H.264 depacketizer exceeded its budget"
+                    );
+                }
+            }
+            Step::Data(packet) => {
+                if let Ok((header, _)) = DataPacketHeader::decode(&packet) {
+                    let _ = header.len();
+                }
+                if receiver.receive(&packet, now).is_err() {
+                    receiver = RtpDataReceiver::new(ReceiverConfig::new(1));
+                }
+            }
+            Step::Rtcp(compound) => {
+                for packet in rtcp_packets(&compound) {
+                    let _ = GenericNack::decode(packet);
+                }
+                let _ = sender.handle_rtcp(&compound);
+                let _ = sender.probe_tail();
+            }
+            Step::DataPacket(packet) => {
+                if data_depacketizer.push(&packet).is_err() {
+                    data_depacketizer = DataDepacketizer::new();
+                }
+            }
+            Step::Advance(ms) => {
+                now += Duration::from_millis(u64::from(ms));
+                if receiver.handle_timeout(now).is_err() {
+                    receiver = RtpDataReceiver::new(ReceiverConfig::new(1));
+                }
+            }
+        }
+    }
+}
+
+/// Feeds the SRTP and SRTCP receivers of every profile packets a peer supplies, and protects the same bytes as an RTP
+/// or RTCP packet to unprotect them again.
+///
+/// The input is a sequence of records: a selector byte, a big-endian 16-bit length, and that many packet bytes (fewer
+/// when the input ends first).
+/// The selector modulo 6 picks the profile (modulo 3) and SRTP or SRTCP.
+///
+/// Nothing may panic, a fresh receiver must unprotect what a fresh sender protected into the same packet, and what a
+/// receiver keyed for the peer accepts must be what the peer's sender protected.
+pub fn srtp(data: &[u8]) {
+    use ironrdp_srtp::{DtlsSide, SrtcpReceiver, SrtcpSender, SrtpProfile, SrtpReceiver, SrtpSender};
+
+    const PROFILES: [SrtpProfile; 3] = [
+        SrtpProfile::Aes128CmHmacSha1_80,
+        SrtpProfile::AeadAes128Gcm,
+        SrtpProfile::AeadAes256Gcm,
+    ];
+
+    let material: Vec<u8> = (0..=u8::MAX).collect();
+    let material = |profile: SrtpProfile| &material[..profile.keying_material_len()];
+    let media_pair = |profile: SrtpProfile| {
+        (
+            SrtpSender::with_profile(profile, material(profile), DtlsSide::Server).expect("SRTP keys"),
+            SrtpReceiver::with_profile(profile, material(profile), DtlsSide::Client).expect("SRTP keys"),
+        )
+    };
+    let control_pair = |profile: SrtpProfile| {
+        (
+            SrtcpSender::with_profile(profile, material(profile), DtlsSide::Server).expect("SRTCP keys"),
+            SrtcpReceiver::with_profile(profile, material(profile), DtlsSide::Client).expect("SRTCP keys"),
+        )
+    };
+    // Contexts that keep their sources, rollover counters and replay windows across records.
+    let mut media_contexts = PROFILES.map(media_pair);
+    let mut control_contexts = PROFILES.map(control_pair);
+
+    let mut rest = data;
+    while let [selector, high, low, tail @ ..] = rest {
+        let len = usize::from(u16::from_be_bytes([*high, *low])).min(tail.len());
+        let (packet, tail) = tail.split_at(len);
+        rest = tail;
+        let index = usize::from(*selector % 3);
+        let profile = PROFILES[index];
+
+        if *selector % 6 < 3 {
+            let (sender, receiver) = &mut media_contexts[index];
+            let _ = receiver.unprotect(packet);
+            if let Ok(protected) = sender.protect(packet) {
+                if let Ok(unprotected) = receiver.unprotect(&protected) {
+                    assert_eq!(
+                        unprotected, packet,
+                        "an SRTP receiver accepted another packet than was sent"
+                    );
+                }
+            }
+            let (mut sender, mut receiver) = media_pair(profile);
+            if let Ok(protected) = sender.protect(packet) {
+                let unprotected = receiver
+                    .unprotect(&protected)
+                    .expect("an SRTP packet the peer protected unprotects");
+                assert_eq!(unprotected, packet, "an SRTP round trip changed the packet");
+            }
+        } else {
+            let (sender, receiver) = &mut control_contexts[index];
+            let _ = receiver.unprotect(packet);
+            if let Ok(protected) = sender.protect(packet) {
+                if let Ok(unprotected) = receiver.unprotect(&protected) {
+                    assert_eq!(
+                        unprotected, packet,
+                        "an SRTCP receiver accepted another packet than was sent"
+                    );
+                }
+            }
+            let (mut sender, mut receiver) = control_pair(profile);
+            if let Ok(protected) = sender.protect(packet) {
+                let unprotected = receiver
+                    .unprotect(&protected)
+                    .expect("an SRTCP packet the peer protected unprotects");
+                assert_eq!(unprotected, packet, "an SRTCP round trip changed the packet");
+            }
+        }
     }
 }

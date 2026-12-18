@@ -4,11 +4,11 @@ use ironrdp_rdpdr::pdu::efs::{
 };
 use ironrdp_server::RdpdrServerMessage;
 
-/// One value per `RdpdrServerMessage` variant, matching `ironrdp-rdpdr::server::RdpdrServer`'s
-/// fourteen `drive_*` methods. `RdpServer::dispatch_server_events` matches this enum
-/// exhaustively (no wildcard arm) to route each variant to its `drive_*` call; this test
-/// exercises the same exhaustive match here so that a future variant added to one side
-/// without the other fails to compile instead of silently falling through a wildcard.
+/// One value per `RdpdrServerMessage` variant, matching `ironrdp-rdpdr::server::RdpdrServer`'s fourteen `drive_*`
+/// methods.
+/// `RdpdrServer::drive_request` matches this enum exhaustively (no wildcard arm) to route each variant to its `drive_*`
+/// call; this test exercises the same exhaustive match here so that a future variant added to one side without the
+/// other fails to compile instead of silently falling through a wildcard.
 fn all_variants() -> Vec<RdpdrServerMessage> {
     vec![
         RdpdrServerMessage::Create {

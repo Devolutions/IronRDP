@@ -4,6 +4,8 @@ use ironrdp_pdu::codecs::clearcodec::{
     ClearCodecBitmapStream, FLAG_CACHE_RESET, FLAG_GLYPH_HIT, FLAG_GLYPH_INDEX, RgbRunSegment, encode_residual_layer,
 };
 
+use rstest::rstest;
+
 // ============================================================================
 // Helpers
 // ============================================================================
@@ -495,11 +497,15 @@ fn session_encoder_decoder_stay_synchronized_across_50_frames() {
 
 /// Build a 4x4 stream: an optional residual, then one band over column 1, rows 0-3, with the given background and V-bar.
 fn make_one_band_stream(residual: &[u8], bkg_bgr: [u8; 3], vbar: &[u8]) -> Vec<u8> {
+    make_band(0..=3, residual, bkg_bgr, vbar)
+}
+
+fn make_band(rows: core::ops::RangeInclusive<u16>, residual: &[u8], bkg_bgr: [u8; 3], vbar: &[u8]) -> Vec<u8> {
     let mut bands_data = Vec::new();
     bands_data.extend_from_slice(&1u16.to_le_bytes()); // x_start
     bands_data.extend_from_slice(&1u16.to_le_bytes()); // x_end
-    bands_data.extend_from_slice(&0u16.to_le_bytes()); // y_start
-    bands_data.extend_from_slice(&3u16.to_le_bytes()); // y_end
+    bands_data.extend_from_slice(&rows.start().to_le_bytes());
+    bands_data.extend_from_slice(&rows.end().to_le_bytes());
     bands_data.extend_from_slice(&bkg_bgr);
     bands_data.extend_from_slice(vbar);
 
@@ -581,14 +587,18 @@ fn short_vbar_cache_hit_on_empty_entry_draws_band_background() {
 }
 
 // oracle: mutant guard against dropping the yOn bound on a short V-bar cache hit, which FreeRDP clamps but IronRDP rejects.
-#[test]
-fn short_vbar_cache_hit_on_empty_entry_still_checks_y_on() {
+#[rstest]
+#[case::visible(4)]
+#[case::clipped_in_x(1)]
+fn short_vbar_cache_hit_on_empty_entry_still_checks_y_on(#[case] width: u16) {
     let mut dec = ClearCodecDecoder::new();
     let mut vbar = (0x4000u16 | 9).to_le_bytes().to_vec();
     vbar.push(5); // yOn past the 4-row band
     let stream = make_one_band_stream(&[], [0x00, 0x00, 0xFF], &vbar);
 
-    let error = dec.decode(&stream, 4, 4).expect_err("yOn past the band should fail");
+    let error = dec
+        .decode(&stream, width, 4)
+        .expect_err("yOn past the band should fail");
 
     // oracle: mutant guard against rejecting the stream for a reason other than the yOn bound.
     assert!(
@@ -623,4 +633,125 @@ fn large_but_reasonable_dimensions_accepted() {
     assert_eq!(result.len(), 1920 * 1080 * 4);
     // Spot-check first pixel
     assert_eq!(&result[..4], &[0x42, 0x42, 0x42, 0xFF]);
+}
+
+// oracle: mutant painting the untouched zero-filled pixels opaque along with the band.
+#[test]
+fn only_the_painted_pixels_are_opaque() {
+    let mut decoder = ClearCodecDecoder::new();
+    let band = make_band(1..=1, &[], [1, 2, 3], &[0, 0]);
+    let pixels = decoder.decode(&band, 3, 3).unwrap();
+    let mut expected = [0; 3 * 3 * 4];
+    expected[16..20].copy_from_slice(&[1, 2, 3, 255]);
+    assert_eq!(pixels, expected);
+}
+
+// oracle: mutant skipping cache insertion when the destination is clipped in x or y.
+// Both subsequent hits reference the first miss, at index zero.
+#[rstest]
+#[case::clipped_in_x(1, 4, 0..=3)]
+#[case::clipped_in_y(2, 2, 2..=5)]
+fn clipped_column_can_be_reused_from_both_caches(
+    #[case] width: u16,
+    #[case] height: u16,
+    #[case] rows: core::ops::RangeInclusive<u16>,
+) {
+    let mut decoder = ClearCodecDecoder::new();
+    let residual = make_solid_residual(10, 11, 12, 4);
+    let miss = make_band(rows, &residual, [1, 2, 3], &[1, 2, 4, 5, 6]);
+    assert_eq!(
+        decoder.decode(&miss, width, height).unwrap(),
+        [10, 11, 12, 255].repeat(4)
+    );
+
+    let full = make_one_band_stream(&[], [7, 8, 9], &[0, 0x80]);
+    let pixels = decoder.decode(&full, 2, 4).unwrap();
+    assert_eq!(bgr_at(&pixels, 2, 1, 0), [1, 2, 3]);
+    assert_eq!(bgr_at(&pixels, 2, 1, 1), [4, 5, 6]);
+
+    // A short hit reuses only the foreground at a new yOn.
+    let short = make_one_band_stream(&[], [7, 8, 9], &[0, 0x40, 2]);
+    let pixels = decoder.decode(&short, 2, 4).unwrap();
+    assert_eq!(bgr_at(&pixels, 2, 1, 1), [7, 8, 9]);
+    assert_eq!(bgr_at(&pixels, 2, 1, 2), [4, 5, 6]);
+}
+
+proptest::proptest! {
+    // oracle: mutant clipping the cache entry together with the destination
+    // or letting the cached column paint outside its band.
+    #[test]
+    fn band_clip_affects_only_visible_writes(
+        width in 1u16..=5,
+        height in 1u16..=64,
+        top in 0u16..=32,
+        span in 1u8..=52,
+    ) {
+        let mut decoder = ClearCodecDecoder::new();
+        let bottom = top + u16::from(span) - 1;
+        let residual = make_solid_residual(10, 11, 12, u32::from(width) * u32::from(height));
+        let miss = make_band(top..=bottom, &residual, [1, 2, 3], &[span - 1, span, 4, 5, 6]);
+        let pixels = decoder.decode(&miss, width, height).unwrap();
+        for y in 0..height {
+            for x in 0..width {
+                let expected = match (x, y) {
+                    (1, row) if row == bottom => [4, 5, 6],
+                    (1, row) if (top..bottom).contains(&row) => [1, 2, 3],
+                    _ => [10, 11, 12],
+                };
+                proptest::prop_assert_eq!(bgr_at(&pixels, usize::from(width), usize::from(x), usize::from(y)), expected);
+            }
+        }
+
+        // A subsequent full-height hit always recovers the last foreground
+        // pixel, even when neither its row nor its column fit the first image.
+        let hit = make_band(0..=u16::from(span - 1), &[], [7, 8, 9], &[0, 0x80]);
+        let full = decoder.decode(&hit, 2, u16::from(span)).unwrap();
+        proptest::prop_assert_eq!(bgr_at(&full, 2, 1, usize::from(span - 1)), [4, 5, 6]);
+    }
+}
+
+// oracle: spec MS-RDPEGFX §2.2.4.1.1.2.1 (CLEARCODEC_BAND, yEnd is the inclusive last row).
+// Rows two and three below the two-row band must retain the residual color.
+#[test]
+fn full_column_hit_stops_at_the_current_band_bottom() {
+    let mut decoder = ClearCodecDecoder::new();
+    let miss = make_one_band_stream(&[], [1, 2, 3], &[0, 0]);
+    decoder.decode(&miss, 2, 4).unwrap();
+    let residual = make_solid_residual(7, 8, 9, 8);
+    let hit = make_band(0..=1, &residual, [0; 3], &[0, 0x80]);
+    let pixels = decoder.decode(&hit, 2, 4).unwrap();
+    assert_eq!(bgr_at(&pixels, 2, 1, 1), [1, 2, 3]);
+    assert_eq!(bgr_at(&pixels, 2, 1, 2), [7, 8, 9]);
+    assert_eq!(bgr_at(&pixels, 2, 1, 3), [7, 8, 9]);
+}
+
+// oracle: reference FreeRDP/FreeRDP@65bcca1913a2:libfreerdp/codec/clear.c,
+// resize_vbar_entry preserves rows when count changes within the allocated size.
+#[test]
+fn a_shorter_hit_preserves_the_cached_tail_for_a_later_full_height_hit() {
+    let mut decoder = ClearCodecDecoder::new();
+    let miss = make_one_band_stream(&[], [1, 2, 3], &[0, 0]);
+    decoder.decode(&miss, 2, 4).unwrap();
+    let residual = make_solid_residual(7, 8, 9, 8);
+    let shorter = make_band(0..=1, &residual, [0; 3], &[0, 0x80]);
+    decoder.decode(&shorter, 2, 4).unwrap();
+    let full_height = make_one_band_stream(&residual, [0; 3], &[0, 0x80]);
+    let pixels = decoder.decode(&full_height, 2, 4).unwrap();
+    assert_eq!(bgr_at(&pixels, 2, 1, 2), [1, 2, 3]);
+    assert_eq!(bgr_at(&pixels, 2, 1, 3), [1, 2, 3]);
+}
+
+// oracle: reference FreeRDP/FreeRDP@65bcca1913a2:libfreerdp/codec/clear.c,
+// resize_vbar_entry zero-fills rows when a full V-bar grows.
+#[test]
+fn full_column_in_a_taller_band_paints_the_extra_rows_black() {
+    let mut decoder = ClearCodecDecoder::new();
+    let miss = make_band(0..=1, &[], [1, 2, 3], &[0, 0]);
+    decoder.decode(&miss, 2, 4).unwrap();
+    let residual = make_solid_residual(7, 8, 9, 8);
+    let hit = make_one_band_stream(&residual, [4, 5, 6], &[0, 0x80]);
+    let pixels = decoder.decode(&hit, 2, 4).unwrap();
+    assert_eq!(bgr_at(&pixels, 2, 1, 1), [1, 2, 3]);
+    assert_eq!(bgr_at(&pixels, 2, 1, 2), [0, 0, 0]);
+    assert_eq!(&pixels[28..], [0, 0, 0, 255]);
 }

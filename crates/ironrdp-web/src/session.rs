@@ -2,18 +2,22 @@ use core::cell::RefCell;
 use core::net::{Ipv4Addr, SocketAddrV4};
 use core::num::NonZeroU32;
 use core::time::Duration;
-use std::borrow::Cow;
 use std::rc::Rc;
 
 use crate::canvas::Canvas;
 use crate::clipboard;
 use crate::clipboard::{ClipboardData, FileMetadata, WasmClipboard, WasmClipboardBackend, WasmClipboardBackendMessage};
+use crate::credentials::{Logon, describe_js_value};
 use crate::drive::{DriveReply, DriveSpec, WasmDriveBackend, WasmDriveProxy};
 use crate::error::IronError;
+use crate::held_layout::{HeldLayout, LayoutRequest};
 use crate::image::extract_partial_image;
 use crate::input::InputTransaction;
 use crate::network_client::WasmNetworkClient;
 use crate::printer::{JsPrinterStreamCallbacks, WasmPrinter, WasmPrinterBackend, wasm_printer_pair};
+use crate::rail::RailCommand;
+use crate::rail::desktop::RailDesktop;
+use crate::rail::move_size::RoutedInput;
 use crate::rdpdr::WasmRdpdrBackend;
 use anyhow::Context as _;
 use base64::Engine as _;
@@ -29,9 +33,8 @@ use ironrdp::cliprdr::backend::ClipboardMessage;
 use ironrdp::cliprdr::pdu::{FileContentsFlags, FileContentsRequest, FileContentsResponse, FileDescriptor};
 use ironrdp::connector::connection_activation::ConnectionActivationState;
 use ironrdp::connector::credssp::{KdcResolution, KerberosConfig};
-use ironrdp::connector::{self, ClientConnector, Credentials};
+use ironrdp::connector::{self, ClientConnector};
 use ironrdp::displaycontrol::client::DisplayControlClient;
-use ironrdp::displaycontrol::pdu::DeviceScaleFactor;
 use ironrdp::dvc::DrdynvcClient;
 use ironrdp::graphics::image_processing::PixelFormat;
 use ironrdp::pdu::input::fast_path::FastPathInputEvent;
@@ -44,9 +47,11 @@ use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason};
 use ironrdp_core::WriteBuf;
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
+use ironrdp_egfx::decode::H264Decoder;
+use ironrdp_egfx::pdu::CapabilitySet;
 use ironrdp_futures::bytes::BytesMut;
 use ironrdp_futures::{FramedWrite, single_sequence_step_read};
-use rgb::AsPixels as _;
+use ironrdp_rail::client::{RailClient, RailControlEvent, RailEvent, RailInputEvent};
 use tap::prelude::*;
 use tracing::{debug, error, info, trace, warn};
 use wasm_bindgen::{JsCast as _, JsValue};
@@ -55,6 +60,7 @@ use web_sys::HtmlCanvasElement;
 
 const DEFAULT_WIDTH: u16 = 1280;
 const DEFAULT_HEIGHT: u16 = 720;
+const DECODE_POLL_INTERVAL_MS: u32 = 25;
 
 #[derive(Clone, Copy)]
 struct SecurityConfig {
@@ -62,21 +68,26 @@ struct SecurityConfig {
     enable_standard_rdp_security: bool,
 }
 
+impl SecurityConfig {
+    /// Whether the session offers CredSSP, which standard RDP security turns off.
+    fn credssp(self) -> bool {
+        self.enable_credssp && !self.enable_standard_rdp_security
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct SessionBuilder(Rc<RefCell<SessionBuilderInner>>);
 
 struct SessionBuilderInner {
-    username: Option<String>,
     destination: Option<String>,
-    server_domain: Option<String>,
-    password: Option<String>,
     proxy_address: Option<String>,
     websocket_protocols: Result<Option<js_sys::Array>, &'static str>,
     auth_token: Option<String>,
     pcb: Option<String>,
     vmconnect: Option<String>,
-    kdc_proxy_url: Option<String>,
     entra_assertion_callback: Option<js_sys::Function>,
+    /// An error when the extension was given something other than a function, so `connect()` reports the misuse.
+    credentials_callback: Result<Option<js_sys::Function>, &'static str>,
     client_name: String,
     desktop_size: DesktopSize,
 
@@ -108,6 +119,11 @@ struct SessionBuilderInner {
     drive_request_callback: Option<js_sys::Function>,
 
     use_display_control: bool,
+    // Set by the `remote_app` extension: the program a RemoteApp session starts (`crate::rail`).
+    // `Err` holds the reason the extension value was rejected.
+    remote_app: Option<Result<ironrdp_rail::pdu::ExecutePdu, String>>,
+    rail_windows_callback: Option<js_sys::Function>,
+    rail_execute_result_callback: Option<js_sys::Function>,
     audio_playback_callback: Option<js_sys::Function>,
     camera_callback: Option<js_sys::Function>,
     camera_name: Option<String>,
@@ -120,6 +136,7 @@ struct SessionBuilderInner {
     /// [2.2.1.11.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
     compression_type: Option<CompressionType>,
     legacy_graphics: bool,
+    gfx_h264: bool,
     outbound_message_size_limit: Option<usize>,
     performance_flags: Option<PerformanceFlags>,
     desktop_scale_factor: Option<u32>,
@@ -132,17 +149,17 @@ struct SessionBuilderInner {
 impl Default for SessionBuilderInner {
     fn default() -> Self {
         Self {
-            username: None,
             destination: None,
-            server_domain: None,
-            password: None,
             proxy_address: None,
             websocket_protocols: Ok(None),
             auth_token: None,
             pcb: None,
             vmconnect: None,
-            kdc_proxy_url: None,
+            remote_app: None,
+            rail_windows_callback: None,
+            rail_execute_result_callback: None,
             entra_assertion_callback: None,
+            credentials_callback: Ok(None),
             client_name: "ironrdp-web".to_owned(),
             desktop_size: DesktopSize {
                 width: DEFAULT_WIDTH,
@@ -181,6 +198,7 @@ impl Default for SessionBuilderInner {
             enable_server_pointer: true,
             compression_type: None,
             legacy_graphics: false,
+            gfx_h264: false,
             outbound_message_size_limit: None,
             performance_flags: None,
             desktop_scale_factor: None,
@@ -200,9 +218,12 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         Self(Rc::new(RefCell::new(SessionBuilderInner::default())))
     }
 
-    /// Required
+    /// Ignored: credentials come from the `credentials_callback` extension.
     fn username(&self, username: String) -> Self {
-        self.0.borrow_mut().username = Some(username);
+        // The `iron-remote-desktop` service passes an empty string for a value the application left out.
+        if !username.is_empty() {
+            warn!("Username is ignored by IronRDP; use the credentials_callback extension");
+        }
         self.clone()
     }
 
@@ -212,19 +233,21 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         self.clone()
     }
 
-    /// Optional
+    /// Ignored: the domain comes from the `credentials_callback` extension.
     fn server_domain(&self, server_domain: String) -> Self {
-        self.0.borrow_mut().server_domain = if server_domain.is_empty() {
-            None
-        } else {
-            Some(server_domain)
-        };
+        // The `iron-remote-desktop` service passes an empty string for a value the application left out.
+        if !server_domain.is_empty() {
+            warn!("Server domain is ignored by IronRDP; use the credentials_callback extension");
+        }
         self.clone()
     }
 
-    /// Required
+    /// Ignored: credentials come from the `credentials_callback` extension.
     fn password(&self, password: String) -> Self {
-        self.0.borrow_mut().password = Some(password);
+        // The `iron-remote-desktop` service passes an empty string for a value the application left out.
+        if !password.is_empty() {
+            warn!("Password is ignored by IronRDP; use the credentials_callback extension");
+        }
         self.clone()
     }
 
@@ -329,12 +352,37 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         iron_remote_desktop::extension_match! {
             match ext;
             |pcb: String| { self.0.borrow_mut().pcb = Some(pcb) };
+            |remote_app: JsValue| {
+                let parsed = crate::rail::parse_remote_app(&remote_app).map_err(|error| {
+                    warn!(%error, "Invalid remote_app");
+                    format!("{error:#}")
+                });
+                self.0.borrow_mut().remote_app = Some(parsed);
+            };
+            |rail_windows_callback: JsValue| {
+                self.0.borrow_mut().rail_windows_callback = rail_windows_callback.dyn_into::<js_sys::Function>().ok();
+            };
+            |rail_execute_result_callback: JsValue| {
+                self.0.borrow_mut().rail_execute_result_callback =
+                    rail_execute_result_callback.dyn_into::<js_sys::Function>().ok();
+            };
             |vmconnect: String| { self.0.borrow_mut().vmconnect = Some(vmconnect) };
-            |kdc_proxy_url: String| { self.0.borrow_mut().kdc_proxy_url = Some(kdc_proxy_url) };
             |entra_assertion: JsValue| {
                 // A function signing the RDP assertion (see entra::perform_entra_auth); anything else leaves
                 // Microsoft Entra ID sign-in off.
                 self.0.borrow_mut().entra_assertion_callback = entra_assertion.dyn_into::<js_sys::Function>().ok();
+            };
+            |credentials_callback: JsValue| {
+                // A function returning the credentials (see Logon::resolve).
+                let callback = match credentials_callback.dyn_into::<js_sys::Function>() {
+                    Ok(callback) => Ok(Some(callback)),
+                    Err(value) => {
+                        // The value may hold the credentials themselves, so only its type is logged.
+                        error!(value = %describe_js_value(&value), "Invalid credentials_callback extension");
+                        Err("credentials_callback extension must be a function")
+                    }
+                };
+                self.0.borrow_mut().credentials_callback = callback;
             };
             |display_control: bool| { self.0.borrow_mut().use_display_control = display_control };
             |audio_playback: JsValue| {
@@ -361,6 +409,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
                 self.0.borrow_mut().compression_type = enable_compression.then_some(CompressionType::K64);
             };
             |legacy_graphics: bool| { self.0.borrow_mut().legacy_graphics = legacy_graphics };
+            |gfx_h264: bool| { self.0.borrow_mut().gfx_h264 = gfx_h264 };
             |outbound_message_size_limit: f64| {
                 let limit = if outbound_message_size_limit >= 0.0 && outbound_message_size_limit <= f64::from(u32::MAX) {
                     #[expect(clippy::as_conversions, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -522,17 +571,14 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
 
     async fn connect(&self) -> Result<Self::Session, Self::Error> {
         let (
-            username,
             destination,
-            server_domain,
-            password,
             proxy_address,
             websocket_protocols,
             auth_token,
             pcb,
             vmconnect,
-            kdc_proxy_url,
             entra_assertion_callback,
+            credentials_callback,
             client_name,
             desktop_size,
             render_canvas,
@@ -565,25 +611,12 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
 
             websocket_protocols = inner.websocket_protocols.clone().map_err(anyhow::Error::msg)?;
             entra_assertion_callback = inner.entra_assertion_callback.clone();
-            // With Microsoft Entra ID sign-in the server takes the user from the access token.
-            let credentials_optional = entra_assertion_callback.is_some();
-            username = inner
-                .username
-                .clone()
-                .or_else(|| credentials_optional.then(String::new))
-                .context("username missing")?;
+            credentials_callback = inner.credentials_callback.clone().map_err(anyhow::Error::msg)?;
             destination = inner.destination.clone().context("destination missing")?;
-            server_domain = inner.server_domain.clone();
-            password = inner
-                .password
-                .clone()
-                .or_else(|| credentials_optional.then(String::new))
-                .context("password missing")?;
             proxy_address = inner.proxy_address.clone().context("proxy_address missing")?;
             auth_token = inner.auth_token.clone().context("auth_token missing")?;
             pcb = inner.pcb.clone();
             vmconnect = inner.vmconnect.clone();
-            kdc_proxy_url = inner.kdc_proxy_url.clone();
             client_name = inner.client_name.clone();
             desktop_size = inner.desktop_size;
 
@@ -636,17 +669,38 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             );
         }
 
+        if vmconnect.is_some() && !security.credssp() {
+            return Err(anyhow::Error::msg("VMConnect requires CredSSP").into());
+        }
+
+        // RemoteApp: the program is launched on the RAIL channel once it is up (MS-RDPERP 2.2.2.3.1).
+        // An invalid program is refused here, before the user is asked for credentials.
+        let (initial_rail_execute, rail_windows_callback, rail_execute_result_callback) = {
+            let inner = self.0.borrow();
+            let initial_rail_execute = match &inner.remote_app {
+                Some(Ok(execute)) => Some(execute.clone()),
+                Some(Err(error)) => return Err(anyhow::anyhow!("invalid remote_app extension: {error}").into()),
+                None => None,
+            };
+            (
+                initial_rail_execute,
+                inner.rail_windows_callback.clone(),
+                inner.rail_execute_result_callback.clone(),
+            )
+        };
+
+        let mut logon = Logon::resolve(
+            entra_assertion_callback.is_some(),
+            credentials_callback.as_ref(),
+            security.credssp(),
+        )
+        .await?;
+
+        let kdc_proxy_url = logon.kdc_proxy_url.take();
+
         info!("Connect to RDP host");
 
-        let mut config = build_config(
-            username,
-            password,
-            server_domain,
-            client_name.clone(),
-            desktop_size,
-            legacy_graphics,
-            security,
-        );
+        let mut config = build_config(logon, client_name.clone(), desktop_size, legacy_graphics, security);
 
         // Audio playback (RDPSND) when a callback takes the audio.
         let audio_playback_callback = self.0.borrow().audio_playback_callback.clone();
@@ -659,15 +713,12 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         let enable_server_pointer = self.0.borrow().enable_server_pointer;
         config.enable_server_pointer = enable_server_pointer;
         config.keyboard_layout = self.0.borrow().keyboard_layout;
+        config.timezone_info = crate::timezone::browser_timezone_info();
 
         if let Some(performance_flags) = self.0.borrow().performance_flags {
             config.performance_flags = performance_flags;
         }
 
-        if let Some(factor) = self.0.borrow().desktop_scale_factor {
-            config.desktop_scale_factor = factor;
-            config.device_scale_factor = Some(DeviceScaleFactor::from_desktop_scale_factor(factor).value());
-        }
         if let (Some(depth), Some(bitmap)) = (self.0.borrow().color_depth, config.bitmap.as_mut()) {
             bitmap.color_depth = depth;
         }
@@ -680,6 +731,22 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
                 monitors: layout.monitors,
             });
         }
+        // After the monitor layout, whose desktop the physical size sent with the scale measures.
+        if let Some(factor) = self.0.borrow().desktop_scale_factor {
+            crate::display_scale::set_desktop_scale_factor(&mut config, factor);
+        }
+
+        let rail = initial_rail_execute.is_some().then(|| {
+            config.remote_application_mode = true;
+            // UNTESTED: the Remote Programs capability set carries this level; no test reaches the Confirm Active
+            // PDU. When changing it, check that a Windows server answers the RAIL handshake with a HandshakeEx PDU.
+            config.rail_support_level = crate::rail::REMOTE_APP_SUPPORT_LEVEL;
+            crate::rail::channel(
+                config.client_build,
+                config.desktop_size.width,
+                config.desktop_size.height,
+            )
+        });
 
         // UNTESTED: no test observes the Client Info PDU this ends up in.
         config.compression_type = self.0.borrow().compression_type;
@@ -728,6 +795,9 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             }
             None => Vec::new(),
         };
+        // UNTESTED: no test runs `connect`. A `drives` list without a callback must fail the connection, since
+        // nothing would answer the server's requests for its drives (INTENT.md §drive-callback).
+        // When changing this, connect with `drives` and no callback.
         if !drive_specs.is_empty() && drive_request_callback.is_none() {
             return Err(IronError::from(anyhow::anyhow!(
                 "drive redirection requires a drive_request_callback"
@@ -742,7 +812,9 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             &drive_ids,
         )
         .map_err(IronError::from)?;
-        let drive_backend = (!drive_specs.is_empty())
+        // The callback turns drive redirection on, so drives can be added during the session (`add_drive`) when `drives` announces none at connect.
+        let drive_backend = drive_request_callback
+            .is_some()
             .then(|| WasmDriveBackend::new(drive_specs, WasmDriveProxy::new(input_events_tx.clone())));
 
         let ws = if let Some(protocols) = websocket_protocols {
@@ -779,6 +851,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         }
 
         let use_display_control = self.0.borrow().use_display_control;
+        let held_layout = HeldLayout::default();
 
         // Camera redirection (RDPECAM) when a callback takes the capture requests.
         let camera_callback = self.0.borrow().camera_callback.clone();
@@ -795,7 +868,14 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             })
             .transpose()?;
 
-        let (connection_result, ws, leftover) = connect(ConnectParams {
+        let gfx_h264 = self.0.borrow().gfx_h264;
+        let h264 = if gfx_h264 && !legacy_graphics {
+            crate::h264::supported_codec().await
+        } else {
+            None
+        };
+
+        let (connection_result, ws, leftover) = Box::pin(connect(ConnectParams {
             ws,
             config,
             proxy_auth_token: auth_token,
@@ -810,12 +890,15 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             drive_backend,
             computer_name: client_name.clone(),
             use_display_control,
+            held_layout: held_layout.clone(),
             audio_backend: audio_playback_callback
                 .is_some()
                 .then(|| crate::audio::WasmAudioBackend::new(input_events_tx.clone())),
             camera_channels,
             legacy_graphics,
-        })
+            h264: h264.map(|codec| (codec, input_events_tx.clone())),
+            rail,
+        }))
         .await?;
 
         info!("Connected!");
@@ -840,6 +923,10 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             camera,
             monitor_layout_callback,
             drive_request_callback,
+            rail_windows_callback,
+            rail_execute_result_callback,
+            initial_rail_execute: RefCell::new(initial_rail_execute),
+            held_layout,
 
             input_events_rx: RefCell::new(Some(input_events_rx)),
             rdp_reader: RefCell::new(Some((rdp_reader, leftover))),
@@ -962,6 +1049,8 @@ pub(crate) enum RdpInputEvent {
     DriveRequest(crate::drive::DriveRequest),
     /// JS → drive backend: the answer to a [`Self::DriveRequest`].
     DriveReply(DriveReply),
+    /// JS → RDPDR channel: a drive to add, or the device ID of one to remove.
+    DriveChange(DriveChange),
     FastPath(FastPathInputEvents),
     Resize {
         width: u32,
@@ -969,7 +1058,17 @@ pub(crate) enum RdpInputEvent {
         scale_factor: Option<u32>,
         physical_size: Option<(u32, u32)>,
     },
+    /// Stop (`false`) or resume (`true`) the server's display updates.
+    DisplayUpdates {
+        allow: bool,
+    },
     TerminateSession,
+    /// The graphics pipeline's H.264 decoder finished a picture.
+    GraphicsDecoded,
+    /// A launch or a window command for the RAIL channel (`crate::rail`).
+    Rail(RailCommand),
+    /// Time to release what waited for the server's RAIL handshake.
+    RailRelease,
 }
 
 pub(crate) struct SessionTerminationInfo {
@@ -997,6 +1096,12 @@ pub(crate) struct Session {
     camera: Option<crate::camera::CameraSink>,
     monitor_layout_callback: Option<js_sys::Function>,
     drive_request_callback: Option<js_sys::Function>,
+    rail_windows_callback: Option<js_sys::Function>,
+    rail_execute_result_callback: Option<js_sys::Function>,
+    /// The `remote_app` program, queued on the RAIL channel when `run` starts.
+    initial_rail_execute: RefCell<Option<ironrdp_rail::pdu::ExecutePdu>>,
+    /// A resize asked for before Display Control was ready, which the channel sends once it is.
+    held_layout: HeldLayout,
 
     // Consumed when `run` is called
     input_events_rx: RefCell<Option<mpsc::UnboundedReceiver<RdpInputEvent>>>,
@@ -1008,6 +1113,30 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    /// Drives can be added and removed only when a `drive_request_callback` turned drive redirection on at connect.
+    /// The capability is negotiated before the session starts.
+    // UNTESTED: no test builds a `Session`. Without a callback `addDrive` and `removeDrive` must fail, since
+    // nothing would answer the server's requests for a drive (INTENT.md §drive-callback).
+    // When changing this, invoke both on a session connected without the callback.
+    fn drive_redirection(&self) -> Result<(), IronError> {
+        if self.drive_request_callback.is_some() {
+            Ok(())
+        } else {
+            Err(IronError::from(anyhow::Error::msg(
+                "drive redirection requires a drive_request_callback",
+            )))
+        }
+    }
+
+    /// Queues a drive change for the session's event loop.
+    fn send_drive_change(&self, change: DriveChange) -> Result<JsValue, IronError> {
+        self.input_events_tx
+            .unbounded_send(RdpInputEvent::DriveChange(change))
+            .context("send drive change")
+            .map_err(IronError::from)?;
+        Ok(JsValue::NULL)
+    }
+
     /// The camera's frame sink, when the `camera` extension turned the camera on.
     fn camera(&self) -> Result<&crate::camera::CameraSink, IronError> {
         self.camera
@@ -1071,6 +1200,160 @@ impl Session {
 
         Ok(())
     }
+
+    /// Runs after each step of a RemoteApp session.
+    /// It acts on the RAIL channel's events, follows the desktop size, paints what changed and reports the window list.
+    fn present_remote_app(
+        &self,
+        active_stage: &mut ironrdp::session::ActiveStage,
+        rail_desktop: &mut RailDesktop,
+        image: &DecodedImage,
+        (gui, draw_buffer): (&Canvas, &mut WriteBuf),
+    ) -> Result<(), IronError> {
+        let events = active_stage
+            .get_svc_processor_mut::<RailClient>()
+            .map(RailClient::take_events)
+            .unwrap_or_default();
+        for event in events {
+            match event {
+                RailEvent::Handshake { .. } => {
+                    let input_events_tx = self.input_events_tx.clone();
+                    spawn_local(async move {
+                        gloo_timers::future::TimeoutFuture::new(crate::rail::RELEASE_AFTER_HANDSHAKE_MS).await;
+                        let _ = input_events_tx.unbounded_send(RdpInputEvent::RailRelease);
+                    });
+                }
+                RailEvent::ExecuteResult(result) => {
+                    // UNTESTED: each launch's answer reaches `rail_execute_result_callback`, which is how the page
+                    // learns that a program failed to start. When changing this arm, check a launch the server
+                    // refuses (a mistyped path answers `fileNotFound`).
+                    if result.result != ironrdp_rail::pdu::ExecuteResult::Ok {
+                        warn!(program = %result.executable, result = ?result.result, code = result.raw_result, "RemoteApp launch failed");
+                    }
+                    if let Some(callback) = &self.rail_execute_result_callback
+                        && let Err(error) = callback.call1(&JsValue::NULL, &crate::rail::execute_result_to_js(&result))
+                    {
+                        warn!(?error, "RemoteApp execute result callback failed");
+                    }
+                }
+                RailEvent::Control(RailControlEvent::Cloak(cloak)) => {
+                    rail_desktop.cloak(cloak.window_id, cloak.cloaked)
+                }
+                RailEvent::Control(RailControlEvent::ZOrderSync(sync)) => {
+                    rail_desktop.set_marker_window(sync.window_id_marker)
+                }
+                // UNTESTED: the server's tracking sizes and Move/Size Start and End reach the compositor, which
+                // moves or resizes the window on the client; its handling is tested, this wiring is not. When
+                // changing these arms, check a drag by a window's title bar and by its corner.
+                RailEvent::Control(RailControlEvent::MinMaxInfo(info)) => rail_desktop.set_min_max_info(&info),
+                RailEvent::Control(RailControlEvent::LocalMoveSize(move_size)) => {
+                    rail_desktop.local_move_size(&move_size)
+                }
+                other => debug!(?other, "RAIL event"),
+            }
+        }
+
+        // UNTESTED: after a reactivation at a new size, the compositor follows the desktop image and the server is
+        // told the new work area, or maximized windows keep the old size. When changing this, check a resize
+        // through Display Control in a RemoteApp session.
+        if rail_desktop.size() != (image.width(), image.height()) {
+            rail_desktop.resize(image.width(), image.height());
+            if let Some(messages) = active_stage
+                .get_svc_processor_mut::<RailClient>()
+                .map(|rail| rail.update_desktop_size(image.width(), image.height()))
+            {
+                self.send_rail_messages(active_stage, messages)?;
+            }
+        }
+
+        // UNTESTED: the commands that grow the windows a reconnect left at 640 x 480 reach the RAIL channel here.
+        // The compositor's choice of commands is tested; this forwarding is not.
+        // When changing it, reconnect a RemoteApp session smaller than 800 x 600 with a maximized window, and check
+        // that the window fills the desktop again.
+        for (window_id, command) in rail_desktop.take_window_commands() {
+            debug!(
+                window_id,
+                ?command,
+                "Growing a RemoteApp window a reconnect left smaller"
+            );
+            let event = RailInputEvent::SystemCommand(ironrdp_rail::pdu::SystemCommandPdu { window_id, command });
+            let queued = active_stage
+                .get_svc_processor_mut::<RailClient>()
+                .map(|rail| rail.queue_input(event));
+            match queued {
+                Some(Ok(messages)) => self.send_rail_messages(active_stage, messages)?,
+                Some(Err(error)) => warn!(%error, window_id, "RemoteApp window command refused"),
+                None => {}
+            }
+        }
+
+        for rect in rail_desktop.compose(image.data(), image.width()) {
+            let region = rail_desktop.extract(&rect, draw_buffer);
+            gui.draw(draw_buffer.filled_mut(), region)
+                .context("draw RemoteApp windows")?;
+            draw_buffer.clear();
+        }
+
+        if let Some(windows) = rail_desktop.take_window_list()
+            && let Some(callback) = &self.rail_windows_callback
+            && let Err(error) = callback.call1(&JsValue::NULL, &crate::rail::window_list_to_js(&windows))
+        {
+            warn!(?error, "RemoteApp window list callback failed");
+        }
+
+        Ok(())
+    }
+
+    /// Sends what the RAIL channel queued.
+    fn send_rail_messages(
+        &self,
+        active_stage: &ironrdp::session::ActiveStage,
+        messages: ironrdp_rail::client::RailSvcMessages,
+    ) -> Result<(), IronError> {
+        let frame = active_stage.process_svc_processor_messages(messages)?;
+        if !frame.is_empty() {
+            self.writer_tx
+                .unbounded_send(frame)
+                .context("Send frame to writer task")?;
+        }
+        Ok(())
+    }
+}
+
+/// Processes the browser's input in a RemoteApp session.
+/// While a window is moved on the client, the pointer's moves are kept from the server.
+/// When the drag ends, the window's new place goes on the RAIL channel ahead of the button's release, which ends the
+/// server's move.
+fn process_remote_app_input(
+    active_stage: &mut ironrdp::session::ActiveStage,
+    image: &mut DecodedImage,
+    rail_desktop: &mut RailDesktop,
+    events: &[FastPathInputEvent],
+) -> Result<Vec<ActiveStageOutput>, IronError> {
+    let RoutedInput { window_move, events } = rail_desktop.route_input(events);
+    let mut outputs = Vec::new();
+    if let Some(window_move) = window_move {
+        // UNTESTED: the Client Window Move PDU must reach the server before the release that follows it, or the server
+        // ends the move where the pointer is and the window jumps.
+        // `route_input` is tested; this ordering is not.
+        // When changing it, check that a window dragged by its title bar stays where it is let go.
+        let messages = active_stage
+            .get_svc_processor_mut::<RailClient>()
+            .map(|rail| rail.queue_input(RailInputEvent::WindowMove(window_move)));
+        match messages {
+            Some(Ok(messages)) => outputs.push(ActiveStageOutput::ResponseFrame(
+                active_stage.process_svc_processor_messages(messages)?,
+            )),
+            Some(Err(error)) => warn!(%error, "RemoteApp window move refused"),
+            None => {}
+        }
+    }
+    outputs.extend(
+        active_stage
+            .process_fastpath_input(image, &events)
+            .context("fast path input events processing")?,
+    );
+    Ok(outputs)
 }
 
 impl iron_remote_desktop::Session for Session {
@@ -1136,6 +1419,9 @@ impl iron_remote_desktop::Session for Session {
         // We retain the factory to drive the Deactivation-Reactivation Sequence locally.
         let activation_factory = connection_result.activation_factory;
 
+        let mut suppress_output_support = connection_result.suppress_output_support;
+        let window_support_level = connection_result.window_support_level;
+
         let mut active_stage = ActiveStageBuilder {
             static_channels: connection_result.static_channels,
             user_channel_id: connection_result.user_channel_id,
@@ -1147,17 +1433,59 @@ impl iron_remote_desktop::Session for Session {
             pointer_software_rendering: connection_result.pointer_software_rendering,
         }
         .build();
+        // As after a reactivation: without it the session drops the windowing orders of a RemoteApp session.
+        active_stage.set_window_support_level(window_support_level);
+
+        // RemoteApp: the windows composed onto the canvas, and the program queued until the RAIL handshake.
+        let mut rail_desktop = active_stage
+            .get_svc_processor::<RailClient>()
+            .is_some()
+            .then(|| RailDesktop::new(image.width(), image.height()));
+        if let Some(execute) = self.initial_rail_execute.borrow_mut().take() {
+            let rail = active_stage
+                .get_svc_processor_mut::<RailClient>()
+                .context("RemoteApp launch without a RAIL channel")?;
+            let messages = rail.queue_execute(execute).context("queue the RemoteApp launch")?;
+            self.send_rail_messages(&active_stage, messages)?;
+        }
 
         // Timer interval for driving clipboard lock timeouts (5 second interval)
         let mut cleanup_interval = IntervalStream::new(5_000).fuse();
+        // Polls the graphics pipeline while H.264 pictures are pending, so late ones are flushed or given up.
+        // UNTESTED: a pending picture is polled at least every 25 ms, so a WebCodecs decoder holding the
+        // last picture of an idle stream is flushed; native tests drive `poll_decoded` directly. When
+        // changing this loop, check in a browser that a static page paints after its only update.
+        // The interval runs only while pictures are pending, so other sessions never wake for it.
+        let mut decode_interval = None;
 
         let disconnect_reason = 'outer: loop {
+            let decodes_pending = active_stage
+                .get_dvc::<GraphicsPipelineClient>()
+                .is_some_and(|gfx| gfx.processor().has_pending_decodes());
+            if decodes_pending != decode_interval.is_some() {
+                decode_interval = decodes_pending.then(|| IntervalStream::new(DECODE_POLL_INTERVAL_MS).fuse());
+            }
+            let decode_tick = async {
+                match decode_interval.as_mut() {
+                    Some(interval) => interval.next().await,
+                    None => futures_util::future::pending().await,
+                }
+            }
+            .fuse();
+            futures_util::pin_mut!(decode_tick);
+
             let outputs = select! {
                 frame = framed.read_pdu().fuse() => {
                     let (action, payload) = frame.context("read frame")?;
                     trace!(?action, frame_length = payload.len(), "Frame received");
 
-                    active_stage.process(&mut image, action, &payload, framed.last_read_at())?
+                    let mut outputs = active_stage.process(&mut image, action, &payload, framed.last_read_at())?;
+                    // UNTESTED: a channel reset frees a withdrawn drive whose removal waited for its cancellations,
+                    // and the drive must leave the channel before the next frame, or the restarted channel announces
+                    // it again (INTENT.md §removal).
+                    // Tests run this step after the reset; when changing this loop, keep it after every frame.
+                    outputs.extend(on_rdpdr(&mut active_stage, remove_departed_drives)?);
+                    outputs
                 }
                 input_events = input_events.next() => {
                     let event = input_events.context("read next input events")?;
@@ -1299,10 +1627,14 @@ impl iron_remote_desktop::Session for Session {
                                 }
                             }
                         }
-                        RdpInputEvent::FastPath(events) => {
-                            active_stage.process_fastpath_input(&mut image, &events)
-                                .context("fast path input events processing")?
-                        }
+                        RdpInputEvent::FastPath(events) => match rail_desktop.as_mut() {
+                            Some(rail_desktop) => {
+                                process_remote_app_input(&mut active_stage, &mut image, rail_desktop, &events)?
+                            }
+                            None => active_stage
+                                .process_fastpath_input(&mut image, &events)
+                                .context("fast path input events processing")?,
+                        },
                         RdpInputEvent::Resize { width, height, scale_factor, physical_size } => {
                             debug!(width, height, scale_factor, "Resize event received");
                             if width == 0 || height == 0 {
@@ -1310,8 +1642,23 @@ impl iron_remote_desktop::Session for Session {
                                 Vec::new()
                             } else if let Some(response_frame) = active_stage.encode_resize(width, height, scale_factor, physical_size) {
                                 vec![ActiveStageOutput::ResponseFrame(response_frame?)]
+                            } else if active_stage.display_control_ready() == Some(false) {
+                                // UNTESTED: no test sends an early resize through this loop; `HeldLayout` is tested.
+                                debug!("Resize held until the Display Control capabilities arrive");
+                                self.held_layout.hold(LayoutRequest { width, height, scale_factor, physical_size });
+                                Vec::new()
                             } else {
                                 debug!("Resize event ignored");
+                                Vec::new()
+                            }
+                        },
+                        RdpInputEvent::DisplayUpdates { allow } => {
+                            // UNTESTED: no test sends a toggle through this loop; `display_updates_toggle` is tested.
+                            if let Some(resume) = display_updates_toggle(suppress_output_support, allow, (image.width(), image.height())) {
+                                debug!(allow, "Display updates toggled");
+                                vec![ActiveStageOutput::ResponseFrame(active_stage.encode_suppress_output(resume)?)]
+                            } else {
+                                debug!("Display updates toggle ignored: the server does not support Suppress Output");
                                 Vec::new()
                             }
                         },
@@ -1355,30 +1702,53 @@ impl iron_remote_desktop::Session for Session {
                             Vec::new()
                         }
                         RdpInputEvent::DriveReply(reply) => {
-                            let messages = active_stage
-                                .get_svc_processor_mut::<Rdpdr>()
-                                .and_then(|rdpdr| rdpdr.downcast_backend_mut::<WasmRdpdrBackend>())
-                                .and_then(WasmRdpdrBackend::drive_mut)
-                                .map(|drive| drive.complete(reply));
-                            match messages {
-                                Some(Ok(messages)) if !messages.is_empty() => {
-                                    let frame = active_stage.process_svc_processor_messages(
-                                        ironrdp_svc::SvcProcessorMessages::<Rdpdr>::new(messages),
-                                    )?;
-                                    vec![ActiveStageOutput::ResponseFrame(frame)]
-                                }
-                                Some(Err(error)) => {
-                                    warn!(%error, "Drive reply could not be completed");
-                                    Vec::new()
-                                }
-                                _ => Vec::new(),
-                            }
+                            on_rdpdr(&mut active_stage, |rdpdr| complete_drive_reply(rdpdr, reply))?
+                        }
+                        RdpInputEvent::DriveChange(change) => {
+                            on_rdpdr(&mut active_stage, |rdpdr| change_drive(rdpdr, change))?
                         }
                         RdpInputEvent::TerminateSession => {
                             active_stage.graceful_shutdown()
                                 .context("graceful shutdown")?
                         }
+                        RdpInputEvent::GraphicsDecoded => {
+                            active_stage.poll_graphics_pipeline(&mut image, crate::h264::now())?
+                        }
+                        RdpInputEvent::Rail(command) => {
+                            // UNTESTED: `rail_window_command` and `rail_execute` reach the RAIL channel here; their
+                            // parsing is tested, this forwarding is not. When changing it, check that restoring a
+                            // minimized window from the page brings it back.
+                            let messages = active_stage.get_svc_processor_mut::<RailClient>().map(|rail| match command {
+                                RailCommand::Execute(execute) => rail.queue_execute(execute),
+                                RailCommand::Window(event) => rail.queue_input(event),
+                            });
+                            match messages {
+                                Some(Ok(messages)) => {
+                                    vec![ActiveStageOutput::ResponseFrame(active_stage.process_svc_processor_messages(messages)?)]
+                                }
+                                Some(Err(error)) => {
+                                    warn!(%error, "RemoteApp command refused");
+                                    Vec::new()
+                                }
+                                None => {
+                                    warn!("RemoteApp command ignored: the session is not a RemoteApp session");
+                                    Vec::new()
+                                }
+                            }
+                        }
+                        RdpInputEvent::RailRelease => {
+                            match active_stage.get_svc_processor_mut::<RailClient>().map(RailClient::release_queued_after_handshake) {
+                                Some(messages) => {
+                                    let messages = messages.context("release RemoteApp launches")?;
+                                    vec![ActiveStageOutput::ResponseFrame(active_stage.process_svc_processor_messages(messages)?)]
+                                }
+                                None => Vec::new(),
+                            }
+                        }
                     }
+                }
+                _ = decode_tick => {
+                    active_stage.poll_graphics_pipeline(&mut image, crate::h264::now())?
                 }
                 _ = cleanup_interval.next() => {
                     // Drive clipboard lock timeout cleanup
@@ -1418,10 +1788,18 @@ impl iron_remote_desktop::Session for Session {
                             .context("Send frame to writer task")?;
                     }
                     ActiveStageOutput::GraphicsUpdate(region) => {
-                        let region = extract_partial_image(&image, region, &mut draw_buffer);
-                        gui.draw(draw_buffer.filled_mut(), region)
-                            .context("draw updated region")?;
-                        draw_buffer.clear();
+                        if let Some(rail_desktop) = &mut rail_desktop {
+                            // RemoteApp shows the desktop image only inside windows drawn from it.
+                            // UNTESTED: without Enhanced RemoteApp, the server draws its windows into the desktop
+                            // image and they are composed from it. The compositor's handling is tested, this wiring
+                            // is not; when changing it, check that typing in a window drawn this way shows.
+                            rail_desktop.desktop_image_updated(&region);
+                        } else {
+                            let region = extract_partial_image(&image, region, &mut draw_buffer);
+                            gui.draw(draw_buffer.filled_mut(), region)
+                                .context("draw updated region")?;
+                            draw_buffer.clear();
+                        }
                     }
                     ActiveStageOutput::PointerDefault => {
                         self.set_cursor_style(CursorStyle::Default)?;
@@ -1433,80 +1811,21 @@ impl iron_remote_desktop::Session for Session {
                         // Not applicable for web.
                     }
                     ActiveStageOutput::PointerBitmap(pointer) => {
-                        // Maximum allowed cursor size for browsers is 32x32, because bigger sizes
-                        // will cause the following issues:
-                        // - cursors bigger than 128x128 are not supported in browsers.
-                        // - cursors bigger than 32x32 will default to the system cursor if their
-                        //   sprite does not fit in the browser's viewport, introducing an abrupt
-                        //   cursor style change when the cursor is moved to the edge of the
-                        //   browser window.
-                        //
-                        // Therefore, we need to scale the cursor sprite down to 32x32 if it is
-                        // bigger than that.
-                        // Its transparent margin is cut off first, so that only what shows is scaled, if anything.
-                        // UNTESTED: the size, hotspot and pixels below all come from the cropped pointer.
-                        // Mixing in the original's would misplace the hotspot or shrink the arrow again.
-                        // When changing this code, check that the shadowed `pointer` still covers all three.
-                        let cropped = crate::cursor::crop_transparent(&pointer);
-                        let pointer = cropped.as_ref().unwrap_or(&pointer);
-                        let scaled = crate::cursor::scaled_to_fit(pointer);
-
-                        let (png_width, png_height, hotspot_x, hotspot_y, rgba_buffer) = if let Some(scaled) = scaled {
-                            let crate::cursor::Scaled {
-                                width: scaled_width,
-                                height: scaled_height,
-                                hotspot_x,
-                                hotspot_y,
-                            } = scaled;
-
-                            // Per invariants: scaled_width * scaled_height * 4 <= 32 * 32 * 4 < usize::MAX
-                            #[expect(clippy::arithmetic_side_effects)]
-                            let resized_rgba_buffer_size = usize::from(scaled_width * scaled_height * 4);
-
-                            let mut rgba_resized = vec![0u8; resized_rgba_buffer_size];
-                            let mut resizer = resize::new(
-                                usize::from(pointer.width),
-                                usize::from(pointer.height),
-                                usize::from(scaled_width),
-                                usize::from(scaled_height),
-                                resize::Pixel::RGBA8P,
-                                resize::Type::Lanczos3,
-                            )
-                            .context("failed to initialize cursor resizer")?;
-
-                            resizer
-                                .resize(pointer.bitmap_data.as_pixels(), rgba_resized.as_pixels_mut())
-                                .context("failed to resize cursor")?;
-
-                            (
-                                scaled_width,
-                                scaled_height,
-                                hotspot_x,
-                                hotspot_y,
-                                Cow::Owned(rgba_resized),
-                            )
-                        } else {
-                            (
-                                pointer.width,
-                                pointer.height,
-                                pointer.hotspot_x,
-                                pointer.hotspot_y,
-                                Cow::Borrowed(pointer.bitmap_data.as_slice()),
-                            )
-                        };
+                        let fitted = crate::cursor::fit(&pointer)?;
+                        let pointer = fitted.as_ref().unwrap_or(&pointer);
 
                         // Encode PNG.
                         let mut png_buffer = Vec::new();
                         {
                             let mut encoder =
-                                png::Encoder::new(&mut png_buffer, u32::from(png_width), u32::from(png_height));
+                                png::Encoder::new(&mut png_buffer, u32::from(pointer.width), u32::from(pointer.height));
 
                             encoder.set_color(png::ColorType::Rgba);
                             encoder.set_depth(png::BitDepth::Eight);
                             encoder.set_compression(png::Compression::Fast);
                             let mut writer = encoder.write_header().context("PNG encoder header write failed")?;
                             writer
-                                .write_image_data(&rgba_buffer)
+                                .write_image_data(&pointer.bitmap_data)
                                 .context("failed to encode pointer PNG")?;
                         }
 
@@ -1516,16 +1835,33 @@ impl iron_remote_desktop::Session for Session {
 
                         self.set_cursor_style(CursorStyle::Url {
                             data: style,
-                            hotspot_x,
-                            hotspot_y,
+                            hotspot_x: pointer.hotspot_x,
+                            hotspot_y: pointer.hotspot_y,
                         })?;
                     }
                     ActiveStageOutput::MonitorLayout(monitors) => {
                         debug!(monitor_count = monitors.len(), "Received remote monitor layout");
                         self.report_monitor_layout(&monitors);
                     }
-                    ActiveStageOutput::WindowingOrders(_) | ActiveStageOutput::WindowSurfaceUpdates(_) => {
-                        // RemoteApp windows are not meaningful to the protocol-agnostic web component.
+                    ActiveStageOutput::WindowingOrders(orders) => {
+                        if let Some(rail_desktop) = &mut rail_desktop {
+                            rail_desktop.apply_orders(&orders);
+                        }
+                    }
+                    ActiveStageOutput::WindowSurfaceUpdates(updates) => {
+                        // UNTESTED: with Enhanced RemoteApp a window's pixels arrive only as these surface updates.
+                        // The compositor's handling is tested, this wiring is not; when changing it, check a
+                        // session whose windows come as graphics pipeline surfaces.
+                        if let Some(rail_desktop) = &mut rail_desktop {
+                            for update in &updates {
+                                rail_desktop.apply_surface_pixels(
+                                    update.window_id,
+                                    (update.width, update.height),
+                                    &update.region,
+                                    &update.data,
+                                );
+                            }
+                        }
                     }
                     ActiveStageOutput::DeactivateAll => {
                         // Execute the Deactivation-Reactivation Sequence:
@@ -1552,6 +1888,7 @@ impl iron_remote_desktop::Session for Session {
                                 pointer_software_rendering,
                                 static_channel_chunk_size,
                                 window_support_level,
+                                suppress_output_support: reactivated_suppress_output_support,
                                 ..
                             } = connection_activation.connection_activation_state()
                             {
@@ -1576,6 +1913,7 @@ impl iron_remote_desktop::Session for Session {
                                     return Err(IronError::from(anyhow::anyhow!("invalid static channel chunk size")));
                                 }
                                 active_stage.set_window_support_level(window_support_level);
+                                suppress_output_support = reactivated_suppress_output_support;
                                 break 'activation_seq;
                             }
                         }
@@ -1611,8 +1949,24 @@ impl iron_remote_desktop::Session for Session {
                     ActiveStageOutput::SessionId(session_id) => {
                         debug!(session_id, "Remote session ID");
                     }
+                    ActiveStageOutput::KeyboardIndicators(indicators) => {
+                        debug!(?indicators, "Remote keyboard indicators");
+                    }
+                    ActiveStageOutput::KeyboardImeStatus(status) => {
+                        debug!(?status, "Remote IME status");
+                    }
+                    ActiveStageOutput::PlaySound(sound) => {
+                        debug!(?sound, "Server requested a beep");
+                    }
+                    ActiveStageOutput::ServerStatus(status) => {
+                        debug!(code = status.0, description = status.description(), "Server status");
+                    }
                     ActiveStageOutput::Terminate(reason) => break 'outer reason,
                 }
+            }
+
+            if let Some(rail_desktop) = &mut rail_desktop {
+                self.present_remote_app(&mut active_stage, rail_desktop, &image, (&gui, &mut draw_buffer))?;
             }
         };
 
@@ -1687,13 +2041,16 @@ impl iron_remote_desktop::Session for Session {
         physical_width: Option<u32>,
         physical_height: Option<u32>,
     ) {
+        let given = physical_width.and_then(|width| physical_height.map(|height| (width, height)));
+        // UNTESTED: no test calls `resize`; `display_scale::layout_physical_size` is tested.
+        let physical_size = crate::display_scale::layout_physical_size(width, height, scale_factor, given);
         if self
             .input_events_tx
             .unbounded_send(RdpInputEvent::Resize {
                 width,
                 height,
                 scale_factor,
-                physical_size: physical_width.and_then(|width| physical_height.map(|height| (width, height))),
+                physical_size,
             })
             .is_err()
         {
@@ -1759,6 +2116,35 @@ impl iron_remote_desktop::Session for Session {
 
                 return Ok(JsValue::NULL);
             };
+            |rail_window_command: JsValue| {
+                let event = crate::rail::parse_window_command(&rail_window_command).map_err(IronError::from)?;
+                self.input_events_tx
+                    .unbounded_send(RdpInputEvent::Rail(RailCommand::Window(event)))
+                    .context("send RemoteApp window command")
+                    .map_err(IronError::from)?;
+                return Ok(JsValue::NULL);
+            };
+            |rail_execute: JsValue| {
+                let execute = crate::rail::parse_remote_app(&rail_execute).map_err(IronError::from)?;
+                self.input_events_tx
+                    .unbounded_send(RdpInputEvent::Rail(RailCommand::Execute(execute)))
+                    .context("send RemoteApp launch")
+                    .map_err(IronError::from)?;
+                return Ok(JsValue::NULL);
+            };
+            |display_updates: JsValue| {
+                let allow = display_updates
+                    .as_bool()
+                    .context("display_updates expects a boolean")
+                    .map_err(IronError::from)?;
+
+                self.input_events_tx
+                    .unbounded_send(RdpInputEvent::DisplayUpdates { allow })
+                    .context("send display updates toggle")
+                    .map_err(IronError::from)?;
+
+                return Ok(JsValue::NULL);
+            };
             |initiate_file_copy: JsValue| {
                 let file_list = parse_file_metadata_array(initiate_file_copy)?;
 
@@ -1789,6 +2175,16 @@ impl iron_remote_desktop::Session for Session {
                     .context("send drive reply")
                     .map_err(IronError::from)?;
                 return Ok(JsValue::NULL);
+            };
+            |add_drive: JsValue| {
+                self.drive_redirection()?;
+                let spec = parse_drive(add_drive).map_err(IronError::from)?;
+                return self.send_drive_change(DriveChange::Add(spec));
+            };
+            |remove_drive: JsValue| {
+                self.drive_redirection()?;
+                let device_id = parse_drive_device_id(&into_object(remove_drive)?).map_err(IronError::from)?;
+                return self.send_drive_change(DriveChange::Remove(device_id));
             };
         }
 
@@ -1886,7 +2282,7 @@ fn parse_printers(printers: JsValue) -> anyhow::Result<Vec<PrinterSpec>> {
         let driver_name =
             printer_property("driverName", get("driverName")?, JsValue::as_string)?.filter(|driver| !driver.is_empty());
         let device_id = printer_property("deviceId", get("deviceId")?, JsValue::as_f64)?
-            .map(printer_device_id)
+            .map(|id| rdpdr_device_id(id, "printer"))
             .transpose()?;
         let is_default = printer_property("isDefault", get("isDefault")?, JsValue::as_bool)?.unwrap_or(false);
         let network = printer_property("network", get("network")?, JsValue::as_bool)?.unwrap_or(true);
@@ -1914,11 +2310,11 @@ fn printer_property<T>(key: &str, value: JsValue, convert: fn(&JsValue) -> Optio
         .with_context(|| format!("printer `{key}` has the wrong type"))
 }
 
-/// An RDPDR device ID is a non-zero `u32` (MS-RDPEFS 2.2.1.3).
-fn printer_device_id(id: f64) -> anyhow::Result<u32> {
+/// An RDPDR device ID is a non-zero `u32` (MS-RDPEFS 2.2.1.3); `kind` names the device in the error.
+fn rdpdr_device_id(id: f64, kind: &str) -> anyhow::Result<u32> {
     anyhow::ensure!(
         1.0 <= id && id <= f64::from(u32::MAX) && id.fract() == 0.0,
-        "invalid printer deviceId {id}"
+        "invalid {kind} deviceId {id}"
     );
     Ok(f64_to_u32_saturating_cast(id))
 }
@@ -1953,36 +2349,167 @@ fn parse_drives(drives: JsValue) -> anyhow::Result<Vec<DriveSpec>> {
     let drives = drives
         .dyn_into::<js_sys::Array>()
         .map_err(|_| anyhow::anyhow!("expected an array"))?;
-    let mut specs = Vec::new();
-    for entry in drives.iter() {
-        let entry = entry
-            .dyn_into::<js_sys::Object>()
-            .map_err(|_| anyhow::anyhow!("expected drive objects"))?;
-        let get = |key: &str| {
-            js_sys::Reflect::get(&entry, &JsValue::from_str(key)).map_err(|e| anyhow::anyhow!("get `{key}`: {e:?}"))
-        };
-        let name = get("name")?.as_string().context("drive `name` must be a string")?;
-        let device_id = match get("deviceId")?.as_f64() {
-            Some(id) if id >= 1.0 && id <= f64::from(u32::MAX) && id.fract() == 0.0 => f64_to_u32_saturating_cast(id),
-            other => anyhow::bail!("invalid drive deviceId {other:?}"),
-        };
-        specs.push(DriveSpec { device_id, name });
-    }
+    let specs = drives.iter().map(parse_drive).collect::<anyhow::Result<Vec<_>>>()?;
     validate_drives(&specs)?;
     Ok(specs)
 }
 
+/// Parses one drive, `{ deviceId, name }`: an entry of `drives`, or the drive `add_drive` adds.
+fn parse_drive(drive: JsValue) -> anyhow::Result<DriveSpec> {
+    let entry = drive
+        .dyn_into::<js_sys::Object>()
+        .map_err(|_| anyhow::anyhow!("expected drive objects"))?;
+    let name = js_sys::Reflect::get(&entry, &JsValue::from_str("name"))
+        .map_err(|e| anyhow::anyhow!("get `name`: {e:?}"))?
+        .as_string()
+        .context("drive `name` must be a string")?;
+    let spec = DriveSpec {
+        device_id: parse_drive_device_id(&entry)?,
+        name,
+    };
+    validate_drive(&spec)?;
+    Ok(spec)
+}
+
+/// The `deviceId` of a drive object.
+fn parse_drive_device_id(entry: &js_sys::Object) -> anyhow::Result<u32> {
+    let device_id = js_sys::Reflect::get(entry, &JsValue::from_str("deviceId"))
+        .map_err(|e| anyhow::anyhow!("get `deviceId`: {e:?}"))?;
+    let id = device_id.as_f64().context("drive deviceId must be a number")?;
+    rdpdr_device_id(id, "drive")
+}
+
+fn validate_drive(spec: &DriveSpec) -> anyhow::Result<()> {
+    anyhow::ensure!(!spec.name.is_empty(), "drive names must not be empty");
+    anyhow::ensure!(spec.name.len() <= 255, "drive names must be at most 255 bytes");
+    Ok(())
+}
+
+/// Checks a list of drives that [`parse_drive`] parsed and checked one by one.
 fn validate_drives(specs: &[DriveSpec]) -> anyhow::Result<()> {
     anyhow::ensure!(specs.len() <= MAX_DRIVES, "at most {MAX_DRIVES} drives");
     for (i, spec) in specs.iter().enumerate() {
-        anyhow::ensure!(!spec.name.is_empty(), "drive names must not be empty");
-        anyhow::ensure!(spec.name.len() <= 255, "drive names must be at most 255 bytes");
         anyhow::ensure!(
             specs[..i].iter().all(|other| other.device_id != spec.device_id),
             "duplicate drive deviceId"
         );
     }
     Ok(())
+}
+
+/// A drive JavaScript adds (`add_drive`) or removes (`remove_drive`) during the session.
+#[derive(Debug)]
+pub(crate) enum DriveChange {
+    Add(DriveSpec),
+    Remove(u32),
+}
+
+/// Applies `change` to the RDPDR channel and returns the PDUs to send.
+/// The server's answer to an added drive reaches JavaScript as an `announced` request, as for a
+/// drive announced at connect.
+/// A drive that could not be announced at all gets one too, rejected with STATUS_UNSUCCESSFUL.
+/// A removed drive is no longer served at once, and its removal goes out after its cancellations
+/// ([`WasmDriveBackend::withdraw`]).
+/// Removing a device ID that is not a drive JavaScript added does nothing.
+fn change_drive(rdpdr: &mut Rdpdr, change: DriveChange) -> Vec<ironrdp_svc::SvcMessage> {
+    let mut messages = match change {
+        DriveChange::Add(spec) => {
+            let device_id = spec.device_id;
+            add_drive(rdpdr, spec).unwrap_or_else(|error| {
+                warn!(device_id, %error, "Drive could not be added");
+                if let Some(drive) = drive_backend(rdpdr) {
+                    drive.not_added(device_id);
+                }
+                Vec::new()
+            })
+        }
+        DriveChange::Remove(device_id) => withdraw_drive(rdpdr, device_id).unwrap_or_else(|error| {
+            warn!(device_id, %error, "Drive could not be removed");
+            Vec::new()
+        }),
+    };
+    messages.extend(remove_departed_drives(rdpdr));
+    messages
+}
+
+fn withdraw_drive(rdpdr: &mut Rdpdr, device_id: u32) -> anyhow::Result<Vec<ironrdp_svc::SvcMessage>> {
+    let drive = drive_backend(rdpdr).context("no drive backend")?;
+    anyhow::ensure!(drive.has_drive(device_id), "no drive has deviceId {device_id}");
+    Ok(drive.withdraw(device_id)?)
+}
+
+/// Completes JavaScript's reply to a drive request and returns the PDUs to send: the completions
+/// it lets go out, then the removals they let go out.
+fn complete_drive_reply(rdpdr: &mut Rdpdr, reply: DriveReply) -> Vec<ironrdp_svc::SvcMessage> {
+    let Some(drive) = drive_backend(rdpdr) else {
+        return Vec::new();
+    };
+    let mut messages = drive.complete(reply).unwrap_or_else(|error| {
+        warn!(%error, "Drive reply could not be completed");
+        Vec::new()
+    });
+    messages.extend(remove_departed_drives(rdpdr));
+    messages
+}
+
+/// Asks the channel to remove each withdrawn drive whose completions have all gone out; see
+/// [`WasmDriveBackend::departing`].
+/// The channel holds a removal until the server has answered the drive's announcement, so a drive
+/// may be asked for again until then.
+fn remove_departed_drives(rdpdr: &mut Rdpdr) -> Vec<ironrdp_svc::SvcMessage> {
+    let departing = drive_backend(rdpdr).map(|drive| drive.departing()).unwrap_or_default();
+    let mut messages = Vec::new();
+    for device_id in departing {
+        match rdpdr.remove_drive(device_id) {
+            Ok(removal) => messages.extend(removal),
+            Err(error) => {
+                debug!(device_id, %error, "The channel no longer has the withdrawn drive");
+                if let Some(drive) = drive_backend(rdpdr) {
+                    drive.departed(device_id);
+                }
+            }
+        }
+    }
+    messages
+}
+
+/// Runs `step` on the RDPDR channel and returns the frame carrying the PDUs it gives, if any.
+fn on_rdpdr(
+    active_stage: &mut ironrdp::session::ActiveStage,
+    step: impl FnOnce(&mut Rdpdr) -> Vec<ironrdp_svc::SvcMessage>,
+) -> ironrdp::session::SessionResult<Vec<ActiveStageOutput>> {
+    let messages = active_stage
+        .get_svc_processor_mut::<Rdpdr>()
+        .map(step)
+        .unwrap_or_default();
+    if messages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let frame =
+        active_stage.process_svc_processor_messages(ironrdp_svc::SvcProcessorMessages::<Rdpdr>::new(messages))?;
+    Ok(vec![ActiveStageOutput::ResponseFrame(frame)])
+}
+
+/// Serves `spec` from the drive backend, then announces it on the channel.
+/// The backend serves the drive first because the channel asks it to activate the drive before announcing it.
+fn add_drive(rdpdr: &mut Rdpdr, spec: DriveSpec) -> anyhow::Result<Vec<ironrdp_svc::SvcMessage>> {
+    anyhow::ensure!(rdpdr.drive_hotplug_available(), "drive redirection is off");
+    let drive = drive_backend(rdpdr).context("no drive backend")?;
+    anyhow::ensure!(drive.drives().len() < MAX_DRIVES, "at most {MAX_DRIVES} drives");
+    let (device_id, name) = (spec.device_id, spec.name.clone());
+    drive.add(spec)?;
+    rdpdr.add_dynamic_drive(device_id, name).map_err(|error| {
+        if let Some(drive) = drive_backend(rdpdr) {
+            drive.forget(device_id);
+        }
+        anyhow::Error::from(error)
+    })
+}
+
+fn drive_backend(rdpdr: &mut Rdpdr) -> Option<&mut WasmDriveBackend> {
+    rdpdr
+        .downcast_backend_mut::<WasmRdpdrBackend>()
+        .and_then(WasmRdpdrBackend::drive_mut)
 }
 
 /// The printers to announce: the `printers` extension when it was set,
@@ -2162,9 +2689,7 @@ fn parse_file_metadata_array(files: JsValue) -> Result<Vec<FileMetadata>, IronEr
     reason = "a `Config` literal must name every field, including the deprecated one"
 )]
 fn build_config(
-    username: String,
-    password: String,
-    domain: Option<String>,
+    logon: Logon,
     client_name: String,
     desktop_size: DesktopSize,
     legacy_graphics: bool,
@@ -2178,20 +2703,29 @@ fn build_config(
             color_depth: 32,
             lossy_compression: false,
             codecs: BitmapCodecs(Vec::new()),
+            drawing_orders: false,
         }
     } else {
         connector::BitmapConfig {
             color_depth: 16,
             lossy_compression: true,
             codecs: client_codecs_capabilities(&[]).expect("can't panic for &[]"),
+            drawing_orders: false,
         }
     };
 
+    let Logon {
+        credentials,
+        domain,
+        autologon,
+        ..
+    } = logon;
+
     connector::Config {
-        credentials: Credentials::UsernamePassword { username, password },
+        credentials,
         domain,
         enable_tls: !security.enable_standard_rdp_security,
-        enable_credssp: security.enable_credssp && !security.enable_standard_rdp_security,
+        enable_credssp: security.credssp(),
         enable_standard_rdp_security: security.enable_standard_rdp_security,
         keyboard_type: ironrdp::pdu::gcc::KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
@@ -2221,7 +2755,7 @@ fn build_config(
         platform: ironrdp::pdu::rdp::capability_sets::MajorPlatformType::UNSPECIFIED,
         compression_type: None,
         enable_server_pointer: true,
-        autologon: false,
+        autologon,
         enable_audio_playback: false,
         enable_audio_capture: false,
         audio_playback_mode: None,
@@ -2239,7 +2773,9 @@ fn build_config(
         relative_mouse_input: false,
         hardware_id: None,
         license_cache: None,
+        // The session sets the browser's at connect (crate::timezone).
         timezone_info: TimezoneInfo::default(),
+        dynamic_time_zone: None,
         alternate_shell: String::new(),
         work_dir: String::new(),
         remote_application_mode: false,
@@ -2302,9 +2838,15 @@ struct ConnectParams {
     /// `computer_name` when constructing the `Rdpdr` processor.
     computer_name: String,
     use_display_control: bool,
+    /// The layout the Display Control channel sends when the server's capabilities arrive.
+    held_layout: HeldLayout,
     audio_backend: Option<crate::audio::WasmAudioBackend>,
     camera_channels: Option<crate::camera::CameraChannels>,
     legacy_graphics: bool,
+    /// The WebCodecs codec string to decode H.264 with, and where to announce finished pictures.
+    h264: Option<(&'static str, mpsc::UnboundedSender<RdpInputEvent>)>,
+    /// The RAIL channel of a RemoteApp session.
+    rail: Option<RailClient>,
 }
 
 fn default_printer_driver_name() -> String {
@@ -2342,6 +2884,112 @@ fn macos_major_version_from_user_agent(user_agent: &str) -> Option<u32> {
 struct NoopGraphicsPipelineHandler;
 impl GraphicsPipelineHandler for NoopGraphicsPipelineHandler {}
 
+/// The graphics pipeline's handler when the browser decodes no H.264: the capability sets the
+/// pipeline offers by default, each with AVC turned off, and version 10.7 without scaled maps.
+///
+/// The defaults enable AVC in every set past version 8, and the pipeline leaves out the sets it
+/// cannot honor, so a client without a decoder would offer version 8 ([MS-RDPEGFX] 2.2.3.1) alone.
+/// A version 8.1 set without `AVC420_ENABLED` (2.2.3.2) and a version 10 set with `AVC_DISABLED`
+/// (2.2.3.3 to 2.2.3.10) need no H.264.
+///
+/// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
+struct AvcDisabledGraphicsPipelineHandler;
+
+impl GraphicsPipelineHandler for AvcDisabledGraphicsPipelineHandler {
+    fn capabilities(&self) -> Vec<CapabilitySet> {
+        NoopGraphicsPipelineHandler
+            .capabilities()
+            .into_iter()
+            .filter_map(without_avc)
+            .map(without_scaled_maps)
+            .collect()
+    }
+}
+
+/// The graphics pipeline's handler when the browser decodes H.264: the capability sets the pipeline
+/// offers by default, with version 10.7 without scaled maps, as without H.264
+/// ([`without_scaled_maps`]).
+struct H264GraphicsPipelineHandler;
+
+impl GraphicsPipelineHandler for H264GraphicsPipelineHandler {
+    fn capabilities(&self) -> Vec<CapabilitySet> {
+        NoopGraphicsPipelineHandler
+            .capabilities()
+            .into_iter()
+            .map(without_scaled_maps)
+            .collect()
+    }
+}
+
+/// `capability`, asking for unscaled surface maps if it is version 10.7 (`SCALEDMAP_DISABLE`,
+/// [MS-RDPEGFX] 2.2.3.10).
+///
+/// Windows Server 2025 maps a RemoteApp window with a Map Surface to Scaled Window PDU (2.2.2.23)
+/// whose target is the surface's size, rounded up to a multiple of 64, rather than the window's,
+/// and the pipeline, which scales the mapped area to the target, then draws the window stretched
+/// and cut off at its edges. Asked for unscaled maps, the server maps windows with Map Surface to
+/// Window PDUs (2.2.2.20).
+///
+/// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
+fn without_scaled_maps(capability: CapabilitySet) -> CapabilitySet {
+    use ironrdp_egfx::pdu::CapabilitiesV107Flags;
+
+    match capability {
+        CapabilitySet::V10_7 { flags } => CapabilitySet::V10_7 {
+            flags: flags | CapabilitiesV107Flags::SCALEDMAP_DISABLE,
+        },
+        other => other,
+    }
+}
+
+/// `capability` with AVC turned off, or none for version 10.1, which has no flags to turn it off
+/// with ([MS-RDPEGFX] 2.2.3.4), and for versions 12.1 and 12.2, which carry encoder contexts instead of flags.
+///
+/// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
+fn without_avc(capability: CapabilitySet) -> Option<CapabilitySet> {
+    use ironrdp_egfx::pdu::{
+        CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags,
+    };
+
+    let capability = match capability {
+        CapabilitySet::V8 { flags } => CapabilitySet::V8 { flags },
+        CapabilitySet::V8_1 { flags } => CapabilitySet::V8_1 {
+            flags: flags.difference(CapabilitiesV81Flags::AVC420_ENABLED),
+        },
+        CapabilitySet::V10 { flags } => CapabilitySet::V10 {
+            flags: flags | CapabilitiesV10Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_1 | CapabilitySet::V12_1 { .. } | CapabilitySet::V12_2 { .. } => return None,
+        CapabilitySet::V10_2 { flags } => CapabilitySet::V10_2 {
+            flags: flags | CapabilitiesV10Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_3 { flags } => CapabilitySet::V10_3 {
+            flags: flags | CapabilitiesV103Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_4 { flags } => CapabilitySet::V10_4 {
+            flags: flags | CapabilitiesV104Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_5 { flags } => CapabilitySet::V10_5 {
+            flags: flags | CapabilitiesV104Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_6 { flags } => CapabilitySet::V10_6 {
+            flags: flags | CapabilitiesV104Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_6Err { flags } => CapabilitySet::V10_6Err {
+            flags: flags | CapabilitiesV104Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_7 { flags } => CapabilitySet::V10_7 {
+            flags: flags | CapabilitiesV107Flags::AVC_DISABLED,
+        },
+    };
+    Some(capability)
+}
+
+/// The graphics pipeline of a session that decodes no H.264.
+fn graphics_pipeline_without_h264() -> GraphicsPipelineClient {
+    GraphicsPipelineClient::new(Box::new(AvcDisabledGraphicsPipelineHandler), None)
+}
+
 fn attach_audio_and_printer_channels(
     connector: &mut ClientConnector,
     audio_backend: Option<crate::audio::WasmAudioBackend>,
@@ -2375,26 +3023,26 @@ fn attach_audio_and_printer_channels(
         if !audio {
             connector.attach_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
         }
-        let drives: Vec<(u32, String)> = drive_backend
-            .as_ref()
-            .map(|drive| {
-                drive
-                    .drives()
-                    .iter()
-                    .map(|spec| (spec.device_id, spec.name.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Drive redirection is configured whenever there is a drive backend, even with no drive yet.
+        // The capability must be negotiated for drives added later (`add_drive`).
+        let drives: Option<Vec<(u32, String)>> = drive_backend.as_ref().map(|drive| {
+            drive
+                .drives()
+                .iter()
+                .map(|spec| (spec.device_id, spec.name.clone()))
+                .collect()
+        });
         let printers = if printer_backend.is_some() {
             printers
         } else {
             Vec::new()
         };
+        let printer_ids = printers.iter().map(RdpdrPrinter::device_id).collect();
         let mut rdpdr = Rdpdr::new(
-            Box::new(WasmRdpdrBackend::new(printer_backend, drive_backend)),
+            Box::new(WasmRdpdrBackend::new(printer_backend, printer_ids, drive_backend)),
             computer_name,
         );
-        if !drives.is_empty() {
+        if let Some(drives) = drives {
             rdpdr = rdpdr.with_drives(Some(drives));
         }
         let rdpdr = printers.into_iter().fold(rdpdr, Rdpdr::with_redirected_printer);
@@ -2418,9 +3066,12 @@ async fn connect(
         drive_backend,
         computer_name,
         use_display_control,
+        held_layout,
         audio_backend,
         camera_channels,
         legacy_graphics,
+        h264,
+        rail,
     }: ConnectParams,
 ) -> Result<(connector::ConnectionResult, WebSocket, BytesMut), IronError> {
     let mut framed = ironrdp_futures::LocalFuturesFramed::new(ws);
@@ -2438,6 +3089,10 @@ async fn connect(
         connector.attach_static_channel(CliprdrClient::new(Box::new(clipboard_backend)));
     }
 
+    if let Some(rail) = rail {
+        connector.attach_static_channel(rail);
+    }
+
     attach_audio_and_printer_channels(
         &mut connector,
         audio_backend,
@@ -2449,15 +3104,28 @@ async fn connect(
 
     let mut dynamic_channels = DrdynvcClient::new();
     if !legacy_graphics {
-        dynamic_channels = dynamic_channels.with_dynamic_channel(GraphicsPipelineClient::new(
-            Box::new(NoopGraphicsPipelineHandler),
-            // The browser build has no H.264 decoder, so the pipeline filters out the AVC
-            // capability sets and falls back to non-AVC V8.
-            None,
-        ));
+        // Without an H.264 decoder every version is offered with AVC off. With one, every version
+        // is offered: WebCodecs pictures come back as YUV planes, which AVC444 is combined from.
+        let gfx = match h264 {
+            Some((codec, tx)) => {
+                let budget = crate::h264::SessionBudget::new();
+                let h264_decoder = move || -> Box<dyn H264Decoder> {
+                    let tx = tx.clone();
+                    let notify: Rc<dyn Fn()> = Rc::new(move || {
+                        let _ = tx.unbounded_send(RdpInputEvent::GraphicsDecoded);
+                    });
+                    Box::new(crate::h264::WebCodecsDecoder::new(codec, &budget, notify))
+                };
+                GraphicsPipelineClient::new(Box::new(H264GraphicsPipelineHandler), Some(h264_decoder()))
+                    .with_h264_decoder_factory(Box::new(move || Some(h264_decoder())))
+            }
+            None => graphics_pipeline_without_h264(),
+        };
+        dynamic_channels = dynamic_channels.with_dynamic_channel(gfx);
     }
     if use_display_control {
-        dynamic_channels = dynamic_channels.with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+        dynamic_channels =
+            dynamic_channels.with_dynamic_channel(DisplayControlClient::new(held_layout.on_capabilities()));
     }
     if let Some((enumeration, device)) = camera_channels {
         dynamic_channels = dynamic_channels.with_dynamic_channel(enumeration).with_listener(device);
@@ -2764,6 +3432,14 @@ fn ensure_framebuffer_allocatable(desktop_size: connector::DesktopSize) -> anyho
     Ok(())
 }
 
+/// What a display updates toggle sends.
+///
+/// Returns `Some(resume)`, with `resume` as taken by `ActiveStage::encode_suppress_output`, when the server supports
+/// the Suppress Output PDU, and `None` when it does not and nothing is sent.
+fn display_updates_toggle(server_support: bool, allow: bool, desktop_size: (u16, u16)) -> Option<Option<(u16, u16)>> {
+    server_support.then_some(allow.then_some(desktop_size))
+}
+
 /// Returns the canvas dimensions to apply when the graphics output changed size since it was
 /// last tracked, or `None` while the size is unchanged.
 fn canvas_resize(
@@ -2793,8 +3469,156 @@ fn sync_canvas(gui: &mut Canvas, image: &DecodedImage, framebuffer_size: &mut (u
 mod tests {
     use futures_util::io::Cursor;
     use iron_remote_desktop::IronError as _;
+    use ironrdp_svc::SvcMessage;
 
     use super::*;
+
+    /// The capability sets a graphics pipeline advertises when its channel opens, decoded as the
+    /// server reads them.
+    fn advertised_capabilities(mut pipeline: GraphicsPipelineClient) -> Vec<CapabilitySet> {
+        use ironrdp::dvc::DvcProcessor as _;
+        use ironrdp_egfx::pdu::GfxPdu;
+
+        let messages = pipeline.start(0).expect("open the graphics channel");
+        let [message] = messages.as_slice() else {
+            panic!(
+                "expected one Capabilities Advertise PDU, got {} messages",
+                messages.len()
+            );
+        };
+        let bytes = ironrdp_core::encode_vec(message.as_ref()).expect("encode the advertisement");
+        let GfxPdu::CapabilitiesAdvertise(advertised) =
+            ironrdp_core::decode::<GfxPdu>(&bytes).expect("decode the advertisement")
+        else {
+            panic!("expected a Capabilities Advertise PDU");
+        };
+        advertised
+            .0
+            .iter()
+            .map(|capability| {
+                capability
+                    .parsed()
+                    .expect("decode a capability set")
+                    .expect("a known capability version")
+            })
+            .collect()
+    }
+
+    // oracle: spec MS-RDPEGFX §2.2.3.2 - a version 8.1 set without AVC420_ENABLED, and §2.2.3.3, §2.2.3.5 to
+    // §2.2.3.10 - a version 10 set with AVC_DISABLED, need no H.264 decoder.
+    // oracle: reference crates/ironrdp-egfx/src/client/mod.rs - the versions `GraphicsPipelineHandler::capabilities`
+    // offers by default, newest first, less 10.1.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn without_h264_every_graphics_version_is_offered_with_avc_off() {
+        use ironrdp_egfx::pdu::{
+            CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags,
+            CapabilitiesV107Flags, CapabilityVersion,
+        };
+
+        let advertised = advertised_capabilities(graphics_pipeline_without_h264());
+
+        let versions: Vec<_> = advertised.iter().map(CapabilitySet::version).collect();
+        assert_eq!(
+            versions,
+            [
+                CapabilityVersion::V10_7,
+                CapabilityVersion::V10_6,
+                CapabilityVersion::V10_5,
+                CapabilityVersion::V10_4,
+                CapabilityVersion::V10_3,
+                CapabilityVersion::V10_2,
+                CapabilityVersion::V10,
+                CapabilityVersion::V8_1,
+                CapabilityVersion::V8,
+            ]
+        );
+        for capability in &advertised {
+            let avc_off = match capability {
+                CapabilitySet::V8 { .. } => true,
+                CapabilitySet::V8_1 { flags } => !flags.contains(CapabilitiesV81Flags::AVC420_ENABLED),
+                CapabilitySet::V10 { flags } | CapabilitySet::V10_2 { flags } => {
+                    flags.contains(CapabilitiesV10Flags::AVC_DISABLED)
+                }
+                CapabilitySet::V10_3 { flags } => flags.contains(CapabilitiesV103Flags::AVC_DISABLED),
+                CapabilitySet::V10_4 { flags }
+                | CapabilitySet::V10_5 { flags }
+                | CapabilitySet::V10_6 { flags }
+                | CapabilitySet::V10_6Err { flags } => flags.contains(CapabilitiesV104Flags::AVC_DISABLED),
+                CapabilitySet::V10_7 { flags } => flags.contains(CapabilitiesV107Flags::AVC_DISABLED),
+                CapabilitySet::V10_1 | CapabilitySet::V12_1 { .. } | CapabilitySet::V12_2 { .. } => false,
+            };
+            assert!(avc_off, "{capability:?} leaves AVC on");
+        }
+    }
+
+    // oracle: mutant version 12 sets advertised, whose confirmation turns on AVC the client cannot decode
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn without_h264_version_12_sets_are_left_out() {
+        use ironrdp_egfx::pdu::Guid;
+
+        let context = Guid::from_fields(
+            0x6975_4bc2,
+            0x6052,
+            0x4a43,
+            [0x92, 0x61, 0xbc, 0x80, 0x31, 0x0f, 0xa8, 0x29],
+        );
+        for capability in [
+            CapabilitySet::V12_1 {
+                global_context: context,
+                local_context: context,
+            },
+            CapabilitySet::V12_2 {
+                global_context: context,
+                local_context: context,
+            },
+        ] {
+            assert_eq!(without_avc(capability), None);
+        }
+    }
+
+    // oracle: regression Windows Server 2025 mapped RemoteApp windows with MapSurfaceToScaledWindow whose target was
+    // the surface's size, and the pipeline drew menus and dialogs stretched and cut off; spec MS-RDPEGFX §2.2.3.10 -
+    // SCALEDMAP_DISABLE asks for unscaled maps.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn without_h264_version_10_7_asks_for_unscaled_surface_maps() {
+        use ironrdp_egfx::pdu::CapabilitiesV107Flags;
+
+        let advertised = advertised_capabilities(graphics_pipeline_without_h264());
+
+        let v10_7 = advertised
+            .iter()
+            .find_map(|capability| match capability {
+                CapabilitySet::V10_7 { flags } => Some(*flags),
+                _ => None,
+            })
+            .expect("version 10.7 is offered");
+        assert!(v10_7.contains(CapabilitiesV107Flags::SCALEDMAP_DISABLE), "{v10_7:?}");
+    }
+
+    // oracle: spec MS-RDPEGFX §2.2.3.10 - SCALEDMAP_DISABLE asks for unscaled maps, whatever the
+    // AVC flags, so a client offering H.264 at version 10.7 needs it too
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn with_h264_version_10_7_asks_for_unscaled_surface_maps() {
+        use ironrdp_egfx::pdu::CapabilitiesV107Flags;
+
+        let capabilities = H264GraphicsPipelineHandler.capabilities();
+        let defaults = NoopGraphicsPipelineHandler.capabilities();
+
+        assert_eq!(capabilities.len(), defaults.len(), "{capabilities:?}");
+        let v10_7 = capabilities
+            .iter()
+            .find_map(|capability| match capability {
+                CapabilitySet::V10_7 { flags } => Some(*flags),
+                _ => None,
+            })
+            .expect("version 10.7 is offered");
+        assert!(v10_7.contains(CapabilitiesV107Flags::SCALEDMAP_DISABLE), "{v10_7:?}");
+        assert!(!v10_7.contains(CapabilitiesV107Flags::AVC_DISABLED), "{v10_7:?}");
+    }
 
     // Test helpers
     fn create_test_input_channel() -> (
@@ -2810,9 +3634,7 @@ mod tests {
 
     fn connector_config(legacy_graphics: bool, security: SecurityConfig) -> connector::Config {
         build_config(
-            String::new(),
-            String::new(),
-            None,
+            Logon::default(),
             "ironrdp-web-test".to_owned(),
             DesktopSize {
                 width: DEFAULT_WIDTH,
@@ -3028,14 +3850,14 @@ mod tests {
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
-    fn validate_drives_rejects_duplicates_and_empty_names() {
-        // oracle: spec MS-RDPEFS 2.2.1.3 device IDs are unique per RDPDR channel.
+    fn drives_with_a_shared_device_id_or_an_empty_name_are_rejected() {
+        // oracle: spec MS-RDPEFS §2.2.1.3 device IDs are unique per RDPDR channel.
         let drive = |device_id, name: &str| DriveSpec {
             device_id,
             name: name.to_owned(),
         };
         assert!(validate_drives(&[drive(1, "A"), drive(1, "B")]).is_err());
-        assert!(validate_drives(&[drive(1, "")]).is_err());
+        assert!(validate_drive(&drive(1, "")).is_err());
         assert!(validate_drives(&[drive(1, "A"), drive(2, "A")]).is_ok());
     }
 
@@ -3072,6 +3894,470 @@ mod tests {
             .expect("combined backend");
         assert!(backend.printer().is_none());
         assert!(backend.drive_mut().is_some_and(|drive| drive.has_drive(100)));
+    }
+
+    /// A connector with the session's RDPDR channel for printer 7, whose backends report to the receiver.
+    /// `drives` gives the drive backend and the drives it announces at connect; `None` leaves drive redirection off.
+    fn device_connector(drives: Option<Vec<DriveSpec>>) -> (ClientConnector, mpsc::UnboundedReceiver<RdpInputEvent>) {
+        let (tx, rx) = mpsc::unbounded();
+        let mut connector = ClientConnector::new(
+            connector_config(
+                false,
+                SecurityConfig {
+                    enable_credssp: true,
+                    enable_standard_rdp_security: false,
+                },
+            ),
+            core::net::SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 33899)),
+        );
+        let drive_backend = drives.map(|drives| WasmDriveBackend::new(drives, WasmDriveProxy::new(tx.clone())));
+        attach_audio_and_printer_channels(
+            &mut connector,
+            None,
+            Some(WasmPrinterBackend::new(crate::printer::WasmPrinterMessageProxy::new(
+                tx,
+            ))),
+            vec![
+                RdpdrPrinter::new(7, "Test printer".to_owned(), DEFAULT_PRINTER_DRIVER_NAME.to_owned())
+                    .with_default(true),
+            ],
+            drive_backend,
+            "test".to_owned(),
+        );
+        (connector, rx)
+    }
+
+    fn server_pdu(rdpdr: &mut Rdpdr, pdu: &ironrdp::rdpdr::pdu::RdpdrPdu) -> Vec<SvcMessage> {
+        use ironrdp_svc::SvcProcessor as _;
+
+        rdpdr
+            .process(&ironrdp_core::encode_vec(pdu).expect("encode server PDU"))
+            .expect("process server PDU")
+    }
+
+    /// Runs the channel's initialization as Windows does, to the user's logon; returns what the client sent.
+    fn log_on(rdpdr: &mut Rdpdr) -> Vec<SvcMessage> {
+        use ironrdp::rdpdr::pdu::RdpdrPdu;
+        use ironrdp::rdpdr::pdu::efs::{
+            CapabilityMessage, CoreCapability, CoreCapabilityKind, VERSION_MINOR_12, VersionAndIdPdu,
+            VersionAndIdPduKind,
+        };
+
+        let version = |kind| {
+            RdpdrPdu::VersionAndIdPdu(VersionAndIdPdu {
+                version_major: 1,
+                version_minor: VERSION_MINOR_12,
+                client_id: 3,
+                kind,
+            })
+        };
+        let mut sent = server_pdu(rdpdr, &version(VersionAndIdPduKind::ServerAnnounceRequest));
+        sent.extend(server_pdu(
+            rdpdr,
+            &RdpdrPdu::CoreCapability(CoreCapability {
+                capabilities: vec![
+                    CapabilityMessage::new_general(0),
+                    CapabilityMessage::new_printer(),
+                    CapabilityMessage::new_drive(),
+                ],
+                kind: CoreCapabilityKind::ServerCoreCapabilityRequest,
+            }),
+        ));
+        sent.extend(server_pdu(rdpdr, &version(VersionAndIdPduKind::ServerClientIdConfirm)));
+        sent.extend(server_pdu(rdpdr, &RdpdrPdu::UserLoggedon));
+        sent
+    }
+
+    fn answer_announce(
+        rdpdr: &mut Rdpdr,
+        device_id: u32,
+        result_code: ironrdp::rdpdr::pdu::efs::NtStatus,
+    ) -> Vec<SvcMessage> {
+        server_pdu(
+            rdpdr,
+            &ironrdp::rdpdr::pdu::RdpdrPdu::ServerDeviceAnnounceResponse(
+                ironrdp::rdpdr::pdu::efs::ServerDeviceAnnounceResponse { device_id, result_code },
+            ),
+        )
+    }
+
+    /// A device list the client sent, with its devices' IDs.
+    #[derive(Debug, PartialEq)]
+    enum DeviceList {
+        Announce(Vec<u32>),
+        Remove(Vec<u32>),
+    }
+
+    /// A device list the client sent, or a Device I/O Response by its CompletionId and IoStatus.
+    #[derive(Debug, PartialEq)]
+    enum Sent {
+        List(DeviceList),
+        Completion(u32, u32),
+    }
+
+    /// The device lists and Device I/O Responses among `messages`, in order.
+    fn sent(messages: &[SvcMessage]) -> Vec<Sent> {
+        use ironrdp::rdpdr::pdu::efs::{ClientDeviceListAnnounce, ClientDeviceListRemove, DeviceAnnounceHeader};
+        use ironrdp::rdpdr::pdu::{PacketId, SharedHeader};
+
+        messages
+            .iter()
+            .filter_map(|message| {
+                let pdu = message.encode_unframed_pdu().expect("encode PDU");
+                let mut src = ironrdp_core::ReadCursor::new(&pdu);
+                match SharedHeader::decode(&mut src).expect("decode header").packet_id {
+                    PacketId::CoreDevicelistAnnounce => {
+                        let list = ClientDeviceListAnnounce::decode(&mut src).expect("decode announcement");
+                        Some(Sent::List(DeviceList::Announce(
+                            list.device_list.iter().map(DeviceAnnounceHeader::device_id).collect(),
+                        )))
+                    }
+                    PacketId::CoreDevicelistRemove => Some(Sent::List(DeviceList::Remove(
+                        ClientDeviceListRemove::decode(&mut src)
+                            .expect("decode removal")
+                            .device_list,
+                    ))),
+                    // MS-RDPEFS 2.2.1.5: the header, DeviceId, CompletionId and IoStatus.
+                    PacketId::CoreDeviceIoCompletion => {
+                        let word = |at: usize| u32::from_le_bytes(pdu[at..at + 4].try_into().expect("four bytes"));
+                        Some(Sent::Completion(word(8), word(12)))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// The device lists among `messages`, in order.
+    fn device_lists(messages: &[SvcMessage]) -> Vec<DeviceList> {
+        sent(messages)
+            .into_iter()
+            .filter_map(|sent| match sent {
+                Sent::List(list) => Some(list),
+                Sent::Completion(..) => None,
+            })
+            .collect()
+    }
+
+    /// The `announced` notifications JavaScript was sent, as (device ID, accepted, NTSTATUS).
+    fn announcements(rx: &mut mpsc::UnboundedReceiver<RdpInputEvent>) -> Vec<(u32, bool, u32)> {
+        let mut seen = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let RdpInputEvent::DriveRequest(crate::drive::DriveRequest {
+                device_id,
+                op: crate::drive::DriveOp::Announced { accepted, result_code },
+                ..
+            }) = event
+            {
+                seen.push((device_id, accepted, result_code));
+            }
+        }
+        seen
+    }
+
+    fn thesis(device_id: u32) -> DriveSpec {
+        DriveSpec {
+            device_id,
+            name: "Thesis".to_owned(),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_drive_added_during_the_session_is_announced_answered_and_removed() {
+        // oracle: spec MS-RDPEFS §3.2.5.1.9 (a later announcement holds only devices not announced before) and §3.2.5.2.2 (a removal withdraws an announced drive).
+        use ironrdp::rdpdr::pdu::efs::NtStatus;
+
+        let (mut connector, mut rx) = device_connector(Some(Vec::new()));
+        let rdpdr = connector
+            .get_static_channel_processor_mut::<Rdpdr>()
+            .expect("RDPDR attached");
+        assert!(
+            rdpdr.drive_hotplug_available(),
+            "drive redirection is on with no drive yet"
+        );
+        assert_eq!(
+            device_lists(&log_on(rdpdr)).last(),
+            Some(&DeviceList::Announce(vec![7])),
+            "the printer alone"
+        );
+        answer_announce(rdpdr, 7, NtStatus::SUCCESS);
+
+        let added = change_drive(rdpdr, DriveChange::Add(thesis(1000)));
+        assert_eq!(device_lists(&added), [DeviceList::Announce(vec![1000])]);
+        let announcement = added[0].encode_unframed_pdu().expect("encode announcement");
+        assert!(
+            announcement.ends_with(b"Thesis\0"),
+            "the drive is announced by its name"
+        );
+
+        answer_announce(rdpdr, 1000, NtStatus::SUCCESS);
+        assert_eq!(
+            announcements(&mut rx),
+            [(1000, true, 0)],
+            "the answer reaches JavaScript"
+        );
+
+        // oracle: intent crates/ironrdp-web/INTENT.md §removal
+        assert!(change_drive(rdpdr, DriveChange::Remove(4242)).is_empty());
+        let removed = change_drive(rdpdr, DriveChange::Remove(1000));
+        assert_eq!(device_lists(&removed), [DeviceList::Remove(vec![1000])]);
+        assert!(!drive_backend(rdpdr).expect("drive backend").has_drive(1000));
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_removed_drives_device_id_is_free_once_the_channel_removes_it() {
+        // oracle: intent crates/ironrdp-web/INTENT.md §removal
+        use ironrdp::rdpdr::pdu::efs::NtStatus;
+
+        let (mut connector, mut rx) = device_connector(Some(Vec::new()));
+        let rdpdr = connector
+            .get_static_channel_processor_mut::<Rdpdr>()
+            .expect("RDPDR attached");
+        log_on(rdpdr);
+        answer_announce(rdpdr, 7, NtStatus::SUCCESS);
+        change_drive(rdpdr, DriveChange::Add(thesis(1000)));
+        let notes = || DriveSpec {
+            device_id: 1000,
+            name: "Notes".to_owned(),
+        };
+
+        // The server has not answered the announcement, so the channel holds the removal.
+        assert!(change_drive(rdpdr, DriveChange::Remove(1000)).is_empty());
+        assert!(change_drive(rdpdr, DriveChange::Add(notes())).is_empty());
+        let removed = answer_announce(rdpdr, 1000, NtStatus::SUCCESS);
+        assert_eq!(device_lists(&removed), [DeviceList::Remove(vec![1000])]);
+        // oracle: intent crates/ironrdp-web/INTENT.md §announcement-answers
+        assert_eq!(
+            announcements(&mut rx),
+            [(1000, false, u32::from(NtStatus::UNSUCCESSFUL)), (1000, true, 0)],
+            "the addition refused, then the answer to the first announcement"
+        );
+
+        let added = change_drive(rdpdr, DriveChange::Add(notes()));
+        assert_eq!(device_lists(&added), [DeviceList::Announce(vec![1000])]);
+        let announcement = added[0].encode_unframed_pdu().expect("encode announcement");
+        assert!(announcement.ends_with(b"Notes\0"));
+    }
+
+    /// A three-byte read on file 5 of the drive `device_id`.
+    fn read_on(device_id: u32, completion_id: u32) -> ironrdp::rdpdr::pdu::efs::ServerDriveIoRequest {
+        use ironrdp::rdpdr::pdu::efs::{
+            DeviceIoRequest, DeviceReadRequest, MajorFunction, MinorFunction, ServerDriveIoRequest,
+        };
+
+        ServerDriveIoRequest::DeviceReadRequest(DeviceReadRequest {
+            device_io_request: DeviceIoRequest {
+                device_id,
+                file_id: 5,
+                completion_id,
+                major_function: MajorFunction::Read,
+                minor_function: MinorFunction::from(0),
+            },
+            length: 3,
+            offset: 0,
+        })
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_drive_withdrawn_before_a_channel_reset_is_not_announced_again() {
+        // oracle: intent crates/ironrdp-web/INTENT.md §removal
+        use ironrdp::rdpdr::pdu::RdpdrPdu;
+        use ironrdp::rdpdr::pdu::efs::{NtStatus, VERSION_MINOR_12, VersionAndIdPdu, VersionAndIdPduKind};
+
+        let (mut connector, _rx) = device_connector(Some(vec![thesis(1000), thesis(1001)]));
+        let rdpdr = connector
+            .get_static_channel_processor_mut::<Rdpdr>()
+            .expect("RDPDR attached");
+        log_on(rdpdr);
+        for device_id in [7, 1000, 1001] {
+            answer_announce(rdpdr, device_id, NtStatus::SUCCESS);
+        }
+        // A read on the other drive waits for JavaScript, so the removed drive's cancellation, and its removal, wait too.
+        let drive = drive_backend(rdpdr).expect("drive backend");
+        for (device_id, completion_id) in [(1001, 1), (1000, 2)] {
+            drive.handle(read_on(device_id, completion_id)).expect("read");
+        }
+        assert!(change_drive(rdpdr, DriveChange::Remove(1000)).is_empty());
+
+        server_pdu(
+            rdpdr,
+            &RdpdrPdu::VersionAndIdPdu(VersionAndIdPdu {
+                version_major: 1,
+                version_minor: VERSION_MINOR_12,
+                client_id: 3,
+                kind: VersionAndIdPduKind::ServerAnnounceRequest,
+            }),
+        );
+        // The session runs this after every frame, so the reset's frame frees the removal before the handshake goes on.
+        assert!(
+            remove_departed_drives(rdpdr).is_empty(),
+            "nothing to tell a restarted channel"
+        );
+        let Some(DeviceList::Announce(mut announced)) = device_lists(&log_on(rdpdr)).pop() else {
+            panic!("the devices are announced again");
+        };
+        announced.sort_unstable();
+        assert_eq!(announced, [7, 1001]);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_drive_added_before_logon_is_announced_with_the_other_devices() {
+        // oracle: intent crates/ironrdp-web/INTENT.md §adding-before-logon
+        let (mut connector, _rx) = device_connector(Some(Vec::new()));
+        let rdpdr = connector
+            .get_static_channel_processor_mut::<Rdpdr>()
+            .expect("RDPDR attached");
+        assert!(change_drive(rdpdr, DriveChange::Add(thesis(1000))).is_empty());
+        assert_eq!(
+            device_lists(&log_on(rdpdr)).last(),
+            Some(&DeviceList::Announce(vec![7, 1000]))
+        );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_rejected_drive_is_reported_to_javascript_and_withdrawn() {
+        // oracle: spec MS-RDPEFS §2.2.2.1 (a nonzero ResultCode rejects the device).
+        use ironrdp::rdpdr::pdu::efs::NtStatus;
+
+        let (mut connector, mut rx) = device_connector(Some(Vec::new()));
+        let rdpdr = connector
+            .get_static_channel_processor_mut::<Rdpdr>()
+            .expect("RDPDR attached");
+        log_on(rdpdr);
+        change_drive(rdpdr, DriveChange::Add(thesis(1000)));
+
+        let withdrawn = answer_announce(rdpdr, 1000, NtStatus::ACCESS_DENIED);
+        assert_eq!(device_lists(&withdrawn), [DeviceList::Remove(vec![1000])]);
+        assert_eq!(
+            announcements(&mut rx),
+            [(1000, false, u32::from(NtStatus::ACCESS_DENIED))]
+        );
+
+        // oracle: mutant a rejected drive kept in the backend, so its device ID cannot be added again.
+        let added = change_drive(rdpdr, DriveChange::Add(thesis(1000)));
+        assert_eq!(device_lists(&added), [DeviceList::Announce(vec![1000])]);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_removed_drives_removal_follows_its_cancellations() {
+        // oracle: spec MS-RDPEFS §3.1.5.2 (an answer for a removed device ends the channel, so the removal follows the drive's last answer).
+        use ironrdp::rdpdr::pdu::efs::NtStatus;
+
+        let (mut connector, mut rx) = device_connector(Some(vec![thesis(1000), thesis(1001)]));
+        let rdpdr = connector
+            .get_static_channel_processor_mut::<Rdpdr>()
+            .expect("RDPDR attached");
+        log_on(rdpdr);
+        for device_id in [7, 1000, 1001] {
+            answer_announce(rdpdr, device_id, NtStatus::SUCCESS);
+        }
+        let drive = drive_backend(rdpdr).expect("drive backend");
+        drive.handle(read_on(1001, 1)).expect("first read");
+        drive.handle(read_on(1000, 2)).expect("second read");
+        let first = core::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|event| match event {
+                RdpInputEvent::DriveRequest(request) if request.device_id == 1001 && request.id != 0 => {
+                    Some(request.id)
+                }
+                _ => None,
+            })
+            .expect("the first read reaches JavaScript");
+
+        // oracle: mutant a cancellation sent ahead of an earlier request's completion.
+        assert!(change_drive(rdpdr, DriveChange::Remove(1000)).is_empty());
+        let answered = complete_drive_reply(
+            rdpdr,
+            DriveReply {
+                id: first,
+                data: vec![1, 2, 3],
+                ..DriveReply::default()
+            },
+        );
+        // oracle: mutant a cancellation answered with a status other than STATUS_CANCELLED.
+        assert_eq!(
+            sent(&answered),
+            [
+                Sent::Completion(1, 0),
+                Sent::Completion(2, u32::from(NtStatus::CANCELLED)),
+                Sent::List(DeviceList::Remove(vec![1000])),
+            ]
+        );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn the_printers_answer_goes_to_the_printer_and_a_removed_drives_to_javascript() {
+        // oracle: intent crates/ironrdp-web/INTENT.md §announcement-answers
+        use ironrdp::rdpdr::pdu::efs::NtStatus;
+
+        let (mut connector, mut rx) = device_connector(Some(Vec::new()));
+        let rdpdr = connector
+            .get_static_channel_processor_mut::<Rdpdr>()
+            .expect("RDPDR attached");
+        log_on(rdpdr);
+        announcements(&mut rx);
+        answer_announce(rdpdr, 7, NtStatus::SUCCESS);
+        assert!(
+            matches!(rx.try_recv(), Ok(RdpInputEvent::Printer(_))),
+            "the printer's answer goes to the printer"
+        );
+
+        // A drive removed before the server answered is withdrawn once it answers, and the answer still reaches JavaScript.
+        change_drive(rdpdr, DriveChange::Add(thesis(1000)));
+        assert!(change_drive(rdpdr, DriveChange::Remove(1000)).is_empty());
+        let removed = answer_announce(rdpdr, 1000, NtStatus::SUCCESS);
+        assert_eq!(device_lists(&removed), [DeviceList::Remove(vec![1000])]);
+        assert_eq!(announcements(&mut rx), [(1000, true, 0)]);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_drive_that_cannot_be_added_is_reported_as_never_announced() {
+        // oracle: spec MS-RDPEFS §2.2.1.3 (device IDs are unique on the channel, printers included).
+        use ironrdp::rdpdr::pdu::efs::NtStatus;
+
+        let (mut connector, mut rx) = device_connector(Some(vec![thesis(1000)]));
+        let rdpdr = connector
+            .get_static_channel_processor_mut::<Rdpdr>()
+            .expect("RDPDR attached");
+        log_on(rdpdr);
+        announcements(&mut rx);
+
+        assert!(
+            change_drive(rdpdr, DriveChange::Add(thesis(7))).is_empty(),
+            "the printer's device ID"
+        );
+        assert!(
+            change_drive(rdpdr, DriveChange::Add(thesis(1000))).is_empty(),
+            "a drive already added"
+        );
+        let unsuccessful = u32::from(NtStatus::UNSUCCESSFUL);
+        // oracle: intent crates/ironrdp-web/INTENT.md §announcement-answers
+        assert_eq!(
+            announcements(&mut rx),
+            [(7, false, unsuccessful), (1000, false, unsuccessful)]
+        );
+        let drive = drive_backend(rdpdr).expect("drive backend");
+        assert!(!drive.has_drive(7));
+        assert!(drive.has_drive(1000), "the drive already added stays");
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_session_without_a_drive_callback_takes_no_drives() {
+        // oracle: intent crates/ironrdp-web/INTENT.md §drive-callback
+        let (mut connector, _rx) = device_connector(None);
+        let rdpdr = connector
+            .get_static_channel_processor_mut::<Rdpdr>()
+            .expect("RDPDR attached");
+        assert!(!rdpdr.drive_hotplug_available());
+        assert!(change_drive(rdpdr, DriveChange::Add(thesis(1000))).is_empty());
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -3238,12 +4524,33 @@ mod tests {
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
-    fn printer_device_id_accepts_only_non_zero_u32_integers() {
-        // oracle: spec MS-RDPEFS 2.2.1.3 DeviceId is a 32-bit unsigned integer; 0 is never assigned.
-        assert_eq!(printer_device_id(1.0).unwrap(), 1);
-        assert_eq!(printer_device_id(f64::from(u32::MAX)).unwrap(), u32::MAX);
+    fn rdpdr_device_id_accepts_only_non_zero_u32_integers() {
+        // oracle: spec MS-RDPEFS §2.2.1.3 DeviceId is a 32-bit unsigned integer; 0 is never assigned.
+        assert_eq!(rdpdr_device_id(1.0, "printer").unwrap(), 1);
+        assert_eq!(rdpdr_device_id(f64::from(u32::MAX), "drive").unwrap(), u32::MAX);
         for invalid in [0.0, -1.0, 2.5, f64::from(u32::MAX) + 1.0, f64::NAN, f64::INFINITY] {
-            assert!(printer_device_id(invalid).is_err(), "{invalid} accepted");
+            assert!(rdpdr_device_id(invalid, "printer").is_err(), "{invalid} accepted");
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn the_drive_extensions_read_the_shapes_javascript_sends() {
+        // oracle: mutant the keys read drifting from what web-client/iron-remote-desktop-rdp/src/extensions.ts sends
+        // (`add_drive` with `{ deviceId, name }`, `remove_drive` with `{ deviceId }`), or a mistyped key read as another value.
+        let json = |text: &str| js_sys::JSON::parse(text).expect("valid JSON");
+
+        let spec = parse_drive(json(r#"{"deviceId":1000,"name":"Thesis"}"#)).unwrap();
+        assert_eq!((spec.device_id, spec.name.as_str()), (1000, "Thesis"));
+        let removal = json(r#"{"deviceId":1000}"#).unchecked_into::<js_sys::Object>();
+        assert_eq!(parse_drive_device_id(&removal).unwrap(), 1000);
+
+        for text in [
+            r#"{"deviceId":"1000","name":"Thesis"}"#,
+            r#"{"deviceId":1000,"name":7}"#,
+            r#"{"name":"Thesis"}"#,
+        ] {
+            assert!(parse_drive(json(text)).is_err(), "{text} accepted");
         }
     }
 
@@ -3368,6 +4675,39 @@ mod tests {
             assert_eq!(config.enable_tls, expected_tls, "{case}");
             assert_eq!(config.enable_credssp, expected_credssp, "{case}");
         }
+    }
+
+    #[test]
+    fn logon_reaches_the_connector_config() {
+        // oracle: input the test chose; mutant dropping the logon credentials, domain, or AUTOLOGON before the connector sees them.
+        let config = build_config(
+            Logon {
+                credentials: connector::Credentials::UsernamePassword {
+                    username: "alice".to_owned(),
+                    password: "secret".to_owned(),
+                },
+                domain: Some("CONTOSO".to_owned()),
+                autologon: true,
+                kdc_proxy_url: None,
+            },
+            "ironrdp-web-test".to_owned(),
+            DesktopSize {
+                width: DEFAULT_WIDTH,
+                height: DEFAULT_HEIGHT,
+            },
+            false,
+            SecurityConfig {
+                enable_credssp: false,
+                enable_standard_rdp_security: false,
+            },
+        );
+
+        let connector::Credentials::UsernamePassword { username, password } = &config.credentials else {
+            panic!("password credentials");
+        };
+        assert_eq!((username.as_str(), password.as_str()), ("alice", "secret"));
+        assert_eq!(config.domain.as_deref(), Some("CONTOSO"));
+        assert!(config.autologon);
     }
 
     #[test]
@@ -3922,6 +5262,17 @@ mod tests {
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn display_updates_toggle_is_sent_only_while_the_server_supports_it() {
+        // oracle: spec MS-RDPBCGR §2.2.7.1.1 - suppressOutputSupport tells whether the server supports the PDU.
+        // oracle: spec MS-RDPBCGR §2.2.11.3.1 - desktopRect is present only when updates are allowed.
+        assert_eq!(display_updates_toggle(true, false, (1024, 768)), Some(None));
+        assert_eq!(display_updates_toggle(true, true, (1024, 768)), Some(Some((1024, 768))));
+        assert_eq!(display_updates_toggle(false, false, (1024, 768)), None);
+        assert_eq!(display_updates_toggle(false, true, (1024, 768)), None);
+    }
+
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen_test::wasm_bindgen_test]
     fn enable_compression_extension_selects_mppc_64k() {
@@ -3954,3 +5305,7 @@ mod tests {
 #[cfg(test)]
 #[path = "monitor_layout_tests.rs"]
 mod monitor_layout_tests;
+
+#[cfg(test)]
+#[path = "remote_app_tests.rs"]
+mod remote_app_tests;

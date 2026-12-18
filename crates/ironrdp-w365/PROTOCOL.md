@@ -196,12 +196,15 @@ When its host application does not handle local actions, Windows App opens `ms-s
 ## Interactive Entra authentication
 
 `Microsoft::Windows::RDS::InteractiveEntraAuth`, through which a session host asks the client for a fresh Microsoft Entra sign-in during the session.
-`crates/ironrdp-client/src/interactive_entra.rs` implements it.
+Windows App 2.0.1747.0 runs the same exchange, with the same scenario IDs, on `Microsoft::Windows::RDS::WebSignInRedirection` and no longer listens on the earlier name.
+`crates/ironrdp-client/src/interactive_entra.rs` implements it and listens on both names.
 
 ### Acceptance
 
 Windows App opens the channel only when interactive Entra authentication is enabled for it, which it is not by default.
-`ironrdp-client` leaves the channel off unless the embedder enables it.
+Windows App 2.0.1747.0 requires both a nonzero `EnableInteractiveRdsAadAuth` value under the `FeatureFlags` key of its registry settings, in `HKEY_LOCAL_MACHINE` or `HKEY_CURRENT_USER`, and the `.rdp` property `redirectwebsignin`.
+Its `msrdc.exe` reads `redirectwebsignin` as an integer that defaults to 0, through the same settings reader it uses for `EnableRdsAadAuth` just before (at 0x140022161), and passes it to the ActiveX control as a `VARIANT_BOOL` property, true when nonzero (at 0x14002c167, failing with `put_Property(TSCSETTING_REDIRECTWEBSIGNIN) failed!`).
+`ironrdp-client` leaves the channel off unless the embedder enables it or the `.rdp` property `redirectwebsignin` is set.
 
 ### Request
 
@@ -236,6 +239,107 @@ On any failure, the client sends `{"error_code": <HRESULT>}` and closes the chan
 The message goes through TLS once the handshake has completed and is plain before it.
 Whether the HRESULT is written signed was not determined; `ironrdp-client` writes it as a signed 32-bit integer.
 
+## Boot and Switch launch modes
+
+Windows App launches a Cloud PC in Windows 365 Boot mode or Switch mode through `msrdc.exe`.
+`boottocloud` and `fastswitch` are not `.rdp` properties: they are values of the `LaunchPartnerMode` launch parameter that Windows App passes to `msrdc.exe`.
+Addresses below are in `msrdc.exe` and `rdclientax.dll` of Windows App 2.0.1747.0.
+
+### Selecting the mode
+
+The launch parameter parser (`msrdc!sub_140011C10`) reads the keys `LaunchSource` (an integer, at offset 2684 of its output), `LaunchPartnerId`, `LaunchPartnerMode`, `LaunchUri` and `LaunchPartnerVersion`.
+Its WPP errors name the fields `_CMD.szLaunchPartnerMode` and `_CMD.szLaunchUri`.
+The connection settings object (`??_7MSRDCConnectionSettings@@6B@`, vtable at `0x1401e10d8`) copies them (`sub_14003AE00`, traced as `szLaunchPartnerMode` and `szLaunchUri`) and answers the mode through three virtual methods:
+
+| Slot | Function | Name given here | True when |
+| --- | --- | --- | --- |
+| `0x50` | `sub_14001EA50` | IsBootToCloud | `LaunchSource` is 5, `LaunchPartnerMode` equals `boottocloud` under `_wcsicmp`, and `LaunchUri` is not empty |
+| `0x58` | `sub_14001EAB0` | IsFastSwitch | the same, with `fastswitch` |
+| `0x60` | `sub_14001EB30` | blended settings | neither of the above, `LaunchUri` is not empty, and `CanUseCloudPCProviderAPI` succeeds |
+
+Slot `0x78` returns `LaunchUri`.
+The strings `boottocloud` (`0x1401daf70`) and `fastswitch` (`0x1401daf88`) have no other references in `msrdc.exe`, and neither name appears in the `.rdp` property tables of either binary.
+In `rdclientax.dll` their only reference (`sub_18061FA20`, connection diagnostics) sets a diagnostics flag when the launch source is 5 and the partner mode is either value.
+
+### Settings passed to the ActiveX control
+
+The settings loader (`msrdc!sub_1400284A0`, slot `0x18`) fills a `cloudPCParams` structure and passes it to `IMstscAxInternal::SetPartnerLaunchParameters` (traced as `spAxInternal->SetPartnerLaunchParameters failed!`).
+`rdclientax!sub_1800F1800` stores its fields as core properties:
+
+| Field | Value | Core property |
+| --- | --- | --- |
+| `fBootOrSwitchMode` | IsBootToCloud or IsFastSwitch | `IsBootOrSwitchMode` (`TS_PROP_CORE_BOOT_OR_SWITCH_MODE`) |
+| `fFastSwitchMode` | IsFastSwitch | `IsFastSwitchMode` (`TS_PROP_CORE_FAST_SWITCH_MODE`) |
+| `fBootMode` | IsBootToCloud | `IsBootMode` (`TS_PROP_CORE_BOOT_MODE`) |
+| `fEnableBlendedSettings` | slot `0x60` | `EnableBlendedSettings` (`TS_PROP_CORE_ENABLE_BLENDED_SETTINGS`) |
+| `szLaunchUri` | `LaunchUri` | `LaunchUri` (`TS_PROP_AVD_LAUNCH_URI`), set when the launch is Boot or Switch, blended, or `EnablePerformSettingsAction` is set |
+
+In Boot or Switch mode it also creates the Cloud PC provider (`InitializeCloudPCProvider failed.`), through which Windows App reports the connection state and obtains sign-in tokens with its UI (`cloudPCParameters.fBootOrSwitchMode is true, we are in a B2C/Switch session`, `rdclientax!sub_18006EDF0`).
+
+In either mode the loader then sets, on the ActiveX control:
+
+- `ConnectionBarShowRestoreButton`, `ConnectionBarShowMinimizeButton`, `ConnectionBarShowPinButton` and `PinConnectionBar` to false;
+- the extended properties `AutoHideConnectionBar`, `HideLockButtonOnConnectionBar`, `HideCloseButtonOnConnectionBar` and `SilenceScreenReaderSessionWindowAnnouncement` to true.
+
+It sets the extended property `BootToCloudMode` (`UTREG_BOOT_TO_CLOUD_MODE`) to IsBootToCloud.
+`rdclientax!sub_180313F50` reads it into the keyboard hook, where it enables four local Alt shortcuts (`sub_180329370`); which keys they are was not determined.
+
+### Virtual desktop control channel
+
+When `Microsoft::Windows::RDS::VirtualDesktopControl::Switch` opens (`rdclientax!sub_1804872B0`, `OnChannelOpened`), `sub_180487A80` reads `IsBootOrSwitchMode`, `EnablePerformSettingsAction` and `EnableBlendedSettings`.
+When all three are false it closes the channel and logs `Client Failed Compatility Mode Validation`.
+Both modes therefore accept the channel.
+
+### Switch mode only
+
+- **Redirection policy.** `msrdc!sub_140031590` calls `ApplyFastSwitchSettingsOverrides` (`sub_14003B1B0`, its only caller) only when slot `0x58` is true; see [the policy](#boot-and-switch-redirection-policy).
+- **Activation.** On `WM_ACTIVATE` with `WA_ACTIVE` (`msrdc!sub_14005C160`) the session window calls `SignalSwitchToCloudPC` (traced as `WM_ACTIVATE(WA_ACTIVE) in SwitchMode to SignalSwitchToCloudPC`, `sub_140054950`). In `rdclientax`, `sub_180104C50` gets the virtual desktop control and calls its switch-to-cloud request (`OnSwitchToCloudPCRequest failed`); the link from one to the other was inferred from these strings.
+- **Close.** Closing the window skips the shutdown confirmation (`In Fast Switch mode, suppressing disconnect UI.`, `sub_14005B410`).
+- **Disconnect.** `FinishDisconnect` (`sub_140057030`) calls `FinishDisconnectForSwitchMode` (`sub_1400572D0`), which reports the disconnection to the Cloud PC provider and keeps the window, instead of posting `WM_CLOSE`.
+- **Manual reconnect.** `OnRelaunchConnection` (`sub_14005E2D0`) recreates the switch window (`SessionManager DestroyAndRecreateSwitchHwndIfNeeded`) and registers it with the Cloud PC provider under the launch URI with `&remoteDesktopTimeOut=6` appended (`sub_14004B800`).
+
+### Boot mode only
+
+- **Disconnect errors.** `OnDisconnected` (`msrdc!sub_1400562F0`) forces `shouldPopError` to 0 when slot `0x50` is true, so no disconnection error dialog is shown.
+- **Manual reconnect.** `OnRelaunchConnection` registers the session window with the Cloud PC provider under the unchanged launch URI.
+
+In neither mode does `OnDisconnected` bring the disconnection dialog's owner window to the foreground, which it does for ordinary launches.
+
+### IronRDP
+
+`ironrdp-client` reads the mode with `CloudPcLaunchMode::from_partner_mode` and takes it from `ConfigBuilder::with_cloud_pc_launch_mode`.
+It applies the redirection policy to Switch launches only; the virtual desktop control channel still needs `ConfigBuilder::with_virtual_desktop_switch`.
+The connection bar, window and Cloud PC provider behaviour belongs to the embedder.
+
+## Boot and Switch redirection policy
+
+This is local configuration rather than a channel: Windows App 2.0.1747.0 applies it when it launches a Cloud PC in Switch mode, and not in Boot mode (see [Switch mode only](#switch-mode-only)).
+`crates/ironrdp-client/src/cloud_pc_policy.rs` implements it.
+
+For each row below, Windows App reads a `REG_DWORD` named in the row from `HKEY_CURRENT_USER\Software\Microsoft\Windows NT\CurrentVersion\CloudPCSettings`.
+A value of 0 turns that redirection off, whatever the connection file asks for: Windows App clears the matching settings and empties the matching device list.
+Any other value, or a missing value or key (`ERROR_FILE_NOT_FOUND`), leaves the redirection as the connection file sets it.
+Any other error reading a value, such as a value of another type, fails the launch.
+
+| Value | Redirection turned off |
+|---|---|
+| `AllowClipboardRedirection` | Clipboard |
+| `AllowPrinterRedirection` | Printers |
+| `AllowLocalHardDriveRedirection` | Drives, and the `drivestoredirect` list |
+| `AllowMicrophoneRedirection` | Audio capture, and the capture device |
+| `AllowLocationRedirection` | Location |
+| `AllowCameraRedirection` | The `camerastoredirect` list |
+| `AllowSmartCardRedirection` | Smart cards |
+| `AllowUSBPortsRedirection` | USB devices, and the `usbdevicestoredirect` list |
+| `AllowCOMPortsRedirection` | Serial and parallel ports (`RedirectCOMPorts`, which `rdclientax.dll` checks before enumerating both `COM` and `LPT` ports) |
+
+### IronRDP in Switch mode
+
+`ironrdp-client` applies the policy to the configuration it builds, with two additions for devices a connection file does not list.
+`AllowLocalHardDriveRedirection` set to 0 also drops the drives an embedder's RDPDR backend factory supplies, and the drives it would connect later.
+`AllowPrinterRedirection` set to 0 also turns off Easy Print.
+The policy applies to every launch the configuration marks as Switch, whether or not it carries a launch URI, while Windows App treats a launch as Switch only with a nonempty `LaunchUri` ([Selecting the mode](#selecting-the-mode)).
+
 ## Not verified
 
 - No layout has been checked against a live Cloud PC session, and no interactive Entra exchange has been run against a live session host.
@@ -244,5 +348,8 @@ Whether the HRESULT is written signed was not determined; `ironrdp-client` write
 - What the server does with the launch URI in the virtual desktop control version request was not determined.
 - Where Windows App obtains the tenant's Entra P2P root certificates was not determined.
 - What the two interactive Entra authentication scenario IDs mean is not documented.
+- What `LaunchSource` 5 denotes, where Windows App gets the launch parameters it passes to `msrdc.exe`, and what the Cloud PC provider does with `remoteDesktopTimeOut` were not determined.
+- What the Boot and Switch window changes on `WM_DISPLAYCHANGE` (`msrdc!sub_14005C160` starts timer `0x303B` in either mode) was not determined.
+- Two further settings cleared by the smart card and microphone rows of the Boot and Switch redirection policy were not identified; `ironrdp-client` turns off only the redirections in the table.
 
 [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/

@@ -21,4 +21,16 @@ internal partial struct DiplomatResultPduInfoIronRdpError
     public DiplomatBool IsOk;
     public unsafe PduInfo* Ok => IsOk ? _inner.ok : throw new InvalidOperationException("Result does not contain Ok value");
     public unsafe IronRdpError* Err => !IsOk ? _inner.err : throw new InvalidOperationException("Result does not contain Err value");
+
+    internal static unsafe DiplomatResultPduInfoIronRdpError FromOk(PduInfo* ok) => new DiplomatResultPduInfoIronRdpError
+    {
+        _inner = new InnerUnion { ok = ok },
+        IsOk = true,
+    };
+
+    internal static unsafe DiplomatResultPduInfoIronRdpError FromErr(IronRdpError* err) => new DiplomatResultPduInfoIronRdpError
+    {
+        _inner = new InnerUnion { err = err },
+        IsOk = false,
+    };
 }

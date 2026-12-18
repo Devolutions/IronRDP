@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.7.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-dvc-pipe-proxy-v0.7.0...ironrdp-dvc-pipe-proxy-v0.7.1)] - 2026-12-11
+
+### <!-- 1 -->Features
+
+- Add `DvcNamedPipeProxy::new_async`, whose write callback can await transport capacity ([#2275](https://github.com/Devolutions/IronRDP/issues/2275)) ([a28a57e4f1](https://github.com/Devolutions/IronRDP/commit/a28a57e4f1989ac16bb3d9d9296f1a7bb85147b0))
+
+### <!-- 4 -->Bug Fixes
+
+- `DvcNamedPipeProxy` no longer blocks the caller when the pipe falls behind: `process` returns an error once its outbound queue is full, a failed write callback stops forwarding instead of continuing a corrupted stream, and dropping the proxy cancels pending writes and reconnect delays ([#2275](https://github.com/Devolutions/IronRDP/issues/2275)) ([a28a57e4f1](https://github.com/Devolutions/IronRDP/commit/a28a57e4f1989ac16bb3d9d9296f1a7bb85147b0))
+
+- A `DvcNamedPipeProxy` whose channel the server closes and reopens starts again instead of panicking, and closing the channel stops its worker and waits for it to finish ([#2296](https://github.com/Devolutions/IronRDP/issues/2296)) ([06cdca22f3](https://github.com/Devolutions/IronRDP/commit/06cdca22f36d0438c94d6b5b9fb5a3a327f554c4))
+
+
+
 ## [[0.7.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-dvc-pipe-proxy-v0.6.0...ironrdp-dvc-pipe-proxy-v0.7.0)] - 2026-10-27
 
 ### <!-- 7 -->Build

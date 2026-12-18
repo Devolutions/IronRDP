@@ -20,6 +20,8 @@
 
 use core::fmt;
 
+use ironrdp_pdu::geometry::ExclusiveRectangle;
+
 // ============================================================================
 // Decoded Frame
 // ============================================================================
@@ -93,7 +95,7 @@ impl fmt::Debug for DecodedFrame {
 /// recombines two such pictures, so it needs the planes rather than RGBA.
 ///
 /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
-#[derive(Clone)]
+#[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct Yuv420Frame {
     /// INVARIANT: at least `luma_stride * height` bytes, and `width <= luma_stride`.
@@ -121,17 +123,7 @@ impl Yuv420Frame {
         v: Vec<u8>,
         chroma_stride: usize,
     ) -> DecoderResult<Self> {
-        let chroma_width = usize::from(width.div_ceil(2));
-        let chroma_height = usize::from(height.div_ceil(2));
-        let luma_size = luma_stride.checked_mul(usize::from(height));
-        let chroma_size = chroma_stride.checked_mul(chroma_height);
-        let fits = |plane: &[u8], size: Option<usize>| size.is_some_and(|size| size <= plane.len());
-        if !(usize::from(width) <= luma_stride && chroma_width <= chroma_stride) {
-            return Err(DecoderError::msg("YUV 4:2:0 stride narrower than its plane"));
-        }
-        if !(fits(&y, luma_size) && fits(&u, chroma_size) && fits(&v, chroma_size)) {
-            return Err(DecoderError::msg("YUV 4:2:0 plane shorter than its rows"));
-        }
+        Self::check_planes(width, height, &y, luma_stride, &u, &v, chroma_stride)?;
         Ok(Self {
             y,
             u,
@@ -141,6 +133,59 @@ impl Yuv420Frame {
             width,
             height,
         })
+    }
+
+    fn check_planes(
+        width: u16,
+        height: u16,
+        y: &[u8],
+        luma_stride: usize,
+        u: &[u8],
+        v: &[u8],
+        chroma_stride: usize,
+    ) -> DecoderResult<()> {
+        let chroma_width = usize::from(width.div_ceil(2));
+        let chroma_height = usize::from(height.div_ceil(2));
+        let luma_size = luma_stride.checked_mul(usize::from(height));
+        let chroma_size = chroma_stride.checked_mul(chroma_height);
+        let fits = |plane: &[u8], size: Option<usize>| size.is_some_and(|size| size <= plane.len());
+        if !(usize::from(width) <= luma_stride && chroma_width <= chroma_stride) {
+            return Err(DecoderError::msg("YUV 4:2:0 stride narrower than its plane"));
+        }
+        if !(fits(y, luma_size) && fits(u, chroma_size) && fits(v, chroma_size)) {
+            return Err(DecoderError::msg("YUV 4:2:0 plane shorter than its rows"));
+        }
+        Ok(())
+    }
+
+    /// Replaces the picture with the given planes like [`Yuv420Frame::new`], copying them into
+    /// the planes this picture already owns, so a same-sized picture allocates nothing.
+    ///
+    /// Fails like [`Yuv420Frame::new`], and leaves the picture unchanged when it does.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Yuv420Frame::new, which takes the same planes and strides"
+    )]
+    pub fn refill(
+        &mut self,
+        width: u16,
+        height: u16,
+        y: &[u8],
+        luma_stride: usize,
+        u: &[u8],
+        v: &[u8],
+        chroma_stride: usize,
+    ) -> DecoderResult<()> {
+        Self::check_planes(width, height, y, luma_stride, u, v, chroma_stride)?;
+        for (plane, source) in [(&mut self.y, y), (&mut self.u, u), (&mut self.v, v)] {
+            plane.clear();
+            plane.extend_from_slice(source);
+        }
+        self.luma_stride = luma_stride;
+        self.chroma_stride = chroma_stride;
+        self.width = width;
+        self.height = height;
+        Ok(())
     }
 
     /// Picture width in pixels.
@@ -202,6 +247,33 @@ impl Yuv420Frame {
             }
         }
         DecodedFrame::new(rgba, u32::from(self.width), u32::from(self.height))
+    }
+
+    /// Converts `region` of the picture to RGBA rows like [`Yuv420Frame::to_rgba`].
+    ///
+    /// The region is clipped to the picture, and an empty one converts to nothing.
+    pub fn region_to_rgba(&self, region: &ExclusiveRectangle) -> Vec<u8> {
+        let right = usize::from(region.right.min(self.width));
+        let bottom = usize::from(region.bottom.min(self.height));
+        let (left, top) = (usize::from(region.left), usize::from(region.top));
+        if !(left < right && top < bottom) {
+            return Vec::new();
+        }
+        let mut rgba = Vec::with_capacity((right - left) * (bottom - top) * 4);
+        for row in top..bottom {
+            let (Some(y), Some(u), Some(v)) = (self.luma_row(row), self.u_row(row / 2), self.v_row(row / 2)) else {
+                break;
+            };
+            for col in left..right {
+                rgba.extend_from_slice(&crate::avc444::yuv_to_rgba(y[col], u[col / 2], v[col / 2]));
+            }
+        }
+        rgba
+    }
+
+    /// The bytes the planes hold.
+    pub fn allocated_bytes(&self) -> usize {
+        self.y.len() + self.u.len() + self.v.len()
     }
 }
 
@@ -273,6 +345,64 @@ impl core::error::Error for DecoderError {
 /// Result type for decoder operations
 pub type DecoderResult<T> = Result<T, DecoderError>;
 
+/// A picture an H.264 decoder produced.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum DecodedPicture {
+    /// RGBA pixels the decoder converted itself.
+    Rgba(DecodedFrame),
+    /// YUV 4:2:0 planes, which the graphics pipeline converts with the color transform MS-RDPEGFX specifies.
+    Yuv420(Yuv420Frame),
+}
+
+impl DecodedPicture {
+    /// Picture width in pixels.
+    pub fn width(&self) -> u32 {
+        match self {
+            Self::Rgba(frame) => frame.width(),
+            Self::Yuv420(picture) => u32::from(picture.width()),
+        }
+    }
+
+    /// Picture height in pixels.
+    pub fn height(&self) -> u32 {
+        match self {
+            Self::Rgba(frame) => frame.height(),
+            Self::Yuv420(picture) => u32::from(picture.height()),
+        }
+    }
+
+    /// The bytes the picture holds.
+    pub fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::Rgba(frame) => frame.data().len(),
+            Self::Yuv420(picture) => picture.allocated_bytes(),
+        }
+    }
+}
+
+impl From<DecodedFrame> for DecodedPicture {
+    fn from(frame: DecodedFrame) -> Self {
+        Self::Rgba(frame)
+    }
+}
+
+impl From<Yuv420Frame> for DecodedPicture {
+    fn from(picture: Yuv420Frame) -> Self {
+        Self::Yuv420(picture)
+    }
+}
+
+/// What [`H264Decoder::submit`] did with a picture.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum DecodeStatus {
+    /// The picture is decoded.
+    Ready(DecodedPicture),
+    /// The picture is decoding, and [`H264Decoder::poll_decoded`] returns it once done.
+    Pending,
+}
+
 // ============================================================================
 // H.264 Decoder Trait
 // ============================================================================
@@ -311,6 +441,37 @@ pub trait H264Decoder: Send {
     /// macroblock alignment (16x16). The caller crops to fit.
     fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame>;
 
+    /// Starts decoding H.264 NAL units like [`H264Decoder::decode`], for a decoder that may finish later.
+    ///
+    /// An asynchronous decoder, such as a browser's, returns [`DecodeStatus::Pending`] and later
+    /// yields the picture from [`H264Decoder::poll_decoded`].
+    /// The graphics pipeline then holds back the commands that follow the picture, and the
+    /// acknowledgement of its frame, until the picture is out.
+    /// The default decodes at once with [`H264Decoder::decode`].
+    /// The pipeline calls this instead of [`H264Decoder::decode`] when
+    /// [`H264Decoder::supports_yuv420`] is `false`: for AVC420, and for each view of an AVC444
+    /// update when [`H264Decoder::submit_returns_yuv420`] is `true`.
+    fn submit(&mut self, data: &[u8]) -> DecoderResult<DecodeStatus> {
+        self.decode(data).map(|frame| DecodeStatus::Ready(frame.into()))
+    }
+
+    /// The oldest picture [`H264Decoder::submit`] left pending, or `None` while it is still decoding.
+    ///
+    /// Each pending submission yields at most one result, picture or error, in submission order.
+    /// The pipeline waits for it, asks the decoder to [`H264Decoder::flush`] when it is late, and
+    /// gives up on it when it is later still: the update is dropped and the decoder reset.
+    /// [`H264Decoder::reset`] discards the pending submissions, which then yield nothing.
+    fn poll_decoded(&mut self) -> Option<DecoderResult<DecodedPicture>> {
+        None
+    }
+
+    /// Outputs the pending pictures the decoder holds back for later input.
+    ///
+    /// The pipeline calls this when the oldest pending picture is late, as when the server sends
+    /// nothing more until that picture's frame is acknowledged.
+    /// The default does nothing.
+    fn flush(&mut self) {}
+
     /// Decode H.264 NAL units like [`H264Decoder::decode`], into the planes of the picture.
     ///
     /// The graphics pipeline converts these itself with the color transform MS-RDPEGFX
@@ -326,10 +487,36 @@ pub trait H264Decoder: Send {
         Err(DecoderError::msg("this decoder does not return YUV 4:2:0 planes"))
     }
 
+    /// Decodes like [`H264Decoder::decode_yuv420`], into `out` so a decoder can reuse its planes.
+    ///
+    /// The pipeline passes the same picture for every call, so a decoder that overrides this can
+    /// decode without allocating. `out` is the picture `data` carries on success, and its
+    /// previous contents are discarded; on error it is unspecified but still valid.
+    /// The default replaces `out` with [`H264Decoder::decode_yuv420`]'s picture.
+    fn decode_yuv420_into(&mut self, data: &[u8], out: &mut Yuv420Frame) -> DecoderResult<()> {
+        *out = self.decode_yuv420(data)?;
+        Ok(())
+    }
+
     /// Whether [`H264Decoder::decode_yuv420`] is implemented.
     ///
-    /// The graphics pipeline only advertises AVC444 for decoders that return `true`.
+    /// The graphics pipeline only advertises AVC444 for decoders that return `true`, or `true`
+    /// from [`H264Decoder::submit_returns_yuv420`].
     fn supports_yuv420(&self) -> bool {
+        false
+    }
+
+    /// Whether the pictures [`H264Decoder::submit`] returns are YUV 4:2:0 planes
+    /// ([`DecodedPicture::Yuv420`]), for a decoder that may return them later.
+    ///
+    /// The graphics pipeline then advertises AVC444, submits both views of each AVC444 update in
+    /// order, and combines them once both are out, holding back the commands that follow.
+    /// It pairs each result with the view it submitted, so each submission must yield one result,
+    /// in submission order, as [`H264Decoder::poll_decoded`] requires.
+    /// A main view returned as RGBA anyway, as from a browser that converts some pictures itself,
+    /// is painted as returned, the 4:2:0 picture, and the auxiliary view's chroma is dropped.
+    /// Ignored when [`H264Decoder::supports_yuv420`] is `true`.
+    fn submit_returns_yuv420(&self) -> bool {
         false
     }
 
@@ -347,9 +534,20 @@ pub trait H264Decoder: Send {
     ///
     /// Called when surfaces are reset (e.g., on `ResetGraphics`).
     /// The decoder should drop any internal state and prepare for
-    /// a new stream.
+    /// a new stream, which starts with a key frame.
+    /// The pipeline resets a decoder with pending pictures only when it discards them too.
     fn reset(&mut self) {
         // Default: no-op
+    }
+
+    /// Discards the pictures still pending, which the pipeline has given up, and prepares for the
+    /// stream to go on from its next key frame.
+    ///
+    /// Unlike [`H264Decoder::reset`], the stream has not ended, so state it still needs, such as
+    /// parameter sets a later key frame may refer to without repeating, is kept. Defaults to
+    /// [`H264Decoder::reset`].
+    fn discard_pending(&mut self) {
+        self.reset();
     }
 }
 
@@ -511,6 +709,12 @@ mod openh264_impl {
         }
 
         fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+            let mut picture = Yuv420Frame::default();
+            self.decode_yuv420_into(data, &mut picture)?;
+            Ok(picture)
+        }
+
+        fn decode_yuv420_into(&mut self, data: &[u8], out: &mut Yuv420Frame) -> DecoderResult<()> {
             let yuv = self.decode_picture(data)?;
 
             let (width, height) = YUVSource::dimensions(&yuv);
@@ -521,15 +725,7 @@ mod openh264_impl {
             if u_stride != v_stride {
                 return Err(DecoderError::msg("OpenH264 chroma planes have different strides"));
             }
-            Yuv420Frame::new(
-                width,
-                height,
-                yuv.y().to_vec(),
-                y_stride,
-                yuv.u().to_vec(),
-                yuv.v().to_vec(),
-                u_stride,
-            )
+            out.refill(width, height, yuv.y(), y_stride, yuv.u(), yuv.v(), u_stride)
         }
 
         fn supports_yuv420(&self) -> bool {

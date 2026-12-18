@@ -9,7 +9,7 @@ use ironrdp_connector::remote_guard::{
 };
 use ironrdp_connector::sspi::credssp::{self, ClientState};
 use ironrdp_connector::sspi::rcg::NtlmRedirectionNames;
-use ironrdp_connector::sspi::{Error, ErrorKind, Secret};
+use ironrdp_connector::sspi::{Error, ErrorKind};
 use ironrdp_connector::{ClientConnector, ClientConnectorState, Credentials, Sequence as _};
 use ironrdp_core::{Decode as _, ReadCursor, WriteBuf, decode, encode_vec};
 use ironrdp_dvc::{DrdynvcClient, DvcProcessor as _};
@@ -22,6 +22,7 @@ use ironrdp_pdu::x224::X224;
 use ironrdp_rdpear::ndr::{self, KerberosRequest as Request, KerberosResponseCall as Response};
 use ironrdp_rdpear::{AuthRedirectionBackend as _, AuthRedirectionClient, RemoteGuardInnerPacket};
 use ironrdp_svc::SvcProcessor as _;
+use secrecy::SecretSlice;
 
 fn connector() -> ClientConnector {
     let mut config = super::test_config();
@@ -464,12 +465,12 @@ impl Drop for ScriptedContext {
 }
 
 impl Context for ScriptedContext {
-    fn unwrap(&mut self, token: &[u8]) -> ironrdp_connector::sspi::Result<Secret<Vec<u8>>> {
+    fn unwrap(&mut self, token: &[u8]) -> ironrdp_connector::sspi::Result<SecretSlice<u8>> {
         assert_eq!(token, b"test-token");
         if self.fail_unwrap {
             return Err(Error::new(ErrorKind::MessageAltered, "test integrity failure"));
         }
-        Ok(Secret::new(self.plaintext.clone()))
+        Ok(SecretSlice::from(self.plaintext.clone()))
     }
 
     fn wrap(&mut self, plaintext: &[u8]) -> ironrdp_connector::sspi::Result<Vec<u8>> {

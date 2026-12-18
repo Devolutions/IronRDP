@@ -2,6 +2,7 @@ use core::num::{NonZeroU16, NonZeroUsize};
 
 use ironrdp_core::decode;
 use ironrdp_pdu::bitmap::BitmapUpdateData;
+use ironrdp_pdu::codecs::rfx::OperatingMode;
 use ironrdp_pdu::rdp::capability_sets::{
     CapabilitySet, CmdFlags, EntropyBits, LargePointerSupportFlags, MultifragmentUpdate,
 };
@@ -73,7 +74,12 @@ fn encoder(codec: Codec, width: u16, height: u16, max_request_size: u32) -> Upda
             CmdFlags::SET_SURFACE_BITS
         }
         Codec::RemoteFx => {
-            codecs.set_remotefx_codec(Some((EntropyBits::Rlgr3, 1, RemoteFxCodec::RemoteFx)));
+            codecs.set_remotefx_codec(Some((
+                EntropyBits::Rlgr3,
+                1,
+                RemoteFxCodec::RemoteFx,
+                OperatingMode::empty(),
+            )));
             CmdFlags::SET_SURFACE_BITS
         }
     };
@@ -150,7 +156,7 @@ async fn largest_update(codec: Codec, width: u16, height: u16, max_request_size:
     let mut updates = encoder.update(DisplayUpdate::Bitmap(incompressible_frame(width, height)));
     let mut largest = 0;
     while let Some(update) = updates.next().await {
-        largest = largest.max(update.unwrap().data.len());
+        largest = largest.max(update.unwrap().data_len());
     }
     largest
 }
@@ -181,8 +187,8 @@ async fn a_legacy_bitmap_tile_narrower_than_the_frame_keeps_all_its_rows() {
 
     let mut rows = 0;
     while let Some(update) = updates.next().await {
-        let update = update.unwrap();
-        for bitmap in decode::<BitmapUpdateData<'_>>(&update.data).unwrap().rectangles {
+        let data = super::update_data(update.unwrap());
+        for bitmap in decode::<BitmapUpdateData<'_>>(&data).unwrap().rectangles {
             let rect = bitmap.rectangle;
             assert_eq!((rect.left, rect.right), (64, 127));
             assert_eq!(
@@ -250,7 +256,7 @@ async fn color_pointer_update(max_request_size: u32) -> Option<ironrdp_server::S
     };
 
     let update = encoder.update(DisplayUpdate::ColorPointer(pointer)).next().await;
-    update.map(|update| update.map(|update| update.data.len()))
+    update.map(|update| update.map(|update| update.data_len()))
 }
 
 // oracle: spec MS-RDPBCGR §2.2.7.2.6 (a fragmented update larger than MaxRequestSize overflows the client's reassembly buffer)

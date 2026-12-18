@@ -67,21 +67,23 @@ impl Region {
         match self.rectangles.len() {
             0 => Self::new(),
             1 => self.extents.intersect(rectangle).map(Self::from).unwrap_or_default(),
-            _ => {
-                let rectangles = self
-                    .rectangles
-                    .iter()
-                    .take_while(|r| r.top <= rectangle.bottom)
-                    .filter_map(|r| r.intersect(rectangle))
-                    .collect::<Vec<_>>();
-                let extents = InclusiveRectangle::union_all(rectangles.as_slice());
-
-                let mut region = Self { rectangles, extents };
-                region.simplify();
-
-                region
-            }
+            _ => Self::intersect_rectangles(&self.rectangles, rectangle),
         }
+    }
+
+    /// Intersects `rectangle` with a run of a region's rectangles, up to the first one that starts below it.
+    pub(crate) fn intersect_rectangles(rectangles: &[InclusiveRectangle], rectangle: &InclusiveRectangle) -> Self {
+        let rectangles = rectangles
+            .iter()
+            .take_while(|r| r.top <= rectangle.bottom)
+            .filter_map(|r| r.intersect(rectangle))
+            .collect::<Vec<_>>();
+        let extents = InclusiveRectangle::union_all(rectangles.as_slice());
+
+        let mut region = Self { rectangles, extents };
+        region.simplify();
+
+        region
     }
 
     fn simplify(&mut self) {
@@ -139,6 +141,52 @@ impl From<InclusiveRectangle> for Region {
             extents: r.clone(),
             rectangles: vec![r],
         }
+    }
+}
+
+/// Finds the run of a region's rectangles that a rectangle can intersect.
+///
+/// [`Region::intersect_rectangles`] scans the rectangles from the first one until one starts below the rectangle.
+/// The rectangles before the first one whose bottom reaches the rectangle's top intersect nothing.
+/// Only the run between the two needs scanning.
+/// The run is found with binary searches over running maxima, which need no ordering of the rectangles themselves.
+pub(crate) struct RectangleRuns {
+    /// For each rectangle, the greatest top edge of it and the rectangles before it.
+    ///
+    /// INVARIANT: non-decreasing.
+    max_top: Vec<u16>,
+    /// For each rectangle, the greatest bottom edge of it and the rectangles before it.
+    ///
+    /// INVARIANT: non-decreasing.
+    max_bottom: Vec<u16>,
+}
+
+impl RectangleRuns {
+    pub(crate) fn new(rectangles: &[InclusiveRectangle]) -> Self {
+        return Self {
+            max_top: running_max(rectangles.iter().map(|r| r.top)),
+            max_bottom: running_max(rectangles.iter().map(|r| r.bottom)),
+        };
+
+        fn running_max(edges: impl Iterator<Item = u16>) -> Vec<u16> {
+            edges
+                .scan(0, |max, edge| {
+                    *max = edge.max(*max);
+                    Some(*max)
+                })
+                .collect()
+        }
+    }
+
+    /// Returns the indices of the rectangles to pass to [`Region::intersect_rectangles`] with `rectangle`.
+    pub(crate) fn run(&self, rectangle: &InclusiveRectangle) -> core::ops::Range<usize> {
+        // Per invariants: `max_bottom` and `max_top` are non-decreasing, so a binary search finds where each
+        // predicate stops holding.
+        let start = self.max_bottom.partition_point(|&bottom| bottom < rectangle.top);
+        // The first running top below the rectangle is the first top below it, which is where the scan of
+        // `Region::intersect_rectangles` stops.
+        let end = self.max_top.partition_point(|&top| top <= rectangle.bottom);
+        start..end.max(start)
     }
 }
 
@@ -1632,5 +1680,49 @@ mod tests {
 
         let actual_region = region.intersect_rectangle(&input_rectangle);
         assert_eq!(expected_region, actual_region);
+    }
+
+    fn inclusive((left, top, width, height): (u16, u16, u16, u16)) -> InclusiveRectangle {
+        InclusiveRectangle {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        }
+    }
+
+    /// A per-pixel model of a set of rectangles: whether any of them holds the pixel.
+    fn covers(rectangles: &[InclusiveRectangle], x: u16, y: u16) -> bool {
+        rectangles
+            .iter()
+            .any(|r| (r.left..=r.right).contains(&x) && (r.top..=r.bottom).contains(&y))
+    }
+
+    proptest::proptest! {
+        /// Clipping a rectangle against its run of a region covers the pixels that the rectangle shares with the
+        /// region's rectangles, and no other.
+        // oracle: reference `covers`, a per-pixel model, over the rectangle and the rectangles of the region
+        #[test]
+        fn clipping_against_the_run_covers_the_pixels_shared_with_the_region(
+            rectangles in proptest::collection::vec((0u16..500, 0u16..500, 0u16..80, 0u16..80), 1..60),
+            clip in (0u16..600, 0u16..600, 0u16..100, 0u16..100),
+        ) {
+            let mut region = Region::new();
+            for rectangle in rectangles {
+                region.union_rectangle(inclusive(rectangle));
+            }
+            let clip = inclusive(clip);
+
+            let run = RectangleRuns::new(&region.rectangles).run(&clip);
+            let clipped = Region::intersect_rectangles(&region.rectangles[run], &clip);
+
+            // The pixels around the rectangle are checked as well.
+            for y in clip.top.saturating_sub(1)..=clip.bottom + 1 {
+                for x in clip.left.saturating_sub(1)..=clip.right + 1 {
+                    let shared = covers(core::slice::from_ref(&clip), x, y) && covers(&region.rectangles, x, y);
+                    proptest::prop_assert_eq!(covers(&clipped.rectangles, x, y), shared, "pixel ({}, {})", x, y);
+                }
+            }
+        }
     }
 }

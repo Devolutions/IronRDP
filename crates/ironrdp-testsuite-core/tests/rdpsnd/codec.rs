@@ -16,7 +16,7 @@ use rstest::rstest;
 const MONO: &[u8] = include_bytes!("../../test_data/audio/mono.s16");
 const STEREO: &[u8] = include_bytes!("../../test_data/audio/stereo.s16");
 
-fn samples(bytes: &[u8]) -> Vec<i16> {
+pub(super) fn samples(bytes: &[u8]) -> Vec<i16> {
     bytes
         .chunks_exact(2)
         .map(|sample| i16::from_le_bytes([sample[0], sample[1]]))
@@ -24,7 +24,7 @@ fn samples(bytes: &[u8]) -> Vec<i16> {
 }
 
 /// Returns the `WAVEFORMATEX` and the sample data of a RIFF WAVE file.
-fn parse_wav(file: &[u8]) -> (AudioFormat, &[u8]) {
+pub(super) fn parse_wav(file: &[u8]) -> (AudioFormat, &[u8]) {
     assert_eq!(&file[..4], b"RIFF");
     assert_eq!(&file[8..12], b"WAVE");
     let mut format = None;
@@ -236,7 +236,7 @@ fn truncated_final_block_decodes_complete_frames() {
 
 // oracle: mutant codecs built for parameters they cannot handle
 #[rstest]
-#[case::unknown_codec(AudioFormat { format: WaveFormat::GSM610, ..codec::alaw_format(1, 8000) })]
+#[case::unimplemented_codec_g723(AudioFormat { format: WaveFormat::G723_ADPCM, ..codec::alaw_format(1, 8000) })]
 #[case::pcm_24_bit(AudioFormat { format: WaveFormat::PCM, bits_per_sample: 24, ..codec::alaw_format(1, 8000) })]
 #[case::zero_channels(AudioFormat { n_channels: 0, ..codec::alaw_format(1, 8000) })]
 #[case::ima_three_channels(AudioFormat { n_channels: 3, ..codec::ima_adpcm_format(1, 8000, 256) })]

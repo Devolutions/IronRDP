@@ -24,6 +24,8 @@ mod rdpeai;
 mod rdpei;
 mod server;
 mod sound;
+#[cfg(feature = "text-input")]
+mod text_input;
 #[cfg(feature = "usb")]
 mod urbdrc;
 
@@ -36,18 +38,22 @@ pub use echo::{EchoDvcBridge, EchoRoundTripMeasurement, EchoServerHandle, EchoSe
 #[cfg(all(feature = "__test", feature = "qoiz"))]
 pub use encoder::qoiz::Compressor as QoizCompressor;
 #[cfg(feature = "__test")]
-pub use encoder::{MAX_FASTPATH_UPDATE_SIZE, RemoteFxCodec, UpdateEncoder, UpdateEncoderCodecs};
+pub use encoder::{RemoteFxCodec, UpdateEncoder, UpdateEncoderCodecs};
 pub use error::{ServerError, ServerErrorExt, ServerErrorKind, ServerResult, ServerResultExt};
 #[cfg(feature = "egfx")]
 pub use gfx::{EgfxServerMessage, GfxContext, GfxDvcBridge, GfxServerFactory, GfxServerHandle};
 pub use handler::{KeyboardEvent, MouseButton, MouseEvent, RdpServerInputHandler};
 #[cfg(feature = "helper")]
 pub use helper::TlsIdentityCtx;
-pub use ironrdp_acceptor::{Acceptor, CredentialOrigin, CredsspAuthIdentity, CredsspBackend, ReceivedCredentials};
+pub use ironrdp_acceptor::{
+    Acceptor, CredentialOrigin, CredsspAuthIdentity, CredsspBackend, NStatusCode, ReceivedCredentials,
+};
 pub use ironrdp_pdu::rdp::server_error_info::ErrorInfo;
 pub use ironrdp_pdu::rdp::session_info::ServerAutoReconnect;
 #[cfg(feature = "usb")]
 pub use ironrdp_rdpeusb::io::{CompletionData, DeviceText, InternalIoControlPacket};
+#[cfg(feature = "__test")]
+pub use ironrdp_server_session::MAX_FASTPATH_UPDATE_SIZE;
 pub use rdpdr::{NoopRdpdrServerBackend, RdpdrServerBackend, RdpdrServerFactory, RdpdrServerMessage};
 pub use rdpeai::{NoopRdpeaiServerBackend, RdpeaiServerBackend, RdpeaiServerFactory, RdpeaiServerMessage};
 pub use rdpei::{
@@ -58,10 +64,6 @@ pub use rdpei::{
 };
 #[cfg(feature = "__test")]
 pub use server::audio_redirection_wanted;
-#[cfg(feature = "__test")]
-pub use server::autodetect_response_from_sub_header;
-#[cfg(all(feature = "__test", feature = "egfx"))]
-pub use server::autodetect_sub_header;
 #[cfg(feature = "__test")]
 pub use server::captured_credssp_identity;
 pub use server::{
@@ -74,11 +76,12 @@ pub use server::{
 };
 #[cfg(feature = "__test")]
 pub use server::{
-    ConnectionOutput, ConnectionState, FINAL_FLUSH_TIMEOUT, MAX_QUEUED_REPLY_BYTES, OutboundQueue, PduContext,
-    QueuedWriter, client_max_request_size, dispatch_static_channel_events, drive_static_channel_events,
-    pick_remotefx_codec,
+    FINAL_FLUSH_TIMEOUT, MAX_QUEUED_REPLY_BYTES, OutboundQueue, QueuedWriter, client_max_request_size,
+    dispatch_static_channel_events, drive_static_channel_events, pick_remotefx_codec,
 };
-pub use sound::{RdpsndServerHandler, RdpsndServerMessage, SoundServerFactory};
+pub use sound::{RdpsndServerHandler, RdpsndServerMessage, RdpsndTransport, SoundServerFactory};
+#[cfg(feature = "text-input")]
+pub use text_input::TextInputServerHandle;
 #[cfg(feature = "usb")]
 pub use urbdrc::{
     CompletionFut, DeviceFactory, PendingHandle, PendingRequest, RdpUsbDeviceAnnounceInfo, UsbDeviceAnnounce,

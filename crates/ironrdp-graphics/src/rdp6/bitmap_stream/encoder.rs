@@ -243,9 +243,10 @@ impl BitmapStreamEncoder {
     {
         let mut cursor = WriteCursor::new(dst);
 
+        // The alpha plane comes first, so the header must say it is there (NA clear).
         let header = BitmapStreamHeader {
             enable_rle_compression: rle,
-            use_alpha: false,
+            use_alpha: true,
             color_plane_definition: ColorPlaneDefinition::Argb,
         };
 

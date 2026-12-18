@@ -1,4 +1,4 @@
-//! Bounds on clipboard formats dispatched to the backend.
+//! Format lists dispatched to the clipboard backend.
 
 use ironrdp_cliprdr::backend::CliprdrBackend;
 use ironrdp_cliprdr::pdu::{
@@ -24,7 +24,10 @@ fn unnamed(id: ClipboardFormatId) -> ClipboardFormat {
 type Encoder = fn(&[ClipboardFormat], bool) -> EncodeResult<FormatList<'static>>;
 
 #[derive(Debug, Default)]
-struct RemoteCopies(Vec<Vec<ClipboardFormat>>);
+struct RemoteCopies {
+    offers: Vec<Vec<ClipboardFormat>>,
+    empty_wire_offers: usize,
+}
 
 impl CliprdrBackend for RemoteCopies {
     fn temporary_directory(&self) -> &str {
@@ -37,7 +40,10 @@ impl CliprdrBackend for RemoteCopies {
     fn on_request_format_list(&mut self) {}
     fn on_process_negotiated_capabilities(&mut self, _: ClipboardGeneralCapabilityFlags) {}
     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
-        self.0.push(available_formats.to_vec());
+        self.offers.push(available_formats.to_vec());
+    }
+    fn on_remote_empty_copy(&mut self) {
+        self.empty_wire_offers += 1;
     }
     fn on_format_data_request(&mut self, _: FormatDataRequest) {}
     fn on_format_data_response(&mut self, _: FormatDataResponse<'_>) {}
@@ -97,9 +103,27 @@ fn oversized_first_copy_completes_initialization_and_the_next_copy_replaces_it()
     let answer = deliver(&mut server, client.initiate_copy(next).unwrap());
     assert_eq!(format_list_responses(&answer), [FormatListResponse::Ok]);
     assert_eq!(
-        server.downcast_backend::<RemoteCopies>().unwrap().0,
+        server.downcast_backend::<RemoteCopies>().unwrap().offers,
         [&formats[..1024], next]
     );
+}
+
+// oracle: mutant delivering an explicitly empty wire offer as an empty decoded prefix.
+#[test]
+fn empty_wire_offer_notifies_the_client_backend_separately() {
+    let mut server = CliprdrServer::new(Box::new(TestBackend));
+    let mut client = CliprdrClient::new(Box::<RemoteCopies>::default());
+    deliver(&mut client, server.start().unwrap());
+    let initial_copy = deliver(&mut server, client.initiate_copy(&[]).unwrap());
+    deliver(&mut client, initial_copy);
+
+    let text = [unnamed(ClipboardFormatId::CF_UNICODETEXT)];
+    deliver(&mut client, server.initiate_copy(&text).unwrap());
+    deliver(&mut client, server.initiate_copy(&[]).unwrap());
+
+    let remote = client.downcast_backend::<RemoteCopies>().unwrap();
+    assert_eq!(remote.empty_wire_offers, 1);
+    assert_eq!(remote.offers, [text.as_slice()]);
 }
 
 // oracle: mutant decoding an overlong name, dropping the preceding format, or continuing into the suffix.
@@ -120,7 +144,10 @@ fn stops_before_an_overlong_name(#[case] encode: Encoder, #[case] at_limit: Stri
         format_list_responses(&client.process(&bytes).unwrap()),
         [FormatListResponse::Ok]
     );
-    assert_eq!(client.downcast_backend::<RemoteCopies>().unwrap().0, [&formats[..1]]);
+    assert_eq!(
+        client.downcast_backend::<RemoteCopies>().unwrap().offers,
+        [&formats[..1]]
+    );
 }
 
 // oracle: mutant allocating and dispatching the entire fixed-width format list.
@@ -139,7 +166,10 @@ fn bounds_short_format_lists() {
         format_list_responses(&client.process(&bytes).unwrap()),
         [FormatListResponse::Ok]
     );
-    assert_eq!(client.downcast_backend::<RemoteCopies>().unwrap().0, [&formats[..1024]]);
+    assert_eq!(
+        client.downcast_backend::<RemoteCopies>().unwrap().offers,
+        [&formats[..1024]]
+    );
 }
 
 // oracle: mutant treating invalid UTF-16 within the accepted prefix as the end of the offer.
@@ -149,10 +179,12 @@ fn reports_decode_errors_within_the_prefix() {
     // CB_FORMAT_LIST with one UTF-16 name containing an unpaired high surrogate.
     let bytes = [2, 0, 0, 0, 8, 0, 0, 0, 1, 0xc0, 0, 0, 0, 0xd8, 0, 0];
     assert!(client.process(&bytes).is_err());
-    assert!(client.downcast_backend::<RemoteCopies>().unwrap().0.is_empty());
+    let remote = client.downcast_backend::<RemoteCopies>().unwrap();
+    assert!(remote.offers.is_empty());
+    assert_eq!(remote.empty_wire_offers, 0);
 }
 
-// oracle: mutant accepting an unterminated name of any length, or retaining a stale clipboard offer.
+// oracle: mutant accepting an unterminated name of any length, retaining a stale offer, or clearing on truncation.
 #[test]
 fn an_overlong_unterminated_first_name_replaces_the_previous_offer_with_an_empty_prefix() {
     let mut client = init_ready_client_with_backend(Box::<RemoteCopies>::default());
@@ -171,5 +203,7 @@ fn an_overlong_unterminated_first_name_replaces_the_previous_offer_with_an_empty
         format_list_responses(&client.process(&bytes).unwrap()),
         [FormatListResponse::Ok]
     );
-    assert_eq!(client.downcast_backend::<RemoteCopies>().unwrap().0, [&normal[..], &[]]);
+    let remote = client.downcast_backend::<RemoteCopies>().unwrap();
+    assert_eq!(remote.offers, [&normal[..], &[]]);
+    assert_eq!(remote.empty_wire_offers, 0);
 }

@@ -58,6 +58,19 @@ fn main() -> anyhow::Result<()> {
     let event_loop_proxy = event_loop.create_proxy();
     let (output_event_sender, mut output_event_receiver) = output_channel(64);
     let remote_app = config.connector().remote_application_mode;
+    let local_ime = remote_app && ironrdp_cfg::PropertySetExt::local_ime(config.properties()).unwrap_or(false);
+    // The client desktop's top-left corner, which a monitor left of or above the primary moves.
+    let desktop_origin = config.connector().monitor_layout.as_ref().map_or((0, 0), |layout| {
+        let left = layout.monitors.iter().map(|monitor| monitor.left).min().unwrap_or(0);
+        let top = layout.monitors.iter().map(|monitor| monitor.top).min().unwrap_or(0);
+        (left.min(0), top.min(0))
+    });
+    // A WSLg session's service ID, whose first field tags its windows for WSLg's client plug-in.
+    let server_window_tag = config
+        .properties()
+        .get::<&str>("hvsocketserviceid")
+        .and_then(|id| u32::from_str_radix(id.trim_start_matches('{').get(..8)?, 16).ok())
+        .filter(|_| remote_app);
     let initial_window_size = PhysicalSize::new(
         u32::from(config.connector().desktop_size.width),
         u32::from(config.connector().desktop_size.height),
@@ -77,13 +90,16 @@ fn main() -> anyhow::Result<()> {
         attach_windows_rdpdr_backend(client, enable_smartcard, printers.as_ref(), &ports, &drives, &server)?;
     // Kept alive, on this thread, until the event loop returns.
     #[cfg(windows)]
-    let (client, _clipboard) = attach_windows_clipboard(client, enable_clipboard)?;
+    let (client, _clipboard) = attach_windows_clipboard(client, enable_clipboard, remote_app)?;
     #[cfg(target_os = "macos")]
     let (client, mac_clipboard) = attach_macos_clipboard(client, enable_clipboard);
     let input_event_sender = client.input_sender();
 
     let app = App::new(&event_loop, &input_event_sender, initial_window_size, remote_app)
-        .context("unable to initialize App")?;
+        .context("unable to initialize App")?
+        .with_local_ime(local_ime)
+        .with_desktop_origin(desktop_origin)
+        .with_server_window_tag(server_window_tag);
     #[cfg(target_os = "macos")]
     let mut app = match mac_clipboard {
         Some(clipboard) => app.with_clipboard(clipboard),
@@ -134,11 +150,16 @@ fn run_rpc(cli: ViewerConfig) -> anyhow::Result<()> {
         .map(|value| transport::endpoint_from_string(value.to_owned()))
         .unwrap_or_else(transport::default_endpoint);
 
+    let options = daemon::DaemonOptions::default();
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    let options = options.with_rdpdr_download_dir(cli.rdpdr_download_dir().map(ToOwned::to_owned));
+    let daemon = Daemon::with_options(PropertySet::new(), options).context("invalid viewer RPC configuration")?;
+
     debug!(%endpoint, "Initialize viewer RPC server");
     let event_loop = EventLoop::<ViewerEvent>::with_user_event().build()?;
     let event_loop_proxy = event_loop.create_proxy();
     let (notification_sender, mut notification_receiver) = mpsc::channel(1);
-    let daemon = Arc::new(Daemon::with_overlay(PropertySet::new()).with_notification(notification_sender));
+    let daemon = Arc::new(daemon.with_notification(notification_sender));
     let frame_wakeup = Arc::new(AtomicBool::new(false));
 
     let runtime = runtime::Builder::new_multi_thread()
@@ -204,6 +225,7 @@ fn run_rpc(cli: ViewerConfig) -> anyhow::Result<()> {
 fn attach_windows_clipboard(
     client: RdpClient,
     enabled: bool,
+    remote_app: bool,
 ) -> anyhow::Result<(RdpClient, Option<ironrdp_cliprdr_native::WinClipboard>)> {
     if !enabled {
         return Ok((client, None));
@@ -217,6 +239,9 @@ fn attach_windows_clipboard(
         true,
     )
     .context("unable to initialize the Windows clipboard")?;
+    // RemoteApp windows sit among local ones: copies made while one of them is active still
+    // come from local apps.
+    clipboard.set_announce_while_active(remote_app);
     let client = client.with_cliprdr_backend_factory(clipboard.backend_factory());
 
     Ok((client, Some(clipboard)))

@@ -20,8 +20,8 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Ole::{OleGetClipboard, OleSetClipboard, OleUninitialize};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, KillTimer, SetTimer, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP,
-    WM_CLIPBOARDUPDATE, WM_NCDESTROY, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WM_TIMER,
+    DestroyWindow, GetForegroundWindow, GetWindowThreadProcessId, KillTimer, SetTimer, WA_INACTIVE, WM_ACTIVATE,
+    WM_ACTIVATEAPP, WM_CLIPBOARDUPDATE, WM_NCDESTROY, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WM_TIMER,
 };
 use windows::core::{HRESULT, Interface as _};
 
@@ -378,6 +378,7 @@ impl WinClipboardImpl {
         &mut self,
         formats: &[ClipboardFormat],
         generation: u64,
+        explicitly_empty: bool,
     ) -> WinCliprdrResult<Option<ClipboardMessage>> {
         self.available_formats_on_remote.clear();
 
@@ -404,13 +405,13 @@ impl WinClipboardImpl {
             }
         }
 
-        if local_format_ids.is_empty() {
+        // The channel may deliver an empty prefix of a nonempty offer.
+        if !explicitly_empty && local_format_ids.is_empty() {
             return Ok(None);
         }
 
-        // We need to be clipboard owner to be able to set clipboard data
+        // An explicitly empty offer clears stale local data without registering new formats.
         let mut clipboard = OwnedOsClipboard::new(self.window)?;
-        // Before sending delayed-rendered data, we need to clear clipboard first.
         clipboard.clear()?;
         self.remote_data_object = None;
 
@@ -540,7 +541,11 @@ impl WinClipboardImpl {
                 self.transport.drop_late_answer();
                 Ok(None)
             }
-            BackendEvent::RemoteFormatList(formats, generation) => self.on_remote_format_list(formats, *generation),
+            BackendEvent::RemoteFormatList {
+                formats,
+                generation,
+                explicitly_empty,
+            } => self.on_remote_format_list(formats, *generation, *explicitly_empty),
 
             BackendEvent::ClipboardUpdated | BackendEvent::RemoteRequestsFormatList => self.on_clipboard_update(),
             BackendEvent::RenderFormat(format) => self.on_render_format(*format),
@@ -702,6 +707,8 @@ pub(crate) struct ClipboardWindowState {
     inner: UnsafeCell<WinClipboardImpl>,
     busy: Cell<bool>,
     window_is_active: Cell<bool>,
+    /// Local clipboard changes are announced even while this process is active.
+    announce_while_active: Cell<bool>,
     missed_backend_events: Cell<u32>,
     missed_clipboard_update: Cell<bool>,
     missed_retry_timer: Cell<bool>,
@@ -719,12 +726,11 @@ impl ClipboardWindowState {
         let foreground_window = unsafe { GetForegroundWindow() };
         // SAFETY: The output is writable; a missing foreground window leaves the process ID at zero.
         unsafe { GetWindowThreadProcessId(foreground_window, Some(&mut foreground_process)) };
-        let window_is_active = foreground_process == std::process::id();
-
         Self {
             inner: UnsafeCell::new(inner),
             busy: Cell::new(false),
-            window_is_active: Cell::new(window_is_active),
+            window_is_active: Cell::new(foreground_process == std::process::id()),
+            announce_while_active: Cell::new(false),
             missed_backend_events: Cell::new(0),
             missed_clipboard_update: Cell::new(false),
             missed_retry_timer: Cell::new(false),
@@ -770,12 +776,13 @@ impl ClipboardWindowState {
         Some(result)
     }
 
+    pub(crate) fn set_announce_while_active(&self, announce: bool) {
+        self.announce_while_active.set(announce);
+    }
+
     fn on_clipboard_update(&self, ctx: &mut WinClipboardImpl) {
-        // We need to send copy message from remote only when window is NOT active, because if
-        // it is active, then user wants to perform copy from remote instead. Also, we need to
-        // check that we are not the source of the clipboard change, because if we are,
-        // then we don't need to send copy message to remote.
-        if !(self.window_is_active.get() || ctx.owns_clipboard()) {
+        let suppressed_by_focus = self.window_is_active.get() && !self.announce_while_active.get();
+        if !(suppressed_by_focus || ctx.owns_clipboard()) {
             ctx.handle_event(BackendEvent::ClipboardUpdated);
         }
     }
@@ -794,7 +801,7 @@ pub(crate) fn release(window: HWND, state: Rc<ClipboardWindowState>) {
     teardown(window, &state);
 }
 
-/// Takes the remote data object off the clipboard, detaches the window and uninitializes OLE.
+/// Removes the remote data object, destroys the owned window and uninitializes OLE.
 ///
 /// The caller holds a reference to `state` besides the subclass's, which this releases.
 fn teardown(window: HWND, state: &ClipboardWindowState) {
@@ -820,6 +827,10 @@ fn teardown(window: HWND, state: &ClipboardWindowState) {
         // SAFETY: The subclass held a reference from `Rc::into_raw`, and can't use it anymore. The
         // caller's reference keeps `state` alive past this.
         drop(unsafe { Rc::from_raw(core::ptr::from_ref(state)) });
+        // SAFETY: The clipboard owns this window, and teardown runs on its creating thread.
+        if let Err(error) = unsafe { DestroyWindow(window) } {
+            error!(%error, "Failed to destroy clipboard window");
+        }
     } else {
         // Already removed on `WM_NCDESTROY`, with its reference.
         debug!("Clipboard window subclass already removed");
@@ -870,7 +881,7 @@ pub(crate) unsafe extern "system" fn clipboard_subproc(
             // SAFETY: `DefSubclassProc` is always safe to call in context of subclass event loop
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }
-        // We need to keep track of window state to distinguish between local and remote copy
+        // Tracks whether this process is active, for hosts that suppress announcements while it is active.
         WM_ACTIVATE | WM_ACTIVATEAPP => {
             state
                 .window_is_active

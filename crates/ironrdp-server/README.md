@@ -10,6 +10,7 @@ The server currently supports:
 
 **Security**
  - Enhanced RDP Security with TLS External Security Protocols (TLS 1.2 and TLS 1.3)
+ - Selectable `tokio-rustls` crypto provider: `rustls-aws-lc-rs` is enabled by default; disable default features and enable `rustls-ring` to avoid linking `aws-lc-sys`, or disable both and install a process-level `rustls::crypto::CryptoProvider` default before calling `TlsIdentityCtx::make_acceptor`
 
 **Input**
  - FastPath input events
@@ -37,7 +38,7 @@ Callback errors close the transport without sending an access-denied PDU.
 ## Runtime control
 
 Clone `RdpServer::handle()` before running the server to control it from another task.
-Use it for quit requests, credential updates, and asynchronous listener-address queries.
+Use it for quit and shutdown requests, credential updates, and asynchronous listener-address queries.
 See [`RdpServerHandle`] for request timing, lifecycle behavior, and error semantics.
 
 [`RdpServerHandle`]: https://docs.rs/ironrdp-server/latest/ironrdp_server/struct.RdpServerHandle.html

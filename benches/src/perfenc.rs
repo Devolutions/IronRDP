@@ -8,6 +8,7 @@ use std::io::Write as _;
 use std::time::Instant;
 
 use anyhow::Context as _;
+use ironrdp::pdu::codecs::rfx::OperatingMode;
 use ironrdp::pdu::rdp::capability_sets::{CmdFlags, EntropyBits, LargePointerSupportFlags};
 use ironrdp::server::bench::encoder::{RemoteFxCodec, UpdateEncoder, UpdateEncoderCodecs};
 use ironrdp::server::{BitmapUpdate, DesktopSize, DisplayUpdate, PixelFormat, RdpServerDisplayUpdates};
@@ -48,7 +49,12 @@ async fn main() -> Result<(), anyhow::Error> {
     let mut update_codecs = UpdateEncoderCodecs::new();
 
     match codec {
-        OptCodec::RemoteFX => update_codecs.set_remotefx_codec(Some((EntropyBits::Rlgr3, 0, RemoteFxCodec::RemoteFx))),
+        OptCodec::RemoteFX => update_codecs.set_remotefx_codec(Some((
+            EntropyBits::Rlgr3,
+            0,
+            RemoteFxCodec::RemoteFx,
+            OperatingMode::empty(),
+        ))),
         OptCodec::Bitmap => {
             flags -= CmdFlags::SET_SURFACE_BITS;
         }
@@ -90,7 +96,7 @@ async fn main() -> Result<(), anyhow::Error> {
             let Some(frag) = iter.next().await else {
                 break;
             };
-            let len = u64::try_from(frag?.data.len())?;
+            let len = u64::try_from(frag?.data_len())?;
             total_enc += len;
         }
         n_updates += 1;

@@ -255,7 +255,7 @@ async fn multitransport_handler_fires_once_without_blocking_finalization() {
             let (_client_framed, _user_channel_id, _io_channel_id, request_id) = play_client(client_framed).await;
 
             let result = server.await.expect("server task panicked");
-            assert_eq!(result.static_channels.len(), 0);
+            assert_eq!(result.static_channels.map(|channels| channels.len()), Some(0));
 
             let calls = handler_calls.lock().unwrap();
             assert_eq!(calls.len(), 1, "handler must fire exactly once");
@@ -311,13 +311,12 @@ async fn multitransport_handler_does_not_fire_again_after_reactivation() {
                 let handler = recording_handler(handler_calls_for_server);
 
                 let framed = TokioFramed::new(server_stream);
-                let (framed, result) = accept_finalize_with_multitransport(framed, &mut acceptor, handler.clone())
+                let (framed, _) = accept_finalize_with_multitransport(framed, &mut acceptor, handler.clone())
                     .await
                     .expect("acceptor finalize with multitransport (first round)");
 
-                let mut acceptor =
-                    Acceptor::new_deactivation_reactivation(acceptor, result.static_channels, desktop_size)
-                        .expect("rebuild acceptor for reactivation");
+                let mut acceptor = Acceptor::new_deactivation_reactivation(acceptor, desktop_size)
+                    .expect("rebuild acceptor for reactivation");
 
                 let (_, result) = accept_finalize_with_multitransport(framed, &mut acceptor, handler)
                     .await
@@ -331,7 +330,7 @@ async fn multitransport_handler_does_not_fire_again_after_reactivation() {
             play_reactivation_round(client_framed, user_channel_id, io_channel_id).await;
 
             let result = server.await.expect("server task panicked");
-            assert_eq!(result.static_channels.len(), 0);
+            assert!(result.static_channels.is_none());
 
             let calls = handler_calls.lock().unwrap();
             assert_eq!(

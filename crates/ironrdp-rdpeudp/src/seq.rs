@@ -51,6 +51,44 @@ pub fn truncate_seq(full: u64) -> u16 {
     u16::try_from(full & 0xFFFF).expect("masked to 16 bits fits in u16")
 }
 
+/// The values an MS-RDPEUDP2 ChannelSeqNum takes: 1 to 65535.
+const CHANNEL_SEQ_CYCLE: u64 = 0xFFFF;
+
+/// The 16-bit wire ChannelSeqNum of a full channel sequence number (counted from 1).
+///
+/// Windows wraps ChannelSeqNum from 65535 to 1, never sending 0, and its receiver
+/// (rdpnanoTransport's sequencer) drops a packet numbered 0 as an FEC packet: the
+/// data it carried never reaches the stream, whose TLS then fails to decrypt.
+///
+/// # Panics
+///
+/// Infallible: the value is in 1..=65535.
+pub fn channel_seq_to_wire(full: u64) -> u16 {
+    // (full - 1) mod 65535, plus 1; full 0 (never used) gives 65535
+    let wire = (full % CHANNEL_SEQ_CYCLE + CHANNEL_SEQ_CYCLE - 1) % CHANNEL_SEQ_CYCLE + 1;
+    u16::try_from(wire).expect("1..=65535 fits in u16")
+}
+
+/// Reconstruct a full channel sequence number from its wire ChannelSeqNum, the one closest
+/// to `reference` (see [`channel_seq_to_wire`]). `None` for 0, which a ChannelSeqNum never is.
+pub fn channel_seq_from_wire(wire_seq: u16, reference: u64) -> Option<u64> {
+    if wire_seq == 0 {
+        return None;
+    }
+    let cycle = i128::from(CHANNEL_SEQ_CYCLE);
+    let position = |wire: u16| i128::from(wire) - 1;
+    let mut diff = position(wire_seq) - position(channel_seq_to_wire(reference));
+    if diff > cycle / 2 {
+        diff -= cycle;
+    } else if diff < -(cycle / 2) {
+        diff += cycle;
+    }
+    let full = i128::from(reference) + diff;
+    // below 1, the same wire value one cycle later
+    let full = if full < 1 { full + cycle } else { full };
+    u64::try_from(full).ok()
+}
+
 /// Reconstruct a full 64-bit timestamp (in 4μs units) from a 24-bit wire value
 /// and a nearby reference timestamp.
 ///
@@ -213,6 +251,32 @@ mod tests {
     #[test]
     fn truncate_seq_max() {
         assert_eq!(truncate_seq(0xFFFF_FFFF_FFFF_FFFF), 0xFFFF);
+    }
+
+    #[test]
+    fn channel_seq_wraps_from_65535_to_1() {
+        assert_eq!(channel_seq_to_wire(1), 1);
+        assert_eq!(channel_seq_to_wire(65_535), 65_535);
+        assert_eq!(channel_seq_to_wire(65_536), 1);
+        assert_eq!(channel_seq_to_wire(2 * 65_535 + 1), 1);
+        assert!((1..300_000).all(|full| channel_seq_to_wire(full) != 0));
+    }
+
+    #[test]
+    fn channel_seq_roundtrip_across_the_wrap() {
+        for full in (1u64..10).chain(65_500..65_600).chain(131_000..131_100) {
+            for offset in [0u64, 1, 100, 30_000] {
+                let reference = full.saturating_sub(offset).max(1);
+                assert_eq!(channel_seq_from_wire(channel_seq_to_wire(full), reference), Some(full));
+                assert_eq!(
+                    channel_seq_from_wire(channel_seq_to_wire(full), full + offset),
+                    Some(full)
+                );
+            }
+        }
+        // the packet after 65535 is 1 again, one ahead
+        assert_eq!(channel_seq_from_wire(1, 65_535), Some(65_536));
+        assert_eq!(channel_seq_from_wire(0, 65_535), None);
     }
 
     #[test]

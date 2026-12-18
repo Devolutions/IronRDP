@@ -71,13 +71,28 @@ An application with unsaved work can hold the sign-out until someone answers it 
 Use `daemon start` to launch it without connecting, or `daemon start --foreground` to keep its logs in your terminal.
 The old `daemon-start` command remains a foreground alias.
 `daemon list` reports the default daemon if running; custom `--endpoint` values are not discoverable and can be queried with `daemon status --endpoint NAME`.
-An already-running daemon retains its startup settings: stop it before changing `--overlay`, `--rdpdr-drive`, `--smartcard`, or `--skip-certificate-check`.
+An already-running daemon retains its startup settings: stop it before changing `--overlay`, `--rdpdr-drive`, `--rdpdr-download-dir`, `--smartcard`, or `--skip-certificate-check`.
 If another daemon wins a concurrent startup, this launch fails rather than adopting unverified settings; inspect `daemon status` before retrying.
 Use `connect --no-auto-start` to require an existing daemon.
 An explicit `--endpoint NAME` requires `connect --auto-start` to start its own daemon; `--backend active-x` never starts one.
 Background daemon logs are written to `%LOCALAPPDATA%\ironrdp-agent\daemon.log` on Windows or `$XDG_STATE_HOME/ironrdp-agent/daemon.log` (default `~/.local/state`) on Unix.
 The operational log is truncated as it reaches 2 MiB, including while the daemon is running.
 Passwords supplied to `connect` travel through IPC rather than child process arguments; the background daemon does not inherit the standard RDP and RD Gateway password environment variables.
+
+## Personal Microsoft accounts
+
+To sign in to a Windows PC with a personal Microsoft account, pass `MicrosoftAccount` as the domain and the full email address as the username.
+With `RDP_PASSWORD` set for the client process, run
+
+```sh
+ironrdp-agent connect --server pc.example.test --domain MicrosoftAccount --username person@example.com
+```
+
+Without an explicit domain, the client interprets the email address as a user principal name (UPN).
+The prebuilt `ironrdp-agent-v0.1.0` binaries reject the example above with `invalid username` before Windows checks the password.
+Use a build with `sspi` 0.22 or later, which [accepts `@` in down-level account names][sspi-microsoft-account].
+
+[sspi-microsoft-account]: https://github.com/Devolutions/sspi-rs/pull/719
 
 ## Experimental Remote Credential Guard
 
@@ -119,6 +134,22 @@ The RAIL audit commands, `wait-frame` and terminal `attach` require the daemon b
 connection flags. Explicit flags override those process-local values. The native MSTSC bridge uses
 these only when it is explicitly enabled; `RDP_AUTOLOGON` is active only when its value is exactly
 `1`, and requires nonempty username and password values.
+
+## Download directory
+
+Start the daemon with `ironrdp-agent daemon start --rdpdr-download-dir /absolute/download/folder` to expose one existing directory as the download-only RDPDR device `DL`.
+On Windows, supply an absolute drive-letter path without reparse points; UNC and verbatim paths are not supported.
+Use a dedicated directory and files that untrusted local processes cannot modify or hard-link.
+The option does not expose existing files for reading or modification.
+The daemon pins the directory at startup, even if its path is later replaced.
+The server must support exclusive flat-file creation, writes, flush, non-replacing rename, and close.
+Rename commits a completed download; close or disconnect attempts to remove unpublished files, while completed downloads remain.
+Cleanup failures are logged and retried before a new file, channel reset, or reconnect; those operations fail until cleanup succeeds.
+Process termination can leave incomplete files.
+Writes are limited to 1 MiB per request and files to 1 GiB.
+This option neither mounts a remote drive nor enables browser uploads.
+On Windows, it cannot be combined at startup with unrestricted drive or smartcard redirection.
+Connections using it also reject other drive, smartcard, printer, or port redirection.
 
 ## Windows filesystem redirection
 
@@ -214,6 +245,14 @@ Each report carries the new number for the next wait, and `--after-frame 0` wait
 The command fails when the session ends or the timeout elapses first, so success always means a newer frame arrived.
 The ActiveX backend reports no frame number and rejects `wait-frame`.
 
+## Waiting for the session to end
+
+A supervisor that expects its RDP client to run as long as the session, as WSLg's WSLGd does, launches `connect --wait`.
+It returns only when the session ends, with success for a graceful end and an error when it fails.
+When the daemon already has an active session to the same server and port, `--wait` waits on that session instead of refusing the request, so restarting the command does not drop the session.
+A request that names no server, or a VMConnect request, never matches an active session.
+`--wait` follows the session it started or found: if that session ends and another one takes its place before the next status check, `--wait` fails instead of reporting the other session.
+
 ## Terminal screenshots
 
 `screenshot --terminal` renders the current frame inline instead of writing a PNG file:
@@ -273,6 +312,20 @@ The basic console accepts Hyper-V's private frame-buffer DVC and copies the host
 Omit `--vmconnect-basic` for Enhanced Session mode.
 Omit `--vmconnect-current-user` and supply host credentials when integrated authentication is not appropriate.
 
+## Hyper-V sockets
+
+On Windows, the daemon can connect over a Hyper-V socket to an RDP server listening on `AF_VSOCK` inside a local VM, such as the WSLg server in the WSL VM.
+`--server` is the VM ID and `--hvsocket-service-id` the service inside it, as in `msrdc /v:{VMId} /hvsocketserviceid:{ServiceId}`.
+The service ID of vsock port `N` is `N` as eight hex digits followed by `-FACB-11E6-BD58-64006A7986D3`.
+The connection uses standard RDP security with no encryption (`PROTOCOL_RDP` / `ENCRYPTION_LEVEL_NONE`) and needs no username or password.
+
+```powershell
+$vmId = wsl.exe -e wslinfo --vm-id -n
+ironrdp-agent connect --no-prompt --server $vmId --hvsocket-service-id 00000001-FACB-11E6-BD58-64006A7986D3
+```
+
+The same settings in a `.rdp` file are `hvsocketenabled:i:1`, `hvsocketserviceid:s:{ServiceId}`, and `full address:s:{VMId}`.
+
 ## Windows Sandbox
 
 On Windows with the Windows Sandbox feature enabled, the agent can create and attach to a sandbox over the product's default **named-pipe** transport (`\\.\pipe\{VMId}`).
@@ -305,6 +358,12 @@ ironrdp-agent connect --sandbox-pipe \\.\pipe\{VMId} -u WDAGUtilityAccount -p <p
 
 NamedPipe remains the default Windows Sandbox transport.
 Use VMConnect for Hyper-V VMs rather than replacing the Sandbox recipe.
+
+## WSLg shared memory
+
+`--wslg-shared-memory-path WSL\{VMId}\wslg` names the object directory of WSLg's shared memory sections, as `msrdc /wslgsharedmemorypath:` does.
+WSLg's compositor then draws each Linux window into a shared memory buffer, and the agent maps it and presents the window the way it presents an Enhanced RemoteApp window surface.
+When the system distro mounts shared memory, the compositor waits for this channel before it shows any window, so a WSLg session needs the flag.
 
 ## Prebuilt binaries
 
@@ -340,6 +399,11 @@ the daemon layers it on top of every `Request::Connect` before building the conf
 wins). When the overlay carries a secret (password/token), `Request::Status` reports
 `credentials_loaded`, so a caller should check the status first to learn whether it still needs to
 supply a password.
+
+## Client add-ins
+
+`--plugin NAME` loads a dynamic virtual channel plugin by the name mstsc uses for `/plugin:NAME`: the `Name` value of the `Software\Microsoft\Terminal Server Client\Default\OptionalAddIns\NAME` registry key, for the current user first and then for the machine.
+WSL registers WSLg's start-menu plugin as `WSLDVC_PACKAGE`.
 
 ## Property overrides
 

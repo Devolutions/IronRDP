@@ -64,6 +64,19 @@ pub trait ClipboardMessageProxy: core::fmt::Debug + Send {
 
 /// OS-specific clipboard backend interface.
 pub trait CliprdrBackend: AsAny + core::fmt::Debug + Send {
+    /// The largest clipboard message reassembled from the peer, or no limit; a longer one fails the channel.
+    /// Without it a peer can declare a message of up to 4 GiB and have it buffered as it arrives
+    /// ([3.1.5.2.2.1] Reassembly of Chunked Virtual Channel Data).
+    /// A limit here replaces the one the static channel set applies to every channel, such as ironrdp-server's
+    /// `with_max_static_channel_message_size`, whether it is higher or lower.
+    ///
+    /// The default applies the static channel set's limit, if it has one.
+    ///
+    /// [3.1.5.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a542bf19-1c86-4c80-ab3e-61449653abf6
+    fn max_message_size(&self) -> Option<usize> {
+        None
+    }
+
     /// Returns path to local temporary directory where clipboard-transferred files should be
     /// stored.
     fn temporary_directory(&self) -> &str;
@@ -127,7 +140,15 @@ pub trait CliprdrBackend: AsAny + core::fmt::Debug + Send {
     ///
     /// The channel delivers at most the first 1024 entries of a remote offer.
     /// It stops before the first name longer than 1024 UTF-16 code units or ANSI bytes, excluding the terminator.
+    /// An empty slice can mean that no entry of a nonempty offer could be decoded within the receive limits.
     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]);
+
+    /// Processes a remote format list with no entries on the wire.
+    ///
+    /// By default, this is delivered as an empty slice to [`Self::on_remote_copy`].
+    fn on_remote_empty_copy(&mut self) {
+        self.on_remote_copy(&[]);
+    }
 
     /// Processes remote's request to send format data.
     ///

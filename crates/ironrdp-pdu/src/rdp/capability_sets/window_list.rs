@@ -72,6 +72,9 @@ impl WindowSupportLevel {
             0 => Some(Self::NotSupported),
             1 => Some(Self::Supported),
             2 => Some(Self::SupportedEx),
+            // FreeRDP servers, including the WSLg compositor, send TS_WINDOW_LEVEL_SUPPORTED |
+            // TS_WINDOW_LEVEL_SUPPORTED_EX, which mstsc accepts as the extended level.
+            3 => Some(Self::SupportedEx),
             _ => None,
         }
     }
@@ -107,7 +110,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_window_support_level() {
-        assert!(decode::<WindowList>(&[3, 0, 0, 0, 0, 0, 0]).is_err());
+        assert!(decode::<WindowList>(&[4, 0, 0, 0, 0, 0, 0]).is_err());
     }
 
     #[test]

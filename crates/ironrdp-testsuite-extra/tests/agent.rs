@@ -229,6 +229,7 @@ fn response_variants_round_trip() {
             credentials_loaded: true,
             untrusted_certificate: None,
             frame_number: None,
+            session_id: None,
         })),
         Response::Ok(Payload::Status(StatusInfo {
             state: ConnState::Connected,
@@ -239,6 +240,7 @@ fn response_variants_round_trip() {
             credentials_loaded: false,
             untrusted_certificate: None,
             frame_number: Some(42),
+            session_id: None,
         })),
         Response::Ok(Payload::Status(StatusInfo {
             state: ConnState::Failed,
@@ -253,6 +255,7 @@ fn response_variants_round_trip() {
                 reason: "name mismatch".to_owned(),
             })),
             frame_number: None,
+            session_id: None,
         })),
         Response::Ok(Payload::Properties(PropertyDump {
             entries: vec![

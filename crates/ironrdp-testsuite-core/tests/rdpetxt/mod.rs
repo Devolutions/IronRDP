@@ -8,13 +8,14 @@ use ironrdp_rdpetxt::pdu::{
     AcknowledgeOperationPdu, AcknowledgeRemoteOperationPdu, AcknowledgeUndoPendingKeyEventsPdu, AcknowledgementType,
     CandidateList, CharacterEventPdu, ClientOptions, ClientPdu, CompositionTerminatedPdu,
     ControlConversionModeUpdatedPdu, CoreInputProfile, CoreInputViewOcclusion, DoReconversionPdu, EditControlFocusPdu,
-    EditControlInfo, EditControlRange, FocusDepartCompletedPdu, FocusNavigatingEventPdu, GeometryChangedPdu, Guid,
-    HostFocusPdu, HotKeyRegistrationData, HotKeyRegistrationPdu, InputProfileChangedPdu, KeyEventHostInfo,
-    KeyEventPayloadPdu, NavigateFocusCompleteInfo, NavigateFocusInfo, NotifyClientVersionPdu, NotifyServerVersionPdu,
-    OccludingViewsPdu, OcclusionList, PduLayout, ReconversionCandidatesPdu, RefreshClientPdu,
-    RegisterRemoteEditControlPdu, RegisterRemoteKeyTargetPdu, ReportClientOptionsPdu, SelectionChangedPdu, ServerPdu,
-    TextChangedPdu, TextFormat, TextInputHostSettings, TextInputRect, TextString, UndoPendingKeyEventsPdu,
-    UnregisterRemoteEditControlPdu, UpdateFormatPdu, UpdateInputProfilePdu, UpdateTextAndSelectionPdu, UpdateTextPdu,
+    EditControlInfo, EditControlRange, FocusDepartCompletedPdu, FocusNavigatingEventPdu, Framing, GeometryChangedPdu,
+    Guid, HostFocusPdu, HostForegroundPdu, HotKeyRegistrationData, HotKeyRegistrationPdu, InputProfileChangedPdu,
+    KeyEventHostInfo, KeyEventPayloadPdu, NavigateFocusCompleteInfo, NavigateFocusInfo, NotifyClientVersionPdu,
+    NotifyServerVersionPdu, OccludingViewsPdu, OcclusionList, PduLayout, ReconversionCandidatesPdu, RefreshClientPdu,
+    RegisterRemoteEditControlPdu, RegisterRemoteKeyTargetPdu, RemoteIntegrationStatusPdu, ReportClientOptionsPdu,
+    SelectionChangedPdu, ServerPdu, TextChangedPdu, TextFormat, TextInputHostSettings, TextInputRect, TextString,
+    UndoPendingKeyEventsPdu, UnregisterRemoteEditControlPdu, UnregisterRemoteKeyTargetPdu, UpdateFormatPdu,
+    UpdateInputProfilePdu, UpdateModePdu, UpdateTextAndSelectionPdu, UpdateTextPdu,
 };
 use ironrdp_rdpetxt::server::{self, TextInputServer, TextInputServerHandler};
 use ironrdp_rdpetxt::{MAX_PENDING_PDUS, QueueFull};
@@ -461,6 +462,7 @@ fn client_answers_the_server_version_once_its_channel_opens() {
         version_major: 7,
         version_minor: 0x10,
         options: ClientOptions::ENABLE_PREDICTED_KEY_REPORTING,
+        geometry_tracking: false,
     };
     let client = TextInputClient::new(config).into_shared();
     let mut server_to_client = client::ServerToClientChannel::new(Arc::clone(&client));
@@ -1186,4 +1188,966 @@ fn focus_gain_in_another_text_input_client_folds_no_loss() {
     receive(&mut server_to_client, &[focus_gain_after(8, 3, 2, 0)]);
 
     assert!(sent(&mut client_to_server).is_empty());
+}
+
+fn geometry_changed(
+    text_input_client_id: u32,
+    edit_control_id: u32,
+    control_bounds: TextInputRect,
+    range_bounds: TextInputRect,
+) -> ServerPdu {
+    ServerPdu::GeometryChanged(GeometryChangedPdu {
+        text_input_client_id,
+        edit_control_id,
+        control_bounds,
+        range: EditControlRange { begin: 3, end: 3 },
+        range_bounds,
+    })
+}
+
+fn rect(left: u32, top: u32, right: u32, bottom: u32) -> TextInputRect {
+    TextInputRect {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+fn focus_gain_with_bounds(text_input_client_id: u32, edit_control_id: u32, bounds: TextInputRect) -> ServerPdu {
+    let ServerPdu::EditControlFocus(mut gain) = edit_control_focus(text_input_client_id, edit_control_id, true) else {
+        unreachable!()
+    };
+    gain.control_bounds = bounds;
+    ServerPdu::EditControlFocus(gain)
+}
+
+// oracle: spec MS-RDPETXT §2.2.2.32, §2.2.2.39
+#[test]
+fn input_method_bounds_follow_the_selection_once_the_server_reports_them() {
+    let (mut server_to_client, _client_to_server) = client_channels(TextInputConfig::default());
+    receive(
+        &mut server_to_client,
+        &[focus_gain_with_bounds(7, 2, rect(100, 200, 400, 230))],
+    );
+    {
+        let client = server_to_client.client().lock().unwrap();
+        let focus = client.focused_edit_control().unwrap();
+        assert_eq!(focus.range_bounds, None);
+        assert_eq!(focus.text_input_bounds(), rect(100, 200, 400, 230));
+    }
+
+    receive(
+        &mut server_to_client,
+        &[geometry_changed(
+            7,
+            2,
+            rect(110, 200, 410, 230),
+            rect(150, 205, 151, 225),
+        )],
+    );
+
+    let client = server_to_client.client().lock().unwrap();
+    let focus = client.focused_edit_control().unwrap();
+    assert_eq!(focus.bounds, rect(110, 200, 410, 230));
+    assert_eq!(focus.range_bounds, Some(rect(150, 205, 151, 225)));
+    assert_eq!(focus.text_input_bounds(), rect(150, 205, 151, 225));
+}
+
+// oracle: mutant applying the geometry of a control that does not have focus
+#[test]
+fn geometry_of_another_control_leaves_the_focus_bounds() {
+    let (mut server_to_client, _client_to_server) = client_channels(TextInputConfig::default());
+    receive(
+        &mut server_to_client,
+        &[
+            focus_gain_with_bounds(7, 2, rect(100, 200, 400, 230)),
+            geometry_changed(7, 3, rect(0, 0, 10, 10), rect(1, 1, 2, 9)),
+            geometry_changed(8, 2, rect(0, 0, 10, 10), rect(1, 1, 2, 9)),
+        ],
+    );
+
+    let client = server_to_client.client().lock().unwrap();
+    let focus = client.focused_edit_control().unwrap();
+    assert_eq!(focus.bounds, rect(100, 200, 400, 230));
+    assert_eq!(focus.range_bounds, None);
+}
+
+// oracle: mutant keeping the selection bounds of the control that lost focus
+#[test]
+fn focus_gain_forgets_the_selection_bounds_of_the_previous_control() {
+    let (mut server_to_client, _client_to_server) = client_channels(TextInputConfig::default());
+    receive(
+        &mut server_to_client,
+        &[
+            focus_gain_with_bounds(7, 2, rect(100, 200, 400, 230)),
+            geometry_changed(7, 2, rect(100, 200, 400, 230), rect(150, 205, 151, 225)),
+            focus_gain_with_bounds(7, 4, rect(100, 300, 400, 330)),
+        ],
+    );
+
+    let client = server_to_client.client().lock().unwrap();
+    let focus = client.focused_edit_control().unwrap();
+    assert_eq!(focus.range_bounds, None);
+    assert_eq!(focus.text_input_bounds(), rect(100, 300, 400, 330));
+}
+
+/// Server PDUs of DRDYNVC data messages, which must be addressed to the server-to-client channel.
+fn server_pdus(messages: &[ironrdp_svc::SvcMessage]) -> Vec<ServerPdu> {
+    messages
+        .iter()
+        .map(|message| {
+            let encoded = message.encode_unframed_pdu().unwrap();
+            let ironrdp_dvc::pdu::DrdynvcServerPdu::Data(data) = decode(&encoded).unwrap() else {
+                panic!("expected DRDYNVC data");
+            };
+            // oracle: spec MS-RDPETXT §2.1
+            assert_eq!(data.channel_id(), SERVER_TO_CLIENT_ID);
+            let DrdynvcDataPdu::Data(data) = data else {
+                panic!("expected unsplit DRDYNVC data");
+            };
+            decode(data.data()).unwrap()
+        })
+        .collect()
+}
+
+fn acknowledging_server() -> TextInputServer {
+    TextInputServer::new(Box::new(AcknowledgingHandler {
+        received: Arc::new(Mutex::new(Vec::new())),
+    }))
+}
+
+// oracle: spec MS-RDPETXT §2.1
+#[test]
+fn server_state_sends_on_the_server_to_client_channel_while_it_is_open() {
+    let server = acknowledging_server().into_shared();
+    let mut server_to_client = server::ServerToClientChannel::new(Arc::clone(&server));
+    let geometry = geometry_changed(7, 2, rect(0, 0, 10, 10), rect(1, 1, 2, 9));
+
+    server.lock().unwrap().send(geometry.clone()).unwrap();
+    assert_eq!(server.lock().unwrap().channel_id(), None);
+    assert!(server.lock().unwrap().pending_messages().unwrap().is_empty());
+
+    server_to_client.start(SERVER_TO_CLIENT_ID).unwrap();
+    assert_eq!(server.lock().unwrap().channel_id(), Some(SERVER_TO_CLIENT_ID));
+    server.lock().unwrap().send(geometry.clone()).unwrap();
+    let messages = server.lock().unwrap().pending_messages().unwrap();
+    assert_eq!(server_pdus(&messages), [geometry]);
+
+    server_to_client.close(SERVER_TO_CLIENT_ID);
+    assert_eq!(server.lock().unwrap().channel_id(), None);
+}
+
+// oracle: spec MS-RDPETXT §1.7 (the server announces its version first)
+#[test]
+fn server_pdus_queued_before_the_channel_opens_follow_the_version() {
+    let server = acknowledging_server().into_shared();
+    let mut server_to_client = server::ServerToClientChannel::new(Arc::clone(&server));
+    let geometry = geometry_changed(7, 2, rect(0, 0, 10, 10), rect(1, 1, 2, 9));
+    server.lock().unwrap().send(geometry.clone()).unwrap();
+
+    let started: Vec<ServerPdu> = server_to_client
+        .start(SERVER_TO_CLIENT_ID)
+        .unwrap()
+        .iter()
+        .map(|message| decode(&encode_vec(message.as_ref()).unwrap()).unwrap())
+        .collect();
+
+    assert!(matches!(started.as_slice(), [ServerPdu::NotifyServerVersion(_), pdu] if *pdu == geometry));
+}
+
+// oracle: spec MS-RDPETXT §2.1
+#[tokio::test]
+async fn server_handle_writes_queued_pdus_on_the_open_channel() {
+    let handle = ironrdp_server::TextInputServerHandle::with_server(acknowledging_server());
+    let mut server_to_client = server::ServerToClientChannel::new(Arc::clone(handle.server()));
+    server_to_client.start(SERVER_TO_CLIENT_ID).unwrap();
+    assert!(handle.is_channel_open());
+    let geometry = geometry_changed(7, 2, rect(0, 0, 10, 10), rect(1, 1, 2, 9));
+    handle.send(geometry.clone()).unwrap();
+
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let flush = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.flush(&events).await }
+    });
+    let Some(ironrdp_server::ServerEvent::DynamicChannelWithCompletion {
+        batch,
+        completion,
+        is_current,
+        ..
+    }) = received.recv().await
+    else {
+        panic!("expected a dynamic channel write");
+    };
+    assert_eq!(batch.channel_id(), SERVER_TO_CLIENT_ID);
+    assert_eq!(server_pdus(batch.messages()), [geometry]);
+    assert!(is_current());
+    completion.send(()).unwrap();
+    flush.await.unwrap().unwrap();
+
+    // A batch encoded for a channel that closed is no longer written.
+    server_to_client.close(SERVER_TO_CLIENT_ID);
+    assert!(!is_current());
+    assert!(!handle.is_channel_open());
+}
+
+// oracle: mutant dropping PDUs flushed while the channel is closed
+#[tokio::test]
+async fn server_handle_keeps_pdus_flushed_while_the_channel_is_closed() {
+    let handle = ironrdp_server::TextInputServerHandle::with_server(acknowledging_server());
+    let geometry = geometry_changed(7, 2, rect(0, 0, 10, 10), rect(1, 1, 2, 9));
+    handle.send(geometry).unwrap();
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+
+    handle.flush(&events).await.unwrap();
+
+    assert!(received.try_recv().is_err());
+    let mut server_to_client = server::ServerToClientChannel::new(Arc::clone(handle.server()));
+    let started = server_to_client.start(SERVER_TO_CLIENT_ID).unwrap();
+    assert_eq!(started.len(), 2, "the version announcement, then the queued PDU");
+}
+
+fn update_modes(pdus: &[ClientPdu]) -> Vec<UpdateModePdu> {
+    pdus.iter()
+        .filter_map(|pdu| match pdu {
+            ClientPdu::UpdateMode(update) => Some(update.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn geometry_tracking_channels() -> (client::ServerToClientChannel, client::ClientToServerChannel) {
+    client_channels(TextInputConfig {
+        geometry_tracking: true,
+        ..TextInputConfig::default()
+    })
+}
+
+fn host_foreground(object_id: u32) -> ServerPdu {
+    ServerPdu::HostForeground(HostForegroundPdu {
+        object_id,
+        window_instance_id: 0,
+    })
+}
+
+// oracle: spec MS-RDPETXT §2.2.2.19 (LayoutChangeTracking, SelectionTracking cause geometry changes)
+#[test]
+fn geometry_tracking_client_asks_for_it_as_each_control_gains_focus() {
+    let (mut server_to_client, mut client_to_server) = geometry_tracking_channels();
+    receive(
+        &mut server_to_client,
+        &[
+            register_key_target(5, 7),
+            host_foreground(5),
+            focus_gain_with_bounds(7, 2, rect(100, 200, 400, 230)),
+        ],
+    );
+
+    let updates = update_modes(&sent(&mut client_to_server));
+
+    let [update] = updates.as_slice() else {
+        panic!("expected one mode update, got {updates:?}");
+    };
+    assert_eq!(
+        (
+            update.text_input_host_id,
+            update.text_input_client_id,
+            update.edit_control_id
+        ),
+        (5, 7, 2)
+    );
+    assert_eq!(update.features, 0x0000_000C);
+    assert!(update.enabled);
+    assert_ne!(update.operation_id, 0);
+}
+
+// oracle: spec MS-RDPETXT §2.2.2.19 (textInputHostId is the foreground TextInputHost), §2.2.2.34
+#[test]
+fn geometry_tracking_addresses_the_foreground_key_target() {
+    let (mut server_to_client, mut client_to_server) = geometry_tracking_channels();
+    receive(
+        &mut server_to_client,
+        &[
+            register_key_target(5, 7),
+            register_key_target(6, 7),
+            host_focus(5, 0, true),
+            host_foreground(6),
+            focus_gain_with_bounds(7, 2, rect(100, 200, 400, 230)),
+        ],
+    );
+
+    let hosts: Vec<u32> = update_modes(&sent(&mut client_to_server))
+        .iter()
+        .map(|update| update.text_input_host_id)
+        .collect();
+
+    assert_eq!(hosts, [6]);
+}
+
+// oracle: mutant keeping the foreground key target after the server unregisters it
+#[test]
+fn geometry_tracking_falls_back_to_the_focused_key_target() {
+    let (mut server_to_client, mut client_to_server) = geometry_tracking_channels();
+    receive(
+        &mut server_to_client,
+        &[
+            register_key_target(5, 7),
+            register_key_target(6, 7),
+            host_foreground(6),
+            ServerPdu::UnregisterRemoteKeyTarget(UnregisterRemoteKeyTargetPdu { object_id: 6 }),
+            host_focus(5, 0, true),
+            focus_gain_with_bounds(7, 2, rect(100, 200, 400, 230)),
+        ],
+    );
+
+    let hosts: Vec<u32> = update_modes(&sent(&mut client_to_server))
+        .iter()
+        .map(|update| update.text_input_host_id)
+        .collect();
+
+    assert_eq!(hosts, [5]);
+}
+
+// oracle: mutant asking for geometry tracking without the configuration
+#[test]
+fn default_client_asks_for_no_geometry_tracking() {
+    let (mut server_to_client, mut client_to_server) = client_channels(TextInputConfig::default());
+    receive(
+        &mut server_to_client,
+        &[focus_gain_with_bounds(7, 2, rect(100, 200, 400, 230))],
+    );
+
+    assert!(update_modes(&sent(&mut client_to_server)).is_empty());
+}
+
+// oracle: mutant clearing the open channel when the processor of a previous connection closes
+#[test]
+fn close_of_a_previous_connection_keeps_the_open_channel_and_its_queue() {
+    let server = acknowledging_server().into_shared();
+    let (mut first, _) = server::channels(&server);
+    first.start(SERVER_TO_CLIENT_ID).unwrap();
+    let (mut second, _) = server::channels(&server);
+    second.start(SERVER_TO_CLIENT_ID).unwrap();
+    let geometry = geometry_changed(7, 2, rect(0, 0, 10, 10), rect(1, 1, 2, 9));
+    server.lock().unwrap().send(geometry.clone()).unwrap();
+
+    first.close(SERVER_TO_CLIENT_ID);
+
+    assert!(first.pending_messages().unwrap().is_empty());
+    let messages = second.pending_messages().unwrap();
+    assert_eq!(server_pdus(&messages), [geometry]);
+    assert!(server.lock().unwrap().open_channel().is_some());
+}
+
+// oracle: mutant sending the next client PDUs queued for the previous one
+#[test]
+fn new_connection_drops_the_pdus_queued_for_the_previous_one() {
+    let server = acknowledging_server().into_shared();
+    let _first = server::channels(&server);
+    server
+        .lock()
+        .unwrap()
+        .send(geometry_changed(7, 2, rect(0, 0, 10, 10), rect(1, 1, 2, 9)))
+        .unwrap();
+    let (mut second, _) = server::channels(&server);
+
+    let started = second.start(SERVER_TO_CLIENT_ID).unwrap();
+
+    assert_eq!(started.len(), 1, "only the version announcement");
+}
+
+// oracle: spec MS-RDPETXT §1.7 (each channel opening negotiates the version again)
+#[test]
+fn client_pdus_of_a_previous_connection_leave_the_shared_state() {
+    let server = acknowledging_server().into_shared();
+    let (_, mut first) = server::channels(&server);
+    let (_, mut second) = server::channels(&server);
+    let version = encode_vec(&ClientPdu::NotifyClientVersion(NotifyClientVersionPdu {
+        version_major: 1,
+        version_minor: 2,
+    }))
+    .unwrap();
+
+    first.process(CLIENT_TO_SERVER_ID, &version).unwrap();
+    assert_eq!(server.lock().unwrap().client_version(), None);
+
+    second.process(CLIENT_TO_SERVER_ID, &version).unwrap();
+    assert_eq!(server.lock().unwrap().client_version(), Some((1, 2)));
+}
+
+// oracle: reference ironrdp-server README, Dynamic-channel writes (channel IDs are reused across connections)
+#[tokio::test]
+async fn server_handle_batch_is_stale_once_the_next_connection_reuses_its_channel_id() {
+    let handle = ironrdp_server::TextInputServerHandle::with_server(acknowledging_server());
+    let (mut first, _) = server::channels(handle.server());
+    first.start(SERVER_TO_CLIENT_ID).unwrap();
+    handle
+        .send(geometry_changed(7, 2, rect(0, 0, 10, 10), rect(1, 1, 2, 9)))
+        .unwrap();
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let flush = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.flush(&events).await }
+    });
+    let Some(ironrdp_server::ServerEvent::DynamicChannelWithCompletion {
+        completion, is_current, ..
+    }) = received.recv().await
+    else {
+        panic!("expected a dynamic channel write");
+    };
+    assert!(is_current());
+
+    let (mut second, _) = server::channels(handle.server());
+    second.start(SERVER_TO_CLIENT_ID).unwrap();
+
+    assert!(!is_current());
+    drop(completion);
+    flush.await.unwrap().unwrap();
+}
+
+/// Messages msrdc relayed on the client-to-server channel from Windows' remote text input
+/// connection: each PDU follows its length.
+const WINDOWS_INTEGRATION_STATUS: &str = "07000000 03000000 0206 00";
+const WINDOWS_CLIENT_OPTIONS: &str = "0a000000 06000000 0506 00000000";
+const WINDOWS_CLIENT_VERSION: &str = "0e000000 0a000000 0406 01000000 07000000";
+
+fn length_prefixed(pdu: &[u8]) -> Vec<u8> {
+    let mut message = u32::try_from(pdu.len()).unwrap().to_le_bytes().to_vec();
+    message.extend_from_slice(pdu);
+    message
+}
+
+/// Data of DRDYNVC data messages, which must be addressed to the server-to-client channel.
+fn server_to_client_data(messages: &[ironrdp_svc::SvcMessage]) -> Vec<Vec<u8>> {
+    messages
+        .iter()
+        .map(|message| {
+            let encoded = message.encode_unframed_pdu().unwrap();
+            let ironrdp_dvc::pdu::DrdynvcServerPdu::Data(data) = decode(&encoded).unwrap() else {
+                panic!("expected DRDYNVC data");
+            };
+            assert_eq!(data.channel_id(), SERVER_TO_CLIENT_ID);
+            let DrdynvcDataPdu::Data(data) = data else {
+                panic!("expected unsplit DRDYNVC data");
+            };
+            data.data().to_vec()
+        })
+        .collect()
+}
+
+type DecodeFramed<P> = fn(&mut ReadCursor<'_>, PduLayout, Framing) -> ironrdp_core::DecodeResult<P>;
+
+/// Decodes `message` as exactly one PDU framed as `framing`.
+fn decode_one_framed<P>(message: &[u8], framing: Framing, decode_framed: DecodeFramed<P>) -> P {
+    let mut src = ReadCursor::new(message);
+    let pdu = decode_framed(&mut src, PduLayout::FULL, framing).unwrap();
+    assert!(src.is_empty(), "the message holds one PDU");
+    pdu
+}
+
+/// The client-to-server processor of a started server whose handler records the PDUs it gets.
+fn recording_server() -> (
+    Arc<Mutex<Vec<ClientPdu>>>,
+    server::SharedTextInputServer,
+    server::ServerToClientChannel,
+    server::ClientToServerChannel,
+) {
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let server = TextInputServer::new(Box::new(AcknowledgingHandler {
+        received: Arc::clone(&received),
+    }))
+    .with_version(1, 2)
+    .into_shared();
+    let (mut server_to_client, mut client_to_server) = server::channels(&server);
+    server_to_client.start(SERVER_TO_CLIENT_ID).unwrap();
+    client_to_server.start(CLIENT_TO_SERVER_ID).unwrap();
+    (received, server, server_to_client, client_to_server)
+}
+
+// oracle: observed msrdc bytes (Windows 11, WSLg), whose first u32 MS-RDPETXT §2.2.2 does not define
+#[rstest]
+#[case::integration_status(WINDOWS_INTEGRATION_STATUS)]
+#[case::client_options(WINDOWS_CLIENT_OPTIONS)]
+#[case::client_version(WINDOWS_CLIENT_VERSION)]
+fn windows_messages_are_recognized_as_length_prefixed(#[case] message: &str) {
+    assert_eq!(
+        ClientPdu::detect_framing(&bytes(message)),
+        Some(Framing::LengthPrefixed)
+    );
+}
+
+// oracle: spec MS-RDPETXT §2.2.2 (each PDU starts with size, then pduId)
+#[rstest]
+#[case::client_version(ClientPdu::NotifyClientVersion(NotifyClientVersionPdu { version_major: 1, version_minor: 7 }))]
+#[case::integration_status(ClientPdu::RemoteIntegrationStatus(RemoteIntegrationStatusPdu { is_enabled: true }))]
+#[case::update_text(ClientPdu::UpdateText(UpdateTextPdu {
+    text_input_client_id: 7,
+    edit_control_id: 2,
+    text_input_host_id: 5,
+    operation_id: 11,
+    replace_begin: 0,
+    replace_end: 0,
+    new_text: TextString::new("hello"),
+}))]
+// Its size, 516, is 4 more than the pduId and the first two bytes of its body read as one u32, so
+// it starts as a length-prefixed PDU would; but read that way, its pduId is 1, which no PDU has.
+#[case::update_text_whose_header_reads_as_a_length(ClientPdu::UpdateText(UpdateTextPdu {
+    text_input_client_id: 65536,
+    edit_control_id: 2,
+    text_input_host_id: 5,
+    operation_id: 11,
+    replace_begin: 0,
+    replace_end: 0,
+    new_text: TextString::new("a".repeat(243)),
+}))]
+fn specified_pdus_are_recognized_as_specified(#[case] pdu: ClientPdu) {
+    assert_eq!(
+        ClientPdu::detect_framing(&encode_vec(&pdu).unwrap()),
+        Some(Framing::Specified)
+    );
+}
+
+/// A length-prefixed `UpdateText` whose size, 0x0200, is also the pduId of `UpdateText`, so the
+/// message reads as one PDU either way.
+fn ambiguous_update_text() -> Vec<u8> {
+    let pdu = ClientPdu::UpdateText(UpdateTextPdu {
+        text_input_client_id: 7,
+        edit_control_id: 2,
+        text_input_host_id: 5,
+        operation_id: 11,
+        replace_begin: 0,
+        replace_end: 0,
+        new_text: TextString::new("a".repeat(241)),
+    });
+    let encoded = encode_vec(&pdu).unwrap();
+    assert_eq!(
+        &encoded[..4],
+        0x0200u32.to_le_bytes(),
+        "the size is the pduId of UpdateText"
+    );
+    length_prefixed(&encoded)
+}
+
+// oracle: mutant switching framing on a message that reads as a PDU both ways
+#[test]
+fn message_that_reads_both_ways_keeps_the_framing_known_so_far() {
+    let (received, server, _server_to_client, mut client_to_server) = recording_server();
+    let message = ambiguous_update_text();
+    assert_eq!(ClientPdu::detect_framing(&message), None);
+
+    client_to_server
+        .process(CLIENT_TO_SERVER_ID, &bytes(WINDOWS_CLIENT_OPTIONS))
+        .unwrap();
+    client_to_server.process(CLIENT_TO_SERVER_ID, &message).unwrap();
+
+    assert_eq!(server.lock().unwrap().client_framing(), Some(Framing::LengthPrefixed));
+    let received = received.lock().unwrap();
+    let [_, ClientPdu::UpdateText(update)] = received.as_slice() else {
+        panic!("expected the client options, then the text update");
+    };
+    assert_eq!(update.new_text.to_string(), "a".repeat(241));
+}
+
+// oracle: observed msrdc bytes; spec MS-RDPETXT §2.2.2.65, §2.2.2.66
+#[test]
+fn server_reads_the_pdus_windows_frames() {
+    let (received, server, _server_to_client, mut client_to_server) = recording_server();
+
+    for message in [WINDOWS_CLIENT_OPTIONS, WINDOWS_CLIENT_VERSION] {
+        client_to_server.process(CLIENT_TO_SERVER_ID, &bytes(message)).unwrap();
+    }
+
+    assert_eq!(
+        *received.lock().unwrap(),
+        [
+            ClientPdu::ReportClientOptions(ReportClientOptionsPdu {
+                options: ClientOptions(0),
+            }),
+            ClientPdu::NotifyClientVersion(NotifyClientVersionPdu {
+                version_major: 1,
+                version_minor: 7,
+            }),
+        ]
+    );
+    let server = server.lock().unwrap();
+    assert_eq!(server.client_framing(), Some(Framing::LengthPrefixed));
+    assert_eq!(server.client_version(), Some((1, 7)));
+}
+
+fn update_text() -> ClientPdu {
+    ClientPdu::UpdateText(UpdateTextPdu {
+        text_input_client_id: 7,
+        edit_control_id: 2,
+        text_input_host_id: 5,
+        operation_id: 11,
+        replace_begin: 0,
+        replace_end: 0,
+        new_text: TextString::new("a"),
+    })
+}
+
+// oracle: mutant answering a Windows client in a framing it does not use, or announcing the
+// version only before the client framing is known
+#[test]
+fn server_answers_in_the_client_framing_and_announces_its_version_again() {
+    let (_received, _server, mut server_to_client, mut client_to_server) = recording_server();
+
+    client_to_server
+        .process(
+            CLIENT_TO_SERVER_ID,
+            &length_prefixed(&encode_vec(&update_text()).unwrap()),
+        )
+        .unwrap();
+
+    let replies: Vec<ServerPdu> = server_to_client_data(&server_to_client.pending_messages().unwrap())
+        .iter()
+        .map(|data| decode_one_framed(data, Framing::LengthPrefixed, ServerPdu::decode_framed))
+        .collect();
+    assert_eq!(
+        replies,
+        [
+            ServerPdu::NotifyServerVersion(NotifyServerVersionPdu {
+                container_id: Guid::default(),
+                version_major: 1,
+                version_minor: 2,
+            }),
+            ServerPdu::AcknowledgeRemoteOperation(AcknowledgeRemoteOperationPdu {
+                text_input_client_id: 7,
+                edit_control_id: 2,
+                operation_id: 11,
+                error_code: 0,
+            }),
+        ]
+    );
+}
+
+// oracle: mutant ignoring the framing the embedder chose
+#[rstest]
+#[case::length_prefixed(Framing::LengthPrefixed)]
+#[case::specified(Framing::Specified)]
+fn server_framing_set_by_the_embedder_wins_over_the_client_framing(#[case] framing: Framing) {
+    let server = acknowledging_server().with_framing(framing).into_shared();
+    let (mut server_to_client, mut client_to_server) = server::channels(&server);
+    let started = server_to_client.start(SERVER_TO_CLIENT_ID).unwrap();
+    client_to_server.start(CLIENT_TO_SERVER_ID).unwrap();
+    let version = decode_one_framed(
+        &encode_vec(started[0].as_ref()).unwrap(),
+        framing,
+        ServerPdu::decode_framed,
+    );
+    assert_eq!(version.pdu_id(), 0x031A);
+
+    client_to_server
+        .process(
+            CLIENT_TO_SERVER_ID,
+            &length_prefixed(&encode_vec(&update_text()).unwrap()),
+        )
+        .unwrap();
+
+    let replies = server_to_client_data(&server_to_client.pending_messages().unwrap());
+    let [reply] = replies.as_slice() else {
+        panic!("expected only the acknowledgement, the version having gone out in this framing");
+    };
+    let reply = decode_one_framed(reply, framing, ServerPdu::decode_framed);
+    assert!(matches!(reply, ServerPdu::AcknowledgeRemoteOperation(_)));
+}
+
+// oracle: mutant replying to a Windows server in the specified framing
+#[test]
+fn client_answers_in_the_server_framing() {
+    let config = TextInputConfig {
+        version_major: 1,
+        version_minor: 7,
+        options: ClientOptions(0),
+        geometry_tracking: false,
+    };
+    let client = TextInputClient::new(config).into_shared();
+    let mut server_to_client = client::ServerToClientChannel::new(Arc::clone(&client));
+    let mut client_to_server = client::ClientToServerChannel::new(client);
+    server_to_client.start(SERVER_TO_CLIENT_ID).unwrap();
+    let version = ServerPdu::NotifyServerVersion(NotifyServerVersionPdu {
+        container_id: Guid::default(),
+        version_major: 1,
+        version_minor: 2,
+    });
+
+    server_to_client
+        .process(SERVER_TO_CLIENT_ID, &length_prefixed(&encode_vec(&version).unwrap()))
+        .unwrap();
+
+    let replies: Vec<ClientPdu> = client_to_server
+        .start(CLIENT_TO_SERVER_ID)
+        .unwrap()
+        .iter()
+        .map(|message| {
+            decode_one_framed(
+                &encode_vec(message.as_ref()).unwrap(),
+                Framing::LengthPrefixed,
+                ClientPdu::decode_framed,
+            )
+        })
+        .collect();
+    assert_eq!(
+        replies,
+        [ClientPdu::NotifyClientVersion(NotifyClientVersionPdu {
+            version_major: 1,
+            version_minor: 7,
+        })]
+    );
+    let client = server_to_client.client().lock().unwrap();
+    assert_eq!(client.server_framing(), Some(Framing::LengthPrefixed));
+    assert_eq!(client.server_version(), Some((1, 2)));
+}
+
+// oracle: mutant reading past a length that disagrees with the PDU size
+#[test]
+fn length_longer_than_its_pdu_ends_the_message() {
+    let (received, _server, _server_to_client, mut client_to_server) = recording_server();
+    client_to_server
+        .process(CLIENT_TO_SERVER_ID, &bytes(WINDOWS_CLIENT_OPTIONS))
+        .unwrap();
+
+    // The integration status PDU takes 7 bytes, not the 8 its length announces.
+    let payload = frames(&[bytes("08000000 03000000 0206 01 00"), bytes(WINDOWS_CLIENT_VERSION)]);
+    client_to_server.process(CLIENT_TO_SERVER_ID, &payload).unwrap();
+
+    assert_eq!(
+        received.lock().unwrap().len(),
+        1,
+        "only the client options PDU was read"
+    );
+}
+
+fn integration_status(is_enabled: bool) -> Vec<u8> {
+    encode_vec(&ClientPdu::RemoteIntegrationStatus(RemoteIntegrationStatusPdu {
+        is_enabled,
+    }))
+    .unwrap()
+}
+
+// oracle: spec MS-RDPETXT §2.2.2.62 (while disabled, the server sends no PDUs and ignores every
+// client PDU but this one)
+#[test]
+fn server_sends_nothing_and_ignores_the_client_while_integration_is_off() {
+    let (received, server, mut server_to_client, mut client_to_server) = recording_server();
+    let geometry = geometry_changed(7, 2, rect(0, 0, 10, 10), rect(1, 1, 2, 9));
+    server.lock().unwrap().send(geometry.clone()).unwrap();
+
+    client_to_server
+        .process(CLIENT_TO_SERVER_ID, &integration_status(false))
+        .unwrap();
+    server.lock().unwrap().send(geometry).unwrap();
+    client_to_server
+        .process(CLIENT_TO_SERVER_ID, &encode_vec(&update_text()).unwrap())
+        .unwrap();
+
+    assert!(!server.lock().unwrap().is_integration_enabled());
+    assert!(server_to_client.pending_messages().unwrap().is_empty());
+    assert_eq!(
+        *received.lock().unwrap(),
+        [ClientPdu::RemoteIntegrationStatus(RemoteIntegrationStatusPdu {
+            is_enabled: false
+        })]
+    );
+
+    client_to_server
+        .process(CLIENT_TO_SERVER_ID, &integration_status(true))
+        .unwrap();
+    client_to_server
+        .process(CLIENT_TO_SERVER_ID, &encode_vec(&update_text()).unwrap())
+        .unwrap();
+
+    let replies = server_pdus(&server_to_client.pending_messages().unwrap());
+    assert!(matches!(
+        replies.as_slice(),
+        [
+            ServerPdu::NotifyServerVersion(_),
+            ServerPdu::AcknowledgeRemoteOperation(_)
+        ]
+    ));
+    assert_eq!(received.lock().unwrap().len(), 3);
+}
+
+// oracle: observed msrdc bytes (integration off, then the client version); mutant dropping the
+// version announced while integration is off, which sets the layout once it is on again
+#[test]
+fn server_keeps_the_client_version_announced_while_integration_is_off() {
+    let (received, server, mut server_to_client, mut client_to_server) = recording_server();
+
+    for message in [
+        WINDOWS_INTEGRATION_STATUS,
+        WINDOWS_CLIENT_OPTIONS,
+        WINDOWS_CLIENT_VERSION,
+    ] {
+        client_to_server.process(CLIENT_TO_SERVER_ID, &bytes(message)).unwrap();
+    }
+
+    let server = server.lock().unwrap();
+    assert!(!server.is_integration_enabled());
+    assert_eq!(server.client_version(), Some((1, 7)));
+    assert_eq!(
+        received.lock().unwrap().len(),
+        1,
+        "only the integration status reaches the handler"
+    );
+    drop(server);
+    assert!(
+        server_to_client.pending_messages().unwrap().is_empty(),
+        "the version announced again in the client framing is not sent either"
+    );
+}
+
+// oracle: mutant carrying the disabled state over to the next connection
+#[test]
+fn new_connection_starts_with_integration_on() {
+    let (_received, server, _server_to_client, mut client_to_server) = recording_server();
+    client_to_server
+        .process(CLIENT_TO_SERVER_ID, &integration_status(false))
+        .unwrap();
+
+    let (mut server_to_client, _client_to_server) = server::channels(&server);
+
+    assert!(server.lock().unwrap().is_integration_enabled());
+    assert_eq!(
+        server_to_client.start(SERVER_TO_CLIENT_ID).unwrap().len(),
+        1,
+        "the version"
+    );
+}
+
+// oracle: spec MS-RDPETXT §1.7 (the server announces its version first), §2.2.2.62 (nothing is
+// sent while integration is off)
+#[test]
+fn channel_opened_while_integration_is_off_announces_the_version_once_it_is_on() {
+    let server = acknowledging_server().into_shared();
+    let (mut server_to_client, mut client_to_server) = server::channels(&server);
+    client_to_server.start(CLIENT_TO_SERVER_ID).unwrap();
+    client_to_server
+        .process(CLIENT_TO_SERVER_ID, &integration_status(false))
+        .unwrap();
+
+    assert!(server_to_client.start(SERVER_TO_CLIENT_ID).unwrap().is_empty());
+
+    client_to_server
+        .process(CLIENT_TO_SERVER_ID, &integration_status(true))
+        .unwrap();
+    client_to_server
+        .process(CLIENT_TO_SERVER_ID, &encode_vec(&update_text()).unwrap())
+        .unwrap();
+    let replies = server_pdus(&server_to_client.pending_messages().unwrap());
+    assert!(matches!(
+        replies.as_slice(),
+        [
+            ServerPdu::NotifyServerVersion(_),
+            ServerPdu::AcknowledgeRemoteOperation(_)
+        ]
+    ));
+}
+
+// oracle: mutant forgetting the client version when the server-to-client channel opens after the
+// client announced it on the other channel
+#[rstest]
+#[case::integration_on(true)]
+#[case::integration_off(false)]
+fn client_version_announced_before_the_server_to_client_channel_opens_is_kept(#[case] integration: bool) {
+    let server = acknowledging_server().with_version(1, 2).into_shared();
+    let (mut server_to_client, mut client_to_server) = server::channels(&server);
+    client_to_server.start(CLIENT_TO_SERVER_ID).unwrap();
+    client_to_server
+        .process(CLIENT_TO_SERVER_ID, &integration_status(integration))
+        .unwrap();
+    client_to_server
+        .process(CLIENT_TO_SERVER_ID, &bytes("0a000000 0406 01000000 02000000"))
+        .unwrap();
+
+    server_to_client.start(SERVER_TO_CLIENT_ID).unwrap();
+    client_to_server
+        .process(CLIENT_TO_SERVER_ID, &integration_status(true))
+        .unwrap();
+
+    let server = server.lock().unwrap();
+    assert_eq!(server.client_version(), Some((1, 2)));
+    assert_eq!(server.layout(), PduLayout::FULL);
+}
+
+// oracle: spec MS-RDPETXT §2.2.2.62 (nothing is sent while integration is off); reference
+// ironrdp-server README, Dynamic-channel writes (a batch belongs to the opening it was encoded for)
+#[tokio::test]
+async fn server_handle_batch_is_stale_once_the_client_turns_integration_off() {
+    let handle = ironrdp_server::TextInputServerHandle::with_server(acknowledging_server());
+    let (mut server_to_client, mut client_to_server) = server::channels(handle.server());
+    server_to_client.start(SERVER_TO_CLIENT_ID).unwrap();
+    client_to_server.start(CLIENT_TO_SERVER_ID).unwrap();
+    handle
+        .send(geometry_changed(7, 2, rect(0, 0, 10, 10), rect(1, 1, 2, 9)))
+        .unwrap();
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let flush = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.flush(&events).await }
+    });
+    let Some(ironrdp_server::ServerEvent::DynamicChannelWithCompletion {
+        completion, is_current, ..
+    }) = received.recv().await
+    else {
+        panic!("expected a dynamic channel write");
+    };
+    assert!(is_current());
+
+    client_to_server
+        .process(CLIENT_TO_SERVER_ID, &integration_status(false))
+        .unwrap();
+    assert!(!is_current());
+    client_to_server
+        .process(CLIENT_TO_SERVER_ID, &integration_status(true))
+        .unwrap();
+    assert!(!is_current(), "turning integration on again does not revive the batch");
+    assert!(handle.server().lock().unwrap().open_channel().unwrap().is_current());
+
+    drop(completion);
+    flush.await.unwrap().unwrap();
+}
+
+// oracle: mutant keeping the server framing of the first message once the server switches to the
+// framing of the client's reply
+#[test]
+fn client_that_forces_its_framing_follows_the_server_switching_to_it() {
+    let server = acknowledging_server().into_shared();
+    let (mut server_s2c, mut server_c2s) = server::channels(&server);
+    let config = TextInputConfig {
+        version_major: 1,
+        version_minor: 7,
+        options: ClientOptions(0),
+        geometry_tracking: false,
+    };
+    let client = TextInputClient::new(config)
+        .with_framing(Framing::LengthPrefixed)
+        .into_shared();
+    let mut client_s2c = client::ServerToClientChannel::new(Arc::clone(&client));
+    let mut client_c2s = client::ClientToServerChannel::new(Arc::clone(&client));
+
+    // The server announces its version as specified, the client answers with a length prefix, and
+    // the server announces its version again with one, then notifies a focus change.
+    client_s2c.start(SERVER_TO_CLIENT_ID).unwrap();
+    for message in server_s2c.start(SERVER_TO_CLIENT_ID).unwrap() {
+        client_s2c
+            .process(SERVER_TO_CLIENT_ID, &encode_vec(message.as_ref()).unwrap())
+            .unwrap();
+    }
+    server_c2s.start(CLIENT_TO_SERVER_ID).unwrap();
+    for message in client_c2s.start(CLIENT_TO_SERVER_ID).unwrap() {
+        server_c2s
+            .process(CLIENT_TO_SERVER_ID, &encode_vec(message.as_ref()).unwrap())
+            .unwrap();
+    }
+    server.lock().unwrap().send(edit_control_focus(7, 2, true)).unwrap();
+    for data in server_to_client_data(&server_s2c.pending_messages().unwrap()) {
+        client_s2c.process(SERVER_TO_CLIENT_ID, &data).unwrap();
+    }
+
+    let client = client.lock().unwrap();
+    assert_eq!(client.server_framing(), Some(Framing::LengthPrefixed));
+    assert_eq!(client.server_version(), Some((1, 2)));
+    assert_eq!(client.focused_edit_control().unwrap().info.id, 2);
 }

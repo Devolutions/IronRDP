@@ -105,9 +105,17 @@ impl DisplayControlClient {
 
 impl_as_any!(DisplayControlClient);
 
+/// The largest message reassembled from a server: a server sends only
+/// DISPLAYCONTROL_CAPS_PDU (MS-RDPEDISP 2.2.2.1), which is 20 bytes.
+const MAX_MESSAGE_SIZE: usize = 4 * 1024;
+
 impl DvcProcessor for DisplayControlClient {
     fn channel_name(&self) -> &str {
         CHANNEL_NAME
+    }
+
+    fn max_message_size(&self) -> Option<usize> {
+        Some(MAX_MESSAGE_SIZE)
     }
 
     fn start(&mut self, _channel_id: u32) -> PduResult<Vec<DvcMessage>> {

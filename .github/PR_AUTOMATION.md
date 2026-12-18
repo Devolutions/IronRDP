@@ -2,7 +2,7 @@
 
 `.github/workflows/pr-automation.yml` classifies ready, open pull requests and calls `.github/workflows/review-pipeline.yml` for at most three automated reviews.
 Automatic review stops at `ai-reviewed/3` unless a maintainer uses force mode; classification keeps running.
-Manual `workflow_dispatch` requests and forced reviews require a successful GitHub Actions-owned `AI classification` check for the current head with valid machine state.
+Manual review requests, including forced reviews, require a successful GitHub Actions-owned `AI classification` check for the current head with valid machine state.
 They fail visibly before any reviewer starts when that prerequisite is missing, stale, or invalid; automatic CI and classification-complete races instead skip normally.
 The review gate and final writer both read every page of current exact-head `CI` runs and authorize only the latest run ID and attempt.
 The triggering `workflow_run` event is authoritative for its own generation, so a run listing that still lags behind it cannot hide a green run.
@@ -13,17 +13,42 @@ Model analysis fails closed when the reviewable pull request diff exceeds the ap
 The trusted `evidence-diff-attributes` policy represents reproducibly verified generated artifacts with binary-change markers.
 The automation posts guidance on the pull request instead of invoking a model with partial evidence.
 
+## Recovering from an automation failure
+
+If a PR has the `automation-failed` label, check the latest commit and the **Pull request automation** run summary.
+If the failure belongs to an older commit, follow the checks on the current head.
+If you lack write access, ask a maintainer for help on the PR and include the commit SHA and a link to the failed check or run.
+`@github-actions review-ready` requests human review after findings and cannot retry automation.
+
+With write access, check for an active run and let it finish before intervening.
+If publication failed or its outcome is unclear, compare the run logs with the reviews, checks and count labels on the current commit.
+If any part of the result was published, stop and repair the inconsistent state manually.
+A retry could duplicate a review or leave the count incorrect.
+
+- Use **Re-run failed jobs** on the original run only after confirming that the job failed before publishing any part of the result, for example while claiming ownership.
+  The same workflow run can continue its lease.
+- If automation recorded a failure and needs a fresh attempt, address the cause in the run summary first.
+  Open **Actions → Pull request automation → Run workflow**, select `master`, enter the PR number and leave `force` off.
+  - For a failed classification, leave `review` off.
+  - For a failed review, confirm that `AI classification` is valid and the latest `CI` run passed on the current commit, then enable `review`.
+
+Check the resulting classification or review on the current commit.
+A fresh run still respects the [review policy](#classification-and-review-policy) and [fork limits](#size-and-fork-limits).
+
 ## Review pipeline
 
-Classification and review use [Helmcode's OpenAI-compatible endpoint](https://api.helmcode.com/v1).
-The classifier and all reviewers use `glm5.3`.
+Classification and review use [OpenRouter's OpenAI-compatible endpoint](https://openrouter.ai/api/v1).
+OpenRouter enforces the provider allowlist assigned to the workflow key.
+The classifier, Rust style reviewer, and code compressor use `z-ai/glm-5.3-flash`.
+The skeptical reviewer uses `deepseek/deepseek-v4.1-flash` to examine the diff independently of the GLM reviewers.
+The general reviewer and remaining specialists use `z-ai/glm-5.3`.
 
 The pipeline performs these stages:
 
 1. Prepare a SHA-bound changed-file manifest, diff, pull request context, and read-only head tree.
 2. Classify risk, scope, legitimacy, overlap with another pull request, and protocol relevance.
 3. Apply workflow-controlled routing rules and persist the canonical review plan in the `AI classification` check.
-4. Run selected specialists as parallel matrix jobs, at most three at once.
+4. Run selected specialists as parallel matrix jobs.
 5. Validate each specialist result, then aggregate the results in the canonical order `protocol`, `skeptical`, `intent-drift`, `intent-review`, `test`, `dependency`, `code-compressor`, `rust-style`.
 6. Run the general reviewer as an independent reviewer and verifier.
 7. Validate its candidate dispositions, findings, locations, and provenance.
@@ -31,7 +56,7 @@ The pipeline performs these stages:
 9. Resolve validated state and publish through the serialized writer.
 
 `.github/workflows/review-pipeline.yml` is reusable and `workflow_call` is its only trigger.
-The caller owns the concurrency lane, reviewer selection, and publication.
+The caller owns reviewer selection and publication.
 The pipeline owns evidence, specialists, aggregation, the general review, and validation.
 
 `required-reviewers` names the specialists that must succeed, and the caller is authoritative.
@@ -61,7 +86,6 @@ A renamed file matches the governed-path, intent-file, test-path, and manifest r
 `contract-review` joins with the first `CONTRACT*.md`, as one agent configuration, one prompt, and one path rule.
 Each specialist loads its skill and the skills it invokes as methodology from the trusted workflow checkout, so a test fails when a configured file is missing.
 Model output cannot select parallelism.
-Three simultaneous reviewer requests is a provider allocation, not a reviewer cap: a larger selection runs in further batches, in canonical order.
 
 Specialists use one bounded candidate schema.
 Each candidate binds to the expected head SHA, a configured reviewer ID, a changed path, an optional added-line range, a severity, a question flag, and a unique finding ID.
@@ -215,6 +239,8 @@ Risk labels express required maintainer scrutiny:
 | `risk/unknown` | No valid classification was available. |
 
 `cargo-semver-checks` incompatibility forces `risk/high`.
+The API check builds baseline and head rustdoc JSON with `cargo rustdoc --locked`,
+so both builds use their committed dependency versions before comparison.
 A model-suspected breaking change promotes `risk/low` to `risk/medium`.
 Path rules can add `scope/core`, `scope/web`, `scope/ffi`, and `scope/tooling`.
 The classifier controls `scope/cross-cutting`, `kind/technical-debt`, and documentation-only classification.
@@ -260,7 +286,7 @@ Forced reviews consume the next count when one is available and retain `ai-revie
 Automatic classification and review claim their existing canonical check run before provider work.
 The in-progress check contains only a versioned ownership marker with the kind, exact head SHA, workflow run ID, and run attempt.
 Admission reads all matching check history, accepts only the GitHub Actions app, and blocks while the marked owner is active.
-The owner is the workflow run rather than one attempt, so **Re-run failed jobs** publishes the result the earlier attempt computed, while other runs stay blocked until the rerun completes.
+The workflow run owns the lease across attempts, so a rerun can continue the same lease while other runs stay blocked.
 Canonical success is absorbing for an exact head, so later automatic or forced neutral and failure states do not change its check, labels, comments, or review count.
 Classification admission, review admission, result publication, and lifecycle reconciliation serialize through one per-pull-request mutation boundary.
 Automatic review validates the live PR, exact head, CI generation, policy, authoritative classification, and review count before claiming, then validates those facts with active lease ownership after the claim and before provider work or publication.
@@ -303,9 +329,6 @@ The final writer rechecks the current head, current review policy, authoritative
 Model-execution jobs have read-only or empty permissions.
 The run summary links the pull request the run resolved.
 
-Four static classifier lanes allow at most four classifier jobs to invoke Helmcode at once.
-Seven static caller-job lanes lock each reusable review pipeline from evidence through its result.
-Each pipeline allows at most three specialist requests at once, for at most 25 model requests across the classifier and reviewer lanes.
 The general reviewer starts only after all specialists finish.
 
 Inline comments target only validated added lines.
@@ -330,7 +353,7 @@ If GitHub rejects review creation on a closed unmerged pull request, the lease c
 
 ## Configuration and upgrades
 
-Every Helmcode job declares:
+Every OpenRouter job declares:
 
 ```yaml
 environment: llm-providers
@@ -339,19 +362,15 @@ environment: llm-providers
 Every model invocation receives its credential through:
 
 ```yaml
-api-key: ${{ secrets.HELMCODE_GLM_API_KEY }}
+api-key: ${{ secrets.OPENROUTER_API_KEY }}
 ```
 
-The environment must contain the secret named exactly `HELMCODE_GLM_API_KEY`.
+The environment must contain the secret named exactly `OPENROUTER_API_KEY`.
 Do not add a second provider secret or expose this key through prompts, files, outputs, logs, summaries, fixtures, diagnostics, or unrelated child processes.
 
 Agent configuration lives in `.github/pr-automation/agents` on the base branch.
 Configuration fixes model selection, prompts, schemas, methodologies, filesystem capabilities, and execution limits.
-Models cannot alter these values or the Helmcode endpoint.
-
-When Helmcode exposes GLM-5.3-Flash, consider trialing it for classification first.
-If GLM-5.3 reviewer costs become too high and the trial performs well, consider migrating the reviewers too.
-Keep classification in its own job so the static classifier lanes continue to bound Helmcode concurrency.
+Models cannot alter these values or the OpenRouter endpoint.
 
 ## Label setup
 

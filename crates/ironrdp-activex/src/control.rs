@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc as std_mpsc};
 use std::time::Duration;
 
 use base64::Engine as _;
-use ironrdp_cfg::{AudioMode, GatewayCredentialsSource, GatewayUsageMethod};
+use ironrdp_cfg::{AudioMode, GatewayUsageMethod};
 use ironrdp_client::camera::{CameraConfig, CameraEncodingQuality};
 use ironrdp_client::config::{
     AudioQualityMode, ClipboardType, ConfigBuilder, Destination, RDCleanPathConfig, Transport, TransportKind,
@@ -35,7 +35,9 @@ use ironrdp_core::{DecodeError, DecodeErrorKind, encode_vec};
 use ironrdp_displaycontrol::pdu::{
     DeviceScaleFactor, DisplayControlMonitorLayout, MonitorLayoutEntry, MonitorOrientation,
 };
+use ironrdp_graphics::pointer::DecodedPointer;
 use ironrdp_input::{Database as InputDatabase, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
+use ironrdp_mstsgu::GwSmartCardCredentials;
 use ironrdp_pdu::gcc::{
     ChannelName, ChannelOptions, ClientMonitorData, ConnectionType, KeyboardType, MONITOR_COUNT_MAX, Monitor,
     MonitorFlags,
@@ -83,26 +85,34 @@ use windows::Win32::Foundation::{
     S_OK, SIZE, SysAllocStringLen, SysStringLen, VARIANT_BOOL, VARIANT_FALSE, VARIANT_TRUE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACKNESS, BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateRectRgn,
-    DEVMODEW, DIB_RGB_COLORS, DMDO_90, DMDO_180, DMDO_270, DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS,
-    ENUM_DISPLAY_SETTINGS_FLAGS, EndPaint, EnumDisplayMonitors, EnumDisplaySettingsExW, GdiFlush, GetMonitorInfoW,
-    HBITMAP, HDC, HGDIOBJ, HMONITOR, InvalidateRect, MONITORINFO, MONITORINFOEXW, PAINTSTRUCT, PatBlt, SRCCOPY,
-    ScreenToClient, SelectObject, SetWindowRgn, StretchBlt, StretchDIBits,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACKNESS, BeginPaint, ClientToScreen, CreateCompatibleDC, CreateDIBSection,
+    CreateRectRgn, DEVMODEW, DIB_RGB_COLORS, DMDO_90, DMDO_180, DMDO_270, DeleteDC, DeleteObject,
+    ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS, EndPaint, EnumDisplayMonitors, EnumDisplaySettingsExW,
+    GdiFlush, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, InvalidateRect, MONITORINFO, MONITORINFOEXW,
+    PAINTSTRUCT, PatBlt, SRCCOPY, ScreenToClient, SelectObject, SetWindowRgn, StretchDIBits,
 };
 use windows::Win32::Media::KernelStreaming::KSCATEGORY_VIDEO_CAMERA;
 use windows::Win32::Security::Credentials::{
-    CREDUI_FLAGS_ALWAYS_SHOW_UI, CREDUI_FLAGS_DO_NOT_PERSIST, CREDUI_FLAGS_GENERIC_CREDENTIALS, CREDUI_INFOW,
-    CredUIPromptForCredentialsW,
+    CERT_CREDENTIAL_INFO, CRED_MARSHAL_TYPE, CRED_PACK_PROTECTED_CREDENTIALS, CREDUI_FLAGS_ALWAYS_SHOW_UI,
+    CREDUI_FLAGS_DO_NOT_PERSIST, CREDUI_FLAGS_GENERIC_CREDENTIALS, CREDUI_FLAGS_REQUIRE_SMARTCARD, CREDUI_INFOW,
+    CREDUIWIN_FLAGS, CertCredential, CredFree, CredIsMarshaledCredentialW, CredUIPromptForCredentialsW,
+    CredUIPromptForWindowsCredentialsW, CredUnPackAuthenticationBufferW, CredUnmarshalCredentialW,
+};
+use windows::Win32::Security::Cryptography::{
+    CERT_CONTEXT, CERT_FIND_SHA1_HASH, CERT_KEY_PROV_INFO_PROP_ID, CERT_NAME_UPN_TYPE, CRYPT_INTEGER_BLOB,
+    CRYPT_KEY_PROV_INFO, CertCloseStore, CertFindCertificateInStore, CertFreeCertificateContext,
+    CertGetCertificateContextProperty, CertGetNameStringW, CertOpenSystemStoreW, HCERTSTORE, PKCS_7_ASN_ENCODING,
+    X509_ASN_ENCODING,
 };
 use windows::Win32::Storage::FileSystem::GetLogicalDrives;
 use windows::Win32::System::Com::{
-    CONNECTDATA, CoTaskMemAlloc, DATADIR_GET, DATADIR_SET, DISPATCH_FLAGS, DISPATCH_METHOD, DISPATCH_PROPERTYGET,
-    DISPATCH_PROPERTYPUT, DISPPARAMS, DVASPECT, DVASPECT_CONTENT, DVTARGETDEVICE, EXCEPINFO, FORMATETC, IAdviseSink,
-    IConnectionPoint, IConnectionPoint_Impl, IConnectionPointContainer, IConnectionPointContainer_Impl, IDataObject,
-    IDataObject_Impl, IDispatch, IDispatch_Impl, IDispatch_Vtbl, IEnumConnectionPoints, IEnumConnectionPoints_Impl,
-    IEnumConnections, IEnumConnections_Impl, IEnumFORMATETC, IEnumFORMATETC_Impl, IEnumSTATDATA, IEnumSTATDATA_Impl,
-    IPersist_Impl, IPersistStreamInit, IPersistStreamInit_Impl, IStream, ITypeInfo, STATDATA, STGMEDIUM, STGMEDIUM_0,
-    TYMED_HGLOBAL,
+    CONNECTDATA, CoTaskMemAlloc, CoTaskMemFree, DATADIR_GET, DATADIR_SET, DISPATCH_FLAGS, DISPATCH_METHOD,
+    DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPPARAMS, DVASPECT, DVASPECT_CONTENT, DVTARGETDEVICE, EXCEPINFO,
+    FORMATETC, IAdviseSink, IConnectionPoint, IConnectionPoint_Impl, IConnectionPointContainer,
+    IConnectionPointContainer_Impl, IDataObject, IDataObject_Impl, IDispatch, IDispatch_Impl, IDispatch_Vtbl,
+    IEnumConnectionPoints, IEnumConnectionPoints_Impl, IEnumConnections, IEnumConnections_Impl, IEnumFORMATETC,
+    IEnumFORMATETC_Impl, IEnumSTATDATA, IEnumSTATDATA_Impl, IPersist_Impl, IPersistStreamInit, IPersistStreamInit_Impl,
+    IStream, ITypeInfo, STATDATA, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
@@ -120,10 +130,6 @@ use windows::Win32::System::Ole::{
     VIEWSTATUS_OPAQUE, VIEWSTATUS_SOLIDBKGND,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_BINARY, REG_OPTION_NON_VOLATILE, RegCloseKey, RegCreateKeyExW,
-    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-};
 use windows::Win32::System::Variant::{
     VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_BSTR, VT_BYREF, VT_DISPATCH, VT_EMPTY, VT_I4, VT_UI4,
 };
@@ -133,32 +139,33 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetAsyncKeyState, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
-    TRACKMOUSEEVENT, TrackMouseEvent, VK_CANCEL, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_MENU, VK_PAUSE, VK_RBUTTON,
-    VK_SHIFT, VK_TAB,
+    EnableWindow, GetAsyncKeyState, GetCapture, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus,
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CANCEL, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_MENU, VK_PAUSE,
+    VK_RBUTTON, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::Input::Pointer::{
     GetPointerFrameTouchInfo, GetPointerInfo, GetPointerPenInfo, GetPointerPenInfoHistory, POINTER_FLAG_CANCELED,
-    POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP, POINTER_INFO, POINTER_PEN_INFO,
-    POINTER_TOUCH_INFO, SkipPointerFrameMessages,
+    POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
+    SkipPointerFrameMessages,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_PUSHBUTTON, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GA_ROOT, GA_ROOTOWNER,
     GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GWLP_USERDATA, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos,
     GetDlgItem, GetForegroundWindow, GetMessageExtraInfo, GetParent, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, HMENU, HWND_MESSAGE, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, KillTimer,
-    MINMAXINFO, PT_PEN, PT_TOUCH, PostMessageW, RegisterClassW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SIZE_MINIMIZED,
-    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, TOUCH_MASK_CONTACTAREA, TOUCH_MASK_ORIENTATION, TOUCH_MASK_PRESSURE, UnregisterClassW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENABLE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN,
-    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN,
-    WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
-    WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+    GetWindowThreadProcessId, HMENU, HTCLIENT, HWND_MESSAGE, HWND_TOP, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible,
+    KillTimer, LoadCursorW, MINMAXINFO, PT_PEN, PT_TOUCH, PostMessageW, RegisterClassW, SC_MAXIMIZE, SC_MINIMIZE,
+    SC_RESTORE, SIZE_MINIMIZED, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetCursorPos,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TOUCH_MASK_CONTACTAREA,
+    TOUCH_MASK_ORIENTATION, TOUCH_MASK_PRESSURE, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENABLE,
+    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE,
+    WM_NCDESTROY, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP,
+    WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SHOWWINDOW,
+    WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CHILD,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WindowFromPoint,
 };
 use windows::core::{s, w};
 use windows_core::{
@@ -170,6 +177,9 @@ use windows_core::{
 // control.rs instead of in a control/ directory.
 #[path = "advanced_settings_compat.rs"]
 mod advanced_settings_compat;
+#[path = "plugins.rs"]
+mod plugins;
+use plugins::advanced_put_plugin_dlls;
 
 use self::advanced_settings_compat::{
     AdvancedSettingsCompat, DISPID_ON_IDLE_TIMEOUT_NOTIFICATION, WorkerOutput, WorkerTimers,
@@ -218,10 +228,18 @@ use ironrdp_rpc as ironrdp_agent;
 mod session_events;
 
 use self::session_events::{NetworkStatusTracker, REMOTE_APP_WINDOW_DISPLAYED, SessionNotification};
+#[path = "authentication.rs"]
+mod authentication;
 #[path = "extended_properties.rs"]
 mod extended_properties;
 #[path = "rdp_properties.rs"]
 mod rdp_properties;
+#[path = "usb_devices.rs"]
+mod usb_devices;
+#[path = "vmconnect.rs"]
+mod vmconnect;
+
+use self::usb_devices::{DeviceCollection, UsbCatalog, advanced_get_redirect_devices, advanced_put_redirect_devices};
 
 /// The IronRDP-owned class identifier registered by this DLL.
 pub(crate) const CLSID_IRONRDP_ACTIVEX: GUID = GUID::from_u128(0x5d3e_2b4c_6860_462e_8e9d_0c4d_2b09_4c5f);
@@ -249,6 +267,7 @@ const MAX_PENDING_RDPEI_TRANSITIONS: usize = 4 * MAX_PENDING_RDPEI_EVENTS;
 const ACTIVEX_DVC_PLUGIN_PATHS_PROPERTY: &str = "IronRdpDvcPluginPaths";
 const ACTIVEX_ENABLE_TLS_PROPERTY: &str = "IronRdpEnableTls";
 const ACTIVEX_AUTOLOGON_PROPERTY: &str = "IronRdpAutoLogon";
+const ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY: &str = "IronRdpHostReportsFailures";
 const ACTIVEX_DESKTOP_SCALE_FACTOR_PROPERTY: &str = "IronRdpDesktopScaleFactor";
 const ACTIVEX_COMPRESSION_LEVEL_PROPERTY: &str = "IronRdpCompressionLevel";
 const ACTIVEX_CLIENT_BUILD_PROPERTY: &str = "IronRdpClientBuild";
@@ -703,7 +722,28 @@ const INFORMATION_DIALOG_CLOSE_BUTTON: i32 = 102;
 const CONNECTION_BAR_DISCONNECT_BUTTON: i32 = 103;
 const CERTIFICATE_WARNING_TIMEOUT: Duration = Duration::from_secs(120);
 const LOCATION_DELIVERY_TIMEOUT: Duration = Duration::from_secs(2);
-const CERTIFICATE_EXCEPTION_REGISTRY_ROOT: &str = "Software\\Devolutions\\IronRDP\\ActiveX\\TrustedCertificates";
+const DISCONNECT_REASON_BY_SERVER: i32 = 3;
+/// `disconnectReasonConnectionTimedOut` from [`IMsTscAxEvents::OnDisconnected`][on-disconnected].
+///
+/// [on-disconnected]: https://learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected
+const DISCONNECT_REASON_CONNECTION_TIMED_OUT: i32 = 0x108;
+/// `disconnectReasonSocketConnectFailed` from [`IMsTscAxEvents::OnDisconnected`][on-disconnected].
+///
+/// [on-disconnected]: https://learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected
+const DISCONNECT_REASON_CONNECTION_FAILED: i32 = 0x204;
+/// `disconnectReasonHostNotFound` from [`IMsTscAxEvents::OnDisconnected`][on-disconnected].
+///
+/// [on-disconnected]: https://learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected
+const DISCONNECT_REASON_HOST_NOT_FOUND: i32 = 0x208;
+/// `disconnectReasonAtClientWinsockFDCLOSE` from [`IMsTscAxEvents::OnDisconnected`][on-disconnected].
+///
+/// [on-disconnected]: https://learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected
+const DISCONNECT_REASON_SOCKET_CLOSED: i32 = 0x904;
+/// The unknown-error code of [`IMsTscAxEvents::OnFatalError`][on-fatal-error],
+/// whose codes differ from disconnect reasons.
+///
+/// [on-fatal-error]: https://learn.microsoft.com/windows/win32/termserv/imstscaxevents-onfatalerror
+const FATAL_ERROR_UNKNOWN: i32 = 0;
 const EXTENDED_DISCONNECT_REASON_NO_INFO: i32 = 0;
 const EXTENDED_DISCONNECT_REASON_API_INITIATED_DISCONNECT: i32 = 1;
 const ACTIVEX_CODEC_CONFIGURATION: &[&str] = &["remotefx:off"];
@@ -1028,7 +1068,89 @@ impl DisconnectInfo {
         }
     }
 
+    /// Maps a transport failure onto the Windows Sockets reasons the stock control reports in
+    /// [`IMsTscAxEvents::OnDisconnected`][on-disconnected].
+    ///
+    /// The walk passes only through connector, session and gateway `Custom` wrappers.
+    /// An unmapped `io::Error` is followed only into such a wrapper, as when a gateway stream reports a worker failure.
+    /// `Custom` does not identify a transport failure on its own; a recognized I/O error is also required.
+    /// A local failure that carries an `io::Error` behind any other error, or directly inside another `io::Error`,
+    /// keeps the generic report.
+    /// A transport error behind a wrapper not listed here also keeps the generic report, so the list grows with
+    /// the transports that wrap their errors.
+    /// Only fixed local wording is exposed, never the text of the underlying error.
+    ///
+    /// [on-disconnected]: https://learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected
+    fn from_transport_failure(mut cause: &(dyn core::error::Error + 'static)) -> Option<Self> {
+        // INVARIANT: every error before `cause` is a recognized wrapper or an unmapped `io::Error` carrying one.
+        let mut in_io_payload = false;
+        loop {
+            if let Some(io_error) = cause.downcast_ref::<std::io::Error>() {
+                if in_io_payload {
+                    return None;
+                }
+                if let Some(disconnect) = Self::from_io_error(io_error) {
+                    return Some(disconnect);
+                }
+                cause = io_error.get_ref()?;
+                in_io_payload = true;
+                continue;
+            }
+            in_io_payload = false;
+            let is_known_wrapper = cause
+                .downcast_ref::<ConnectorError>()
+                .is_some_and(|error| matches!(error.kind(), ConnectorErrorKind::Custom))
+                || cause
+                    .downcast_ref::<SessionError>()
+                    .is_some_and(|error| matches!(error.kind(), SessionErrorKind::Custom))
+                || cause
+                    .downcast_ref::<ironrdp_error::Error<ironrdp_mstsgu::GwErrorKind>>()
+                    .is_some_and(|error| matches!(error.kind(), ironrdp_mstsgu::GwErrorKind::Custom));
+            if !is_known_wrapper {
+                return None;
+            }
+            cause = cause.source()?;
+        }
+    }
+
+    fn from_io_error(io_error: &std::io::Error) -> Option<Self> {
+        let (event_reason, description) = match io_error.kind() {
+            std::io::ErrorKind::TimedOut => (
+                DISCONNECT_REASON_CONNECTION_TIMED_OUT,
+                "The connection to the server timed out.",
+            ),
+            std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::HostUnreachable
+            | std::io::ErrorKind::NetworkUnreachable
+            | std::io::ErrorKind::NetworkDown
+            | std::io::ErrorKind::AddrNotAvailable => (
+                DISCONNECT_REASON_CONNECTION_FAILED,
+                "The connection to the server could not be established.",
+            ),
+            std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof => {
+                (DISCONNECT_REASON_SOCKET_CLOSED, "The server closed the connection.")
+            }
+            // WSAHOST_NOT_FOUND, WSATRY_AGAIN, WSANO_RECOVERY and WSANO_DATA,
+            // which name resolution reports without a dedicated kind.
+            kind if kind == std::io::ErrorKind::NotFound || matches!(io_error.raw_os_error(), Some(11001..=11004)) => {
+                (DISCONNECT_REASON_HOST_NOT_FOUND, "The server name could not be found.")
+            }
+            _ => return None,
+        };
+        Some(Self {
+            event_reason,
+            description,
+            ..Self::no_info()
+        })
+    }
+
     fn from_connection_failure(error: &ConnectorError) -> Self {
+        if let Some(disconnect) = Self::from_transport_failure(error) {
+            return disconnect;
+        }
         let description = match error.kind() {
             ConnectorErrorKind::Encode(_) => "The RDP client could not encode a protocol message.",
             ConnectorErrorKind::Decode(_) => "The RDP client received an invalid protocol message.",
@@ -1046,6 +1168,9 @@ impl DisconnectInfo {
     }
 
     fn from_session_failure(error: &SessionError) -> Self {
+        if let Some(disconnect) = Self::from_transport_failure(error) {
+            return disconnect;
+        }
         let description = match error.kind() {
             SessionErrorKind::Pdu(_) | SessionErrorKind::Decode(_) => {
                 "The RDP client received an invalid protocol message."
@@ -1064,7 +1189,19 @@ impl DisconnectInfo {
         }
     }
 
-    fn from_graceful_disconnect(reason: &GracefulDisconnectReason) -> Self {
+    fn from_graceful_disconnect(
+        reason: &GracefulDisconnectReason,
+        server_error_info: Option<ironrdp_pdu::rdp::server_error_info::ErrorInfo>,
+    ) -> Self {
+        if let (GracefulDisconnectReason::Other(_), Some(info)) = (reason, server_error_info) {
+            // Report the wire code unchanged, including broker codes that ExtendedDisconnectReasonCode does not name.
+            // INVARIANT: All supported ErrorInfo codes are below 0x8000, so cast_signed preserves the value.
+            return Self {
+                event_reason: DISCONNECT_REASON_BY_SERVER,
+                extended_reason: info.as_u32().cast_signed(),
+                description: "The RDP server ended the session.",
+            };
+        }
         match reason {
             GracefulDisconnectReason::UserInitiated => Self::api_initiated(),
             GracefulDisconnectReason::ServerInitiated => Self {
@@ -1603,6 +1740,11 @@ struct CompatibilitySettings {
     smart_sizing: bool,
     grab_focus_on_connect: bool,
     enable_credssp: Option<bool>,
+    vmconnect: vmconnect::VmConnectSettings,
+    udp_transport: bool,
+    kerb_certificate_logon: bool,
+    password_contains_scard_pin: bool,
+    authentication_type: u32,
     compression: Option<bool>,
     bitmap_persistence: bool,
     min_input_send_interval_ms: i32,
@@ -1623,6 +1765,8 @@ struct CompatibilitySettings {
     redirect_smart_cards: bool,
     disable_rdpdr: bool,
     drive_catalog: Rc<RefCell<DriveCatalog>>,
+    usb_catalog: Rc<RefCell<UsbCatalog>>,
+    redirect_devices: bool,
     warn_about_sending_credentials: bool,
     warn_about_clipboard_redirection: bool,
     performance_flags: PerformanceFlags,
@@ -1631,8 +1775,13 @@ struct CompatibilitySettings {
     keyboard_functional_keys_count: u32,
     keyboard_layout: u32,
     network_connection_type: ConnectionType,
+    /// `ClientProtocolSpec`, stored for the host; IronRDP always runs the full protocol.
+    client_protocol_spec: i32,
+    /// `VideoPlaybackMode`, stored for the host; video is always decoded and rendered on the server.
+    video_playback_mode: u32,
     keyboard_hook_mode: i32,
     input_policy: InputPolicy,
+    keyboard_hook_toggle_key_name: String,
     zoom_level: i32,
     gateway_hostname: String,
     gateway_username: String,
@@ -1640,6 +1789,8 @@ struct CompatibilitySettings {
     gateway_password: String,
     gateway_usage_method: u32,
     gateway_creds_source: u32,
+    gateway_cred_sharing: u32,
+    gateway_profile_usage_method: u32,
     secured_start_program: String,
     secured_work_dir: String,
     secured_fullscreen: i32,
@@ -1653,8 +1804,11 @@ struct CompatibilitySettings {
     prompt_for_credentials: bool,
     client_name: Option<String>,
     dvc_plugin_paths: Vec<PathBuf>,
+    plugin_dlls: Vec<plugins::PluginRegistration>,
     enable_tls: Option<bool>,
     autologon: Option<bool>,
+    /// The host shows connection failures itself, so the control does not show its own failure dialog.
+    host_reports_failures: bool,
     desktop_scale_factor: Option<u32>,
     compression_level: Option<u32>,
     client_build: u32,
@@ -1692,6 +1846,11 @@ impl Default for CompatibilitySettings {
             smart_sizing: false,
             grab_focus_on_connect: false,
             enable_credssp: None,
+            vmconnect: vmconnect::VmConnectSettings::default(),
+            udp_transport: false,
+            kerb_certificate_logon: false,
+            password_contains_scard_pin: false,
+            authentication_type: 0,
             compression: None,
             // Off unless the host asks, unlike mstscax.dll, whose `BitmapPersistenceEnabled`
             // defaults to on.
@@ -1714,6 +1873,8 @@ impl Default for CompatibilitySettings {
             redirect_smart_cards: false,
             disable_rdpdr: false,
             drive_catalog: Rc::new(RefCell::new(DriveCatalog::new())),
+            usb_catalog: Rc::new(RefCell::new(UsbCatalog::default())),
+            redirect_devices: false,
             warn_about_sending_credentials: false,
             warn_about_clipboard_redirection: false,
             performance_flags: PerformanceFlags::default(),
@@ -1721,16 +1882,22 @@ impl Default for CompatibilitySettings {
             keyboard_subtype: 0,
             keyboard_functional_keys_count: 12,
             keyboard_layout: 0,
-            network_connection_type: ConnectionType::Lan,
+            network_connection_type: ConnectionType::Autodetect,
+            // mstscax defaults.
+            client_protocol_spec: 0,
+            video_playback_mode: 1,
             keyboard_hook_mode: 2,
             input_policy: InputPolicy::default(),
+            keyboard_hook_toggle_key_name: "Space".to_owned(),
             zoom_level: 100,
             gateway_hostname: String::new(),
             gateway_username: String::new(),
             gateway_domain: String::new(),
             gateway_password: String::new(),
             gateway_usage_method: 0,
-            gateway_creds_source: 0,
+            gateway_creds_source: GATEWAY_CREDS_USERPASS,
+            gateway_cred_sharing: 1,
+            gateway_profile_usage_method: 0,
             secured_start_program: String::new(),
             secured_work_dir: String::new(),
             secured_fullscreen: 0,
@@ -1743,8 +1910,10 @@ impl Default for CompatibilitySettings {
             prompt_for_credentials: false,
             client_name: None,
             dvc_plugin_paths: Vec::new(),
+            plugin_dlls: Vec::new(),
             enable_tls: None,
             autologon: None,
+            host_reports_failures: false,
             desktop_scale_factor: None,
             compression_level: None,
             client_build: 10_000,
@@ -2491,44 +2660,43 @@ advanced_settings_stubs!(
     (190, advanced_settings_stub_190),
 );
 
-macro_rules! advanced_put_not_implemented {
-    ($(($slot:literal, $name:ident, $value:ty)),+ $(,)?) => {
-        $(
-            unsafe extern "system" fn $name(_this: *mut c_void, _value: $value) -> HRESULT {
-                trace_host_call(concat!("E_NOTIMPL:AdvancedSettings::slot_", stringify!($slot)));
-                E_NOTIMPL
-            }
-        )+
-    };
+unsafe extern "system" fn advanced_put_pcb(this: *mut c_void, value: Bstr) -> HRESULT {
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    let result = (|| {
+        let value = string_from_bstr(value)?;
+        let mut settings = object.settings.borrow_mut();
+        if settings.connection_settings_sealed {
+            return Err(Error::from_hresult(E_FAIL));
+        }
+        settings.vmconnect.set_pcb(&value)
+    })();
+    result.map_or_else(|error| error.code(), |()| S_OK)
 }
 
-macro_rules! advanced_get_not_implemented {
-    ($(($slot:literal, $name:ident, $value:ty)),+ $(,)?) => {
-        $(
-            unsafe extern "system" fn $name(_this: *mut c_void, value: *mut $value) -> HRESULT {
-                if let Err(error) = write_out(value, <$value>::default()) {
-                    return error.code();
-                }
-                trace_host_call(concat!("E_NOTIMPL:AdvancedSettings::slot_", stringify!($slot)));
-                E_NOTIMPL
-            }
-        )+
-    };
+unsafe extern "system" fn advanced_put_negotiate_security_layer(this: *mut c_void, value: i16) -> HRESULT {
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    let mut settings = object.settings.borrow_mut();
+    if settings.connection_settings_sealed {
+        return E_FAIL;
+    }
+    settings
+        .vmconnect
+        .set_negotiate_security_layer(value != VARIANT_FALSE.0);
+    S_OK
 }
 
-advanced_put_not_implemented!(
-    (7, advanced_put_plugin_dlls, Bstr),
-    (150, advanced_put_redirect_devices, i16),
-    (161, advanced_put_pcb, Bstr),
-    (173, advanced_put_video_playback_mode, u32),
-    (179, advanced_put_negotiate_security_layer, i16),
-);
-
-advanced_get_not_implemented!(
-    (151, advanced_get_redirect_devices, i16),
-    (174, advanced_get_video_playback_mode, u32),
-    (180, advanced_get_negotiate_security_layer, i16),
-);
+unsafe extern "system" fn advanced_get_negotiate_security_layer(this: *mut c_void, value: *mut i16) -> HRESULT {
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    write_out(
+        value,
+        if object.settings.borrow().vmconnect.negotiate_security_layer() {
+            VARIANT_TRUE.0
+        } else {
+            VARIANT_FALSE.0
+        },
+    )
+    .map_or_else(|error| error.code(), |()| S_OK)
+}
 
 // Re-run the ignored `native_mstsc_input_timing_properties_match` parity test after Windows updates.
 const DEFAULT_MIN_INPUT_SEND_INTERVAL_MS: i32 = 100;
@@ -2645,10 +2813,9 @@ unsafe extern "system" fn advanced_get_audio_quality_mode(this: *mut c_void, out
     write_out(out, value).map_or_else(|error| error.code(), |_| S_OK)
 }
 
-unsafe extern "system" fn advanced_get_authentication_type(_this: *mut c_void, value: *mut u32) -> HRESULT {
-    // IronRDP does not negotiate an MSTSC authentication-type UI value.
-    // Zero is the documented "none" value, so hosts can safely omit that UI.
-    match write_out(value, 0) {
+unsafe extern "system" fn advanced_get_authentication_type(this: *mut c_void, value: *mut u32) -> HRESULT {
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    match write_out(value, object.settings.borrow().authentication_type) {
         Ok(()) => S_OK,
         Err(error) => error.code(),
     }
@@ -2702,12 +2869,9 @@ unsafe extern "system" fn advanced_get_public_mode(this: *mut c_void, value: *mu
     .map_or_else(|error| error.code(), |_| S_OK)
 }
 
-unsafe extern "system" fn advanced_get_pcb(_this: *mut c_void, value: BstrOut) -> HRESULT {
-    if let Err(error) = write_out(value, ptr::null()) {
-        return error.code();
-    }
-    trace_host_call("E_NOTIMPL:AdvancedSettings::slot_160");
-    E_NOTIMPL
+unsafe extern "system" fn advanced_get_pcb(this: *mut c_void, value: BstrOut) -> HRESULT {
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    write_bstr(value, &object.settings.borrow().vmconnect.pcb).map_or_else(|error| error.code(), |()| S_OK)
 }
 
 fn dispatch_vtable<const SLOTS: usize>() -> IDispatch_Vtbl {
@@ -2748,8 +2912,12 @@ unsafe extern "system" fn advanced_put_allow_background_input(this: *mut c_void,
         return E_INVALIDARG;
     }
     let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
-    object.settings.borrow_mut().allow_background_input = value;
-    S_OK
+    let window = {
+        let mut settings = object.settings.borrow_mut();
+        settings.allow_background_input = value;
+        settings.renderer_window
+    };
+    input_policy::post_input_policy_update(window).map_or_else(|error| error.code(), |_| S_OK)
 }
 
 unsafe extern "system" fn advanced_get_allow_background_input(this: *mut c_void, value: *mut i32) -> HRESULT {
@@ -2918,8 +3086,7 @@ unsafe extern "system" fn advanced_put_smart_sizing(this: *mut c_void, value: i1
         mark_compatibility_persistence_dirty(&settings);
         settings.renderer_window
     };
-    invalidate_renderer(renderer_window);
-    HRESULT(0)
+    input_policy::post_input_policy_update(renderer_window).map_or_else(|error| error.code(), |_| S_OK)
 }
 
 unsafe extern "system" fn advanced_get_smart_sizing(this: *mut c_void, value: *mut i16) -> HRESULT {
@@ -3294,6 +3461,9 @@ unsafe extern "system" fn advanced_put_enable_auto_reconnect(this: *mut c_void, 
     if settings.connection_settings_sealed {
         return E_FAIL;
     }
+    if value != VARIANT_FALSE.0 && settings.extended.remote_guard_mode.is_enabled() {
+        return E_NOTIMPL;
+    }
     settings.enable_auto_reconnect = value != VARIANT_FALSE.0;
     S_OK
 }
@@ -3365,6 +3535,12 @@ fn apply_rpc_config(
 ) {
     let connector = config.connector();
     compatibility.enable_credssp = Some(connector.enable_credssp);
+    compatibility.extended.remote_guard_mode = config.remote_guard_mode();
+    compatibility.extended.restricted_logon = config.restricted_admin();
+    compatibility.udp_transport = config.udp_transport_enabled();
+    if config.remote_guard_mode().is_enabled() {
+        compatibility.enable_auto_reconnect = false;
+    }
     compatibility.enable_tls = Some(connector.enable_tls);
     compatibility.compression = Some(connector.compression_type.is_some());
     compatibility.bitmap_persistence = config.channels().egfx_persistent_cache.is_some();
@@ -3436,7 +3612,11 @@ fn apply_rpc_config(
             compatibility.gateway_password = gateway.password.clone();
             compatibility.gateway_domain.clear();
             compatibility.gateway_usage_method = GatewayUsageMethod::UseAlways.as_i64() as u32;
-            compatibility.gateway_creds_source = GatewayCredentialsSource::UseUserCredentials.as_i64() as u32;
+            compatibility.gateway_creds_source = if gateway.smart_card.is_some() {
+                GATEWAY_CREDS_SMARTCARD
+            } else {
+                GATEWAY_CREDS_USERPASS
+            };
         }
         Transport::RDCleanPath(_) => {
             compatibility.gateway_hostname.clear();
@@ -3444,11 +3624,14 @@ fn apply_rpc_config(
             compatibility.gateway_password.clear();
             compatibility.gateway_domain.clear();
             compatibility.gateway_usage_method = GatewayUsageMethod::Direct.as_i64() as u32;
-            compatibility.gateway_creds_source = GatewayCredentialsSource::UseServerCredentials.as_i64() as u32;
+            compatibility.gateway_creds_source = GATEWAY_CREDS_USERPASS;
         }
         // Rejected by `active_x_transport_from_client_transport` before settings apply.
         Transport::NamedPipe { .. } => {
             unreachable!("NamedPipe must fail RPC connect before compatibility settings")
+        }
+        Transport::HvSocket { .. } => {
+            unreachable!("HvSocket must fail RPC connect before compatibility settings")
         }
         Transport::GatewayRpch(_) => {
             unreachable!("GatewayRpch must fail RPC connect before compatibility settings")
@@ -3483,8 +3666,48 @@ fn should_forward_windows_key(
     }
 
     // Preserve a release for a key forwarded before the host policy changed.
-    compatibility.enable_windows_key && keyboard_hooks_apply_remotely(compatibility.keyboard_hook_mode, fullscreen)
+    windows_keys_route_remotely(compatibility, fullscreen)
         || matches!(message, WM_KEYUP | WM_SYSKEYUP) && input_database.is_key_pressed(scancode)
+}
+
+fn windows_keys_route_remotely(compatibility: &CompatibilitySettings, fullscreen: bool) -> bool {
+    compatibility.enable_windows_key && keyboard_hooks_apply_remotely(compatibility.keyboard_hook_mode, fullscreen)
+}
+
+fn key_operation(message: u32, scancode: Scancode) -> Operation {
+    if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        Operation::KeyPressed(scancode)
+    } else {
+        Operation::KeyReleased(scancode)
+    }
+}
+
+fn send_input_event(sender: &RdpInputSender, event: RdpInputEvent) {
+    if sender.try_send(event).is_err() {
+        tracing::warn!("Unable to enqueue ActiveX input for the RDP session");
+    }
+}
+
+/// Repeats a held key's make without releasing it, as typematic input does.
+fn send_key_repeats(sender: &RdpInputSender, scancode: Scancode, mut count: usize) {
+    use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags};
+
+    let (extended, code) = scancode.as_u8();
+    let flags = if extended {
+        KeyboardFlags::EXTENDED
+    } else {
+        KeyboardFlags::empty()
+    };
+    while count != 0 {
+        let batch = count.min(FastPathInput::MAX_EVENTS);
+        count -= batch;
+        send_input_event(
+            sender,
+            RdpInputEvent::FastPath(
+                core::iter::repeat_n(FastPathInputEvent::KeyboardEvent(flags, code), batch).collect(),
+            ),
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -3494,6 +3717,7 @@ enum ActiveXTransport {
         endpoint: String,
         username: String,
         password: String,
+        smart_card: Option<Box<GwSmartCardCredentials>>,
     },
     RDCleanPath(RDCleanPathConfig),
 }
@@ -3507,10 +3731,12 @@ fn active_x_transport_from_client_transport(
             endpoint: gateway.endpoint.clone(),
             username: gateway.username.clone(),
             password: gateway.password.clone(),
+            smart_card: gateway.smart_card.clone(),
         }),
         Transport::RDCleanPath(rdcleanpath) => Ok(ActiveXTransport::RDCleanPath(rdcleanpath.clone())),
         // Named-pipe RDP (e.g. Windows Sandbox) is agent/desktop-client only.
         Transport::NamedPipe { .. } => Err("Windows named-pipe transport is not supported by the ActiveX host"),
+        Transport::HvSocket { .. } => Err("Hyper-V socket transport is not supported by the ActiveX host"),
         Transport::GatewayRpch(_) => Err("RPC-over-HTTP gateway transport is not supported by the ActiveX host"),
     }
 }
@@ -3561,9 +3787,54 @@ fn domain_qualified_username(domain: &str, username: &str) -> String {
     }
 }
 
-fn active_x_gateway_credentials_source(
-    compatibility: &CompatibilitySettings,
-) -> Result<Option<GatewayCredentialsSource>> {
+/// `TSC_PROXY_CREDS_MODE_USERPASS`: password authentication with `GatewayUsername` and `GatewayPassword`.
+const GATEWAY_CREDS_USERPASS: u32 = 0;
+/// `TSC_PROXY_CREDS_MODE_SMARTCARD`: smart-card authentication selected through a native prompt.
+const GATEWAY_CREDS_SMARTCARD: u32 = 1;
+/// `TSC_PROXY_CREDS_MODE_ANY`: explicit gateway credentials or shared credentials, otherwise a prompt
+/// offering every Windows credential provider, including password and smart card.
+const GATEWAY_CREDS_ANY: u32 = 4;
+/// Highest `TSC_PROXY_CREDS_MODE_*` value mstscax accepts.
+const GATEWAY_CREDS_MAX: u32 = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GatewayCredsMode {
+    UserPass,
+    SmartCard,
+    Any,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GatewayPrompt {
+    Password,
+    SmartCard,
+    Any,
+}
+
+enum PromptedGatewayCredentials {
+    Password(String, String),
+    SmartCard(Box<GwSmartCardCredentials>),
+}
+
+/// Resolves a stored `GatewayCredsSource` to the sign-in IronRDP performs at connect time.
+///
+/// The setter stores every value mstscax accepts, so hosts that set the gateway properties in
+/// sequence reach the later setters; modes IronRDP cannot honor fail here instead.
+fn gateway_creds_mode(value: u32) -> Result<GatewayCredsMode> {
+    match value {
+        GATEWAY_CREDS_USERPASS => Ok(GatewayCredsMode::UserPass),
+        GATEWAY_CREDS_ANY => Ok(GatewayCredsMode::Any),
+        GATEWAY_CREDS_SMARTCARD => Ok(GatewayCredsMode::SmartCard),
+        // 5 (TSC_PROXY_CREDS_MODE_COOKIE) needs GatewayEncryptedAuthCookie, which is not supported.
+        2..=GATEWAY_CREDS_MAX => Err(Error::new(
+            E_NOTIMPL,
+            format!("GatewayCredsSource {value} is not supported; use 0 (password), 1 (smart card) or 4 (any)"),
+        )),
+        _ => Err(Error::new(E_INVALIDARG, format!("invalid GatewayCredsSource {value}"))),
+    }
+}
+
+fn active_x_gateway_credentials_source(compatibility: &CompatibilitySettings) -> Result<Option<GatewayCredsMode>> {
     let usage_method = GatewayUsageMethod::try_from(i64::from(compatibility.gateway_usage_method))
         .map_err(|error| Error::new(E_INVALIDARG, error.to_string()))?;
     let use_gateway = match usage_method {
@@ -3587,49 +3858,242 @@ fn active_x_gateway_credentials_source(
         ));
     }
 
-    let credentials_source = GatewayCredentialsSource::try_from(i64::from(compatibility.gateway_creds_source))
-        .map_err(|error| Error::new(E_INVALIDARG, error.to_string()))?;
-    Ok(Some(credentials_source))
+    gateway_creds_mode(compatibility.gateway_creds_source).map(Some)
+}
+
+/// Returns the native prompt `start_connection` must show before building the gateway transport.
+fn active_x_gateway_prompt(compatibility: &CompatibilitySettings) -> Result<Option<GatewayPrompt>> {
+    Ok(match active_x_gateway_credentials_source(compatibility)? {
+        None => None,
+        Some(GatewayCredsMode::SmartCard) => Some(GatewayPrompt::SmartCard),
+        Some(mode @ (GatewayCredsMode::UserPass | GatewayCredsMode::Any)) => {
+            let shares_server_credentials = compatibility.gateway_cred_sharing != 0;
+            if !compatibility.gateway_password.is_empty() || shares_server_credentials {
+                None
+            } else if mode == GatewayCredsMode::Any {
+                Some(GatewayPrompt::Any)
+            } else {
+                Some(GatewayPrompt::Password)
+            }
+        }
+    })
+}
+
+/// Resolves the certificate CredUI selected into credentials for the native Windows smart-card path.
+///
+/// # Safety
+///
+/// `username` must point to a null-terminated UTF-16 string.
+unsafe fn gateway_smart_card_from_marshaled_credential(username: PCWSTR) -> Result<GwSmartCardCredentials> {
+    // SAFETY: the caller guarantees a null-terminated string.
+    if !unsafe { CredIsMarshaledCredentialW(username) }.as_bool() {
+        return Err(Error::new(
+            E_FAIL,
+            "the gateway smart-card prompt did not return a certificate credential",
+        ));
+    }
+    let mut credential_type = CRED_MARSHAL_TYPE::default();
+    let mut credential = ptr::null_mut::<c_void>();
+    // SAFETY: the caller guarantees a null-terminated string; out pointers are valid locals.
+    unsafe { CredUnmarshalCredentialW(username, &mut credential_type, &mut credential) }?;
+    let hash = if credential_type == CertCredential {
+        // SAFETY: CertCredential unmarshals to CERT_CREDENTIAL_INFO.
+        Some(unsafe { (*credential.cast::<CERT_CREDENTIAL_INFO>()).rgbHashOfCert })
+    } else {
+        None
+    };
+    // SAFETY: `credential` was allocated by CredUnmarshalCredentialW.
+    unsafe { CredFree(credential) };
+    let hash = hash.ok_or_else(|| {
+        Error::new(
+            E_FAIL,
+            "the gateway smart-card prompt did not return a certificate credential",
+        )
+    })?;
+
+    // SAFETY: opens the current user's personal certificate store; closed below.
+    let store = unsafe { CertOpenSystemStoreW(None, w!("MY")) }?;
+    let result = unsafe { gateway_smart_card_from_store(store, &hash) };
+    // SAFETY: `store` is open and owned here.
+    let _ = unsafe { CertCloseStore(Some(store), 0) };
+    result
+}
+
+/// # Safety
+///
+/// `store` must be an open certificate store.
+unsafe fn gateway_smart_card_from_store(store: HCERTSTORE, hash: &[u8; 20]) -> Result<GwSmartCardCredentials> {
+    let hash_blob = CRYPT_INTEGER_BLOB {
+        cbData: hash.len() as u32,
+        pbData: hash.as_ptr().cast_mut(),
+    };
+    // SAFETY: `hash_blob` outlives the call and `store` is open.
+    let context = unsafe {
+        CertFindCertificateInStore(
+            store,
+            X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+            0,
+            CERT_FIND_SHA1_HASH,
+            Some((&hash_blob as *const CRYPT_INTEGER_BLOB).cast()),
+            None,
+        )
+    };
+    if context.is_null() {
+        return Err(Error::new(
+            E_FAIL,
+            "the selected smart-card certificate is not in the current user's certificate store",
+        ));
+    }
+    // SAFETY: `context` is a valid certificate context until freed below.
+    let result = unsafe { gateway_smart_card_from_certificate(context) };
+    // SAFETY: `context` was returned by CertFindCertificateInStore.
+    let _ = unsafe { CertFreeCertificateContext(Some(context)) };
+    result
+}
+
+/// # Safety
+///
+/// `context` must be a valid certificate context.
+unsafe fn gateway_smart_card_from_certificate(context: *const CERT_CONTEXT) -> Result<GwSmartCardCredentials> {
+    // SAFETY: the caller guarantees a valid context; its encoded bytes live as long as it does.
+    let certificate = unsafe {
+        let context = &*context;
+        slice::from_raw_parts(context.pbCertEncoded, context.cbCertEncoded as usize).to_vec()
+    };
+
+    let mut size = 0u32;
+    // SAFETY: querying the property size with a null buffer.
+    unsafe { CertGetCertificateContextProperty(context, CERT_KEY_PROV_INFO_PROP_ID, None, &mut size) }.map_err(
+        |_| {
+            Error::new(
+                E_FAIL,
+                "the selected smart-card certificate has no private key container",
+            )
+        },
+    )?;
+    let mut provider_info = vec![0u64; (size as usize).div_ceil(size_of::<u64>())];
+    // SAFETY: `provider_info` holds at least `size` suitably aligned bytes.
+    unsafe {
+        CertGetCertificateContextProperty(
+            context,
+            CERT_KEY_PROV_INFO_PROP_ID,
+            Some(provider_info.as_mut_ptr().cast()),
+            &mut size,
+        )
+    }?;
+    // SAFETY: the property buffer holds a CRYPT_KEY_PROV_INFO whose strings point into the buffer.
+    let (container_name, csp_name) = unsafe {
+        let provider_info = &*provider_info.as_ptr().cast::<CRYPT_KEY_PROV_INFO>();
+        (
+            optional_wide_string(provider_info.pwszContainerName),
+            optional_wide_string(provider_info.pwszProvName),
+        )
+    };
+    let container_name =
+        container_name.ok_or_else(|| Error::new(E_FAIL, "the selected smart-card certificate has no key container"))?;
+
+    // SAFETY: querying the required length with no output buffer.
+    let length = unsafe { CertGetNameStringW(context, CERT_NAME_UPN_TYPE, 0, None, None) };
+    let mut upn = vec![0u16; length as usize];
+    // SAFETY: `upn` holds `length` characters.
+    let written = unsafe { CertGetNameStringW(context, CERT_NAME_UPN_TYPE, 0, None, Some(&mut upn)) } as usize;
+    let upn = String::from_utf16_lossy(&upn[..written.saturating_sub(1)]);
+    if upn.is_empty() {
+        return Err(Error::new(
+            E_FAIL,
+            "the selected smart-card certificate has no user principal name",
+        ));
+    }
+
+    Ok(GwSmartCardCredentials {
+        username: upn,
+        pin: String::new(),
+        certificate,
+        // No exported key: authentication uses the card through the native Windows CSP.
+        private_key: None,
+        reader_name: String::new(),
+        card_name: None,
+        container_name: Some(container_name),
+        csp_name,
+    })
+}
+
+/// # Safety
+///
+/// `value` must be null or point to a null-terminated UTF-16 string.
+unsafe fn optional_wide_string(value: windows_core::PWSTR) -> Option<String> {
+    if value.is_null() {
+        return None;
+    }
+    // SAFETY: guaranteed by the caller.
+    let value = unsafe { value.to_string() }.ok()?;
+    (!value.is_empty()).then_some(value)
 }
 
 fn active_x_transport(
     settings: &Settings,
     compatibility: &CompatibilitySettings,
-    prompted_gateway_credentials: Option<(String, String)>,
+    prompted_gateway_credentials: Option<PromptedGatewayCredentials>,
 ) -> Result<Option<ActiveXTransport>> {
     let Some(credentials_source) = active_x_gateway_credentials_source(compatibility)? else {
         return Ok(Some(ActiveXTransport::Direct));
     };
+    let prompt = active_x_gateway_prompt(compatibility)?;
 
-    let (username, password) = match credentials_source {
-        GatewayCredentialsSource::UseServerCredentials => (
+    let (username, password, smart_card) = match (credentials_source, prompt) {
+        (GatewayCredsMode::SmartCard, _) => match prompted_gateway_credentials {
+            None => return Ok(None),
+            Some(PromptedGatewayCredentials::SmartCard(smart_card)) => {
+                (smart_card.username.clone(), String::new(), Some(smart_card))
+            }
+            Some(PromptedGatewayCredentials::Password(..)) => {
+                return Err(Error::new(
+                    E_UNEXPECTED,
+                    "smart-card gateway sign-in received password credentials",
+                ));
+            }
+        },
+        (mode @ (GatewayCredsMode::UserPass | GatewayCredsMode::Any), Some(_)) => match prompted_gateway_credentials {
+            None => return Ok(None),
+            Some(PromptedGatewayCredentials::Password(_, password)) if password.is_empty() => return Ok(None),
+            Some(PromptedGatewayCredentials::Password(username, password)) => (
+                domain_qualified_username(&compatibility.gateway_domain, &username),
+                password,
+                None,
+            ),
+            Some(PromptedGatewayCredentials::SmartCard(smart_card)) if mode == GatewayCredsMode::Any => {
+                (smart_card.username.clone(), String::new(), Some(smart_card))
+            }
+            Some(PromptedGatewayCredentials::SmartCard(_)) => {
+                return Err(Error::new(
+                    E_UNEXPECTED,
+                    "password gateway sign-in received smart-card credentials",
+                ));
+            }
+        },
+        (GatewayCredsMode::UserPass | GatewayCredsMode::Any, None) if !compatibility.gateway_password.is_empty() => (
+            domain_qualified_username(&compatibility.gateway_domain, &compatibility.gateway_username),
+            compatibility.gateway_password.clone(),
+            None,
+        ),
+        (GatewayCredsMode::UserPass | GatewayCredsMode::Any, None) if compatibility.kerb_certificate_logon => {
+            return Err(Error::new(
+                E_INVALIDARG,
+                "gateway credentials must be supplied separately for smart-card logon",
+            ));
+        }
+        // GatewayCredSharing: reuse the session host credentials for the gateway.
+        (GatewayCredsMode::UserPass | GatewayCredsMode::Any, None) => (
             domain_qualified_username(&settings.domain, &settings.username),
             settings
                 .password
                 .clone()
                 .ok_or_else(|| Error::new(E_INVALIDARG, "set IronRdpPassword before connecting"))?,
+            None,
         ),
-        GatewayCredentialsSource::UseUserCredentials => (
-            domain_qualified_username(&compatibility.gateway_domain, &compatibility.gateway_username),
-            compatibility.gateway_password.clone(),
-        ),
-        GatewayCredentialsSource::Prompt => {
-            let Some((username, password)) = prompted_gateway_credentials else {
-                return Ok(None);
-            };
-            if password.is_empty() {
-                return Ok(None);
-            }
-            (
-                domain_qualified_username(&compatibility.gateway_domain, &username),
-                password,
-            )
-        }
-        GatewayCredentialsSource::UseProfile
-        | GatewayCredentialsSource::SmartCard
-        | GatewayCredentialsSource::UseLogonCredentials => return Err(Error::from_hresult(E_NOTIMPL)),
     };
-    if username.trim().is_empty() || password.is_empty() {
+    let missing_password = smart_card.is_none() && password.is_empty();
+    if username.trim().is_empty() || missing_password {
         return Err(Error::new(
             E_INVALIDARG,
             "set gateway credentials before using an RD Gateway",
@@ -3640,6 +4104,7 @@ fn active_x_transport(
         endpoint: compatibility.gateway_hostname.clone(),
         username,
         password,
+        smart_card,
     }))
 }
 
@@ -3710,11 +4175,15 @@ unsafe extern "system" fn advanced_get_redirect_directx(_this: *mut c_void, valu
 }
 
 unsafe extern "system" fn advanced_put_network_connection_type(this: *mut c_void, value: u32) -> HRESULT {
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    let mut settings = object.settings.borrow_mut();
+    if settings.connection_settings_sealed {
+        return E_FAIL;
+    }
     let Some(connection_type) = u8::try_from(value).ok().and_then(ConnectionType::from_specified) else {
         return E_INVALIDARG;
     };
-    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
-    object.settings.borrow_mut().network_connection_type = connection_type;
+    settings.network_connection_type = connection_type;
     S_OK
 }
 
@@ -3726,32 +4195,65 @@ unsafe extern "system" fn advanced_get_network_connection_type(this: *mut c_void
     write_out(value, u32::from(connection_type)).map_or_else(|error| error.code(), |_| S_OK)
 }
 
-unsafe extern "system" fn advanced_put_bandwidth_detection(_this: *mut c_void, _value: i16) -> HRESULT {
+/// The HRESULT mstscax returns when a property is read through an accessor of a different type.
+const MSTSCAX_PROPERTY_TYPE_MISMATCH: HRESULT = HRESULT(0x8345_000Au32 as i32);
+
+// IronRDP always advertises network characteristics detection and runs the full protocol, and the server
+// decodes and renders video, so these settings never change the connection.
+// mstscax stores `BandwidthDetection` as a Boolean but reads it through an unsigned accessor, so every put succeeds
+// and every get fails with `MSTSCAX_PROPERTY_TYPE_MISMATCH`.
+unsafe extern "system" fn advanced_put_bandwidth_detection(this: *mut c_void, _value: i16) -> HRESULT {
     trace_host_call("IMsRdpClientAdvancedSettings8::put_BandwidthDetection");
-    E_NOTIMPL
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    if object.settings.borrow().connection_settings_sealed {
+        return E_FAIL;
+    }
+    S_OK
 }
 
-unsafe extern "system" fn advanced_get_bandwidth_detection(_this: *mut c_void, value: *mut i16) -> HRESULT {
+unsafe extern "system" fn advanced_get_bandwidth_detection(_this: *mut c_void, _value: *mut i16) -> HRESULT {
     trace_host_call("IMsRdpClientAdvancedSettings8::get_BandwidthDetection");
-    if let Err(error) = write_out(value, VARIANT_FALSE.0) {
-        return error.code();
-    }
-    E_NOTIMPL
+    MSTSCAX_PROPERTY_TYPE_MISMATCH
 }
 
-unsafe extern "system" fn advanced_put_client_protocol_spec(_this: *mut c_void, _value: i32) -> HRESULT {
+unsafe extern "system" fn advanced_put_client_protocol_spec(this: *mut c_void, value: i32) -> HRESULT {
     trace_host_call("IMsRdpClientAdvancedSettings8::put_ClientProtocolSpec");
-    E_NOTIMPL
-}
-
-unsafe extern "system" fn advanced_get_client_protocol_spec(_this: *mut c_void, value: *mut i32) -> HRESULT {
-    trace_host_call("IMsRdpClientAdvancedSettings8::get_ClientProtocolSpec");
-    if let Err(error) = write_out(value, 0) {
-        return error.code();
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    let mut settings = object.settings.borrow_mut();
+    if settings.connection_settings_sealed {
+        return E_FAIL;
     }
-    E_NOTIMPL
+    settings.client_protocol_spec = value;
+    S_OK
 }
 
+unsafe extern "system" fn advanced_get_client_protocol_spec(this: *mut c_void, value: *mut i32) -> HRESULT {
+    trace_host_call("IMsRdpClientAdvancedSettings8::get_ClientProtocolSpec");
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    let client_protocol_spec = object.settings.borrow().client_protocol_spec;
+    write_out(value, client_protocol_spec).map_or_else(|error| error.code(), |_| S_OK)
+}
+
+unsafe extern "system" fn advanced_put_video_playback_mode(this: *mut c_void, value: u32) -> HRESULT {
+    trace_host_call("IMsRdpClientAdvancedSettings7::put_VideoPlaybackMode");
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    let mut settings = object.settings.borrow_mut();
+    if settings.connection_settings_sealed {
+        return E_FAIL;
+    }
+    if !(0..=2).contains(&value) {
+        return E_INVALIDARG;
+    }
+    settings.video_playback_mode = value;
+    S_OK
+}
+
+unsafe extern "system" fn advanced_get_video_playback_mode(this: *mut c_void, value: *mut u32) -> HRESULT {
+    trace_host_call("IMsRdpClientAdvancedSettings7::get_VideoPlaybackMode");
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    let video_playback_mode = object.settings.borrow().video_playback_mode;
+    write_out(value, video_playback_mode).map_or_else(|error| error.code(), |_| S_OK)
+}
 unsafe extern "system" fn secured_get_keyboard_hook(this: *mut c_void, value: *mut i32) -> HRESULT {
     trace_host_call("IMsRdpClientSecuredSettings::get_KeyboardHookMode");
     if value.is_null() {
@@ -3923,22 +4425,27 @@ unsafe extern "system" fn transport_get_gateway_usage_method(this: *mut c_void, 
     }
 }
 
-unsafe extern "system" fn transport_put_gateway_profile_usage_method(_this: *mut c_void, value: u32) -> HRESULT {
-    let _ = value;
-    trace_host_call("E_NOTIMPL:TransportSettings::put_GatewayProfileUsageMethod");
-    E_NOTIMPL
+// IronRDP reads no gateway profile, so both TSC_PROXY_PROFILE_MODE values connect with the explicit
+// transport settings; storing the value keeps hosts that set it before the gateway hostname working.
+unsafe extern "system" fn transport_put_gateway_profile_usage_method(this: *mut c_void, value: u32) -> HRESULT {
+    if value > 1 {
+        return E_INVALIDARG;
+    }
+    let object = unsafe { &*(this.cast::<TransportSettingsObject>()) };
+    object.settings.borrow_mut().gateway_profile_usage_method = value;
+    S_OK
 }
 
-unsafe extern "system" fn transport_get_gateway_profile_usage_method(_this: *mut c_void, value: *mut u32) -> HRESULT {
-    if let Err(error) = write_out(value, 0) {
-        return error.code();
+unsafe extern "system" fn transport_get_gateway_profile_usage_method(this: *mut c_void, value: *mut u32) -> HRESULT {
+    let object = unsafe { &*(this.cast::<TransportSettingsObject>()) };
+    match write_out(value, object.settings.borrow().gateway_profile_usage_method) {
+        Ok(()) => S_OK,
+        Err(error) => error.code(),
     }
-    trace_host_call("E_NOTIMPL:TransportSettings::get_GatewayProfileUsageMethod");
-    E_NOTIMPL
 }
 
 unsafe extern "system" fn transport_put_gateway_creds_source(this: *mut c_void, value: u32) -> HRESULT {
-    if GatewayCredentialsSource::try_from(i64::from(value)).is_err() {
+    if value > GATEWAY_CREDS_MAX {
         return E_INVALIDARG;
     }
     let object = unsafe { &*(this.cast::<TransportSettingsObject>()) };
@@ -3949,6 +4456,23 @@ unsafe extern "system" fn transport_put_gateway_creds_source(this: *mut c_void, 
 unsafe extern "system" fn transport_get_gateway_creds_source(this: *mut c_void, value: *mut u32) -> HRESULT {
     let object = unsafe { &*(this.cast::<TransportSettingsObject>()) };
     match write_out(value, object.settings.borrow().gateway_creds_source) {
+        Ok(()) => S_OK,
+        Err(error) => error.code(),
+    }
+}
+
+unsafe extern "system" fn transport_put_gateway_cred_sharing(this: *mut c_void, value: u32) -> HRESULT {
+    if value > 1 {
+        return E_INVALIDARG;
+    }
+    let object = unsafe { &*(this.cast::<TransportSettingsObject>()) };
+    object.settings.borrow_mut().gateway_cred_sharing = value;
+    S_OK
+}
+
+unsafe extern "system" fn transport_get_gateway_cred_sharing(this: *mut c_void, value: *mut u32) -> HRESULT {
+    let object = unsafe { &*(this.cast::<TransportSettingsObject>()) };
+    match write_out(value, object.settings.borrow().gateway_cred_sharing) {
         Ok(()) => S_OK,
         Err(error) => error.code(),
     }
@@ -4277,8 +4801,8 @@ fn transport_vtable() -> &'static CompatibilitySettingsVtable<TRANSPORT_SETTINGS
         slots[9] = transport_get_gateway_user_selected_creds_source as *const () as usize;
         slots[10] = transport_get_gateway_is_supported as *const () as usize;
         slots[11] = transport_get_gateway_default_usage_method as *const () as usize;
-        slots[12] = transport_put_u32_not_implemented as *const () as usize;
-        slots[13] = transport_get_u32_not_implemented as *const () as usize;
+        slots[12] = transport_put_gateway_cred_sharing as *const () as usize;
+        slots[13] = transport_get_gateway_cred_sharing as *const () as usize;
         slots[14] = transport_put_u32_not_implemented as *const () as usize;
         slots[15] = transport_get_u32_not_implemented as *const () as usize;
         slots[16] = transport_put_bstr_not_implemented as *const () as usize;
@@ -4604,6 +5128,11 @@ enum WorkerEvent {
     Connected {
         generation: u64,
     },
+    Authentication {
+        generation: u64,
+        certificate: bool,
+        kerberos: bool,
+    },
     MonitorLayout {
         generation: u64,
         monitors: Vec<Monitor>,
@@ -4618,6 +5147,19 @@ enum WorkerEvent {
     Image {
         generation: u64,
         update: FrameUpdate,
+    },
+    PointerHidden {
+        generation: u64,
+        hidden: bool,
+    },
+    PointerBitmap {
+        generation: u64,
+        pointer: Arc<DecodedPointer>,
+    },
+    PointerPosition {
+        generation: u64,
+        x: u16,
+        y: u16,
     },
     DisplayResizeFallback {
         generation: u64,
@@ -4694,10 +5236,14 @@ impl WorkerEvent {
         match self {
             Self::CertificateWarning { generation, .. }
             | Self::Connected { generation }
+            | Self::Authentication { generation, .. }
             | Self::MonitorLayout { generation, .. }
             | Self::LoginComplete { generation }
             | Self::RemoteSessionId { generation, .. }
             | Self::Image { generation, .. }
+            | Self::PointerHidden { generation, .. }
+            | Self::PointerBitmap { generation, .. }
+            | Self::PointerPosition { generation, .. }
             | Self::DisplayResizeFallback { generation }
             | Self::MonitorLayoutRejected { generation }
             | Self::RailWindowingOrders { generation, .. }
@@ -4797,89 +5343,6 @@ fn certificate_fingerprint_text(fingerprint: &[u8; 32]) -> String {
         .map(|byte| format!("{byte:02X}"))
         .collect::<Vec<_>>()
         .join(":")
-}
-
-fn certificate_exception_key(endpoint: &str) -> String {
-    let endpoint = endpoint.trim().to_ascii_lowercase();
-    let identifier = Sha256::digest(endpoint.as_bytes());
-    format!(
-        "{CERTIFICATE_EXCEPTION_REGISTRY_ROOT}\\{}",
-        identifier.iter().map(|byte| format!("{byte:02X}")).collect::<String>()
-    )
-}
-
-fn wide_registry_value(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(core::iter::once(0)).collect()
-}
-
-fn certificate_exception_is_trusted(endpoint: &str, fingerprint: &[u8; 32]) -> bool {
-    let key_path = wide_registry_value(&certificate_exception_key(endpoint));
-    let value_name = wide_registry_value("Sha256");
-    let mut key = HKEY::default();
-    let opened = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(key_path.as_ptr()),
-            Some(0),
-            KEY_READ,
-            &mut key,
-        )
-    };
-    if !opened.is_ok() {
-        return false;
-    }
-
-    let mut stored = [0u8; 32];
-    let mut size = stored.len() as u32;
-    let read = unsafe {
-        RegQueryValueExW(
-            key,
-            PCWSTR(value_name.as_ptr()),
-            None,
-            None,
-            Some(stored.as_mut_ptr()),
-            Some(&mut size),
-        )
-    };
-    let _ = unsafe { RegCloseKey(key) };
-    read.is_ok() && size == stored.len() as u32 && stored == *fingerprint
-}
-
-fn persist_certificate_exception(endpoint: &str, fingerprint: &[u8; 32]) -> Result<()> {
-    let key_path = wide_registry_value(&certificate_exception_key(endpoint));
-    let value_name = wide_registry_value("Sha256");
-    let mut key = HKEY::default();
-    let created = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(key_path.as_ptr()),
-            None,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_READ | KEY_WRITE,
-            None,
-            &mut key,
-            None,
-        )
-    };
-    if !created.is_ok() {
-        return Err(Error::from_hresult(HRESULT::from_win32(created.0)));
-    }
-    let written = unsafe {
-        RegSetValueExW(
-            key,
-            PCWSTR(value_name.as_ptr()),
-            None,
-            REG_BINARY,
-            Some(fingerprint.as_slice()),
-        )
-    };
-    let _ = unsafe { RegCloseKey(key) };
-    if written.is_ok() {
-        Ok(())
-    } else {
-        Err(Error::from_hresult(HRESULT::from_win32(written.0)))
-    }
 }
 
 type TaskDialogIndirectProcedure =
@@ -5470,6 +5933,8 @@ struct ProjectedRailWindowContext {
     compatibility: Rc<RefCell<CompatibilitySettings>>,
     frame: Rc<RefCell<Option<Frame>>>,
     presentation_surface: Rc<RefCell<Option<PresentationSurface>>>,
+    pointer: Rc<RefCell<crate::cursor::Pointer>>,
+    pointer_warp: Rc<Cell<Option<(HWND, POINT)>>>,
     content: Rc<Cell<ProjectedRailContent>>,
     geometry: Rc<Cell<ProjectedRailGeometry>>,
     shell: RailWindowShell,
@@ -5532,6 +5997,7 @@ fn acquire_rail_window_class() -> Result<()> {
         let instance = unsafe { GetModuleHandleW(None) }?;
         let class = WNDCLASSW {
             lpfnWndProc: Some(projected_rail_window_proc),
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
             hInstance: windows::Win32::Foundation::HINSTANCE(instance.0),
             lpszClassName: RAIL_WINDOW_CLASS,
             ..Default::default()
@@ -5746,6 +6212,29 @@ fn projected_rail_mouse_position(
     })
 }
 
+fn projected_rail_pointer_position(context: &ProjectedRailWindowContext, hwnd: HWND, x: u16, y: u16) -> Option<POINT> {
+    let mut client = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut client) }.ok()?;
+    let content_rect = context.content.get();
+    let frame = context.frame.borrow();
+    let frame = frame.as_ref()?;
+    if !(x < frame.width && y < frame.height) {
+        return None;
+    }
+    Some(POINT {
+        x: crate::cursor::map_coordinate(
+            i32::from(x).checked_sub(content_rect.x)?,
+            content_rect.width,
+            client.right - client.left,
+        )?,
+        y: crate::cursor::map_coordinate(
+            i32::from(y).checked_sub(content_rect.y)?,
+            content_rect.height,
+            client.bottom - client.top,
+        )?,
+    })
+}
+
 /// Paints the content area from the graphics pipeline surface mapped to the window.
 ///
 /// The surface covers the whole server window, so the server client area is found
@@ -5755,7 +6244,7 @@ fn paint_projected_rail_window_surface(
     context: &ProjectedRailWindowContext,
     client_width: i32,
     client_height: i32,
-) -> Option<bool> {
+) -> Option<Result<()>> {
     let surface = context.shell.surface.borrow();
     let surface = surface.as_ref()?.borrow();
     let geometry = context.geometry.get();
@@ -5788,48 +6277,48 @@ fn paint_projected_rail_window(hwnd: HWND, context: &ProjectedRailWindowContext)
     if unsafe { GetClientRect(hwnd, &mut client_rect) }.is_ok() {
         let client_width = (client_rect.right - client_rect.left).max(0);
         let client_height = (client_rect.bottom - client_rect.top).max(0);
-        let content_rect = context.content.get();
-        if let Some(painted) = paint_projected_rail_window_surface(device_context, context, client_width, client_height)
-        {
-            if !painted {
-                tracing::debug!(
-                    window_id = context.window_id,
-                    "Unable to paint projected RAIL window surface"
-                );
-            }
-            unsafe {
-                let _ = EndPaint(hwnd, &paint);
-            }
-            return;
-        }
-        let surface = context.presentation_surface.borrow();
-        if let Some(surface) = surface.as_ref()
-            && content_rect.width > 0
-            && content_rect.height > 0
-            && client_width > 0
-            && client_height > 0
-            && !unsafe {
-                StretchBlt(
-                    device_context,
-                    0,
-                    0,
-                    client_width,
-                    client_height,
-                    Some(surface.device_context),
-                    content_rect.x,
-                    content_rect.y,
-                    content_rect.width,
-                    content_rect.height,
-                    SRCCOPY,
-                )
-            }
-            .as_bool()
-        {
-            tracing::debug!(window_id = context.window_id, "Unable to paint projected RAIL window");
-        }
+        paint_projected_rail_window_content(device_context, context, client_width, client_height);
     }
     unsafe {
         let _ = EndPaint(hwnd, &paint);
+    }
+}
+
+fn paint_projected_rail_window_content(
+    device_context: HDC,
+    context: &ProjectedRailWindowContext,
+    client_width: i32,
+    client_height: i32,
+) {
+    if let Some(result) = paint_projected_rail_window_surface(device_context, context, client_width, client_height) {
+        if let Err(error) = result {
+            tracing::debug!(
+                ?error,
+                window_id = context.window_id,
+                "Unable to paint projected RAIL window surface"
+            );
+        }
+        return;
+    }
+    let content_rect = context.content.get();
+    let surface = context.presentation_surface.borrow();
+    if let Some(surface) = surface.as_ref()
+        && 0 < content_rect.width
+        && 0 < content_rect.height
+        && 0 < client_width
+        && 0 < client_height
+        && let Err(error) = crate::gdi::stretch_color_bitmap(
+            device_context,
+            (0, 0, client_width, client_height),
+            surface.device_context,
+            (content_rect.x, content_rect.y, content_rect.width, content_rect.height),
+        )
+    {
+        tracing::debug!(
+            ?error,
+            window_id = context.window_id,
+            "Unable to paint projected RAIL window"
+        );
     }
 }
 
@@ -5868,6 +6357,18 @@ fn handle_projected_rail_window_message(
     }
 
     match message {
+        WM_SETCURSOR if lparam.0 & 0xffff == HTCLIENT as isize && wparam.0 == hwnd.0 as usize => {
+            match context.pointer.borrow().handle() {
+                Ok(cursor) => {
+                    unsafe { SetCursor(cursor) };
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(?error, "Unable to select the RemoteApp pointer");
+                    false
+                }
+            }
+        }
         WM_GETMINMAXINFO => {
             let Some(min_max) = context.shell.min_max.get() else {
                 return false;
@@ -5914,15 +6415,17 @@ fn handle_projected_rail_window_message(
             }
             drop(input_database);
             drop(compatibility);
-            let operation = if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
-                Operation::KeyPressed(scancode)
-            } else {
-                Operation::KeyReleased(scancode)
-            };
-            apply_projected_rail_input(context, [operation]);
+            apply_projected_rail_input(context, [key_operation(message, scancode)]);
             true
         }
         WM_MOUSEMOVE => {
+            let point = POINT {
+                x: i32::from(lparam.0 as i32 as i16),
+                y: i32::from((lparam.0 >> 16) as i16),
+            };
+            if crate::cursor::consume_warp(&context.pointer_warp, hwnd, point) {
+                return true;
+            }
             if context.compatibility.borrow().enable_mouse
                 && let Some(position) = projected_rail_mouse_position(
                     context,
@@ -6102,7 +6605,7 @@ unsafe extern "system" fn projected_rail_window_proc(
         }
         let context = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ProjectedRailWindowContext;
         if !context.is_null() && handle_projected_rail_window_message(hwnd, &*context, message, wparam, lparam) {
-            LRESULT(0)
+            LRESULT(isize::from(message == WM_SETCURSOR))
         } else {
             DefWindowProcW(hwnd, message, wparam, lparam)
         }
@@ -6117,6 +6620,8 @@ struct RailWindowManager {
     compatibility: Rc<RefCell<CompatibilitySettings>>,
     frame: Rc<RefCell<Option<Frame>>>,
     presentation_surface: Rc<RefCell<Option<PresentationSurface>>>,
+    pointer: Rc<RefCell<crate::cursor::Pointer>>,
+    pointer_warp: Rc<Cell<Option<(HWND, POINT)>>>,
     input_sender: Option<RdpInputSender>,
     windows: BTreeMap<u32, ProjectedRailWindow>,
     /// Whether the last program display notification reported any window as visible.
@@ -6134,12 +6639,16 @@ impl RailWindowManager {
         compatibility: Rc<RefCell<CompatibilitySettings>>,
         frame: Rc<RefCell<Option<Frame>>>,
         presentation_surface: Rc<RefCell<Option<PresentationSurface>>>,
+        pointer: Rc<RefCell<crate::cursor::Pointer>>,
+        pointer_warp: Rc<Cell<Option<(HWND, POINT)>>>,
     ) -> Self {
         Self {
             input_database,
             compatibility,
             frame,
             presentation_surface,
+            pointer,
+            pointer_warp,
             input_sender: None,
             windows: BTreeMap::new(),
             program_displayed: false,
@@ -6527,6 +7036,8 @@ impl RailWindowManager {
                 compatibility: Rc::clone(&self.compatibility),
                 frame: Rc::clone(&self.frame),
                 presentation_surface: Rc::clone(&self.presentation_surface),
+                pointer: Rc::clone(&self.pointer),
+                pointer_warp: Rc::clone(&self.pointer_warp),
                 content: Rc::clone(&content_cell),
                 geometry: Rc::clone(&geometry_cell),
                 shell: RailWindowShell::default(),
@@ -7144,40 +7655,6 @@ struct ViewAdvise {
     aspects: DVASPECT,
     flags: u32,
     sink: IAdviseSink,
-}
-
-#[implement(IMsRdpDeviceCollection)]
-struct UnsupportedDeviceCollection {
-    _lifetime: ServerObjectLifetime,
-}
-
-impl UnsupportedDeviceCollection {
-    fn new() -> Self {
-        Self {
-            _lifetime: ServerObjectLifetime::new(),
-        }
-    }
-}
-
-impl IMsRdpDeviceCollection_Impl for UnsupportedDeviceCollection_Impl {
-    unsafe fn RescanDevices(&self, dynamic_redirection: i16) -> Result<()> {
-        normalize_variant_bool(dynamic_redirection)?;
-        Err(Error::from_hresult(E_NOTIMPL))
-    }
-
-    unsafe fn get_DeviceByIndex(&self, _index: u32, device: InterfaceOut) -> Result<()> {
-        write_out(device, ptr::null_mut())?;
-        Err(Error::from_hresult(E_INVALIDARG))
-    }
-
-    unsafe fn get_DeviceById(&self, _instance_id: Bstr, device: InterfaceOut) -> Result<()> {
-        write_out(device, ptr::null_mut())?;
-        Err(Error::from_hresult(E_INVALIDARG))
-    }
-
-    unsafe fn get_DeviceCount(&self, count: *mut u32) -> Result<()> {
-        write_out(count, 0)
-    }
 }
 
 struct DriveCatalogEntry {
@@ -8636,6 +9113,8 @@ pub(crate) struct Control {
     clipboard_backend: RefCell<Option<WinClipboard>>,
     connection_generation: Cell<u64>,
     login_complete_fired: Cell<bool>,
+    /// The registry keys holding the per-server state mstscax.dll shares, which tests point at private keys.
+    stock_state: Cell<crate::stock_state::StateStore>,
     /// The session ID the server reported with the last completed logon, or zero before one.
     remote_session_id: Cell<u32>,
     remote_size: Cell<Option<(i32, i32)>>,
@@ -8648,11 +9127,16 @@ pub(crate) struct Control {
     location_altitude: Cell<i32>,
     static_channels: RefCell<BTreeMap<String, ActiveXStaticChannelSpec>>,
     input_database: Rc<RefCell<InputDatabase>>,
+    /// INVARIANT: set by a reserved Ctrl+Alt+Home press and cleared only by Home's release or next fresh press,
+    /// so Home belongs to the connection-bar shortcut even if Ctrl or Alt is released first.
+    connection_bar_hotkey_down: Cell<bool>,
     touch_tracker: RefCell<TouchContactTracker>,
     pen_tracker: RefCell<PenContactTracker>,
     /// What the server's RDPEI channel accepts; touch and pen fall back to mouse emulation otherwise.
     rdpei_input_state: Cell<RdpeiInputState>,
     relative_mouse: RefCell<RelativeMouse>,
+    super_pan_offset: Cell<(i32, i32)>,
+    super_pan_raw_input: Cell<Option<input_policy::RawMouseRegistration>>,
     /// RDPEI events built while the session input queue was full, sent before any newer input.
     pending_rdpei_events: RefCell<VecDeque<RdpInputEvent>>,
     /// Route chosen for each touch or pen pointer when it appeared, kept until it leaves.
@@ -8687,6 +9171,8 @@ pub(crate) struct Control {
     activex_extent: Cell<SIZE>,
     pending_display_resize: Cell<Option<DisplayLayout>>,
     native_mstsc_display_layout: Cell<Option<(i32, i32)>>,
+    pointer: Rc<RefCell<crate::cursor::Pointer>>,
+    pointer_warp: Rc<Cell<Option<(HWND, POINT)>>>,
     frame: Rc<RefCell<Option<Frame>>>,
     presentation_surface: Rc<RefCell<Option<PresentationSurface>>>,
     rail_windows: RefCell<RailWindowManager>,
@@ -9050,7 +9536,8 @@ impl Control {
         let state = Rc::new(Cell::new(ConnectionState::Disconnected));
         let input_sender = Rc::new(RefCell::new(None));
         let drive_session = Rc::new(DriveSessionState::default());
-        let device_collection: IMsRdpDeviceCollection = UnsupportedDeviceCollection::new().into();
+        let device_collection: IMsRdpDeviceCollection =
+            DeviceCollection::new(Rc::clone(&compatibility), Rc::clone(&state)).into();
         let drive_collection: IMsRdpDriveCollection = DriveCollection::new(
             drive_catalog,
             Rc::clone(&compatibility),
@@ -9064,11 +9551,15 @@ impl Control {
         let input_database = Rc::new(RefCell::new(InputDatabase::new()));
         let frame = Rc::new(RefCell::new(None));
         let presentation_surface = Rc::new(RefCell::new(None));
+        let pointer = Rc::new(RefCell::new(crate::cursor::Pointer::Default));
+        let pointer_warp = Rc::new(Cell::new(None));
         let rail_windows = RefCell::new(RailWindowManager::new(
             Rc::clone(&input_database),
             Rc::clone(&compatibility),
             Rc::clone(&frame),
             Rc::clone(&presentation_surface),
+            Rc::clone(&pointer),
+            Rc::clone(&pointer_warp),
         ));
         Self {
             class_id,
@@ -9089,6 +9580,7 @@ impl Control {
             clipboard_backend: RefCell::new(None),
             connection_generation: Cell::new(0),
             login_complete_fired: Cell::new(false),
+            stock_state: Cell::new(crate::stock_state::StateStore::USER),
             remote_session_id: Cell::new(0),
             remote_size: Cell::new(None),
             configured_monitor_topology: RefCell::new(None),
@@ -9099,10 +9591,13 @@ impl Control {
             location_altitude: Cell::new(0),
             static_channels: RefCell::new(BTreeMap::new()),
             input_database,
+            connection_bar_hotkey_down: Cell::new(false),
             touch_tracker: RefCell::new(TouchContactTracker::new()),
             pen_tracker: RefCell::new(PenContactTracker::new()),
             rdpei_input_state: Cell::new(RdpeiInputState::default()),
             relative_mouse: RefCell::new(RelativeMouse::default()),
+            super_pan_offset: Cell::new((0, 0)),
+            super_pan_raw_input: Cell::new(None),
             pending_rdpei_events: RefCell::new(VecDeque::new()),
             pointer_routes: RefCell::new(HashMap::new()),
             sinks: Rc::new(RefCell::new(BTreeMap::new())),
@@ -9135,6 +9630,8 @@ impl Control {
             activex_extent: Cell::new(SIZE { cx: 27_093, cy: 20_320 }),
             pending_display_resize: Cell::new(None),
             native_mstsc_display_layout: Cell::new(None),
+            pointer,
+            pointer_warp,
             frame,
             presentation_surface,
             rail_windows,
@@ -10051,6 +10548,40 @@ impl Control {
         self.show_connection_bar(window, true);
     }
 
+    fn focus_connection_bar(&self) {
+        if self.state.get() != ConnectionState::Connected || !self.settings.borrow().fullscreen {
+            return;
+        }
+        let native_shell_presentation = self.native_connection_bar_actions_enabled();
+        let (built_in_bar, host_owned_bar) = {
+            let settings = self.settings.borrow();
+            let compatibility = self.compatibility.borrow();
+            (
+                connection_bar_is_eligible(
+                    ConnectionState::Connected,
+                    &settings,
+                    &compatibility,
+                    native_shell_presentation,
+                ),
+                compatibility.display_connection_bar == VARIANT_FALSE.0,
+            )
+        };
+        if !built_in_bar {
+            if host_owned_bar {
+                self.fire_event(DISPID_ON_CONNECTION_BAR_PULL_DOWN, &[]);
+            }
+            return;
+        }
+
+        let window = self.connection_bar.get();
+        if window.0.is_null() || !unsafe { IsWindow(Some(window)) }.as_bool() {
+            return;
+        }
+        // UNTESTED: Keyboard access must reveal and focus the built-in bar; check hidden and visible bars on Windows.
+        self.show_connection_bar(window, false);
+        self.focus_connection_bar_button(window, HWND::default(), false);
+    }
+
     fn reset_connection_bar_auto_hide(&self, window: HWND) {
         if self.compatibility.borrow().pin_connection_bar != VARIANT_FALSE.0 {
             unsafe {
@@ -10106,6 +10637,11 @@ impl Control {
 
     fn hide_connection_bar(&self, window: HWND) {
         if self.connection_bar.get() != window || self.compatibility.borrow().pin_connection_bar != VARIANT_FALSE.0 {
+            return;
+        }
+        // The auto-hide timer keeps running, so the bar hides once keyboard focus leaves it.
+        let focus = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
+        if focus == window || unsafe { windows::Win32::UI::WindowsAndMessaging::IsChild(window, focus) }.as_bool() {
             return;
         }
         unsafe {
@@ -10531,6 +11067,8 @@ impl Control {
         }
 
         self.settings.borrow_mut().fullscreen = fullscreen;
+        input_policy::update_super_pan(self, self.compatibility.borrow().renderer_window);
+        invalidate_renderer(self.compatibility.borrow().renderer_window);
         self.persistence_dirty.set(true);
         if self.native_mstsc_shell_window().is_none() {
             self.fire_event(
@@ -10813,17 +11351,13 @@ impl Control {
         Ok(self.state.get() != ConnectionState::Disconnected)
     }
 
-    fn prompt_for_gateway_credentials(&self, endpoint: &str) -> Result<Option<(String, String)>> {
+    fn prompt_for_gateway_credentials(&self, endpoint: &str, username: &str) -> Result<Option<(String, String)>> {
         trace_host_call("ActiveXGatewayCredentialPrompt::Prompt");
         let target = HSTRING::from(format!("IronRDP Gateway:{endpoint}"));
         let message = HSTRING::from(format!("Enter credentials for RD Gateway {endpoint}"));
         let caption = HSTRING::from("IronRDP RD Gateway Credentials");
-        let parent = if self.credential_parent.get().0.is_null() {
-            self.activex_window.get()
-        } else {
-            self.credential_parent.get()
-        };
-        let mut username = credential_prompt_buffer("", CREDUI_USERNAME_BUFFER_LENGTH);
+        let parent = self.credential_prompt_parent();
+        let mut username = credential_prompt_buffer(username, CREDUI_USERNAME_BUFFER_LENGTH);
         let mut password = credential_prompt_buffer("", CREDUI_PASSWORD_BUFFER_LENGTH);
         let mut save = windows_core::BOOL(0);
         let prompt = CREDUI_INFOW {
@@ -10879,6 +11413,168 @@ impl Control {
 
         trace_host_call("ActiveXGatewayCredentialPrompt::CredentialsAccepted");
         Ok(Some((prompted_username, prompted_password)))
+    }
+
+    fn credential_prompt_parent(&self) -> HWND {
+        if self.credential_parent.get().0.is_null() {
+            self.activex_window.get()
+        } else {
+            self.credential_parent.get()
+        }
+    }
+
+    // UNTESTED: CredUI must return a marshaled certificate credential for the selected card, and the
+    // certificate must expose a CSP key container and a UPN. A real card and RD Gateway are needed to
+    // check this path; verify it against one when changing the prompt flags or certificate lookup.
+    fn prompt_for_gateway_smart_card(&self, endpoint: &str) -> Result<Option<GwSmartCardCredentials>> {
+        trace_host_call("ActiveXGatewaySmartCardPrompt::Prompt");
+        let target = HSTRING::from(endpoint);
+        let message = HSTRING::from(format!("Select a smart card for RD Gateway {endpoint}"));
+        let caption = HSTRING::from("IronRDP RD Gateway Smart Card");
+        let mut username = credential_prompt_buffer("", CREDUI_USERNAME_BUFFER_LENGTH);
+        let mut pin = credential_prompt_buffer("", CREDUI_PASSWORD_BUFFER_LENGTH);
+        let prompt = CREDUI_INFOW {
+            cbSize: size_of::<CREDUI_INFOW>() as u32,
+            hwndParent: self.credential_prompt_parent(),
+            pszMessageText: PCWSTR(message.as_ptr()),
+            pszCaptionText: PCWSTR(caption.as_ptr()),
+            hbmBanner: Default::default(),
+        };
+        let result = unsafe {
+            CredUIPromptForCredentialsW(
+                Some(&prompt),
+                PCWSTR(target.as_ptr()),
+                None,
+                0,
+                &mut username,
+                &mut pin,
+                None,
+                CREDUI_FLAGS_REQUIRE_SMARTCARD | CREDUI_FLAGS_DO_NOT_PERSIST,
+            )
+        };
+
+        let credentials = if result == ERROR_CANCELLED {
+            trace_host_call("ActiveXGatewaySmartCardPrompt::Cancelled");
+            Ok(None)
+        } else if result.0 != 0 {
+            trace_host_call("ActiveXGatewaySmartCardPrompt::PromptFailed");
+            Err(Error::new(
+                E_FAIL,
+                format!("gateway smart-card prompt failed with Win32 error {}", result.0),
+            ))
+        } else {
+            let pin_len = pin.iter().position(|character| *character == 0).unwrap_or(pin.len());
+            // SAFETY: CredUI wrote a null-terminated username into the buffer.
+            unsafe { gateway_smart_card_from_marshaled_credential(PCWSTR(username.as_ptr())) }.map(|card| {
+                trace_host_call("ActiveXGatewaySmartCardPrompt::CardSelected");
+                Some(GwSmartCardCredentials {
+                    pin: String::from_utf16_lossy(&pin[..pin_len]),
+                    ..card
+                })
+            })
+        };
+        username.fill(0);
+        pin.fill(0);
+        credentials
+    }
+
+    // UNTESTED: CredUI must offer the password and smart-card providers, and a smart-card choice
+    // must unpack to a marshaled certificate credential with the PIN as the password, as documented
+    // for KERB_CERTIFICATE_LOGON. A real card and RD Gateway are needed to check this path; verify
+    // it against one when changing the prompt flags or the unpacking.
+    fn prompt_for_gateway_any_credentials(&self, endpoint: &str) -> Result<Option<PromptedGatewayCredentials>> {
+        trace_host_call("ActiveXGatewayAnyPrompt::Prompt");
+        let message = HSTRING::from(format!("Enter credentials for RD Gateway {endpoint}"));
+        let caption = HSTRING::from("IronRDP RD Gateway Credentials");
+        let prompt = CREDUI_INFOW {
+            cbSize: size_of::<CREDUI_INFOW>() as u32,
+            hwndParent: self.credential_prompt_parent(),
+            pszMessageText: PCWSTR(message.as_ptr()),
+            pszCaptionText: PCWSTR(caption.as_ptr()),
+            hbmBanner: Default::default(),
+        };
+        let mut auth_package = 0u32;
+        let mut buffer = ptr::null_mut::<c_void>();
+        let mut buffer_size = 0u32;
+        // SAFETY: prompt and the out pointers are valid locals; no input buffer is passed.
+        let result = unsafe {
+            CredUIPromptForWindowsCredentialsW(
+                Some(&prompt),
+                0,
+                &mut auth_package,
+                None,
+                0,
+                &mut buffer,
+                &mut buffer_size,
+                None,
+                CREDUIWIN_FLAGS(0),
+            )
+        };
+        if result == ERROR_CANCELLED.0 {
+            trace_host_call("ActiveXGatewayAnyPrompt::Cancelled");
+            return Ok(None);
+        }
+        if result != 0 {
+            trace_host_call("ActiveXGatewayAnyPrompt::PromptFailed");
+            return Err(Error::new(
+                E_FAIL,
+                format!("gateway credential prompt failed with Win32 error {result}"),
+            ));
+        }
+
+        let mut username = credential_prompt_buffer("", CREDUI_USERNAME_BUFFER_LENGTH);
+        let mut domain = credential_prompt_buffer("", CREDUI_USERNAME_BUFFER_LENGTH);
+        let mut password = credential_prompt_buffer("", CREDUI_PASSWORD_BUFFER_LENGTH);
+        let mut username_len = username.len() as u32;
+        let mut domain_len = domain.len() as u32;
+        let mut password_len = password.len() as u32;
+        // SAFETY: `buffer` holds `buffer_size` bytes from CredUI; each output buffer holds its length.
+        let unpacked = unsafe {
+            CredUnPackAuthenticationBufferW(
+                CRED_PACK_PROTECTED_CREDENTIALS,
+                buffer,
+                buffer_size,
+                Some(windows_core::PWSTR(username.as_mut_ptr())),
+                &mut username_len,
+                Some(windows_core::PWSTR(domain.as_mut_ptr())),
+                Some(&mut domain_len),
+                Some(windows_core::PWSTR(password.as_mut_ptr())),
+                &mut password_len,
+            )
+        };
+        // SAFETY: CredUI allocated `buffer_size` bytes at `buffer` with CoTaskMemAlloc.
+        unsafe {
+            ptr::write_bytes(buffer.cast::<u8>(), 0, buffer_size as usize);
+            CoTaskMemFree(Some(buffer));
+        }
+
+        let credentials = unpacked
+            .map_err(|error| Error::new(E_FAIL, format!("unpack gateway credentials: {error}")))
+            .and_then(|()| {
+                let text = |buffer: &[u16]| {
+                    String::from_utf16_lossy(&buffer[..buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len())])
+                };
+                // SAFETY: CredUnPackAuthenticationBufferW wrote a null-terminated username.
+                if unsafe { CredIsMarshaledCredentialW(PCWSTR(username.as_ptr())) }.as_bool() {
+                    // SAFETY: as above.
+                    let card = unsafe { gateway_smart_card_from_marshaled_credential(PCWSTR(username.as_ptr())) }?;
+                    trace_host_call("ActiveXGatewayAnyPrompt::CardSelected");
+                    return Ok(PromptedGatewayCredentials::SmartCard(Box::new(
+                        GwSmartCardCredentials {
+                            pin: text(&password),
+                            ..card
+                        },
+                    )));
+                }
+                let domain = text(&domain);
+                let username = domain_qualified_username(&domain, &text(&username));
+                trace_host_call("ActiveXGatewayAnyPrompt::CredentialsAccepted");
+                Ok(PromptedGatewayCredentials::Password(username, text(&password)))
+            });
+        username.fill(0);
+        domain.fill(0);
+        password.fill(0);
+        credentials.map(Some)
     }
 
     fn native_mstsc_server_from_host_ui(&self) -> Option<String> {
@@ -11178,6 +11874,7 @@ impl Control {
         endpoint: &str,
         fingerprint: &[u8; 32],
         validation_reason: &str,
+        can_remember: bool,
     ) -> CertificateDecision {
         self.fire_event(DISPID_ON_AUTHENTICATION_WARNING_DISPLAYED, &[]);
 
@@ -11192,7 +11889,14 @@ impl Control {
         ));
         let expanded_information = HSTRING::from(format!("Validation detail: {validation_reason}"));
         let continue_text = HSTRING::from("Continue");
-        let remember_text = HSTRING::from("Remember this certificate for this server");
+        // UNTESTED: The native dialog must omit the checkbox when `can_remember` is false, and its wording is the en-US mstscax.dll.mui string.
+        // It shares the Windows exception store; check both cases in an isolated Windows profile when changing the dialog.
+        let remember_text = HSTRING::from("Don't ask me again for connections to this computer");
+        let remember_prompt = if can_remember {
+            PCWSTR(remember_text.as_ptr())
+        } else {
+            PCWSTR::null()
+        };
         let buttons = [TASKDIALOG_BUTTON {
             nButtonID: CERTIFICATE_WARNING_CONTINUE_BUTTON,
             pszButtonText: PCWSTR(continue_text.as_ptr()),
@@ -11215,7 +11919,7 @@ impl Control {
             cRadioButtons: 0,
             pRadioButtons: ptr::null(),
             nDefaultRadioButton: 0,
-            pszVerificationText: PCWSTR(remember_text.as_ptr()),
+            pszVerificationText: remember_prompt,
             pszExpandedInformation: PCWSTR(expanded_information.as_ptr()),
             pszExpandedControlText: PCWSTR::null(),
             pszCollapsedControlText: PCWSTR::null(),
@@ -11227,7 +11931,7 @@ impl Control {
         };
         let decision = match task_dialog_indirect(&dialog, &mut button, &mut remember) {
             Some(Ok(())) if button == CERTIFICATE_WARNING_CONTINUE_BUTTON => CertificateDecision::Accept {
-                remember: remember.as_bool(),
+                remember: can_remember && remember.as_bool(),
             },
             Some(Ok(())) => CertificateDecision::Reject,
             Some(Err(error)) => {
@@ -11328,6 +12032,12 @@ impl Control {
     }
 
     fn show_connection_failure_dialog(&self) {
+        // UNTESTED: a host that sets `IronRdpHostReportsFailures` shows the failure from the disconnect events,
+        // so the control must not show a second dialog. The dialog is modal, so no unit test can observe it;
+        // when changing this guard, check that a failed connection with the setting on shows no dialog.
+        if self.compatibility.borrow().host_reports_failures {
+            return;
+        }
         self.show_information_dialog(
             "IronRDP connection error",
             "The remote desktop connection could not be established.",
@@ -11673,14 +12383,28 @@ impl Control {
                     response,
                     ..
                 } => {
-                    let decision = self.prompt_for_certificate_exception(&endpoint, &fingerprint, &validation_reason);
+                    let can_remember = crate::stock_state::can_remember(public_mode, &validation_reason);
+                    let decision = self.prompt_for_certificate_exception(
+                        &endpoint,
+                        &fingerprint,
+                        &validation_reason,
+                        can_remember,
+                    );
+                    // The prompt already clears `remember` when `can_remember` is false; checking it again keeps the persist path safe if the prompt changes.
                     if let CertificateDecision::Accept { remember: true } = decision
-                        && !public_mode
-                        && let Err(error) = persist_certificate_exception(&endpoint, &fingerprint)
+                        && can_remember
+                        && let Err(error) =
+                            crate::stock_state::persist_cert_hash(self.stock_state.get().root, &endpoint, &fingerprint)
                     {
-                        tracing::warn!(?error, "Unable to persist ActiveX certificate exception");
+                        tracing::warn!(%error, "Unable to persist ActiveX certificate exception");
                     }
                     let _ = response.send(decision);
+                }
+                WorkerEvent::Authentication {
+                    certificate, kerberos, ..
+                } => {
+                    self.compatibility.borrow_mut().authentication_type =
+                        u32::from(certificate) | (u32::from(kerberos) << 1);
                 }
                 WorkerEvent::Connected { .. } => {
                     self.drive_session.drive_hotplug_enabled.set(
@@ -11709,6 +12433,7 @@ impl Control {
                         {
                             tracing::debug!(?error, "Unable to focus ActiveX renderer after connecting");
                         }
+                        input_policy::update_super_pan(self, renderer_window);
                     } else if self.state.get() == ConnectionState::Connected {
                         // A Display Control fallback reconnect completed. It is not an automatic
                         // reconnect contract and must not raise additional lifecycle events.
@@ -11731,6 +12456,8 @@ impl Control {
                 }
                 WorkerEvent::RemoteSessionId { session_id, .. } => self.remote_session_id.set(session_id),
                 WorkerEvent::LoginComplete { .. } => {
+                    // The stored `UsernameHint` stays as it is: `ironrdp-session` reports login completion without the account,
+                    // and the requested credential may not name it, as with a smart card or an account typed at the remote logon screen.
                     if self.state.get() == ConnectionState::Connected && !self.login_complete_fired.replace(true) {
                         self.fire_event(DISPID_ON_LOGIN_COMPLETE, &[]);
                     }
@@ -11747,6 +12474,30 @@ impl Control {
                         rpc.retain_frame_region(update.width, update.height, update.region.clone(), &update.buffer);
                     }
                     self.present_frame(update);
+                }
+                WorkerEvent::PointerHidden { hidden, .. } => {
+                    self.replace_pointer(if hidden {
+                        crate::cursor::Pointer::Hidden
+                    } else {
+                        crate::cursor::Pointer::Default
+                    });
+                }
+                WorkerEvent::PointerBitmap { pointer, .. } => {
+                    let pointer = if pointer.width == 0 && pointer.height == 0 {
+                        crate::cursor::Pointer::Hidden
+                    } else {
+                        match crate::cursor::OwnedCursor::new(&pointer) {
+                            Ok(cursor) => crate::cursor::Pointer::Custom(cursor),
+                            Err(error) => {
+                                tracing::warn!(?error, "Unable to create the server's native pointer");
+                                crate::cursor::Pointer::Default
+                            }
+                        }
+                    };
+                    self.replace_pointer(pointer);
+                }
+                WorkerEvent::PointerPosition { x, y, .. } => {
+                    self.move_native_pointer(x, y);
                 }
                 WorkerEvent::DisplayResizeFallback { .. } => self.report_display_resize_fallback(),
                 WorkerEvent::MonitorLayoutRejected { .. } => self.monitor_layout_rejected(),
@@ -11801,6 +12552,7 @@ impl Control {
                     response,
                     ..
                 } => {
+                    self.compatibility.borrow_mut().authentication_type = 0;
                     self.report_reconnect_worker_progress(attempt, maximum_attempts);
                     let disconnect_reason = i32::try_from(disconnect_reason).unwrap_or(i32::MAX);
                     let attempt = i32::try_from(attempt).unwrap_or(i32::MAX);
@@ -11852,7 +12604,7 @@ impl Control {
                     self.active_monitor_topology.borrow_mut().take();
                     self.clear_frame();
                     self.rail_windows.borrow_mut().stop();
-                    self.fire_event(DISPID_ON_FATAL_ERROR, &[disconnect.event_reason]);
+                    self.fire_event(DISPID_ON_FATAL_ERROR, &[FATAL_ERROR_UNKNOWN]);
                     self.fire_event(DISPID_ON_DISCONNECTED, &[disconnect.event_reason]);
                     self.show_connection_failure_dialog();
                 }
@@ -11885,6 +12637,7 @@ impl Control {
                     self.raise_session_notification(&notification);
                 }
                 WorkerEvent::Stopped { .. } => {
+                    self.compatibility.borrow_mut().authentication_type = 0;
                     self.clear_connection_health_window();
                     if let Err(error) = self.destroy_connection_bar() {
                         tracing::debug!(
@@ -12058,8 +12811,7 @@ impl Control {
                 .unwrap_or_else(|| "IronRDP ActiveX".to_owned()),
         )
         .with_platform(MajorPlatformType::WINDOWS)
-        .with_certificate_validation(certificate_validation)
-        .with_pointer_software_rendering(true);
+        .with_certificate_validation(certificate_validation);
         let missing = builder.missing();
         if !missing.is_empty() {
             return ironrdp_agent::ipc::Response::typed_error(
@@ -12074,7 +12826,7 @@ impl Control {
                 ),
             );
         }
-        let config = match builder.build() {
+        let config = match crate::cursor::configure(builder).build() {
             Ok(config) => config,
             Err(error) => {
                 return ironrdp_agent::ipc::Response::typed_error(
@@ -12083,6 +12835,12 @@ impl Control {
                 );
             }
         };
+        if config.vm_id().is_some() || config.channels().usb.is_some() {
+            return ironrdp_agent::ipc::Response::typed_error(
+                ironrdp_agent::ipc::AgentErrorCategory::InvalidRequest,
+                "VMConnect and USB redirection must be configured through the ActiveX COM interfaces",
+            );
+        }
         if let Transport::RDCleanPath(rdcleanpath) = config.transport()
             && !matches!(rdcleanpath.url.scheme(), "ws" | "wss")
         {
@@ -12273,6 +13031,7 @@ impl Control {
         if self.state.get() != ConnectionState::Disconnected {
             return Err(Error::from_hresult(E_FAIL));
         }
+        self.compatibility.borrow_mut().authentication_type = 0;
         self.last_disconnect.set(DisconnectInfo::no_info());
 
         let settings = self.settings.borrow();
@@ -12286,7 +13045,26 @@ impl Control {
             .password
             .clone()
             .or_else(|| self.compatibility.borrow().clear_text_password.clone());
-        if password.is_none() {
+        let vmconnect_current_user =
+            password.as_deref().is_none_or(str::is_empty) && self.compatibility.borrow().vmconnect.enabled();
+        {
+            let compatibility = self.compatibility.borrow();
+            if compatibility.kerb_certificate_logon != compatibility.password_contains_scard_pin {
+                return Err(Error::new(
+                    E_INVALIDARG,
+                    "KerbCertificateLogon and PasswordContainsSCardPin must be enabled together",
+                ));
+            }
+            if compatibility.kerb_certificate_logon {
+                if password.as_ref().is_none_or(String::is_empty) {
+                    return Err(Error::new(E_INVALIDARG, "smart-card PIN is required"));
+                }
+                if compatibility.enable_credssp == Some(false) {
+                    return Err(Error::new(E_INVALIDARG, "smart-card logon requires CredSSP"));
+                }
+            }
+        }
+        if password.is_none() && !vmconnect_current_user {
             let prompt_for_credentials = self.compatibility.borrow().prompt_for_credentials;
             let should_prompt = should_prompt_for_credentials(&settings.server, false, prompt_for_credentials);
             drop(settings);
@@ -12295,27 +13073,46 @@ impl Control {
             }
             return Ok(());
         }
+        let smart_card_identity = if self.compatibility.borrow().kerb_certificate_logon {
+            Some(authentication::smart_card_identity(&settings.username)?)
+        } else {
+            None
+        };
         drop(settings);
         let transport_override = match self.rpc_transport.borrow_mut().take() {
             Some(transport) => Some(transport),
             None => self.rdcleanpath_transport()?,
         };
-        let gateway_prompt_endpoint = if transport_override.is_none() {
+        let gateway_prompt = if transport_override.is_none() {
             let compatibility = self.compatibility.borrow();
-            matches!(
-                active_x_gateway_credentials_source(&compatibility)?,
-                Some(GatewayCredentialsSource::Prompt)
-            )
-            .then(|| compatibility.gateway_hostname.clone())
+            active_x_gateway_prompt(&compatibility)?.map(|prompt| {
+                (
+                    prompt,
+                    compatibility.gateway_hostname.clone(),
+                    compatibility.gateway_username.clone(),
+                )
+            })
         } else {
             None
         };
-        let prompted_gateway_credentials = match gateway_prompt_endpoint {
-            Some(endpoint) => {
-                let Some(credentials) = self.prompt_for_gateway_credentials(&endpoint)? else {
+        let prompted_gateway_credentials = match gateway_prompt {
+            Some((GatewayPrompt::Password, endpoint, username)) => {
+                let Some((username, password)) = self.prompt_for_gateway_credentials(&endpoint, &username)? else {
+                    return Ok(());
+                };
+                Some(PromptedGatewayCredentials::Password(username, password))
+            }
+            Some((GatewayPrompt::Any, endpoint, _)) => {
+                let Some(credentials) = self.prompt_for_gateway_any_credentials(&endpoint)? else {
                     return Ok(());
                 };
                 Some(credentials)
+            }
+            Some((GatewayPrompt::SmartCard, endpoint, _)) => {
+                let Some(smart_card) = self.prompt_for_gateway_smart_card(&endpoint)? else {
+                    return Ok(());
+                };
+                Some(PromptedGatewayCredentials::SmartCard(Box::new(smart_card)))
             }
             None => None,
         };
@@ -12328,9 +13125,15 @@ impl Control {
             .rdp_port
             .map(|port| Destination::from_parts(destination.name().to_owned(), port))
             .unwrap_or(destination);
-        let password = password.ok_or_else(|| Error::new(E_INVALIDARG, "set IronRdpPassword before connecting"))?;
+        let password = if vmconnect_current_user {
+            String::new()
+        } else {
+            password.ok_or_else(|| Error::new(E_INVALIDARG, "set IronRdpPassword before connecting"))?
+        };
 
         let enable_credssp = compatibility.enable_credssp;
+        let vmconnect = compatibility.vmconnect.clone();
+        let udp_transport = compatibility.udp_transport;
         let relative_mouse_input = compatibility.input_policy.relative_mouse_allowed;
         let compression = compatibility.compression;
         let bitmap_persistence = compatibility.bitmap_persistence;
@@ -12398,6 +13201,7 @@ impl Control {
             .client_name
             .clone()
             .unwrap_or_else(|| "IronRDP ActiveX".to_owned());
+        let plugin_dlls = compatibility.plugin_dlls.clone();
         let dvc_plugin_paths = if redirect_webauthn {
             let mut filtered = Vec::new();
             for path in &compatibility.dvc_plugin_paths {
@@ -12441,9 +13245,11 @@ impl Control {
         let public_mode = compatibility.public_mode;
         let use_multimon = compatibility.use_multimon;
         let auto_reconnect_maximum_attempts = (compatibility.enable_auto_reconnect
-            && !compatibility.extended.disable_auto_reconnect)
-            .then_some(compatibility.max_reconnect_attempts);
+            && !compatibility.extended.disable_auto_reconnect
+            && !compatibility.extended.remote_guard_mode.is_enabled())
+        .then_some(compatibility.max_reconnect_attempts);
         let extended = compatibility.extended.clone();
+        let usb_redirection = compatibility.usb_catalog.borrow().configuration();
         // An explicit device scale factor takes effect only alongside a valid desktop scale factor
         // ([MS-RDPBCGR] 2.2.1.3.2), so it implies the default of 100.
         let desktop_scale_factor = desktop_scale_factor.or_else(|| extended.device_scale_factor.map(|_| 100));
@@ -12488,6 +13294,7 @@ impl Control {
             (redirect_webauthn, RedirectedResource::WebAuthn),
             (audio_capture_enabled, RedirectedResource::AudioCapture),
             (cameras_redirected, RedirectedResource::Cameras),
+            (usb_redirection.is_some(), RedirectedResource::UsbDevices),
         ]
         .into_iter()
         .filter_map(|(enabled, resource)| enabled.then_some(resource))
@@ -12526,6 +13333,7 @@ impl Control {
             _ => "RdpWorker::GraphicsProfile:InvalidColorDepth",
         });
         let generation = self.connection_generation.get().wrapping_add(1);
+        let stock_state = self.stock_state.get();
         let certificate_validation_callback = if certificate_prompt_enabled {
             let certificate_events = Arc::clone(&self.events);
             let certificate_event_posted = Arc::clone(&self.event_posted);
@@ -12533,7 +13341,7 @@ impl Control {
             let callback: ironrdp_tls::CertificateValidationCallback =
                 Arc::new(move |certificate_der, endpoint, validation_reason| {
                     let fingerprint = certificate_fingerprint(certificate_der);
-                    if !public_mode && certificate_exception_is_trusted(endpoint, &fingerprint) {
+                    if !public_mode && stock_state.trusts(endpoint, &fingerprint, validation_reason) {
                         trace_host_call("RdpWorker::TlsCertificateValidation:TrustedException");
                         return true;
                     }
@@ -12583,10 +13391,9 @@ impl Control {
                 ironrdp_agent::ipc::Response::Ok(_) => Error::from_hresult(E_FAIL),
             })?;
         let builder = ConfigBuilder::new()
+            .with_udp_transport(udp_transport)
             .with_destination(destination)
-            .with_username(settings.username.clone())
             .with_domain(settings.domain.clone())
-            .with_password(password)
             .with_desktop_width(desktop_width)
             .with_desktop_height(desktop_height)
             .with_color_depth(settings.color_depth)
@@ -12601,7 +13408,7 @@ impl Control {
             )
             .with_client_build(client_build)
             .with_client_dir(client_dir)
-            .with_client_name(client_name)
+            .with_client_name(client_name.clone())
             .with_platform(MajorPlatformType::WINDOWS)
             .with_keyboard_type(keyboard_type)
             .with_keyboard_subtype(keyboard_subtype)
@@ -12625,9 +13432,6 @@ impl Control {
             .with_use_redirection_server_name(use_redirection_server_name)
             .with_certificate_validation(certificate_validation)
             .with_egfx_persistent_cache(if bitmap_persistence { default_cache_path() } else { None })
-            // The GDI presenter has no hardware-cursor overlay, so cursor updates must be
-            // composited into the decoded framebuffer before it receives image events.
-            .with_pointer_software_rendering(true)
             .with_location_redirection(extended.enable_location_redirection)
             .with_max_touch_contacts(extended.max_touch_contacts)
             .with_audio_output_device(extended_properties::audio_device_selector(
@@ -12645,10 +13449,22 @@ impl Control {
             .with_webauthn_parent_hwnd(hwnd.0 as isize)
             .with_rdpdr(rdpdr_enabled)
             .with_smartcard(redirect_smart_cards)
+            // UNTESTED: USB channel startup and driver claims require real hardware; verify backend failures
+            // and remote device access with WinUSB or TSUSB when changing this wiring.
+            .with_usb_redirection(usb_redirection)
             // SAFETY: the control creates its camera collection from `CameraRedirConfigCollection`.
             .with_cameras(
                 unsafe { AsImpl::<CameraRedirConfigCollection>::as_impl(&self.camera_collection) }.camera_config(),
             );
+        let builder = if let Some(identity) = smart_card_identity {
+            builder.with_credentials(Credentials::SmartCard {
+                pin: password,
+                config: Some(identity),
+            })
+        } else {
+            builder.with_username(settings.username.clone()).with_password(password)
+        };
+        let builder = vmconnect.apply(builder, vmconnect_current_user)?;
         let builder = if let Some(topology) = &monitor_topology {
             builder
                 .with_monitor_layout(topology.client_monitor_data())
@@ -12686,11 +13502,15 @@ impl Control {
         } else {
             builder
         };
-        let builder = if let Some(kerberos_config) = self.rpc_kerberos_config.borrow_mut().take() {
-            builder.with_kerberos_config(kerberos_config)
-        } else {
-            builder
-        };
+        let builder = extended.apply_authentication(
+            builder,
+            self.rpc_kerberos_config.borrow_mut().take(),
+            &client_name,
+            match &transport {
+                ActiveXTransport::Gateway { endpoint, .. } => Some(endpoint.as_str()),
+                _ => None,
+            },
+        )?;
         let builder = if let Some(callback) = certificate_validation_callback {
             builder.with_certificate_validation_callback(callback)
         } else {
@@ -12750,13 +13570,19 @@ impl Control {
                 endpoint,
                 username,
                 password,
-            } => builder
-                .with_transport(TransportKind::Gateway {
-                    endpoint,
-                    prefer_direct: false,
-                })
-                .with_gateway_username(username)
-                .with_gateway_password(password),
+                smart_card,
+            } => {
+                let builder = builder
+                    .with_transport(TransportKind::Gateway {
+                        endpoint,
+                        prefer_direct: false,
+                    })
+                    .with_gateway_username(username);
+                match smart_card {
+                    Some(smart_card) => builder.with_gateway_smart_card(*smart_card),
+                    None => builder.with_gateway_password(password),
+                }
+            }
             ActiveXTransport::RDCleanPath(rdcleanpath) => builder
                 .with_transport(TransportKind::RDCleanPath { url: rdcleanpath.url })
                 .with_rdcleanpath_token(rdcleanpath.auth_token),
@@ -12764,6 +13590,7 @@ impl Control {
         let builder = dvc_plugin_paths
             .into_iter()
             .fold(builder, |builder, path| builder.with_dvc_plugin(path));
+        let builder = plugins::configure_plugins(builder, &plugin_dlls, redirect_webauthn);
         let builder = builder.with_static_channel_instances(move |_| {
             static_channels
                 .iter()
@@ -12782,7 +13609,7 @@ impl Control {
         } else {
             builder
         };
-        let config = builder
+        let config = crate::cursor::configure(builder)
             .build()
             .map_err(|error| Error::new(E_INVALIDARG, format!("invalid RDP configuration: {error}")))?;
         *self.configured_monitor_topology.borrow_mut() = monitor_topology;
@@ -12794,7 +13621,13 @@ impl Control {
         let rpc_destination = config.destination().to_string();
         drop(settings);
         let (output_sender, mut output_receiver) = output_channel(32);
-        let client = RdpClient::new(config, output_sender).with_desktop_updates();
+        let server_error_info = Arc::new(Mutex::new(None));
+        let pending_error_info = Arc::clone(&server_error_info);
+        let client = RdpClient::new(config, output_sender)
+            .with_desktop_updates()
+            .with_server_error_info_handler(Box::new(move |info| {
+                *pending_error_info.lock().expect("server error info lock") = Some(info);
+            }));
         let client = if let Some(maximum_attempts) = auto_reconnect_maximum_attempts {
             client.with_auto_reconnect(maximum_attempts)
         } else {
@@ -12904,6 +13737,39 @@ impl Control {
                                             }
                                         };
                                         match output {
+                                            RdpOutputEvent::PointerBitmap(pointer) => {
+                                                if !queue_worker_event(
+                                                    &worker_events,
+                                                    &worker_event_posted,
+                                                    hwnd,
+                                                    WorkerEvent::PointerBitmap { generation, pointer },
+                                                ) {
+                                                    break;
+                                                }
+                                            }
+                                            RdpOutputEvent::PointerPosition { x, y } => {
+                                                if !queue_worker_event(
+                                                    &worker_events,
+                                                    &worker_event_posted,
+                                                    hwnd,
+                                                    WorkerEvent::PointerPosition { generation, x, y },
+                                                ) {
+                                                    break;
+                                                }
+                                            }
+                                            RdpOutputEvent::PointerHidden | RdpOutputEvent::PointerDefault => {
+                                                if !queue_worker_event(
+                                                    &worker_events,
+                                                    &worker_event_posted,
+                                                    hwnd,
+                                                    WorkerEvent::PointerHidden {
+                                                        generation,
+                                                        hidden: matches!(output, RdpOutputEvent::PointerHidden),
+                                                    },
+                                                ) {
+                                                    break;
+                                                }
+                                            }
                                             RdpOutputEvent::Image { buffer, width, height } => {
                                                 if let Some(update) =
                                                     FrameUpdate::full(buffer, width.get(), height.get())
@@ -13002,6 +13868,14 @@ impl Control {
                                                     break;
                                                 }
                                             }
+                                            RdpOutputEvent::Authentication { certificate, kerberos } => {
+                                                queue_worker_event(
+                                                    &worker_events,
+                                                    &worker_event_posted,
+                                                    hwnd,
+                                                    WorkerEvent::Authentication { generation, certificate, kerberos },
+                                                );
+                                            }
                                             RdpOutputEvent::Connected => {
                                                 queue_worker_event(
                                                     &worker_events,
@@ -13046,6 +13920,11 @@ impl Control {
                                             RdpOutputEvent::PostLogonDisplayRedraw => {
                                                 trace_host_call("RdpWorker::PostLogonDisplayRedraw");
                                             }
+                                            // The control exposes no event for these notifications.
+                                            RdpOutputEvent::KeyboardIndicators(_)
+                                            | RdpOutputEvent::KeyboardImeStatus(_)
+                                            | RdpOutputEvent::PlaySound(_)
+                                            | RdpOutputEvent::ServerStatus(_) => {}
                                             RdpOutputEvent::MalformedBitmapDisplayRedraw => {
                                                 trace_host_call("RdpWorker::MalformedBitmapDisplayRedraw");
                                             }
@@ -13155,13 +14034,15 @@ impl Control {
                                             }
                                             RdpOutputEvent::Terminated(result) => {
                                                 terminal_received = true;
+                                                let server_error_info =
+                                                    server_error_info.lock().expect("server error info lock").take();
                                                 match &result {
                                                     Ok(_) => trace_host_call("RdpWorker::Terminated:Graceful"),
                                                     Err(error) => trace_session_failure(error),
                                                 }
                                                 if !connection_failed {
                                                     let disconnect = match result {
-                                                        Ok(reason) => DisconnectInfo::from_graceful_disconnect(&reason),
+                                                        Ok(reason) => DisconnectInfo::from_graceful_disconnect(&reason, server_error_info),
                                                         Err(error) => DisconnectInfo::from_session_failure(&error),
                                                     };
                                                     queue_worker_event(
@@ -13288,6 +14169,7 @@ impl Control {
         self.rdpei_input_state.set(RdpeiInputState::default());
         self.pending_rdpei_events.borrow_mut().clear();
         self.pointer_routes.borrow_mut().clear();
+        self.super_pan_offset.set((0, 0));
         self.state.set(ConnectionState::Connecting);
         self.fire_event(DISPID_ON_CONNECTING, &[]);
         if self.state.get() == ConnectionState::Connecting {
@@ -13588,6 +14470,9 @@ impl Control {
                     format!("unable to initialize Windows clipboard redirection: {error}"),
                 )
             })?;
+        // UNTESTED: Active sessions must announce local clipboard changes for hosted controls.
+        // Verify local-to-remote clipboard updates while the host is focused when changing this.
+        backend.set_announce_while_active(true);
         let factory = backend.backend_factory();
         *self.clipboard_backend.borrow_mut() = Some(backend);
         trace_host_call("ActiveXClipboard::Started");
@@ -13889,18 +14774,28 @@ impl Control {
     }
 
     fn cancel_pending_display_resize(&self, window: HWND) {
-        let had_pending_resize = self.pending_display_resize.replace(None).is_some();
-        unsafe {
-            let _ = KillTimer(Some(window), DISPLAY_RESIZE_TIMER_ID);
-        }
+        let had_pending_resize = self.pending_display_resize.get().is_some();
+        self.discard_pending_display_resize(window);
         if had_pending_resize {
             trace_host_call("Renderer::DisplayResizeMinimized");
+        }
+    }
+
+    fn discard_pending_display_resize(&self, window: HWND) {
+        self.pending_display_resize.set(None);
+        unsafe {
+            let _ = KillTimer(Some(window), DISPLAY_RESIZE_TIMER_ID);
         }
     }
 
     fn schedule_display_resize(&self, window: HWND, size_kind: usize) {
         if size_kind == SIZE_MINIMIZED as usize {
             self.cancel_pending_display_resize(window);
+            return;
+        }
+
+        if input_policy::super_pan_enabled(self) {
+            self.discard_pending_display_resize(window);
             return;
         }
 
@@ -13937,7 +14832,7 @@ impl Control {
         let Some(layout) = self.pending_display_resize.take() else {
             return;
         };
-        if self.state.get() != ConnectionState::Connected {
+        if self.state.get() != ConnectionState::Connected || input_policy::super_pan_enabled(self) {
             return;
         }
 
@@ -13997,6 +14892,7 @@ impl Control {
         self.next_frame_sequence.set(sequence);
         let dirty_region = update.region.clone();
         *self.frame.borrow_mut() = Some(frame);
+        self.refresh_pointer();
         let layout_generation = self.presentation_layout_generation.get();
         if layout_generation != 0 && self.traced_frame_layout_generation.replace(layout_generation) != layout_generation
         {
@@ -14017,9 +14913,12 @@ impl Control {
     }
 
     fn clear_frame(&self) {
+        self.pointer_warp.set(None);
+        self.replace_pointer(crate::cursor::Pointer::Default);
         self.screen_updates_suspended.set(false);
         self.suspended_frame.borrow_mut().take();
         let had_frame = self.frame.borrow_mut().take().is_some();
+        self.refresh_pointer();
         self.presentation_surface.borrow_mut().take();
         self.presentation_backbuffer.borrow_mut().take();
         if !had_frame {
@@ -14116,25 +15015,14 @@ impl Control {
                     }
                     let (destination_x, destination_y, destination_width, destination_height) =
                         self.frame_viewport(&client_rect, frame.width, frame.height);
-                    if !unsafe {
-                        StretchBlt(
-                            backbuffer.device_context,
-                            destination_x,
-                            destination_y,
-                            destination_width,
-                            destination_height,
-                            Some(surface.device_context),
-                            0,
-                            0,
-                            i32::from(frame.width),
-                            i32::from(frame.height),
-                            SRCCOPY,
-                        )
-                    }
-                    .as_bool()
-                    {
+                    if let Err(error) = crate::gdi::stretch_color_bitmap(
+                        backbuffer.device_context,
+                        (destination_x, destination_y, destination_width, destination_height),
+                        surface.device_context,
+                        (0, 0, i32::from(frame.width), i32::from(frame.height)),
+                    ) {
                         trace_host_call("Renderer::PaintFrameFailed");
-                        tracing::debug!("Unable to paint the ActiveX retained presentation surface");
+                        tracing::debug!(?error, "Unable to paint the ActiveX retained presentation surface");
                     }
                 }
             }
@@ -14211,10 +15099,8 @@ impl Control {
             return;
         }
 
-        if let Some(sender) = self.input_sender.borrow().as_ref()
-            && sender.try_send(RdpInputEvent::FastPath(fast_path)).is_err()
-        {
-            tracing::warn!("Unable to enqueue ActiveX input for the RDP session");
+        if let Some(sender) = self.input_sender.borrow().as_ref() {
+            send_input_event(sender, RdpInputEvent::FastPath(fast_path));
         }
     }
 
@@ -14386,6 +15272,17 @@ impl Control {
             PT_PEN => rdpei.pen,
             _ => return false,
         };
+        if message == WM_POINTERDOWN
+            && (accepted || input_policy::local_mouse_input_enabled(self) && !self.suppress_mouse_for_touch())
+            && let Err(error) = unsafe { SetFocus(Some(window)) }
+        {
+            tracing::debug!(?error, "Unable to focus ActiveX rendering window for pointer input");
+        }
+        if !matches!(message, WM_POINTERLEAVE | WM_POINTERCAPTURECHANGED)
+            && !input_policy::local_input_enabled(self, window)
+        {
+            return true;
+        }
         let leaving = (info.pointerFlags & POINTER_FLAG_INRANGE).0 == 0
             || (info.pointerFlags & POINTER_FLAG_CANCELED).0 != 0
             || matches!(message, WM_POINTERLEAVE | WM_POINTERCAPTURECHANGED);
@@ -14610,12 +15507,6 @@ impl Control {
             });
         }
 
-        if (latest.pointerInfo.pointerFlags & POINTER_FLAG_DOWN).0 != 0
-            && let Err(error) = unsafe { SetFocus(Some(window)) }
-        {
-            tracing::debug!(?error, "Unable to focus ActiveX rendering window for pen input");
-        }
-
         // Pen input is read per pointer, so `SkipPointerFrameMessages` would drop other pens of the same frame.
         self.send_pen_event_with(|tracker| tracker.process_samples(&samples, now_us));
         true
@@ -14673,7 +15564,7 @@ impl Control {
         let shortcut: &[Scancode] = match action {
             REMOTE_SESSION_ACTION_CHARMS => &[Scancode::from_u8(true, 0x5b), Scancode::from_u8(false, 0x2e)],
             REMOTE_SESSION_ACTION_APPBAR => &[Scancode::from_u8(true, 0x5b), Scancode::from_u8(false, 0x2c)],
-            REMOTE_SESSION_ACTION_SNAP => return Err(Error::from_hresult(E_NOTIMPL)),
+            REMOTE_SESSION_ACTION_SNAP => return Ok(()),
             REMOTE_SESSION_ACTION_START_SCREEN => &[Scancode::from_u8(true, 0x5b)],
             REMOTE_SESSION_ACTION_APP_SWITCH => &[Scancode::from_u8(false, 0x38), Scancode::from_u8(false, 0x0f)],
             REMOTE_SESSION_ACTION_ACTION_CENTER => &[Scancode::from_u8(true, 0x5b), Scancode::from_u8(false, 0x1e)],
@@ -14733,7 +15624,9 @@ impl Control {
     }
 
     fn release_input(&self) {
+        self.pointer_warp.set(None);
         input_policy::release_relative_mouse(self);
+        input_policy::release_super_pan(self);
         self.release_touch_contacts();
         self.release_pen_contacts();
         // Pointers that leave while the window has no focus never report it.
@@ -14748,6 +15641,148 @@ impl Control {
         {
             tracing::warn!("Unable to enqueue ActiveX input release for the RDP session");
         }
+    }
+
+    fn set_pointer(&self, window: HWND, mut position: POINT) -> bool {
+        if !unsafe { ScreenToClient(window, &mut position) }.as_bool() {
+            return false;
+        }
+        let cursor = if self.mouse_position(window, position.x, position.y).is_some() {
+            self.pointer.borrow().handle()
+        } else {
+            crate::cursor::Pointer::Default.handle()
+        };
+        let cursor = match cursor {
+            Ok(cursor) => cursor,
+            Err(error) => {
+                tracing::warn!(?error, "Unable to select the native pointer");
+                return false;
+            }
+        };
+        unsafe { SetCursor(cursor) };
+        true
+    }
+
+    fn replace_pointer(&self, pointer: crate::cursor::Pointer) {
+        let previous = self.pointer.replace(pointer);
+        self.refresh_pointer();
+        drop(previous);
+    }
+
+    fn refresh_pointer(&self) {
+        let mut position = POINT::default();
+        if unsafe { GetCursorPos(&mut position) }.is_err() {
+            return;
+        }
+        let window = unsafe { WindowFromPoint(position) };
+        if window.0.is_null() {
+            return;
+        }
+        if window == self.activex_window.get() {
+            self.set_pointer(window, position);
+        } else if self
+            .rail_windows
+            .borrow()
+            .windows
+            .values()
+            .any(|projected| projected.hwnd == window)
+        {
+            unsafe {
+                SendMessageW(
+                    window,
+                    WM_SETCURSOR,
+                    Some(WPARAM(window.0 as usize)),
+                    Some(LPARAM(HTCLIENT as isize)),
+                )
+            };
+        }
+    }
+
+    fn move_native_pointer(&self, x: u16, y: u16) -> bool {
+        let mut current = POINT::default();
+        // Server warps must not pull the pointer out of another application or the local chrome.
+        if self.state.get() != ConnectionState::Connected
+            || !input_policy::server_mouse_moves_enabled(self)
+            || unsafe { GetCursorPos(&mut current) }.is_err()
+        {
+            return false;
+        }
+        let window = unsafe { WindowFromPoint(current) };
+        if window.0.is_null()
+            || unsafe { GetAncestor(window, GA_ROOT) } != unsafe { GetForegroundWindow() }
+            || !unsafe { ScreenToClient(window, &mut current) }.as_bool()
+        {
+            return false;
+        }
+        let position = if window == self.activex_window.get() {
+            self.mouse_position(window, current.x, current.y)
+                .and_then(|_| self.native_pointer_position(window, x, y))
+        } else {
+            self.rail_windows
+                .borrow()
+                .windows
+                .values()
+                .find(|projected| projected.hwnd == window)
+                .and_then(|projected| {
+                    projected_rail_mouse_position(&projected.context, window, current.x, current.y)
+                        .and_then(|_| projected_rail_pointer_position(&projected.context, window, x, y))
+                })
+        };
+        let Some(client_position) = position else {
+            return false;
+        };
+        let mut position = client_position;
+        if !unsafe { ClientToScreen(window, &mut position) }.as_bool() {
+            tracing::warn!("Unable to map the server pointer to screen coordinates");
+            return false;
+        }
+        if unsafe { WindowFromPoint(position) } != window {
+            return false;
+        }
+        self.pointer_warp.set(Some((window, client_position)));
+        // UNTESTED: an active input desktop must accept this warp without drawing into the frame.
+        // The inactive-desktop fixture checks mapping and rejection, not physical pointer movement.
+        if let Err(error) = unsafe { SetCursorPos(position.x, position.y) } {
+            self.pointer_warp.set(None);
+            tracing::warn!(?error, "Unable to apply the server pointer position");
+            return false;
+        }
+        true
+    }
+
+    fn native_pointer_position(&self, window: HWND, x: u16, y: u16) -> Option<POINT> {
+        let frame = self.frame.borrow();
+        let frame = frame.as_ref()?;
+        if !(x < frame.width && y < frame.height) {
+            return None;
+        }
+        let mut client = RECT::default();
+        unsafe { GetClientRect(window, &mut client) }.ok()?;
+        let (left, top, width, height) = self.frame_viewport(&client, frame.width, frame.height);
+        let x = i64::from(left)
+            + i64::from(crate::cursor::map_coordinate(
+                i32::from(x),
+                i32::from(frame.width),
+                width,
+            )?);
+        let y = i64::from(top)
+            + i64::from(crate::cursor::map_coordinate(
+                i32::from(y),
+                i32::from(frame.height),
+                height,
+            )?);
+        // Zoom can crop the remote desktop; an offscreen position must not escape the client area.
+        if !(i64::from(client.left) <= x
+            && x < i64::from(client.right)
+            && i64::from(client.top) <= y
+            && y < i64::from(client.bottom))
+        {
+            return None;
+        }
+        Some(POINT {
+            x: i32::try_from(x).ok()?,
+            y: i32::try_from(y).ok()?,
+        })
     }
 
     fn mouse_position(&self, window: HWND, x: i32, y: i32) -> Option<MousePosition> {
@@ -14781,11 +15816,13 @@ impl Control {
         let client_height = (client_rect.bottom - client_rect.top).max(1);
         let compatibility = self.compatibility.borrow();
         let zoom_level = i64::from(compatibility.zoom_level);
+        let super_pan = input_policy::super_pan_enabled(self);
         let fit_to_client = compatibility.smart_sizing
-            || native_shell_presentation_enabled(
-                native_mstsc_shell_integration_enabled(),
-                self.native_mstsc_shell_window().is_some(),
-            );
+            || !super_pan
+                && native_shell_presentation_enabled(
+                    native_mstsc_shell_integration_enabled(),
+                    self.native_mstsc_shell_window().is_some(),
+                );
         let (base_width, base_height) = if fit_to_client {
             let scale_width = i64::from(client_width) * i64::from(frame_height);
             let scale_height = i64::from(client_height) * i64::from(frame_width);
@@ -14799,6 +15836,23 @@ impl Control {
         };
         let width = (base_width * zoom_level / 100).clamp(1, i64::from(i32::MAX)) as i32;
         let height = (base_height * zoom_level / 100).clamp(1, i64::from(i32::MAX)) as i32;
+        if super_pan {
+            let (x, y) = self.super_pan_offset.get();
+            return (
+                if client_width < width {
+                    -x.clamp(0, width - client_width)
+                } else {
+                    (client_width - width) / 2
+                },
+                if client_height < height {
+                    -y.clamp(0, height - client_height)
+                } else {
+                    (client_height - height) / 2
+                },
+                width,
+                height,
+            );
+        }
         ((client_width - width) / 2, (client_height - height) / 2, width, height)
     }
 
@@ -14839,7 +15893,7 @@ impl Control {
         }
     }
 
-    fn release_mouse_capture_if_idle(&self) {
+    fn release_mouse_capture_if_idle(&self, window: HWND) {
         let has_pressed_buttons = {
             let input_database = self.input_database.borrow();
             [
@@ -14853,19 +15907,80 @@ impl Control {
             .any(|button| input_database.is_mouse_button_pressed(button))
         };
 
-        if !has_pressed_buttons && unsafe { ReleaseCapture() }.is_err() {
-            tracing::debug!("Unable to release ActiveX mouse capture");
+        if !has_pressed_buttons
+            && !window.0.is_null()
+            && unsafe { GetCapture() } == window
+            && let Err(error) = unsafe { ReleaseCapture() }
+        {
+            tracing::debug!(?error, "Unable to release ActiveX mouse capture");
         }
     }
 
     fn handle_activex_window_message(&self, window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
+        let local_input = matches!(
+            message,
+            WM_KEYDOWN
+                | WM_SYSKEYDOWN
+                | WM_KEYUP
+                | WM_SYSKEYUP
+                | WM_MOUSEMOVE
+                | WM_LBUTTONDOWN
+                | WM_LBUTTONUP
+                | WM_RBUTTONDOWN
+                | WM_RBUTTONUP
+                | WM_MBUTTONDOWN
+                | WM_MBUTTONUP
+                | WM_XBUTTONDOWN
+                | WM_XBUTTONUP
+                | WM_MOUSEWHEEL
+                | WM_MOUSEHWHEEL
+                | windows::Win32::UI::WindowsAndMessaging::WM_INPUT
+        );
+        if matches!(
+            message,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+        ) && input_policy::local_mouse_input_enabled(self)
+            && !self.suppress_mouse_for_touch()
+            && let Err(error) = unsafe { SetFocus(Some(window)) }
+        {
+            tracing::debug!(?error, "Unable to focus ActiveX rendering window");
+        }
+        if local_input && !input_policy::local_input_enabled(self, window) {
+            if matches!(message, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP) {
+                self.release_mouse_capture_if_idle(window);
+            }
+            // Background input policy governs remote input only, so local connection bar UI still responds.
+            if message == WM_MOUSEMOVE && i32::from((lparam.0 >> 16) as i16) <= 4 {
+                self.expose_connection_bar();
+            }
+            return message != windows::Win32::UI::WindowsAndMessaging::WM_INPUT;
+        }
         match message {
+            WM_SETCURSOR if lparam.0 & 0xffff == HTCLIENT as isize && wparam.0 == window.0 as usize => {
+                let mut position = POINT::default();
+                unsafe { GetCursorPos(&mut position) }.is_ok() && self.set_pointer(window, position)
+            }
+            input_policy::WM_UPDATE_INPUT_POLICY => {
+                if !input_policy::local_input_enabled(self, window) {
+                    self.release_input();
+                }
+                input_policy::update_super_pan(self, window);
+                true
+            }
             WM_UPDATE_CONNECTION_BAR => {
                 self.update_connection_bar();
                 true
             }
             WM_SHOWWINDOW => {
                 self.renderer_visibility_changed(wparam.0 != 0);
+                if wparam.0 != 0
+                    && let Err(error) = input_policy::post_input_policy_update(window)
+                {
+                    tracing::warn!(
+                        ?error,
+                        "Unable to refresh ActiveX input policy after showing the renderer"
+                    );
+                }
                 false
             }
             WM_DPICHANGED => {
@@ -14892,6 +16007,7 @@ impl Control {
                     self.cancel_pending_display_resize(window);
                 }
                 self.renderer_geometry_changed();
+                input_policy::update_super_pan(self, window);
                 false
             }
             WM_TIMER if wparam.0 == RDPEI_INPUT_RETRY_TIMER_ID => {
@@ -14911,10 +16027,10 @@ impl Control {
                 true
             }
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
-                // A hotkey's key-up needs no handling: its key-down never reached the session.
-                if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN)
-                    && input_policy::handle_hotkey_message(self, window, wparam, lparam)
-                {
+                if message == WM_KEYDOWN {
+                    input_policy::handle_keyboard_hook_toggle(self, wparam);
+                }
+                if input_policy::handle_hotkey_message(self, window, message, wparam, lparam) {
                     return true;
                 }
                 let lparam = lparam.0 as u32;
@@ -14930,13 +16046,25 @@ impl Control {
                 ) {
                     return true;
                 }
+                let key_down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+                let held = key_down && lparam & 0x4000_0000 != 0 && input_database.is_key_pressed(scancode);
                 drop(input_database);
                 drop(compatibility);
-                let operation = match message {
-                    WM_KEYDOWN | WM_SYSKEYDOWN => Operation::KeyPressed(scancode),
-                    _ => Operation::KeyReleased(scancode),
+                // A key-down message coalesces its typematic repeats into the low word's count.
+                let mut repeats = if key_down {
+                    usize::from((lparam & 0xffff) as u16).max(1)
+                } else {
+                    0
                 };
-                self.apply_input([operation]);
+                if !held {
+                    self.apply_input([key_operation(message, scancode)]);
+                    repeats = repeats.saturating_sub(1);
+                }
+                if repeats != 0
+                    && let Some(sender) = self.input_sender.borrow().as_ref()
+                {
+                    send_key_repeats(sender, scancode, repeats);
+                }
                 true
             }
             WM_POINTERENTER
@@ -14954,6 +16082,9 @@ impl Control {
                 }
                 let x = i32::from(lparam.0 as i32 as i16);
                 let y = i32::from((lparam.0 >> 16) as i16);
+                if crate::cursor::consume_warp(&self.pointer_warp, window, POINT { x, y }) {
+                    return true;
+                }
                 if let Some(position) = self.mouse_position(window, x, y) {
                     self.apply_input([Operation::MouseMove(position)]);
                 }
@@ -14962,9 +16093,6 @@ impl Control {
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
                 if !input_policy::local_mouse_input_enabled(self) || self.suppress_mouse_for_touch() {
                     return true;
-                }
-                if let Err(error) = unsafe { SetFocus(Some(window)) } {
-                    tracing::debug!(?error, "Unable to focus ActiveX rendering window");
                 }
                 unsafe {
                     SetCapture(window);
@@ -14991,7 +16119,7 @@ impl Control {
                     _ => MouseButton::X2,
                 };
                 self.apply_mouse_operation(window, lparam, Operation::MouseButtonReleased(button));
-                self.release_mouse_capture_if_idle();
+                self.release_mouse_capture_if_idle(window);
                 true
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
@@ -15013,16 +16141,39 @@ impl Control {
                 true
             }
             windows::Win32::UI::WindowsAndMessaging::WM_INPUT => {
-                input_policy::handle_raw_input(self, lparam);
+                input_policy::handle_raw_input(self, window, lparam);
                 // DefWindowProc releases the raw input buffer.
                 false
             }
-            WM_CANCELMODE | WM_ENABLE if wparam.0 == 0 => {
+            WM_CANCELMODE if wparam.0 == 0 => {
+                self.release_input();
+                input_policy::update_super_pan(self, window);
+                false
+            }
+            WM_ENABLE if wparam.0 == 0 => {
                 self.release_input();
                 false
             }
-            WM_KILLFOCUS | WM_CAPTURECHANGED => {
+            WM_SETFOCUS => {
+                if let Err(error) = input_policy::capture_windows_keys(window) {
+                    tracing::error!(?error, "Unable to capture ActiveX Windows-key shortcuts");
+                }
+                input_policy::update_super_pan(self, window);
+                false
+            }
+            WM_ENABLE => {
+                input_policy::update_super_pan(self, window);
+                false
+            }
+            WM_KILLFOCUS => {
+                input_policy::release_windows_key_hook(window);
                 self.release_input();
+                self.release_mouse_capture_if_idle(window);
+                true
+            }
+            WM_CAPTURECHANGED => {
+                self.release_input();
+                input_policy::update_super_pan(self, window);
                 true
             }
             _ => false,
@@ -15923,12 +17074,24 @@ impl IMsRdpClientNonScriptable3_Impl for Control_Impl {
         )
     }
 
-    unsafe fn put_NegotiateSecurityLayer(&self, _value: i16) -> Result<()> {
-        unsupported()
+    unsafe fn put_NegotiateSecurityLayer(&self, value: i16) -> Result<()> {
+        let mut compatibility = self.compatibility.borrow_mut();
+        active_x_connection_settings_mutable(self.state.get(), &compatibility)?;
+        compatibility
+            .vmconnect
+            .set_negotiate_security_layer(value != VARIANT_FALSE.0);
+        Ok(())
     }
 
     unsafe fn get_NegotiateSecurityLayer(&self, value: *mut i16) -> Result<()> {
-        unsupported_out(value)
+        write_out(
+            value,
+            if self.compatibility.borrow().vmconnect.negotiate_security_layer() {
+                VARIANT_TRUE.0
+            } else {
+                VARIANT_FALSE.0
+            },
+        )
     }
 
     unsafe fn put_EnableCredSspSupport(&self, value: i16) -> Result<()> {
@@ -16378,6 +17541,26 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
                 return Ok(());
             }
         }
+        if name.eq_ignore_ascii_case("KerbCertificateLogon") || name.eq_ignore_ascii_case("PasswordContainsSCardPin") {
+            if value.is_null() {
+                return Err(Error::from_hresult(E_POINTER));
+            }
+            let header = variant_header(unsafe { &*value });
+            let enabled = match header.vt {
+                VT_BOOL => unsafe { header.Anonymous.boolVal }.0 != 0,
+                VT_I4 => (unsafe { header.Anonymous.lVal }) != 0,
+                VT_UI4 => (unsafe { header.Anonymous.ulVal }) != 0,
+                _ => return Err(Error::from_hresult(DISP_E_TYPEMISMATCH)),
+            };
+            let mut compatibility = self.compatibility.borrow_mut();
+            active_x_connection_settings_mutable(self.state.get(), &compatibility)?;
+            if name.eq_ignore_ascii_case("KerbCertificateLogon") {
+                compatibility.kerb_certificate_logon = enabled;
+            } else {
+                compatibility.password_contains_scard_pin = enabled;
+            }
+            return Ok(());
+        }
         if name.eq_ignore_ascii_case(ACTIVEX_RDCLEANPATH_URL_PROPERTY) {
             if value.is_null() {
                 return Err(Error::from_hresult(E_POINTER));
@@ -16423,10 +17606,10 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
             if value.is_null() {
                 return Err(Error::from_hresult(E_POINTER));
             }
-            if !variant_bool(unsafe { &*value }, ptr::null_mut())? {
-                return Err(Error::from_hresult(E_NOTIMPL));
-            }
-            // IronRDP's ActiveX client exposes no UDP transport, so the only truthful value is true.
+            let enabled = !variant_bool(unsafe { &*value }, ptr::null_mut())?;
+            let mut compatibility = self.compatibility.borrow_mut();
+            active_x_connection_settings_mutable(self.state.get(), &compatibility)?;
+            compatibility.udp_transport = enabled;
             trace_host_call("IMsRdpExtendedSettings::put_DisableUdpTransport");
             return Ok(());
         }
@@ -16450,6 +17633,14 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
             active_x_connection_settings_mutable(self.state.get(), &compatibility)?;
             compatibility.autologon = Some(autologon);
             trace_host_call("IMsRdpExtendedSettings::put_IronRdpAutoLogon");
+            return Ok(());
+        }
+        if name.eq_ignore_ascii_case(ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY) {
+            if value.is_null() {
+                return Err(Error::from_hresult(E_POINTER));
+            }
+            self.compatibility.borrow_mut().host_reports_failures = variant_bool(unsafe { &*value }, ptr::null_mut())?;
+            trace_host_call("IMsRdpExtendedSettings::put_IronRdpHostReportsFailures");
             return Ok(());
         }
         if name.eq_ignore_ascii_case(ACTIVEX_REMOTE_PROGRAM_MODE_PROPERTY) {
@@ -16641,6 +17832,15 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
     unsafe fn get_Property(&self, name: Bstr, value: *mut VARIANT) -> Result<()> {
         trace_host_call("IMsRdpExtendedSettings::get_Property");
         let name = string_from_bstr(name)?;
+        if name.eq_ignore_ascii_case("KerbCertificateLogon") || name.eq_ignore_ascii_case("PasswordContainsSCardPin") {
+            let compatibility = self.compatibility.borrow();
+            let enabled = if name.eq_ignore_ascii_case("KerbCertificateLogon") {
+                compatibility.kerb_certificate_logon
+            } else {
+                compatibility.password_contains_scard_pin
+            };
+            return write_out(value, variant_bool_value(enabled));
+        }
         if name.eq_ignore_ascii_case("ZoomLevel") {
             trace_host_call("IMsRdpExtendedSettings::get_ZoomLevel");
             return write_out(value, variant_i32(self.compatibility.borrow().zoom_level));
@@ -16669,7 +17869,7 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
         }
         if name.eq_ignore_ascii_case("DisableUdpTransport") {
             trace_host_call("IMsRdpExtendedSettings::get_DisableUdpTransport");
-            return write_out(value, variant_bool_value(true));
+            return write_out(value, variant_bool_value(!self.compatibility.borrow().udp_transport));
         }
         if name.eq_ignore_ascii_case(ACTIVEX_ENABLE_TLS_PROPERTY) {
             trace_host_call("IMsRdpExtendedSettings::get_IronRdpEnableTls");
@@ -16683,6 +17883,13 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
             return write_out(
                 value,
                 variant_bool_value(self.compatibility.borrow().autologon.unwrap_or(false)),
+            );
+        }
+        if name.eq_ignore_ascii_case(ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY) {
+            trace_host_call("IMsRdpExtendedSettings::get_IronRdpHostReportsFailures");
+            return write_out(
+                value,
+                variant_bool_value(self.compatibility.borrow().host_reports_failures),
             );
         }
         if name.eq_ignore_ascii_case(ACTIVEX_REMOTE_PROGRAM_MODE_PROPERTY) {
@@ -18534,10 +19741,14 @@ fn queue_worker_event(
             }
         }
         WorkerEvent::RailWindowingOrders { .. }
+        | WorkerEvent::Authentication { .. }
         | WorkerEvent::RailExecuteResult { .. }
         | WorkerEvent::RailExecuteFailed { .. }
         | WorkerEvent::RdpeiInputState { .. }
         | WorkerEvent::ServerInputFlags { .. }
+        | WorkerEvent::PointerHidden { .. }
+        | WorkerEvent::PointerBitmap { .. }
+        | WorkerEvent::PointerPosition { .. }
         | WorkerEvent::SessionNotification { .. }
         | WorkerEvent::RailControl { .. }
         | WorkerEvent::RailWindowSurfaces { .. }
@@ -18682,6 +19893,7 @@ fn acquire_connection_bar_class() -> Result<()> {
         let instance = unsafe { GetModuleHandleW(None) }?;
         let class = WNDCLASSW {
             lpfnWndProc: Some(connection_bar_window_proc),
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
             hInstance: windows::Win32::Foundation::HINSTANCE(instance.0),
             lpszClassName: w!("IronRDP.ActiveX.ConnectionBar"),
             ..Default::default()
@@ -18757,6 +19969,7 @@ fn acquire_connection_health_class() -> Result<()> {
         let instance = unsafe { GetModuleHandleW(None) }?;
         let class = WNDCLASSW {
             lpfnWndProc: Some(connection_health_window_proc),
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
             hInstance: windows::Win32::Foundation::HINSTANCE(instance.0),
             lpszClassName: w!("IronRDP.ActiveX.ConnectionHealth"),
             ..Default::default()
@@ -18985,6 +20198,7 @@ unsafe extern "system" fn renderer_window_proc(hwnd: HWND, message: u32, wparam:
             LRESULT(0)
         }
         WM_NCDESTROY => {
+            input_policy::release_windows_key_hook(hwnd);
             let context = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ControlWindowContext;
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -19020,7 +20234,7 @@ unsafe extern "system" fn renderer_window_proc(hwnd: HWND, message: u32, wparam:
                 false
             };
             if handled {
-                if matches!(message, WM_XBUTTONDOWN | WM_XBUTTONUP) {
+                if matches!(message, WM_SETCURSOR | WM_XBUTTONDOWN | WM_XBUTTONUP) {
                     LRESULT(1)
                 } else {
                     LRESULT(0)
@@ -19602,8 +20816,12 @@ mod tests {
     use super::*;
     use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
     use ironrdp_pdu::rdp::capability_sets::{CodecProperty, client_codecs_capabilities};
+    use ironrdp_pdu::rdp::server_error_info::{
+        ErrorInfo, ProtocolIndependentCode, ProtocolIndependentConnectionBrokerCode, ProtocolIndependentLicensingCode,
+        RdpSpecificCode,
+    };
     use windows::Win32::System::Com::{
-        CoTaskMemFree, IAdviseSink_Impl, IMoniker, IPersist, STREAM_SEEK_SET, StructuredStorage::CreateStreamOnHGlobal,
+        IAdviseSink_Impl, IMoniker, IPersist, STREAM_SEEK_SET, StructuredStorage::CreateStreamOnHGlobal,
     };
     use windows::Win32::System::Ole::{OLECLOSE_NOSAVE, ReleaseStgMedium};
     use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
@@ -20023,6 +21241,392 @@ mod tests {
     }
 
     #[test]
+    // oracle: property round-trip.
+    fn extended_settings_smart_card_flags_round_trip() {
+        let control: IMsRdpClient10 = Control::new().into();
+        let extended = control.cast::<IMsRdpExtendedSettings>().expect("extended settings");
+        for name in ["KerbCertificateLogon", "PasswordContainsSCardPin"] {
+            let name = BSTR::from(name);
+            let mut configured = variant_bool_value(true);
+            unsafe {
+                extended.put_Property(name.as_ptr(), &mut configured).expect("set flag");
+            }
+            let mut returned = VARIANT::default();
+            unsafe {
+                extended.get_Property(name.as_ptr(), &mut returned).expect("get flag");
+            }
+            assert!(variant_bool(&returned, ptr::null_mut()).expect("Boolean flag"));
+        }
+    }
+
+    #[test]
+    // oracle: mutant smart-card setting writes leaving an armed native credential prompt.
+    fn smart_card_flags_interrupt_native_mstsc_preflight() {
+        if !native_mstsc_credential_bridge_enabled() {
+            let output = Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "control::tests::smart_card_flags_interrupt_native_mstsc_preflight",
+                    "--nocapture",
+                ])
+                .env("IRONRDP_ACTIVEX_NATIVE_MSTSC_CREDENTIAL_BRIDGE", "1")
+                .output()
+                .expect("isolated native preflight test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+
+        for name in ["KerbCertificateLogon", "PasswordContainsSCardPin"] {
+            let client: IMsRdpClient10 = Control::new().into();
+            let control = unsafe { AsImpl::<Control>::as_impl(&client) };
+            control
+                .native_mstsc_preflight
+                .set(NativeMstscPreflight::SecondEmptyProperty);
+            let extended = client.cast::<IMsRdpExtendedSettings>().expect("extended settings");
+            let mut enabled = variant_bool_value(true);
+            unsafe {
+                extended
+                    .put_Property(BSTR::from(name).as_ptr(), &mut enabled)
+                    .expect("smart-card setting");
+            }
+            assert_eq!(control.native_mstsc_preflight.get(), NativeMstscPreflight::Idle);
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::kerberos("KerbCertificateLogon")]
+    #[case::pin("PasswordContainsSCardPin")]
+    fn smart_card_flags_validate_com_arguments(#[case] name: &str) {
+        let client: IMsRdpClient10 = Control::new().into();
+        let extended = client.cast::<IMsRdpExtendedSettings>().expect("extended settings");
+        let name = BSTR::from(name);
+        unsafe {
+            assert_eq!(
+                extended
+                    .put_Property(name.as_ptr(), ptr::null_mut())
+                    .expect_err("null input")
+                    .code(),
+                E_POINTER
+            );
+            assert_eq!(
+                extended
+                    .get_Property(name.as_ptr(), ptr::null_mut())
+                    .expect_err("null output")
+                    .code(),
+                E_POINTER
+            );
+            let mut invalid = variant_bstr("not a flag".to_owned());
+            let error = extended
+                .put_Property(name.as_ptr(), &mut invalid)
+                .expect_err("string flag");
+            free_owned_bstr_variant(&mut invalid);
+            assert_eq!(error.code(), DISP_E_TYPEMISMATCH);
+            // oracle: reference Devolutions/MsRdpEx@5b601f2f6d75:dll/RdpSettings.cpp, integer flag inputs.
+            for mut integer in [variant_i32(1), variant_u32(1)] {
+                extended
+                    .put_Property(name.as_ptr(), &mut integer)
+                    .expect("integer flag");
+                let mut returned = VARIANT::default();
+                extended
+                    .get_Property(name.as_ptr(), &mut returned)
+                    .expect("get integer flag");
+                assert!(variant_bool(&returned, ptr::null_mut()).expect("Boolean flag"));
+            }
+            let mut disabled = variant_bool_value(false);
+            extended
+                .put_Property(name.as_ptr(), &mut disabled)
+                .expect("disable flag");
+            let mut returned = VARIANT::default();
+            extended
+                .get_Property(name.as_ptr(), &mut returned)
+                .expect("get disabled flag");
+            assert!(!variant_bool(&returned, ptr::null_mut()).expect("Boolean flag"));
+            let control = AsImpl::<Control>::as_impl(&client);
+            control.compatibility.borrow_mut().connection_settings_sealed = true;
+            let mut enabled = variant_bool_value(true);
+            assert_eq!(
+                extended
+                    .put_Property(name.as_ptr(), &mut enabled)
+                    .expect_err("sealed flag")
+                    .code(),
+                E_UNEXPECTED
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::kerberos_only(true, false)]
+    #[case::pin_only(false, true)]
+    // oracle: Smart-card sign-in requires paired flags with explicit rejection of mismatches.
+    fn smart_card_connect_rejects_mismatched_flags(#[case] kerberos: bool, #[case] pin: bool) {
+        let control = Control::new();
+        control.settings.borrow_mut().server = "127.0.0.1".to_owned();
+        control.compatibility.borrow_mut().kerb_certificate_logon = kerberos;
+        control.compatibility.borrow_mut().password_contains_scard_pin = pin;
+        let client: IMsRdpClient10 = control.into();
+        let control = unsafe { AsImpl::<Control>::as_impl(&client) };
+        assert_eq!(
+            control.start_connection().expect_err("mismatched flags").code(),
+            E_INVALIDARG
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::empty("")]
+    #[case::password_username("alice@example.test")]
+    #[case::embedded_nul("alice\0@example.test")]
+    // oracle: Native Windows smart-card sign-in uses a CredMarshalCredential CertCredential username.
+    fn smart_card_connect_rejects_invalid_certificate_usernames(#[case] username: &str) {
+        let control = Control::new();
+        {
+            let mut settings = control.settings.borrow_mut();
+            settings.server = "127.0.0.1".to_owned();
+            settings.username = username.to_owned();
+            settings.password = Some("test-pin".to_owned());
+        }
+        {
+            let mut compatibility = control.compatibility.borrow_mut();
+            compatibility.kerb_certificate_logon = true;
+            compatibility.password_contains_scard_pin = true;
+        }
+        let client: IMsRdpClient10 = control.into();
+        let control = unsafe { AsImpl::<Control>::as_impl(&client) };
+        assert_eq!(
+            control
+                .start_connection()
+                .expect_err("invalid certificate username")
+                .code(),
+            E_INVALIDARG
+        );
+    }
+
+    #[test]
+    // oracle: spec CertFindCertificateInStore §Return value, CRYPT_E_NOT_FOUND for an absent certificate.
+    fn smart_card_connect_rejects_missing_certificate() {
+        use windows::Win32::Foundation::CRYPT_E_NOT_FOUND;
+        use windows::Win32::Security::Credentials::{
+            CERT_CREDENTIAL_INFO, CertCredential, CredFree, CredMarshalCredentialW,
+        };
+        use windows::core::PWSTR;
+
+        let certificate = CERT_CREDENTIAL_INFO {
+            cbSize: u32::try_from(size_of::<CERT_CREDENTIAL_INFO>()).expect("certificate info size"),
+            rgbHashOfCert: [0xa7; 20],
+        };
+        let mut marshaled = PWSTR::null();
+        unsafe {
+            CredMarshalCredentialW(CertCredential, ptr::from_ref(&certificate).cast(), &mut marshaled)
+                .expect("marshal");
+        }
+        let username = unsafe { marshaled.to_string() }.expect("marshaled username");
+        unsafe { CredFree(marshaled.0.cast()) };
+        let control = Control::new();
+        {
+            let mut settings = control.settings.borrow_mut();
+            settings.server = "127.0.0.1".to_owned();
+            settings.username = username;
+            settings.password = Some("test-pin".to_owned());
+        }
+        {
+            let mut compatibility = control.compatibility.borrow_mut();
+            compatibility.kerb_certificate_logon = true;
+            compatibility.password_contains_scard_pin = true;
+        }
+        let client: IMsRdpClient10 = control.into();
+        let control = unsafe { AsImpl::<Control>::as_impl(&client) };
+        let error = control.start_connection().expect_err("missing certificate");
+        assert_eq!(error.code(), CRYPT_E_NOT_FOUND);
+    }
+
+    #[test]
+    // oracle: Smart-card PINs must not be used as gateway passwords.
+    fn smart_card_gateway_requires_separate_credentials() {
+        let settings = Settings {
+            username: "certificate-user".to_owned(),
+            password: Some("test-pin".to_owned()),
+            ..Default::default()
+        };
+        let compatibility = CompatibilitySettings {
+            kerb_certificate_logon: true,
+            password_contains_scard_pin: true,
+            gateway_usage_method: 1,
+            gateway_hostname: "gateway.example.test".to_owned(),
+            gateway_creds_source: GATEWAY_CREDS_USERPASS,
+            ..Default::default()
+        };
+        let Err(error) = active_x_transport(&settings, &compatibility, None) else {
+            panic!("PIN is not a gateway password");
+        };
+        assert_eq!(error.code(), E_INVALIDARG);
+    }
+
+    #[test]
+    // oracle: Native smart-card sign-in requires CredSSP and must not fall back to password authentication.
+    fn smart_card_connect_rejects_disabled_credssp() {
+        let control = Control::new();
+        {
+            let mut settings = control.settings.borrow_mut();
+            settings.server = "127.0.0.1".to_owned();
+            settings.password = Some("test-pin".to_owned());
+        }
+        {
+            let mut compatibility = control.compatibility.borrow_mut();
+            compatibility.kerb_certificate_logon = true;
+            compatibility.password_contains_scard_pin = true;
+            compatibility.enable_credssp = Some(false);
+        }
+        let client: IMsRdpClient10 = control.into();
+        let control = unsafe { AsImpl::<Control>::as_impl(&client) };
+        let error = control.start_connection().expect_err("CredSSP is required");
+        assert_eq!(error.code(), E_INVALIDARG);
+        assert!(error.message().contains("CredSSP"));
+    }
+
+    #[rstest::rstest]
+    #[case::none(false, false, 0)]
+    #[case::certificate(true, false, 1)]
+    #[case::kerberos(false, true, 2)]
+    #[case::both(true, true, 3)]
+    // oracle: spec IMsRdpClientAdvancedSettings6.AuthenticationType §Property value.
+    fn authentication_type_reports_session_result(
+        #[case] certificate: bool,
+        #[case] kerberos: bool,
+        #[case] expected: u32,
+    ) {
+        let client: IMsRdpClient10 = Control::new().into();
+        let control = unsafe { AsImpl::<Control>::as_impl(&client) };
+        let generation = control.connection_generation.get();
+        control
+            .events
+            .events
+            .lock()
+            .expect("events")
+            .push(WorkerEvent::Authentication {
+                generation,
+                certificate,
+                kerberos,
+            });
+        control.dispatch_pending_events();
+        let mut object = CompatibilitySettingsObject {
+            vtable: advanced_vtable(),
+            references: AtomicU32::new(1),
+            settings: Rc::clone(&control.compatibility),
+            native_mstsc_credential_bridge: None,
+            remote_program_bridge: None,
+            server_object: false,
+        };
+        let this = ptr::from_mut(&mut object).cast();
+        let mut actual = u32::MAX;
+        assert_eq!(unsafe { advanced_get_authentication_type(this, &mut actual) }, S_OK);
+        assert_eq!(actual, expected);
+        assert_eq!(
+            unsafe { advanced_get_authentication_type(this, ptr::null_mut()) },
+            E_POINTER
+        );
+    }
+
+    #[test]
+    // oracle: spec IMsRdpClientAdvancedSettings6.AuthenticationType §Property value, this connection's result.
+    fn authentication_type_ignores_stale_connection_events() {
+        let client: IMsRdpClient10 = Control::new().into();
+        let control = unsafe { AsImpl::<Control>::as_impl(&client) };
+        control.connection_generation.set(2);
+        control
+            .events
+            .events
+            .lock()
+            .expect("events")
+            .push(WorkerEvent::Authentication {
+                generation: 1,
+                certificate: true,
+                kerberos: true,
+            });
+        control.dispatch_pending_events();
+        assert_eq!(control.compatibility.borrow().authentication_type, 0);
+        control.compatibility.borrow_mut().authentication_type = 3;
+        control.start_connection().expect("idle control");
+        assert_eq!(control.compatibility.borrow().authentication_type, 0);
+    }
+
+    #[rstest::rstest]
+    #[case::missing(None)]
+    #[case::empty(Some(""))]
+    // oracle: Smart-card sign-in requires paired flags and explicit errors for missing credentials.
+    fn smart_card_connect_rejects_missing_pin(#[case] pin: Option<&str>) {
+        let control = Control::new();
+        control.settings.borrow_mut().password = pin.map(str::to_owned);
+        let control: IMsRdpClient10 = control.into();
+        let client = control.cast::<IMsTscAx>().expect("client");
+        let extended = control.cast::<IMsRdpExtendedSettings>().expect("extended settings");
+        unsafe {
+            client.put_Server(BSTR::from("127.0.0.1").as_ptr()).expect("server");
+            for name in ["KerbCertificateLogon", "PasswordContainsSCardPin"] {
+                let mut enabled = variant_bool_value(true);
+                extended
+                    .put_Property(BSTR::from(name).as_ptr(), &mut enabled)
+                    .expect("flag");
+            }
+            let dispatch = control.cast::<IDispatch>().expect("dispatch");
+            let error = dispatch
+                .Invoke(
+                    DISPID_CONNECT,
+                    &GUID::zeroed(),
+                    0,
+                    DISPATCH_METHOD,
+                    &DISPPARAMS::default(),
+                    None,
+                    None,
+                    None,
+                )
+                .expect_err("missing PIN");
+            assert_eq!(error.code(), E_INVALIDARG);
+        }
+    }
+
+    #[test]
+    // oracle: property round-trip, off by default as the README states.
+    fn host_reports_failures_setting_round_trips() {
+        let control = windows_core::ComObject::new(Control::new());
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+
+        let get = || {
+            let mut value = VARIANT::default();
+            unsafe {
+                extended
+                    .get_Property(BSTR::from(ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY).as_ptr(), &mut value)
+                    .expect("get the host failure reporting setting");
+            }
+            variant_bool(&value, ptr::null_mut()).expect("failure reporting boolean")
+        };
+        assert!(!get());
+
+        let mut hosted = variant_bool_value(true);
+        unsafe {
+            extended
+                .put_Property(BSTR::from(ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY).as_ptr(), &mut hosted)
+                .expect("let the host report failures");
+        }
+        assert!(get());
+
+        let mut default = variant_bool_value(false);
+        unsafe {
+            extended
+                .put_Property(
+                    BSTR::from(ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY).as_ptr(),
+                    &mut default,
+                )
+                .expect("return failure reporting to the control");
+        }
+        assert!(!get());
+    }
+
+    #[test]
     fn extended_settings_redirect_webauthn_round_trip() {
         let control: IMsRdpClient10 = Control::new().into();
         let extended = control
@@ -20315,6 +21919,57 @@ mod tests {
     }
 
     #[implement(IDispatch)]
+    struct FailureEventSink {
+        seen: Arc<Mutex<Vec<(i32, i32)>>>,
+    }
+
+    impl IDispatch_Impl for FailureEventSink_Impl {
+        fn GetTypeInfoCount(&self) -> Result<u32> {
+            Ok(0)
+        }
+
+        fn GetTypeInfo(&self, _itinfo: u32, _lcid: u32) -> Result<ITypeInfo> {
+            Err(Error::from_hresult(E_NOTIMPL))
+        }
+
+        fn GetIDsOfNames(
+            &self,
+            _riid: *const GUID,
+            _names: *const PCWSTR,
+            _count: u32,
+            _lcid: u32,
+            _dispids: *mut i32,
+        ) -> Result<()> {
+            Err(Error::from_hresult(DISP_E_UNKNOWNNAME))
+        }
+
+        fn Invoke(
+            &self,
+            dispid: i32,
+            _riid: *const GUID,
+            _lcid: u32,
+            _flags: DISPATCH_FLAGS,
+            params: *const DISPPARAMS,
+            _result: *mut VARIANT,
+            _exception: *mut EXCEPINFO,
+            _argument_error: *mut u32,
+        ) -> Result<()> {
+            if !matches!(dispid, DISPID_ON_FATAL_ERROR | DISPID_ON_DISCONNECTED) {
+                return Ok(());
+            }
+            let params = unsafe { params.as_ref() }.ok_or_else(|| Error::from_hresult(E_POINTER))?;
+            assert_eq!(params.cArgs, 1);
+            let argument = unsafe { params.rgvarg.as_ref() }.ok_or_else(|| Error::from_hresult(E_POINTER))?;
+            let code = unsafe { variant_header(argument).Anonymous.lVal };
+            self.seen
+                .lock()
+                .expect("failure events are available")
+                .push((dispid, code));
+            Ok(())
+        }
+    }
+
+    #[implement(IDispatch)]
     struct ModernCallbackSink {
         calls: Arc<AtomicU32>,
     }
@@ -20526,88 +22181,379 @@ mod tests {
         assert_eq!(control.compatibility.borrow().enable_credssp, Some(false));
     }
 
-    #[test]
-    fn gateway_transport_maps_only_honored_public_modes() {
+    fn gateway_test_smart_card() -> GwSmartCardCredentials {
+        GwSmartCardCredentials {
+            username: "user@example.test".to_owned(),
+            pin: "1234".to_owned(),
+            certificate: vec![0x30, 0x00],
+            private_key: None,
+            reader_name: String::new(),
+            card_name: None,
+            container_name: Some("container".to_owned()),
+            csp_name: Some("Microsoft Base Smart Card Crypto Provider".to_owned()),
+        }
+    }
+
+    fn gateway_test_settings() -> (Settings, CompatibilitySettings) {
         let settings = Settings {
             domain: "RDP".to_owned(),
             username: "server-user".to_owned(),
             password: Some("server-password".to_owned()),
             ..Settings::default()
         };
-        let mut compatibility = CompatibilitySettings {
+        let compatibility = CompatibilitySettings {
             gateway_hostname: "gateway.example.test:443".to_owned(),
             gateway_usage_method: GatewayUsageMethod::UseAlways.as_i64() as u32,
             ..CompatibilitySettings::default()
         };
+        (settings, compatibility)
+    }
 
+    fn gateway_test_transport(
+        settings: &Settings,
+        compatibility: &CompatibilitySettings,
+        prompted: Option<PromptedGatewayCredentials>,
+    ) -> (String, String, String, Option<Box<GwSmartCardCredentials>>) {
         let ActiveXTransport::Gateway {
             endpoint,
             username,
             password,
-        } = active_x_transport(&settings, &compatibility, None)
-            .expect("explicit gateway is supported")
-            .expect("explicit gateway creates a transport")
+            smart_card,
+        } = active_x_transport(settings, compatibility, prompted)
+            .expect("supported gateway mode")
+            .expect("gateway mode creates a transport")
         else {
             panic!("expected gateway transport");
         };
+        (endpoint, username, password, smart_card)
+    }
+
+    #[test]
+    fn gateway_password_mode_shares_server_credentials_by_default() {
+        let (settings, compatibility) = gateway_test_settings();
+        assert_eq!(compatibility.gateway_creds_source, GATEWAY_CREDS_USERPASS);
+        assert_eq!(compatibility.gateway_cred_sharing, 1);
+        assert_eq!(active_x_gateway_prompt(&compatibility).expect("valid mode"), None);
+
+        let (endpoint, username, password, smart_card) = gateway_test_transport(&settings, &compatibility, None);
         assert_eq!(endpoint, "gateway.example.test:443");
         assert_eq!(username, "RDP\\server-user");
         assert_eq!(password, "server-password");
+        assert!(smart_card.is_none());
+    }
 
-        compatibility.gateway_creds_source = GatewayCredentialsSource::UseUserCredentials.as_i64() as u32;
+    #[test]
+    fn gateway_password_mode_prefers_explicit_gateway_credentials() {
+        let (settings, mut compatibility) = gateway_test_settings();
         compatibility.gateway_domain = "GATEWAY".to_owned();
         compatibility.gateway_username = "gateway-user".to_owned();
         compatibility.gateway_password = "gateway-password".to_owned();
-        let ActiveXTransport::Gateway { username, password, .. } = active_x_transport(&settings, &compatibility, None)
-            .expect("gateway user credentials are supported")
-            .expect("gateway user credentials create a transport")
-        else {
-            panic!("expected gateway transport");
-        };
-        assert_eq!(username, "GATEWAY\\gateway-user");
-        assert_eq!(password, "gateway-password");
+        for sharing in [0, 1] {
+            compatibility.gateway_cred_sharing = sharing;
+            assert_eq!(active_x_gateway_prompt(&compatibility).expect("valid mode"), None);
+            let (_, username, password, _) = gateway_test_transport(&settings, &compatibility, None);
+            assert_eq!(username, "GATEWAY\\gateway-user", "sharing {sharing}");
+            assert_eq!(password, "gateway-password", "sharing {sharing}");
+        }
+    }
 
-        compatibility.gateway_usage_method = GatewayUsageMethod::UseDefaultSettings.as_i64() as u32;
-        let system_policy_error = match active_x_transport(&settings, &compatibility, None) {
-            Ok(_) => panic!("system policy must not be silently approximated"),
-            Err(error) => error,
-        };
-        assert_eq!(system_policy_error.code(), E_NOTIMPL);
-
-        compatibility.gateway_usage_method = GatewayUsageMethod::UseAlways.as_i64() as u32;
-        compatibility.gateway_creds_source = GatewayCredentialsSource::Prompt.as_i64() as u32;
+    #[test]
+    fn gateway_password_mode_prompts_when_sharing_is_disabled() {
+        let (settings, mut compatibility) = gateway_test_settings();
+        compatibility.gateway_cred_sharing = 0;
         compatibility.gateway_domain = "GATEWAY".to_owned();
-        let ActiveXTransport::Gateway {
-            endpoint,
-            username,
-            password,
-        } = active_x_transport(
+        assert_eq!(
+            active_x_gateway_prompt(&compatibility).expect("valid mode"),
+            Some(GatewayPrompt::Password)
+        );
+
+        let (_, username, password, smart_card) = gateway_test_transport(
             &settings,
             &compatibility,
-            Some(("prompted-user".to_owned(), "prompted-password".to_owned())),
-        )
-        .expect("gateway prompting is supported")
-        .expect("accepted gateway prompt creates a transport")
-        else {
-            panic!("expected gateway transport");
-        };
-        assert_eq!(endpoint, "gateway.example.test:443");
+            Some(PromptedGatewayCredentials::Password(
+                "prompted-user".to_owned(),
+                "prompted-password".to_owned(),
+            )),
+        );
         assert_eq!(username, "GATEWAY\\prompted-user");
         assert_eq!(password, "prompted-password");
+        assert!(smart_card.is_none());
 
         let cancelled =
             active_x_transport(&settings, &compatibility, None).expect("gateway prompt cancellation is not an error");
         assert!(cancelled.is_none());
-
         let empty_password = active_x_transport(
             &settings,
             &compatibility,
-            Some(("prompted-user".to_owned(), String::new())),
+            Some(PromptedGatewayCredentials::Password(
+                "prompted-user".to_owned(),
+                String::new(),
+            )),
         )
         .expect("an empty gateway prompt password is not an error");
         assert!(empty_password.is_none());
     }
 
+    #[test]
+    fn gateway_smart_card_mode_prompts_for_a_card_and_ignores_shared_credentials() {
+        let (settings, mut compatibility) = gateway_test_settings();
+        compatibility.gateway_creds_source = GATEWAY_CREDS_SMARTCARD;
+        compatibility.gateway_username = "gateway-user".to_owned();
+        compatibility.gateway_password = "gateway-password".to_owned();
+        assert_eq!(
+            active_x_gateway_prompt(&compatibility).expect("valid mode"),
+            Some(GatewayPrompt::SmartCard)
+        );
+
+        let (endpoint, username, password, smart_card) = gateway_test_transport(
+            &settings,
+            &compatibility,
+            Some(PromptedGatewayCredentials::SmartCard(Box::new(
+                gateway_test_smart_card(),
+            ))),
+        );
+        assert_eq!(endpoint, "gateway.example.test:443");
+        assert_eq!(username, "user@example.test");
+        assert!(password.is_empty());
+        let smart_card = smart_card.expect("smart card reaches the gateway transport");
+        assert_eq!(smart_card.container_name.as_deref(), Some("container"));
+        assert_eq!(smart_card.pin, "1234");
+
+        let cancelled = active_x_transport(&settings, &compatibility, None).expect("cancellation is not an error");
+        assert!(cancelled.is_none());
+        let wrong_kind = active_x_transport(
+            &settings,
+            &compatibility,
+            Some(PromptedGatewayCredentials::Password(
+                "prompted-user".to_owned(),
+                "prompted-password".to_owned(),
+            )),
+        );
+        assert_eq!(wrong_kind.err().map(|error| error.code()), Some(E_UNEXPECTED));
+    }
+
+    #[test]
+    fn gateway_usage_methods_select_or_refuse_the_gateway() {
+        let (settings, mut compatibility) = gateway_test_settings();
+        compatibility.gateway_creds_source = GATEWAY_CREDS_SMARTCARD;
+        compatibility.gateway_usage_method = GatewayUsageMethod::Direct.as_i64() as u32;
+        assert_eq!(active_x_gateway_prompt(&compatibility).expect("valid mode"), None);
+        assert!(matches!(
+            active_x_transport(&settings, &compatibility, None),
+            Ok(Some(ActiveXTransport::Direct))
+        ));
+
+        compatibility.gateway_usage_method = GatewayUsageMethod::UseDefaultSettings.as_i64() as u32;
+        let error = match active_x_transport(&settings, &compatibility, None) {
+            Ok(_) => panic!("system policy must not be silently approximated"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), E_NOTIMPL);
+    }
+
+    #[test]
+    fn gateway_creds_source_stores_every_mstscax_value() {
+        let settings = Rc::new(RefCell::new(CompatibilitySettings::default()));
+        let mut object = CompatibilitySettingsObject {
+            vtable: transport_vtable(),
+            references: AtomicU32::new(1),
+            settings: Rc::clone(&settings),
+            native_mstsc_credential_bridge: None,
+            remote_program_bridge: None,
+            server_object: false,
+        };
+        let this = (&mut object as *mut TransportSettingsObject).cast::<c_void>();
+
+        for value in 0..=GATEWAY_CREDS_MAX {
+            assert_eq!(
+                unsafe { transport_put_gateway_creds_source(this, value) },
+                S_OK,
+                "{value}"
+            );
+            let mut returned = u32::MAX;
+            assert_eq!(unsafe { transport_get_gateway_creds_source(this, &mut returned) }, S_OK);
+            assert_eq!(returned, value);
+        }
+        for value in [7, 99, u32::MAX] {
+            assert_eq!(
+                unsafe { transport_put_gateway_creds_source(this, value) },
+                E_INVALIDARG,
+                "{value}"
+            );
+        }
+        assert_eq!(settings.borrow().gateway_creds_source, GATEWAY_CREDS_MAX);
+    }
+
+    #[test]
+    fn gateway_creds_source_any_signs_in_with_a_password_or_card_and_others_fail_at_connect() {
+        let (settings, mut compatibility) = gateway_test_settings();
+        compatibility.gateway_creds_source = GATEWAY_CREDS_ANY;
+        assert_eq!(active_x_gateway_prompt(&compatibility).expect("ANY is supported"), None);
+        let (_, username, password, smart_card) = gateway_test_transport(&settings, &compatibility, None);
+        assert_eq!(username, "RDP\\server-user");
+        assert_eq!(password, "server-password");
+        assert!(smart_card.is_none());
+
+        compatibility.gateway_cred_sharing = 0;
+        assert_eq!(
+            active_x_gateway_prompt(&compatibility).expect("ANY is supported"),
+            Some(GatewayPrompt::Any)
+        );
+        let (_, username, password, smart_card) = gateway_test_transport(
+            &settings,
+            &compatibility,
+            Some(PromptedGatewayCredentials::Password(
+                "GATEWAY\\prompted-user".to_owned(),
+                "prompted-password".to_owned(),
+            )),
+        );
+        assert_eq!(username, "GATEWAY\\prompted-user");
+        assert_eq!(password, "prompted-password");
+        assert!(smart_card.is_none());
+        let (_, username, password, smart_card) = gateway_test_transport(
+            &settings,
+            &compatibility,
+            Some(PromptedGatewayCredentials::SmartCard(Box::new(
+                gateway_test_smart_card(),
+            ))),
+        );
+        assert_eq!(username, "user@example.test");
+        assert!(password.is_empty());
+        assert_eq!(smart_card.expect("ANY accepts a smart card").pin, "1234");
+        let cancelled = active_x_transport(&settings, &compatibility, None).expect("cancellation is not an error");
+        assert!(cancelled.is_none());
+
+        compatibility.gateway_creds_source = GATEWAY_CREDS_USERPASS;
+        let wrong_kind = active_x_transport(
+            &settings,
+            &compatibility,
+            Some(PromptedGatewayCredentials::SmartCard(Box::new(
+                gateway_test_smart_card(),
+            ))),
+        );
+        assert_eq!(wrong_kind.err().map(|error| error.code()), Some(E_UNEXPECTED));
+
+        for value in [2, 3, 5, 6] {
+            compatibility.gateway_creds_source = value;
+            let error = match active_x_transport(&settings, &compatibility, None) {
+                Ok(_) => panic!("GatewayCredsSource {value} must not connect"),
+                Err(error) => error,
+            };
+            assert_eq!(error.code(), E_NOTIMPL, "{value}");
+            assert!(error.message().contains("GatewayCredsSource"), "{value}");
+        }
+    }
+
+    #[test]
+    fn gateway_profile_usage_method_round_trips_and_rejects_other_values() {
+        let settings = Rc::new(RefCell::new(CompatibilitySettings::default()));
+        let mut object = CompatibilitySettingsObject {
+            vtable: transport_vtable(),
+            references: AtomicU32::new(1),
+            settings: Rc::clone(&settings),
+            native_mstsc_credential_bridge: None,
+            remote_program_bridge: None,
+            server_object: false,
+        };
+        let this = (&mut object as *mut TransportSettingsObject).cast::<c_void>();
+
+        let mut returned = u32::MAX;
+        assert_eq!(
+            unsafe { transport_get_gateway_profile_usage_method(this, &mut returned) },
+            S_OK
+        );
+        assert_eq!(returned, 0);
+        assert_eq!(unsafe { transport_put_gateway_profile_usage_method(this, 1) }, S_OK);
+        assert_eq!(
+            unsafe { transport_get_gateway_profile_usage_method(this, &mut returned) },
+            S_OK
+        );
+        assert_eq!(returned, 1);
+        assert_eq!(
+            unsafe { transport_put_gateway_profile_usage_method(this, 2) },
+            E_INVALIDARG
+        );
+        assert_eq!(settings.borrow().gateway_profile_usage_method, 1);
+    }
+
+    /// A host may set every gateway property inside one error handler, so any failing setter skips
+    /// the hostname and credentials that follow it.
+    #[test]
+    fn gateway_setter_sequence_with_any_mode_configures_the_gateway() {
+        let settings = Rc::new(RefCell::new(CompatibilitySettings::default()));
+        let mut object = CompatibilitySettingsObject {
+            vtable: transport_vtable(),
+            references: AtomicU32::new(1),
+            settings: Rc::clone(&settings),
+            native_mstsc_credential_bridge: None,
+            remote_program_bridge: None,
+            server_object: false,
+        };
+        let this = (&mut object as *mut TransportSettingsObject).cast::<c_void>();
+        let hostname = BSTR::from("gateway.example.test:443");
+        let username = BSTR::from("gateway-user");
+        let domain = BSTR::from("GATEWAY");
+        let password = BSTR::from("gateway-password");
+
+        let results = unsafe {
+            [
+                transport_put_gateway_creds_source(this, GATEWAY_CREDS_ANY),
+                transport_put_gateway_usage_method(this, GatewayUsageMethod::UseAlways.as_i64() as u32),
+                transport_put_gateway_profile_usage_method(this, 0),
+                transport_put_gateway_cred_sharing(this, 0),
+                transport_put_gateway_hostname(this, hostname.as_ptr()),
+                transport_put_gateway_username(this, username.as_ptr()),
+                transport_put_gateway_domain(this, domain.as_ptr()),
+                transport_put_gateway_password(this, password.as_ptr()),
+            ]
+        };
+        assert_eq!(results, [S_OK; 8]);
+
+        let server = Settings {
+            username: "server-user".to_owned(),
+            password: Some("server-password".to_owned()),
+            ..Settings::default()
+        };
+        let compatibility = settings.borrow();
+        assert_eq!(active_x_gateway_prompt(&compatibility).expect("ANY is supported"), None);
+        let (endpoint, username, password, smart_card) = gateway_test_transport(&server, &compatibility, None);
+        assert_eq!(endpoint, "gateway.example.test:443");
+        assert_eq!(username, "GATEWAY\\gateway-user");
+        assert_eq!(password, "gateway-password");
+        assert!(smart_card.is_none());
+    }
+    #[test]
+    fn gateway_cred_sharing_round_trips_and_rejects_other_values() {
+        let settings = Rc::new(RefCell::new(CompatibilitySettings::default()));
+        let mut object = CompatibilitySettingsObject {
+            vtable: transport_vtable(),
+            references: AtomicU32::new(1),
+            settings: Rc::clone(&settings),
+            native_mstsc_credential_bridge: None,
+            remote_program_bridge: None,
+            server_object: false,
+        };
+        let this = (&mut object as *mut TransportSettingsObject).cast::<c_void>();
+
+        let mut returned = u32::MAX;
+        assert_eq!(unsafe { transport_get_gateway_cred_sharing(this, &mut returned) }, S_OK);
+        assert_eq!(returned, 1);
+        assert_eq!(unsafe { transport_put_gateway_cred_sharing(this, 0) }, S_OK);
+        assert_eq!(unsafe { transport_get_gateway_cred_sharing(this, &mut returned) }, S_OK);
+        assert_eq!(returned, 0);
+        assert_eq!(unsafe { transport_put_gateway_cred_sharing(this, 2) }, E_INVALIDARG);
+        assert_eq!(settings.borrow().gateway_cred_sharing, 0);
+
+        let vtable = transport_vtable();
+        assert_eq!(
+            vtable.slots[12],
+            transport_put_gateway_cred_sharing as *const () as usize
+        );
+        assert_eq!(
+            vtable.slots[13],
+            transport_get_gateway_cred_sharing as *const () as usize
+        );
+    }
     #[test]
     fn gateway_transport_setters_validate_public_enums() {
         let settings = Rc::new(RefCell::new(CompatibilitySettings::default()));
@@ -20626,13 +22572,6 @@ mod tests {
             S_OK
         );
         assert_eq!(unsafe { transport_put_gateway_usage_method(this, 99) }, E_INVALIDARG);
-        assert_eq!(
-            unsafe {
-                transport_put_gateway_creds_source(this, GatewayCredentialsSource::UseUserCredentials.as_i64() as u32)
-            },
-            S_OK
-        );
-        assert_eq!(unsafe { transport_put_gateway_creds_source(this, 99) }, E_INVALIDARG);
 
         let hostname = BSTR::from("gateway.example.test:443");
         let username = BSTR::from("gateway-user\0suffix");
@@ -21160,24 +23099,6 @@ mod tests {
         );
         assert_eq!(network_connection_type, 2);
         assert_eq!(unsafe { advanced_put_network_connection_type(this, 0) }, E_INVALIDARG);
-        let mut bandwidth_detection = VARIANT_TRUE.0;
-        assert_eq!(
-            unsafe { advanced_get_bandwidth_detection(this, &mut bandwidth_detection) },
-            E_NOTIMPL
-        );
-        assert_eq!(bandwidth_detection, VARIANT_FALSE.0);
-        let mut client_protocol_spec = -1;
-        assert_eq!(
-            unsafe { advanced_get_client_protocol_spec(this, &mut client_protocol_spec) },
-            E_NOTIMPL
-        );
-        assert_eq!(client_protocol_spec, 0);
-        assert_eq!(
-            unsafe { advanced_put_bandwidth_detection(this, VARIANT_FALSE.0) },
-            E_NOTIMPL
-        );
-        assert_eq!(unsafe { advanced_put_client_protocol_spec(this, 0) }, E_NOTIMPL);
-        assert_eq!(unsafe { advanced_put_client_protocol_spec(this, 1) }, E_NOTIMPL);
 
         let vtable = advanced_vtable();
         assert_eq!(vtable.slots[0], advanced_put_compress as *const () as usize);
@@ -21307,6 +23228,23 @@ mod tests {
             server_object: false,
         };
         let this = (&mut object as *mut AdvancedSettingsObject).cast::<c_void>();
+
+        // oracle: reference RDM SetRdpHyperV sets PCB and disables negotiation through AdvancedSettings.
+        let pcb = BSTR::from("01234567-89ab-cdef-0123-456789abcdef;EnhancedMode=1");
+        assert_eq!(unsafe { advanced_put_pcb(this, pcb.as_ptr()) }, S_OK);
+        assert_eq!(
+            unsafe { advanced_put_negotiate_security_layer(this, VARIANT_FALSE.0) },
+            S_OK
+        );
+        let mut negotiate = VARIANT_TRUE.0;
+        assert_eq!(
+            unsafe { advanced_get_negotiate_security_layer(this, &mut negotiate) },
+            S_OK
+        );
+        assert_eq!(negotiate, VARIANT_FALSE.0);
+        let mut returned_pcb = ptr::null();
+        assert_eq!(unsafe { advanced_get_pcb(this, &mut returned_pcb) }, S_OK);
+        assert_eq!(unsafe { BSTR::from_raw(returned_pcb) }, pcb);
 
         let mut focus_release_hotkey = i32::MAX;
         assert_eq!(
@@ -21469,7 +23407,7 @@ mod tests {
         let mut redirect_devices = VARIANT_TRUE.0;
         assert_eq!(
             unsafe { advanced_get_redirect_devices(this, &mut redirect_devices) },
-            E_NOTIMPL
+            S_OK
         );
         assert_eq!(redirect_devices, VARIANT_FALSE.0);
 
@@ -21540,6 +23478,105 @@ try {
                 "keep.max=2147483647",
             ]
         );
+    }
+
+    /// Oracle: the mstscax 10.0.26100 property table and its probed COM behavior.
+    /// `NetworkConnectionType` defaults to auto-detect (`7`) and accepts `1` through `7`.
+    /// `ClientProtocolSpec` defaults to `0` and accepts any value.
+    /// `VideoPlaybackMode` defaults to `1` and accepts `0` through `2`.
+    /// `BandwidthDetection` is a Boolean entry read through an unsigned getter, so every put succeeds and every get
+    /// fails with `0x8345000A`.
+    /// All four puts fail with `E_FAIL` once connection settings are sealed.
+    #[test]
+    fn network_and_media_settings_match_mstscax() {
+        let settings = Rc::new(RefCell::new(CompatibilitySettings::default()));
+        let mut object = CompatibilitySettingsObject {
+            vtable: advanced_vtable(),
+            references: AtomicU32::new(1),
+            settings: Rc::clone(&settings),
+            native_mstsc_credential_bridge: None,
+            remote_program_bridge: None,
+            server_object: false,
+        };
+        let this = (&mut object as *mut AdvancedSettingsObject).cast::<c_void>();
+
+        let mut network_connection_type = 0;
+        assert_eq!(
+            unsafe { advanced_get_network_connection_type(this, &mut network_connection_type) },
+            S_OK
+        );
+        assert_eq!(network_connection_type, 7);
+        for (value, expected) in [(1, ConnectionType::Modem), (6, ConnectionType::Lan)] {
+            assert_eq!(unsafe { advanced_put_network_connection_type(this, value) }, S_OK);
+            assert_eq!(settings.borrow().network_connection_type, expected);
+        }
+        for value in [0, 8, u32::MAX] {
+            assert_eq!(
+                unsafe { advanced_put_network_connection_type(this, value) },
+                E_INVALIDARG,
+                "{value}"
+            );
+        }
+
+        for value in [VARIANT_TRUE.0, VARIANT_FALSE.0, 1, 5] {
+            assert_eq!(
+                unsafe { advanced_put_bandwidth_detection(this, value) },
+                S_OK,
+                "{value}"
+            );
+        }
+        let mut bandwidth_detection = VARIANT_FALSE.0;
+        assert_eq!(
+            unsafe { advanced_get_bandwidth_detection(this, &mut bandwidth_detection) },
+            MSTSCAX_PROPERTY_TYPE_MISMATCH
+        );
+
+        let mut client_protocol_spec = -1;
+        assert_eq!(
+            unsafe { advanced_get_client_protocol_spec(this, &mut client_protocol_spec) },
+            S_OK
+        );
+        assert_eq!(client_protocol_spec, 0);
+        assert_eq!(unsafe { advanced_put_client_protocol_spec(this, 7) }, S_OK);
+        assert_eq!(
+            unsafe { advanced_get_client_protocol_spec(this, &mut client_protocol_spec) },
+            S_OK
+        );
+        assert_eq!(client_protocol_spec, 7);
+
+        let mut video_playback_mode = 0;
+        assert_eq!(
+            unsafe { advanced_get_video_playback_mode(this, &mut video_playback_mode) },
+            S_OK
+        );
+        assert_eq!(video_playback_mode, 1);
+        for value in [0, 2] {
+            assert_eq!(unsafe { advanced_put_video_playback_mode(this, value) }, S_OK);
+            assert_eq!(
+                unsafe { advanced_get_video_playback_mode(this, &mut video_playback_mode) },
+                S_OK
+            );
+            assert_eq!(video_playback_mode, value);
+        }
+        for value in [3, u32::MAX] {
+            assert_eq!(
+                unsafe { advanced_put_video_playback_mode(this, value) },
+                E_INVALIDARG,
+                "{value}"
+            );
+        }
+
+        settings.borrow_mut().connection_settings_sealed = true;
+        assert_eq!(unsafe { advanced_put_network_connection_type(this, 1) }, E_FAIL);
+        assert_eq!(
+            unsafe { advanced_put_bandwidth_detection(this, VARIANT_TRUE.0) },
+            E_FAIL
+        );
+        assert_eq!(unsafe { advanced_put_client_protocol_spec(this, 0) }, E_FAIL);
+        assert_eq!(unsafe { advanced_put_video_playback_mode(this, 1) }, E_FAIL);
+        assert_eq!(settings.borrow().network_connection_type, ConnectionType::Lan);
+        assert_eq!(settings.borrow().client_protocol_spec, 7);
+        assert_eq!(settings.borrow().video_playback_mode, 2);
     }
 
     #[test]
@@ -21671,18 +23708,11 @@ try {
     }
 
     #[test]
-    fn certificate_fingerprint_and_trust_key_are_endpoint_bound() {
+    fn certificate_fingerprints_differ_by_certificate() {
+        // oracle: mutant fingerprints a constant instead of the certificate.
         let first = certificate_fingerprint(b"first certificate");
         let second = certificate_fingerprint(b"second certificate");
         assert_ne!(first, second);
-        assert_eq!(
-            certificate_exception_key("SERVER.EXAMPLE.TEST:3389"),
-            certificate_exception_key("server.example.test:3389")
-        );
-        assert_ne!(
-            certificate_exception_key("server.example.test:3389"),
-            certificate_exception_key("server.example.test:3390")
-        );
     }
 
     #[test]
@@ -22000,8 +24030,9 @@ try {
         ] {
             assert_eq!(vtable.slots[slot], accessor, "slot {slot}");
         }
-        // Bitmap cache, icon, and plugin slots stay unsupported.
-        for slot in [2, 3, 7, 8, 9, 56, 57, 58, 59, 64, 65, 122, 123, 124, 125, 154, 155] {
+        assert_eq!(vtable.slots[7], advanced_put_plugin_dlls as *const () as usize);
+        // Bitmap cache and icon slots stay unsupported.
+        for slot in [2, 3, 8, 9, 56, 57, 58, 59, 64, 65, 122, 123, 124, 125, 154, 155] {
             assert_eq!(vtable.slots[slot], stub_slots[slot], "slot {slot}");
         }
         assert_eq!(vtable.slots[0], advanced_put_compress as *const () as usize);
@@ -22151,8 +24182,9 @@ try {
 
     #[test]
     fn independently_returned_com_children_keep_the_server_loaded() {
-        let _devices: IMsRdpDeviceCollection = UnsupportedDeviceCollection::new().into();
         let settings = Rc::new(RefCell::new(CompatibilitySettings::default()));
+        let _devices: IMsRdpDeviceCollection =
+            DeviceCollection::new(Rc::clone(&settings), Rc::new(Cell::new(ConnectionState::Disconnected))).into();
         let _drives: IMsRdpDriveCollection = DriveCollection::new(
             Rc::clone(&settings.borrow().drive_catalog),
             Rc::clone(&settings),
@@ -22425,11 +24457,11 @@ try {
     #[test]
     fn disconnect_reporting_exposes_only_owned_reason_categories() {
         assert_eq!(
-            DisconnectInfo::from_graceful_disconnect(&GracefulDisconnectReason::UserInitiated),
+            DisconnectInfo::from_graceful_disconnect(&GracefulDisconnectReason::UserInitiated, None),
             DisconnectInfo::api_initiated()
         );
         assert_eq!(
-            DisconnectInfo::from_graceful_disconnect(&GracefulDisconnectReason::ServerInitiated).extended_reason,
+            DisconnectInfo::from_graceful_disconnect(&GracefulDisconnectReason::ServerInitiated, None).extended_reason,
             EXTENDED_DISCONNECT_REASON_NO_INFO
         );
         let server_reason = SessionError::new(
@@ -22466,6 +24498,242 @@ try {
             variant_i32_value(&extended_reason, ptr::null_mut()).expect("integer disconnect reason"),
             EXTENDED_DISCONNECT_REASON_API_INITIATED_DISCONNECT
         );
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.5.1.1
+    // oracle: spec ExtendedDisconnectReasonCode enumeration §Constants
+    #[rstest::rstest]
+    #[case::idle_timeout(ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::IdleTimeout), 3)]
+    #[case::logon_timeout(ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::LogonTimeout), 4)]
+    #[case::logoff_by_user(ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::LogoffByUser), 12)]
+    #[case::no_license_server(
+        ErrorInfo::ProtocolIndependentLicensingCode(ProtocolIndependentLicensingCode::NoLicenseServer),
+        257
+    )]
+    // oracle: spec MS-RDPBCGR §2.2.5.1.1 (ERRINFO_CB_DESTINATION_NOT_FOUND)
+    #[case::broker_destination_not_found(
+        ErrorInfo::ProtocolIndependentConnectionBrokerCode(
+            ProtocolIndependentConnectionBrokerCode::DestinationNotFound
+        ),
+        0x0400
+    )]
+    #[case::invalid_channel_id(ErrorInfo::RdpSpecificCode(RdpSpecificCode::InvalidChannelId), 0x10EF)]
+    fn server_error_info_survives_session_conversion_and_com_reporting(
+        #[case] info: ErrorInfo,
+        #[case] expected_extended_reason: i32,
+    ) {
+        use ironrdp_session::ActiveStageOutput;
+        use ironrdp_session::x224::{DisconnectDescription, ProcessorOutput};
+
+        let output = ActiveStageOutput::try_from(ProcessorOutput::Disconnect(DisconnectDescription::ErrorInfo(info)))
+            .expect("convert server disconnect notification");
+        let ActiveStageOutput::Terminate(reason) = output else {
+            panic!("server error info must terminate the session");
+        };
+        let disconnect = DisconnectInfo::from_graceful_disconnect(&reason, Some(info));
+        assert_eq!(
+            DisconnectInfo::from_graceful_disconnect(&GracefulDisconnectReason::UserInitiated, Some(info)),
+            DisconnectInfo::api_initiated(),
+            "metadata must not override a local close"
+        );
+        // oracle: spec IMsTscAxEvents::OnDisconnected method §Parameters
+        assert_eq!(disconnect.event_reason, DISCONNECT_REASON_BY_SERVER);
+
+        let control = Control::new();
+        control.last_disconnect.set(disconnect);
+        let mut extended = VARIANT::default();
+        control
+            .get_property(DISPID_EXTENDED_DISCONNECT_REASON, &mut extended)
+            .expect("read extended disconnect reason");
+        assert_eq!(
+            variant_i32_value(&extended, ptr::null_mut()).expect("integer reason"),
+            expected_extended_reason
+        );
+
+        let client: IMsRdpClient5 = control.into();
+        let error_description = |disconnect_reason: i32, extended_reason: i32| {
+            let mut message = ptr::null();
+            unsafe {
+                client.GetErrorDescription(
+                    disconnect_reason.cast_unsigned(),
+                    extended_reason.cast_unsigned(),
+                    &mut message,
+                )
+            }
+            .expect("get error description");
+            String::try_from(&unsafe { BSTR::from_raw(message) }).expect("error description BSTR")
+        };
+        // oracle: mutant GetErrorDescription ignoring either reason when matching the recorded pair
+        let server_description = error_description(DISCONNECT_REASON_BY_SERVER, expected_extended_reason);
+        assert_eq!(server_description, disconnect.description);
+        // oracle: mutant returning the selected errorInfo code's description instead of a generic server message
+        assert_ne!(server_description, info.description());
+        // oracle: mutant GetErrorDescription returning the recorded description for a mismatched pair
+        assert_eq!(
+            error_description(DISCONNECT_REASON_BY_SERVER, EXTENDED_DISCONNECT_REASON_NO_INFO),
+            DisconnectInfo::no_info().description
+        );
+        assert_eq!(
+            error_description(0, expected_extended_reason),
+            DisconnectInfo::no_info().description
+        );
+        assert_ne!(disconnect.description, DisconnectInfo::no_info().description);
+    }
+
+    fn connector_transport_failure(source: impl core::error::Error + Send + Sync + 'static) -> DisconnectInfo {
+        let error = ConnectorError::new("TCP connect", ConnectorErrorKind::Custom).with_source(source);
+        DisconnectInfo::from_connection_failure(&error)
+    }
+
+    #[derive(Debug)]
+    struct LocalFailure(std::io::Error);
+
+    impl core::fmt::Display for LocalFailure {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("local failure")
+        }
+    }
+
+    impl core::error::Error for LocalFailure {
+        fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::timed_out(|| std::io::ErrorKind::TimedOut.into(), 0x108)]
+    #[case::refused(|| std::io::ErrorKind::ConnectionRefused.into(), 0x204)]
+    #[case::host_unreachable(|| std::io::ErrorKind::HostUnreachable.into(), 0x204)]
+    #[case::network_unreachable(|| std::io::ErrorKind::NetworkUnreachable.into(), 0x204)]
+    #[case::network_down(|| std::io::ErrorKind::NetworkDown.into(), 0x204)]
+    #[case::address_unavailable(|| std::io::ErrorKind::AddrNotAvailable.into(), 0x204)]
+    #[case::reset(|| std::io::ErrorKind::ConnectionReset.into(), 0x904)]
+    #[case::aborted(|| std::io::ErrorKind::ConnectionAborted.into(), 0x904)]
+    #[case::broken_pipe(|| std::io::ErrorKind::BrokenPipe.into(), 0x904)]
+    #[case::unexpected_eof(|| std::io::ErrorKind::UnexpectedEof.into(), 0x904)]
+    #[case::not_found(|| std::io::ErrorKind::NotFound.into(), 0x208)]
+    // oracle: Windows Sockets error codes WSAHOST_NOT_FOUND through WSANO_DATA denote name-resolution failures
+    // (learn.microsoft.com/windows/win32/winsock/windows-sockets-error-codes-2).
+    #[case::host_not_found(|| std::io::Error::from_raw_os_error(11001), 0x208)]
+    #[case::try_again(|| std::io::Error::from_raw_os_error(11002), 0x208)]
+    #[case::no_recovery(|| std::io::Error::from_raw_os_error(11003), 0x208)]
+    #[case::no_data(|| std::io::Error::from_raw_os_error(11004), 0x208)]
+    // oracle: README, other failures report reason 0.
+    #[case::invalid_data(|| std::io::ErrorKind::InvalidData.into(), 0)]
+    // oracle: README, other failures report reason 0; image copy and color conversion use InvalidInput.
+    #[case::invalid_input(|| std::io::ErrorKind::InvalidInput.into(), 0)]
+    // oracle: spec IMsTscAxEvents::OnDisconnected discReason codes
+    // (learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected).
+    fn transport_failures_report_the_stock_socket_reasons(
+        #[case] make_error: fn() -> std::io::Error,
+        #[case] expected: i32,
+    ) {
+        let connect = connector_transport_failure(make_error());
+        assert_eq!(connect.event_reason, expected);
+
+        let session = SessionError::new("read frame", SessionErrorKind::Custom).with_source(make_error());
+        let session = DisconnectInfo::from_session_failure(&session);
+        assert_eq!(session.event_reason, expected);
+        // oracle: README, these reports carry no extended disconnect reason.
+        assert_eq!((connect.extended_reason, session.extended_reason), (0, 0));
+    }
+
+    #[test]
+    // oracle: README, the description is fixed local text that never carries the error text.
+    fn socket_description_omits_underlying_error_text() {
+        let refused = connector_transport_failure(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "peer detail must not escape",
+        ));
+        assert!(!refused.description.contains("peer detail"));
+    }
+
+    #[test]
+    // oracle: README, failures other than reaching the server report reason 0.
+    fn general_connector_error_does_not_report_socket_reason() {
+        let general = ConnectorError::new("handshake", ConnectorErrorKind::General)
+            .with_source(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        assert_eq!(DisconnectInfo::from_connection_failure(&general).event_reason, 0);
+    }
+
+    #[test]
+    // oracle: README, a local failure reports reason 0 even when it carries an I/O cause.
+    fn local_error_with_io_cause_does_not_report_socket_reason() {
+        let source = LocalFailure(std::io::ErrorKind::NotFound.into());
+        assert_eq!(connector_transport_failure(source).event_reason, 0);
+    }
+
+    #[test]
+    // oracle: README, wrapping a local failure as an I/O error does not make it a transport failure.
+    fn io_wrapper_around_local_error_does_not_report_socket_reason() {
+        let source = std::io::Error::other(LocalFailure(std::io::ErrorKind::TimedOut.into()));
+        assert_eq!(connector_transport_failure(source).event_reason, 0);
+    }
+
+    #[test]
+    // oracle: mutant that treats an arbitrary nested I/O error as a known transport wrapper.
+    fn directly_nested_io_error_does_not_report_socket_reason() {
+        let source = std::io::Error::other(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        assert_eq!(connector_transport_failure(source).event_reason, 0);
+    }
+
+    #[test]
+    // oracle: spec IMsTscAxEvents::OnDisconnected socket-closed code for a gateway transport reset.
+    fn gateway_read_wrapper_preserves_socket_reset_reason() {
+        let gateway = ironrdp_error::Error::new("gateway read", ironrdp_mstsgu::GwErrorKind::Custom)
+            .with_source(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        let session =
+            SessionError::new("read frame", SessionErrorKind::Custom).with_source(std::io::Error::other(gateway));
+        assert_eq!(DisconnectInfo::from_session_failure(&session).event_reason, 0x904);
+    }
+
+    #[test]
+    // oracle: README, gateway decode failures are not socket closures and report reason 0.
+    fn gateway_decode_wrapper_does_not_report_socket_reason() {
+        let decode = ironrdp_error::Error::new("decode gateway packet", ironrdp_mstsgu::GwErrorKind::Decode)
+            .with_source(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        let session =
+            SessionError::new("read frame", SessionErrorKind::Custom).with_source(std::io::Error::other(decode));
+        assert_eq!(DisconnectInfo::from_session_failure(&session).event_reason, 0);
+    }
+
+    #[test]
+    // oracle: spec IMsTscAxEvents::OnDisconnected socket-closed code for a transport reset during activation.
+    fn activation_wrapper_preserves_socket_reset_reason() {
+        let nested = SessionError::new("read activation", SessionErrorKind::Custom).with_source(
+            ConnectorError::new("read frame", ConnectorErrorKind::Custom)
+                .with_source(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        );
+        assert_eq!(DisconnectInfo::from_session_failure(&nested).event_reason, 0x904);
+    }
+
+    #[test]
+    // oracle: spec IMsTscAxEvents::OnFatalError accepts 0 for an unknown error;
+    // OnDisconnected carries the socket reason.
+    fn fatal_transport_failure_keeps_socket_reasons_out_of_on_fatal_error() {
+        let client: IMsRdpClient10 = Control::new().into();
+        let control = unsafe { AsImpl::<Control>::as_impl(&client) };
+        control.compatibility.borrow_mut().host_reports_failures = true;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let dispatch: IDispatch = FailureEventSink {
+            seen: Arc::clone(&seen),
+        }
+        .into();
+        control.sinks.borrow_mut().insert(1, EventSink { cookie: 1, dispatch });
+
+        let generation = control.connection_generation.get();
+        let disconnect = connector_transport_failure(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        control
+            .events
+            .events
+            .lock()
+            .expect("events")
+            .push(WorkerEvent::FatalError { generation, disconnect });
+        control.dispatch_pending_events();
+
+        let mut seen = seen.lock().expect("failure events");
+        seen.sort_unstable();
+        assert_eq!(*seen, [(DISPID_ON_DISCONNECTED, 0x204), (DISPID_ON_FATAL_ERROR, 0)]);
     }
 
     #[test]
@@ -22586,9 +24854,90 @@ try {
         assert!(!database.is_mouse_button_pressed(MouseButton::Left));
     }
 
+    #[rstest::rstest]
+    #[case::letter(0x42, false, 0x30, 1)]
+    #[case::extended_right_control(0x11, true, 0x1d, 1)]
+    #[case::extended_arrow(0x25, true, 0x4b, 1)]
+    #[case::coalesced_repeats(0x42, false, 0x30, 3)]
+    fn renderer_key_repeat_preserves_remote_held_state(
+        #[case] virtual_key: usize,
+        #[case] extended: bool,
+        #[case] code: u8,
+        #[case] repeat_count: u32,
+    ) {
+        let control = Control::new();
+        control.compatibility.borrow_mut().allow_background_input = 1;
+        let (sender, mut receiver) = RdpInputSender::channel(4);
+        *control.input_sender.borrow_mut() = Some(sender);
+        control.state.set(ConnectionState::Connected);
+
+        // oracle: spec Microsoft Learn "WM_KEYDOWN message" §parameters (lParam bits 30, 24, and 0-15).
+        // oracle: reference Windows mstscax forwards a held key as make, a make per repeat, then break.
+        let extended_bit = if extended { 0x0100_0000 } else { 0 };
+        let key_data = extended_bit | (u32::from(code) << 16);
+        for (message, key_data) in [
+            (WM_KEYDOWN, key_data | 1),
+            (WM_KEYDOWN, 0x4000_0000 | key_data | repeat_count),
+            (WM_KEYUP, 0xc000_0000 | key_data | 1),
+        ] {
+            assert!(control.handle_activex_window_message(
+                HWND::default(),
+                message,
+                WPARAM(virtual_key),
+                LPARAM(key_data as isize),
+            ));
+        }
+
+        let mut events = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            let RdpInputEvent::FastPath(batch) = event else {
+                panic!("expected keyboard input");
+            };
+            events.extend(batch);
+        }
+        let flags = if extended {
+            KeyboardFlags::EXTENDED
+        } else {
+            KeyboardFlags::empty()
+        };
+        let mut expected = vec![FastPathInputEvent::KeyboardEvent(flags, code); 1 + repeat_count as usize];
+        expected.push(FastPathInputEvent::KeyboardEvent(flags | KeyboardFlags::RELEASE, code));
+        assert_eq!(events, expected);
+    }
+
+    #[test]
+    fn renderer_key_repeat_splits_an_oversized_fast_path_batch() {
+        // oracle: spec MS-RDPBCGR §2.2.8.1.2 (client fast-path numEvents is limited to 255).
+        // oracle: spec Microsoft Learn "WM_KEYDOWN message" §parameters (lParam bits 0-15).
+        let control = Control::new();
+        control.compatibility.borrow_mut().allow_background_input = 1;
+        let (sender, mut receiver) = RdpInputSender::channel(4);
+        *control.input_sender.borrow_mut() = Some(sender);
+
+        assert!(control.handle_activex_window_message(HWND::default(), WM_KEYDOWN, WPARAM(0x42), LPARAM(0x0030_0001)));
+        let _initial_make = receiver.try_recv().expect("initial make");
+        assert!(control.handle_activex_window_message(HWND::default(), WM_KEYDOWN, WPARAM(0x42), LPARAM(0x4030_0100)));
+
+        let mut count = 0;
+        while let Ok(event) = receiver.try_recv() {
+            let RdpInputEvent::FastPath(batch) = event else {
+                panic!("expected fast-path input");
+            };
+            assert!((1..=255).contains(&batch.len()));
+            assert!(
+                batch
+                    .iter()
+                    .all(|event| *event == FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x30))
+            );
+            count += batch.len();
+        }
+        assert_eq!(count, 256);
+    }
+
     #[test]
     fn disabled_windows_keys_are_not_forwarded_but_existing_keys_are_released() {
         let control = Control::new();
+        control.compatibility.borrow_mut().allow_background_input = 1;
         let windows_key = Scancode::from_u8(true, 0x5b);
         let lparam = LPARAM(((0x5bi32 << 16) | 0x0100_0000) as isize);
         control.compatibility.borrow_mut().enable_windows_key = false;
@@ -22613,6 +24962,7 @@ try {
     #[test]
     fn keyboard_hook_mode_forwards_windows_keys_only_when_requested() {
         let control = Control::new();
+        control.compatibility.borrow_mut().allow_background_input = 1;
         let windows_key = Scancode::from_u8(true, 0x5b);
         let lparam = LPARAM(((0x5bi32 << 16) | 0x0100_0000) as isize);
 
@@ -22932,16 +25282,23 @@ try {
     }
 
     #[test]
+    fn deprecated_snap_matches_mstsc_without_sending_input() {
+        // oracle: reference mstscax.dll 10.0.26100.8875 CMsTscAx::SendRemoteAction returns S_OK immediately for action 2.
+        let control = Control::new();
+        let (sender, mut receiver) = RdpInputSender::channel(1);
+        *control.input_sender.borrow_mut() = Some(sender);
+        let client: IMsRdpClient10 = control.into();
+        unsafe { client.SendRemoteAction(REMOTE_SESSION_ACTION_SNAP) }.expect("Snap succeeds while disconnected");
+        let control = unsafe { AsImpl::<Control>::as_impl(&client) };
+        control.state.set(ConnectionState::Connected);
+        unsafe { client.SendRemoteAction(REMOTE_SESSION_ACTION_SNAP) }.expect("Snap succeeds while connected");
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
     fn send_remote_action_rejects_unsupported_and_inactive_actions() {
         let control = Control::new();
 
-        assert_eq!(
-            control
-                .send_remote_action(REMOTE_SESSION_ACTION_SNAP)
-                .expect_err("deprecated snap action is unavailable")
-                .code(),
-            E_NOTIMPL
-        );
         assert_eq!(
             control
                 .send_remote_action(-1)
@@ -23003,6 +25360,64 @@ try {
         assert_eq!((settings.desktop_width, settings.desktop_height), (1280, 720));
         assert!(control.active_monitor_topology.borrow().is_none());
         assert!(control.configured_monitor_topology.borrow().is_none());
+    }
+
+    #[test]
+    fn super_pan_suppresses_automatic_display_resizes_but_keeps_explicit_updates() {
+        // oracle: EnableSuperPan keeps the larger remote desktop available for fullscreen edge panning.
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let window = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                -30_000,
+                -30_000,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create renderer window");
+        let control = Control::new();
+        let (sender, mut receiver) = RdpInputSender::channel(16);
+        *control.input_sender.borrow_mut() = Some(sender);
+        control.state.set(ConnectionState::Connected);
+        control.compatibility.borrow_mut().input_policy.super_pan_enabled = true;
+        control.settings.borrow_mut().fullscreen = true;
+
+        control
+            .pending_display_resize
+            .set(Some(DisplayLayout::unscaled(800, 600)));
+        input_policy::update_super_pan(&control, window);
+        assert!(control.pending_display_resize.get().is_none());
+
+        control
+            .pending_display_resize
+            .set(Some(DisplayLayout::unscaled(800, 600)));
+        control.apply_pending_display_resize(window);
+        assert!(receiver.try_recv().is_err());
+
+        control.schedule_display_resize(window, 0);
+        assert!(control.pending_display_resize.get().is_none());
+        control
+            .update_display_layout(DisplayLayout::unscaled(800, 600))
+            .expect("allow an explicit display update during SuperPan");
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(RdpInputEvent::Resize {
+                width: 800,
+                height: 600,
+                ..
+            })
+        ));
+
+        unsafe { DestroyWindow(window) }.expect("destroy renderer window");
     }
 
     fn two_monitor_topology(secondary_attributes: MonitorAttributes) -> MonitorTopology {
@@ -25271,8 +27686,22 @@ try {
         unsafe {
             extended
                 .put_Property(BSTR::from("DisableUdpTransport").as_ptr(), &mut disable_udp)
-                .expect("confirm no UDP transport");
+                .expect("disable UDP transport");
         }
+        // oracle: reference mstscax DisableUdpTransport=false enables UDP transport negotiation.
+        let mut disable_udp = variant_bool_value(false);
+        unsafe {
+            extended
+                .put_Property(BSTR::from("DisableUdpTransport").as_ptr(), &mut disable_udp)
+                .expect("enable UDP transport");
+        }
+        let mut disable_udp = VARIANT::default();
+        unsafe {
+            extended
+                .get_Property(BSTR::from("DisableUdpTransport").as_ptr(), &mut disable_udp)
+                .expect("read UDP transport policy");
+        }
+        assert!(!variant_bool(&disable_udp, ptr::null_mut()).unwrap());
 
         let mut enable_tls = variant_bool_value(false);
         unsafe {
@@ -25404,9 +27833,8 @@ try {
         let error = unsafe { client.SendRemoteAction(REMOTE_SESSION_ACTION_CHARMS) }
             .expect_err("remote actions require an active session");
         assert_eq!(error.code(), E_UNEXPECTED);
-        let error = unsafe { client.SendRemoteAction(REMOTE_SESSION_ACTION_SNAP) }
-            .expect_err("deprecated remote snap action is unavailable");
-        assert_eq!(error.code(), E_NOTIMPL);
+        // oracle: reference mstscax.dll 10.0.26100.8875 CMsTscAx::SendRemoteAction returns S_OK immediately for action 2.
+        unsafe { client.SendRemoteAction(REMOTE_SESSION_ACTION_SNAP) }.expect("deprecated Snap is a successful no-op");
 
         let preferred = control
             .cast::<IMsRdpPreferredRedirectionInfo>()
@@ -26045,6 +28473,8 @@ try {
             Rc::new(RefCell::new(CompatibilitySettings::default())),
             Rc::new(RefCell::new(None)),
             Rc::new(RefCell::new(None)),
+            Rc::default(),
+            Rc::default(),
         );
         manager.start(Some(input_sender.clone()));
         manager.apply_window_order(ProjectedRailWindowOrder {
@@ -26120,6 +28550,8 @@ try {
             Rc::new(RefCell::new(CompatibilitySettings::default())),
             Rc::new(RefCell::new(None)),
             Rc::new(RefCell::new(None)),
+            Rc::default(),
+            Rc::default(),
         );
         manager.start(Some(input_sender));
         manager.apply_window_order(ProjectedRailWindowOrder {
@@ -26234,6 +28666,8 @@ try {
             Rc::new(RefCell::new(CompatibilitySettings::default())),
             Rc::new(RefCell::new(None)),
             Rc::new(RefCell::new(None)),
+            Rc::default(),
+            Rc::default(),
         );
         manager.start(Some(input_sender));
         manager.apply_window_order(ProjectedRailWindowOrder {
@@ -26549,6 +28983,891 @@ try {
 
         assert!(backbuffer.matches_extent(120, 80));
         assert!(!backbuffer.matches_extent(80, 120));
+    }
+
+    struct OffscreenPaintWindow(HWND);
+
+    impl OffscreenPaintWindow {
+        fn new(width: i32, height: i32) -> Self {
+            // SAFETY: STATIC is a system class; WS_VISIBLE is absent and no window is activated.
+            let window = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    w!("Off-screen presentation test"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    width,
+                    height,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("create hidden paint window");
+            Self(window)
+        }
+
+        fn paint(&self, control: &Control) -> Vec<u32> {
+            // SAFETY: only the hidden window owned by this fixture is invalidated.
+            assert!(unsafe { InvalidateRect(Some(self.0), None, false) }.as_bool());
+            control.paint_activex_window(self.0);
+            let backbuffer = control.presentation_backbuffer.borrow();
+            let backbuffer = backbuffer.as_ref().expect("paint creates the backbuffer");
+            read_paint_pixels(backbuffer)
+        }
+    }
+
+    impl Drop for OffscreenPaintWindow {
+        fn drop(&mut self) {
+            // SAFETY: this fixture owns the hidden window on the creating thread.
+            unsafe { DestroyWindow(self.0) }.expect("destroy hidden paint window");
+        }
+    }
+
+    fn read_paint_pixels(backbuffer: &PresentationBackbuffer) -> Vec<u32> {
+        // SAFETY: pending GDI writes must finish before reading the DIB section.
+        assert!(unsafe { GdiFlush() }.as_bool());
+        let count = usize::try_from(backbuffer.width * backbuffer.height).expect("small test bitmap");
+        // SAFETY: the live backbuffer owns count initialized 32-bit DIB pixels.
+        unsafe { slice::from_raw_parts(backbuffer.pixels, count) }
+            .iter()
+            .map(|pixel| pixel & 0x00ff_ffff)
+            .collect()
+    }
+
+    fn and_sensitive_pixels(width: u16, height: u16) -> Vec<u32> {
+        (0..height)
+            .flat_map(|y| (0..width).map(move |x| if (x + y) % 2 == 0 { 0x007f_bfdf } else { 0x0080_c0e0 }))
+            .collect()
+    }
+
+    fn assert_averaged_colors(pixels: &[u32]) {
+        for &pixel in pixels {
+            assert!((127..=128).contains(&((pixel >> 16) & 255)), "red channel: {pixel:06x}");
+            assert!(
+                (191..=192).contains(&((pixel >> 8) & 255)),
+                "green channel: {pixel:06x}"
+            );
+            assert!((223..=224).contains(&(pixel & 255)), "blue channel: {pixel:06x}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an owned private desktop"]
+    fn native_pointer_shape_selects_a_cursor_without_damaging_the_desktop() {
+        // oracle: spec MS-RDPBCGR §2.2.9.1.1.4.4; Win32 ICONINFO §Members.
+        use ironrdp_graphics::image_processing::PixelFormat;
+        use ironrdp_pdu::input::fast_path::FastPathInputEvent;
+        use ironrdp_pdu::input::mouse::{MousePdu, PointerFlags};
+        use ironrdp_pdu::pointer::{
+            CachedPointerAttribute, ColorPointerAttribute, Point16, PointerPositionAttribute, PointerUpdateData,
+        };
+        use ironrdp_session::fast_path::{ProcessorBuilder, UpdateKind};
+        use ironrdp_session::image::DecodedImage;
+        use windows::Win32::Graphics::Gdi::{GetUpdateRect, ValidateRect};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetCursor, GetIconInfo, HICON, ICONINFO, IDC_ARROW, LoadCursorW,
+        };
+
+        let window = OffscreenPaintWindow::new(320, 160);
+        require_private_cursor_desktop(window.0);
+        let config = crate::cursor::configure(
+            ConfigBuilder::new()
+                .with_destination(Destination::new("127.0.0.1").unwrap())
+                .with_client_build(0)
+                .with_client_dir(String::new())
+                .with_platform(MajorPlatformType::WINDOWS)
+                .with_client_name("cursor-fixture".to_owned())
+                .with_username("cursor-fixture")
+                .with_password("synthetic-fixture-only"),
+        )
+        .build()
+        .unwrap();
+        let mut processor = ProcessorBuilder {
+            io_channel_id: 1003,
+            user_channel_id: 1001,
+            share_id: 0,
+            enable_server_pointer: true,
+            pointer_software_rendering: config.connector().pointer_software_rendering,
+        }
+        .build();
+        let mut image = DecodedImage::new(PixelFormat::RgbA32, 100, 100);
+        let decoded_before = image.data().to_vec();
+        let xor_mask = [0xe0, 0x80, 0x10].repeat(16 * 16);
+        let outputs = processor
+            .process_pointer_update(
+                &mut image,
+                PointerUpdateData::Color(ColorPointerAttribute {
+                    cache_index: 0,
+                    hot_spot: Point16 { x: 3, y: 5 },
+                    width: 16,
+                    height: 16,
+                    xor_mask: &xor_mask,
+                    and_mask: &[0; 32],
+                }),
+            )
+            .unwrap();
+        let [UpdateKind::PointerBitmap(pointer)] = outputs.as_slice() else {
+            panic!("native pointer updates must emit a shape, not framebuffer damage: {outputs:?}");
+        };
+        assert_eq!(image.data(), decoded_before);
+        let control = Control::new();
+        control.compatibility.borrow_mut().smart_sizing = true;
+        control.present_frame(full_frame_update(100, 100, 0x0012_3456));
+        let original_pixels = window.paint(&control);
+        let sequence = control.next_frame_sequence.get();
+        assert!(unsafe { ValidateRect(Some(window.0), None) }.as_bool());
+        control.events.events.lock().unwrap().push(WorkerEvent::PointerBitmap {
+            generation: 0,
+            pointer: Arc::clone(pointer),
+        });
+        control.activex_window.set(window.0);
+        control.dispatch_pending_events();
+        control.activex_window.set(HWND(ptr::null_mut()));
+        assert!(control.set_pointer(window.0, POINT { x: 160, y: 80 }));
+        let cursor = unsafe { GetCursor() };
+        let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap();
+        assert!(!cursor.is_invalid(), "a custom pointer must be visible");
+        assert_ne!(cursor, arrow, "the server shape must be a native custom cursor");
+        let mut info = ICONINFO::default();
+        unsafe { GetIconInfo(HICON(cursor.0), &mut info) }.unwrap();
+        assert!(!info.fIcon.as_bool());
+        assert_eq!((info.xHotspot, info.yHotspot), (3, 5));
+        unsafe {
+            assert!(DeleteObject(HGDIOBJ(info.hbmColor.0)).as_bool());
+            assert!(DeleteObject(HGDIOBJ(info.hbmMask.0)).as_bool());
+        }
+        assert_eq!(control.next_frame_sequence.get(), sequence);
+        assert!(!unsafe { GetUpdateRect(window.0, None, false) }.as_bool());
+        assert_eq!(window.paint(&control), original_pixels);
+
+        let movement = processor
+            .process_pointer_update(
+                &mut image,
+                PointerUpdateData::SetPosition(PointerPositionAttribute { x: 40, y: 60 }),
+            )
+            .unwrap();
+        assert!(matches!(
+            movement.as_slice(),
+            [UpdateKind::PointerPosition { x: 40, y: 60 }]
+        ));
+        let mut stage = ironrdp_session::ActiveStageBuilder {
+            static_channels: Default::default(),
+            user_channel_id: 1001,
+            io_channel_id: 1003,
+            message_channel_id: None,
+            share_id: 0,
+            compression_type: None,
+            enable_server_pointer: true,
+            pointer_software_rendering: config.connector().pointer_software_rendering,
+        }
+        .build();
+        let local_movement = FastPathInputEvent::MouseEvent(MousePdu {
+            flags: PointerFlags::MOVE,
+            x_position: 70,
+            y_position: 80,
+            number_of_wheel_rotation_units: 0,
+        });
+        assert!(
+            stage
+                .process_input_pointer(&mut image, &[local_movement])
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(image.data(), decoded_before);
+        control.activex_window.set(window.0);
+        control
+            .events
+            .events
+            .lock()
+            .unwrap()
+            .push(WorkerEvent::PointerPosition {
+                generation: 0,
+                x: 40,
+                y: 60,
+            });
+        control.dispatch_pending_events();
+        control.activex_window.set(HWND(ptr::null_mut()));
+        assert_eq!(control.next_frame_sequence.get(), sequence);
+        assert!(!unsafe { GetUpdateRect(window.0, None, false) }.as_bool());
+        assert_eq!(window.paint(&control), original_pixels);
+
+        let cached = processor
+            .process_pointer_update(
+                &mut image,
+                PointerUpdateData::Cached(CachedPointerAttribute { cache_index: 0 }),
+            )
+            .unwrap();
+        assert!(!cached.iter().any(|update| matches!(update, UpdateKind::Region(_))));
+        let Some(UpdateKind::PointerBitmap(pointer)) = cached.last() else {
+            panic!("cached pointer must produce native appearance updates: {cached:?}");
+        };
+        control.events.events.lock().unwrap().push(WorkerEvent::PointerBitmap {
+            generation: 0,
+            pointer: Arc::clone(pointer),
+        });
+        control.dispatch_pending_events();
+        assert!(
+            unsafe { GetIconInfo(HICON(cursor.0), &mut ICONINFO::default()) }.is_err(),
+            "replacement must release the previous owned cursor"
+        );
+        assert!(control.set_pointer(window.0, POINT { x: 160, y: 80 }));
+        let replacement = unsafe { GetCursor() };
+        assert!(!replacement.is_invalid());
+        control.clear_frame();
+        assert_eq!(unsafe { GetCursor() }, arrow);
+        assert!(
+            unsafe { GetIconInfo(HICON(replacement.0), &mut ICONINFO::default()) }.is_err(),
+            "disconnect must release the selected owned cursor"
+        );
+    }
+
+    fn require_private_cursor_desktop(window: HWND) {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_NAME};
+
+        let thread = unsafe { GetWindowThreadProcessId(window, None) };
+        let desktop = unsafe { GetThreadDesktop(thread) }.unwrap();
+        let mut name = [0u16; 128];
+        unsafe {
+            GetUserObjectInformationW(
+                HANDLE(desktop.0),
+                UOI_NAME,
+                Some(name.as_mut_ptr().cast()),
+                u32::try_from(size_of_val(&name)).unwrap(),
+                None,
+            )
+        }
+        .unwrap();
+        let length = name.iter().position(|&value| value == 0).unwrap();
+        assert!(
+            String::from_utf16(&name[..length])
+                .unwrap()
+                .starts_with("ironrdp-cursor-"),
+            "cursor selection tests must never run on the shared desktop"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an owned private desktop"]
+    fn native_pointer_visibility_is_confined_to_the_remote_viewport() {
+        // oracle: spec Win32 SetCursor §Parameters; WM_SETCURSOR §Return value.
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetCursor, HTCAPTION, IDC_ARROW, LoadCursorW, SetCursor, WM_SETCURSOR,
+        };
+
+        struct RestoreCursor(windows::Win32::UI::WindowsAndMessaging::HCURSOR);
+        impl Drop for RestoreCursor {
+            fn drop(&mut self) {
+                unsafe { SetCursor(Some(self.0)) };
+            }
+        }
+
+        let window = OffscreenPaintWindow::new(320, 160);
+        require_private_cursor_desktop(window.0);
+        let _restore = RestoreCursor(unsafe { GetCursor() });
+        let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.expect("system arrow");
+        let point = POINT { x: 160, y: 80 };
+        unsafe {
+            SetWindowPos(
+                window.0,
+                None,
+                point.x - 160,
+                point.y - 80,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        }
+        .expect("position hidden window under the stationary cursor");
+        let control = Control::new();
+        control.compatibility.borrow_mut().smart_sizing = true;
+        control.present_frame(full_frame_update(100, 100, 0));
+        control.events.events.lock().unwrap().push(WorkerEvent::PointerHidden {
+            generation: 0,
+            hidden: true,
+        });
+        control.dispatch_pending_events();
+        unsafe { SetCursor(Some(arrow)) };
+
+        assert!(control.set_pointer(window.0, point));
+        assert!(
+            unsafe { GetCursor() }.0.is_null(),
+            "the server's hidden pointer must hide the native cursor"
+        );
+
+        unsafe { SetCursor(Some(arrow)) };
+        assert!(!control.handle_activex_window_message(
+            window.0,
+            WM_SETCURSOR,
+            WPARAM(window.0.0 as usize),
+            LPARAM(HTCAPTION as isize)
+        ));
+        assert_eq!(unsafe { GetCursor() }, arrow, "nonclient cursor belongs to Windows");
+
+        unsafe { SetWindowPos(window.0, None, point.x, point.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE) }
+            .expect("put the stationary pointer in the letterbox");
+        unsafe { SetCursor(None) };
+        assert!(control.set_pointer(window.0, point));
+        assert_eq!(
+            unsafe { GetCursor() },
+            arrow,
+            "letterbox must retain a visible local pointer"
+        );
+
+        unsafe {
+            SetWindowPos(
+                window.0,
+                None,
+                point.x - 160,
+                point.y - 80,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        }
+        .expect("put the stationary pointer back over the frame");
+        control.events.events.lock().unwrap().push(WorkerEvent::PointerHidden {
+            generation: 0,
+            hidden: false,
+        });
+        control.dispatch_pending_events();
+        unsafe { SetCursor(None) };
+        assert!(control.set_pointer(window.0, point));
+        assert_eq!(
+            unsafe { GetCursor() },
+            arrow,
+            "server default-pointer update must restore the arrow"
+        );
+
+        control.events.events.lock().unwrap().push(WorkerEvent::PointerBitmap {
+            generation: 0,
+            pointer: Arc::new(DecodedPointer {
+                width: 0,
+                height: 0,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                bitmap_data: Vec::new(),
+            }),
+        });
+        control.dispatch_pending_events();
+        assert!(control.set_pointer(window.0, point));
+        assert!(
+            unsafe { GetCursor() }.is_invalid(),
+            "an invisible shape must hide the cursor"
+        );
+        control.clear_frame();
+        unsafe { SetCursor(None) };
+        assert!(control.set_pointer(window.0, point));
+        assert_eq!(
+            unsafe { GetCursor() },
+            arrow,
+            "disconnect must restore the local cursor"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an owned private desktop"]
+    fn native_pointer_alpha_mask_and_orientation_survive_win32_creation() {
+        // oracle: spec Win32 "Creating an Alpha Blended Cursor"; DrawIconEx §Remarks.
+        use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, HICON};
+
+        let window = OffscreenPaintWindow::new(4, 2);
+        require_private_cursor_desktop(window.0);
+        let cursor = crate::cursor::OwnedCursor::new(&DecodedPointer {
+            width: 2,
+            height: 2,
+            hotspot_x: 1,
+            hotspot_y: 0,
+            bitmap_data: vec![255, 0, 0, 255, 255, 0, 0, 128, 255, 255, 255, 0, 0, 255, 0, 255],
+        })
+        .unwrap();
+        let pointer = crate::cursor::Pointer::Custom(cursor);
+        let cursor = pointer.handle().unwrap().unwrap();
+        let target = PresentationBackbuffer::new(2, 2).unwrap();
+        unsafe { slice::from_raw_parts_mut(target.pixels, 4) }.fill(0x0000_00ff);
+        unsafe { DrawIconEx(target.device_context, 0, 0, HICON(cursor.0), 2, 2, 0, None, DI_NORMAL) }.unwrap();
+        assert_eq!(
+            read_paint_pixels(&target),
+            [0x00ff_0000, 0x0080_007f, 0x0000_00ff, 0x0000_ff00]
+        );
+        let pointer = crate::cursor::Pointer::Custom(
+            crate::cursor::OwnedCursor::new(&DecodedPointer {
+                width: 2,
+                height: 2,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                bitmap_data: [255, 255, 255, 0].repeat(4),
+            })
+            .unwrap(),
+        );
+        let cursor = pointer.handle().unwrap().unwrap();
+        unsafe { slice::from_raw_parts_mut(target.pixels, 4) }.fill(0x0000_00ff);
+        unsafe { DrawIconEx(target.device_context, 0, 0, HICON(cursor.0), 2, 2, 0, None, DI_NORMAL) }.unwrap();
+        assert_eq!(read_paint_pixels(&target), [0x0000_00ff; 4]);
+    }
+
+    #[test]
+    fn native_pointer_scaled_positions_round_trip_through_input_mapping() {
+        // oracle: user requirement to preserve smart-sizing and zoom coordinate mapping.
+        let window = OffscreenPaintWindow::new(320, 160);
+        let control = Control::new();
+        control.compatibility.borrow_mut().smart_sizing = true;
+        control.present_frame(full_frame_update(100, 100, 0));
+        for zoom in [100, 175, 200] {
+            control.compatibility.borrow_mut().zoom_level = zoom;
+            for coordinate in 0..100 {
+                if let Some(point) = control.native_pointer_position(window.0, coordinate, coordinate) {
+                    assert_eq!(
+                        control.mouse_position(window.0, point.x, point.y),
+                        Some(MousePosition {
+                            x: coordinate,
+                            y: coordinate
+                        }),
+                        "zoom {zoom}, remote coordinate {coordinate}"
+                    );
+                }
+            }
+            let context = cropped_rail_paint_context(&control);
+            context.content.set(ProjectedRailContent {
+                x: 20,
+                y: 30,
+                width: 50,
+                height: 50,
+            });
+            for coordinate in 0..50 {
+                let point =
+                    projected_rail_pointer_position(&context, window.0, 20 + coordinate, 30 + coordinate).unwrap();
+                assert_eq!(
+                    projected_rail_mouse_position(&context, window.0, point.x, point.y),
+                    Some(MousePosition {
+                        x: 20 + coordinate,
+                        y: 30 + coordinate
+                    }),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_pointer_warp_echo_is_not_sent_back_to_the_server() {
+        // oracle: user requirement to preserve server moves rather than feed quantized moves back as user input.
+        let window = OffscreenPaintWindow::new(50, 50);
+        let control = Control::new();
+        control.compatibility.borrow_mut().allow_background_input = 1;
+        control.compatibility.borrow_mut().smart_sizing = true;
+        control.present_frame(full_frame_update(100, 100, 0));
+        let (sender, mut receiver) = RdpInputSender::channel(4);
+        control.input_sender.replace(Some(sender));
+        control.state.set(ConnectionState::Connected);
+        let point = control.native_pointer_position(window.0, 41, 41).unwrap();
+        control.pointer_warp.set(Some((window.0, point)));
+        let position = LPARAM(((point.y << 16) | point.x) as isize);
+        assert!(control.handle_activex_window_message(window.0, WM_MOUSEMOVE, WPARAM(0), position));
+        assert!(receiver.try_recv().is_err(), "the server's warp must not echo as input");
+        assert!(control.handle_activex_window_message(window.0, WM_MOUSEMOVE, WPARAM(0), LPARAM((22 << 16) | 22),));
+        let RdpInputEvent::FastPath(events) = receiver.try_recv().unwrap() else {
+            panic!("a subsequent mouse message must still reach the server");
+        };
+        assert!(matches!(events.as_slice(), [FastPathInputEvent::MouseEvent(event)]
+                if event.x_position == 44 && event.y_position == 44));
+        assert!(control.handle_activex_window_message(window.0, WM_MOUSEMOVE, WPARAM(0), position));
+        assert!(
+            receiver.try_recv().is_ok(),
+            "only the single synthetic move is suppressed"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an owned private desktop"]
+    fn native_pointer_remoteapp_and_local_chrome_select_their_own_cursors() {
+        // oracle: user requirement to preserve window boundaries; WM_SETCURSOR and WNDCLASSW cursor behavior.
+        use windows::Win32::UI::WindowsAndMessaging::GetCursor;
+
+        let window = OffscreenPaintWindow::new(100, 100);
+        require_private_cursor_desktop(window.0);
+        let control = Control::new();
+        let context = cropped_rail_paint_context(&control);
+        control.replace_pointer(crate::cursor::Pointer::Custom(
+            crate::cursor::OwnedCursor::new(&DecodedPointer {
+                width: 2,
+                height: 2,
+                hotspot_x: 1,
+                hotspot_y: 1,
+                bitmap_data: [255; 4].repeat(4),
+            })
+            .unwrap(),
+        ));
+        assert!(handle_projected_rail_window_message(
+            window.0,
+            &context,
+            WM_SETCURSOR,
+            WPARAM(window.0.0 as usize),
+            LPARAM(HTCLIENT as isize),
+        ));
+        let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap();
+        assert!(!unsafe { GetCursor() }.is_invalid());
+        assert_ne!(unsafe { GetCursor() }, arrow);
+        control.replace_pointer(crate::cursor::Pointer::Hidden);
+        assert!(handle_projected_rail_window_message(
+            window.0,
+            &context,
+            WM_SETCURSOR,
+            WPARAM(window.0.0 as usize),
+            LPARAM(HTCLIENT as isize),
+        ));
+        assert!(unsafe { GetCursor() }.is_invalid());
+        control.clear_frame();
+        assert!(handle_projected_rail_window_message(
+            window.0,
+            &context,
+            WM_SETCURSOR,
+            WPARAM(window.0.0 as usize),
+            LPARAM(HTCLIENT as isize),
+        ));
+        assert_eq!(unsafe { GetCursor() }, arrow);
+
+        let classes = [
+            (
+                acquire_connection_bar_class as fn() -> Result<()>,
+                w!("IronRDP.ActiveX.ConnectionBar"),
+            ),
+            (acquire_connection_health_class, w!("IronRDP.ActiveX.ConnectionHealth")),
+        ];
+        for (acquire, name) in classes {
+            acquire().unwrap();
+            let callback = Rc::new(ControlWindowContext {
+                control: ptr::null(),
+                module: com::retain_module_reference().unwrap(),
+                closing: AtomicBool::new(true),
+                window_reference_released: Cell::new(false),
+                orphaned: AtomicBool::new(false),
+            });
+            let callback_raw = Rc::into_raw(Rc::clone(&callback));
+            let local = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    name,
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    100,
+                    100,
+                    None,
+                    None,
+                    None,
+                    Some(callback_raw.cast()),
+                )
+            }
+            .unwrap();
+            unsafe {
+                SetCursor(None);
+                SendMessageW(
+                    local,
+                    WM_SETCURSOR,
+                    Some(WPARAM(local.0 as usize)),
+                    Some(LPARAM(HTCLIENT as isize)),
+                );
+            }
+            let selected = unsafe { GetCursor() };
+            unsafe { DestroyWindow(local) }.unwrap();
+            assert!(callback.window_reference_released.get());
+            assert_eq!(
+                selected, arrow,
+                "a local popup must not inherit the hidden remote cursor"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an owned private desktop"]
+    fn native_pointer_position_respects_resize_letterboxing_and_cropping() {
+        // oracle: user requirement to preserve viewport and smart-sizing coordinate mapping.
+        let window = OffscreenPaintWindow::new(320, 160);
+        require_private_cursor_desktop(window.0);
+        let control = Control::new();
+        control.compatibility.borrow_mut().smart_sizing = true;
+        control.present_frame(full_frame_update(100, 100, 0));
+        let point = control.native_pointer_position(window.0, 50, 50).unwrap();
+        assert_eq!((point.x, point.y), (160, 80));
+        let point = control.native_pointer_position(window.0, 0, 0).unwrap();
+        assert_eq!((point.x, point.y), (80, 0));
+        assert!(control.native_pointer_position(window.0, 100, 50).is_none());
+
+        control.compatibility.borrow_mut().zoom_level = 200;
+        assert!(control.native_pointer_position(window.0, 50, 24).is_none());
+        let point = control.native_pointer_position(window.0, 50, 25).unwrap();
+        assert_eq!((point.x, point.y), (160, 0));
+        assert!(control.native_pointer_position(window.0, 50, 75).is_none());
+
+        control.compatibility.borrow_mut().zoom_level = 100;
+        unsafe { SetWindowPos(window.0, None, 0, 0, 160, 320, SWP_NOACTIVATE | SWP_NOMOVE) }.unwrap();
+        let point = control.native_pointer_position(window.0, 50, 50).unwrap();
+        assert_eq!((point.x, point.y), (80, 160));
+        control.activex_window.set(window.0);
+        control.state.set(ConnectionState::Connected);
+        assert!(
+            !control.move_native_pointer(0, 0),
+            "inactive renderer must reject server warps"
+        );
+        control
+            .events
+            .events
+            .lock()
+            .unwrap()
+            .push(WorkerEvent::PointerPosition {
+                generation: 0,
+                x: 0,
+                y: 0,
+            });
+        control.dispatch_pending_events();
+        control.activex_window.set(HWND(ptr::null_mut()));
+        control.clear_frame();
+        assert!(control.native_pointer_position(window.0, 0, 0).is_none());
+    }
+
+    #[test]
+    fn gdi_desktop_downscale_preserves_color_and_letterboxing() {
+        // oracle: spec Win32 SetStretchBltMode, HALFTONE approximates source-block averages.
+        // Equal samples average to (127.5, 191.5, 223.5).
+        let control = Control::new();
+        control.compatibility.borrow_mut().smart_sizing = true;
+        control.present_frame(FrameUpdate::full(and_sensitive_pixels(4, 4), 4, 4).expect("full synthetic frame"));
+        let window = OffscreenPaintWindow::new(4, 2);
+
+        let pixels = window.paint(&control);
+
+        assert_eq!(pixels.len(), 8);
+        for row in pixels.chunks_exact(4) {
+            assert_eq!(row[0], 0, "left letterbox stays black");
+            assert_eq!(row[3], 0, "right letterbox stays black");
+            assert_averaged_colors(&row[1..3]);
+        }
+        // oracle: reference centered aspect-fit geometry, mapping two displayed columns to source columns zero and two.
+        assert_eq!(control.mouse_position(window.0, 0, 0), None);
+        assert_eq!(
+            control.mouse_position(window.0, 1, 0),
+            Some(MousePosition { x: 0, y: 0 })
+        );
+        assert_eq!(
+            control.mouse_position(window.0, 2, 1),
+            Some(MousePosition { x: 2, y: 2 })
+        );
+        assert_eq!(control.mouse_position(window.0, 3, 0), None);
+    }
+
+    #[test]
+    fn gdi_desktop_downscale_preserves_fine_text_coverage() {
+        // oracle: reference the hand-counted 2x2 coverage of a thin-stroke I.
+        // Filtering must be closer to area coverage than any selection of a black or white source pixel.
+        let pixels = (0..8)
+            .flat_map(|y| {
+                (0..8).map(move |x| {
+                    if ((y == 0 || y == 7) && (1..7).contains(&x)) || (3..5).contains(&x) {
+                        0
+                    } else {
+                        0x00ff_ffff
+                    }
+                })
+            })
+            .collect();
+        let control = Control::new();
+        control.compatibility.borrow_mut().smart_sizing = true;
+        control.present_frame(FrameUpdate::full(pixels, 8, 8).expect("fine-stroke glyph"));
+
+        let pixels = OffscreenPaintWindow::new(4, 4).paint(&control);
+
+        let expected = [
+            191u32, 64, 64, 191, 255, 128, 128, 255, 255, 128, 128, 255, 191, 64, 64, 191,
+        ];
+        let point_sample_error_floor: u32 = expected.iter().map(|&coverage| coverage.min(255 - coverage)).sum();
+        let filtered_error: u32 = pixels
+            .into_iter()
+            .zip(expected)
+            .map(|(pixel, coverage)| {
+                let gray = pixel & 255;
+                assert_eq!(pixel, gray * 0x0001_0101, "grayscale strokes remain neutral");
+                gray.abs_diff(coverage)
+            })
+            .sum();
+        assert!(
+            filtered_error < point_sample_error_floor,
+            "filtered coverage error {filtered_error} must beat point sampling's lower bound {point_sample_error_floor}"
+        );
+    }
+
+    #[test]
+    fn gdi_desktop_reused_dc_resets_after_downscale_for_identity_and_upscale() {
+        use windows::Win32::Graphics::Gdi::{COLORONCOLOR, GetBrushOrgEx, GetStretchBltMode, HALFTONE, SetBrushOrgEx};
+
+        // oracle: spec Win32 SetStretchBltMode, brush-origin reset after HALFTONE and COLORONCOLOR sampling.
+        let control = Control::new();
+        control.compatibility.borrow_mut().smart_sizing = true;
+        control
+            .update_presentation_backbuffer(4, 4)
+            .expect("persistent paint target");
+        let dc = control
+            .presentation_backbuffer
+            .borrow()
+            .as_ref()
+            .expect("backbuffer")
+            .device_context;
+        assert!(unsafe { SetBrushOrgEx(dc, 17, 23, None) }.as_bool());
+        let window = OffscreenPaintWindow::new(4, 4);
+        control.present_frame(FrameUpdate::full(and_sensitive_pixels(8, 8), 8, 8).expect("reduced frame"));
+
+        assert_averaged_colors(&window.paint(&control));
+        assert_eq!(unsafe { GetStretchBltMode(dc) }, HALFTONE.0);
+        let mut origin = POINT::default();
+        assert!(unsafe { GetBrushOrgEx(dc, &mut origin) }.as_bool());
+        assert_eq!((origin.x, origin.y), (0, 0));
+
+        let identity: Vec<u32> = (0..16).map(|index| index * 0x0010_0804).collect();
+        control.present_frame(FrameUpdate::full(identity.clone(), 4, 4).expect("identity frame"));
+        assert_eq!(window.paint(&control), identity);
+        assert_eq!(unsafe { GetStretchBltMode(dc) }, COLORONCOLOR.0);
+
+        control.present_frame(FrameUpdate::full(and_sensitive_pixels(8, 8), 8, 8).expect("second reduced frame"));
+        assert_averaged_colors(&window.paint(&control));
+        control.present_frame(
+            FrameUpdate::full(vec![0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0x00ff_ffff], 2, 2).expect("enlarged frame"),
+        );
+        assert_eq!(
+            window.paint(&control),
+            [
+                0x00ff_0000,
+                0x00ff_0000,
+                0x0000_ff00,
+                0x0000_ff00,
+                0x00ff_0000,
+                0x00ff_0000,
+                0x0000_ff00,
+                0x0000_ff00,
+                0x0000_00ff,
+                0x0000_00ff,
+                0x00ff_ffff,
+                0x00ff_ffff,
+                0x0000_00ff,
+                0x0000_00ff,
+                0x00ff_ffff,
+                0x00ff_ffff,
+            ]
+        );
+        assert_eq!(unsafe { GetStretchBltMode(dc) }, COLORONCOLOR.0);
+        assert_eq!(
+            control
+                .presentation_backbuffer
+                .borrow()
+                .as_ref()
+                .expect("retained backbuffer")
+                .device_context,
+            dc
+        );
+    }
+
+    fn cropped_rail_paint_context(control: &Control) -> ProjectedRailWindowContext {
+        ProjectedRailWindowContext {
+            window_id: 1,
+            input_sender: RdpInputSender::channel(1).0,
+            input_database: Rc::clone(&control.input_database),
+            compatibility: Rc::clone(&control.compatibility),
+            frame: Rc::clone(&control.frame),
+            presentation_surface: Rc::clone(&control.presentation_surface),
+            pointer: Rc::clone(&control.pointer),
+            pointer_warp: Rc::clone(&control.pointer_warp),
+            content: Rc::new(Cell::new(ProjectedRailContent {
+                x: 1,
+                y: 1,
+                width: 4,
+                height: 4,
+            })),
+            geometry: Rc::new(Cell::new(ProjectedRailGeometry {
+                x: 0,
+                y: 0,
+                width: 6,
+                height: 6,
+            })),
+            shell: RailWindowShell::default(),
+            close_pending: Cell::new(false),
+            close_queued: Cell::new(false),
+            release_pending: Cell::new(false),
+        }
+    }
+
+    fn cropped_rail_pixels() -> Vec<u32> {
+        let mut pixels = vec![0x00ff_00ff; 36];
+        for (row, source) in pixels
+            .chunks_exact_mut(6)
+            .skip(1)
+            .zip(and_sensitive_pixels(4, 4).chunks_exact(4))
+        {
+            row[1..5].copy_from_slice(source);
+        }
+        pixels
+    }
+
+    #[test]
+    fn gdi_rail_fallback_downscale_preserves_cropped_colors() {
+        // oracle: spec Win32 SetStretchBltMode, HALFTONE source-block averaging.
+        // The crop excludes the magenta window border.
+        let control = Control::new();
+        control.present_frame(FrameUpdate::full(cropped_rail_pixels(), 6, 6).expect("desktop with window border"));
+        let context = cropped_rail_paint_context(&control);
+        let target = PresentationBackbuffer::new(2, 2).expect("off-screen RAIL target");
+
+        paint_projected_rail_window_content(target.device_context, &context, 2, 2);
+
+        assert_averaged_colors(&read_paint_pixels(&target));
+    }
+
+    #[rstest::rstest]
+    #[case::horizontal_reduction(2, 8)]
+    #[case::vertical_reduction(8, 2)]
+    fn gdi_mapped_rail_mixed_axis_scaling_preserves_cropped_colors(#[case] width: i32, #[case] height: i32) {
+        // oracle: spec Win32 SetStretchBltMode, HALFTONE source-block averaging instead of bitwise AND.
+        let control = Control::new();
+        control.present_frame(FrameUpdate::full(vec![0x0000_ff00; 36], 6, 6).expect("distinct fallback frame"));
+        let context = cropped_rail_paint_context(&control);
+        let update = WindowUpdate::new(
+            1,
+            6,
+            6,
+            ironrdp_pdu::geometry::ExclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: 6,
+                bottom: 6,
+            },
+            cropped_rail_pixels()
+                .into_iter()
+                .flat_map(|pixel| [(pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8, 255])
+                .collect(),
+        );
+        let surface = RailWindowSurface::for_update(None, &update, 0).expect("mapped window surface");
+        surface.borrow_mut().apply(&update);
+        context.shell.surface.replace(Some(surface));
+        let target = PresentationBackbuffer::new(width, height).expect("off-screen mapped RAIL target");
+
+        paint_projected_rail_window_content(target.device_context, &context, width, height);
+
+        assert_averaged_colors(&read_paint_pixels(&target));
+    }
+
+    #[test]
+    fn gdi_stretch_failures_are_returned_without_painting() {
+        // oracle: spec Win32 SetStretchBltMode and StretchBlt return failure for invalid DCs.
+        // Failed setup must not draw using an inherited mode.
+        let target = PresentationBackbuffer::new(2, 2).expect("valid target");
+        let area = (0, 0, 2, 2);
+        crate::gdi::stretch_color_bitmap(HDC::default(), area, target.device_context, area)
+            .expect_err("invalid destination rejects mode selection");
+        crate::gdi::stretch_color_bitmap(target.device_context, area, HDC::default(), area)
+            .expect_err("invalid source rejects the blit");
+        assert_eq!(read_paint_pixels(&target), [0; 4]);
     }
 
     #[test]
@@ -26870,6 +30189,51 @@ try {
 
         events.close();
         assert!(!producer.join().expect("static channel producer"));
+    }
+
+    fn report_login_complete_with_requested_credential(root: &crate::stock_state::tests::ScratchRoot) {
+        let control = Control::new();
+        *control.settings.borrow_mut() = Settings {
+            server: "rdp.example:3390".to_owned(),
+            domain: "CONTOSO".to_owned(),
+            username: "alice".to_owned(),
+            ..Settings::default()
+        };
+        control.stock_state.set(root.store());
+        control.connection_generation.set(7);
+        control.state.set(ConnectionState::Connected);
+        control
+            .events
+            .events
+            .lock()
+            .expect("event queue is available")
+            .push(WorkerEvent::LoginComplete { generation: 7 });
+        control.dispatch_pending_events();
+
+        assert!(control.login_complete_fired.get());
+    }
+
+    #[test]
+    fn a_completed_sign_in_preserves_an_existing_username_hint() {
+        // oracle: mutant overwrites the stored hint with the requested credential, which login completion cannot confirm.
+        let root = crate::stock_state::tests::ScratchRoot::new();
+        root.persist_text("rdp.example", "UsernameHint", "OTHER\\bob");
+        report_login_complete_with_requested_credential(&root);
+        assert_eq!(
+            crate::stock_state::tests::read_text(root.path, "rdp.example", "UsernameHint").as_deref(),
+            Some("OTHER\\bob")
+        );
+    }
+
+    #[test]
+    fn a_completed_sign_in_does_not_create_a_username_hint() {
+        // oracle: mutant creates a hint from the requested credential when none was stored.
+        let root = crate::stock_state::tests::ScratchRoot::new();
+        report_login_complete_with_requested_credential(&root);
+        assert_eq!(
+            crate::stock_state::tests::read_text(root.path, "rdp.example", "UsernameHint"),
+            None
+        );
     }
 
     #[test]
@@ -27627,7 +30991,7 @@ try {
     }
 
     #[test]
-    fn control_retains_an_empty_unsupported_device_collection() {
+    fn control_retains_its_device_collection() {
         let control: IMsRdpClient10 = Control::new().into();
         let non_scriptable = control
             .cast::<IMsRdpClientNonScriptable3>()
@@ -27641,15 +31005,6 @@ try {
         let collection = unsafe { IMsRdpDeviceCollection::from_raw(first) };
         drop(unsafe { IMsRdpDeviceCollection::from_raw(second) });
 
-        let mut count = u32::MAX;
-        unsafe { collection.get_DeviceCount(&mut count) }.expect("read empty device count");
-        assert_eq!(count, 0);
-        assert_eq!(
-            unsafe { collection.RescanDevices(VARIANT_TRUE.0) }
-                .expect_err("generic device enumeration is unsupported")
-                .code(),
-            E_NOTIMPL
-        );
         assert_eq!(
             unsafe { collection.RescanDevices(1) }
                 .expect_err("invalid VARIANT_BOOL is rejected before capability checks")
@@ -27778,5 +31133,35 @@ try {
         apply_rpc_config(&mut compatibility, &config, CertificateValidation::Strict);
 
         assert_eq!(compatibility.audio_redirection_mode, audiomode);
+    }
+
+    #[rstest::rstest]
+    #[case::negotiate(ironrdp_cfg::RemoteGuardMode::Negotiate)]
+    #[case::ntlm(ironrdp_cfg::RemoteGuardMode::Ntlm)]
+    #[case::kerberos(ironrdp_cfg::RemoteGuardMode::Kerberos)]
+    fn rpc_config_preserves_the_requested_credential_protection_mode(#[case] mode: ironrdp_cfg::RemoteGuardMode) {
+        // oracle: mutant dropping the requested Remote Guard mode when rebuilding RPC settings.
+        let builder = || {
+            ConfigBuilder::new()
+                .with_destination(Destination::new("rdp.example.test").unwrap())
+                .with_username("user")
+                .with_password("password")
+                .with_client_build(10_000)
+                .with_client_dir("C:\\")
+                .with_client_name("client")
+                .with_platform(MajorPlatformType::WINDOWS)
+                .with_certificate_validation(CertificateValidation::Strict)
+        };
+        let config = builder().with_remote_guard_mode(mode).build().unwrap();
+        let mut compatibility = CompatibilitySettings::default();
+        apply_rpc_config(&mut compatibility, &config, CertificateValidation::Strict);
+        assert!(!compatibility.enable_auto_reconnect);
+        let rebuilt = compatibility
+            .extended
+            .apply_authentication(builder(), config.kerberos_config().cloned(), "client", None)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(rebuilt.remote_guard_mode(), mode);
     }
 }

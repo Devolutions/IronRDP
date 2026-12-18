@@ -1,6 +1,6 @@
 [package]
 name = "ironrdp"
-version = "0.17.0"
+version = "0.18.0"
 readme = "README.md"
 description = "A meta crate re-exporting IronRDP crates for convenience"
 edition.workspace = true
@@ -50,7 +50,9 @@ client-dvc-pipe-proxy = ["ironrdp-client?/dvc-pipe-proxy"]
 client-dvc-com-plugin = ["ironrdp-client?/dvc-com-plugin"]
 client-vmconnect = ["ironrdp-client?/vmconnect"]
 client-location = ["ironrdp-client?/location"]
+client-rail-dvc = ["ironrdp-client?/rail-dvc"]
 client-multipoint = ["ironrdp-client?/multipoint"]
+client-remote-assistance = ["ironrdp-client?/remote-assistance"]
 client-w365 = ["ironrdp-client?/w365"]
 client-camera = ["ironrdp-client?/camera"]
 client-video = ["ironrdp-client?/video"]
@@ -58,6 +60,10 @@ client-openh264 = ["ironrdp-client?/openh264"]
 client-usb = ["ironrdp-client?/usb"]
 client-cloud = ["ironrdp-client?/cloud"]
 client-entra-auth = ["ironrdp-client?/entra-auth"]
+client-teams-webrtc = ["ironrdp-client?/teams-webrtc"]
+client-teams-webrtc-audio = ["ironrdp-client?/teams-webrtc-audio"]
+client-teams-webview = ["ironrdp-client?/teams-webview"]
+client-teams-slimcore = ["ironrdp-client?/teams-slimcore"]
 client-all = ["ironrdp-client?/all"]
 vmconnect = ["dep:ironrdp-vmconnect"]
 qoi = ["ironrdp-server?/qoi", "ironrdp-pdu?/qoi", "ironrdp-connector?/qoi", "ironrdp-session?/qoi", "ironrdp-client?/qoi"]
@@ -73,25 +79,25 @@ __bench = ["ironrdp-server/__bench"]
 ironrdp-core = { path = "../ironrdp-core", version = "0.3", optional = true } # public
 ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11", optional = true } # public
 ironrdp-cliprdr = { path = "../ironrdp-cliprdr", version = "0.9", optional = true } # public
-ironrdp-connector = { path = "../ironrdp-connector", version = "0.12", optional = true } # public
-ironrdp-acceptor = { path = "../ironrdp-acceptor", version = "0.12", optional = true } # public
-ironrdp-session = { path = "../ironrdp-session", version = "0.13", optional = true } # public
-ironrdp-graphics = { path = "../ironrdp-graphics", version = "0.11", optional = true } # public
+ironrdp-connector = { path = "../ironrdp-connector", version = "0.13.0", optional = true } # public
+ironrdp-acceptor = { path = "../ironrdp-acceptor", version = "0.13.0", optional = true } # public
+ironrdp-session = { path = "../ironrdp-session", version = "0.14.1", optional = true } # public
+ironrdp-graphics = { path = "../ironrdp-graphics", version = "0.11.2", optional = true } # public
 ironrdp-input = { path = "../ironrdp-input", version = "0.9", optional = true } # public
-ironrdp-server = { path = "../ironrdp-server", version = "0.14", optional = true, features = ["helper"] } # public
+ironrdp-server = { path = "../ironrdp-server", version = "0.14.0", optional = true, features = ["helper"] } # public
 ironrdp-svc = { path = "../ironrdp-svc", version = "0.10", optional = true } # public
 ironrdp-dvc = { path = "../ironrdp-dvc", version = "0.10", optional = true } # public
 ironrdp-rdpdr = { path = "../ironrdp-rdpdr", version = "0.9", optional = true } # public
 ironrdp-rdpsnd = { path = "../ironrdp-rdpsnd", version = "0.11", optional = true } # public
-ironrdp-displaycontrol = { path = "../ironrdp-displaycontrol", version = "0.10", optional = true } # public
+ironrdp-displaycontrol = { path = "../ironrdp-displaycontrol", version = "0.11", optional = true } # public
 ironrdp-rdpei = { path = "../ironrdp-rdpei", version = "0.3", optional = true } # public
 ironrdp-echo = { path = "../ironrdp-echo", version = "0.6", optional = true } # public
-ironrdp-mstsgu = { path = "../ironrdp-mstsgu", version = "0.1.0", optional = true } # public
-ironrdp-client = { path = "../ironrdp-client", version = "0.1", optional = true } # public
-ironrdp-vmconnect = { path = "../ironrdp-vmconnect", version = "0.2", optional = true } # public
+ironrdp-mstsgu = { path = "../ironrdp-mstsgu", version = "0.1.1", optional = true } # public
+ironrdp-client = { path = "../ironrdp-client", version = "0.2.0", optional = true } # public
+ironrdp-vmconnect = { path = "../ironrdp-vmconnect", version = "0.2.0", optional = true } # public
 
 [dev-dependencies]
-ironrdp-blocking = { path = "../ironrdp-blocking", version = "0.12" }
+ironrdp-blocking = { path = "../ironrdp-blocking", version = "0.13.0" }
 ironrdp-cliprdr-native = { path = "../ironrdp-cliprdr-native", version = "0.9" }
 ironrdp-tls = { path = "../ironrdp-tls", version = "0.3", features = ["rustls-verifier"] }
 anyhow = "1"
@@ -99,7 +105,7 @@ async-trait = "0.1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 pico-args = "0.5"
 x509-cert = { version = "0.3", default-features = false, features = ["std"] }
-sspi = { version = "0.23", features = ["network_client"] }
+sspi = { version = "0.24", features = ["network_client"] }
 tracing = { version = "0.1", features = ["log"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }

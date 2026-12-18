@@ -19,6 +19,8 @@ use ironrdp_pdu::rdp::client_info::CompressionType;
 use ironrdp_pdu::rdp::headers::ShareDataPdu;
 use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, MultitransportResponsePdu};
 use ironrdp_pdu::rdp::refresh_rectangle::RefreshRectanglePdu;
+use ironrdp_pdu::rdp::server_error_info::ErrorInfo;
+use ironrdp_pdu::rdp::server_notifications::{KeyboardIndicators, PlaySoundPdu, SetKeyboardImeStatusPdu, StatusCode};
 use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
 use ironrdp_pdu::rdp::session_info::{LogonErrorsInfo, ServerAutoReconnect};
 use ironrdp_pdu::rdp::suppress_output::SuppressOutputPdu;
@@ -29,7 +31,7 @@ use ironrdp_pdu::window::{
 use ironrdp_pdu::{Action, mcs};
 use ironrdp_rdpei::RdpeiClient;
 use ironrdp_svc::{StaticChannelSet, SvcMessage, SvcProcessor, SvcProcessorMessages};
-use tracing::{debug, warn};
+use tracing::{debug, trace, warn};
 
 use crate::fast_path::UpdateKind;
 use crate::image::DecodedImage;
@@ -52,6 +54,8 @@ pub struct ActiveStage {
     enable_server_pointer: bool,
     window_support_level: Option<WindowSupportLevel>,
     graphics_output_needs_full_refresh: bool,
+    graphics_output_reset: Option<(u16, u16)>,
+    server_error_info: Option<ErrorInfo>,
     damage_regions: Vec<InclusiveRectangle>,
 }
 
@@ -110,6 +114,8 @@ impl ActiveStageBuilder {
             enable_server_pointer,
             window_support_level: None,
             graphics_output_needs_full_refresh: false,
+            graphics_output_reset: None,
+            server_error_info: None,
             damage_regions: Vec::new(),
         }
     }
@@ -153,6 +159,16 @@ impl ActiveStage {
     /// Takes the exact framebuffer regions changed by the most recent processing call.
     pub fn take_damage_regions(&mut self) -> Vec<InclusiveRectangle> {
         core::mem::take(&mut self.damage_regions)
+    }
+
+    /// Takes the latest server `errorInfo` received by this stage, leaving subsequent calls empty until another arrives.
+    ///
+    /// The corresponding output remains [`ActiveStageOutput::Terminate`] with [`GracefulDisconnectReason::Other`].
+    /// The code comes from [MS-RDPBCGR] section 2.2.5.1.1, "Set Error Info PDU Data (TS_SET_ERROR_INFO_PDU)".
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/openspecs/windows_protocols/ms-rdpbcgr/a21a1bd9-2303-49c1-90ec-3932435c248c
+    pub fn take_server_error_info(&mut self) -> Option<ErrorInfo> {
+        self.server_error_info.take()
     }
 
     /// Encodes outgoing input events and modifies image if necessary (e.g for client-side pointer
@@ -282,6 +298,11 @@ impl ActiveStage {
                             processor_updates.extend(updates);
                         }
                         other => {
+                            if let x224::ProcessorOutput::Disconnect(x224::DisconnectDescription::ErrorInfo(info)) =
+                                &other
+                            {
+                                self.server_error_info = Some(*info);
+                            }
                             stage_outputs.push(ActiveStageOutput::try_from(other)?);
                         }
                     }
@@ -340,6 +361,14 @@ impl ActiveStage {
         processor_updates: Vec<UpdateKind>,
         stage_outputs: &mut Vec<ActiveStageOutput>,
     ) -> SessionResult<()> {
+        let rendered_windowing_orders = self.fast_path_processor.take_windowing_orders();
+        if !rendered_windowing_orders.is_empty() {
+            if let Some(windowing_orders) =
+                forward_windowing_orders(self.window_support_level, rendered_windowing_orders)?
+            {
+                stage_outputs.push(ActiveStageOutput::WindowingOrders(windowing_orders));
+            }
+        }
         for update in processor_updates {
             match update {
                 UpdateKind::None => {}
@@ -391,9 +420,20 @@ impl ActiveStage {
         };
         if composited.reset {
             self.graphics_output_needs_full_refresh = true;
+            self.graphics_output_reset = Some((image.width(), image.height()));
         }
         self.damage_regions.extend(composited.regions);
         Ok((composited.region, composited.window_updates))
+    }
+
+    /// Takes the latest accepted graphics-output reset, even before its first frame arrives.
+    ///
+    /// A Display Control resize completes through this reset instead of reactivation when
+    /// graphics use the pipeline, per [MS-RDPEDISP] section 1.3, "Protocol Overview (Synopsis)".
+    ///
+    /// [MS-RDPEDISP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/
+    pub fn take_graphics_output_reset(&mut self) -> Option<(u16, u16)> {
+        self.graphics_output_reset.take()
     }
 
     /// Composites RGBA pixels rendered outside the session, such as client-side video, into
@@ -461,9 +501,18 @@ impl ActiveStage {
         self.enable_server_pointer = enable_server_pointer;
     }
 
+    /// Starts rendering MS-RDPEGDI drawing orders into the image, or stops with `None`.
+    ///
+    /// Enable it when the connector advertised drawing orders (`BitmapConfig::drawing_orders`), and again after each
+    /// Deactivation-Reactivation Sequence: every call starts with empty caches.
+    /// Without it, Orders updates only yield their RemoteApp windowing orders.
+    pub fn set_drawing_orders(&mut self, config: Option<crate::DrawingOrdersConfig>) {
+        self.fast_path_processor.set_drawing_orders(config);
+    }
+
     /// Sets Window List support for the current activation.
     ///
-    /// `None` preserves desktop-session behavior by ignoring drawing orders.
+    /// `None` preserves desktop-session behavior by ignoring windowing orders.
     pub fn set_window_support_level(&mut self, window_support_level: Option<WindowSupportLevel>) {
         self.window_support_level = window_support_level;
     }
@@ -472,6 +521,8 @@ impl ActiveStage {
     ///
     /// The shared bulk decompression history is retained. The server signals any history reset
     /// with the PACKET_FLUSHED and PACKET_AT_FRONT compression flags, which are applied per update.
+    ///
+    /// Drawing orders stop rendering; call [`ActiveStage::set_drawing_orders`] again.
     ///
     /// Returns `false` without changing the active stage when the negotiated static virtual
     /// channel chunk size is invalid.
@@ -555,26 +606,10 @@ impl ActiveStage {
     ) -> SessionResult<Vec<Vec<u8>>> {
         debug_assert!(width != 0 && height != 0);
         if suppress_output_support {
-            let mut suppress = WriteBuf::new();
-            self.x224_processor.encode_static(
-                &mut suppress,
-                ShareDataPdu::SuppressOutput(SuppressOutputPdu { desktop_rect: None }),
-            )?;
-
-            let mut resume = WriteBuf::new();
-            self.x224_processor.encode_static(
-                &mut resume,
-                ShareDataPdu::SuppressOutput(SuppressOutputPdu {
-                    desktop_rect: Some(InclusiveRectangle {
-                        left: 0,
-                        top: 0,
-                        right: width.saturating_sub(1),
-                        bottom: height.saturating_sub(1),
-                    }),
-                }),
-            )?;
-
-            return Ok(vec![suppress.into_inner(), resume.into_inner()]);
+            return Ok(vec![
+                self.encode_suppress_output(None)?,
+                self.encode_suppress_output(Some((width, height)))?,
+            ]);
         }
 
         if refresh_rect_support {
@@ -582,6 +617,29 @@ impl ActiveStage {
         }
 
         Ok(Vec::new())
+    }
+
+    /// Encodes a [2.2.11.3.1] Suppress Output PDU Data (TS_SUPPRESS_OUTPUT_PDU).
+    ///
+    /// `None` stops the server's display updates, as a client does when its window is minimized.
+    /// `Some((width, height))` resumes them for the whole desktop of that size, and the server repaints it.
+    /// Send it only when the server advertised Suppress Output support in its General Capability Set.
+    ///
+    /// [2.2.11.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/0be71491-0b01-402c-947d-080706ccf91b
+    pub fn encode_suppress_output(&self, resume: Option<(u16, u16)>) -> SessionResult<Vec<u8>> {
+        let mut frame = WriteBuf::new();
+        self.x224_processor.encode_static(
+            &mut frame,
+            ShareDataPdu::SuppressOutput(SuppressOutputPdu {
+                desktop_rect: resume.map(|(width, height)| InclusiveRectangle {
+                    left: 0,
+                    top: 0,
+                    right: width.saturating_sub(1),
+                    bottom: height.saturating_sub(1),
+                }),
+            }),
+        )?;
+        Ok(frame.into_inner())
     }
 
     /// Send a pdu on the static global channel. Typically used to send input events
@@ -669,6 +727,32 @@ impl ActiveStage {
         Ok(())
     }
 
+    /// Marks the reliable UDP tunnel as being set up after its Initiate Multitransport Response was sent.
+    ///
+    /// A Soft-Sync request that selects it is held until [`Self::settle_reliable_udp_dvc_tunnel`].
+    pub fn expect_reliable_udp_dvc_tunnel(&mut self) -> SessionResult<()> {
+        self.get_svc_processor_mut::<DrdynvcClient>()
+            .ok_or_else(|| SessionError::general("DRDYNVC static channel is not available"))?
+            .expect_soft_sync_tunnel(SoftSyncTunnelType::RELIABLE_UDP);
+        Ok(())
+    }
+
+    /// Ends the setup of the reliable UDP tunnel: it is ready when `ready` is true, and unavailable otherwise.
+    ///
+    /// Returns the encoded Soft-Sync response of a request held while the tunnel was being set up.
+    pub fn settle_reliable_udp_dvc_tunnel(&mut self, ready: bool) -> SessionResult<Option<Vec<u8>>> {
+        let response = self
+            .get_svc_processor_mut::<DrdynvcClient>()
+            .ok_or_else(|| SessionError::general("DRDYNVC static channel is not available"))?
+            .settle_soft_sync_tunnel(SoftSyncTunnelType::RELIABLE_UDP, ready)
+            .map_err(SessionError::pdu)?;
+        response
+            .map(|response| {
+                self.process_svc_processor_messages(SvcProcessorMessages::<DrdynvcClient>::new(vec![response]))
+            })
+            .transpose()
+    }
+
     /// Returns whether the Soft-Sync response switched DVC traffic to the reliable UDP tunnel.
     pub fn reliable_udp_dvc_tunnel_in_use(&self) -> bool {
         self.x224_processor
@@ -704,6 +788,48 @@ impl ActiveStage {
             .process_tunnel(tunnel_type, payload)
             .map_err(SessionError::pdu)?;
         let mut stage_outputs = Vec::new();
+        self.push_graphics_pipeline_outputs(image, &mut stage_outputs)?;
+        Ok((batch, stage_outputs))
+    }
+
+    /// Paints the H.264 pictures the graphics pipeline's asynchronous decoder returned, with the
+    /// commands held back behind them, and sends the acknowledgements of the frames this completed.
+    ///
+    /// Call it when that decoder signals a returned picture ([`ironrdp_egfx::decode::H264Decoder::submit`]),
+    /// and regularly while [`GraphicsPipelineClient::has_pending_decodes`], with `now` read from a
+    /// monotonic clock: the pipeline flushes and then gives up pictures that stay pending
+    /// ([`GraphicsPipelineClient::poll_decoded`]).
+    /// Returns the frame to send and the graphics updates, like [`Self::process`], and nothing
+    /// without a graphics pipeline.
+    /// Returns an error when Soft-Sync routes the graphics pipeline through a multitransport tunnel.
+    pub fn poll_graphics_pipeline(
+        &mut self,
+        image: &mut DecodedImage,
+        now: MonotonicInstant,
+    ) -> SessionResult<Vec<ActiveStageOutput>> {
+        self.damage_regions.clear();
+        let Some(mut gfx) = self.get_dvc_mut::<GraphicsPipelineClient>() else {
+            return Ok(Vec::new());
+        };
+        let channel_id = gfx.channel_id();
+        let messages = gfx.processor_mut().poll_decoded(now).map_err(SessionError::pdu)?;
+        let mut stage_outputs = Vec::new();
+        if !messages.is_empty() {
+            let messages = ironrdp_dvc::encode_dvc_messages(channel_id, messages, ironrdp_svc::ChannelFlags::empty())
+                .map_err(SessionError::encode)?;
+            let batch = DvcMessageBatch::try_new(channel_id, messages).map_err(SessionError::pdu)?;
+            stage_outputs.push(ActiveStageOutput::ResponseFrame(self.encode_dvc_batch_over_tcp(batch)?));
+        }
+        self.push_graphics_pipeline_outputs(image, &mut stage_outputs)?;
+        Ok(stage_outputs)
+    }
+
+    /// Adds the graphics updates the graphics pipeline completed to `stage_outputs`.
+    fn push_graphics_pipeline_outputs(
+        &mut self,
+        image: &mut DecodedImage,
+        stage_outputs: &mut Vec<ActiveStageOutput>,
+    ) -> SessionResult<()> {
         let (region, window_updates) = self.drain_graphics_pipeline(image)?;
         if let Some(region) = region {
             stage_outputs.push(ActiveStageOutput::GraphicsUpdate(region));
@@ -711,8 +837,8 @@ impl ActiveStage {
         if !window_updates.is_empty() {
             stage_outputs.push(ActiveStageOutput::WindowSurfaceUpdates(window_updates));
         }
-        self.widen_to_full_refresh(image, &mut stage_outputs);
-        Ok((batch, stage_outputs))
+        self.widen_to_full_refresh(image, stage_outputs);
+        Ok(())
     }
 
     /// Prepares a resize request for routing over TCP or a Soft-Sync tunnel.
@@ -989,10 +1115,10 @@ pub enum ActiveStageOutput {
     /// The orders come from one slow-path or Fast-Path Orders update, in wire order,
     /// and are only forwarded when window support was negotiated.
     ///
-    /// An update that also carries other drawing orders is decoded only up to the first
-    /// of them: their framing depends on drawing-order state this client does not keep,
-    /// and it advertises no drawing-order support that would make a server send them.
-    /// Such an update is logged as a warning.
+    /// Other drawing orders in the same update are rendered into the session image when
+    /// [`ActiveStage::set_drawing_orders`] enabled them.
+    /// Otherwise the update is decoded only up to the first of them, since their framing depends
+    /// on drawing-order state that is then not kept, and the update is logged as a warning.
     ///
     /// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp
     WindowingOrders(Vec<WindowingOrder>),
@@ -1063,6 +1189,29 @@ pub enum ActiveStageOutput {
     /// The consumer should close the connection and reconnect to the target it describes, as for
     /// `ConnectionOutcome::Redirected` during the connection sequence.
     ServerRedirection(Box<ServerRedirectionPdu>),
+    /// The toggle keys that are on in the session, from a Set Keyboard Indicators PDU
+    /// ([\[MS-RDPBCGR\] 2.2.8.2.1.1]).
+    ///
+    /// A client that mirrors the remote lock keys can update its local keyboard LEDs or toggle
+    /// state from it.
+    ///
+    /// [\[MS-RDPBCGR\] 2.2.8.2.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/0d335d85-0bb7-4694-a58d-8ddefb447dab
+    KeyboardIndicators(KeyboardIndicators),
+    /// The state of the session's Input Method Editor, from a Set Keyboard IME Status PDU
+    /// ([\[MS-RDPBCGR\] 2.2.8.2.2.1]).
+    ///
+    /// [\[MS-RDPBCGR\] 2.2.8.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/969d80fd-7ae0-4123-89a5-b5e53204d0df
+    KeyboardImeStatus(SetKeyboardImeStatusPdu),
+    /// The server asks the client to beep, with a Play Sound PDU ([\[MS-RDPBCGR\] 2.2.9.1.1.5.1]).
+    ///
+    /// [\[MS-RDPBCGR\] 2.2.9.1.1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/4c1683b2-3a92-4319-8f7e-2318b3546c02
+    PlaySound(PlaySoundPdu),
+    /// Progress of a broker preparing the session, from a Status Info PDU ([\[MS-RDPBCGR\] 2.2.5.2]).
+    ///
+    /// [`StatusCode::description`] gives a short text for the known codes.
+    ///
+    /// [\[MS-RDPBCGR\] 2.2.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/21cda270-0923-4302-898a-1b89f4c4904d
+    ServerStatus(StatusCode),
 }
 
 impl TryFrom<x224::ProcessorOutput> for ActiveStageOutput {
@@ -1093,6 +1242,10 @@ impl TryFrom<x224::ProcessorOutput> for ActiveStageOutput {
             x224::ProcessorOutput::AutoReconnectFailed => Ok(Self::AutoReconnectFailed),
             x224::ProcessorOutput::MonitorLayout(monitors) => Ok(Self::MonitorLayout(monitors)),
             x224::ProcessorOutput::ServerRedirection(redirection) => Ok(Self::ServerRedirection(redirection)),
+            x224::ProcessorOutput::KeyboardIndicators(indicators) => Ok(Self::KeyboardIndicators(indicators)),
+            x224::ProcessorOutput::KeyboardImeStatus(status) => Ok(Self::KeyboardImeStatus(status)),
+            x224::ProcessorOutput::PlaySound(sound) => Ok(Self::PlaySound(sound)),
+            x224::ProcessorOutput::ServerStatus(status) => Ok(Self::ServerStatus(status)),
             // GraphicsUpdate and PointerUpdate are consumed in ActiveStage::process()
             // before reaching this conversion.
             x224::ProcessorOutput::GraphicsUpdate(_) | x224::ProcessorOutput::PointerUpdate(_) => Err(
@@ -1145,6 +1298,10 @@ fn process_slow_path_graphics(
                 .map(|updates| (updates, None))
         }
         GraphicsUpdateType::Orders => {
+            // With drawing orders on, the windowing orders are forwarded by `push_processor_updates`.
+            if let Some(updates) = fast_path_processor.process_slow_path_orders(image, &mut src)? {
+                return Ok((updates, None));
+            }
             let Some(window_support_level) = window_support_level else {
                 return Ok((Vec::new(), None));
             };
@@ -1177,6 +1334,28 @@ fn process_fast_path_windowing_orders(
     let orders = try_decode_fast_path_windowing_orders(&mut src).map_err(SessionError::decode)?;
     validate_windowing_orders_support(&orders, window_support_level)?;
     Ok(Some(orders.orders))
+}
+
+/// Checks windowing orders decoded along with drawing orders against the negotiated support.
+///
+/// Returns `None`, dropping them, when Window List support was not negotiated.
+fn forward_windowing_orders(
+    window_support_level: Option<WindowSupportLevel>,
+    orders: Vec<WindowingOrder>,
+) -> SessionResult<Option<Vec<WindowingOrder>>> {
+    let Some(window_support_level) = window_support_level else {
+        trace!(
+            count = orders.len(),
+            "Dropping windowing orders without negotiated Window List support"
+        );
+        return Ok(None);
+    };
+    let update = WindowingOrdersUpdate {
+        orders,
+        contains_non_window_orders: false,
+    };
+    validate_windowing_orders_support(&update, window_support_level)?;
+    Ok(Some(update.orders))
 }
 
 fn validate_windowing_orders_support(
@@ -1363,6 +1542,50 @@ mod tests {
 
         assert_eq!(stage.request_full_redraw(1024, 768, true, false).unwrap().len(), 1);
         assert!(stage.request_full_redraw(1024, 768, false, false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn suppress_output_stops_updates_or_resumes_the_whole_desktop() {
+        let stage = ActiveStageBuilder {
+            static_channels: StaticChannelSet::new(),
+            user_channel_id: 1001,
+            io_channel_id: 1003,
+            message_channel_id: None,
+            share_id: 1,
+            compression_type: None,
+            enable_server_pointer: true,
+            pointer_software_rendering: false,
+        }
+        .build();
+
+        // oracle: spec MS-RDPBCGR §2.2.11.3.1 for the PDU, §2.2.8.1.1.1.1 and §2.2.8.1.1.1.2 for its headers.
+        // The bytes are written by hand, not produced by the encoder.
+        // Of the stream priorities the spec allows, `encode_share_data` writes STREAM_MED for every PDU.
+        // It also writes the length of what follows the Share Data Header as uncompressedLength.
+        #[rustfmt::skip]
+        let suppress: &[u8] = &[
+            0x03, 0x00, 0x00, 0x24, // TPKT header, length 36
+            0x02, 0xf0, 0x80, // X.224 Data TPDU
+            0x64, 0x00, 0x00, 0x03, 0xeb, 0x70, 0x16, // MCS Send Data Request: user 1001, I/O channel 1003, 22 bytes
+            0x16, 0x00, 0x17, 0x00, 0xe9, 0x03, // Share Control Header: totalLength 22, PDUTYPE_DATAPDU, source 1001
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x04, 0x00, // Share Data Header: shareID 1, pad1, streamID STREAM_MED (0x02), uncompressedLength 4
+            0x23, 0x00, 0x00, 0x00, // pduType2 PDUTYPE2_SUPPRESS_OUTPUT, not compressed
+            0x00, 0x00, 0x00, 0x00, // allowDisplayUpdates SUPPRESS_DISPLAY_UPDATES, pad, no desktopRect
+        ];
+        #[rustfmt::skip]
+        let resume: &[u8] = &[
+            0x03, 0x00, 0x00, 0x2c, // TPKT header, length 44
+            0x02, 0xf0, 0x80, // X.224 Data TPDU
+            0x64, 0x00, 0x00, 0x03, 0xeb, 0x70, 0x1e, // MCS Send Data Request: user 1001, I/O channel 1003, 30 bytes
+            0x1e, 0x00, 0x17, 0x00, 0xe9, 0x03, // Share Control Header: totalLength 30, PDUTYPE_DATAPDU, source 1001
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x0c, 0x00, // Share Data Header: shareID 1, pad1, streamID STREAM_MED (0x02), uncompressedLength 12
+            0x23, 0x00, 0x00, 0x00, // pduType2 PDUTYPE2_SUPPRESS_OUTPUT, not compressed
+            0x01, 0x00, 0x00, 0x00, // allowDisplayUpdates ALLOW_DISPLAY_UPDATES, pad
+            0x00, 0x00, 0x00, 0x00, 0xff, 0x03, 0xff, 0x02, // desktopRect: inclusive 0, 0, 1023, 767
+        ];
+
+        assert_eq!(stage.encode_suppress_output(None).unwrap(), suppress);
+        assert_eq!(stage.encode_suppress_output(Some((1024, 768))).unwrap(), resume);
     }
 
     #[test]

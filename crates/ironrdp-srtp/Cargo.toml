@@ -1,0 +1,27 @@
+[package]
+name = "ironrdp-srtp"
+version = "0.1.0"
+readme = "README.md"
+description = "Sans-I/O SRTP and SRTCP packet protection (RFC 3711, with the AES-GCM profiles of RFC 7714) for IronRDP media transports"
+edition.workspace = true
+rust-version = "1.94"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+doctest = false
+test = false
+
+[dependencies]
+aes = "0.8"
+aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
+ctr = "0.9"
+hmac = { version = "0.12", default-features = false }
+sha1 = { version = "0.10", default-features = false }
+
+[lints]
+workspace = true

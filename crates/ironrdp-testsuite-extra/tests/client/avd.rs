@@ -404,5 +404,9 @@ async fn oauth_device_code_refresh_and_pop_exchange_roundtrip() {
     assert_eq!(user_2, "user1@downhillpro.xyz");
 
     let _ = std::fs::remove_file(&temp_cache);
-    server.await.unwrap();
+    // Every request was answered by now, so a server task still waiting in accept would wait forever.
+    tokio::time::timeout(core::time::Duration::from_secs(5), server)
+        .await
+        .expect("the test server answered all four requests")
+        .unwrap();
 }

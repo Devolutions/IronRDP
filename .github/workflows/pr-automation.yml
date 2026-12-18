@@ -73,8 +73,6 @@ jobs:
       review-requested: ${{ steps.resolve.outputs.review-requested }}
       classification-requested: ${{ steps.resolve.outputs.classification-requested }}
       review-route: ${{ steps.resolve.outputs.review-route }}
-      classifier-lane: ${{ steps.resolve.outputs.classifier-lane }}
-      reviewer-pipeline-lane: ${{ steps.resolve.outputs.reviewer-pipeline-lane }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -109,8 +107,6 @@ jobs:
             core.setOutput("review-requested", result.reviewRequested === true);
             core.setOutput("classification-requested", result.classificationRequested === true);
             core.setOutput("review-route", result.reviewRoute === true);
-            core.setOutput("classifier-lane", result.prNumber ? (Number(result.prNumber) % 4) + 1 : "");
-            core.setOutput("reviewer-pipeline-lane", result.prNumber ? (Number(result.prNumber) % 7) + 1 : "");
             core.info(JSON.stringify({ event: "pr-automation.resolve-pr", decision: result }));
             if (result.prNumber) {
               const prUrl = `${process.env.PULL_REQUEST_URL_BASE}/${result.prNumber}`;
@@ -337,8 +333,8 @@ jobs:
     outputs:
       compatibility: ${{ steps.semver.outputs.compatibility }}
     env:
-      CARGO_SEMVER_CHECKS_VERSION: "0.51.0"
-      CARGO_SEMVER_CHECKS_SHA256: "cacadafaa5cd27ae6d05a74a103266917ebab4c5e43c898360e177d4fbf06a65"
+      CARGO_SEMVER_CHECKS_VERSION: "0.52.0"
+      CARGO_SEMVER_CHECKS_SHA256: "3240d156a489369b42e17dddced9cb4bb3e976dc4a84ab1d93e46e47115e0e4b"
       CARGO_SEMVER_CHECKS_FEATURES: "core,pdu,cliprdr,connector,acceptor,session,graphics,input,server,svc,dvc,rdpdr,rdpsnd,displaycontrol,echo,mstsgu,client,rustls,client-all,qoi,qoiz"
       CARGO_SEMVER_CHECKS_DIR: /tmp/ironrdp-cargo-semver-checks-${{ github.run_id }}-${{ github.run_attempt }}
       SEMVER_WORKSPACE: /tmp/ironrdp-semver-workspace-${{ github.run_id }}-${{ github.run_attempt }}
@@ -388,7 +384,6 @@ jobs:
           semver_home="$SEMVER_STATE_DIR/home"
           semver_cargo="$SEMVER_STATE_DIR/cargo"
           semver_target="$SEMVER_STATE_DIR/target"
-          semver_bin="$CARGO_SEMVER_CHECKS_DIR/cargo-semver-checks"
           workspace="$SEMVER_WORKSPACE"
           rustc_bin="$(rustup which rustc)"
           rust_toolchain_dir="$(dirname "$(dirname "$rustc_bin")")"
@@ -405,13 +400,31 @@ jobs:
           sudo -u nobody env -i \
             HOME="$semver_home" \
             CARGO_HOME="$semver_cargo" \
-            CARGO_TARGET_DIR="$semver_target" \
             PATH="$rust_bin_dir:$PATH" \
-            "$semver_bin" \
-            --package ironrdp \
-            --only-explicit-features \
-            --features "$CARGO_SEMVER_CHECKS_FEATURES" \
-            --baseline-rev "$BASE_SHA"
+            RUSTC_BOOTSTRAP=1 \
+            RUSTDOCFLAGS="-Z unstable-options --document-private-items --document-hidden-items --output-format=json --cap-lints=allow" \
+            HEAD_SHA="$HEAD_SHA" \
+            BASE_SHA="$BASE_SHA" \
+            CARGO_SEMVER_CHECKS_DIR="$CARGO_SEMVER_CHECKS_DIR" \
+            CARGO_SEMVER_CHECKS_FEATURES="$CARGO_SEMVER_CHECKS_FEATURES" \
+            SEMVER_ARTIFACT_ROOT="$semver_target" \
+            bash -euo pipefail -c '
+              # cargo-semver-checks normally resolves a new dependency graph in a
+              # placeholder crate. Build rustdoc ourselves so both revisions use
+              # their committed lockfiles, just like the ordinary CI build.
+              build_rustdoc() {
+                # Drop anything the previous build left in the source tree.
+                git clean -xdfq
+                git checkout --detach "$2"
+                CARGO_TARGET_DIR="$SEMVER_ARTIFACT_ROOT/$1" cargo rustdoc --locked \
+                  --package ironrdp --lib --no-default-features --features "$CARGO_SEMVER_CHECKS_FEATURES"
+              }
+              build_rustdoc baseline "$BASE_SHA"
+              build_rustdoc current "$HEAD_SHA"
+              "$CARGO_SEMVER_CHECKS_DIR/cargo-semver-checks" \
+                --current-rustdoc "$SEMVER_ARTIFACT_ROOT/current/doc/ironrdp.json" \
+                --baseline-rustdoc "$SEMVER_ARTIFACT_ROOT/baseline/doc/ironrdp.json"
+            '
           status=$?
           set -e
           case "$status" in
@@ -439,10 +452,6 @@ jobs:
       needs.fork-rate-limit.outputs.allowed == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    concurrency:
-      group: llm-classifier-${{ needs.resolve-pr.outputs.classifier-lane }}
-      cancel-in-progress: false
-      queue: max
     permissions:
       pull-requests: read
     environment: llm-providers
@@ -520,8 +529,8 @@ jobs:
         continue-on-error: true
         uses: ./.github/actions/openai-agent
         with:
-          api-key: ${{ secrets.HELMCODE_GLM_API_KEY }}
-          base-url: https://api.helmcode.com/v1
+          api-key: ${{ secrets.OPENROUTER_API_KEY }}
+          base-url: https://openrouter.ai/api/v1
           config-file: .github/pr-automation/agents/classifier.json
           normalizer: .github/pr-automation/output-normalizer.js#normalizeClassifier
 
@@ -828,10 +837,6 @@ jobs:
       (needs.resolve-pr.outputs.force == 'true' ||
       (needs.fork-rate-limit.result == 'success' &&
       needs.fork-rate-limit.outputs.allowed == 'true'))
-    concurrency:
-      group: llm-reviewer-pipeline-${{ needs.resolve-pr.outputs.reviewer-pipeline-lane }}
-      cancel-in-progress: false
-      queue: max
     permissions:
       actions: read
       checks: read

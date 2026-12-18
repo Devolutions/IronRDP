@@ -320,6 +320,31 @@ impl AcknowledgementType {
     pub const FOCUS_LEAVE_COMPLETED: Self = Self(0x0000_000C);
 }
 
+/// Text input features that `RDPTXT_UPDATE_MODE_PDU` turns on or off ([2.2.2.19]), as a
+/// bitmask.
+///
+/// [2.2.2.19]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpetxt/
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TextInputFeature(pub u32);
+
+impl TextInputFeature {
+    pub const PREDICTION_MODE: Self = Self(0x0000_0001);
+    pub const VIRTUAL_REALITY_DISPLAY_MODE: Self = Self(0x0000_0002);
+    /// Geometry changes when the focused edit control moves or is resized.
+    pub const LAYOUT_CHANGE_TRACKING: Self = Self(0x0000_0004);
+    /// Geometry changes when the selection moves.
+    pub const SELECTION_TRACKING: Self = Self(0x0000_0008);
+    pub const CUSTOM_RANGE_TRACKING: Self = Self(0x0000_0010);
+}
+
+impl core::ops::BitOr for TextInputFeature {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
 /// Progress reported by `RDPTXT_ACKNOWLEDGE_KEY_EVENT_PDU` ([2.2.2.45]).
 ///
 /// [2.2.2.45]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpetxt/

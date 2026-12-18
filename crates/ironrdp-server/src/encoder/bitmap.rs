@@ -12,13 +12,20 @@ use crate::BitmapUpdate;
 #[derive(Clone)]
 pub(crate) struct BitmapEncoder {
     buffer: Vec<u8>,
+    compression_header: bool,
 }
 
 impl BitmapEncoder {
     pub(crate) fn new() -> Self {
         Self {
             buffer: vec![0; usize::from(u16::MAX)],
+            compression_header: true,
         }
+    }
+
+    /// Leaves the Compressed Data Header out of every bitmap, for a client that advertises it can do without.
+    pub(crate) fn omit_compression_header(&mut self) {
+        self.compression_header = false;
     }
 
     /// Largest bitmap tile sent in one TS_BITMAP_DATA.
@@ -72,6 +79,24 @@ impl BitmapEncoder {
                     Self::encode_iter(encoder, bitmap.format, pixels, self.buffer.as_mut_slice())?
                 };
 
+                let (compression_flags, compressed_data_header) = if self.compression_header {
+                    let header = bitmap::CompressedDataHeader {
+                        main_body_size: cast_length!("main body size", len).map_err(BitmapEncodeError::Encode)?,
+                        scan_width: enc_w,
+                        uncompressed_size: cast_length!(
+                            "uncompressed size",
+                            usize::from(tile_h) * usize::from(enc_w) * bytes_per_pixel
+                        )
+                        .map_err(BitmapEncodeError::Encode)?,
+                    };
+                    (Compression::BITMAP_COMPRESSION, Some(header))
+                } else {
+                    (
+                        Compression::BITMAP_COMPRESSION | Compression::NO_BITMAP_COMPRESSION_HDR,
+                        None,
+                    )
+                };
+
                 let data = BitmapData {
                     rectangle: InclusiveRectangle {
                         left: bitmap.x + left,
@@ -82,16 +107,8 @@ impl BitmapEncoder {
                     width: enc_w,
                     height: tile_h,
                     bits_per_pixel: u16::from(bitmap.format.bytes_per_pixel()) * 8,
-                    compression_flags: Compression::BITMAP_COMPRESSION,
-                    compressed_data_header: Some(bitmap::CompressedDataHeader {
-                        main_body_size: cast_length!("main body size", len).map_err(BitmapEncodeError::Encode)?,
-                        scan_width: enc_w,
-                        uncompressed_size: cast_length!(
-                            "uncompressed size",
-                            usize::from(tile_h) * usize::from(enc_w) * bytes_per_pixel
-                        )
-                        .map_err(BitmapEncodeError::Encode)?,
-                    }),
+                    compression_flags,
+                    compressed_data_header,
                     bitmap_data: &self.buffer[..len],
                 };
 

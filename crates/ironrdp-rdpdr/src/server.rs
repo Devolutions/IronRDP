@@ -11,7 +11,8 @@
 //! [\[MS-RDPEFS\]]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/34d9de58-b2b5-40b6-b970-f82d4603bdb5
 
 use core::fmt;
-use std::collections::HashMap;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 
 use ironrdp_core::{AsAny, EncodeResult, ReadCursor, WriteCursor, impl_as_any};
 use ironrdp_pdu::gcc::ChannelName;
@@ -143,7 +144,17 @@ impl PendingIrp {
 #[derive(Debug, Default)]
 struct IrpTracker {
     next_completion_id: u32,
-    pending: HashMap<u32, PendingIrp>,
+    /// Ordered by `CompletionId`, so abandoned requests are reported in ascending order.
+    pending: BTreeMap<u32, OutstandingIrp>,
+    /// The `CompletionId` of the latest [`Self::register`] call, until a caller takes it.
+    last_registered: Option<u32>,
+}
+
+/// A request the client hasn't completed yet, with the device it was sent to.
+#[derive(Debug)]
+struct OutstandingIrp {
+    device_id: u32,
+    irp: PendingIrp,
 }
 
 impl IrpTracker {
@@ -151,13 +162,14 @@ impl IrpTracker {
         Self::default()
     }
 
-    /// Allocates a `CompletionId` and registers `irp` under it.
-    fn register(&mut self, irp: PendingIrp) -> u32 {
+    /// Allocates a `CompletionId` and registers `irp`, sent to `device_id`, under it.
+    fn register(&mut self, device_id: u32, irp: PendingIrp) -> u32 {
         loop {
             let id = self.next_completion_id;
             self.next_completion_id = self.next_completion_id.wrapping_add(1);
-            if let std::collections::hash_map::Entry::Vacant(entry) = self.pending.entry(id) {
-                entry.insert(irp);
+            if let Entry::Vacant(entry) = self.pending.entry(id) {
+                entry.insert(OutstandingIrp { device_id, irp });
+                self.last_registered = Some(id);
                 return id;
             }
             // `CompletionId` space (2^32) is only exhaustible by ~4 billion simultaneously
@@ -165,18 +177,40 @@ impl IrpTracker {
         }
     }
 
-    /// Looks up and removes the pending IRP for `completion_id`, if any.
+    /// Looks up and removes the pending IRP that a completion carrying `completion_id` and `device_id` answers, if any.
     ///
+    /// [MS-RDPEFS] 3.1.5.1, Processing I/O Requests and Responses, says "The CompletionId and DeviceId in the response
+    /// MUST match the CompletionId and DeviceId of the request."
     /// `None` means the completion doesn't match anything this server sent: an
     /// unknown, already-completed, or (per MS-RDPEFS leniency elsewhere in this
     /// crate) simply misbehaving client. The caller warns and ignores rather than
     /// treating it as a protocol error.
-    fn complete(&mut self, completion_id: u32) -> Option<PendingIrp> {
-        self.pending.remove(&completion_id)
+    ///
+    /// [MS-RDPEFS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/
+    fn complete(&mut self, completion_id: u32, device_id: u32) -> Option<PendingIrp> {
+        match self.pending.entry(completion_id) {
+            Entry::Occupied(outstanding) if outstanding.get().device_id == device_id => Some(outstanding.remove().irp),
+            _ => None,
+        }
     }
 
-    fn clear(&mut self) {
-        self.pending.clear();
+    /// Removes the requests sent to any of `device_ids` and returns their `CompletionId`s in ascending order.
+    fn abandon_devices(&mut self, device_ids: &[u32]) -> Vec<u32> {
+        let mut abandoned = Vec::new();
+        // `retain` visits the keys in ascending order.
+        self.pending.retain(|completion_id, outstanding| {
+            let abandon = device_ids.contains(&outstanding.device_id);
+            if abandon {
+                abandoned.push(*completion_id);
+            }
+            !abandon
+        });
+        abandoned
+    }
+
+    /// Removes every request and returns their `CompletionId`s in ascending order.
+    fn abandon_all(&mut self) -> Vec<u32> {
+        core::mem::take(&mut self.pending).into_keys().collect()
     }
 }
 
@@ -255,14 +289,24 @@ pub trait RdpdrServerBackend: AsAny + fmt::Debug + Send {
     fn on_query_security_complete(&mut self, response: &ClientDriveQuerySecurityResponse) -> PduResult<()>;
     fn on_set_security_complete(&mut self, response: &ClientDriveSetSecurityResponse) -> PduResult<()>;
 
+    /// No completion will reach the backend for the requests sent under `completion_ids`, given in ascending order.
+    ///
+    /// [`RdpdrServer`] calls it with the requests sent to removed devices after `try_on_device_remove` returns `Ok`,
+    /// with every outstanding request after `on_reinitialize` returns `Ok`, with a request whose completion fails to
+    /// decode, and with every outstanding request before `close`.
+    /// Each request is reported at most once, and a later request can be given one of these `CompletionId`s.
+    /// Nothing is reported while a panic unwinds, so a backend that must release resources on every path does so in
+    /// its own `Drop`.
+    /// The default ignores them.
+    fn on_requests_abandoned(&mut self, _completion_ids: &[u32]) {}
+
     /// Notifies the backend that the RDPDR channel is closing.
     ///
-    /// Defaulted to a no-op: this module has no call site for it yet. `SvcProcessor`
-    /// (unlike `DvcProcessor`, which the client's dynamic-channel siblings implement)
-    /// declares no `close` method, so a static virtual channel has no notification
-    /// when it goes away on its own. Calling this is deferred to the `ironrdp-server`
-    /// integration that wires `RdpdrServer` in, which does have connection-lifecycle
-    /// hooks.
+    /// `SvcProcessor` declares no `close` method, so a static virtual channel gets no notice that it went away.
+    /// [`RdpdrServer`] calls this once, when it is dropped, which covers a connection whose task is cancelled as well
+    /// as one that ends, and a channel that never started.
+    /// It isn't called while a panic unwinds, nor is `on_requests_abandoned` then, since a second panic would abort.
+    /// The default does nothing.
     fn close(&mut self) {}
 }
 
@@ -440,6 +484,26 @@ pub enum RdpdrServerMessage {
     },
 }
 
+/// A drive I/O request that [`RdpdrServer::drive_request`] registered and encoded.
+///
+/// It stays registered until a completion carrying `completion_id` and the request's DeviceId is received, its device
+/// is removed, or the client restarts the initialization sequence, whether or not `messages` is sent.
+#[derive(Debug)]
+#[must_use = "the request is already registered, so send `messages`"]
+pub struct RegisteredDriveRequest {
+    /// The `CompletionId` of the request's [2.2.1.4] Device I/O Request (DR_DEVICE_IOREQUEST) header.
+    ///
+    /// The client returns it in the `DeviceIoResponse` of the completion that answers this request.
+    /// It identifies the request only until a completion carrying it and the request's DeviceId is received, its device
+    /// is removed, or the client restarts the initialization sequence, because a later request can then be given the
+    /// same value.
+    ///
+    /// [2.2.1.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/a087ffa8-d0d5-4874-ac7b-0494f63e2d5d
+    pub completion_id: u32,
+    /// The encoded request to write on the RDPDR static channel.
+    pub messages: Vec<SvcMessage>,
+}
+
 /// Server-side [\[MS-RDPEFS\]] channel handler.
 ///
 /// Initiates the RDPDR handshake, tracks client-announced devices, and sends drive
@@ -607,20 +671,34 @@ impl RdpdrServer {
         for device_id in &remove.device_list {
             self.devices.remove(device_id);
         }
+        // The server removes the device's file system driver (MS-RDPEFS 3.3.5.2.2), so nothing is left to use a
+        // completion of a request outstanding on it, and the client discards the requests it gets for a device it has
+        // removed (3.2.5.2.2). A completion that arrives anyway matches nothing and is ignored.
+        let abandoned = self.pending_irps.abandon_devices(&remove.device_list);
+        self.report_abandoned(&abandoned);
         Ok(Vec::new())
+    }
+
+    fn report_abandoned(&mut self, completion_ids: &[u32]) {
+        if !completion_ids.is_empty() {
+            self.backend.on_requests_abandoned(completion_ids);
+        }
     }
 
     fn handle_device_io_completion(&mut self, src: &mut ReadCursor<'_>) -> PduResult<Vec<SvcMessage>> {
         let device_io_response = DeviceIoResponse::decode(src).map_err(|e| decode_err!(e))?;
-        let Some(pending) = self.pending_irps.complete(device_io_response.completion_id) else {
+        let completion_id = device_io_response.completion_id;
+        let Some(pending) = self.pending_irps.complete(completion_id, device_io_response.device_id) else {
             warn!(
-                completion_id = device_io_response.completion_id,
-                "ignoring RDPDR completion for an unknown or already-completed request"
+                completion_id,
+                device_id = device_io_response.device_id,
+                "Ignoring RDPDR completion that matches no outstanding request"
             );
             return Ok(Vec::new());
         };
 
         let (major_function, minor_function, info_class, volume_info_class) = pending.completion_classifiers();
+        // The request is no longer tracked, and the client has sent the only completion it will send for it.
         let pdu = RdpdrPdu::decode_io_completion(
             major_function,
             minor_function,
@@ -629,6 +707,7 @@ impl RdpdrServer {
             device_io_response,
             src,
         )
+        .inspect_err(|_| self.report_abandoned(&[completion_id]))
         .map_err(|e| decode_err!(e))?;
 
         self.dispatch_completion(pdu)?;
@@ -676,6 +755,7 @@ impl RdpdrServer {
 
     /// Sends a `PAKID_CORE_DEVICE_IOREQUEST` and registers `pending` under a freshly
     /// allocated `CompletionId`.
+    /// A request that can't be encoded isn't left registered.
     ///
     /// `RdpdrPdu::DeviceIoRequest` only carries the fixed request header (`pdu::RdpdrPdu::header`
     /// maps every completion response to one shared `PacketId` for the same structural
@@ -688,6 +768,7 @@ impl RdpdrServer {
     /// request's `DeviceIoRequest` header before encoding.
     fn send_device_io_request<T: DriveRequestBody>(
         &mut self,
+        device_id: u32,
         pending: PendingIrp,
         build: impl FnOnce(u32) -> T,
     ) -> PduResult<Vec<SvcMessage>> {
@@ -695,25 +776,137 @@ impl RdpdrServer {
             return Err(pdu_other_err!("RdpdrServer", "drive I/O requires an active session"));
         }
 
-        let completion_id = self.pending_irps.register(pending);
+        let completion_id = self.pending_irps.register(device_id, pending);
         let request = build(completion_id);
 
         let mut bytes = vec![0u8; SHARED_HEADER_SIZE + request.wire_size()];
         let mut dst = WriteCursor::new(&mut bytes);
         dst.write_u16(Component::RdpdrCtypCore.into());
         dst.write_u16(PacketId::CoreDeviceIoRequest.into());
-        request.encode_into(&mut dst).map_err(|e| encode_err!(e))?;
+        if let Err(error) = request.encode_into(&mut dst) {
+            // No request is sent, so nothing will answer this `CompletionId`.
+            // Forget it, or a completion that carries it would be taken for the answer to a request the client never
+            // received.
+            self.pending_irps.complete(completion_id, device_id);
+            return Err(encode_err!(error));
+        }
 
         Ok(vec![SvcMessage::from(bytes)])
+    }
+
+    /// Sends the drive I/O request `message` describes and reports the `CompletionId` it was registered under.
+    ///
+    /// Each [`RdpdrServerMessage`] variant sends what the `drive_*` method of the same name sends.
+    /// The returned `CompletionId` is the one the matching completion callback of [`RdpdrServerBackend`] receives in
+    /// its response's `DeviceIoResponse`, which lets a caller with several requests outstanding tell their completions
+    /// apart.
+    pub fn drive_request(&mut self, message: RdpdrServerMessage) -> PduResult<RegisteredDriveRequest> {
+        // Cleared first, so that only a registration made by the `drive_*` call below is reported.
+        self.pending_irps.last_registered = None;
+
+        let messages = match message {
+            RdpdrServerMessage::Create {
+                device_id,
+                path,
+                desired_access,
+                create_disposition,
+                create_options,
+            } => self.drive_create(device_id, path, desired_access, create_disposition, create_options),
+            RdpdrServerMessage::Read {
+                device_id,
+                file_id,
+                length,
+                offset,
+            } => self.drive_read(device_id, file_id, length, offset),
+            RdpdrServerMessage::Write {
+                device_id,
+                file_id,
+                data,
+                offset,
+            } => self.drive_write(device_id, file_id, data, offset),
+            RdpdrServerMessage::Close { device_id, file_id } => self.drive_close(device_id, file_id),
+            RdpdrServerMessage::FlushBuffers { device_id, file_id } => self.drive_flush_buffers(device_id, file_id),
+            RdpdrServerMessage::QueryInformation {
+                device_id,
+                file_id,
+                info_class,
+            } => self.drive_query_information(device_id, file_id, info_class),
+            RdpdrServerMessage::SetInformation {
+                device_id,
+                file_id,
+                set_buffer,
+            } => self.drive_set_information(device_id, file_id, set_buffer),
+            RdpdrServerMessage::QueryDirectory {
+                device_id,
+                file_id,
+                info_class,
+                path,
+                initial_query,
+            } => self.drive_query_directory(device_id, file_id, info_class, path, initial_query),
+            RdpdrServerMessage::NotifyChangeDirectory {
+                device_id,
+                file_id,
+                watch_tree,
+                completion_filter,
+            } => self.drive_notify_change_directory(device_id, file_id, watch_tree, completion_filter),
+            RdpdrServerMessage::QueryVolumeInformation {
+                device_id,
+                file_id,
+                fs_info_class,
+            } => self.drive_query_volume_information(device_id, file_id, fs_info_class),
+            RdpdrServerMessage::LockControl {
+                device_id,
+                file_id,
+                operation,
+                wait,
+                locks,
+            } => self.drive_lock_control(device_id, file_id, operation, wait, locks),
+            RdpdrServerMessage::QuerySecurity {
+                device_id,
+                file_id,
+                security_information,
+            } => self.drive_query_security(device_id, file_id, security_information),
+            RdpdrServerMessage::SetSecurity {
+                device_id,
+                file_id,
+                security_information,
+                security_descriptor,
+            } => self.drive_set_security(device_id, file_id, security_information, security_descriptor),
+            RdpdrServerMessage::DeviceControl {
+                device_id,
+                file_id,
+                io_control_code,
+                input_buffer,
+                output_buffer_length,
+            } => self.drive_device_control(device_id, file_id, io_control_code, input_buffer, output_buffer_length),
+        }?;
+
+        // UNTESTED: Every `drive_*` method registers a request before it succeeds, so no caller reaches this error.
+        let completion_id = self
+            .pending_irps
+            .last_registered
+            .take()
+            .ok_or_else(|| pdu_other_err!("RdpdrServer", "drive request registered no CompletionId"))?;
+
+        Ok(RegisteredDriveRequest {
+            completion_id,
+            messages,
+        })
     }
 
     /// Opens or creates a file on a client-redirected drive.
     ///
     /// `file_attributes` is fixed at none (the client applies its own defaults) and
-    /// `shared_access` at [`SharedAccess::all`] (don't lock out other opens). Neither
+    /// `shared_access` at read, write and delete sharing (don't lock out other opens).
+    /// [2.2.13] SMB2 CREATE Request defines only those three ShareAccess bits, and
+    /// [2.1.5.1] Server Requests an Open of a File fails an open with
+    /// `STATUS_INVALID_PARAMETER` when ShareAccess is not a valid value. Neither
     /// is caller-configurable yet: covering that would mean widening this method's
     /// signature or exposing the internal request-building path, and no embedder has
     /// needed it so far.
+    ///
+    /// [2.2.13]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/e8fb45c1-a03d-44ca-b7ae-47385cfd7997
+    /// [2.1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/8ada5fbe-db4e-49fd-aef6-20d54b748e40
     pub fn drive_create(
         &mut self,
         device_id: u32,
@@ -723,7 +916,7 @@ impl RdpdrServer {
         create_options: CreateOptions,
     ) -> PduResult<Vec<SvcMessage>> {
         let path = path.into();
-        self.send_device_io_request(PendingIrp::Create, |completion_id| DeviceCreateRequest {
+        self.send_device_io_request(device_id, PendingIrp::Create, |completion_id| DeviceCreateRequest {
             device_io_request: device_io_request_header(
                 device_id,
                 0,
@@ -734,7 +927,9 @@ impl RdpdrServer {
             desired_access,
             allocation_size: 0,
             file_attributes: FileAttributes::empty(),
-            shared_access: SharedAccess::all(),
+            shared_access: SharedAccess::FILE_SHARE_READ
+                | SharedAccess::FILE_SHARE_WRITE
+                | SharedAccess::FILE_SHARE_DELETE,
             create_disposition,
             create_options,
             path,
@@ -743,7 +938,7 @@ impl RdpdrServer {
 
     /// Reads `length` bytes at `offset` from an open file handle.
     pub fn drive_read(&mut self, device_id: u32, file_id: u32, length: u32, offset: u64) -> PduResult<Vec<SvcMessage>> {
-        self.send_device_io_request(PendingIrp::Read, |completion_id| DeviceReadRequest {
+        self.send_device_io_request(device_id, PendingIrp::Read, |completion_id| DeviceReadRequest {
             device_io_request: device_io_request_header(
                 device_id,
                 file_id,
@@ -764,7 +959,7 @@ impl RdpdrServer {
         data: Vec<u8>,
         offset: u64,
     ) -> PduResult<Vec<SvcMessage>> {
-        self.send_device_io_request(PendingIrp::Write, |completion_id| DeviceWriteRequest {
+        self.send_device_io_request(device_id, PendingIrp::Write, |completion_id| DeviceWriteRequest {
             device_io_request: device_io_request_header(
                 device_id,
                 file_id,
@@ -779,7 +974,7 @@ impl RdpdrServer {
 
     /// Closes an open file handle.
     pub fn drive_close(&mut self, device_id: u32, file_id: u32) -> PduResult<Vec<SvcMessage>> {
-        self.send_device_io_request(PendingIrp::Close, |completion_id| DeviceCloseRequest {
+        self.send_device_io_request(device_id, PendingIrp::Close, |completion_id| DeviceCloseRequest {
             device_io_request: device_io_request_header(
                 device_id,
                 file_id,
@@ -792,14 +987,16 @@ impl RdpdrServer {
 
     /// Flushes buffered writes for an open file handle.
     pub fn drive_flush_buffers(&mut self, device_id: u32, file_id: u32) -> PduResult<Vec<SvcMessage>> {
-        self.send_device_io_request(PendingIrp::FlushBuffers, |completion_id| DeviceFlushBuffersRequest {
-            device_io_request: device_io_request_header(
-                device_id,
-                file_id,
-                MajorFunction::FlushBuffers,
-                MinorFunction::from(0),
-                completion_id,
-            ),
+        self.send_device_io_request(device_id, PendingIrp::FlushBuffers, |completion_id| {
+            DeviceFlushBuffersRequest {
+                device_io_request: device_io_request_header(
+                    device_id,
+                    file_id,
+                    MajorFunction::FlushBuffers,
+                    MinorFunction::from(0),
+                    completion_id,
+                ),
+            }
         })
     }
 
@@ -811,6 +1008,7 @@ impl RdpdrServer {
         info_class: FileInformationClassLevel,
     ) -> PduResult<Vec<SvcMessage>> {
         self.send_device_io_request(
+            device_id,
             PendingIrp::QueryInformation {
                 info_class: info_class.clone(),
             },
@@ -834,7 +1032,7 @@ impl RdpdrServer {
         file_id: u32,
         set_buffer: FileInformationClass,
     ) -> PduResult<Vec<SvcMessage>> {
-        self.send_device_io_request(PendingIrp::SetInformation, |completion_id| {
+        self.send_device_io_request(device_id, PendingIrp::SetInformation, |completion_id| {
             ServerDriveSetInformationRequest {
                 device_io_request: device_io_request_header(
                     device_id,
@@ -863,6 +1061,7 @@ impl RdpdrServer {
     ) -> PduResult<Vec<SvcMessage>> {
         let path = path.into();
         self.send_device_io_request(
+            device_id,
             PendingIrp::QueryDirectory {
                 info_class: info_class.clone(),
             },
@@ -889,7 +1088,7 @@ impl RdpdrServer {
         watch_tree: bool,
         completion_filter: u32,
     ) -> PduResult<Vec<SvcMessage>> {
-        self.send_device_io_request(PendingIrp::NotifyChangeDirectory, |completion_id| {
+        self.send_device_io_request(device_id, PendingIrp::NotifyChangeDirectory, |completion_id| {
             ServerDriveNotifyChangeDirectoryRequest {
                 device_io_request: device_io_request_header(
                     device_id,
@@ -912,6 +1111,7 @@ impl RdpdrServer {
         fs_info_class: FileSystemInformationClassLevel,
     ) -> PduResult<Vec<SvcMessage>> {
         self.send_device_io_request(
+            device_id,
             PendingIrp::QueryVolumeInformation {
                 volume_info_class: fs_info_class.clone(),
             },
@@ -937,17 +1137,19 @@ impl RdpdrServer {
         wait: bool,
         locks: Vec<RdpLockInfo>,
     ) -> PduResult<Vec<SvcMessage>> {
-        self.send_device_io_request(PendingIrp::LockControl, |completion_id| ServerDriveLockControlRequest {
-            device_io_request: device_io_request_header(
-                device_id,
-                file_id,
-                MajorFunction::LockControl,
-                MinorFunction::from(0),
-                completion_id,
-            ),
-            operation,
-            wait,
-            locks,
+        self.send_device_io_request(device_id, PendingIrp::LockControl, |completion_id| {
+            ServerDriveLockControlRequest {
+                device_io_request: device_io_request_header(
+                    device_id,
+                    file_id,
+                    MajorFunction::LockControl,
+                    MinorFunction::from(0),
+                    completion_id,
+                ),
+                operation,
+                wait,
+                locks,
+            }
         })
     }
 
@@ -958,7 +1160,7 @@ impl RdpdrServer {
         file_id: u32,
         security_information: SecurityInformation,
     ) -> PduResult<Vec<SvcMessage>> {
-        self.send_device_io_request(PendingIrp::QuerySecurity, |completion_id| {
+        self.send_device_io_request(device_id, PendingIrp::QuerySecurity, |completion_id| {
             ServerDriveQuerySecurityRequest {
                 device_io_request: device_io_request_header(
                     device_id,
@@ -980,16 +1182,18 @@ impl RdpdrServer {
         security_information: SecurityInformation,
         security_descriptor: Vec<u8>,
     ) -> PduResult<Vec<SvcMessage>> {
-        self.send_device_io_request(PendingIrp::SetSecurity, |completion_id| ServerDriveSetSecurityRequest {
-            device_io_request: device_io_request_header(
-                device_id,
-                file_id,
-                MajorFunction::SetSecurity,
-                MinorFunction::from(0),
-                completion_id,
-            ),
-            security_information,
-            security_descriptor,
+        self.send_device_io_request(device_id, PendingIrp::SetSecurity, |completion_id| {
+            ServerDriveSetSecurityRequest {
+                device_io_request: device_io_request_header(
+                    device_id,
+                    file_id,
+                    MajorFunction::SetSecurity,
+                    MinorFunction::from(0),
+                    completion_id,
+                ),
+                security_information,
+                security_descriptor,
+            }
         })
     }
 
@@ -1004,7 +1208,7 @@ impl RdpdrServer {
     ) -> PduResult<Vec<SvcMessage>> {
         let input_buffer_length =
             u32::try_from(input_buffer.len()).map_err(|_| pdu_other_err!("RdpdrServer", "input buffer too large"))?;
-        self.send_device_io_request(PendingIrp::DeviceControl, |completion_id| DeviceControlIo {
+        self.send_device_io_request(device_id, PendingIrp::DeviceControl, |completion_id| DeviceControlIo {
             request: DeviceControlRequest {
                 header: device_io_request_header(
                     device_id,
@@ -1125,13 +1329,15 @@ impl SvcProcessor for RdpdrServer {
             // fresh initialization rather than a protocol error. Devices and
             // in-flight IRPs from the previous session are discarded; the backend
             // will see a new `on_device_announce` batch once the client re-announces.
+            // The discarded IRPs are reported to the backend as abandoned, since no completion will reach it for them.
             (RdpdrServerState::Active, PacketId::CoreClientidConfirm) => {
                 warn!("received a duplicate RDPDR initialization sequence while active; re-initializing");
                 let response = decode_client_announce_reply(&mut src)?;
                 let devices = self.devices.keys().copied().collect::<Vec<_>>();
                 self.backend.on_reinitialize(&devices)?;
                 self.devices.clear();
-                self.pending_irps.clear();
+                let abandoned = self.pending_irps.abandon_all();
+                self.report_abandoned(&abandoned);
                 self.state = RdpdrServerState::AwaitingAnnounce;
                 Ok(response)
             }
@@ -1150,3 +1356,16 @@ impl SvcProcessor for RdpdrServer {
 }
 
 impl SvcServerProcessor for RdpdrServer {}
+
+impl Drop for RdpdrServer {
+    fn drop(&mut self) {
+        // A backend that panics in a callback while a panic unwinds aborts the process, and its own `Drop` still runs.
+        if std::thread::panicking() {
+            return;
+        }
+        // MS-RDPEFS 3.1.5.1: When the transport ends, all outstanding requests are completed on both sides.
+        let abandoned = self.pending_irps.abandon_all();
+        self.report_abandoned(&abandoned);
+        self.backend.close();
+    }
+}

@@ -27,4 +27,4 @@ Encoder side only. Implements the codec defined in MS-RDPNSC §3.1.5:
 Chroma subsampling (`ChromaSubsamplingLevel = 1`, 4:2:0) is not yet
 implemented; the encoder always emits `ChromaSubsamplingLevel = 0`.
 
-[MS-RDPNSC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpnsc/68df0993-2c44-4d57-8aef-cdab1c1c43a8
+[MS-RDPNSC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpnsc/

@@ -74,6 +74,10 @@ PDU encoding and decoding.
 
 _TODO_: clean up the dependencies
 
+#### [`crates/ironrdp-usb`](./crates/ironrdp-usb)
+
+Protocol-independent USB types, descriptor parsing, validation, and transfer semantics.
+
 #### [`crates/ironrdp-graphics`](./crates/ironrdp-graphics)
 
 Image processing primitives.
@@ -110,6 +114,11 @@ EGFX dynamic channel implemented as described in MS-RDPEGFX.
 
 AUDIO_INPUT dynamic channel for client microphone capture implemented as described in MS-RDPEAI.
 
+#### [`crates/ironrdp-rdpaudio`](./crates/ironrdp-rdpaudio)
+
+Audio endpoint redirection dynamic channel clients and PDU codecs (`RDPAUDIO_DEVICE_ENUMERATOR`, `RDPAUDIO_OUTPUT_DATA`, `RDPAUDIO_INPUT_DATA`), following the Windows App client because no Microsoft Open Specification documents the channels.
+The data channels reuse the `ironrdp-rdpsnd` and `ironrdp-rdpeai` clients; the crate takes the endpoint list from its caller, reports endpoint selections through handlers, and performs no I/O.
+
 #### [`crates/ironrdp-rdpeusb`](./crates/ironrdp-rdpeusb)
 
 URBDRC dynamic channel state machines, PDU codecs, and USB device backend interfaces implemented as described in MS-RDPEUSB.
@@ -134,10 +143,24 @@ Native H.264 decoders for the `ironrdp-egfx` decoder trait; on Windows, the Medi
 
 Geometry tracking dynamic channel client and PDU codecs implemented as described in MS-RDPEGT.
 
+#### [`crates/ironrdp-rdpev`](./crates/ironrdp-rdpev)
+
+Video redirection (TSMF) dynamic channel client and PDU codecs implemented as described in MS-RDPEV.
+It tracks presentations, streams, and channels, and hands formats, samples, playback state, geometry, and volume to an embedder-supplied media handler; it decodes no media.
+
 #### [`crates/ironrdp-rdpevor`](./crates/ironrdp-rdpevor)
 
 Video optimized remoting dynamic channel clients implemented as described in MS-RDPEVOR.
 Its presenter decodes H.264 through the `ironrdp-egfx` decoder trait and places pictures with MS-RDPEGT geometry; it performs no I/O and takes time from a caller-supplied clock.
+
+#### [`crates/ironrdp-mmr`](./crates/ironrdp-mmr)
+
+Azure Virtual Desktop multimedia redirection dynamic channel client and protobuf message codecs, following the Windows App client because no Microsoft Open Specification documents the channel.
+The crate hands media frames, playback control, overlay placement and WebRTC messages to a handler and performs no I/O or media decoding.
+
+#### [`crates/ironrdp-rdpev-native`](./crates/ironrdp-rdpev-native)
+
+Media handlers for `ironrdp-rdpev` (TSMF) and `ironrdp-mmr` (multimedia redirection) on a shared playback engine: it decodes with the platform's decoders (Media Foundation on Windows, none elsewhere), plays audio through `ironrdp-rdpsnd-native`, and returns due pictures, scaled and clipped to the server's placement, for the caller to composite.
 
 #### [`crates/ironrdp-rdpel`](./crates/ironrdp-rdpel)
 
@@ -153,6 +176,11 @@ The crate sends only the connection milestones measured by its caller and reads 
 
 Mouse cursor dynamic channel client, server, and PDU codecs implemented as described in MS-RDPEMSC.
 The client queues pointer updates for the caller, which applies them through its existing MS-RDPBCGR pointer handling; the crate performs no I/O.
+
+#### [`crates/ironrdp-gfxredir`](./crates/ironrdp-gfxredir)
+
+RemoteApp graphics redirection dynamic channel client and PDU codecs, following FreeRDP's `gfxredir` channel since the channel has no published specification.
+The server presents RemoteApp windows from buffers in shared memory pools, as WSLg's compositor does; the crate performs no I/O, and an embedder maps the pools and shows the windows.
 
 #### [`crates/ironrdp-rdpadrv`](./crates/ironrdp-rdpadrv)
 
@@ -174,6 +202,27 @@ Input events reuse the fast-path input event type from `ironrdp-pdu`, whose wire
 Windows 365 battery status, power request, screen capture redirection, and virtual desktop control dynamic channel clients and PDU codecs, following the Windows App client because no Microsoft Open Specification documents the channels.
 The crate takes battery readings and screenshots from its caller, reports power-request changes, save results, and switch-to-local and local-action requests through handlers, and performs no I/O.
 
+#### [`crates/ironrdp-rdpexps`](./crates/ironrdp-rdpexps)
+
+XPS print (Easy Print) printer ticket and printer driver dynamic channel clients and PDU codecs, as described in MS-RDPEXPS.
+The crate answers each request through a handler that stands for the client printer driver, reports closed asynchronous properties dialogs through its processor, and performs no I/O.
+The Windows handlers live in the `easy_print` module of [`crates/ironrdp-rdpdr-native`](./crates/ironrdp-rdpdr-native), next to the printer backend that prints the XPS jobs.
+
+#### [`crates/ironrdp-rdptwain`](./crates/ironrdp-rdptwain)
+
+TWAIN scanner redirection dynamic channel client and PDU codecs, following the Windows App client because no Microsoft Open Specification documents the channel.
+The crate forwards each TWAIN request to a local data source manager through a handler and performs no I/O.
+The local backends live in [`crates/ironrdp-rdptwain-native`](./crates/ironrdp-rdptwain-native).
+
+#### [`crates/ironrdp-rdsext`](./crates/ironrdp-rdsext)
+
+Named pipe redirection, UI Automation notify, monitor configuration, ShellExecute redirection, and RemoteApp auxiliary redirection dynamic channel clients and PDU codecs, following the Windows clients because no Microsoft Open Specification documents the channels.
+The crate takes monitor descriptions and pipe data from its caller, reports pipe events and server notifications through handlers, asks handlers whether to open a URI and to change the desktop composition priority, and performs no I/O.
+#### [`crates/ironrdp-teamsredir`](./crates/ironrdp-teamsredir)
+
+Microsoft Teams media optimization dynamic channel clients and JSON message codecs (WebRTC redirection, SlimCore loading, and WebView call remoting), following the Windows App client because no Microsoft Open Specification documents the channels.
+The crate hands method calls, SlimCore requests, and page traffic to handlers that own the WebRTC stack, the media engine, and the browser view, and performs no I/O.
+
 #### [`crates/ironrdp-rdpewa`](./crates/ironrdp-rdpewa)
 
 RDPEWA dynamic virtual channel for WebAuthn redirection as described in MS-RDPEWA.
@@ -183,6 +232,11 @@ The Windows backend lives in [`crates/ironrdp-rdpewa-native`](./crates/ironrdp-r
 
 Authentication-redirection dynamic channel framing, borrowed DER inner-packet codecs, portable NDR wire profiles, and an encrypted-payload backend boundary as described in MS-RDPEAR.
 The crate performs no authentication or I/O and does not enable Remote Credential Guard by itself.
+
+#### [`crates/ironrdp-assistance`](./crates/ironrdp-assistance)
+
+Remote Assistance building blocks: the session-initialization channel (`remdesk`, MS-RA) with its expert (client) and novice (server) processors, the multiparty channel (`encomsp`, MS-RDPEMC) with its client and server processors, and parsing of `.msrcincident` invitations with LHTICKET decryption and PassStub encryption (MS-RAI, following FreeRDP).
+The crate takes invitation text and passwords from its caller, has handlers judge credentials and report outcomes, and performs no I/O.
 
 #### [`crates/ironrdp-connector`](./crates/ironrdp-connector)
 
@@ -197,6 +251,11 @@ State machines to drive an RDP client session.
 #### [`crates/ironrdp-input`](./crates/ironrdp-input)
 
 Utilities to manage and build input packets.
+
+#### [`crates/ironrdp-keyboard-layout`](./crates/ironrdp-keyboard-layout)
+
+Windows keyboard layout tables and a keyboard state machine that turns client scancodes into virtual keys and text the way Windows does, for servers that do not run Windows' input stack.
+The tables are generated by [`crates/ironrdp-keyboard-layout-generator`](./crates/ironrdp-keyboard-layout-generator).
 
 #### [`crates/ironrdp-rdcleanpath`](./crates/ironrdp-rdcleanpath)
 
@@ -282,6 +341,12 @@ messages, Unix-domain-socket and Windows named-pipe transports. Used by `ironrdp
 local clients (`ironrdp-agent`, `ironrdp-viewer`, `ironrdp-activex`); both endpoints must use
 compatible protocol versions.
 
+#### [`client/mstsc`](./client/mstsc)
+
+Windows-only Rustolonia client that hosts the `ironrdp-activex` control in-process and drives it through its COM automation interface.
+It is a Cargo workspace of its own, because it needs a static C runtime and a prebuilt Rustolonia host that the main workspace does not use.
+`cargo xtask ci` does not build it.
+
 #### [`crates/ironrdp-web`](./crates/ironrdp-web)
 
 WebAssembly high-level bindings targeting web browsers.
@@ -321,7 +386,7 @@ The extension system works as follows:
 - The backend (e.g., `iron-remote-desktop-rdp`) interprets it meaningfully.
 
 See [`web-client/iron-remote-desktop-rdp`](./web-client/iron-remote-desktop-rdp) for a concrete
-example: RDP-specific capabilities such as `preConnectionBlob`, `displayControl`, `kdcProxyUrl`,
+example: RDP-specific capabilities such as `preConnectionBlob`, `displayControl`, `credentialsCallback`,
 and `enableCredssp` are all delivered as backend extensions, not as base API surface.
 
 #### [`web-client/iron-remote-desktop-rdp`](./web-client/iron-remote-desktop-rdp)
@@ -344,10 +409,27 @@ Native CLIPRDR backend implementations.
 Windows touch and pen injection for RDPEI server consumers.
 Owns native input devices and contact timing without coupling injection to a server runtime or companion process.
 
+#### [`crates/ironrdp-rdptwain-native`](./crates/ironrdp-rdptwain-native)
+
+The local TWAIN backend for the `ironrdp-rdptwain` client: the 64-bit TWAIN 2 data source manager, loaded in process.
+Requests run on a worker thread, so a request that waits for the user does not hold the session loop.
+[`crates/ironrdp-client`](./crates/ironrdp-client) integrates it through its optional `twain` feature.
+
+#### [`crates/ironrdp-teamsredir-native`](./crates/ironrdp-teamsredir-native)
+
+Endpoint backends for the Microsoft Teams channels of [`crates/ironrdp-teamsredir`](./crates/ironrdp-teamsredir): WebRTC redirection on the pure Rust webrtc-rs stack with audio through `ironrdp-rdpsnd-native`, the call remoting page in a hidden WebView2 on Windows, and a SlimCore endpoint that declines to load the proprietary media engine.
+Media and ICE traffic leave the endpoint directly; only signaling crosses the session.
+[`crates/ironrdp-client`](./crates/ironrdp-client) integrates it through its optional `teams-webrtc`, `teams-webview`, and `teams-slimcore` features.
+
 #### [`crates/ironrdp-rdpeusb-native`](./crates/ironrdp-rdpeusb-native)
 
 nusb backend for the MS-RDPEUSB client, handling device selection, discovery, and USB I/O outside the session loop.
 [`crates/ironrdp-client`](./crates/ironrdp-client) integrates it through its optional `usb` feature.
+
+#### [`crates/ironrdp-rdsext-native`](./crates/ironrdp-rdsext-native)
+
+Backends for the clients of [`crates/ironrdp-rdsext`](./crates/ironrdp-rdsext): a bridge from shared pipes to local Windows pipe servers on a tokio runtime, monitor descriptions built from the Windows display configuration, the ShellExecute redirection URI allow-list and URI launches through the operating system, and MMCSS scheduling on Windows.
+[`crates/ironrdp-client`](./crates/ironrdp-client) integrates the named pipe, notify, and monitor configuration channels through its optional `rdsext` feature, and ShellExecute and RemoteApp auxiliary redirection through its optional `rdsredir` feature.
 
 #### [`crates/ironrdp-cfg`](./crates/ironrdp-cfg)
 
@@ -368,9 +450,13 @@ This is mostly test case generators, fuzzing oracles, build tools, and so on.
 
 `proptest` generators for `ironrdp-session` types.
 
+#### [`crates/ironrdp-keyboard-layout-generator`](./crates/ironrdp-keyboard-layout-generator)
+
+Windows-only tool that reads the keyboard layout DLLs of the Windows installation it runs on and generates the tables of `ironrdp-keyboard-layout`.
+
 #### [`crates/ironrdp-testsuite-core`](./crates/ironrdp-testsuite-core)
 
-Contains all integration tests for code living in the core tier, in a single binary, organized in modules.
+Single test binary for portable Sans-I/O behavior (see [Testing](#testing)).
 
 **Architectural Invariant**: no dependency from another tier is allowed. It must be the case that
 compiling and running the core test suite does not require building any library from the extra tier.
@@ -378,7 +464,7 @@ This is to keep iteration time short.
 
 #### [`crates/ironrdp-testsuite-extra`](./crates/ironrdp-testsuite-extra)
 
-Contains all integration tests for code living in the extra tier, in a single binary, organized in modules.
+Single test binary for I/O, native backends and integration requiring Extra dependencies (see [Testing](#testing)).
 
 #### [`crates/ironrdp-fuzzing`](./crates/ironrdp-fuzzing)
 
@@ -413,9 +499,44 @@ State machines to drive an RDP connection acceptance sequence
 
 Extendable skeleton for implementing custom RDP servers.
 
+#### [`crates/ironrdp-server-session`](./crates/ironrdp-server-session) (@uchouT)
+
+State machines to drive the server side of an RDP session after the connection sequence.
+
+**Architectural Invariant**: the crate does no I/O and reads no clock or random source itself.
+
+**Architectural Invariant**: the crate holds protocol state only. The transport, the write queue,
+and state that outlives a connection belong to the driver, and so do rules that only manage them.
+The driver passes in what the protocol needs to know about them, such as when a PDU was sent.
+
 #### [`crates/ironrdp-mstsgu`](./crates/ironrdp-mstsgu) (@steffengy)
 
 Terminal Services Gateway Server Protocol implementation.
+
+#### [`crates/ironrdp-srtp`](./crates/ironrdp-srtp)
+
+SRTP and SRTCP packet protection (RFC 3711, with the AES-GCM profiles of RFC 7714) shared by the DirectStream and Nano transports: key derivation, the rollover counter and replay window of each source, and the bound on tracked sources.
+The crate performs no I/O, is `no_std` with `alloc`, and is fuzzed.
+
+#### [`crates/ironrdp-rdpnano`](./crates/ironrdp-rdpnano)
+
+Codecs and connection state machine for the Nano transport stack that Azure Virtual Desktop can select during orchestration, following the Windows App client because no Microsoft Open Specification documents it.
+The crate performs no I/O.
+
+#### [`crates/ironrdp-rdpnano-tokio`](./crates/ironrdp-rdpnano-tokio)
+
+Tokio UDP driver for the `ironrdp-rdpnano` connection state machine.
+
+#### [`crates/ironrdp-directstream`](./crates/ironrdp-directstream)
+
+Azure Virtual Desktop DirectStream transport: orchestration fields and selection rules, DTLS certificate pinning, the calling service login parameters, Trouter and conversation messages, the SDP offer and answer, the RTP data mode of the data channel, H.264 depacketization, a connection state machine, media channel bookkeeping, and the DirectStream graphics (`Microsoft::Windows::RDS::DsGfx`) dynamic channel client and PDU codecs, following the Windows App client because no Microsoft Open Specification documents the transport or the channel.
+The DsGfx channel only signals streams whose video arrives over a DirectStream media channel; the client reports stream presentation requests through a handler.
+The crate performs no I/O.
+
+#### [`crates/ironrdp-directstream-tokio`](./crates/ironrdp-directstream-tokio)
+
+Drives the DirectStream state machine with tokio: calling service signalling, ICE, a pinned DTLS handshake, the SCTP or RTP data channel that carries RDP, and SRTP video reception.
+Neither the calling service paths nor the RTP data channel are tested against a Microsoft session host.
 
 #### [`crates/ironrdp-glutin-renderer`](./crates/ironrdp-glutin-renderer) (no maintainer)
 
@@ -482,14 +603,84 @@ MSRV bumps must be documented in the release notes and must not occur in patch r
 
 ### Testing
 
-#### Test at the boundaries (test features, not code)
+#### Where to put a test
 
-We should focus on testing the public API of libraries (keyword: **API boundary**).
-That’s why most (if not all) tests should go into the `ironrdp-testsuite-core` and `ironrdp-testsuite-extra` crates.
+Test observable behavior through the public API.
+Use two product test binaries to reduce repeated linking and let more cases run in parallel within each binary.
+Add modules under the appropriate suite’s `tests/main.rs`.
 
-#### Do not depend on external resources
+- [Core](./crates/ironrdp-testsuite-core/AGENTS.md) covers portable Sans-I/O behavior, such as decoding a message or advancing a state machine.
+  Tests can span several crates as long as building and running Core requires no Extra libraries.
+- [Extra](./crates/ironrdp-testsuite-extra/AGENTS.md) covers I/O, native backends and integration that requires Extra dependencies.
+  Repeat a protocol case here only if the integration can fail in a way Core cannot observe.
 
-**Architecture Invariant**: tests do not depend on any kind of external resources, they are perfectly reproducible.
+These rules describe the target layout.
+The `integration_tests_core` target still builds `ironrdp-async` through the [development dependencies of `ironrdp-testsuite-core`](./crates/ironrdp-testsuite-core/Cargo.toml).
+It also runs [UDP loopback tests](./crates/ironrdp-testsuite-core/tests/rdpnano/loopback.rs) and, on Windows, [Media Foundation decoder tests](./crates/ironrdp-testsuite-core/tests/rdpevor/mod.rs) that belong in Extra.
+The [workspace checks](./xtask/src/check.rs) still run other test binaries.
+Before disabling a target, verify that its replacement covers the same behavior on each applicable platform and feature configuration.
+Track compilation and execution separately, including explicitly selected targets and ignored cases.
+
+#### When a separate harness is justified
+
+Keep a strict allowlist of test harnesses across all crates.
+Even during migration, add no new harness without an approved exception.
+Count library and binary unit test harnesses, integration targets, doctests and helpers that act as harnesses, even when the default workspace command skips them.
+For each exception, explain why neither suite suffices and show at least one of the following.
+
+- Only a separate harness can exercise the actual behavior faithfully.
+- Measured performance gains justify maintaining another harness.
+- Moving independent repository infrastructure into a product suite would couple the two.
+
+Private access, existing practice, migration effort and platform specificity alone do not justify exceptions.
+`xtask` qualifies as independent infrastructure.
+`cargo test --workspace` skips its harness.
+CI runs `cargo test --locked -p xtask --bin xtask` in parallel with product checks.
+
+#### Exercising a process
+
+Prefer a public in-process API, then an existing production executable.
+If isolation or feature selection requires a helper, keep it narrowly focused and unpublished.
+Keep scenario selection and assertions in the suite wherever practical.
+Do not add test-only options to a production CLI.
+Consider a [separate harness](#when-a-separate-harness-is-justified) only if these options fall short.
+
+For each incompatible configuration, CI must supply the path to the matching prebuilt executable and fail if the path is missing or invalid.
+Locally, use `escargot` to build on demand.
+Isolate each child’s environment, bound its lifetime, retain diagnostics and clean up processes and temporary files even on failure.
+
+#### Coverage and execution
+
+Choose the smallest set of configurations that exercises each distinct behavior, including feature interactions and behavior with features disabled.
+
+**Architectural Invariant**
+
+Product tests must be reproducible without external resources.
+Limit their network access to loopback.
+Run live interoperability checks separately from the product suites.
+
+Use this target schedule when assigning checks.
+
+| When | Checks |
+| --- | --- |
+| Every pull request | Ordinary deterministic tests |
+| Every update to `master` | Expensive deterministic cases and configurations |
+| Scheduled runs on suitable infrastructure | Endurance tests and live checks, with advisory failures |
+
+When an external corpus reveals a meaningful regression, where feasible extract a minimal redistributable fixture or create a self-contained reproducer and add a permanent regression test to the appropriate centralized suite.
+It should run on every PR without downloading the external corpus.
+
+Provide a local reproducer and individual results for expensive and scheduled checks.
+A reliable selector may add early coverage on a pull request, but model recommendations must never replace a guaranteed run.
+
+#### Measuring test layout changes
+
+Use end-to-end pull request CI wall time as the primary measure.
+Optimize CI and measure the resulting baseline before comparing suite layouts.
+Measure cache changes separately.
+Once migration to two suites is complete, compare the usual schedule with running both suites in parallel under the same workload and cache conditions.
+Compare running three suites in parallel (for example, splitting Viewer and Agent into an Applications suite) against the faster two-suite schedule.
+Use repeated runs to assess variation, runner minutes and local iteration costs before deciding what improvement justifies another harness.
 
 #### Fuzzing
 

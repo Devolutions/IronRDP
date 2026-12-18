@@ -28,6 +28,46 @@ A redirected drive root is a volume root (`C:\`) or a directory on one, opened w
 `WindowsRdpdrBackendFactory::with_logical_drives` registers the drive letters (device IDs `1` to `26`) and announces the selected letters mapped when each connection starts, without probing their volumes.
 `LogicalDriveWatcher` reports volumes mounted and removed during a session, from `WM_DEVICECHANGE` broadcasts and a `GetLogicalDrives` poll for network drives; hosts forward its changes as dynamic drive announcements and removals.
 
+## POSIX download sink
+
+Opt in with `backend::NixRdpdrBackend::new_download_sink(directory)` or `backend::NixRdpdrBackendFactory::new(directory).with_download_sink()?.with_drive(1, "DL".to_owned())`.
+The existing unrestricted constructors retain their behavior.
+The factory pins the directory when download mode is enabled and uses that descriptor for every channel, even if its path is later renamed or replaced.
+The direct backend constructor pins the directory for that backend's lifetime.
+Use a dedicated directory not writable by untrusted local processes: identity checks protect cleanup from already-replaced names, but POSIX cannot atomically condition an unlink or source rename on an inode identity.
+
+Create a new flat file with `FILE_CREATE` and write access, optionally requesting `DELETE` for publication or cancellation.
+Reads, listings, directory creation, pre-existing opens, links, device controls, and unrelated metadata mutations are denied.
+File IDs are valid only for the device that created them.
+Writes are limited to 1 MiB per request and a 1 GiB maximum end offset.
+Each factory shares a file-handle budget across its channels and failed cleanups, capped at 1,024 files and, when available, one quarter of the process's soft descriptor limit.
+On a filesystem-only channel, incoming messages larger than a 1 MiB write and its 56-byte RDPDR header are rejected before static-channel reassembly.
+Channels that also configure printers, smartcards, or ports do not have this early bound; use a filesystem-only channel with untrusted servers.
+Flush synchronizes file data.
+Rename requires `DELETE` access and `ReplaceIfExists = false`, uses an atomic non-replacing OS operation, and commits the file.
+Published handles permit metadata queries, flush, and close, but no further writes, renames, or deletion.
+Closing an unpublished file, removing its device, resetting, or dropping the backend attempts to remove incomplete files without removing committed downloads.
+Cleanup failures are logged and reported by close, device removal, and reset.
+A failed create can also leave a file awaiting cleanup if its identity cannot be checked.
+While the factory remains alive, it retains failed cleanup records and retries before a new file, device removal, channel reset, or reconnect.
+Those operations fail until cleanup succeeds or the backend can verify that the owned file was removed locally.
+Cleanup cannot run after process termination and can leave incomplete files.
+
+## Windows download sink
+
+`WindowsDownloadSinkFactory::new(directory)` pins an existing absolute drive-letter directory for the factory's lifetime.
+The directory path cannot contain reparse points, and UNC and verbatim paths are not supported.
+Its device permits exclusive flat-file creation, writes, metadata queries, flush, and non-replacing publication.
+Reads, listings, unrelated mutations, and device controls are denied.
+Its write-size, publication, and early-message limits match the POSIX sink.
+Its factory shares a limit of 1,024 open, creating, or pending-cleanup files across connections.
+
+Use a dedicated directory and files that untrusted local processes cannot modify or hard-link.
+The link-count check before writes and publication is not atomic with the operation.
+An unpublished file is removed on close, reset, or drop when possible; a failed close reports an error.
+While the factory remains alive, failed cleanups retain their handles and are retried before creating a file, resetting, or reconnecting.
+Those operations fail until cleanup succeeds, and process termination can leave incomplete files.
+
 ## Windows printers
 
 `WindowsRdpdrBackendFactory::with_printer_redirection` takes a `WindowsPrinterRedirection`, which selects one of:
@@ -59,16 +99,19 @@ The queue's default datatype is not used: it can be `NT EMF 1.008` or `XPS_PASS`
 
 ### Easy Print (XPS)
 
-The backend does not set `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`.
-Advertising it would require:
+A printer announced with `RdpdrPrinter::with_xps` carries `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`, so the server may print to it through its Easy Print driver.
+Easy Print needs three pieces, which this crate provides on Windows:
 
-1. Two dynamic virtual channels from MS-RDPEXPS: `TSVCTKT` for the print ticket interface and `XPSRD` for the printer driver interface, about 40 messages in all.
-   The Easy Print driver on the server calls them synchronously while applications print, to read capabilities and convert settings.
-2. A client implementation of those calls on top of the local driver: `PTGetPrintCapabilities`, `PTConvertDevModeToPrintTicket`, `PTConvertPrintTicketToDevMode`, and `PTMergeAndValidatePrintTicket` from `prntvpt.dll`, plus `DeviceCapabilitiesW` and `DocumentPropertiesW`.
-   The asynchronous printer and document properties messages would also need a local driver UI owned by the viewer window.
-3. Handling `PAKID_PRN_USING_XPS` by switching the printer to XPS mode, so later writes are an XPS document instead of a PRN file.
-4. Printing that XPS document locally: `XPS_PASS` jobs for XPSDrv and v4 queues, or `StartXpsPrintJob` / the XPS rasterization service for GDI drivers, which is how mstsc prints on queues without an XPS pipeline.
+1. The `easy_print` module implements the `ironrdp-rdpexps` handler traits for the `TSVCTKT` and `XPSRD` channels on the local driver.
+   `WindowsPrintTicketHandler` uses the print ticket provider of `prntvpt.dll` (`PTConvertDevModeToPrintTicket`, `PTConvertPrintTicketToDevMode`, `PTMergeAndValidatePrintTicket`, `PTGetPrintCapabilities`) on a worker thread, because a provider belongs to the thread that opened it.
+   `WindowsPrinterDriverHandler` answers with `DocumentPropertiesW` and `DeviceCapabilitiesW`, and opens the asynchronous printer and document properties dialogs on their own threads, reporting each closed dialog through a callback.
+   Both resolve the server's `ClientPrinterId` through an `EasyPrintPrinters` table that the client fills with the printers it announces.
+2. `PAKID_PRN_USING_XPS` switches the printer to XPS mode in the backend.
+3. In XPS mode the printer worker prints each job with the XPS print API (`StartXpsPrintJob`), which passes the document to XPSDrv and v4 queues and converts it for GDI drivers, as mstsc does.
 
-Item 1 belongs in a new portable crate next to `ironrdp-rdpdr`, item 2 and item 4 in this crate behind the Windows target, and item 3 in `ironrdp-rdpdr` and the printer worker.
-The flag can only be advertised once all four are in place, because the server sends XPS data as soon as it accepts it.
+Gaps against Windows App:
 
+- A synchronous DOC_PROPERTIES_REQ never prompts, and the synchronous printer properties call (FunctionId 0x108) answers `E_NOTIMPL`, because a modal dialog would hold the session loop; the server uses the asynchronous requests for its dialogs.
+- GET_ALL_DEV_CAPS_REQ and MXDC_GETPDEV_ADJUSTMENT_REQ answer `E_NOTIMPL`: which capabilities the former lists, and in which order, is not documented.
+- CONVERT_DEVMODE_REQ is answered with the driver's current DEVMODE from `DocumentPropertiesW`, since an application cannot call the driver's `DrvConvertDevMode`; as the specification requires, DevmodeIn is ignored.
+- BIND_PRINTER_RSP reports the fields of the driver's default DEVMODE as its DEVMODE flags, because `PTOpenProviderEx` does not expose the provider's own.

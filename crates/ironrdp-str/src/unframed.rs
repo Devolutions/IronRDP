@@ -7,7 +7,7 @@
 
 use alloc::borrow::Cow;
 #[cfg(not(feature = "std"))]
-use alloc::borrow::ToOwned;
+use alloc::borrow::ToOwned as _;
 #[cfg(not(feature = "std"))]
 use alloc::string::String;
 #[cfg(not(feature = "std"))]
@@ -130,7 +130,7 @@ impl UnframedString {
 
     /// Consumes `self` and returns the raw UTF-16LE bytes of the string content.
     ///
-    /// Zero-cost when the value was decoded from the wire (moves the internal buffer).
+    /// Copies decoded code units into a new byte buffer.
     /// Encodes to UTF-16LE and allocates when the value was constructed from a native string.
     pub fn into_wire(self) -> Vec<u8> {
         self.0.into_wire()

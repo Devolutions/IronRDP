@@ -1,3 +1,4 @@
+#nullable enable
 using System;
 
 namespace Devolutions.IronRdp;
@@ -11,8 +12,13 @@ public class IronRdpException : Exception
 {
     public IronRdpError Inner { get; }
 
-    public IronRdpException(IronRdpError inner) : base(
-        inner.ToDisplay()
+    public IronRdpException(IronRdpError inner) : this(inner, null)
+    {
+    }
+
+    public IronRdpException(IronRdpError inner, Exception? innerException) : base(
+        inner.ToDisplay(),
+        innerException
     )
     {
         Inner = inner;

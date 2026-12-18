@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.11.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-displaycontrol-v0.10.0...ironrdp-displaycontrol-v0.11.0)] - 2026-12-11
+
+### <!-- 1 -->Features
+
+- Implement `Copy` for `DisplayControlCapabilities` ([#2401](https://github.com/Devolutions/IronRDP/issues/2401)) ([b553ed4315](https://github.com/Devolutions/IronRDP/commit/b553ed4315655d9003e37d7bcae13a029405b845))
+
+### <!-- 4 -->Bug Fixes
+
+- `DisplayControlClient` forgets the server capabilities when the channel closes, so `ready` stays false on a reopened channel until the server sends new ones ([#2296](https://github.com/Devolutions/IronRDP/issues/2296)) ([06cdca22f3](https://github.com/Devolutions/IronRDP/commit/06cdca22f36d0438c94d6b5b9fb5a3a327f554c4))
+
+- [**breaking**] Remove the `DisplayControlHandler` trait: `DisplayControlServer::new` takes the `DisplayControlCapabilities` to advertise, and the caller takes received monitor layouts with the new `DisplayControlServer::take_monitor_layouts` ([#2401](https://github.com/Devolutions/IronRDP/issues/2401)) ([b553ed4315](https://github.com/Devolutions/IronRDP/commit/b553ed4315655d9003e37d7bcae13a029405b845))
+  Pass what `DisplayControlHandler::capabilities` returned to `DisplayControlServer::new`, and call
+  `take_monitor_layouts` after the DVC processor handles client data to get the layouts formerly given
+  to `DisplayControlHandler::monitor_layout`, in arrival order.
+
+
+
 ## [[0.10.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-displaycontrol-v0.9.0...ironrdp-displaycontrol-v0.10.0)] - 2026-10-27
 
 ### <!-- 7 -->Build

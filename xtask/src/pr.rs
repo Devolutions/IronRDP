@@ -32,6 +32,7 @@ const CANONICAL_SCOPES: &[&str] = &[
     "rdpei",
     "rdpet",
     "rdpeci",
+    "gfxredir",
     "echo",
     "egfx",
     "rdpeusb",

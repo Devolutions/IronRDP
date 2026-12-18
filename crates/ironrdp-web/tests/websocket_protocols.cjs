@@ -26,7 +26,7 @@ global.WebSocket = class WebSocket {
     close() {}
 };
 
-const { SessionBuilder } = require('../../../target/ironrdp-web-tests/ironrdp_web.js');
+const { Extension, SessionBuilder } = require('../../../target/ironrdp-web-tests/ironrdp_web.js');
 
 beforeEach(() => {
     calls.length = 0;
@@ -36,8 +36,9 @@ beforeEach(() => {
 function builder(t) {
     const b = new SessionBuilder();
     t.after(() => b.free());
-    b.username('user').free();
-    b.password('password').free();
+    b.extension(
+        new Extension('credentials_callback', () => ({ username: 'user', password: 'password' })),
+    ).free();
     b.destination('server:3389').free();
     b.proxyAddress('wss://example.invalid').free();
     b.authToken('test').free();

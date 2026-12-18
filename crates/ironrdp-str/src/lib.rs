@@ -130,3 +130,6 @@ pub fn utf16_byte_len_with_null(s: &str) -> usize {
 fn check_invariant(condition: bool) -> Option<()> {
     condition.then_some(())
 }
+
+#[cfg(feature = "arbitrary")]
+mod arbitrary_impl;

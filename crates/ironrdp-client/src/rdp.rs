@@ -37,16 +37,10 @@ use ironrdp_pdu::input::MousePdu;
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use ironrdp_pdu::input::mouse::PointerFlags;
 use ironrdp_pdu::input::mouse_rel::{MouseRelPdu, PointerRelFlags};
-#[cfg(any(
-    feature = "dvc-pipe-proxy",
-    all(windows, feature = "dvc-com-plugin"),
-    feature = "sound",
-    all(windows, feature = "webauthn")
-))]
-use ironrdp_pdu::pdu_other_err;
 use ironrdp_pdu::rdp::autodetect::AutoDetectRequest;
 use ironrdp_pdu::rdp::capability_sets::InputFlags;
 use ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu;
+use ironrdp_pdu::rdp::server_notifications::{KeyboardIndicators, PlaySoundPdu, SetKeyboardImeStatusPdu, StatusCode};
 use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
 use ironrdp_pdu::rdp::session_info::{LogonErrorsInfo, ServerAutoReconnect};
 #[cfg(feature = "rdpdr")]
@@ -88,7 +82,7 @@ use tracing::{debug, info, trace, warn};
 
 #[cfg(feature = "clipboard")]
 use crate::config::ClipboardType;
-#[cfg(all(windows, feature = "dvc-com-plugin"))]
+#[cfg(all(windows, feature = "webauthn"))]
 use ironrdp_dvc_com_plugin::load_dvc_plugin_listeners;
 #[cfg(feature = "dvc-pipe-proxy")]
 use ironrdp_dvc_pipe_proxy::DvcNamedPipeProxy;
@@ -130,8 +124,52 @@ pub enum RailExecuteFailureReason {
 /// [MS-RDPEI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpei/deb1ca39-344a-467a-b9d4-dfe196b46c9d
 pub const RDPEI_MAX_TOUCH_CONTACTS: u16 = 10;
 
+/// The selection or caret of the focused remote edit control, or the control itself until the
+/// server reports its selection, in the server's screen coordinates, which place RemoteApp windows
+/// in window orders.
+///
+/// [MS-RDPETXT] gives the bounds as unsigned integers; they are read as signed here because a
+/// monitor left of or above the primary one has negative screen coordinates.
+///
+/// [MS-RDPETXT]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpetxt/
+#[cfg(feature = "text-input")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextInputArea {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[cfg(feature = "text-input")]
+impl TextInputArea {
+    /// The area of an MS-RDPETXT `TextInputRect`, measured as a Windows `RECT`: the width is the
+    /// right edge minus the left one.
+    ///
+    /// An inverted rectangle has no width or height.
+    pub fn from_bounds(left: u32, top: u32, right: u32, bottom: u32) -> Self {
+        let (left, top) = (left.cast_signed(), top.cast_signed());
+        let (right, bottom) = (right.cast_signed(), bottom.cast_signed());
+        let extent = |from: i32, to: i32| to.checked_sub(from).and_then(|extent| u32::try_from(extent).ok());
+        Self {
+            x: left,
+            y: top,
+            width: extent(left, right).unwrap_or(0),
+            height: extent(top, bottom).unwrap_or(0),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum RdpOutputEvent {
+    /// Authentication used by this connection, sent before `Connected` or `AutoReconnected`.
+    ///
+    /// `certificate` indicates negotiated TLS-based security, not client-certificate authentication.
+    /// `kerberos` indicates a successfully completed Kerberos CredSSP exchange.
+    Authentication {
+        certificate: bool,
+        kerberos: bool,
+    },
     /// Connection negotiation and activation have completed.
     Connected,
     /// The Input Capability Set flags the server advertised for the current activation.
@@ -139,6 +177,12 @@ pub enum RdpOutputEvent {
     /// Sent after every connection and every Deactivation-Reactivation Sequence, so input that
     /// depends on a server capability (such as relative mouse events) can follow the server.
     ServerInputFlags(InputFlags),
+    /// The desktop size the server set for the current activation.
+    ///
+    /// Sent after every connection and every Deactivation-Reactivation Sequence, so a front-end
+    /// that composes its own desktop, as it does from RemoteApp window surfaces, knows the extent
+    /// even when no [`RdpOutputEvent::Image`] arrives.
+    DesktopSize(ironrdp_connector::DesktopSize),
     /// The server-reported remote monitor layout.
     ///
     /// The server may send this during activation or after activation.
@@ -242,6 +286,24 @@ pub enum RdpOutputEvent {
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/845eb789-6edf-453a-8b0e-c976823d1f72
     LogonError(LogonErrorsInfo),
+    /// The toggle keys that are on in the session ([MS-RDPBCGR] 2.2.8.2.1.1), so a front-end
+    /// can keep its local lock keys in step with the remote ones.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/0d335d85-0bb7-4694-a58d-8ddefb447dab
+    KeyboardIndicators(KeyboardIndicators),
+    /// The state of the session's Input Method Editor ([MS-RDPBCGR] 2.2.8.2.2.1).
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/969d80fd-7ae0-4123-89a5-b5e53204d0df
+    KeyboardImeStatus(SetKeyboardImeStatusPdu),
+    /// The server asked for a beep ([MS-RDPBCGR] 2.2.9.1.1.5.1).
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/4c1683b2-3a92-4319-8f7e-2318b3546c02
+    PlaySound(PlaySoundPdu),
+    /// Progress of a broker preparing the session ([MS-RDPBCGR] 2.2.5.2);
+    /// [`StatusCode::description`] gives a short text for the known codes.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/21cda270-0923-4302-898a-1b89f4c4904d
+    ServerStatus(StatusCode),
     /// The server reported the network characteristics it measured for the active session.
     ///
     /// See [MS-RDPBCGR] 2.2.14.1.5 "Network Characteristics Result (RDP_NETCHAR_RESULT)".
@@ -275,6 +337,12 @@ pub enum RdpOutputEvent {
     ///
     /// [MS-RDPEI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpei/deb1ca39-344a-467a-b9d4-dfe196b46c9d
     RdpeiInputState(RdpeiInputState),
+    /// Video of a Teams call running on the endpoint through WebRTC redirection.
+    ///
+    /// The Teams client in the session places its video elements over its own window; the front end draws each
+    /// element's pictures there, or in a window of its own.
+    #[cfg(feature = "teams-webrtc")]
+    TeamsVideo(crate::teams::TeamsVideoEvent),
     /// The Cloud PC asked the client to switch the user to the local desktop.
     ///
     /// The client sends the Cloud PC no response; performing the switch is up to the embedder.
@@ -319,7 +387,8 @@ pub enum RdpOutputEvent {
     #[cfg(feature = "w365")]
     ScreenCaptureSaved(ironrdp_w365::screen_capture::SaveResult),
     /// The session host asked for an interactive Microsoft Entra sign-in over the
-    /// `Microsoft::Windows::RDS::InteractiveEntraAuth` channel.
+    /// `Microsoft::Windows::RDS::WebSignInRedirection` channel or its earlier name
+    /// `Microsoft::Windows::RDS::InteractiveEntraAuth`.
     ///
     /// Acquire an RDS AAD token for the request's resource and answer with
     /// [`InteractiveEntraAuthRequest::grant`](crate::interactive_entra::InteractiveEntraAuthRequest::grant).
@@ -337,6 +406,32 @@ pub enum RdpOutputEvent {
     /// Save the settings so that the next connection restores them.
     #[cfg(feature = "multipoint")]
     MultipointSettingsChanged,
+    /// Where the focused remote edit control takes text changed, or no remote edit control has
+    /// focus any longer (`None`), as the server reports it over the MS-RDPETXT text input channels.
+    ///
+    /// A local input method places its composition and candidate windows over this area.
+    #[cfg(feature = "text-input")]
+    TextInputArea(Option<TextInputArea>),
+    /// A Windows Remote Assistance session made progress or changed what this expert may do.
+    #[cfg(feature = "remote-assistance")]
+    RemoteAssistance(crate::assistance::RemoteAssistanceEvent),
+    /// The session host asked to open a URI on the client over ShellExecute redirection, and the client handled it
+    /// as [`UriLaunchRequest::state`](crate::rdsredir::UriLaunchRequest::state) says.
+    ///
+    /// With [`UriRedirectionConfig::confirm`](crate::rdsredir::UriRedirectionConfig::confirm) on, an allowed URI
+    /// opens only when the front end calls [`UriLaunchRequest::launch`](crate::rdsredir::UriLaunchRequest::launch).
+    #[cfg(feature = "rdsredir")]
+    UriRedirectionRequested(crate::rdsredir::UriLaunchRequest),
+    /// The session host raised (`true`) or restored (`false`) the priority of desktop composition over RemoteApp
+    /// auxiliary redirection.
+    ///
+    /// The client has already changed the Desktop Window Manager's MMCSS scheduling on Windows; while the priority is
+    /// raised, the front end registers the thread that presents session frames with
+    /// [`MmcssThread`](crate::rdsredir::MmcssThread).
+    #[cfg(feature = "rdsredir")]
+    PresentationPriorityChanged {
+        raised: bool,
+    },
     Terminated(SessionResult<GracefulDisconnectReason>),
 }
 
@@ -621,6 +716,55 @@ impl LocationRequest {
     }
 }
 
+/// Messages for one instance of a dynamic channel, produced off the session loop.
+///
+/// The session drops them once that instance has closed, so a server that reuses the channel ID for a new instance
+/// does not receive them.
+#[cfg(any(
+    feature = "twain",
+    feature = "teams-webrtc",
+    feature = "teams-slimcore",
+    all(windows, feature = "teams-webview")
+))]
+#[derive(Debug)]
+pub struct DvcInstanceMessages {
+    channel_id: u32,
+    messages: Vec<SvcMessage>,
+    /// Cleared when the instance closes, on the session loop.
+    open: Arc<AtomicBool>,
+}
+
+#[cfg(any(
+    feature = "twain",
+    feature = "teams-webrtc",
+    feature = "teams-slimcore",
+    all(windows, feature = "teams-webview")
+))]
+impl DvcInstanceMessages {
+    pub(crate) fn new(channel_id: u32, messages: Vec<SvcMessage>, open: Arc<AtomicBool>) -> Self {
+        Self {
+            channel_id,
+            messages,
+            open,
+        }
+    }
+
+    /// Returns the channel ID and the messages, or `None` once the instance has closed.
+    pub(crate) fn into_open(self) -> Option<(u32, Vec<SvcMessage>)> {
+        self.open
+            .load(Ordering::Acquire)
+            .then_some((self.channel_id, self.messages))
+    }
+
+    /// Returns what the session sends for these messages: the channel ID and the messages, or `None` once the
+    /// instance has closed.
+    #[cfg(feature = "__test")]
+    #[doc(hidden)]
+    pub fn __test_into_open(self) -> Option<(u32, Vec<SvcMessage>)> {
+        self.into_open()
+    }
+}
+
 #[derive(Debug)]
 pub enum RdpInputEvent {
     Resize {
@@ -653,9 +797,23 @@ pub enum RdpInputEvent {
         channel_id: u32,
         messages: Vec<SvcMessage>,
     },
+    /// Sends messages produced off the session loop on the dynamic channel instance they belong to, unless that
+    /// instance has closed, even if the server has since reused its channel ID.
+    #[cfg(any(
+        feature = "twain",
+        feature = "teams-webrtc",
+        feature = "teams-slimcore",
+        all(windows, feature = "teams-webview")
+    ))]
+    SendDvcInstanceMessages(DvcInstanceMessages),
     /// Sends PnP I/O replies completed off the session loop, or closes a PnP I/O channel that violated the protocol.
     #[cfg(feature = "pnp")]
     Pnp(ironrdp_rdpepnp::client::UplinkRequest),
+    /// Asks the Remote Assistance novice for control of the shared desktop (`interact`), or gives control back.
+    #[cfg(feature = "remote-assistance")]
+    RemoteAssistanceControl {
+        interact: bool,
+    },
     SendStaticChannelData {
         channel_name: ChannelName,
         data: Vec<u8>,
@@ -679,6 +837,15 @@ pub enum RdpInputEvent {
     /// Dropped when the channels are closed or no remote edit control has focus.
     #[cfg(feature = "text-input")]
     CommitText(String),
+    /// Tells the session over the UI Automation notify channel that the user moved to the client's own controls.
+    ///
+    /// Windows App sends it when the user presses Ctrl+Alt+Home, which activates its connection bar.
+    /// Dropped when the channel is closed.
+    #[cfg(feature = "rdsext")]
+    UiAutomationNotify,
+    /// Applies named pipe redirection work done off the session loop.
+    #[cfg(feature = "rdsext")]
+    NamedPipe(crate::rdsext::PipeEvent),
     /// Tells the Cloud PC that the user switched from the local desktop back to it.
     #[cfg(feature = "w365")]
     SwitchToCloud,
@@ -697,6 +864,20 @@ pub enum RdpInputEvent {
     /// A redirected camera was attached or removed.
     #[cfg(all(windows, feature = "camera"))]
     Camera(Box<crate::camera::CameraHotplug>),
+    /// An Easy Print channel's processor, which runs on its own thread, has messages to send on its channel.
+    #[cfg(all(windows, feature = "easy-print"))]
+    EasyPrintMessages {
+        channel_id: u32,
+        /// Tells the processor that produced the messages from a later one on a channel with the same ID.
+        token: u64,
+        batch: DvcMessageBatch,
+    },
+    /// An Easy Print channel failed, so it is to be closed.
+    #[cfg(all(windows, feature = "easy-print"))]
+    EasyPrintChannelFailed {
+        channel_id: u32,
+        token: u64,
+    },
     /// Requests a RemoteApp launch over the RAIL static channel.
     RailExecute(ExecutePdu),
     /// Queues a client-originated RAIL input event.
@@ -758,12 +939,20 @@ impl SessionStatus {
 #[derive(Clone, Debug)]
 pub struct RdpInputSender {
     input_sender: mpsc::Sender<RdpInputEvent>,
-    /// Unbounded queue for ordered protocol events that must not be dropped (clipboard, USB, PnP).
+    /// Unbounded queue for ordered protocol events that must not be dropped (clipboard, USB, PnP, Remote Assistance).
     #[cfg_attr(
-        not(any(feature = "clipboard", feature = "usb", feature = "pnp")),
+        not(any(
+            feature = "clipboard",
+            feature = "usb",
+            feature = "pnp",
+            feature = "remote-assistance",
+            feature = "teams-webrtc",
+            feature = "teams-slimcore",
+            all(windows, feature = "teams-webview")
+        )),
         expect(
             dead_code,
-            reason = "ordered events are unavailable without the clipboard, usb or pnp feature"
+            reason = "ordered events are unavailable without the clipboard, usb, pnp, remote-assistance or a Teams feature"
         )
     )]
     clipboard_sender: mpsc::UnboundedSender<RdpInputEvent>,
@@ -831,9 +1020,21 @@ impl RdpInputSender {
     /// Queues `event`, waiting for room in the bounded input queue.
     ///
     /// Returns `false` once the session has stopped reading input.
-    #[cfg(feature = "entra-auth")]
+    #[cfg(any(feature = "entra-auth", feature = "rdsext"))]
     pub(crate) async fn send(&self, event: RdpInputEvent) -> bool {
         self.input_sender.send(event).await.is_ok()
+    }
+
+    /// Queues `event` from a thread outside the async runtime, waiting for room in the bounded input queue.
+    ///
+    /// Returns `false` once the session has stopped reading input.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called from an asynchronous execution context.
+    #[cfg(any(feature = "twain", all(windows, feature = "easy-print")))]
+    pub(crate) fn blocking_send(&self, event: RdpInputEvent) -> bool {
+        self.input_sender.blocking_send(event).is_ok()
     }
 
     /// Queues a RemoteApp launch without allowing the ordinary input queue to grow unbounded.
@@ -904,6 +1105,24 @@ impl RdpInputSender {
         self.clipboard_sender.send(RdpInputEvent::Urbdrc(event))
     }
 
+    /// Enqueues the messages a Teams redirection backend sends outside of its channel's `process` call, independently
+    /// of ordinary bounded input.
+    ///
+    /// Dropping one would break the call's signaling. The backends send them in answer to channel messages this
+    /// session loop already read, and as the media events of the calls the session set up.
+    #[cfg(any(
+        feature = "teams-webrtc",
+        feature = "teams-slimcore",
+        all(windows, feature = "teams-webview")
+    ))]
+    pub(crate) fn send_dvc_instance_messages(
+        &self,
+        messages: DvcInstanceMessages,
+    ) -> Result<(), mpsc::error::SendError<RdpInputEvent>> {
+        self.clipboard_sender
+            .send(RdpInputEvent::SendDvcInstanceMessages(messages))
+    }
+
     /// Enqueues a PnP I/O reply or channel close independently of ordinary bounded input.
     ///
     /// Dropping a reply would leave the server application's request pending forever, and dropping
@@ -917,6 +1136,21 @@ impl RdpInputSender {
         request: ironrdp_rdpepnp::client::UplinkRequest,
     ) -> Result<(), mpsc::error::SendError<RdpInputEvent>> {
         self.clipboard_sender.send(RdpInputEvent::Pnp(request))
+    }
+
+    /// Asks the Remote Assistance novice for control of the shared desktop (`interact`), or gives control back and
+    /// keeps viewing it.
+    ///
+    /// The novice answers with [`RemoteAssistanceEvent::ControlRequestAnswered`], and reports what this expert may
+    /// now do with [`RemoteAssistanceEvent::Permissions`].
+    /// The request is queued with the session's ordered protocol events, so it is never dropped.
+    ///
+    /// [`RemoteAssistanceEvent::ControlRequestAnswered`]: crate::assistance::RemoteAssistanceEvent::ControlRequestAnswered
+    /// [`RemoteAssistanceEvent::Permissions`]: crate::assistance::RemoteAssistanceEvent::Permissions
+    #[cfg(feature = "remote-assistance")]
+    pub fn remote_assistance_control(&self, interact: bool) -> Result<(), mpsc::error::SendError<RdpInputEvent>> {
+        self.clipboard_sender
+            .send(RdpInputEvent::RemoteAssistanceControl { interact })
     }
 
     /// Requests immediate session cancellation, bypassing the bounded input queue.
@@ -1097,7 +1331,15 @@ struct TimedResizeRequest {
     deadline: tokio::time::Instant,
 }
 
-const DISPLAY_CONTROL_READY_TIMEOUT: Duration = Duration::from_secs(3);
+// The 8s timeout reflects a 30-connection comparison where 3s was too short during slow post-login DVC negotiation.
+const DISPLAY_CONTROL_READY_TIMEOUT: Duration = Duration::from_secs(8);
+
+// Cooldown observed before firing a brand new NLA/CredSSP handshake after a resize
+// fallback. Without it, a fallback reconnect can immediately follow the initial
+// CapabilitiesTimedOut reconnect (itself already a full CredSSP handshake), and some
+// RDP hosts reject the third rapid-fire logon attempt with STATUS_LOGON_FAILURE even
+// though credentials are correct. Uses a similar bounded cooldown to `confirm_auto_reconnect`.
+const RESIZE_FALLBACK_RECONNECT_COOLDOWN: Duration = Duration::from_secs(2);
 
 /// The largest virtual desktop width or height the GCC Client Monitor Data block may describe.
 const MAX_VIRTUAL_DESKTOP_DIMENSION: u32 = 32_766;
@@ -1172,6 +1414,7 @@ pub struct RdpClient {
     graceful_close_receiver: watch::Receiver<bool>,
     auto_reconnect_maximum_attempts: Option<u32>,
     desktop_update_enabled: bool,
+    server_error_info_handler: Option<Box<dyn FnMut(ironrdp_pdu::rdp::server_error_info::ErrorInfo) + Send>>,
     #[cfg(feature = "clipboard")]
     cliprdr_backend_factory: Option<Box<dyn CliprdrBackendFactory + Send>>,
     #[cfg(feature = "rdpdr")]
@@ -1197,6 +1440,7 @@ impl RdpClient {
             graceful_close_receiver,
             auto_reconnect_maximum_attempts: None,
             desktop_update_enabled: false,
+            server_error_info_handler: None,
             #[cfg(feature = "clipboard")]
             cliprdr_backend_factory: None,
             #[cfg(feature = "rdpdr")]
@@ -1249,6 +1493,20 @@ impl RdpClient {
     #[must_use]
     pub fn with_desktop_updates(mut self) -> Self {
         self.desktop_update_enabled = true;
+        self
+    }
+
+    /// Reports typed server error information before attempting to queue its legacy [`RdpOutputEvent::Terminated`].
+    ///
+    /// The handler runs synchronously on the client task and must not block.
+    /// Local closes, connection failures and disconnects without error information do not invoke it.
+    /// Existing termination events and their descriptions are unchanged.
+    #[must_use]
+    pub fn with_server_error_info_handler(
+        mut self,
+        handler: Box<dyn FnMut(ironrdp_pdu::rdp::server_error_info::ErrorInfo) + Send>,
+    ) -> Self {
+        self.server_error_info_handler = Some(handler);
         self
     }
 
@@ -1374,13 +1632,18 @@ impl RdpClient {
         // Resolve the per-connection cliprdr factory reference once.  `Option<&dyn …>` is `Copy`,
         // so it can be threaded into every connect attempt across reconnects.
         #[cfg(feature = "clipboard")]
-        let cliprdr_factory: CliprdrFactoryRef<'_> = cliprdr_factory.as_deref();
+        let cliprdr_factory = cliprdr_factory.map(crate::svc_transport::SharedCliprdrFactory::new);
+        #[cfg(feature = "clipboard")]
+        let cliprdr_factory: CliprdrFactoryRef<'_> = cliprdr_factory.as_ref();
         #[cfg(not(feature = "clipboard"))]
         let cliprdr_factory: CliprdrFactoryRef<'_> = core::marker::PhantomData;
         #[cfg(feature = "rdpdr")]
-        let rdpdr_factory = self.rdpdr_backend_factory.take();
+        let rdpdr_factory = self
+            .rdpdr_backend_factory
+            .take()
+            .map(crate::svc_transport::SharedRdpdrFactory::new);
         #[cfg(feature = "rdpdr")]
-        let rdpdr_factory: RdpdrFactoryRef<'_> = rdpdr_factory.as_deref();
+        let rdpdr_factory: RdpdrFactoryRef<'_> = rdpdr_factory.as_ref();
         #[cfg(not(feature = "rdpdr"))]
         let rdpdr_factory: RdpdrFactoryRef<'_> = core::marker::PhantomData;
 
@@ -1389,6 +1652,8 @@ impl RdpClient {
         let mut auto_reconnect_cookie = None;
         let mut reconnect_attempt = 0;
         let mut server_redirections = 0;
+        // Whether a Server Redirection PDU set up the next attempt, which then goes to its target.
+        let mut just_redirected = false;
 
         loop {
             if *self.close_receiver.borrow_and_update() {
@@ -1396,6 +1661,20 @@ impl RdpClient {
                 break;
             }
 
+            // UNTESTED: a transport-loss retry after an RDSTLS hop starts from the first server without the target's
+            // auto-reconnect cookie.
+            // The target accepts an RDSTLS password once, so a retry straight to it would fail.
+            // Without the cookie, a failed broker connection is not retried automatically.
+            // When changing this loop, check that a retry clears the target's cookie before reconnecting.
+            if !core::mem::take(&mut just_redirected) && crate::redirection::reconnect_through_broker(&mut self.config)
+            {
+                server_redirections = 0;
+                // The cookie belongs to the target session; the first server redirects there again.
+                auto_reconnect_cookie = None;
+                self.input_event_sender
+                    .session_status
+                    .set_auto_reconnect_cookie_available(false);
+            }
             // Only a transport-loss retry may attach the session-bound ARC cookie. Display
             // fallback reconnects establish a new desktop session and must not reuse it.
             let reconnect_cookie = (reconnect_attempt != 0)
@@ -1588,6 +1867,44 @@ impl RdpClient {
                         break;
                     }
                 },
+
+                #[cfg(windows)]
+                Transport::HvSocket { service_id } => match Box::pin(cancelable_operation(
+                    connect_hvsocket(
+                        &self.config,
+                        service_id,
+                        &self.input_event_sender,
+                        &self.output_event_sender,
+                        cliprdr_factory,
+                        rdpdr_factory,
+                        reconnect_cookie,
+                    ),
+                    &mut self.close_receiver,
+                ))
+                .await
+                {
+                    Some(Ok(result)) => result,
+                    Some(Err(error)) => {
+                        if self
+                            .try_auto_reconnect(
+                                auto_reconnect_policy,
+                                &mut reconnect_attempt,
+                                auto_reconnect_cookie.as_ref(),
+                            )
+                            .await
+                        {
+                            continue;
+                        }
+                        if !self.send_output_event(RdpOutputEvent::ConnectionFailure(error)).await {
+                            self.emit_user_initiated_termination();
+                        }
+                        break;
+                    }
+                    None => {
+                        self.emit_user_initiated_termination();
+                        break;
+                    }
+                },
             };
 
             // A successful ARC connection consumes the session-bound cookie.
@@ -1610,6 +1927,7 @@ impl RdpClient {
                     {
                         Ok(true) => {
                             // The target is a new connection, not a resumption of the redirecting one.
+                            just_redirected = true;
                             auto_reconnect_cookie = None;
                             self.input_event_sender
                                 .session_status
@@ -1627,6 +1945,18 @@ impl RdpClient {
                     break;
                 }
             };
+            let connection_established_at = tokio::time::Instant::now();
+
+            if !self
+                .send_output_event(RdpOutputEvent::Authentication {
+                    certificate: !connection_result.selected_protocol.is_standard_rdp_security(),
+                    kerberos: connection_result.kerberos_authenticated,
+                })
+                .await
+            {
+                self.emit_user_initiated_termination();
+                break;
+            }
 
             if !send_connect_time_network_characteristics(
                 &self.output_event_sender,
@@ -1641,6 +1971,13 @@ impl RdpClient {
 
             if !self
                 .send_output_event(RdpOutputEvent::ServerInputFlags(connection_result.input_flags))
+                .await
+            {
+                self.emit_user_initiated_termination();
+                break;
+            }
+            if !self
+                .send_output_event(RdpOutputEvent::DesktopSize(connection_result.desktop_size))
                 .await
             {
                 self.emit_user_initiated_termination();
@@ -1666,7 +2003,7 @@ impl RdpClient {
                     (Some(input_keepalive), Some(fake_events)) => Some(input_keepalive.min(fake_events)),
                     (input_keepalive, fake_events) => input_keepalive.or(fake_events),
                 };
-            let outcome = active_session(
+            let outcome = Box::pin(active_session(
                 framed,
                 connection_result,
                 udp_tunnel,
@@ -1684,7 +2021,7 @@ impl RdpClient {
                 &self.input_event_sender.session_status,
                 #[cfg(feature = "telemetry")]
                 connection_started,
-            )
+            ))
             .await;
             // An iteration that ends the session, by terminating or failing, exits before the session loop delivers
             // the events dynamic channel handlers raised during it. A closed output channel leaves nobody to tell.
@@ -1732,8 +2069,28 @@ impl RdpClient {
                     });
                     // The extended monitor data described the previous monitors.
                     self.config.connector.monitor_extended_layout = None;
+
+                    let cooldown_remaining =
+                        RESIZE_FALLBACK_RECONNECT_COOLDOWN.saturating_sub(connection_established_at.elapsed());
+                    if !cooldown_remaining.is_zero()
+                        && cancelable_operation(tokio::time::sleep(cooldown_remaining), &mut self.close_receiver)
+                            .await
+                            .is_none()
+                    {
+                        self.emit_user_initiated_termination();
+                        break;
+                    }
                 }
                 Ok(RdpControlFlow::TerminatedGracefully(reason)) => {
+                    if !self.send_output_event(RdpOutputEvent::Terminated(Ok(reason))).await {
+                        self.emit_user_initiated_termination();
+                    }
+                    break;
+                }
+                Ok(RdpControlFlow::ServerErrorInfo { reason, error_info }) => {
+                    if let Some(handler) = self.server_error_info_handler.as_mut() {
+                        handler(error_info);
+                    }
                     if !self.send_output_event(RdpOutputEvent::Terminated(Ok(reason))).await {
                         self.emit_user_initiated_termination();
                     }
@@ -1745,6 +2102,7 @@ impl RdpClient {
                         .await
                     {
                         Ok(true) => {
+                            just_redirected = true;
                             auto_reconnect_cookie = None;
                             self.input_event_sender
                                 .session_status
@@ -2029,11 +2387,11 @@ pub(crate) async fn __test_send_connect_time_network_characteristics(
 /// Collapses to a zero-sized placeholder when the `clipboard` feature is disabled, so the
 /// connect-helper signatures don't need `#[cfg]` on this parameter.
 #[cfg(feature = "clipboard")]
-pub(crate) type CliprdrFactoryRef<'a> = Option<&'a (dyn CliprdrBackendFactory + Send)>;
+pub(crate) type CliprdrFactoryRef<'a> = Option<&'a crate::svc_transport::SharedCliprdrFactory>;
 #[cfg(not(feature = "clipboard"))]
 pub(crate) type CliprdrFactoryRef<'a> = core::marker::PhantomData<&'a ()>;
 #[cfg(feature = "rdpdr")]
-pub(crate) type RdpdrFactoryRef<'a> = Option<&'a (dyn RdpdrBackendFactory + Send)>;
+pub(crate) type RdpdrFactoryRef<'a> = Option<&'a crate::svc_transport::SharedRdpdrFactory>;
 #[cfg(not(feature = "rdpdr"))]
 pub(crate) type RdpdrFactoryRef<'a> = core::marker::PhantomData<&'a ()>;
 
@@ -2058,6 +2416,16 @@ impl RdpdrDevicePolicy {
     };
     #[cfg(not(feature = "rdpdr"))]
     const ALLOW_ALL: Self = Self;
+
+    /// Narrows the policy by the drive denial of a Windows 365 Switch launch, which the RDPDR configuration cannot
+    /// express for the drives the backend factory supplies or connects later.
+    #[cfg(all(feature = "rdpdr", feature = "w365"))]
+    fn restricted_by(self, config: &Config) -> Self {
+        Self {
+            drives: self.drives && crate::cloud_pc_policy::allows_drives(config.applied_cloud_pc_policy),
+            ..self
+        }
+    }
 }
 
 #[cfg(all(
@@ -2185,11 +2553,13 @@ impl core::error::Error for RdpdrBackendBuildError {
     }
 }
 
+/// Builds the RDPDR channel, letting `prepare_printers` adjust the printers it announces for the backend that serves them.
 #[cfg(feature = "rdpdr")]
-fn build_rdpdr_channel(
-    factory: RdpdrFactoryRef<'_>,
+fn build_rdpdr_channel_with_printers<F: RdpdrBackendFactory + Send + ?Sized>(
+    factory: Option<&F>,
     config: &crate::config::RdpdrConfig,
     policy: RdpdrDevicePolicy,
+    prepare_printers: &dyn Fn(&dyn ironrdp_rdpdr::RdpdrBackend, &mut [RdpdrPrinter]),
 ) -> ConnectorResult<Option<ironrdp_rdpdr::Rdpdr>> {
     if !config.enabled {
         return Ok(None);
@@ -2221,6 +2591,7 @@ fn build_rdpdr_channel(
         Vec::new()
     };
     let (backend, initial_drives) = product.into_parts();
+    prepare_printers(backend.as_ref(), &mut printers);
     // Gateway drive and printer restrictions do not apply to smartcard redirection, which shares RDPDR.
     let initial_drives = if policy.drives { initial_drives } else { Vec::new() };
 
@@ -2302,6 +2673,25 @@ fn build_rdpdr_channel(
     Ok(Some(rdpdr_channel))
 }
 
+/// Builds the RDPDR processor for a later opening of the `RDPDR` dynamic channel, which starts a new session.
+///
+/// The connector built the first one and failed on any error, so an error here, such as a device
+/// that disappeared, leaves a processor without devices.
+#[cfg(feature = "rdpdr")]
+fn rebuild_rdpdr_channel(
+    factory: Option<&crate::svc_transport::SharedRdpdrFactory>,
+    config: &crate::config::RdpdrConfig,
+    policy: RdpdrDevicePolicy,
+    prepare_printers: &dyn Fn(&dyn ironrdp_rdpdr::RdpdrBackend, &mut [RdpdrPrinter]),
+) -> ironrdp_rdpdr::Rdpdr {
+    build_rdpdr_channel_with_printers(factory, config, policy, prepare_printers)
+        .unwrap_or_else(|error| {
+            warn!(%error, "Unable to rebuild the RDPDR channel; redirecting no devices");
+            None
+        })
+        .unwrap_or_else(|| ironrdp_rdpdr::Rdpdr::new(Box::new(ironrdp_rdpdr::NoopRdpdrBackend), "IronRDP".to_owned()))
+}
+
 #[cfg(any(feature = "sound", feature = "rdpdr"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RdpsndBackendKind {
@@ -2326,13 +2716,18 @@ fn rdpsnd_backend_kind(audio_playback: bool, rdpdr_attached: bool) -> Option<Rdp
 /// ([MS-RDPBCGR] 2.2.1.3.5).
 ///
 /// The session ID requests the administrative session (0) or the session a redirection named.
+/// A redirection naming no session (0) requests none, as FreeRDP does, rather than the administrative session.
 /// Redirection version 6 implies multitransport support, so version 5 is advertised without UDP, as FreeRDP does.
 ///
 /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
 fn client_cluster_data(config: &Config, enable_udp: bool) -> ironrdp_pdu::gcc::ClientClusterData {
     use ironrdp_pdu::gcc::{ClientClusterData, RedirectionFlags, RedirectionVersion};
 
-    let redirected_session_id = config.redirection.as_ref().map(|hop| hop.session_id);
+    let redirected_session_id = config
+        .redirection
+        .as_ref()
+        .map(|hop| hop.session_id)
+        .filter(|&id| id != 0);
     let mut flags = RedirectionFlags::REDIRECTION_SUPPORTED;
     if config.administrative_session || redirected_session_id.is_some() {
         flags |= RedirectionFlags::REDIRECTED_SESSION_FIELD_VALID;
@@ -2438,7 +2833,7 @@ impl ironrdp_dvc::DvcChannelListener for DvcPipeProxyListener {
                 sender
                     .send(RdpInputEvent::SendDvcMessages { channel_id, messages })
                     .await
-                    .map_err(|_| pdu_other_err!("send DVC messages to the event loop"))?;
+                    .map_err(|_| ironrdp_pdu::pdu_other_err!("send DVC messages to the event loop"))?;
                 Ok(())
             }
         });
@@ -2479,14 +2874,28 @@ fn build_connector(
         all(windows, feature = "webauthn"),
         all(windows, feature = "camera"),
         feature = "usb",
-        feature = "entra-auth"
+        feature = "entra-auth",
+        all(windows, feature = "easy-print"),
+        feature = "remote-assistance",
+        feature = "twain",
+        feature = "rdsext",
+        feature = "teams-webrtc",
+        feature = "teams-webview",
+        feature = "teams-slimcore"
     )))]
     let _ = input_sender;
     #[cfg(not(feature = "clipboard"))]
     let _ = cliprdr_factory;
     #[cfg(not(feature = "rdpdr"))]
     let _ = (rdpdr_factory, rdpdr_policy);
-    #[cfg(not(any(all(windows, feature = "vmconnect"), feature = "entra-auth", feature = "multipoint")))]
+    #[cfg(not(any(
+        all(windows, feature = "vmconnect"),
+        feature = "entra-auth",
+        feature = "multipoint",
+        feature = "remote-assistance",
+        feature = "rdsredir",
+        feature = "teams-webrtc"
+    )))]
     let _ = output_event_sender;
     #[cfg(not(any(feature = "usb", feature = "pnp")))]
     let _ = pnp_allowed;
@@ -2518,6 +2927,10 @@ fn build_connector(
         ))
         .with_dynamic_channel({
             let mut egfx = GraphicsPipelineClient::new(Box::new(EgfxHandler), h264_decoder);
+            #[cfg(feature = "dsgfx")]
+            {
+                egfx = egfx.with_extended_capabilities(config.extensions.egfx_extended_capabilities.clone());
+            }
             if let Some(decoders) = h264_decoders.cloned() {
                 egfx = egfx.with_h264_decoder_factory(Box::new(move || decoders.create()));
             }
@@ -2552,6 +2965,18 @@ fn build_connector(
     #[cfg(feature = "text-input")]
     if config.channels.text_input {
         drdynvc = crate::text_input::attach(drdynvc);
+    }
+
+    #[cfg(any(feature = "teams-webview", feature = "teams-slimcore"))]
+    {
+        drdynvc = crate::teams::attach(input_sender, drdynvc, config);
+    }
+    // MS-RDPEGT geometry tracking places Teams video and video optimized remoting; it is registered once, after both.
+    #[cfg(any(feature = "video", feature = "teams-webrtc"))]
+    let geometry = crate::geometry::GeometryHub::default();
+    #[cfg(feature = "teams-webrtc")]
+    {
+        drdynvc = crate::teams::attach_webrtc(input_sender, output_event_sender, &geometry, drdynvc, config);
     }
 
     #[cfg(feature = "multipoint")]
@@ -2593,13 +3018,26 @@ fn build_connector(
         }
     }
 
+    #[cfg(feature = "rdsredir")]
+    {
+        drdynvc = crate::rdsredir::attach(
+            output_event_sender,
+            drdynvc,
+            &config.channels.uri_redirection,
+            config.channels.remoteapp_aux_redirection,
+            config.connector.remote_application_mode,
+        );
+    }
+
+    #[cfg(feature = "rdsext")]
+    {
+        drdynvc = crate::rdsext::attach(input_sender, drdynvc, &config.channels, &config.connector)?;
+    }
+
     #[cfg(feature = "entra-auth")]
     if config.channels.interactive_entra_auth {
-        drdynvc = drdynvc.with_dynamic_channel(crate::interactive_entra::InteractiveEntraAuthChannel::new(
-            config.destination.name().to_owned(),
-            input_sender.clone(),
-            output_event_sender.clone(),
-        ));
+        drdynvc =
+            crate::interactive_entra::register(input_sender, output_event_sender, drdynvc, config.destination.name());
     }
 
     #[cfg(all(windows, feature = "vmconnect"))]
@@ -2628,6 +3066,16 @@ fn build_connector(
                 }
             },
         ));
+    }
+
+    // WSLg presents RemoteApp windows from shared memory when the client knows where its sections are.
+    #[cfg(all(windows, feature = "wslg"))]
+    if config.connector.remote_application_mode
+        && let Some(directory) = ironrdp_cfg::PropertySetExt::wslg_shared_memory_path(&config.properties)
+    {
+        drdynvc = drdynvc.with_dynamic_channel(ironrdp_gfxredir::GfxRedirClient::new(Box::new(
+            crate::wslg::SharedMemoryPresenter::new(directory.to_owned(), output_event_sender.clone()),
+        )));
     }
 
     // Attach DVC pipe proxies.
@@ -2668,7 +3116,9 @@ fn build_connector(
                         Box::new(move |channel_id, messages| {
                             sender
                                 .try_send(RdpInputEvent::SendDvcMessages { channel_id, messages })
-                                .map_err(|_| pdu_other_err!("send webauthn.dll DVC messages to the event loop"))?;
+                                .map_err(|_| {
+                                    ironrdp_pdu::pdu_other_err!("send webauthn.dll DVC messages to the event loop")
+                                })?;
                             Ok(())
                         })
                     }) {
@@ -2711,7 +3161,7 @@ fn build_connector(
             let write_callback = Arc::new(move |channel_id, messages| {
                 sender
                     .try_send(RdpInputEvent::SendDvcMessages { channel_id, messages })
-                    .map_err(|_| pdu_other_err!("send RDPEWA DVC messages to the event loop"))?;
+                    .map_err(|_| ironrdp_pdu::pdu_other_err!("send RDPEWA DVC messages to the event loop"))?;
                 Ok(())
             });
             let session_state = Arc::new(WindowsRdpewaSessionState::default());
@@ -2730,7 +3180,13 @@ fn build_connector(
     // Load additional DVC COM plugins (Windows + dvc-com-plugin feature).
     #[cfg(all(windows, feature = "dvc-com-plugin"))]
     {
-        for plugin_path in &config.dvc_plugins {
+        let plugins = config.dvc_plugins.iter().map(|path| (path, None)).chain(
+            config
+                .dvc_plugin_classes
+                .iter()
+                .map(|(path, class_id)| (path, Some(*class_id))),
+        );
+        for (plugin_path, class_id) in plugins {
             #[cfg(all(windows, feature = "webauthn"))]
             if config.channels.webauthn
                 && plugin_path
@@ -2746,12 +3202,12 @@ fn build_connector(
 
             info!(dll = %plugin_path.display(), "Loading DVC COM plugin");
             let sender_clone = input_sender.clone();
-            match load_dvc_plugin_listeners(plugin_path, move || {
+            match ironrdp_dvc_com_plugin::load_dvc_plugin_listeners_with_class(plugin_path, class_id, move || {
                 let sender = sender_clone.clone();
                 Box::new(move |channel_id, messages| {
                     sender
                         .try_send(RdpInputEvent::SendDvcMessages { channel_id, messages })
-                        .map_err(|_| pdu_other_err!("send COM DVC messages to the event loop"))?;
+                        .map_err(|_| ironrdp_pdu::pdu_other_err!("send COM DVC messages to the event loop"))?;
                     Ok(())
                 })
             }) {
@@ -2763,6 +3219,7 @@ fn build_connector(
                 }
                 Err(e) => {
                     error!(dll = %plugin_path.display(), error = %e, "Failed to load DVC COM plugin");
+                    return Err(ironrdp_connector::general_err!("load DVC COM plugin").with_source(e));
                 }
             }
         }
@@ -2773,10 +3230,37 @@ fn build_connector(
         attach_dvc(&mut drdynvc, &config.properties);
     }
 
-    // MS-RDPEVOR video optimized remoting and MS-RDPEGT geometry tracking.
+    // MS-RDPEVOR video optimized remoting.
     #[cfg(feature = "video")]
     {
-        drdynvc = crate::video::attach(drdynvc, &config.channels.video, config.channels.h264_decoder.as_ref());
+        drdynvc = crate::video::attach(
+            &geometry,
+            drdynvc,
+            &config.channels.video,
+            config.channels.h264_decoder.as_ref(),
+        );
+    }
+    #[cfg(any(feature = "video", feature = "teams-webrtc"))]
+    {
+        drdynvc = geometry.attach(drdynvc);
+    }
+
+    // MS-RDPEV TSMF video redirection and Azure Virtual Desktop multimedia redirection.
+    #[cfg(any(feature = "tsmf", feature = "mmr"))]
+    {
+        // Without the sound channel built in, the remote computer's sound never plays here.
+        #[cfg(feature = "sound")]
+        let sound = config.channels.sound;
+        #[cfg(not(feature = "sound"))]
+        let sound = false;
+        #[cfg(feature = "tsmf")]
+        {
+            drdynvc = crate::media_redirection::attach_tsmf(drdynvc, config.channels.tsmf, sound);
+        }
+        #[cfg(feature = "mmr")]
+        {
+            drdynvc = crate::media_redirection::attach_mmr(drdynvc, config.channels.multimedia_redirection, sound);
+        }
     }
 
     // MS-RDPECAM camera redirection.
@@ -2815,6 +3299,26 @@ fn build_connector(
         drdynvc = crate::pnp::attach(drdynvc, pnp, input_sender);
     }
 
+    // TWAIN scanner redirection.
+    #[cfg(feature = "twain")]
+    if let Some(twain) = &config.channels.twain {
+        drdynvc = crate::twain::attach(drdynvc, twain, input_sender);
+    }
+
+    // MS-RDPEXPS Easy Print, whose channels open once per printer redirected in XPS mode.
+    #[cfg(all(windows, feature = "easy-print"))]
+    let easy_print = if config.channels.easy_print {
+        let (attached, easy_print) = crate::easy_print::EasyPrint::attach(drdynvc, input_sender);
+        drdynvc = attached;
+        Some(easy_print)
+    } else {
+        None
+    };
+    #[cfg(all(not(windows), feature = "easy-print"))]
+    if config.channels.easy_print {
+        warn!("Easy Print is not supported on this platform");
+    }
+
     // Sound turned off at runtime, or compiled out, leaves no local playback backend.
     // Redirection to the client is then disabled, while playing on the server needs no local channel and is kept.
     #[cfg(feature = "sound")]
@@ -2837,9 +3341,24 @@ fn build_connector(
         drdynvc = crate::audio::attach_playback(drdynvc, playback, config.audio_quality_mode.into_rdpsnd());
     }
 
+    // Audio endpoint redirection: the RDPAUDIO channels, which play and capture on several local devices.
+    #[cfg(feature = "audio-endpoints")]
+    {
+        drdynvc = crate::audio_endpoints::attach(
+            drdynvc,
+            config.channels.audio_endpoints,
+            &config.channels.audio,
+            (audio_playback, config.channels.audio_capture),
+            config.audio_quality_mode.into_rdpsnd(),
+            input_sender,
+        );
+    }
+
     // Clone the connector config so we can apply runtime overrides before handing it to the connector.
     let mut connector_config = config.connector.clone();
     connector_config.audio_playback_mode = Some(audio_playback_mode);
+    #[cfg(feature = "nano-side")]
+    let enable_udp = enable_udp || crate::avd_nano_side::enabled(&config.properties);
     #[cfg(feature = "udp")]
     {
         connector_config.multitransport_flags = reliable_udp_multitransport_flags(enable_udp);
@@ -2889,6 +3408,8 @@ fn build_connector(
                 .with_system_parameters(parameters)
                 .map_err(|error| ironrdp_connector::custom_err!("RAIL system parameters", error))?;
         }
+        #[cfg(feature = "rail-dvc")]
+        let rail_client = crate::rail_dvc::attach(&mut drdynvc, rail_client, &config.channels);
         Some(rail_client)
     } else {
         None
@@ -2911,6 +3432,15 @@ fn build_connector(
         }
     };
 
+    #[cfg(feature = "nano-side")]
+    if crate::avd_nano_side::enabled(&config.properties) {
+        connector = connector.with_static_channel(crate::avd_nano_side::ConnectionControlChannel);
+    }
+
+    if config.restricted_admin {
+        connector = connector.with_restricted_admin()?;
+    }
+
     #[cfg(feature = "entra-auth")]
     if config.entra_auth.is_some() {
         connector = connector.with_entra_auth();
@@ -2922,24 +3452,67 @@ fn build_connector(
 
     connector = connector.with_cluster_data(client_cluster_data(config, enable_udp));
 
-    if !config.remote_guard_mode.is_enabled()
-        && let Some(password_cookie) = config.redirection.as_ref().and_then(|hop| hop.password_cookie.clone())
+    if (config.remote_guard_mode.is_enabled() || config.restricted_admin)
+        && config
+            .redirection
+            .as_ref()
+            .is_some_and(|hop| hop.rdstls_redirection_guid.is_some())
     {
-        connector = connector.with_redirection_password_cookie(password_cookie);
+        return Err(ironrdp_connector::general_err!(
+            "RDSTLS redirection excludes remote credential guard and Restricted Admin Mode"
+        ));
+    }
+
+    if !config.remote_guard_mode.is_enabled()
+        && !config.restricted_admin
+        && let Some(hop) = &config.redirection
+        && let Some(password_cookie) = hop.password_cookie.clone()
+    {
+        connector = match hop.rdstls_redirection_guid.clone() {
+            Some(redirection_guid) => {
+                // The redirection password logs the user on, so the logon needs no prompt, as in FreeRDP.
+                connector.config.autologon = true;
+                connector.with_rdstls_redirection(redirection_guid, password_cookie)
+            }
+            None => connector.with_redirection_password_cookie(password_cookie),
+        };
     }
 
     if let Some(rail_client) = rail_client {
         connector = connector.with_static_channel(rail_client);
     }
 
+    // Remote Assistance as the expert: the remdesk channel answers the novice, and the encomsp channel carries
+    // control requests.
+    #[cfg(feature = "remote-assistance")]
+    if let Some(assistance) = &config.remote_assistance {
+        let (remdesk, encomsp) = assistance.processors(output_event_sender, input_sender);
+        connector = connector.with_static_channel(remdesk).with_static_channel(encomsp);
+    }
+
+    #[cfg(all(feature = "rdpdr", feature = "w365"))]
+    let rdpdr_policy = rdpdr_policy.restricted_by(config);
+    // Every RDPDR processor announces the printers as Easy Print expects, including one rebuilt for a reopened
+    // `RDPDR` dynamic channel.
     #[cfg(feature = "rdpdr")]
-    let rdpdr_channel = build_rdpdr_channel(rdpdr_factory, &config.channels.rdpdr, rdpdr_policy)?.or_else(|| {
-        config
-            .channels
-            .rdpdr
-            .enabled
-            .then(|| ironrdp_rdpdr::Rdpdr::new(Box::new(ironrdp_rdpdr::NoopRdpdrBackend), "IronRDP".to_owned()))
-    });
+    let prepare_printers = move |backend: &dyn ironrdp_rdpdr::RdpdrBackend, printers: &mut [RdpdrPrinter]| {
+        #[cfg(all(windows, feature = "easy-print"))]
+        if let Some(easy_print) = &easy_print {
+            easy_print.prepare_printers(backend, printers);
+        }
+        #[cfg(not(all(windows, feature = "easy-print")))]
+        let _ = (backend, printers);
+    };
+    #[cfg(feature = "rdpdr")]
+    let rdpdr_channel =
+        build_rdpdr_channel_with_printers(rdpdr_factory, &config.channels.rdpdr, rdpdr_policy, &prepare_printers)?
+            .or_else(|| {
+                config
+                    .channels
+                    .rdpdr
+                    .enabled
+                    .then(|| ironrdp_rdpdr::Rdpdr::new(Box::new(ironrdp_rdpdr::NoopRdpdrBackend), "IronRDP".to_owned()))
+            });
     #[cfg(feature = "rdpdr")]
     input_sender.set_rdpdr_drive_hotplug_available(
         rdpdr_channel
@@ -2970,14 +3543,43 @@ fn build_connector(
 
     #[cfg(feature = "rdpdr")]
     if let Some(rdpdr_channel) = rdpdr_channel {
-        connector = connector.with_static_channel(rdpdr_channel);
+        let rdpdr_channel = if config.channels.rdpdr_dvc {
+            let factory = rdpdr_factory.cloned();
+            let rdpdr_config = config.channels.rdpdr.clone();
+            crate::svc_transport::attach_over_dvc(
+                &mut connector,
+                ironrdp_rdpdr::Rdpdr::DVC_CHANNEL_NAME,
+                rdpdr_channel,
+                move || rebuild_rdpdr_channel(factory.as_ref(), &rdpdr_config, rdpdr_policy, &prepare_printers),
+            )
+            .err()
+        } else {
+            Some(rdpdr_channel)
+        };
+        if let Some(rdpdr_channel) = rdpdr_channel {
+            connector = connector.with_static_channel(rdpdr_channel);
+        }
     }
 
     // Attach CLIPRDR (clipboard redirection). The backend is built fresh per connection.
     #[cfg(feature = "clipboard")]
     if let Some(factory) = cliprdr_factory {
-        let backend = factory.build_cliprdr_backend();
-        connector.attach_static_channel(ironrdp_cliprdr::Cliprdr::new(backend));
+        let cliprdr = ironrdp_cliprdr::Cliprdr::new(factory.build_cliprdr_backend());
+        let cliprdr = if config.channels.clipboard_dvc {
+            let factory = factory.clone();
+            crate::svc_transport::attach_over_dvc(
+                &mut connector,
+                ironrdp_cliprdr::DVC_CHANNEL_NAME,
+                cliprdr,
+                move || ironrdp_cliprdr::Cliprdr::new(factory.build_cliprdr_backend()),
+            )
+            .err()
+        } else {
+            Some(cliprdr)
+        };
+        if let Some(cliprdr) = cliprdr {
+            connector.attach_static_channel(cliprdr);
+        }
     }
 
     // Attach user-defined static channels from the extension registry.
@@ -3107,6 +3709,11 @@ pub(crate) struct UdpTunnel {
     bootstrap: Option<UdpBootstrapConfig>,
     #[cfg(feature = "udp")]
     attempted_protocols: Vec<ironrdp_pdu::rdp::multitransport::RequestedProtocol>,
+    #[cfg(feature = "nano-side")]
+    side_tunnel: Option<(
+        crate::avd_nano_side::SideTunnelRequest,
+        crate::avd_nano_side::SideTunnelSettings,
+    )>,
 }
 
 #[cfg(feature = "udp")]
@@ -3123,6 +3730,11 @@ struct UdpBootstrapConfig {
 struct UdpBootstrapState {
     transport: Option<ironrdp_rdpeudp_tokio::UdpTransport>,
     attempted_protocols: Vec<ironrdp_pdu::rdp::multitransport::RequestedProtocol>,
+    #[cfg(feature = "nano-side")]
+    side_tunnel: Option<(
+        crate::avd_nano_side::SideTunnelRequest,
+        crate::avd_nano_side::SideTunnelSettings,
+    )>,
 }
 
 #[cfg(feature = "udp")]
@@ -3199,6 +3811,26 @@ async fn connect_direct(
     rdpdr_factory: RdpdrFactoryRef<'_>,
     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
 ) -> ConnectorResult<ConnectOutput> {
+    #[cfg(feature = "nano")]
+    if let Some((stream, client_addr)) = crate::nano_bridge::open(config).await {
+        let connector = build_connector(
+            config,
+            client_addr,
+            (input_sender, output_event_sender),
+            cliprdr_factory,
+            rdpdr_factory,
+            RdpdrDevicePolicy::ALLOW_ALL,
+            true,
+            false,
+            auto_reconnect_cookie,
+        )?;
+        let framed = ironrdp_tokio::TokioFramed::new(stream);
+        match Box::pin(security_upgrade_and_finalize(framed, connector, config, None)).await {
+            Ok(output) => return Ok(output),
+            Err(error) => warn!(%error, "RDP connection over the Nano bridge failed; continuing over TCP"),
+        }
+    }
+
     let stream = tcp_connect_destination(config).await?;
     #[cfg(feature = "vmconnect")]
     let pcb_deadline = tokio::time::Instant::now() + ironrdp_vmconnect::PCB_TRANSMIT_DEADLINE;
@@ -3262,6 +3894,11 @@ async fn connect_direct(
 ///
 /// After a server redirection, the target's hosts are tried in order of preference.
 async fn tcp_connect_destination(config: &Config) -> ConnectorResult<TcpStream> {
+    #[cfg(feature = "remote-assistance")]
+    if let (None, Some(assistance)) = (&config.redirection, &config.remote_assistance) {
+        return connect_remote_assistance(assistance.addresses(), config.tcp_connect_attempt_timeout).await;
+    }
+
     let port = config.destination.port();
     let hosts = config
         .redirection
@@ -3276,12 +3913,7 @@ async fn tcp_connect_destination(config: &Config) -> ConnectorResult<TcpStream> 
 
     let mut last_error = None;
     for host in hosts {
-        // Bracket IPv6 literals so the host and port stay separable.
-        let address = if host.contains(':') && !host.starts_with('[') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
+        let address = socket_address(host, port);
         match connect_tcp(&address, config.tcp_connect_attempt_timeout).await {
             Ok(stream) => {
                 debug!(%host, port, "Connected to the redirection target");
@@ -3294,6 +3926,53 @@ async fn tcp_connect_destination(config: &Config) -> ConnectorResult<TcpStream> 
         }
     }
     let error = last_error.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no redirection target host"));
+    Err(ironrdp_connector::custom_err!("TCP connect", error))
+}
+
+/// Joins `host` and `port`, bracketing an IPv6 literal so the host and port stay separable.
+fn socket_address(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Opens the TCP connection to a Remote Assistance novice.
+///
+/// An invitation lists every address of the novice's machine, many of which the expert cannot reach, such as
+/// link-local or private addresses of another network.
+/// Like FreeRDP, the client tries them all at once and keeps the first connection that succeeds.
+#[cfg(feature = "remote-assistance")]
+async fn connect_remote_assistance(
+    addresses: &[crate::assistance::MachineAddress],
+    attempt_timeout: Option<Duration>,
+) -> ConnectorResult<TcpStream> {
+    let mut attempts = tokio::task::JoinSet::new();
+    for address in addresses {
+        let target = socket_address(&address.host, address.port);
+        attempts.spawn(async move {
+            let result = connect_tcp(&target, attempt_timeout).await;
+            (target, result)
+        });
+    }
+
+    let mut last_error = None;
+    while let Some(attempt) = attempts.join_next().await {
+        match attempt {
+            Ok((target, Ok(stream))) => {
+                debug!(%target, "Connected to the Remote Assistance novice");
+                // Dropping `attempts` aborts the connections still in progress.
+                return Ok(stream);
+            }
+            Ok((target, Err(error))) => {
+                debug!(%target, %error, "Remote Assistance novice address is unreachable");
+                last_error = Some(error);
+            }
+            Err(error) => last_error = Some(io::Error::other(error)),
+        }
+    }
+    let error = last_error.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no Remote Assistance address"));
     Err(ironrdp_connector::custom_err!("TCP connect", error))
 }
 
@@ -3328,6 +4007,49 @@ async fn connect_named_pipe(
         .map_err(|e| ironrdp_connector::custom_err!("named pipe connect", e))?;
 
     // Named pipes have no socket address; use a dummy loopback address for Client Info.
+    let client_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    let framed = ironrdp_tokio::TokioFramed::new(stream);
+    let connector = build_connector(
+        config,
+        client_addr,
+        (input_sender, output_event_sender),
+        cliprdr_factory,
+        rdpdr_factory,
+        RdpdrDevicePolicy::ALLOW_ALL,
+        true,
+        false,
+        auto_reconnect_cookie,
+    )?;
+
+    Box::pin(security_upgrade_and_finalize(framed, connector, config, None)).await
+}
+
+/// Hyper-V socket RDP stream to a service inside a local VM (e.g. the WSLg RDP server).
+///
+/// The destination is the VM ID. Negotiation stays on PROTOCOL_RDP with ENCRYPTION_LEVEL_NONE,
+/// which is what a server listening on `AF_VSOCK` inside the VM accepts as a local connection.
+#[cfg(windows)]
+async fn connect_hvsocket(
+    config: &Config,
+    service_id: &str,
+    input_sender: &RdpInputSender,
+    output_event_sender: &crate::output_channel::OutputEventSender,
+    cliprdr_factory: CliprdrFactoryRef<'_>,
+    rdpdr_factory: RdpdrFactoryRef<'_>,
+    auto_reconnect_cookie: Option<&ServerAutoReconnect>,
+) -> ConnectorResult<ConnectOutput> {
+    let vm_id = crate::hvsocket::parse_guid(config.destination.name())
+        .map_err(|e| ironrdp_connector::custom_err!("Hyper-V socket VM ID", e))?;
+    let service_id = crate::hvsocket::parse_guid(service_id)
+        .map_err(|e| ironrdp_connector::custom_err!("Hyper-V socket service ID", e))?;
+
+    info!(%vm_id, %service_id, "Connecting over Hyper-V socket");
+
+    let stream = crate::hvsocket::connect(vm_id, service_id)
+        .await
+        .map_err(|e| ironrdp_connector::custom_err!("Hyper-V socket connect", e))?;
+
+    // A Hyper-V socket has no IP address; use a dummy loopback address for Client Info.
     let client_addr = SocketAddr::from(([127, 0, 0, 1], 0));
     let framed = ironrdp_tokio::TokioFramed::new(stream);
     let connector = build_connector(
@@ -3443,7 +4165,7 @@ fn gateway_connect_target(config: &Config, gw: &crate::config::GatewayConfig) ->
         gw_endpoint: gw.endpoint.clone(),
         gw_user: gw.username.clone(),
         gw_pass: gw.password.clone(),
-        smart_card: None,
+        smart_card: gw.smart_card.clone(),
         server: config.destination.name().to_owned(),
     }
 }
@@ -3693,7 +4415,7 @@ async fn connect_rdcleanpath_transport(
     let destination = config.destination.to_string();
     let mut network_client = ReqwestNetworkClient::new();
     let server_name = ironrdp_connector::ServerName::from(&config.destination);
-    let (upgraded, server_public_key) = rdcleanpath_handshake(
+    let (upgraded, server_public_key, server_certificate) = rdcleanpath_handshake(
         &mut framed,
         &mut connector,
         &mut network_client,
@@ -3710,6 +4432,10 @@ async fn connect_rdcleanpath_transport(
         },
     )
     .await?;
+    // UNTESTED: the target certificate is checked before `connect_finalize`, which presents the RDSTLS password.
+    // Checking it later would hand the password to a server other than the reported target.
+    // When changing this function, keep the check between the RDCleanPath handshake and `connect_finalize`.
+    check_target_certificate(config, || Ok(server_certificate))?;
 
     let connection_result = ironrdp_tokio::connect_finalize(
         upgraded,
@@ -3755,6 +4481,19 @@ where
     // A bare `enable_tls = false` + `enable_credssp = false` still fails earlier in the connector.
     if config.connector.enable_standard_rdp_security && !config.connector.enable_tls && !config.connector.enable_credssp
     {
+        // Such a configuration requests standard RDP security only, except for an RDSTLS redirection, which requests
+        // RDSTLS and TLS; skipping TLS for either would send the redirection password in the clear.
+        // UNTESTED: a selection other than standard RDP security ends the connection here. Only a named pipe
+        // transport, built on Windows, reaches this branch, so no test does; when changing it, check that no
+        // selection that implies TLS continues without it.
+        if let ironrdp_connector::ClientConnectorState::EnhancedSecurityUpgrade { selected_protocol } = connector.state
+            && !selected_protocol.is_standard_rdp_security()
+        {
+            return Err(ironrdp_connector::reason_err!(
+                "Initiation",
+                "the server selected {selected_protocol}, which needs TLS, on a transport configured without it"
+            ));
+        }
         debug!("Skipping TLS upgrade (standard RDP security / plain transport)");
         let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
         let (stream, leftover_bytes) = framed.into_inner();
@@ -3799,7 +4538,13 @@ where
         .await
     };
     let (tls_stream, tls_cert) = tls_upgrade.map_err(|e| ironrdp_connector::custom_err!("TLS upgrade", e))?;
-    warn_on_unexpected_target_certificate(config, &tls_cert);
+    check_target_certificate(config, || {
+        use x509_cert::der::Encode as _;
+
+        tls_cert
+            .to_der()
+            .map_err(|e| ironrdp_connector::custom_err!("server certificate encoding", e))
+    })?;
 
     let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
 
@@ -3816,19 +4561,39 @@ where
         .to_owned();
 
     #[cfg(feature = "udp")]
-    if let Some(udp_peer) = udp_peer {
+    let udp_tls = ironrdp_rdpeudp_tokio::UdpTlsConfig {
+        certificate_validation: config.certificate_validation,
+        certificate_validation_callback: callback,
+        certificate_validation_endpoint: config.destination.to_string(),
+    };
+    #[cfg(feature = "nano-side")]
+    let side_tunnel_settings = if crate::avd_nano_side::enabled(&config.properties) {
+        use x509_cert::der::Encode as _;
+
+        Some(crate::avd_nano_side::SideTunnelSettings {
+            server_name: config.destination.name().to_owned(),
+            tls: udp_tls.clone(),
+            main_server_certificate: tls_cert
+                .to_der()
+                .map_err(|e| ironrdp_connector::custom_err!("server certificate encoding", e))?,
+        })
+    } else {
+        None
+    };
+    #[cfg(feature = "nano-side")]
+    let multitransport = udp_peer.is_some() || side_tunnel_settings.is_some();
+    #[cfg(all(feature = "udp", not(feature = "nano-side")))]
+    let multitransport = udp_peer.is_some();
+    #[cfg(feature = "udp")]
+    if multitransport {
         let mut udp_state = UdpBootstrapState::default();
-        let udp_config = UdpBootstrapConfig {
+        let udp_config = udp_peer.map(|udp_peer| UdpBootstrapConfig {
             peer: udp_peer,
             server_name: config.destination.name().to_owned(),
             offer_version: config.udp_offer_version,
-            tls: ironrdp_rdpeudp_tokio::UdpTlsConfig {
-                certificate_validation: config.certificate_validation,
-                certificate_validation_callback: callback,
-                certificate_validation_endpoint: config.destination.to_string(),
-            },
-        };
-        let connection_result = ironrdp_tokio::connect_finalize_with_multitransport(
+            tls: udp_tls,
+        });
+        let connection_result = ironrdp_tokio::connect_finalize_with_multitransport_data(
             upgraded,
             connector,
             &mut upgraded_framed,
@@ -3836,13 +4601,43 @@ where
             (&config.destination).into(),
             server_public_key,
             config.kerberos_config.clone(),
-            async |request: ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu, soft_sync: bool| {
+            async |request: ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
+                   request_data: Vec<u8>,
+                   soft_sync: bool| {
+                // Only the side tunnel reads the request's raw body.
+                #[cfg(not(feature = "nano-side"))]
+                drop(request_data);
                 if udp_state.attempted_protocols.contains(&request.requested_protocol) {
                     return Ok(ironrdp_connector::MultitransportResult::Failure(
                         MultitransportResponsePdu::E_ABORT,
                     ));
                 }
                 udp_state.attempted_protocols.push(request.requested_protocol);
+
+                #[cfg(feature = "nano-side")]
+                if let Some(settings) = &side_tunnel_settings
+                    && soft_sync
+                    && let Some(side_request) =
+                        crate::avd_nano_side::SideTunnelRequest::from_request_data(&request_data)
+                {
+                    // The tunnel is set up during the session, once the client's ICE description can go over CONCTRL,
+                    // so the response goes out before the tunnel exists. MS-RDPBCGR 2.2.15.2 reads S_OK as a completed
+                    // request, but E_ABORT forbids creating the tunnel afterwards (3.2.5.15.2). The host reads S_OK only
+                    // as ready for Soft-Sync, and moves no channel before the tunnel is bound: see "Moving channels" in
+                    // `crates/ironrdp-rdpnano/PROTOCOL.md`. A Soft-Sync request for a tunnel that then fails is left
+                    // unanswered, which keeps the channels on the main connection.
+                    info!(
+                        request_id = request.request_id,
+                        "Multitransport request carries an ICE description"
+                    );
+                    udp_state.side_tunnel = Some((side_request, settings.clone()));
+                    return Ok(ironrdp_connector::MultitransportResult::Success);
+                }
+                let Some(udp_config) = udp_config.clone() else {
+                    return Ok(ironrdp_connector::MultitransportResult::Failure(
+                        MultitransportResponsePdu::E_ABORT,
+                    ));
+                };
 
                 if !soft_sync {
                     warn!(
@@ -3872,8 +4667,10 @@ where
         .await?;
         let udp_tunnel = UdpTunnel {
             transport: udp_state.transport,
-            bootstrap: Some(udp_config),
+            bootstrap: udp_config,
             attempted_protocols: udp_state.attempted_protocols,
+            #[cfg(feature = "nano-side")]
+            side_tunnel: udp_state.side_tunnel,
         };
         return Ok((connection_result, upgraded_framed, udp_tunnel));
     }
@@ -3920,27 +4717,41 @@ fn redirection_certificate_callback(config: &Config) -> Option<ironrdp_tls::Cert
     }))
 }
 
-/// Reports a redirection target whose certificate differs from the one the redirecting server reported, when
-/// certificate validation does not check it.
-fn warn_on_unexpected_target_certificate(config: &Config, tls_cert: &x509_cert::Certificate) {
-    use x509_cert::der::Encode as _;
-
-    let Some(expected) = config
-        .redirection
-        .as_ref()
-        .and_then(|hop| hop.target_certificate.as_ref())
-    else {
-        return;
+/// Compares the certificate a redirection target presents with the one the redirecting server reported.
+///
+/// [MS-RDPBCGR] 5.4.5.3.1 requires them to be identical.
+/// A mismatch ends an RDSTLS hop before its password is presented: unlike CredSSP, RDSTLS does not bind the password
+/// to the server key, so any server that completes the TLS handshake could replay it to the target.
+/// Other hops only report a mismatch.
+///
+/// `certificate` yields the DER encoding of the presented certificate; it is called only when there is a reported
+/// certificate to compare with, so connections without one never encode theirs.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+fn check_target_certificate(
+    config: &Config,
+    certificate: impl FnOnce() -> ConnectorResult<Vec<u8>>,
+) -> ConnectorResult<()> {
+    let Some(hop) = config.redirection.as_ref() else {
+        return Ok(());
     };
-    let Ok(certificate) = tls_cert.to_der() else {
-        return;
+    let Some(expected) = hop.target_certificate.as_deref() else {
+        return Ok(());
     };
-    if certificate != *expected {
-        warn!(
-            server = %config.destination,
-            "The redirection target presented a certificate other than the one the redirecting server reported"
-        );
+    if certificate()? == expected {
+        return Ok(());
     }
+    if hop.rdstls_redirection_guid.is_some() {
+        return Err(ironrdp_connector::reason_err!(
+            "Redirect",
+            "the RDSTLS redirection target presented a certificate other than the one the redirecting server reported"
+        ));
+    }
+    warn!(
+        server = %config.destination,
+        "The redirection target presented a certificate other than the one the redirecting server reported"
+    );
+    Ok(())
 }
 
 #[cfg(feature = "entra-auth")]
@@ -4101,7 +4912,7 @@ async fn rdcleanpath_handshake<S, N>(
     connector: &mut ironrdp_connector::ClientConnector,
     network_client: &mut N,
     params: RDCleanPathHandshakeParams,
-) -> ConnectorResult<(ironrdp_tokio::Upgraded, Vec<u8>)>
+) -> ConnectorResult<(ironrdp_tokio::Upgraded, Vec<u8>, Vec<u8>)>
 where
     S: ironrdp_tokio::FramedRead + FramedWrite,
     N: ironrdp_tokio::NetworkClient,
@@ -4302,7 +5113,7 @@ where
             }
         };
 
-        Ok((upgraded, server_public_key))
+        Ok((upgraded, server_public_key, server_cert.as_bytes().to_vec()))
     }
 }
 
@@ -4340,6 +5151,10 @@ enum RdpControlFlow {
     },
     TransportFailure(SessionError),
     TerminatedGracefully(GracefulDisconnectReason),
+    ServerErrorInfo {
+        reason: GracefulDisconnectReason,
+        error_info: ironrdp_pdu::rdp::server_error_info::ErrorInfo,
+    },
     /// The server sent a Server Redirection PDU during the session.
     ServerRedirection(Box<ServerRedirectionPdu>),
 }
@@ -4347,6 +5162,8 @@ enum RdpControlFlow {
 struct ActiveSessionIteration {
     outputs: Vec<ActiveStageOutput>,
     dvc_batch: Option<DvcMessageBatch>,
+    /// Batches of tunneled dynamic channels sent after `dvc_batch`, each on its own channel's tunnel.
+    more_dvc_batches: Vec<DvcMessageBatch>,
     /// The tunnel the DVC batch answers a request from. MS-RDPEDYC responses go back on the
     /// transport their request arrived on, which the Soft-Sync routing table cannot tell for a
     /// Create Request received on the tunnel and declined: that channel is never bound.
@@ -4358,6 +5175,7 @@ impl ActiveSessionIteration {
         Self {
             outputs,
             dvc_batch: None,
+            more_dvc_batches: Vec::new(),
             reply_tunnel: None,
         }
     }
@@ -4366,6 +5184,7 @@ impl ActiveSessionIteration {
         Self {
             outputs: Vec::new(),
             dvc_batch: Some(dvc_batch),
+            more_dvc_batches: Vec::new(),
             reply_tunnel: None,
         }
     }
@@ -4374,6 +5193,7 @@ impl ActiveSessionIteration {
         Self {
             outputs,
             dvc_batch: Some(dvc_batch),
+            more_dvc_batches: Vec::new(),
             reply_tunnel: None,
         }
     }
@@ -4385,8 +5205,24 @@ impl ActiveSessionIteration {
         Self {
             outputs,
             dvc_batch: Some(dvc_batch),
+            more_dvc_batches: Vec::new(),
             reply_tunnel: Some(tunnel_type),
         }
+    }
+
+    /// An iteration sending a static channel protocol's messages on the transport carrying it.
+    fn channel(outgoing: Option<crate::svc_transport::Outgoing>) -> Self {
+        Self::outputs(Vec::new()).with_channel(outgoing)
+    }
+
+    fn with_channel(mut self, outgoing: Option<crate::svc_transport::Outgoing>) -> Self {
+        crate::svc_transport::push(
+            outgoing,
+            &mut self.outputs,
+            &mut self.dvc_batch,
+            &mut self.more_dvc_batches,
+        );
+        self
     }
 }
 
@@ -4422,52 +5258,43 @@ async fn sleep_until_deadline(deadline: Option<tokio::time::Instant>) {
     }
 }
 
-/// Runs a request against the RAIL channel processor and turns its messages into session outputs.
+/// Runs a request against the RAIL channel processor and sends its messages on the channel carrying RAIL.
 ///
 /// Failures and a session without RAIL are logged with `request` and produce no output.
-fn rail_request_outputs(
+fn rail_request(
     active_stage: &mut ActiveStage,
     request: &'static str,
     send: impl FnOnce(&mut RailClient) -> ironrdp_pdu::PduResult<RailSvcMessages>,
-) -> Vec<ActiveStageOutput> {
-    let Some(rail_client) = active_stage.get_svc_processor_mut::<RailClient>() else {
+) -> ActiveSessionIteration {
+    let Some((messages, route)) = crate::svc_transport::with_rail(active_stage, send) else {
         warn!(request, "Unable to send RAIL request because RAIL is disabled");
-        return Vec::new();
+        return ActiveSessionIteration::outputs(Vec::new());
     };
-    let messages = match send(rail_client) {
+    let messages = match messages {
         Ok(messages) => messages,
         Err(error) => {
             warn!(%error, request, "Unable to queue RAIL request");
-            return Vec::new();
+            return ActiveSessionIteration::outputs(Vec::new());
         }
     };
-    match active_stage.process_svc_processor_messages(messages) {
-        Ok(frame) => (!frame.is_empty())
-            .then_some(ActiveStageOutput::ResponseFrame(frame))
-            .into_iter()
-            .collect(),
+    match route.encode(active_stage, messages.into()) {
+        Ok(outgoing) => ActiveSessionIteration::channel(outgoing),
         Err(error) => {
             warn!(%error, request, "Unable to process RAIL request");
-            Vec::new()
+            ActiveSessionIteration::outputs(Vec::new())
         }
     }
 }
 
 #[cfg(feature = "rdpdr")]
-fn poll_deferred_rdpdr_output(active_stage: &mut ActiveStage) -> SessionResult<Option<ActiveStageOutput>> {
-    let messages = match active_stage.get_svc_processor_mut::<ironrdp_rdpdr::Rdpdr>() {
-        Some(rdpdr) => rdpdr
-            .poll_deferred_messages()
-            .map_err(|error| ironrdp_session::custom_err!("poll deferred RDPDR messages", error))?,
-        None => Vec::new(),
+fn poll_deferred_rdpdr_output(active_stage: &mut ActiveStage) -> SessionResult<Option<crate::svc_transport::Outgoing>> {
+    let Some((messages, route)) =
+        crate::svc_transport::with_processor(active_stage, ironrdp_rdpdr::Rdpdr::poll_deferred_messages)
+    else {
+        return Ok(None);
     };
-    if messages.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(ActiveStageOutput::ResponseFrame(
-            active_stage.process_svc_messages_by_name(&ironrdp_rdpdr::Rdpdr::NAME, messages)?,
-        )))
-    }
+    let messages = messages.map_err(|error| ironrdp_session::custom_err!("poll deferred RDPDR messages", error))?;
+    route.encode(active_stage, messages)
 }
 
 #[cfg(feature = "usb")]
@@ -4479,6 +5306,26 @@ fn urbdrc_iteration(
         Some((batch, None)) => ActiveSessionIteration::dvc(batch),
         Some((batch, Some(tunnel))) => ActiveSessionIteration::tunnel(tunnel, (batch, Vec::new())),
         None => ActiveSessionIteration::outputs(Vec::new()),
+    })
+}
+
+/// Sends the messages of a dynamic channel instance, or drops them when the instance closed while they waited.
+#[cfg(any(
+    feature = "twain",
+    feature = "teams-webrtc",
+    feature = "teams-slimcore",
+    all(windows, feature = "teams-webview")
+))]
+fn dvc_instance_iteration(messages: DvcInstanceMessages) -> SessionResult<ActiveSessionIteration> {
+    Ok(match messages.into_open() {
+        Some((channel_id, messages)) => {
+            trace!(channel_id, ?messages, "Send DVC messages");
+            ActiveSessionIteration::dvc(DvcMessageBatch::try_new(channel_id, messages).map_err(SessionError::pdu)?)
+        }
+        None => {
+            trace!("Dropping messages of a closed dynamic channel instance");
+            ActiveSessionIteration::outputs(Vec::new())
+        }
     })
 }
 
@@ -4495,46 +5342,71 @@ fn pnp_iteration(
     })
 }
 
+/// Sends the Remote Assistance novice a control level request over the `encomsp` channel.
+///
+/// A session without the channel, such as one that is not a Remote Assistance session, ignores the request.
+#[cfg(feature = "remote-assistance")]
+fn remote_assistance_control_iteration(
+    active_stage: &mut ActiveStage,
+    interact: bool,
+) -> SessionResult<ActiveSessionIteration> {
+    let Some(encomsp) = active_stage.get_svc_processor::<ironrdp_assistance::encomsp::client::EncomspClient>() else {
+        warn!("Ignoring a Remote Assistance control request: the session has no encomsp channel");
+        return Ok(ActiveSessionIteration::outputs(Vec::new()));
+    };
+    let messages = if interact {
+        encomsp.request_control()
+    } else {
+        encomsp.release_control()
+    };
+    let frame = active_stage.process_svc_processor_messages(messages)?;
+    Ok(ActiveSessionIteration::outputs(vec![ActiveStageOutput::ResponseFrame(
+        frame,
+    )]))
+}
+
+/// Applies a drive change to the session's RDPDR processor, or keeps it in `pending` while there is none,
+/// such as before the server opens the `RDPDR` dynamic channel.
 #[cfg(feature = "rdpdr")]
 fn process_rdpdr_drive_change(
     active_stage: &mut ActiveStage,
+    pending: &mut std::collections::BTreeMap<u32, Option<String>>,
     device_id: u32,
     name: Option<String>,
-) -> SessionResult<Vec<ActiveStageOutput>> {
-    let Some(rdpdr) = active_stage.get_svc_processor_mut::<ironrdp_rdpdr::Rdpdr>() else {
-        warn!(device_id, "Ignoring dynamic drive change because RDPDR is disabled");
-        return Ok(Vec::new());
-    };
-    // A channel built without drive capability (smartcard-only, or drives forbidden by gateway
-    // policy) must not gain it from a drive event queued before server negotiation.
-    if name.is_some() && !rdpdr.drive_hotplug_available() {
-        warn!(
+) -> SessionResult<Option<crate::svc_transport::Outgoing>> {
+    let mut name = Some(name);
+    let change = crate::svc_transport::with_processor(active_stage, |rdpdr: &mut ironrdp_rdpdr::Rdpdr| {
+        let name = name.take().flatten();
+        // A channel built without drive capability (smartcard-only, or drives forbidden by gateway
+        // policy) must not gain it from a drive event queued before server negotiation.
+        if name.is_some() && !rdpdr.drive_hotplug_available() {
+            warn!(
+                device_id,
+                "Ignoring dynamic drive because drive redirection is unavailable"
+            );
+            return Ok(Vec::new());
+        }
+        match name {
+            Some(name) => rdpdr.add_dynamic_drive(device_id, name),
+            None => rdpdr.remove_drive(device_id),
+        }
+    });
+    let Some((messages, route)) = change else {
+        debug!(
             device_id,
-            "Ignoring dynamic drive because drive redirection is unavailable"
+            "Keeping the dynamic drive change until an RDPDR channel is available"
         );
-        return Ok(Vec::new());
-    }
-    let messages = match name {
-        Some(name) => rdpdr.add_dynamic_drive(device_id, name),
-        None => rdpdr.remove_drive(device_id),
+        pending.insert(device_id, name.flatten());
+        return Ok(None);
     };
     let messages = match messages {
         Ok(messages) => messages,
         Err(error) => {
             warn!(device_id, %error, "Unable to apply dynamic RDPDR drive change");
-            return Ok(Vec::new());
+            return Ok(None);
         }
     };
-    if messages.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let frame = active_stage.process_svc_messages_by_name(&ironrdp_rdpdr::Rdpdr::NAME, messages)?;
-    if frame.is_empty() {
-        Ok(Vec::new())
-    } else {
-        Ok(vec![ActiveStageOutput::ResponseFrame(frame)])
-    }
+    route.encode(active_stage, messages)
 }
 
 fn pack_desktop_update(
@@ -4600,6 +5472,130 @@ fn pack_desktop_update(
         .ok_or_else(|| ironrdp_session::general_err!("packed desktop update is inconsistent"))
 }
 
+/// The drawing orders the session renders, from the color depth the connector negotiated for them.
+fn drawing_orders_config(color_depth: Option<u32>) -> Option<ironrdp_session::DrawingOrdersConfig> {
+    color_depth.map(|color_depth| ironrdp_session::DrawingOrdersConfig { color_depth })
+}
+
+/// Sends Shutdown Request before reconnecting so the server can release session state.
+///
+/// The normal close path waits for the server without a deadline; this path caps that wait at 500 ms.
+async fn notify_shutdown_before_reconnect(
+    reader: &mut ironrdp_tokio::TokioFramed<tokio::io::ReadHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
+    writer: &mut ironrdp_tokio::TokioFramed<tokio::io::WriteHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
+    active_stage: &mut ActiveStage,
+    image: &mut DecodedImage,
+    close_receiver: &mut watch::Receiver<bool>,
+) -> Option<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    let outputs = match active_stage.graceful_shutdown() {
+        Ok(outputs) => outputs,
+        Err(error) => {
+            warn!(%error, "Unable to encode shutdown request before resize fallback");
+            return Some(());
+        }
+    };
+    for output in outputs {
+        if let ActiveStageOutput::ResponseFrame(frame) = output {
+            match send_shutdown_frame(writer, &frame, deadline, close_receiver, "shutdown request").await {
+                None => return None,
+                Some(false) => return Some(()),
+                Some(true) => {}
+            }
+        }
+    }
+
+    loop {
+        let read_result =
+            cancelable_operation(tokio::time::timeout_at(deadline, reader.read_pdu()), close_receiver).await?;
+        let (action, payload) = match read_result {
+            Ok(Ok(frame)) => frame,
+            Ok(Err(error)) => {
+                debug!(%error, "Unable to read shutdown response before resize fallback");
+                return Some(());
+            }
+            Err(_) => {
+                debug!("Timed out waiting for shutdown response before resize fallback");
+                return Some(());
+            }
+        };
+        let outputs = match active_stage.process(image, action, &payload, reader.last_read_at()) {
+            Ok(outputs) => outputs,
+            Err(error) => {
+                warn!(%error, "Unable to process shutdown response before resize fallback");
+                return Some(());
+            }
+        };
+        // UNTESTED: Suppress non-terminating response frames after Shutdown Request to avoid session traffic during teardown.
+        // Check this policy against the active-loop shutdown filter if shutdown processing changes.
+        let mut response_frames = Vec::new();
+        let mut terminating = false;
+        for output in outputs {
+            match output {
+                ActiveStageOutput::ResponseFrame(frame) => response_frames.push(frame),
+                ActiveStageOutput::Terminate(_) => terminating = true,
+                _ => {}
+            }
+        }
+        if terminating {
+            for frame in response_frames {
+                match send_shutdown_frame(writer, &frame, deadline, close_receiver, "shutdown response").await {
+                    None => return None,
+                    Some(false) => return Some(()),
+                    Some(true) => {}
+                }
+            }
+            return Some(());
+        }
+    }
+}
+
+async fn send_shutdown_frame(
+    writer: &mut ironrdp_tokio::TokioFramed<tokio::io::WriteHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
+    frame: &[u8],
+    deadline: tokio::time::Instant,
+    close_receiver: &mut watch::Receiver<bool>,
+    description: &'static str,
+) -> Option<bool> {
+    let write_result = cancelable_operation(
+        tokio::time::timeout_at(deadline, writer.write_all(frame)),
+        close_receiver,
+    )
+    .await?;
+
+    match write_result {
+        Ok(Ok(())) => Some(true),
+        Ok(Err(error)) => {
+            warn!(%error, description, "Unable to send RDP shutdown frame");
+            Some(false)
+        }
+        Err(_) => {
+            warn!(description, "Timed out sending RDP shutdown frame");
+            Some(false)
+        }
+    }
+}
+
+async fn reconnect_after_resize_fallback(
+    reader: &mut ironrdp_tokio::TokioFramed<tokio::io::ReadHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
+    writer: &mut ironrdp_tokio::TokioFramed<tokio::io::WriteHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
+    active_stage: &mut ActiveStage,
+    image: &mut DecodedImage,
+    close_receiver: &mut watch::Receiver<bool>,
+    request: ResizeRequest,
+    reason: DisplayResizeFallbackReason,
+) -> RdpControlFlow {
+    if notify_shutdown_before_reconnect(reader, writer, active_stage, image, close_receiver)
+        .await
+        .is_none()
+    {
+        return RdpControlFlow::TerminatedGracefully(GracefulDisconnectReason::UserInitiated);
+    }
+
+    debug!("Reconnecting with new size");
+    request.reconnect_with_new_size(reason)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the active loop owns independent transport, input, clipboard, and cancellation sources"
@@ -4629,8 +5625,22 @@ async fn active_session(
     let mut refresh_rect_support = connection_result.refresh_rect_support;
     let mut suppress_output_support = connection_result.suppress_output_support;
     let window_support_level = connection_result.window_support_level;
+    let rail_support_level = connection_result.rail_support_level;
+    let drawing_orders_color_depth = connection_result.drawing_orders_color_depth;
     let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
     let mut desktop_update_extent = None;
+    // The text input area last reported to the front end, or `None` until the first report of this
+    // connection, which then also clears an area the previous connection left.
+    #[cfg(feature = "text-input")]
+    let mut text_input_area: Option<Option<TextInputArea>> = None;
+    // Batches of tunneled dynamic channels produced after an iteration's batches were sent, sent with the next.
+    let mut pending_dvc_batches: Vec<DvcMessageBatch> = Vec::new();
+    // Drive changes made while no RDPDR channel was available, the last one per device, applied once one is.
+    #[cfg(feature = "rdpdr")]
+    let mut pending_drive_changes: std::collections::BTreeMap<u32, Option<String>> = std::collections::BTreeMap::new();
+    // The monitor layout last asked for while the monitor configuration channel was closed.
+    #[cfg(feature = "rdsext")]
+    let mut pending_layout = crate::rdsext::PendingLayout::default();
 
     // We retain the factory to drive the Deactivation-Reactivation Sequence locally.
     let activation_factory = connection_result.activation_factory;
@@ -4651,7 +5661,19 @@ async fn active_session(
         active_stage.enable_reliable_udp_dvc_tunnel()?;
         trace!("Reliable UDP tunnel established; awaiting DVC Soft-Sync");
     }
+    #[cfg(feature = "nano-side")]
+    let mut side_tunnel = {
+        let plan = udp_tunnel.side_tunnel.take();
+        if plan.is_some() {
+            // The host may send its Soft-Sync request as soon as the tunnel is up on its side.
+            // UNTESTED: no test runs a session with a side tunnel; holding the request is tested on `DrdynvcClient`.
+            active_stage.expect_reliable_udp_dvc_tunnel()?;
+        }
+        crate::avd_nano_side::SideTunnelTask::start(plan)
+    };
     active_stage.set_window_support_level(window_support_level);
+    active_stage.set_drawing_orders(drawing_orders_config(drawing_orders_color_depth));
+    set_rail_support_level(&mut active_stage, rail_support_level);
     if let Some(execute) = initial_rail_execute {
         let rail_client = active_stage
             .get_svc_processor_mut::<RailClient>()
@@ -4693,12 +5715,23 @@ async fn active_session(
             GracefulDisconnectReason::UserInitiated,
         ));
     }
-    #[cfg(not(any(feature = "clipboard", feature = "usb", feature = "pnp")))]
+    #[cfg(not(any(
+        feature = "clipboard",
+        feature = "usb",
+        feature = "pnp",
+        feature = "remote-assistance",
+        feature = "teams-webrtc",
+        feature = "teams-slimcore",
+        all(windows, feature = "teams-webview")
+    )))]
     let _ = clipboard_event_receiver;
 
     let mut rdpei_input_state = None;
     #[cfg(feature = "telemetry")]
     let mut connection_telemetry = crate::telemetry::ConnectionTelemetry::new(connection_started);
+
+    #[cfg(any(feature = "tsmf", feature = "mmr"))]
+    let mut media_redirection = crate::media_redirection::MediaRedirection::default();
 
     let disconnect_reason = 'outer: loop {
         let shutting_down = graceful_shutdown_sent && initial_outputs.is_none();
@@ -4708,13 +5741,37 @@ async fn active_session(
         let video_deadline = crate::video::deadline(&active_stage);
         #[cfg(not(feature = "video"))]
         let video_deadline: Option<tokio::time::Instant> = None;
+        #[cfg(any(feature = "tsmf", feature = "mmr"))]
+        let media_deadline = crate::media_redirection::deadline(&mut media_redirection, &active_stage);
+        #[cfg(not(any(feature = "tsmf", feature = "mmr")))]
+        let media_deadline: Option<tokio::time::Instant> = None;
+        #[cfg(feature = "dsgfx")]
+        let direct_stream_frame = crate::dsgfx::frame_ready(&active_stage);
+        #[cfg(not(feature = "dsgfx"))]
+        let direct_stream_frame = core::future::pending::<()>();
         let mut malformed_bitmap_redraw_queued = false;
         let clipboard_event = async {
-            #[cfg(any(feature = "clipboard", feature = "usb", feature = "pnp"))]
+            #[cfg(any(
+                feature = "clipboard",
+                feature = "usb",
+                feature = "pnp",
+                feature = "remote-assistance",
+                feature = "teams-webrtc",
+                feature = "teams-slimcore",
+                all(windows, feature = "teams-webview")
+            ))]
             {
                 clipboard_event_receiver.recv().await
             }
-            #[cfg(not(any(feature = "clipboard", feature = "usb", feature = "pnp")))]
+            #[cfg(not(any(
+                feature = "clipboard",
+                feature = "usb",
+                feature = "pnp",
+                feature = "remote-assistance",
+                feature = "teams-webrtc",
+                feature = "teams-slimcore",
+                all(windows, feature = "teams-webview")
+            )))]
             {
                 core::future::pending::<Option<RdpInputEvent>>().await
             }
@@ -4724,6 +5781,16 @@ async fn active_session(
             rdpdr_deferred_interval.tick().await;
             #[cfg(not(feature = "rdpdr"))]
             core::future::pending::<()>().await;
+        };
+        let side_tunnel_event = async {
+            #[cfg(feature = "nano-side")]
+            {
+                side_tunnel.next_event().await
+            }
+            #[cfg(not(feature = "nano-side"))]
+            {
+                core::future::pending::<core::convert::Infallible>().await
+            }
         };
         let buffered_udp_iteration = if initial_outputs.is_none() && active_stage.reliable_udp_dvc_tunnel_in_use() {
             match pending_udp_payload.take() {
@@ -4782,9 +5849,9 @@ async fn active_session(
                     let mut outputs =
                         active_stage.process(&mut image, action, &payload, reader.last_read_at())?;
                     #[cfg(feature = "rdpdr")]
-                    if let Some(output) = poll_deferred_rdpdr_output(&mut active_stage)? {
-                        outputs.push(output);
-                    }
+                    let rdpdr_deferred = poll_deferred_rdpdr_output(&mut active_stage)?;
+                    #[cfg(not(feature = "rdpdr"))]
+                    let rdpdr_deferred = None;
                     if outputs.iter().any(|output| matches!(output, ActiveStageOutput::AutoReconnectFailed)) {
                         *auto_reconnect_cookie = None;
                         session_status.set_auto_reconnect_cookie_available(false);
@@ -4841,7 +5908,7 @@ async fn active_session(
                         malformed_bitmap_redraw_queued = !redraw_frames.is_empty();
                         outputs.extend(redraw_frames.into_iter().map(ActiveStageOutput::ResponseFrame));
                     }
-                    ActiveSessionIteration::outputs(outputs)
+                    ActiveSessionIteration::outputs(outputs).with_channel(rdpdr_deferred)
                 }
                 udp_payload = async {
                     #[cfg(feature = "udp")]
@@ -4898,23 +5965,33 @@ async fn active_session(
                     }
                 }
                 clipboard_event = clipboard_event => {
-                    #[cfg(any(feature = "clipboard", feature = "usb", feature = "pnp"))]
+                    #[cfg(any(feature = "clipboard", feature = "usb", feature = "pnp", feature = "remote-assistance", feature = "teams-webrtc", feature = "teams-slimcore", all(windows, feature = "teams-webview")))]
                     {
                         match clipboard_event {
                             #[cfg(feature = "clipboard")]
                             Some(RdpInputEvent::Clipboard(event)) => {
-                                ActiveSessionIteration::outputs(process_clipboard_message(&mut active_stage, event)?)
+                                ActiveSessionIteration::channel(process_clipboard_message(&mut active_stage, event)?)
                             }
                             #[cfg(feature = "usb")]
                             Some(RdpInputEvent::Urbdrc(event)) => urbdrc_iteration(&mut active_stage, event)?,
                             #[cfg(feature = "pnp")]
                             Some(RdpInputEvent::Pnp(request)) => pnp_iteration(&mut active_stage, request)?,
-                            // Only clipboard, USB and PnP events are queued on this channel.
+                            #[cfg(feature = "remote-assistance")]
+                            Some(RdpInputEvent::RemoteAssistanceControl { interact }) => {
+                                remote_assistance_control_iteration(&mut active_stage, interact)?
+                            }
+                            #[cfg(any(
+                                feature = "teams-webrtc",
+                                feature = "teams-slimcore",
+                                all(windows, feature = "teams-webview")
+                            ))]
+                            Some(RdpInputEvent::SendDvcInstanceMessages(messages)) => dvc_instance_iteration(messages)?,
+                            // Only clipboard, USB, PnP, Remote Assistance and Teams events are queued on this channel.
                             Some(_) => ActiveSessionIteration::outputs(Vec::new()),
                             None => return Err(ironrdp_session::general_err!("clipboard event channel closed")),
                         }
                     }
-                    #[cfg(not(any(feature = "clipboard", feature = "usb", feature = "pnp")))]
+                    #[cfg(not(any(feature = "clipboard", feature = "usb", feature = "pnp", feature = "remote-assistance", feature = "teams-webrtc", feature = "teams-slimcore", all(windows, feature = "teams-webview"))))]
                     {
                         let _ = clipboard_event;
                         unreachable!("clipboard receive is pending without the clipboard feature")
@@ -4927,6 +6004,9 @@ async fn active_session(
                     if input_event.is_user_input() {
                         session_status.record_user_input_sent();
                     }
+
+                    #[cfg(feature = "rdsext")]
+                    crate::rdsext::observe_input(&mut active_stage, &input_event, &mut pending_layout);
 
                     match input_event {
                     RdpInputEvent::Resize { .. } | RdpInputEvent::MonitorLayout(_) if graceful_shutdown_sent => {
@@ -4974,23 +6054,29 @@ async fn active_session(
                                 dvc_batch => {
                                     let (width, height) = (request.width, request.height);
                                     resize_queue.mark_in_flight(request);
-                                    let mut outputs = Vec::new();
-                                    if let Some(messages) = active_stage
-                                        .get_svc_processor_mut::<RailClient>()
-                                        .map(|rail_client| rail_client.update_desktop_size(width, height))
-                                    {
-                                        let frame = active_stage.process_svc_processor_messages(messages)?;
-                                        if !frame.is_empty() {
-                                            outputs.push(ActiveStageOutput::ResponseFrame(frame));
+                                    let iteration = ActiveSessionIteration::with_outputs(dvc_batch?, Vec::new());
+                                    match crate::svc_transport::with_rail(&mut active_stage, |rail_client| {
+                                        rail_client.update_desktop_size(width, height)
+                                    }) {
+                                        Some((messages, route)) => {
+                                            iteration.with_channel(route.encode(&mut active_stage, messages.into())?)
                                         }
+                                        None => iteration,
                                     }
-                                    ActiveSessionIteration::with_outputs(dvc_batch?, outputs)
                                 }
                             }
                         } else {
                             // TODO(#271): use the "auto-reconnect cookie": https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/15b0d1c9-2891-4adb-a45e-deb4aeeeab7c
-                            debug!("Reconnecting with new size");
-                            return Ok(request.reconnect_with_new_size(DisplayResizeFallbackReason::DisplayControlUnavailable))
+                            return Ok(reconnect_after_resize_fallback(
+                                &mut reader,
+                                &mut writer,
+                                &mut active_stage,
+                                &mut image,
+                                close_receiver,
+                                request,
+                                DisplayResizeFallbackReason::DisplayControlUnavailable,
+                            )
+                            .await);
                         }
                     }
                     RdpInputEvent::FastPath(events) => {
@@ -5061,7 +6147,7 @@ async fn active_session(
                     }
                     #[cfg(feature = "clipboard")]
                     RdpInputEvent::Clipboard(event) => {
-                        ActiveSessionIteration::outputs(process_clipboard_message(&mut active_stage, event)?)
+                        ActiveSessionIteration::channel(process_clipboard_message(&mut active_stage, event)?)
                     }
                     RdpInputEvent::SendDvcMessages { channel_id, messages } => {
                         trace!(channel_id, ?messages, "Send DVC messages");
@@ -5069,8 +6155,19 @@ async fn active_session(
                             DvcMessageBatch::try_new(channel_id, messages).map_err(SessionError::pdu)?,
                         )
                     }
+                    #[cfg(any(
+                        feature = "twain",
+                        feature = "teams-webrtc",
+                        feature = "teams-slimcore",
+                        all(windows, feature = "teams-webview")
+                    ))]
+                    RdpInputEvent::SendDvcInstanceMessages(messages) => dvc_instance_iteration(messages)?,
                     #[cfg(feature = "pnp")]
                     RdpInputEvent::Pnp(request) => pnp_iteration(&mut active_stage, request)?,
+                    #[cfg(feature = "remote-assistance")]
+                    RdpInputEvent::RemoteAssistanceControl { interact } => {
+                        remote_assistance_control_iteration(&mut active_stage, interact)?
+                    }
                     RdpInputEvent::SendStaticChannelData { channel_name, data } => {
                         let outputs = match active_stage.process_svc_messages_by_name(&channel_name, vec![SvcMessage::from(data)]) {
                             Ok(frame) => vec![ActiveStageOutput::ResponseFrame(frame)],
@@ -5083,11 +6180,21 @@ async fn active_session(
                     }
                     #[cfg(feature = "rdpdr")]
                     RdpInputEvent::AddRdpdrDrive { device_id, name } => {
-                        ActiveSessionIteration::outputs(process_rdpdr_drive_change(&mut active_stage, device_id, Some(name))?)
+                        ActiveSessionIteration::channel(process_rdpdr_drive_change(
+                            &mut active_stage,
+                            &mut pending_drive_changes,
+                            device_id,
+                            Some(name),
+                        )?)
                     }
                     #[cfg(feature = "rdpdr")]
                     RdpInputEvent::RemoveRdpdrDrive { device_id } => {
-                        ActiveSessionIteration::outputs(process_rdpdr_drive_change(&mut active_stage, device_id, None)?)
+                        ActiveSessionIteration::channel(process_rdpdr_drive_change(
+                            &mut active_stage,
+                            &mut pending_drive_changes,
+                            device_id,
+                            None,
+                        )?)
                     }
                     #[cfg(feature = "location")]
                     RdpInputEvent::Location(request) => {
@@ -5141,6 +6248,16 @@ async fn active_session(
                     }
                     #[cfg(feature = "text-input")]
                     RdpInputEvent::CommitText(text) => match crate::text_input::commit_text(&mut active_stage, &text) {
+                        Some(batch) => ActiveSessionIteration::dvc(batch),
+                        None => ActiveSessionIteration::outputs(Vec::new()),
+                    },
+                    #[cfg(feature = "rdsext")]
+                    RdpInputEvent::UiAutomationNotify => match crate::rdsext::notify(&mut active_stage) {
+                        Some(batch) => ActiveSessionIteration::dvc(batch),
+                        None => ActiveSessionIteration::outputs(Vec::new()),
+                    },
+                    #[cfg(feature = "rdsext")]
+                    RdpInputEvent::NamedPipe(event) => match crate::rdsext::named_pipe_event(&mut active_stage, event) {
                         Some(batch) => ActiveSessionIteration::dvc(batch),
                         None => ActiveSessionIteration::outputs(Vec::new()),
                     },
@@ -5221,28 +6338,49 @@ async fn active_session(
                         Some(batch) => ActiveSessionIteration::dvc(batch),
                         None => ActiveSessionIteration::outputs(Vec::new()),
                     },
+                    #[cfg(all(windows, feature = "easy-print"))]
+                    RdpInputEvent::EasyPrintMessages {
+                        channel_id,
+                        token,
+                        batch,
+                    } => match active_stage
+                        .get_svc_processor::<ironrdp_dvc::DrdynvcClient>()
+                        .and_then(|drdynvc| crate::easy_print::accept_messages(drdynvc, channel_id, token, batch))
+                    {
+                        Some(batch) => ActiveSessionIteration::dvc(batch),
+                        None => ActiveSessionIteration::outputs(Vec::new()),
+                    },
+                    #[cfg(all(windows, feature = "easy-print"))]
+                    RdpInputEvent::EasyPrintChannelFailed { channel_id, token } => {
+                        match active_stage
+                            .get_svc_processor_mut::<ironrdp_dvc::DrdynvcClient>()
+                            .and_then(|drdynvc| crate::easy_print::close_failed_channel(drdynvc, channel_id, token))
+                        {
+                            Some((batch, None)) => ActiveSessionIteration::dvc(batch),
+                            Some((batch, Some(tunnel))) => ActiveSessionIteration::tunnel(tunnel, (batch, Vec::new())),
+                            None => ActiveSessionIteration::outputs(Vec::new()),
+                        }
+                    }
                     RdpInputEvent::RailExecute(execute) => {
                         let executable = execute.executable.clone();
                         let flags = execute.flags;
-                        let (messages, failure_reason) = match active_stage.get_svc_processor_mut::<RailClient>() {
-                            Some(rail_client) => match rail_client.queue_execute(execute) {
-                                Ok(messages) => (Some(messages), None),
-                                Err(error) => {
+                        let (messages, failure_reason) =
+                            match crate::svc_transport::with_rail(&mut active_stage, |rail_client| {
+                                rail_client.queue_execute(execute)
+                            }) {
+                                Some((Ok(messages), route)) => (Some((messages, route)), None),
+                                Some((Err(error), _)) => {
                                     warn!(%error, "Unable to queue RAIL Execute request");
                                     (None, Some(RailExecuteFailureReason::QueueRejected))
                                 }
-                            },
-                            None => {
-                                warn!("Unable to queue RAIL Execute request because RAIL is disabled");
-                                (None, Some(RailExecuteFailureReason::RailUnavailable))
-                            }
-                        };
-                        let outputs = match messages {
-                            Some(messages) => match active_stage.process_svc_processor_messages(messages) {
-                                Ok(frame) => (!frame.is_empty())
-                                    .then_some(ActiveStageOutput::ResponseFrame(frame))
-                                    .into_iter()
-                                    .collect(),
+                                None => {
+                                    warn!("Unable to queue RAIL Execute request because RAIL is disabled");
+                                    (None, Some(RailExecuteFailureReason::RailUnavailable))
+                                }
+                            };
+                        match messages {
+                            Some((messages, route)) => match route.encode(&mut active_stage, messages.into()) {
+                                Ok(outgoing) => ActiveSessionIteration::channel(outgoing),
                                 Err(error) => {
                                     warn!(%error, "Unable to process RAIL Execute request");
                                     if !send_active_output_event(
@@ -5260,7 +6398,7 @@ async fn active_session(
                                             GracefulDisconnectReason::UserInitiated,
                                         ));
                                     }
-                                    Vec::new()
+                                    ActiveSessionIteration::outputs(Vec::new())
                                 }
                             },
                             None => {
@@ -5280,23 +6418,20 @@ async fn active_session(
                                         GracefulDisconnectReason::UserInitiated,
                                     ));
                                 }
-                                Vec::new()
+                                ActiveSessionIteration::outputs(Vec::new())
                             }
-                        };
-                        ActiveSessionIteration::outputs(outputs)
+                        }
                     }
-                    RdpInputEvent::RailSystemParameters(parameters) => {
-                        ActiveSessionIteration::outputs(rail_request_outputs(
-                            &mut active_stage,
-                            "RAIL system parameters",
-                            |rail_client| rail_client.update_system_parameters(parameters),
-                        ))
-                    }
-                    RdpInputEvent::Rail(event) => ActiveSessionIteration::outputs(rail_request_outputs(
+                    RdpInputEvent::RailSystemParameters(parameters) => rail_request(
+                        &mut active_stage,
+                        "RAIL system parameters",
+                        |rail_client| rail_client.update_system_parameters(parameters),
+                    ),
+                    RdpInputEvent::Rail(event) => rail_request(
                         &mut active_stage,
                         "RAIL input",
                         |rail_client| rail_client.queue_input(event),
-                    )),
+                    ),
                     #[cfg(feature = "usb")]
                     RdpInputEvent::Urbdrc(event) => urbdrc_iteration(&mut active_stage, event)?,
                     }
@@ -5304,36 +6439,39 @@ async fn active_session(
                 _ = cleanup_interval.tick() => {
                 // Drive clipboard lock timeout cleanup.
                 #[cfg(feature = "clipboard")]
-                let outputs = if let Some(cliprdr_client) = active_stage.get_svc_processor_mut::<ironrdp_cliprdr::CliprdrClient>() {
-                    match cliprdr_client.drive_timeouts() {
-                        Ok(svc_messages) => {
-                            let frame = active_stage.process_svc_processor_messages(svc_messages)?;
-                            if !frame.is_empty() {
-                                vec![ActiveStageOutput::ResponseFrame(frame)]
-                            } else {
-                                Vec::new()
-                            }
-                        }
-                        Err(e) => {
-                            warn!(error = %e, "Clipboard timeout cleanup failed");
-                            Vec::new()
-                        }
+                let outgoing = match crate::svc_transport::with_processor(
+                    &mut active_stage,
+                    ironrdp_cliprdr::CliprdrClient::drive_timeouts,
+                ) {
+                    Some((Ok(svc_messages), route)) => route.encode(&mut active_stage, svc_messages.into())?,
+                    Some((Err(e), _)) => {
+                        warn!(error = %e, "Clipboard timeout cleanup failed");
+                        None
                     }
-                } else {
-                    Vec::new()
+                    None => None,
                 };
                 #[cfg(not(feature = "clipboard"))]
-                let outputs = Vec::new();
-                ActiveSessionIteration::outputs(outputs)
+                let outgoing = None;
+                ActiveSessionIteration::channel(outgoing)
+                }
+                event = side_tunnel_event => {
+                    #[cfg(feature = "nano-side")]
+                    {
+                        ActiveSessionIteration::outputs(crate::avd_nano_side::apply_event(
+                            event,
+                            &mut active_stage,
+                            &mut udp_tunnel.transport,
+                        )?)
+                    }
+                    #[cfg(not(feature = "nano-side"))]
+                    match event {}
                 }
                 _ = rdpdr_deferred => {
                     #[cfg(feature = "rdpdr")]
-                    let outputs = {
-                        poll_deferred_rdpdr_output(&mut active_stage)?.into_iter().collect()
-                    };
+                    let outgoing = poll_deferred_rdpdr_output(&mut active_stage)?;
                     #[cfg(not(feature = "rdpdr"))]
-                    let outputs = Vec::new();
-                    ActiveSessionIteration::outputs(outputs)
+                    let outgoing = None;
+                    ActiveSessionIteration::channel(outgoing)
                 }
                 _ = async {
                 match resize_deadline {
@@ -5344,7 +6482,16 @@ async fn active_session(
                 let (request, reason) = resize_queue
                     .timed_out_request(tokio::time::Instant::now())
                     .expect("resize deadline must correspond to a queued request");
-                return Ok(request.reconnect_with_new_size(reason));
+                return Ok(reconnect_after_resize_fallback(
+                    &mut reader,
+                    &mut writer,
+                    &mut active_stage,
+                    &mut image,
+                    close_receiver,
+                    request,
+                    reason,
+                )
+                .await);
                 }
                 _ = async {
                     match rail_queue_release_deadline {
@@ -5353,25 +6500,24 @@ async fn active_session(
                     }
                 } => {
                     rail_queue_release_deadline = None;
-                    let messages = active_stage
-                        .get_svc_processor_mut::<RailClient>()
-                        .map(RailClient::release_queued_after_handshake)
-                        .transpose()
-                        .map_err(|error| ironrdp_session::custom_err!("RAIL", error))?;
-                    let outputs = match messages {
-                        Some(messages) => {
-                            let frame = active_stage.process_svc_processor_messages(messages)?;
-                            (!frame.is_empty())
-                                .then_some(ActiveStageOutput::ResponseFrame(frame))
-                                .into_iter()
-                                .collect()
+                    match crate::svc_transport::with_rail(&mut active_stage, RailClient::release_queued_after_handshake) {
+                        Some((messages, route)) => {
+                            let messages = messages.map_err(|error| ironrdp_session::custom_err!("RAIL", error))?;
+                            ActiveSessionIteration::channel(route.encode(&mut active_stage, messages.into())?)
                         }
-                        None => Vec::new(),
-                    };
-                    ActiveSessionIteration::outputs(outputs)
+                        None => ActiveSessionIteration::outputs(Vec::new()),
+                    }
                 }
                 _ = sleep_until_deadline(video_deadline) => {
                     // Due video pictures are composited below.
+                    ActiveSessionIteration::outputs(Vec::new())
+                }
+                _ = sleep_until_deadline(media_deadline) => {
+                    // Due media pictures and notifications are handled below.
+                    ActiveSessionIteration::outputs(Vec::new())
+                }
+                _ = direct_stream_frame => {
+                    // Decoded DirectStream pictures are painted below.
                     ActiveSessionIteration::outputs(Vec::new())
                 }
                 _ = sleep_until_deadline(input_batch_deadline) => {
@@ -5430,7 +6576,62 @@ async fn active_session(
             iteration.reply_tunnel = None;
         }
 
+        #[cfg(any(feature = "tsmf", feature = "mmr"))]
+        if crate::media_redirection::present(
+            &mut media_redirection,
+            &mut active_stage,
+            &mut image,
+            &mut iteration.outputs,
+            &mut iteration.dvc_batch,
+        )? {
+            // A tunneled request's reply route does not apply to the media notifications.
+            iteration.reply_tunnel = None;
+        }
+
+        #[cfg(feature = "dsgfx")]
+        crate::dsgfx::present(&mut active_stage, &mut image, &mut iteration.outputs)?;
+
         crate::mouse_cursor::present(&mut active_stage, &mut image, &mut iteration.outputs)?;
+
+        #[cfg(feature = "rail-dvc")]
+        if crate::svc_transport::push(
+            crate::rail_dvc::pump(&mut active_stage)?,
+            &mut iteration.outputs,
+            &mut iteration.dvc_batch,
+            &mut iteration.more_dvc_batches,
+        ) {
+            // RAIL answers travel on their own channel, whatever produced the iteration.
+            iteration.reply_tunnel = None;
+        }
+
+        // UNTESTED: no client test drives an ActiveStage through this path; the monitor configuration of a changed
+        // layout must leave with the iteration that recorded it, or with the next one when a tunnel holds it back.
+        #[cfg(feature = "rdsext")]
+        if crate::rdsext::flush(
+            &mut active_stage,
+            &mut iteration.outputs,
+            &mut iteration.dvc_batch,
+            &mut pending_layout,
+        )? {
+            // The monitor configuration travels on its own channel, whatever produced the iteration.
+            iteration.reply_tunnel = None;
+        }
+
+        // UNTESTED: drive changes made before the server opens the RDPDR dynamic channel reach the server once it does.
+        #[cfg(feature = "rdpdr")]
+        if !pending_drive_changes.is_empty()
+            && crate::svc_transport::with_processor(&mut active_stage, |_: &mut ironrdp_rdpdr::Rdpdr| ()).is_some()
+        {
+            for (device_id, name) in core::mem::take(&mut pending_drive_changes) {
+                match process_rdpdr_drive_change(&mut active_stage, &mut pending_drive_changes, device_id, name)? {
+                    Some(crate::svc_transport::Outgoing::Frame(frame)) => {
+                        iteration.outputs.push(ActiveStageOutput::ResponseFrame(frame));
+                    }
+                    Some(crate::svc_transport::Outgoing::Tunneled(batch)) => iteration.more_dvc_batches.push(batch),
+                    None => {}
+                }
+            }
+        }
 
         #[cfg(feature = "text-input")]
         if crate::text_input::flush(&mut active_stage, &mut iteration.outputs, &mut iteration.dvc_batch)? {
@@ -5438,9 +6639,28 @@ async fn active_session(
             iteration.reply_tunnel = None;
         }
 
+        // UNTESTED: that a change of the area, and the first area of each connection, reach the
+        // front end once, after the PDUs that made it; only the area itself is tested.
+        #[cfg(feature = "text-input")]
+        {
+            let area = crate::text_input::area(&active_stage);
+            if text_input_area != Some(area) {
+                text_input_area = Some(area);
+                if !send_active_output_event(output_event_sender, RdpOutputEvent::TextInputArea(area), close_receiver)
+                    .await?
+                {
+                    return Ok(RdpControlFlow::TerminatedGracefully(
+                        GracefulDisconnectReason::UserInitiated,
+                    ));
+                }
+            }
+        }
+
         if shutting_down {
             // Only terminating responses may be written once ShutdownRequest has been sent.
             iteration.dvc_batch = None;
+            iteration.more_dvc_batches.clear();
+            pending_dvc_batches.clear();
             let terminating = iteration
                 .outputs
                 .iter()
@@ -5451,15 +6671,29 @@ async fn active_session(
             });
         }
 
-        if let Some(batch) = iteration.dvc_batch {
+        let batches: Vec<_> = iteration
+            .dvc_batch
+            .take()
+            .map(|batch| (batch, iteration.reply_tunnel))
+            .into_iter()
+            .chain(
+                iteration
+                    .more_dvc_batches
+                    .drain(..)
+                    .chain(pending_dvc_batches.drain(..))
+                    .map(|batch| (batch, None)),
+            )
+            .collect();
+        let mut dvc_frames = 0;
+        for (batch, reply_tunnel) in batches {
             let channel_id = batch.channel_id();
             let messages = batch.into_messages();
             #[cfg(feature = "udp")]
-            let route_over_udp = iteration.reply_tunnel == Some(SoftSyncTunnelType::RELIABLE_UDP)
+            let route_over_udp = reply_tunnel == Some(SoftSyncTunnelType::RELIABLE_UDP)
                 || active_stage.dvc_tunnel_for_channel(channel_id) == Some(SoftSyncTunnelType::RELIABLE_UDP);
             #[cfg(not(feature = "udp"))]
             let route_over_udp = {
-                let _ = (channel_id, iteration.reply_tunnel);
+                let _ = (channel_id, reply_tunnel);
                 false
             };
             if route_over_udp {
@@ -5491,7 +6725,35 @@ async fn active_session(
                 let frame = active_stage.encode_dvc_messages(messages)?;
                 // Preserve DVC-before-associated-output ordering, notably Display Control
                 // resize before the corresponding RAIL desktop-size update.
-                iteration.outputs.insert(0, ActiveStageOutput::ResponseFrame(frame));
+                iteration
+                    .outputs
+                    .insert(dvc_frames, ActiveStageOutput::ResponseFrame(frame));
+                dvc_frames += 1;
+            }
+        }
+
+        if let Some((width, height)) = active_stage.take_graphics_output_reset() {
+            // MS-RDPEDISP 1.3: graphics-pipeline sessions reset surfaces instead of reactivating.
+            debug!(width, height, "Graphics pipeline output reset completed");
+            resize_queue.completed();
+            desktop_update_extent = None;
+            if !send_active_output_event(
+                output_event_sender,
+                RdpOutputEvent::DesktopSize(ironrdp_connector::DesktopSize { width, height }),
+                close_receiver,
+            )
+            .await?
+            {
+                return Ok(RdpControlFlow::TerminatedGracefully(
+                    GracefulDisconnectReason::UserInitiated,
+                ));
+            }
+            if let Some(messages) = active_stage
+                .get_svc_processor_mut::<RailClient>()
+                .map(|rail_client| rail_client.update_desktop_size(width, height))
+            {
+                let frame = active_stage.process_svc_processor_messages(messages)?;
+                iteration.outputs.push(ActiveStageOutput::ResponseFrame(frame));
             }
         }
 
@@ -5770,6 +7032,14 @@ async fn active_session(
                                         .pending
                                         .as_ref()
                                         .map_or(&in_flight.request, |pending| &pending.request);
+                                    if *close_receiver.borrow_and_update() {
+                                        return Ok(RdpControlFlow::TerminatedGracefully(
+                                            GracefulDisconnectReason::UserInitiated,
+                                        ));
+                                    }
+                                    // UNTESTED: Skip this request after Deactivate All to avoid sending Share Data while deactivated.
+                                    // Add a protocol-level test if this fallback sequence changes.
+                                    debug!("Reconnecting after display reactivation timed out");
                                     return Ok(request
                                         .reconnect_with_new_size(DisplayResizeFallbackReason::ReactivationTimedOut));
                                 }
@@ -5832,6 +7102,8 @@ async fn active_session(
                             refresh_rect_support: reactivated_refresh_rect_support,
                             suppress_output_support: reactivated_suppress_output_support,
                             window_support_level,
+                            rail_support_level,
+                            drawing_orders_color_depth,
                             ..
                         } = connection_activation.connection_activation_state()
                         {
@@ -5850,9 +7122,22 @@ async fn active_session(
                                 return Err(ironrdp_session::general_err!("invalid static channel chunk size"));
                             }
                             active_stage.set_window_support_level(window_support_level);
+                            active_stage.set_drawing_orders(drawing_orders_config(drawing_orders_color_depth));
+                            set_rail_support_level(&mut active_stage, rail_support_level);
                             if !send_active_output_event(
                                 output_event_sender,
                                 RdpOutputEvent::ServerInputFlags(input_flags),
+                                close_receiver,
+                            )
+                            .await?
+                            {
+                                return Ok(RdpControlFlow::TerminatedGracefully(
+                                    GracefulDisconnectReason::UserInitiated,
+                                ));
+                            }
+                            if !send_active_output_event(
+                                output_event_sender,
+                                RdpOutputEvent::DesktopSize(desktop_size),
                                 close_receiver,
                             )
                             .await?
@@ -5873,12 +7158,21 @@ async fn active_session(
                                     GracefulDisconnectReason::UserInitiated,
                                 ));
                             }
-                            if let Some(messages) =
-                                active_stage.get_svc_processor_mut::<RailClient>().map(|rail_client| {
+                            if let Some((messages, route)) =
+                                crate::svc_transport::with_rail(&mut active_stage, |rail_client| {
                                     rail_client.update_desktop_size(desktop_size.width, desktop_size.height)
                                 })
                             {
-                                let frame = active_stage.process_svc_processor_messages(messages)?;
+                                let frame = match route.encode(&mut active_stage, messages.into())? {
+                                    Some(crate::svc_transport::Outgoing::Frame(frame)) => frame,
+                                    // UNTESTED: the update reaches a tunneled RAIL dynamic channel with the next
+                                    // iteration's batches, which a server sends graphics to start after reactivation.
+                                    Some(crate::svc_transport::Outgoing::Tunneled(batch)) => {
+                                        pending_dvc_batches.push(batch);
+                                        Vec::new()
+                                    }
+                                    None => Vec::new(),
+                                };
                                 if !frame.is_empty() {
                                     let Some(result) =
                                         cancelable_operation(writer.write_all(&frame), close_receiver).await
@@ -6009,6 +7303,57 @@ async fn active_session(
                             close_receiver,
                         )
                         .await?
+                    {
+                        return Ok(RdpControlFlow::TerminatedGracefully(
+                            GracefulDisconnectReason::UserInitiated,
+                        ));
+                    }
+                }
+                // UNTESTED: no test drives the session loop. Each server notification below must reach
+                // the embedder unchanged as its own `RdpOutputEvent`, in the order the session reported
+                // it; check that a new `ActiveStageOutput` notification is forwarded here too.
+                ActiveStageOutput::KeyboardIndicators(indicators) => {
+                    if !send_active_output_event(
+                        output_event_sender,
+                        RdpOutputEvent::KeyboardIndicators(indicators),
+                        close_receiver,
+                    )
+                    .await?
+                    {
+                        return Ok(RdpControlFlow::TerminatedGracefully(
+                            GracefulDisconnectReason::UserInitiated,
+                        ));
+                    }
+                }
+                ActiveStageOutput::KeyboardImeStatus(status) => {
+                    if !send_active_output_event(
+                        output_event_sender,
+                        RdpOutputEvent::KeyboardImeStatus(status),
+                        close_receiver,
+                    )
+                    .await?
+                    {
+                        return Ok(RdpControlFlow::TerminatedGracefully(
+                            GracefulDisconnectReason::UserInitiated,
+                        ));
+                    }
+                }
+                ActiveStageOutput::PlaySound(sound) => {
+                    if !send_active_output_event(output_event_sender, RdpOutputEvent::PlaySound(sound), close_receiver)
+                        .await?
+                    {
+                        return Ok(RdpControlFlow::TerminatedGracefully(
+                            GracefulDisconnectReason::UserInitiated,
+                        ));
+                    }
+                }
+                ActiveStageOutput::ServerStatus(status) => {
+                    if !send_active_output_event(
+                        output_event_sender,
+                        RdpOutputEvent::ServerStatus(status),
+                        close_receiver,
+                    )
+                    .await?
                     {
                         return Ok(RdpControlFlow::TerminatedGracefully(
                             GracefulDisconnectReason::UserInitiated,
@@ -6197,84 +7542,84 @@ async fn active_session(
                     }
                 }
                 None => {
-                    debug!("Reconnecting because Display Control is unavailable");
-                    return Ok(request.reconnect_with_new_size(DisplayResizeFallbackReason::DisplayControlUnavailable));
+                    return Ok(reconnect_after_resize_fallback(
+                        &mut reader,
+                        &mut writer,
+                        &mut active_stage,
+                        &mut image,
+                        close_receiver,
+                        request,
+                        DisplayResizeFallbackReason::DisplayControlUnavailable,
+                    )
+                    .await);
                 }
                 Some(false) => {}
             }
         }
     };
 
-    Ok(RdpControlFlow::TerminatedGracefully(disconnect_reason))
+    Ok(match active_stage.take_server_error_info() {
+        Some(error_info) => RdpControlFlow::ServerErrorInfo {
+            reason: disconnect_reason,
+            error_info,
+        },
+        None => RdpControlFlow::TerminatedGracefully(disconnect_reason),
+    })
 }
 
 #[cfg(feature = "clipboard")]
 fn process_clipboard_message(
     active_stage: &mut ActiveStage,
     event: ClipboardMessage,
-) -> SessionResult<Vec<ActiveStageOutput>> {
-    let Some(cliprdr_client) = active_stage.get_svc_processor_mut::<ironrdp_cliprdr::CliprdrClient>() else {
-        warn!("Clipboard event received, but Cliprdr is not available");
-        return Ok(Vec::new());
-    };
+) -> SessionResult<Option<crate::svc_transport::Outgoing>> {
+    let processed = crate::svc_transport::with_processor(
+        active_stage,
+        |cliprdr_client: &mut ironrdp_cliprdr::CliprdrClient| -> SessionResult<Option<Vec<SvcMessage>>> {
+            // Messages the backend queued for the previous channel can reach a new one before it is ready
+            // (the input queue outlives reconnections): they are dropped rather than ending the session.
+            let needs_ready = matches!(
+                event,
+                ClipboardMessage::SendInitiateFileCopy(_)
+                    | ClipboardMessage::SendFormatData(_)
+                    | ClipboardMessage::SendInitiatePaste(_)
+                    | ClipboardMessage::SendFileContentsResponse(_)
+            );
+            if needs_ready && !cliprdr_client.is_ready() {
+                warn!("Dropping a clipboard message sent before the channel is ready");
+                return Ok(None);
+            }
 
-    // Messages the backend queued for the previous channel can reach a new one before it is ready
-    // (the input queue outlives reconnections): they are dropped rather than ending the session.
-    let needs_ready = matches!(
-        event,
-        ClipboardMessage::SendInitiateFileCopy(_)
-            | ClipboardMessage::SendFormatData(_)
-            | ClipboardMessage::SendInitiatePaste(_)
-            | ClipboardMessage::SendFileContentsResponse(_)
+            let svc_messages = match event {
+                ClipboardMessage::SendInitiateCopy(formats) => cliprdr_client.initiate_copy(&formats),
+                ClipboardMessage::SendInitiateFileCopy(files) => cliprdr_client.initiate_file_copy(files),
+                ClipboardMessage::SendFormatData(response) => cliprdr_client.submit_format_data(response),
+                ClipboardMessage::SendInitiatePaste(format) => cliprdr_client.initiate_paste(format),
+                ClipboardMessage::SendFileContentsRequest(request) => cliprdr_client.request_file_contents(request),
+                ClipboardMessage::SendFileContentsResponse(response) => cliprdr_client.submit_file_contents(response),
+                ClipboardMessage::Error(error) => {
+                    error!(%error, "Clipboard backend error");
+                    return Ok(None);
+                }
+            };
+            svc_messages
+                .map(|messages| Some(messages.into()))
+                .map_err(|e| ironrdp_session::custom_err!("CLIPRDR", e))
+        },
     );
-    if needs_ready && !cliprdr_client.is_ready() {
-        warn!("Dropping a clipboard message sent before the channel is ready");
-        return Ok(Vec::new());
+    let Some((svc_messages, route)) = processed else {
+        warn!("Clipboard event received, but Cliprdr is not available");
+        return Ok(None);
+    };
+
+    match svc_messages? {
+        Some(svc_messages) => route.encode(active_stage, svc_messages),
+        None => Ok(None),
     }
+}
 
-    let svc_messages = match event {
-        ClipboardMessage::SendInitiateCopy(formats) => Some(
-            cliprdr_client
-                .initiate_copy(&formats)
-                .map_err(|e| ironrdp_session::custom_err!("CLIPRDR", e))?,
-        ),
-        ClipboardMessage::SendInitiateFileCopy(files) => Some(
-            cliprdr_client
-                .initiate_file_copy(files)
-                .map_err(|e| ironrdp_session::custom_err!("CLIPRDR", e))?,
-        ),
-        ClipboardMessage::SendFormatData(response) => Some(
-            cliprdr_client
-                .submit_format_data(response)
-                .map_err(|e| ironrdp_session::custom_err!("CLIPRDR", e))?,
-        ),
-        ClipboardMessage::SendInitiatePaste(format) => Some(
-            cliprdr_client
-                .initiate_paste(format)
-                .map_err(|e| ironrdp_session::custom_err!("CLIPRDR", e))?,
-        ),
-        ClipboardMessage::SendFileContentsRequest(request) => Some(
-            cliprdr_client
-                .request_file_contents(request)
-                .map_err(|e| ironrdp_session::custom_err!("CLIPRDR", e))?,
-        ),
-        ClipboardMessage::SendFileContentsResponse(response) => Some(
-            cliprdr_client
-                .submit_file_contents(response)
-                .map_err(|e| ironrdp_session::custom_err!("CLIPRDR", e))?,
-        ),
-        ClipboardMessage::Error(error) => {
-            error!("Clipboard backend error: {error}");
-            None
-        }
-    };
-
-    let Some(svc_messages) = svc_messages else {
-        return Ok(Vec::new());
-    };
-
-    let frame = active_stage.process_svc_processor_messages(svc_messages)?;
-    Ok(vec![ActiveStageOutput::ResponseFrame(frame)])
+#[cfg(feature = "__test")]
+pub(crate) fn __test_check_target_certificate(config: &Config, certificate: &[u8]) -> ConnectorResult<()> {
+    check_target_certificate(config, || Ok(certificate.to_vec()))
 }
 
 #[cfg(feature = "__test")]
@@ -6282,16 +7627,60 @@ pub(crate) fn __test_build_connector(
     config: &Config,
     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
 ) -> ConnectorResult<ironrdp_connector::ClientConnector> {
+    test_build_connector(config, auto_reconnect_cookie, no_cliprdr_factory(), no_rdpdr_factory())
+}
+
+#[cfg(feature = "__test")]
+fn no_cliprdr_factory() -> CliprdrFactoryRef<'static> {
     #[cfg(feature = "clipboard")]
-    let cliprdr_factory: CliprdrFactoryRef<'static> = None;
+    let factory = None;
     #[cfg(not(feature = "clipboard"))]
-    let cliprdr_factory: CliprdrFactoryRef<'static> = core::marker::PhantomData;
+    let factory = core::marker::PhantomData;
+    factory
+}
 
+#[cfg(feature = "__test")]
+fn no_rdpdr_factory() -> RdpdrFactoryRef<'static> {
     #[cfg(feature = "rdpdr")]
-    let rdpdr_factory: RdpdrFactoryRef<'static> = None;
+    let factory = None;
     #[cfg(not(feature = "rdpdr"))]
-    let rdpdr_factory: RdpdrFactoryRef<'static> = core::marker::PhantomData;
+    let factory = core::marker::PhantomData;
+    factory
+}
 
+/// Builds the connector as [`__test_build_connector`] does, with `rdpdr_factory` building the RDPDR backends.
+#[cfg(all(feature = "__test", feature = "rdpdr"))]
+pub(crate) fn __test_build_connector_with_rdpdr(
+    config: &Config,
+    rdpdr_factory: Box<dyn RdpdrBackendFactory + Send>,
+) -> ConnectorResult<ironrdp_connector::ClientConnector> {
+    let rdpdr_factory = crate::svc_transport::SharedRdpdrFactory::new(rdpdr_factory);
+    test_build_connector(config, None, no_cliprdr_factory(), Some(&rdpdr_factory))
+}
+
+/// Builds the connector as [`__test_build_connector`] does, with `cliprdr_factory` building the clipboard backends.
+#[cfg(all(feature = "__test", feature = "clipboard"))]
+pub(crate) fn __test_build_connector_with_clipboard(
+    config: &Config,
+    auto_reconnect_cookie: Option<&ServerAutoReconnect>,
+    cliprdr_factory: Box<dyn CliprdrBackendFactory + Send>,
+) -> ConnectorResult<ironrdp_connector::ClientConnector> {
+    let cliprdr_factory = crate::svc_transport::SharedCliprdrFactory::new(cliprdr_factory);
+    test_build_connector(
+        config,
+        auto_reconnect_cookie,
+        Some(&cliprdr_factory),
+        no_rdpdr_factory(),
+    )
+}
+
+#[cfg(feature = "__test")]
+fn test_build_connector(
+    config: &Config,
+    auto_reconnect_cookie: Option<&ServerAutoReconnect>,
+    cliprdr_factory: CliprdrFactoryRef<'_>,
+    rdpdr_factory: RdpdrFactoryRef<'_>,
+) -> ConnectorResult<ironrdp_connector::ClientConnector> {
     let (input_sender, _input_receiver) = RdpInputSender::channel(1);
     let (output_sender, _output_receiver) = crate::output_channel::output_channel(1);
     build_connector(
@@ -6308,6 +7697,39 @@ pub(crate) fn __test_build_connector(
 }
 
 #[cfg(feature = "__test")]
+pub(crate) fn __test_ordered_input_channel() -> (RdpInputSender, mpsc::UnboundedReceiver<RdpInputEvent>) {
+    let (sender, _, ordered, _, _) = RdpInputSender::channel_with_close_signal(1);
+    (sender, ordered)
+}
+
+#[cfg(all(feature = "__test", feature = "twain"))]
+pub(crate) fn __test_twain_channel(
+    make_handler: impl FnOnce(ironrdp_rdptwain_native::TwainResponder) -> Box<dyn ironrdp_rdptwain::TwainHandler>,
+) -> (Box<dyn ironrdp_dvc::DvcProcessor>, mpsc::Receiver<RdpInputEvent>) {
+    let (sender, input, _, _, _) = RdpInputSender::channel_with_close_signal(8);
+    (
+        Box::new(crate::twain::TwainChannel::with_handler(sender, make_handler)),
+        input,
+    )
+}
+
+#[cfg(all(feature = "__test", feature = "remote-assistance"))]
+pub(crate) async fn __test_connect_remote_assistance(
+    addresses: &[crate::assistance::MachineAddress],
+    attempt_timeout: Option<Duration>,
+) -> ConnectorResult<TcpStream> {
+    connect_remote_assistance(addresses, attempt_timeout).await
+}
+
+#[cfg(all(feature = "__test", feature = "remote-assistance"))]
+pub(crate) fn __test_remote_assistance_control(
+    active_stage: &mut ActiveStage,
+    interact: bool,
+) -> SessionResult<Vec<ActiveStageOutput>> {
+    Ok(remote_assistance_control_iteration(active_stage, interact)?.outputs)
+}
+
+#[cfg(feature = "__test")]
 pub(crate) fn __test_process_input(
     active_stage: &mut ActiveStage,
     image: &mut DecodedImage,
@@ -6317,12 +7739,43 @@ pub(crate) fn __test_process_input(
     Ok((iteration.dvc_batch, iteration.outputs))
 }
 
+#[cfg(all(feature = "__test", feature = "clipboard"))]
+pub(crate) fn __test_process_clipboard_message(
+    active_stage: &mut ActiveStage,
+    event: ClipboardMessage,
+) -> SessionResult<(Option<DvcMessageBatch>, Vec<ActiveStageOutput>)> {
+    let iteration = ActiveSessionIteration::channel(process_clipboard_message(active_stage, event)?);
+    Ok((iteration.dvc_batch, iteration.outputs))
+}
+
+#[cfg(feature = "__test")]
+pub(crate) fn __test_process_rail_input(
+    active_stage: &mut ActiveStage,
+    event: RailInputEvent,
+) -> (Option<DvcMessageBatch>, Vec<ActiveStageOutput>) {
+    let iteration = rail_request(active_stage, "RAIL input", |rail_client| rail_client.queue_input(event));
+    (iteration.dvc_batch, iteration.outputs)
+}
+
+/// Hands the RemoteApp support levels both endpoints advertised to the RAIL channel, which sends
+/// optional PDUs only when both support them.
+fn set_rail_support_level(
+    active_stage: &mut ActiveStage,
+    level: Option<ironrdp_pdu::rdp::capability_sets::RailSupportLevel>,
+) {
+    if let (Some(level), Some(rail_client)) = (level, active_stage.get_svc_processor_mut::<RailClient>()) {
+        rail_client.set_negotiated_support_level(level);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "rdpdr")]
     use core::any::TypeId;
     #[cfg(feature = "rdpdr")]
     use core::sync::atomic::AtomicUsize;
+    #[cfg(feature = "rdpdr")]
+    use std::collections::BTreeMap;
 
     #[cfg(feature = "rdpdr")]
     use ironrdp_core::encode_vec;
@@ -6342,6 +7795,16 @@ mod tests {
     use ironrdp_svc::{StaticChannelSet, SvcProcessor as _};
 
     use super::*;
+
+    /// Builds the RDPDR channel with the printers the factory lists, as announced without Easy Print.
+    #[cfg(feature = "rdpdr")]
+    fn build_rdpdr_channel<F: RdpdrBackendFactory + Send + ?Sized>(
+        factory: Option<&F>,
+        config: &crate::config::RdpdrConfig,
+        policy: RdpdrDevicePolicy,
+    ) -> ConnectorResult<Option<ironrdp_rdpdr::Rdpdr>> {
+        build_rdpdr_channel_with_printers(factory, config, policy, &|_, _| {})
+    }
 
     fn mouse_move(x: u16, y: u16) -> FastPathInputEvent {
         FastPathInputEvent::MouseEvent(MousePdu {
@@ -6639,6 +8102,58 @@ mod tests {
                     | ironrdp_pdu::gcc::MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP
             )
         );
+    }
+
+    fn cluster_data_with_redirection(session_id: u32) -> ironrdp_pdu::gcc::ClientClusterData {
+        let mut config = test_config_builder().build().expect("test configuration should build");
+        config.redirection = Some(crate::redirection::RedirectionHop {
+            session_id,
+            ..Default::default()
+        });
+        client_cluster_data(&config, false)
+    }
+
+    // oracle: reference FreeRDP/FreeRDP@23aa571c67f5:libfreerdp/core/gcc.c (gcc_write_client_cluster_data sets REDIRECTED_SESSIONID_FIELD_VALID only for a console session or a non-zero RedirectedSessionId)
+    #[test]
+    fn redirection_hop_without_a_session_does_not_request_the_administrative_session() {
+        let cluster_data = cluster_data_with_redirection(0);
+
+        assert!(
+            !cluster_data
+                .flags
+                .contains(ironrdp_pdu::gcc::RedirectionFlags::REDIRECTED_SESSION_FIELD_VALID)
+        );
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.1.3.5 (with REDIRECTED_SESSIONID_FIELD_VALID set, RedirectedSessionID is the session the client requests)
+    #[test]
+    fn redirection_hop_requests_the_session_it_names() {
+        let cluster_data = cluster_data_with_redirection(7);
+
+        assert!(
+            cluster_data
+                .flags
+                .contains(ironrdp_pdu::gcc::RedirectionFlags::REDIRECTED_SESSION_FIELD_VALID)
+        );
+        assert_eq!(cluster_data.redirected_session_id, 7);
+    }
+
+    // oracle: reference FreeRDP/FreeRDP@23aa571c67f5:libfreerdp/core/gcc.c (a console session sets REDIRECTED_SESSIONID_FIELD_VALID with RedirectedSessionId 0)
+    #[test]
+    fn administrative_session_requests_session_0() {
+        let config = test_config_builder()
+            .with_administrative_session(true)
+            .build()
+            .expect("test configuration should build");
+
+        let cluster_data = client_cluster_data(&config, false);
+
+        assert!(
+            cluster_data
+                .flags
+                .contains(ironrdp_pdu::gcc::RedirectionFlags::REDIRECTED_SESSION_FIELD_VALID)
+        );
+        assert_eq!(cluster_data.redirected_session_id, 0);
     }
 
     // oracle: regression #2202 (RPCH printer restrictions must not disable other device classes).
@@ -7856,7 +9371,7 @@ mod tests {
             SocketAddr::from(([127, 0, 0, 1], 0)),
             (&input_sender, &output_event_sender),
             no_cliprdr_factory(),
-            Some(&factory),
+            Some(&crate::svc_transport::SharedRdpdrFactory::new(Box::new(factory))),
             RdpdrDevicePolicy::ALLOW_ALL,
             true,
             false,
@@ -7904,6 +9419,7 @@ mod tests {
         );
     }
 
+    // oracle: mutant deferred RDPDR messages routed off the static channel the processor lives on, or dropped
     #[cfg(feature = "rdpdr")]
     #[test]
     fn deferred_rdpdr_messages_use_the_static_channel() {
@@ -7936,7 +9452,7 @@ mod tests {
         let output = poll_deferred_rdpdr_output(&mut active_stage)
             .expect("deferred RDPDR messages should encode")
             .expect("deferred RDPDR message should produce a static-channel frame");
-        let ActiveStageOutput::ResponseFrame(frame) = output else {
+        let crate::svc_transport::Outgoing::Frame(frame) = output else {
             panic!("expected a static-channel response frame");
         };
         assert!(!frame.is_empty());
@@ -7947,6 +9463,7 @@ mod tests {
         );
     }
 
+    // oracle: mutant a dynamic drive turning on drive capability for a channel built without it
     #[cfg(feature = "rdpdr")]
     #[test]
     fn dynamic_drives_do_not_enable_drive_capability() {
@@ -7971,9 +9488,9 @@ mod tests {
         .build();
 
         assert!(
-            process_rdpdr_drive_change(&mut active_stage, 7, Some("E:".to_owned()))
+            process_rdpdr_drive_change(&mut active_stage, &mut BTreeMap::new(), 7, Some("E:".to_owned()))
                 .expect("a rejected dynamic drive is not an error")
-                .is_empty()
+                .is_none()
         );
         assert_eq!(dynamic_drive_count.load(Ordering::SeqCst), 0);
         assert!(
@@ -7984,6 +9501,34 @@ mod tests {
         );
     }
 
+    // oracle: mutant drive changes made before the RDPDR dynamic channel opens dropped, or kept other than the last per device
+    #[cfg(feature = "rdpdr")]
+    #[test]
+    fn drive_changes_without_an_rdpdr_channel_are_kept_last_per_device() {
+        let mut active_stage = ActiveStageBuilder {
+            static_channels: StaticChannelSet::new(),
+            user_channel_id: 1001,
+            io_channel_id: 1003,
+            message_channel_id: None,
+            share_id: 0,
+            compression_type: None,
+            enable_server_pointer: false,
+            pointer_software_rendering: false,
+        }
+        .build();
+        let mut pending = BTreeMap::new();
+
+        for (device_id, name) in [(7, Some("E:")), (8, Some("F:")), (7, None)] {
+            let outgoing =
+                process_rdpdr_drive_change(&mut active_stage, &mut pending, device_id, name.map(str::to_owned))
+                    .expect("a kept drive change is not an error");
+            assert!(outgoing.is_none());
+        }
+
+        assert_eq!(pending, BTreeMap::from([(7, None), (8, Some("F:".to_owned()))]));
+    }
+
+    // oracle: mutant a dynamic drive addition or removal not reaching the RDPDR processor
     #[cfg(feature = "rdpdr")]
     #[test]
     fn dynamic_drive_changes_reach_the_rdpdr_processor() {
@@ -8008,16 +9553,16 @@ mod tests {
         .build();
 
         assert!(
-            process_rdpdr_drive_change(&mut active_stage, 7, Some("E:".to_owned()))
+            process_rdpdr_drive_change(&mut active_stage, &mut BTreeMap::new(), 7, Some("E:".to_owned()))
                 .expect("dynamic add is accepted before post-logon announcement")
-                .is_empty()
+                .is_none()
         );
         assert_eq!(dynamic_drive_count.load(Ordering::SeqCst), 1);
 
         assert!(
-            process_rdpdr_drive_change(&mut active_stage, 7, None)
+            process_rdpdr_drive_change(&mut active_stage, &mut BTreeMap::new(), 7, None)
                 .expect("dynamic removal is accepted")
-                .is_empty()
+                .is_none()
         );
         assert_eq!(dynamic_drive_count.load(Ordering::SeqCst), 0);
     }

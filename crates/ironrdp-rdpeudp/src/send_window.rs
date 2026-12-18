@@ -23,15 +23,6 @@ use alloc::vec::Vec;
 
 use tracing::trace;
 
-/// State of a packet in the send window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SendEntryState {
-    /// Sent, waiting for acknowledgment.
-    Pending,
-    /// Acknowledged by the receiver.
-    Received,
-}
-
 /// Metadata for a sent packet.
 #[derive(Debug, Clone)]
 pub(crate) struct SendEntry {
@@ -46,11 +37,9 @@ pub(crate) struct SendEntry {
     /// When this packet was most recently sent.
     pub sent_at: MonotonicInstant,
 
-    /// Payload size in bytes (used for congestion window accounting).
-    pub size: usize,
-
-    /// Current state: Pending or Received.
-    pub state: SendEntryState,
+    /// Pending bytes for retransmission. None means acknowledged. Keeping
+    /// the bytes in their slot avoids searching a second queue on every ACK.
+    pub payload: Option<Vec<u8>>,
 
     /// Number of times this packet has been transmitted.
     pub transmit_count: u32,
@@ -78,10 +67,6 @@ pub(crate) struct SendWindow {
     /// In-flight entries. Front = lowest DataSeqNum.
     entries: VecDeque<SendEntry>,
 
-    /// Packet data indexed by DataSeqNum, held for retransmission.
-    /// Removed when entry is Received or returned via mark_lost.
-    data_store: VecDeque<(u64, Vec<u8>)>,
-
     /// Next DataSeqNum to assign to a new transmission.
     next_data_seq: u64,
 
@@ -95,6 +80,10 @@ pub(crate) struct SendWindow {
     max_entries: usize,
 }
 
+/// Largest send window taken from the peer: 1 << 15, the bound the local
+/// window already has (`log_window_size` 0..=15).
+const MAX_PEER_WINDOW: usize = 1 << 15;
+
 impl SendWindow {
     /// Create a new send window.
     ///
@@ -105,7 +94,6 @@ impl SendWindow {
         let max_entries = 1usize << usize::from(log_window_size);
         Self {
             entries: VecDeque::with_capacity(max_entries),
-            data_store: VecDeque::with_capacity(max_entries),
             next_data_seq: initial_data_seq,
             next_channel_seq: initial_channel_seq,
             bytes_in_flight: 0,
@@ -118,6 +106,31 @@ impl SendWindow {
         self.entries.len() < self.max_entries
     }
 
+    /// Bound the window by the receive window the peer advertises.
+    ///
+    /// [3.1.1.7] Flow Control: "The receiver advertises the number of datagrams it can accommodate at any given time.
+    /// The sender MUST NOT send more datagrams than the advertised number of datagrams."
+    ///
+    /// `packets` is the `uReceiveWindowSize` of a datagram's [2.2.2.1] RDPUDP_FEC_HEADER Structure.
+    /// The value is taken from every datagram, so the window follows the peer.
+    /// Packets already in flight beyond a smaller value are not recalled: new ones wait until the window drains below it.
+    /// A window of zero lets no new packet out until a later datagram advertises room.
+    /// A value above `MAX_PEER_WINDOW` is taken as `MAX_PEER_WINDOW`, which sends less than the peer allows.
+    ///
+    /// [3.1.1.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeudp/a102f4ab-e411-4f9a-93d7-6d07b3b98e1b
+    /// [2.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeudp/ceaae261-e538-40f0-8678-254e31621054
+    pub(crate) fn set_peer_window(&mut self, packets: u16) {
+        let max_entries = usize::from(packets).min(MAX_PEER_WINDOW);
+        if self.max_entries != max_entries {
+            trace!(
+                from = self.max_entries,
+                to = max_entries,
+                "Send window follows the peer's receive window"
+            );
+            self.max_entries = max_entries;
+        }
+    }
+
     /// Number of entries currently in the window.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
@@ -125,7 +138,6 @@ impl SendWindow {
     }
 
     /// Whether the window is empty.
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -165,11 +177,9 @@ impl SendWindow {
             data_seq,
             channel_seq,
             sent_at: now,
-            size,
-            state: SendEntryState::Pending,
+            payload: Some(data),
             transmit_count: 1,
         });
-        self.data_store.push_back((data_seq, data));
 
         self.next_data_seq += 1;
         self.next_channel_seq += 1;
@@ -197,11 +207,9 @@ impl SendWindow {
             data_seq,
             channel_seq,
             sent_at: now,
-            size,
-            state: SendEntryState::Pending,
+            payload: Some(data),
             transmit_count: 2, // at least the second transmission
         });
-        self.data_store.push_back((data_seq, data));
 
         self.next_data_seq += 1;
         self.bytes_in_flight += u64::try_from(size).expect("packet size fits in u64");
@@ -217,13 +225,7 @@ impl SendWindow {
     pub(crate) fn mark_received(&mut self, data_seq: u64) -> Option<usize> {
         let entry = self.entries.iter_mut().find(|e| e.data_seq == data_seq)?;
 
-        if entry.state != SendEntryState::Pending {
-            trace!(data_seq, "Packet already acknowledged");
-            return None;
-        }
-
-        entry.state = SendEntryState::Received;
-        let size = entry.size;
+        let size = entry.payload.take()?.len();
         let channel_seq = entry.channel_seq;
         self.bytes_in_flight -= u64::try_from(size).expect("packet size fits in u64");
         trace!(
@@ -233,9 +235,6 @@ impl SendWindow {
             bytes_in_flight = self.bytes_in_flight,
             "Packet acknowledged"
         );
-
-        // Remove data: no longer needed for retransmission.
-        self.data_store.retain(|(seq, _)| *seq != data_seq);
 
         self.advance_window();
 
@@ -272,6 +271,28 @@ impl SendWindow {
         bytes
     }
 
+    /// Match MS-RDPEUDP Source numbers in one pass. A retransmission
+    /// keeps its Source number but occupies a new slot, so slots need not
+    /// be ordered by the number on the wire.
+    pub(crate) fn acknowledge_sources(&mut self, received: impl Fn(u64) -> bool) -> (u64, Option<MonotonicInstant>) {
+        let mut bytes = 0;
+        let mut first_sent = None;
+        for entry in &mut self.entries {
+            if received(entry.channel_seq)
+                && let Some(payload) = entry.payload.take()
+            {
+                let size = payload.len();
+                bytes += u64::try_from(size).expect("packet size fits in u64");
+                if entry.transmit_count == 1 {
+                    first_sent.get_or_insert(entry.sent_at);
+                }
+            }
+        }
+        self.bytes_in_flight -= bytes;
+        self.advance_window();
+        (bytes, first_sent)
+    }
+
     /// Mark a packet as lost by its DataSeqNum.
     ///
     /// Removes the entry from the window and returns its info
@@ -282,30 +303,20 @@ impl SendWindow {
     pub(crate) fn mark_lost(&mut self, data_seq: u64) -> Option<LostPacketInfo> {
         let entry_idx = self.entries.iter().position(|e| e.data_seq == data_seq)?;
 
-        if self.entries[entry_idx].state != SendEntryState::Pending {
-            trace!(data_seq, "Packet already acknowledged, not marked lost");
-            return None;
-        }
+        let data = self.entries[entry_idx].payload.take()?;
+        let size = data.len();
 
         // Extract the entry.
         let entry = self.entries.remove(entry_idx).expect("index is valid");
-        self.bytes_in_flight -= u64::try_from(entry.size).expect("packet size fits in u64");
+        self.bytes_in_flight -= u64::try_from(size).expect("packet size fits in u64");
         trace!(
             data_seq,
             channel_seq = entry.channel_seq,
-            size = entry.size,
+            size,
             transmit_count = entry.transmit_count,
             bytes_in_flight = self.bytes_in_flight,
             "Packet marked lost"
         );
-
-        // Extract the data.
-        let data = self
-            .data_store
-            .iter()
-            .position(|(seq, _)| *seq == data_seq)
-            .map(|i| self.data_store.remove(i).expect("index is valid").1)
-            .unwrap_or_default();
 
         // Try to advance the window (front entries may now be resolved).
         self.advance_window();
@@ -313,7 +324,7 @@ impl SendWindow {
         Some(LostPacketInfo {
             channel_seq: entry.channel_seq,
             data,
-            size: entry.size,
+            size,
         })
     }
 
@@ -324,7 +335,7 @@ impl SendWindow {
 
     /// Iterate over all Pending entries (for loss detection scans).
     pub(crate) fn pending_entries(&self) -> impl Iterator<Item = &SendEntry> {
-        self.entries.iter().filter(|e| e.state == SendEntryState::Pending)
+        self.entries.iter().filter(|e| e.payload.is_some())
     }
 
     /// The lowest DataSeqNum still waiting to be acknowledged.
@@ -337,33 +348,35 @@ impl SendWindow {
         self.entries.front().map_or(self.next_data_seq, |entry| entry.data_seq)
     }
 
+    /// Walk the current transmission of each Source, including acknowledged
+    /// entries, so loss detection only sees evidence sent after a given retry.
+    pub(crate) fn newest_first(&self) -> impl Iterator<Item = &SendEntry> {
+        self.entries.iter().rev()
+    }
+
     /// The highest DataSeqNum that has been acknowledged.
     ///
     /// Returns `None` if no packets have been acknowledged yet.
     pub(crate) fn highest_acked_data_seq(&self) -> Option<u64> {
         self.entries
             .iter()
-            .filter(|e| e.state == SendEntryState::Received)
+            .filter(|e| e.payload.is_none())
             .map(|e| e.data_seq)
             .max()
     }
 
     /// Advance the window by draining front entries that are Received.
     fn advance_window(&mut self) {
-        while let Some(front) = self.entries.front() {
-            if front.state == SendEntryState::Pending {
-                break;
-            }
-            let removed = self.entries.pop_front().expect("checked non-empty");
-            // Clean up data store (should already be removed for Received entries,
-            // but belt-and-suspenders).
-            self.data_store.retain(|(seq, _)| *seq != removed.data_seq);
+        while self.entries.front().is_some_and(|entry| entry.payload.is_none()) {
+            self.entries.pop_front();
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "std"))]
+    use alloc::vec;
     use core::time::Duration;
 
     use super::*;
@@ -537,7 +550,8 @@ mod tests {
 
         let entry = w.get_by_data_seq(2).expect("should find");
         assert_eq!(entry.channel_seq, 100);
-        assert_eq!(entry.state, SendEntryState::Pending);
+        // oracle: mutant counting a retransmission without retaining its bytes for the next retry.
+        assert_eq!(entry.payload.as_deref(), Some(&[0xBB; 30][..]));
         assert_eq!(entry.transmit_count, 2);
         assert_eq!(entry.sent_at, t2);
     }

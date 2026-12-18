@@ -29,7 +29,10 @@ fn test_tls_server_config() -> Arc<tokio_rustls::rustls::ServerConfig> {
     let key_der = tokio_rustls::rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der())
         .expect("serialize key");
 
-    let config = tokio_rustls::rustls::ServerConfig::builder()
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+    let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("default protocol versions")
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)
         .expect("server config");
@@ -181,13 +184,26 @@ async fn delayed_certificate_callback_does_not_starve_udp_driver() {
         connect_udp(config).await
     });
 
-    let (server, client) = tokio::join!(server_handle, client_handle);
+    // Each step waits on datagrams, so each has a limit: a lost one fails the test instead of holding it. The server's
+    // accept has its own, ten seconds.
+    let (server, client) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(server_handle, client_handle)
+    })
+    .await
+    .expect("the client and server finished the handshake");
     let mut server = server.expect("server join").expect("server transport");
     let client = client.expect("client join").expect("client transport");
     client.send(vec![0x01]).await.expect("send after delayed callback");
-    assert_eq!(server.recv().await.expect("receive after delayed callback"), vec![0x01]);
-    client.shutdown().await.expect("client shutdown");
-    server.shutdown().await.expect("server shutdown");
+    let received = tokio::time::timeout(Duration::from_secs(5), server.recv())
+        .await
+        .expect("the data reached the server");
+    assert_eq!(received.expect("receive after delayed callback"), vec![0x01]);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        client.shutdown().await.expect("client shutdown");
+        server.shutdown().await.expect("server shutdown");
+    })
+    .await
+    .expect("both transports shut down");
 }
 
 /// Verify the full connection sequence completes on IPv6 loopback.

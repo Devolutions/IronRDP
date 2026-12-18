@@ -1,0 +1,38 @@
+[package]
+name = "ironrdp-directstream-tokio"
+version = "0.1.0"
+readme = "README.md"
+description = "Tokio DirectStream transport: calling service signalling, ICE, DTLS with certificate pinning, and the SCTP or RTP data channel"
+edition.workspace = true
+rust-version = "1.94"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+doctest = false
+test = false
+
+[dependencies]
+ironrdp-directstream = { path = "../ironrdp-directstream", version = "0.1" } # public
+ironrdp-rdpeudp-tokio = { path = "../ironrdp-rdpeudp-tokio", version = "0.3", features = ["ice"] } # public
+async-trait = "0.1"
+bytes = "1"
+dimpl = { version = "0.9", default-features = false, features = ["rust-crypto"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+reqwest = { version = "0.13", default-features = false, features = ["json"] } # public
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] } # public
+tokio-tungstenite = "0.29"
+tracing = { version = "0.1", features = ["log"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+webrtc-data = "0.17.3"
+webrtc-sctp = "0.17.3"
+webrtc-util = { version = "0.17.3", default-features = false, features = ["conn"] }
+
+[lints]
+workspace = true

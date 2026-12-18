@@ -133,12 +133,153 @@ struct LatestSlots {
     pointer_position: LatestSlot<LatestPayload>,
 }
 
+/// Teams call video waiting for the front end.
+///
+/// Removals are never dropped, as a lost removal would leave the element's last picture on screen. A change waiting for
+/// the front end takes the state of a later change of the same element, so each element has at most a removal and a
+/// change waiting, however fast the session changes it. Each element keeps only its latest picture, which the receiver
+/// takes as fairly as the desktop image, so a busy call never holds back desktop or pointer updates.
+#[cfg(feature = "teams-webrtc")]
+#[derive(Default)]
+struct TeamsVideoQueue {
+    state: Mutex<TeamsVideoState>,
+    notify: Notify,
+}
+
+#[cfg(feature = "teams-webrtc")]
+#[derive(Default)]
+struct TeamsVideoState {
+    /// Raised for each connection and when one ends, so that a renderer of an earlier connection queues nothing.
+    connection: u64,
+    /// INVARIANT: per element, at most a removal followed by a change.
+    changes: VecDeque<crate::teams::TeamsVideoEvent>,
+    /// INVARIANT: at most one picture per element, each for an element in `elements`.
+    pictures: VecDeque<(u64, crate::teams::VideoFrame)>,
+    /// The elements announced by a change and not removed since, with the stream each shows, as the front end knows
+    /// them once it has every queued change.
+    elements: std::collections::BTreeMap<u64, Option<u64>>,
+}
+
+#[cfg(feature = "teams-webrtc")]
+impl TeamsVideoState {
+    /// Forgets everything queued, as the front end forgets every element when a connection ends.
+    fn retire(&mut self) {
+        self.connection += 1;
+        self.changes.clear();
+        self.pictures.clear();
+        self.elements.clear();
+    }
+
+    fn push(&mut self, event: crate::teams::TeamsVideoEvent) {
+        use crate::teams::TeamsVideoEvent;
+
+        match event {
+            TeamsVideoEvent::Frame { element_id, frame } => {
+                // The front end ignores a picture for an element it does not know.
+                if !self.elements.contains_key(&element_id) {
+                    return;
+                }
+                match self.pictures.iter_mut().find(|(queued, _)| *queued == element_id) {
+                    // The element keeps its place among the pictures.
+                    Some((_, queued)) => *queued = frame,
+                    None => self.pictures.push_back((element_id, frame)),
+                }
+            }
+            TeamsVideoEvent::ElementChanged { element_id, ref state } => {
+                // A picture of the stream the element showed before must not follow the change.
+                if self
+                    .elements
+                    .insert(element_id, state.stream)
+                    .is_some_and(|stream| stream != state.stream)
+                {
+                    self.pictures.retain(|(queued, _)| *queued != element_id);
+                }
+                let last = self
+                    .changes
+                    .iter_mut()
+                    .rev()
+                    .find(|queued| queued.element_id() == element_id);
+                match last {
+                    // The front end applies the latest state alone, so the waiting change takes it in its place.
+                    Some(queued @ TeamsVideoEvent::ElementChanged { .. }) => *queued = event,
+                    _ => self.changes.push_back(event),
+                }
+            }
+            TeamsVideoEvent::ElementRemoved { element_id } => {
+                self.elements.remove(&element_id);
+                self.pictures.retain(|(queued, _)| *queued != element_id);
+                // A waiting change shows nothing the removal leaves on screen, and one waiting removal suffices.
+                self.changes.retain(|queued| {
+                    !matches!(queued, TeamsVideoEvent::ElementChanged { element_id: queued, .. } if *queued == element_id)
+                });
+                let removal_waits = self.changes.iter().any(|queued| queued.element_id() == element_id);
+                if !removal_waits {
+                    self.changes.push_back(event);
+                }
+            }
+        }
+    }
+
+    fn pop(&mut self) -> Option<crate::teams::TeamsVideoEvent> {
+        self.changes.pop_front().or_else(|| {
+            self.pictures
+                .pop_front()
+                .map(|(element_id, frame)| crate::teams::TeamsVideoEvent::Frame { element_id, frame })
+        })
+    }
+}
+
+#[cfg(feature = "teams-webrtc")]
+impl TeamsVideoQueue {
+    fn state(&self) -> std::sync::MutexGuard<'_, TeamsVideoState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn try_pop(&self) -> Option<crate::teams::TeamsVideoEvent> {
+        self.state().pop()
+    }
+
+    async fn recv(&self) -> crate::teams::TeamsVideoEvent {
+        loop {
+            if let Some(event) = self.try_pop() {
+                return event;
+            }
+            self.notify.notified().await;
+        }
+    }
+}
+
+/// Where one connection's Teams video renderer queues its events for the front end.
+///
+/// A sink of an earlier connection queues nothing: the front end forgot that connection's elements, and its element
+/// IDs may be reused.
+#[cfg(feature = "teams-webrtc")]
+pub(crate) struct TeamsVideoSink {
+    queue: Arc<TeamsVideoQueue>,
+    connection: u64,
+}
+
+#[cfg(feature = "teams-webrtc")]
+impl TeamsVideoSink {
+    pub(crate) fn push(&self, event: crate::teams::TeamsVideoEvent) {
+        let mut state = self.queue.state();
+        if state.connection != self.connection {
+            return;
+        }
+        state.push(event);
+        drop(state);
+        self.queue.notify.notify_one();
+    }
+}
+
 /// Sending half of the output-event channel. Dispatches each event by
 /// [`RdpOutputEvent::drop_policy`].
 #[derive(Clone)]
 pub struct OutputEventSender {
     must_deliver: mpsc::Sender<RdpOutputEvent>,
     latest: Arc<LatestSlots>,
+    #[cfg(feature = "teams-webrtc")]
+    teams_video: Arc<TeamsVideoQueue>,
     /// Events raised from synchronous callbacks, waiting for the session loop to deliver them.
     deferred: Arc<Mutex<VecDeque<RdpOutputEvent>>>,
 }
@@ -147,6 +288,8 @@ pub struct OutputEventSender {
 pub struct OutputEventReceiver {
     must_deliver: mpsc::Receiver<RdpOutputEvent>,
     latest: Arc<LatestSlots>,
+    #[cfg(feature = "teams-webrtc")]
+    teams_video: Arc<TeamsVideoQueue>,
 }
 
 /// Creates a bounded output-event channel. `capacity` bounds only the
@@ -159,20 +302,37 @@ pub fn output_channel(capacity: usize) -> (OutputEventSender, OutputEventReceive
         pointer_appearance: LatestSlot::new(),
         pointer_position: LatestSlot::new(),
     });
+    #[cfg(feature = "teams-webrtc")]
+    let teams_video = Arc::new(TeamsVideoQueue::default());
 
     let sender = OutputEventSender {
         must_deliver: must_deliver_tx,
         latest: Arc::clone(&latest),
+        #[cfg(feature = "teams-webrtc")]
+        teams_video: Arc::clone(&teams_video),
         deferred: Arc::default(),
     };
     let receiver = OutputEventReceiver {
         must_deliver: must_deliver_rx,
         latest,
+        #[cfg(feature = "teams-webrtc")]
+        teams_video,
     };
     (sender, receiver)
 }
 
 impl OutputEventSender {
+    /// Starts queuing the Teams video of a new connection, dropping what an earlier one left queued.
+    #[cfg(feature = "teams-webrtc")]
+    pub(crate) fn teams_video_sink(&self) -> TeamsVideoSink {
+        let mut state = self.teams_video.state();
+        state.retire();
+        TeamsVideoSink {
+            queue: Arc::clone(&self.teams_video),
+            connection: state.connection,
+        }
+    }
+
     /// Clears a pending pointer appearance when committing a connection-boundary control event.
     ///
     /// [`OutputEventReceiver::recv`] prioritizes [`DropPolicy::MustDeliver`] over
@@ -188,6 +348,11 @@ impl OutputEventSender {
                 | RdpOutputEvent::ConnectionFailure(_)
         ) {
             let _ = self.latest.pointer_appearance.try_take();
+        }
+        // The front end forgets every Teams video element when the session ends, so nothing queued before may follow.
+        #[cfg(feature = "teams-webrtc")]
+        if crate::teams::overlay::ends_session(event) {
+            self.teams_video.state().retire();
         }
     }
 
@@ -245,7 +410,13 @@ impl OutputEventSender {
     /// For callbacks that run synchronously inside the session loop, such as dynamic channel handlers, which cannot
     /// `.await` and must not lose a [`DropPolicy::MustDeliver`] event to a full channel.
     /// Clones of this sender share one queue.
-    #[cfg(any(feature = "w365", feature = "multipoint"))]
+    #[cfg(any(
+        feature = "w365",
+        feature = "multipoint",
+        feature = "remote-assistance",
+        feature = "rdsredir",
+        all(windows, feature = "wslg")
+    ))]
     pub(crate) fn defer(&self, event: RdpOutputEvent) {
         self.deferred.lock().expect("not poisoned").push_back(event);
     }
@@ -366,8 +537,13 @@ impl OutputEventReceiver {
             Err(mpsc::error::TryRecvError::Disconnected) => return self.drain_latest_or_close(),
         }
 
+        #[cfg(feature = "teams-webrtc")]
+        let teams_video = &self.teams_video;
+        #[cfg(not(feature = "teams-webrtc"))]
+        let teams_video = &();
         tokio::select! {
             payload = self.latest.image.recv() => Some(payload.into()),
+            event = next_teams_video(teams_video) => Some(event),
             payload = self.latest.pointer_appearance.recv() => Some(payload.into()),
             payload = self.latest.pointer_position.recv() => Some(payload.into()),
             event = self.must_deliver.recv() => match event {
@@ -385,6 +561,10 @@ impl OutputEventReceiver {
     /// slot that had a pending value, one per call, the same way a bounded
     /// channel drains multiple queued items over multiple `recv()` calls.
     fn drain_latest_or_close(&self) -> Option<RdpOutputEvent> {
+        #[cfg(feature = "teams-webrtc")]
+        if let Some(event) = self.teams_video.try_pop() {
+            return Some(RdpOutputEvent::TeamsVideo(event));
+        }
         for slot in [
             &self.latest.image,
             &self.latest.pointer_appearance,
@@ -396,4 +576,16 @@ impl OutputEventReceiver {
         }
         None
     }
+}
+
+/// The next Teams video event.
+#[cfg(feature = "teams-webrtc")]
+async fn next_teams_video(queue: &TeamsVideoQueue) -> RdpOutputEvent {
+    RdpOutputEvent::TeamsVideo(queue.recv().await)
+}
+
+/// Never ready: there is no Teams video without the `teams-webrtc` feature.
+#[cfg(not(feature = "teams-webrtc"))]
+async fn next_teams_video(_: &()) -> RdpOutputEvent {
+    core::future::pending().await
 }

@@ -1428,8 +1428,8 @@ mod tests {
         );
     }
 
-    // oracle: scaffold (replay renders the graphics output only, so it must not keep window
-    // updates charged against the compositor budget)
+    // oracle: mutant replay leaving RemoteApp window updates queued against the compositor budget after rendering
+    // the output (the `drain_window_updates` call in `ReplayEgfxChannel::drain_output` removed)
     #[test]
     fn replay_drains_window_updates_while_rendering_the_output() {
         let mut router = ReplayRouter::new(activation()).unwrap();
@@ -1519,6 +1519,8 @@ mod tests {
             )
             .unwrap();
 
+        // oracle: spec MS-RDPEGFX §3.3.5.20 (surface 7 is mapped to a RAIL window and surface 8 to the output by
+        // §3.3.5.15, so only surface 8's pixel reaches the output frame)
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].pixels, [0x44, 0x55, 0x66, 0xff]);
         let pending_window_updates = router

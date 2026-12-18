@@ -135,6 +135,33 @@ pub fn dependencies(sh: &Shell) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Checks each published crate with its dependencies resolved to the lowest versions their requirements accept,
+/// so that a crate relying on more than its declared floor fails here rather than for a downstream user.
+///
+/// `cargo minimal-versions` leaves out unpublished crates and dev-dependencies, which never reach a downstream user,
+/// and checks each crate on its own, so that a feature enabled by another crate does not hide a missing one.
+/// Requirements on workspace crates are not exercised: a dependency with a `path` always resolves to the local crate.
+pub fn minimal_versions(sh: &Shell) -> anyhow::Result<()> {
+    let _s = Section::new("MINIMAL-VERSIONS");
+
+    cargo_install(sh, &CARGO_HACK)?;
+    cargo_install(sh, &CARGO_MINIMAL_VERSIONS)?;
+
+    // `cargo minimal-versions` rewrites `Cargo.toml` files and `Cargo.lock` while it runs and restores them when it exits,
+    // so a run killed before then leaves them modified.
+    // `rustls` gives a TLS backend to the crates that depend on `ironrdp-tls` without one, which do not compile otherwise;
+    // `--ignore-unknown-features` enables it only in the crates that define it.
+    cmd!(
+        sh,
+        "{CARGO} minimal-versions check --workspace --ignore-private --features rustls --ignore-unknown-features --keep-going"
+    )
+    .run()?;
+
+    println!("All good!");
+
+    Ok(())
+}
+
 pub fn capture_files(sh: &Shell) -> anyhow::Result<()> {
     let _s = Section::new("CAPTURE-FILES");
 
@@ -260,9 +287,23 @@ pub fn install(sh: &Shell) -> anyhow::Result<()> {
     Ok(())
 }
 
+// Skip optimization for the two large integration suites but keep their dependencies optimized.
+const CORE_PROFILE: &str = "profile.test.package.ironrdp-testsuite-core.opt-level=0";
+const EXTRA_PROFILE: &str = "profile.test.package.ironrdp-testsuite-extra.opt-level=0";
+
+fn workspace_tests(sh: &Shell) -> xshell::Cmd<'_> {
+    // ActiveX would enable Remote Guard in the feature-off testsuites through Cargo feature unification.
+    cmd!(
+        sh,
+        "{CARGO} test --workspace --exclude ironrdp-activex --locked --config {CORE_PROFILE} --config {EXTRA_PROFILE}"
+    )
+}
+
 pub fn tests_compile(sh: &Shell) -> anyhow::Result<()> {
     let _s = Section::new("TESTS-COMPILE");
-    cmd!(sh, "{CARGO} test --workspace --locked --no-run").run()?;
+    cmd!(sh, "{CARGO} test --locked -p xtask --bin xtask --no-run").run()?;
+    workspace_tests(sh).arg("--no-run").run()?;
+    cmd!(sh, "{CARGO} test -p ironrdp-activex --locked --no-run").run()?;
     cmd!(sh, "{CARGO} test --locked -p ffi --lib --no-run").run()?;
     cmd!(
         sh,
@@ -272,6 +313,31 @@ pub fn tests_compile(sh: &Shell) -> anyhow::Result<()> {
     cmd!(
         sh,
         "{CARGO} test -p ironrdp-tls --test native_tls --features native-tls --locked --no-run"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-server --test tls_provider --features helper,rustls-ring --locked --no-run"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-tls --test rustls_provider --features rustls-ring --locked --no-run"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-tls --test rustls_provider --features rustls --locked --no-run"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-server --test tls_provider --no-default-features --features helper,rustls-ring --locked --no-run"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-server --test tls_provider --no-default-features --features helper --locked --no-run"
     )
     .run()?;
     cmd!(
@@ -306,17 +372,17 @@ pub fn tests_compile(sh: &Shell) -> anyhow::Result<()> {
     .run()?;
     cmd!(
         sh,
-        "{CARGO} test -p ironrdp-testsuite-core --features remote-guard --locked --no-run"
+        "{CARGO} test -p ironrdp-testsuite-core --features remote-guard --locked --config {CORE_PROFILE} --no-run"
     )
     .run()?;
     cmd!(
         sh,
-        "{CARGO} test -p ironrdp-testsuite-extra --features remote-guard --locked --no-run"
+        "{CARGO} test -p ironrdp-testsuite-extra --features remote-guard --locked --config {EXTRA_PROFILE} --no-run"
     )
     .run()?;
     cmd!(
         sh,
-        "{CARGO} test -p ironrdp-egfx -p ironrdp-testsuite-core --features ironrdp-egfx/openh264-bundled,ironrdp-testsuite-core/openh264-bundled --locked --no-run"
+        "{CARGO} test -p ironrdp-egfx -p ironrdp-testsuite-core --features ironrdp-egfx/openh264-bundled,ironrdp-testsuite-core/openh264-bundled --locked --config {CORE_PROFILE} --no-run"
     )
     .run()?;
     println!("All good!");
@@ -324,8 +390,37 @@ pub fn tests_compile(sh: &Shell) -> anyhow::Result<()> {
 }
 
 pub fn tests_run(sh: &Shell) -> anyhow::Result<()> {
-    let _s = Section::new("TESTS-RUN");
-    cmd!(sh, "{CARGO} test --workspace --locked").run()?;
+    cmd!(sh, "{CARGO} test --locked -p xtask --bin xtask").run()?;
+    tests_run_base(sh)?;
+    tests_run_feature_variants(sh)
+}
+
+pub fn tests_run_base(sh: &Shell) -> anyhow::Result<()> {
+    tests_run_workspace(sh)?;
+    tests_run_activex(sh)
+}
+
+pub fn tests_run_workspace(sh: &Shell) -> anyhow::Result<()> {
+    let _s = Section::new("TESTS-RUN-WORKSPACE");
+    workspace_tests(sh).run()?;
+    println!("All good!");
+    Ok(())
+}
+
+pub fn tests_run_activex(sh: &Shell) -> anyhow::Result<()> {
+    let _s = Section::new("TESTS-RUN-ACTIVEX");
+    cmd!(sh, "{CARGO} test -p ironrdp-activex --locked").run()?;
+    println!("All good!");
+    Ok(())
+}
+
+pub fn tests_run_feature_variants(sh: &Shell) -> anyhow::Result<()> {
+    tests_run_package_variants(sh)?;
+    tests_run_testsuite_variants(sh)
+}
+
+pub fn tests_run_package_variants(sh: &Shell) -> anyhow::Result<()> {
+    let _s = Section::new("TESTS-RUN-PACKAGE-VARIANTS");
     cmd!(sh, "{CARGO} test --locked -p ffi --lib").run()?;
     cmd!(
         sh,
@@ -335,6 +430,31 @@ pub fn tests_run(sh: &Shell) -> anyhow::Result<()> {
     cmd!(
         sh,
         "{CARGO} test -p ironrdp-tls --test native_tls --features native-tls --locked"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-server --test tls_provider --features helper,rustls-ring --locked"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-tls --test rustls_provider --features rustls-ring --locked"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-tls --test rustls_provider --features rustls --locked"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-server --test tls_provider --no-default-features --features helper,rustls-ring --locked"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-server --test tls_provider --no-default-features --features helper --locked"
     )
     .run()?;
     cmd!(
@@ -363,14 +483,20 @@ pub fn tests_run(sh: &Shell) -> anyhow::Result<()> {
         "{CARGO} test -p ironrdp-rdpeudp-tokio --features ice,rustls-ring --locked"
     )
     .run()?;
+    println!("All good!");
+    Ok(())
+}
+
+pub fn tests_run_testsuite_variants(sh: &Shell) -> anyhow::Result<()> {
+    let _s = Section::new("TESTS-RUN-TESTSUITE-VARIANTS");
     cmd!(
         sh,
-        "{CARGO} test -p ironrdp-testsuite-core --features remote-guard --locked -- connector::remote_guard"
+        "{CARGO} test -p ironrdp-testsuite-core --features remote-guard --locked --config {CORE_PROFILE} -- connector::remote_guard"
     )
     .run()?;
     cmd!(
         sh,
-        "{CARGO} test -p ironrdp-testsuite-extra --features remote-guard --locked -- client::remote_guard"
+        "{CARGO} test -p ironrdp-testsuite-extra --features remote-guard --locked --config {EXTRA_PROFILE} -- client::remote_guard"
     )
     .run()?;
     // The workspace run leaves `openh264-bundled` off. These run whole targets, so a test
@@ -382,7 +508,7 @@ pub fn tests_run(sh: &Shell) -> anyhow::Result<()> {
     .run()?;
     cmd!(
         sh,
-        "{CARGO} test -p ironrdp-testsuite-core --features openh264-bundled --locked"
+        "{CARGO} test -p ironrdp-testsuite-core --features openh264-bundled --locked --config {CORE_PROFILE}"
     )
     .run()?;
     println!("All good!");

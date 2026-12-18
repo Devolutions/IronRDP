@@ -933,6 +933,8 @@ impl Encode for WaveDataPdu {
 
 impl SvcEncode for WaveDataPdu {}
 
+impl ironrdp_dvc::DvcEncode for WaveDataPdu {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaveConfirmPdu {
     pub timestamp: u16,
@@ -1552,6 +1554,8 @@ impl<'de> Decode<'de> for ServerAudioOutputPdu<'_> {
 }
 
 impl SvcEncode for ServerAudioOutputPdu<'_> {}
+
+impl ironrdp_dvc::DvcEncode for ServerAudioOutputPdu<'_> {}
 
 /// Client Audio Output Channel message (PDU prefixed with `SNDPROLOG`)
 #[derive(Debug, Clone, PartialEq, Eq)]

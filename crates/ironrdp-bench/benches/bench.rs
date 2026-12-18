@@ -3,8 +3,9 @@
 
 use core::num::{NonZeroU16, NonZeroUsize};
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use ironrdp_graphics::color_conversion::to_64x64_ycbcr_tile;
+use ironrdp_graphics::zgfx::{Decompressor, WINDOWS_GRAPHICS_PDUS};
 use ironrdp_pdu::codecs::rfx;
 use ironrdp_server::BitmapUpdate;
 use ironrdp_server::bench::encoder::rfx::{rfx_enc, rfx_enc_tile};
@@ -77,5 +78,44 @@ pub fn to_ycbcr_bench(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, rfx_enc_tile_bench, rfx_enc_bench, to_ycbcr_bench);
+pub fn zgfx_decode_bench(c: &mut Criterion) {
+    let mut decoder = Decompressor::new();
+    let mut out = Vec::new();
+    let mut group = c.benchmark_group("zgfx_decode");
+    let mut bytes = 0;
+    // oracle: reference crates/ironrdp-graphics/src/zgfx/test_assets/decoded.{0..4}.bin
+    for (encoded, expected) in WINDOWS_GRAPHICS_PDUS {
+        out.clear();
+        decoder.decompress(encoded, &mut out).expect("valid Windows capture");
+        assert_eq!(out, expected);
+        bytes += u64::try_from(out.len()).expect("capture length fits in u64");
+    }
+    group.throughput(Throughput::Bytes(bytes));
+    group.bench_function("windows_egfx", |b| {
+        // Each capture sequence starts with an empty history.
+        // Exclude the 2.5 MB history allocation and drop from the timed region.
+        b.iter_batched_ref(
+            Decompressor::new,
+            |decoder| {
+                for (encoded, _) in WINDOWS_GRAPHICS_PDUS {
+                    out.clear();
+                    decoder
+                        .decompress(core::hint::black_box(encoded), &mut out)
+                        .expect("valid Windows capture");
+                    core::hint::black_box(&out);
+                }
+            },
+            BatchSize::PerIteration,
+        );
+    });
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    rfx_enc_tile_bench,
+    rfx_enc_bench,
+    to_ycbcr_bench,
+    zgfx_decode_bench
+);
 criterion_main!(benches);

@@ -16,7 +16,7 @@ use ironrdp_connector::credssp::{CredsspAuth, CredsspSequence};
 use ironrdp_connector::sspi::credssp::{ClientMode, ClientState, CredSspClient, CredSspMode, NStatusCode, TsRequest};
 use ironrdp_connector::sspi::generator::{GeneratorState, NetworkRequest};
 use ironrdp_connector::sspi::ntlm::NtlmConfig;
-use ironrdp_connector::sspi::{AuthIdentity, NegotiateConfig, Username};
+use ironrdp_connector::sspi::{self, AuthIdentity, NegotiateConfig, Username};
 use ironrdp_connector::{
     ConnectorError, ConnectorErrorExt as _, ConnectorErrorKind, ConnectorResult, DesktopSize, Sequence, Written,
     encode_x224_packet,
@@ -26,8 +26,9 @@ use ironrdp_dvc::DrdynvcServer;
 use ironrdp_dvc::pdu::{CreateResponsePdu, CreationStatus, DrdynvcClientPdu};
 use ironrdp_echo::server::EchoServer;
 use ironrdp_pdu::gcc::{
-    ClientCoreOptionalData, ClientEarlyCapabilityFlags, ClientMessageChannelData, ClientMonitorData, Monitor,
-    MonitorFlags, MultiTransportChannelData, MultiTransportFlags,
+    ClientCoreOptionalData, ClientEarlyCapabilityFlags, ClientMessageChannelData, ClientMonitorData,
+    ClientMonitorExtendedData, ExtendedMonitorInfo, Monitor, MonitorFlags, MonitorOrientation,
+    MultiTransportChannelData, MultiTransportFlags,
 };
 use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags as FastPathKeyboardFlags};
 use ironrdp_pdu::input::scan_code::KeyboardFlags as ScanCodeFlags;
@@ -37,7 +38,8 @@ use ironrdp_pdu::nego::{self, SecurityProtocol};
 use ironrdp_pdu::rdp::ClientInfoPdu;
 use ironrdp_pdu::rdp::capability_sets::{CapabilitySet, Rail, RailSupportLevel, WindowList, WindowSupportLevel};
 use ironrdp_pdu::rdp::client_info::{
-    ClientAutoReconnect, ClientInfoFlags, CompressionType, Credentials, ExtendedClientOptionalInfo, PerformanceFlags,
+    ClientAutoReconnect, ClientInfo, ClientInfoFlags, CompressionType, Credentials, DynamicTimeZone,
+    ExtendedClientOptionalInfo, PerformanceFlags,
 };
 use ironrdp_pdu::rdp::finalization_messages::{ControlAction, ControlPdu, SynchronizePdu};
 use ironrdp_pdu::rdp::headers::{
@@ -334,6 +336,19 @@ fn drive_to_secure_settings_exchange_with_client_info(
     client_blocks: ironrdp_pdu::gcc::ClientGccBlocks,
     client_info: &[u8],
 ) -> (u16, u16, Option<u16>, Option<MultiTransportFlags>) {
+    let ids @ (user_channel_id, io_channel_id, ..) = drive_to_client_info(acceptor, client_blocks);
+    // The Client Info PDU on the I/O channel.
+    let client_info = encode_send_data_request(user_channel_id, io_channel_id, client_info);
+    acceptor.step(&client_info, None, &mut WriteBuf::new()).unwrap();
+    ids
+}
+
+/// Drives a fresh acceptor from the Connection Request to the Secure Settings Exchange, where it waits for the
+/// client's Client Info PDU, and returns the user, I/O and message channel ids and the server's multitransport flags.
+fn drive_to_client_info(
+    acceptor: &mut Acceptor,
+    client_blocks: ironrdp_pdu::gcc::ClientGccBlocks,
+) -> (u16, u16, Option<u16>, Option<MultiTransportFlags>) {
     let request_bytes = encode_connection_request(SecurityProtocol::SSL);
     acceptor.step(&request_bytes, None, &mut WriteBuf::new()).unwrap();
     acceptor.step(&[], None, &mut WriteBuf::new()).unwrap();
@@ -392,11 +407,8 @@ fn drive_to_secure_settings_exchange_with_client_info(
         acceptor.step(&[], None, &mut WriteBuf::new()).unwrap();
     }
 
-    // RdpSecurityCommencement (no input) -> SecureSettingsExchange, then the
-    // Client Info PDU on the I/O channel.
+    // RdpSecurityCommencement (no input) -> SecureSettingsExchange.
     acceptor.step(&[], None, &mut WriteBuf::new()).unwrap();
-    let client_info = encode_send_data_request(user_channel_id, io_channel_id, client_info);
-    acceptor.step(&client_info, None, &mut WriteBuf::new()).unwrap();
 
     (
         user_channel_id,
@@ -581,10 +593,9 @@ fn rail_reactivation_preserves_client_info_and_reconfirms_window_support() {
     let confirm = rail_confirm(capabilities, user, io);
     acceptor.step(&confirm, None, &mut WriteBuf::new()).unwrap();
     complete_finalization(&mut acceptor, user, io);
-    let result = acceptor.get_result().unwrap();
+    acceptor.get_result().unwrap();
     let mut acceptor = Acceptor::new_deactivation_reactivation(
         acceptor,
-        result.static_channels,
         DesktopSize {
             width: 1280,
             height: 720,
@@ -1008,15 +1019,57 @@ fn multitransport_not_offered_when_client_does_not_reciprocate() {
     assert!(acceptor.multitransport_request().is_none());
 }
 
+/// A server that asks for lossy UDP (`UdpFecL`) and offers it gets a lossy request on the
+/// message channel when the client supports it, MS-RDPBCGR 2.2.15.1.
+#[test]
+fn multitransport_request_asks_for_the_chosen_lossy_transport() {
+    let lossy = MultiTransportFlags::TRANSPORT_TYPE_UDP_FECL;
+    let mut acceptor = multitransport_acceptor(Some(lossy));
+    acceptor.set_multitransport_requested_protocol(RequestedProtocol::UdpFecL);
+
+    let client_blocks = client_gcc_with_message_channel_and_multitransport(Some(lossy));
+    let (_, _, message_channel_id, server_multitransport) =
+        drive_to_secure_settings_exchange(&mut acceptor, client_blocks);
+    let message_channel_id = message_channel_id.expect("message channel negotiated");
+    assert_eq!(server_multitransport, Some(lossy));
+
+    acceptor.step(&[], None, &mut WriteBuf::new()).unwrap(); // LicensingExchange
+    let mut output = WriteBuf::new();
+    let written = acceptor.step(&[], None, &mut output).unwrap(); // MultitransportBootstrapping
+    assert!(!matches!(written, Written::Nothing), "expected the request to be sent");
+
+    let sent_request = acceptor.multitransport_request().expect("request recorded").clone();
+    assert_eq!(sent_request.requested_protocol, RequestedProtocol::UdpFecL);
+    let ctx = mcs::decode_send_data_indication(output.filled()).unwrap();
+    assert_eq!(ctx.channel_id, message_channel_id);
+    assert_eq!(decode::<MultitransportRequestPdu>(ctx.user_data).unwrap(), sent_request);
+}
+
+/// A lossy request goes out only to a client that supports lossy UDP: one that advertises
+/// reliable UDP alone gets no request, even though the server offered both.
+#[test]
+fn multitransport_lossy_request_needs_client_support_for_lossy() {
+    let both = MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR | MultiTransportFlags::TRANSPORT_TYPE_UDP_FECL;
+    let mut acceptor = multitransport_acceptor(Some(both));
+    acceptor.set_multitransport_requested_protocol(RequestedProtocol::UdpFecL);
+
+    let client_blocks =
+        client_gcc_with_message_channel_and_multitransport(Some(MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR));
+    drive_to_secure_settings_exchange(&mut acceptor, client_blocks);
+
+    acceptor.step(&[], None, &mut WriteBuf::new()).unwrap(); // LicensingExchange
+    let written = acceptor.step(&[], None, &mut WriteBuf::new()).unwrap(); // MultitransportBootstrapping
+    assert!(matches!(written, Written::Nothing));
+    assert!(acceptor.multitransport_request().is_none());
+}
+
 /// Drives a fresh acceptor through the whole connection sequence, from the Connection Request to `Connected`, with
 /// `monitors` sent as the client's GCC [2.2.1.3.6] Client Monitor Data (TS_UD_CS_MONITOR), or with no such block
 /// when `None`.
 ///
 /// [2.2.1.3.6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a8029f8e-01e1-4f19-af67-bcad5bdef624
 fn accept(monitors: Option<Vec<Monitor>>) -> Acceptor {
-    let mut client_blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
-    client_blocks.network = None;
-    client_blocks.monitor = monitors.map(|monitors| ClientMonitorData { monitors });
+    let client_blocks = client_blocks_with_monitors(monitors);
     let mut acceptor = multitransport_acceptor(None);
 
     let (user_channel_id, io_channel_id, ..) = drive_to_secure_settings_exchange(&mut acceptor, client_blocks);
@@ -1106,10 +1159,17 @@ fn finish_finalization(sequence: &mut impl Sequence, user_channel_id: u16, io_ch
 
 /// Returns the monitors the acceptor hands back in its result after [`accept`] with `monitors`.
 fn client_monitors_after_accepting(monitors: Option<Vec<Monitor>>) -> Vec<Monitor> {
+    accepted(client_blocks_with_monitors(monitors), &CLIENT_INFO_PDU_BUFFER)
+        .1
+        .client_monitors
+}
+
+/// The client's GCC blocks with no optional ones but `monitors` as its Client Monitor Data. `None` leaves the block out.
+fn client_blocks_with_monitors(monitors: Option<Vec<Monitor>>) -> ironrdp_pdu::gcc::ClientGccBlocks {
     let mut client_blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
     client_blocks.network = None;
     client_blocks.monitor = monitors.map(|monitors| ClientMonitorData { monitors });
-    accepted(client_blocks, &CLIENT_INFO_PDU_BUFFER).1.client_monitors
+    client_blocks
 }
 
 /// The client's monitors reach `AcceptorResult::client_monitors` as sent,
@@ -1139,6 +1199,103 @@ fn client_monitor_data_is_kept_in_the_order_sent() {
 #[test]
 fn a_client_without_monitor_data_announces_no_monitors() {
     assert!(client_monitors_after_accepting(None).is_empty());
+}
+
+/// The size the client asked for in its Client Core Data reaches the result as sent, although the acceptor announces
+/// its own, and a reactivation keeps it.
+// oracle: spec MS-RDPBCGR §2.2.1.3.2 (desktopWidth, desktopHeight)
+#[test]
+fn the_requested_desktop_size_is_kept_beside_the_servers() {
+    let requested = DesktopSize {
+        width: 1170,
+        height: 2532,
+    };
+    let mut client_blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
+    client_blocks.network = None;
+    client_blocks.core.desktop_width = requested.width;
+    client_blocks.core.desktop_height = requested.height;
+
+    let (acceptor, result, user_channel_id, io_channel_id) = accepted(client_blocks, &CLIENT_INFO_PDU_BUFFER);
+    assert_eq!(result.client_desktop_size, requested);
+
+    let mut acceptor =
+        Acceptor::new_deactivation_reactivation(acceptor, DESKTOP_SIZE).expect("rebuild the acceptor for reactivation");
+    let reactivated = result_after_activation(&mut acceptor, user_channel_id, io_channel_id);
+    assert_eq!(reactivated.client_desktop_size, requested);
+}
+
+/// `count` entries of Client Monitor Extended Data, each with its own physical width.
+fn monitors_ex(count: u32) -> Vec<ExtendedMonitorInfo> {
+    (0..count)
+        .map(|index| ExtendedMonitorInfo {
+            physical_width: 300 + index,
+            physical_height: 200,
+            orientation: MonitorOrientation::Landscape,
+            desktop_scale_factor: 150,
+            device_scale_factor: 140,
+        })
+        .collect()
+}
+
+/// The client's GCC blocks with `monitors` monitors in its Client Monitor Data and `extended` entries in its Client
+/// Monitor Extended Data. `None` leaves the block out.
+fn client_blocks_with_monitor_counts(
+    monitors: Option<usize>,
+    extended: Option<u32>,
+) -> ironrdp_pdu::gcc::ClientGccBlocks {
+    let monitor = Monitor {
+        left: 0,
+        top: 0,
+        right: 1279,
+        bottom: 799,
+        flags: MonitorFlags::empty(),
+    };
+    let mut client_blocks = client_blocks_with_monitors(monitors.map(|count| vec![monitor; count]));
+    client_blocks.monitor_extended = extended.map(|count| ClientMonitorExtendedData {
+        extended_monitors_info: monitors_ex(count),
+    });
+    client_blocks
+}
+
+/// MS-RDPBCGR [2.2.1.3.10] Client Monitor Extended Data (TS_UD_CS_MONITOR_EX): `monitorCount` MUST be the same as in
+/// the Client Monitor Data, whose monitors the entries describe. The acceptor hands the entries back as sent when it
+/// is, and none when it is not.
+///
+/// [2.2.1.3.10]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfaf8842-c20c-4626-bd3b-8b7d0463bc0f
+#[rstest::rstest]
+// oracle: spec MS-RDPBCGR §2.2.1.3.10
+#[case::one_entry_per_monitor(Some(2), Some(2), 2)]
+// oracle: mutant reporting entries the client did not send, or sent with another count than its monitors
+#[case::no_extended_data(Some(2), None, 0)]
+#[case::fewer_entries_than_monitors(Some(2), Some(1), 0)]
+#[case::more_entries_than_monitors(Some(1), Some(2), 0)]
+#[case::no_monitor_data(None, Some(1), 0)]
+fn client_monitors_ex_are_reported_only_with_one_entry_per_monitor(
+    #[case] monitors: Option<usize>,
+    #[case] extended: Option<u32>,
+    #[case] expected: u32,
+) {
+    let client_blocks = client_blocks_with_monitor_counts(monitors, extended);
+    let (_, result, ..) = accepted(client_blocks, &CLIENT_INFO_PDU_BUFFER);
+    assert_eq!(result.client_monitors_ex, monitors_ex(expected));
+}
+
+/// An MS-RDPBCGR [1.3.1.3] Deactivation-Reactivation Sequence doesn't resend the GCC blocks, so the reactivated
+/// acceptor hands back the Client Monitor Extended Data the client sent the first time.
+///
+/// [1.3.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfc234ce-481a-4674-9a5d-2a7bafb14432
+// oracle: mutant dropping the Client Monitor Extended Data on reactivation
+#[test]
+fn client_monitors_ex_survive_reactivation() {
+    let client_blocks = client_blocks_with_monitor_counts(Some(2), Some(2));
+    let (acceptor, _, user_channel_id, io_channel_id) = accepted(client_blocks, &CLIENT_INFO_PDU_BUFFER);
+
+    let mut acceptor =
+        Acceptor::new_deactivation_reactivation(acceptor, DESKTOP_SIZE).expect("rebuild the acceptor for reactivation");
+    let result = result_after_activation(&mut acceptor, user_channel_id, io_channel_id);
+
+    assert!(result.reactivation);
+    assert_eq!(result.client_monitors_ex, monitors_ex(2));
 }
 
 fn complete_activation(acceptor: &mut Acceptor, user_channel_id: u16, io_channel_id: u16) {
@@ -1189,12 +1346,9 @@ fn reactivating_dvc_acceptor() -> (Acceptor, u16, u16, Vec<u8>) {
     }
     complete_activation(&mut acceptor, user, io);
     let mut result = acceptor.get_result().unwrap();
-    let channel_id = result
-        .static_channels
-        .get_channel_id_by_type::<DrdynvcServer>()
-        .unwrap();
-    let dvc = result
-        .static_channels
+    let static_channels = result.static_channels.as_mut().unwrap();
+    let channel_id = static_channels.get_channel_id_by_type::<DrdynvcServer>().unwrap();
+    let dvc = static_channels
         .get_by_type_mut::<DrdynvcServer>()
         .unwrap()
         .channel_processor_downcast_mut::<DrdynvcServer>()
@@ -1211,7 +1365,7 @@ fn reactivating_dvc_acceptor() -> (Acceptor, u16, u16, Vec<u8>) {
         user,
     )
     .unwrap();
-    let mut acceptor = Acceptor::new_deactivation_reactivation(acceptor, result.static_channels, desktop).unwrap();
+    let mut acceptor = Acceptor::new_deactivation_reactivation(acceptor, desktop).unwrap();
     acceptor.step(&[], None, &mut WriteBuf::new()).unwrap();
     (acceptor, user, io, reply)
 }
@@ -1301,19 +1455,23 @@ fn reactivation_backlog_rejects_frames_beyond_sixteen_mib() {
     assert!(error.to_string().contains("backlog"));
 }
 
-/// The encoded Client Info PDU of [`CLIENT_INFO_UNICODE`] with `flags` added, and the flags it then carries.
-fn client_info_with_flags(flags: ClientInfoFlags) -> (Vec<u8>, ClientInfoFlags) {
-    let mut client_info = CLIENT_INFO_UNICODE.clone();
-    client_info.flags |= flags;
-    let sent = client_info.flags;
-    let pdu = encode_vec(&ClientInfoPdu {
+/// The encoded Client Info PDU that carries `client_info`.
+fn client_info_pdu(client_info: ClientInfo) -> Vec<u8> {
+    encode_vec(&ClientInfoPdu {
         security_header: BasicSecurityHeader {
             flags: BasicSecurityHeaderFlags::INFO_PKT,
         },
         client_info,
     })
-    .unwrap();
-    (pdu, sent)
+    .unwrap()
+}
+
+/// The encoded Client Info PDU of [`CLIENT_INFO_UNICODE`] with `flags` added, and the flags it then carries.
+fn client_info_with_flags(flags: ClientInfoFlags) -> (Vec<u8>, ClientInfoFlags) {
+    let mut client_info = CLIENT_INFO_UNICODE.clone();
+    client_info.flags |= flags;
+    let sent = client_info.flags;
+    (client_info_pdu(client_info), sent)
 }
 
 /// The flags of the client's Info Packet, MS-RDPBCGR [2.2.1.11.1.1] Info Packet (TS_INFO_PACKET), reach
@@ -1386,7 +1544,7 @@ fn a_cookie_attempt_keeps_its_credentials_until_the_server_takes_them() {
     assert_eq!(
         acceptor
             .take_received_credentials()
-            .map(|received| received.credentials.username),
+            .map(|received| received.credentials.username.clone()),
         Some(username)
     );
     // oracle: mutant take_received_credentials leaving the credentials in the acceptor
@@ -1406,10 +1564,10 @@ fn client_info_flags_survive_reactivation() {
 
     let mut client_blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
     client_blocks.network = None;
-    let (acceptor, result, user_channel_id, io_channel_id) = accepted(client_blocks, &client_info);
+    let (acceptor, _, user_channel_id, io_channel_id) = accepted(client_blocks, &client_info);
 
-    let mut acceptor = Acceptor::new_deactivation_reactivation(acceptor, result.static_channels, DESKTOP_SIZE)
-        .expect("rebuild the acceptor for reactivation");
+    let mut acceptor =
+        Acceptor::new_deactivation_reactivation(acceptor, DESKTOP_SIZE).expect("rebuild the acceptor for reactivation");
     let result = result_after_activation(&mut acceptor, user_channel_id, io_channel_id);
 
     assert!(result.reactivation);
@@ -1430,12 +1588,132 @@ fn timezone_info_is_kept_and_survives_reactivation() {
     let (acceptor, result, user_channel_id, io_channel_id) = accepted(client_blocks, &CLIENT_INFO_PDU_BUFFER);
     assert_eq!(result.timezone_info.as_ref(), Some(&expected));
 
-    let mut acceptor = Acceptor::new_deactivation_reactivation(acceptor, result.static_channels, DESKTOP_SIZE)
-        .expect("rebuild the acceptor for reactivation");
+    let mut acceptor =
+        Acceptor::new_deactivation_reactivation(acceptor, DESKTOP_SIZE).expect("rebuild the acceptor for reactivation");
     let result = result_after_activation(&mut acceptor, user_channel_id, io_channel_id);
 
     assert!(result.reactivation);
     assert_eq!(result.timezone_info, Some(expected));
+}
+
+/// [`CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS`], without a network block, announcing `RNS_UD_CS_SUPPORT_DYNAMIC_TIME_ZONE`
+/// when `dynamic_time_zone` is set.
+fn client_blocks_with_dynamic_time_zone_support(dynamic_time_zone: bool) -> ironrdp_pdu::gcc::ClientGccBlocks {
+    let mut client_blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
+    client_blocks.network = None;
+    let early_capability_flags = client_blocks
+        .core
+        .optional_data
+        .early_capability_flags
+        .get_or_insert_with(ClientEarlyCapabilityFlags::empty);
+    early_capability_flags.set(ClientEarlyCapabilityFlags::SUPPORT_DYNAMIC_TIME_ZONE, dynamic_time_zone);
+    client_blocks
+}
+
+/// The early capability flags of the acceptor's Server Core Data in answer to `client_blocks`.
+fn server_early_capability_flags(
+    client_blocks: ironrdp_pdu::gcc::ClientGccBlocks,
+) -> Option<ironrdp_pdu::gcc::ServerEarlyCapabilityFlags> {
+    let mut acceptor = tls_acceptor();
+    let request_bytes = encode_connection_request(SecurityProtocol::SSL);
+    acceptor.step(&request_bytes, None, &mut WriteBuf::new()).unwrap();
+    acceptor.step(&[], None, &mut WriteBuf::new()).unwrap();
+    acceptor.mark_security_upgrade_as_done();
+
+    let mut initial = WriteBuf::new();
+    encode_x224_packet(&ConnectInitial::with_gcc_blocks(client_blocks).unwrap(), &mut initial).unwrap();
+    acceptor.step(initial.filled(), None, &mut WriteBuf::new()).unwrap();
+
+    let mut output = WriteBuf::new();
+    acceptor.step(&[], None, &mut output).unwrap();
+    let payload = decode::<X224<X224Data<'_>>>(output.filled()).unwrap().0;
+    let response = decode::<mcs::ConnectResponse>(payload.data.as_ref()).unwrap();
+    response
+        .conference_create_response
+        .gcc_blocks()
+        .core
+        .optional_data
+        .early_capability_flags
+}
+
+/// The acceptor takes the Dynamic DST fields from any client that announces it can send them.
+// oracle: spec MS-RDPBCGR §2.2.1.4.2 (RNS_UD_SC_DYNAMIC_DST_SUPPORTED: the server supports Dynamic DST)
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:libfreerdp/core/gcc.c (a server announces it only to a client that announces RNS_UD_CS_SUPPORT_DYNAMIC_TIME_ZONE)
+#[test]
+fn server_core_data_announces_dynamic_dst_to_a_client_that_supports_it() {
+    let flag = ironrdp_pdu::gcc::ServerEarlyCapabilityFlags::DYNAMIC_DST_SUPPORTED;
+
+    let with = server_early_capability_flags(client_blocks_with_dynamic_time_zone_support(true));
+    let without = server_early_capability_flags(client_blocks_with_dynamic_time_zone_support(false));
+
+    assert!(with.is_some_and(|flags| flags.contains(flag)));
+    assert!(!without.is_some_and(|flags| flags.contains(flag)));
+}
+
+// oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1 (the client sends its Dynamic DST time zone in the Extended Info Packet)
+#[test]
+fn dynamic_time_zone_is_kept_as_sent() {
+    let sent = DynamicTimeZone {
+        key_name: "Eastern Standard Time".to_owned(),
+        daylight_time_disabled: true,
+    };
+    let mut client_info = CLIENT_INFO_UNICODE.clone();
+    client_info.extra_info.optional_data = ExtendedClientOptionalInfo::builder()
+        .timezone(Default::default())
+        .session_id(0)
+        .performance_flags(PerformanceFlags::empty())
+        .dynamic_time_zone(sent.clone())
+        .build();
+
+    let (_, result, ..) = accepted(
+        client_blocks_with_dynamic_time_zone_support(true),
+        &client_info_pdu(client_info),
+    );
+
+    assert_eq!(result.dynamic_time_zone, Some(sent));
+}
+
+/// The encoded Client Info PDU of [`CLIENT_INFO_UNICODE`] with an `AlternateShell` and a `WorkingDir`.
+fn client_info_with_shell_and_work_dir() -> Vec<u8> {
+    let mut client_info = CLIENT_INFO_UNICODE.clone();
+    client_info.alternate_shell = "curtain".to_owned();
+    client_info.work_dir = "C:\\work".to_owned();
+    client_info_pdu(client_info)
+}
+
+/// The `AlternateShell` and `WorkingDir` of the client's Info Packet, MS-RDPBCGR [2.2.1.11.1.1], reach the
+/// `AcceptorResult` as sent.
+///
+/// [2.2.1.11.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
+// oracle: spec MS-RDPBCGR §2.2.1.11.1.1
+#[test]
+fn alternate_shell_and_work_dir_are_kept_as_sent() {
+    let mut client_blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
+    client_blocks.network = None;
+    let (_, result, _, _) = accepted(client_blocks, &client_info_with_shell_and_work_dir());
+
+    assert_eq!(result.alternate_shell, "curtain");
+    assert_eq!(result.work_dir, "C:\\work");
+}
+
+/// An MS-RDPBCGR [1.3.1.3] Deactivation-Reactivation Sequence doesn't resend the Client Info PDU, so the reactivated
+/// acceptor hands back the `AlternateShell` and `WorkingDir` the client sent the first time.
+///
+/// [1.3.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfc234ce-481a-4674-9a5d-2a7bafb14432
+// oracle: spec MS-RDPBCGR §1.3.1.3
+#[test]
+fn alternate_shell_and_work_dir_survive_reactivation() {
+    let mut client_blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
+    client_blocks.network = None;
+    let (acceptor, _, user_channel_id, io_channel_id) = accepted(client_blocks, &client_info_with_shell_and_work_dir());
+
+    let mut acceptor =
+        Acceptor::new_deactivation_reactivation(acceptor, DESKTOP_SIZE).expect("rebuild the acceptor for reactivation");
+    let result = result_after_activation(&mut acceptor, user_channel_id, io_channel_id);
+
+    assert!(result.reactivation);
+    assert_eq!(result.alternate_shell, "curtain");
+    assert_eq!(result.work_dir, "C:\\work");
 }
 
 /// The client's GCC blocks with `desktop` and `device` as the `desktopScaleFactor` and `deviceScaleFactor` of its
@@ -1488,10 +1766,10 @@ fn scale_factors_are_reported_only_as_a_valid_pair(
 #[test]
 fn scale_factors_survive_reactivation() {
     let client_blocks = client_blocks_with_scale_factors(Some(200), Some(140));
-    let (acceptor, result, user_channel_id, io_channel_id) = accepted(client_blocks, &CLIENT_INFO_PDU_BUFFER);
+    let (acceptor, _, user_channel_id, io_channel_id) = accepted(client_blocks, &CLIENT_INFO_PDU_BUFFER);
 
-    let mut acceptor = Acceptor::new_deactivation_reactivation(acceptor, result.static_channels, DESKTOP_SIZE)
-        .expect("rebuild the acceptor for reactivation");
+    let mut acceptor =
+        Acceptor::new_deactivation_reactivation(acceptor, DESKTOP_SIZE).expect("rebuild the acceptor for reactivation");
     let result = result_after_activation(&mut acceptor, user_channel_id, io_channel_id);
 
     assert!(result.reactivation);
@@ -1582,6 +1860,29 @@ fn client_credssp_message(client: &mut CredsspSequence, request: TsRequest) -> V
     buf.filled().to_vec()
 }
 
+/// Builds the connector's CredSSP client, which sends bare NTLM, and returns it with its first message.
+fn bare_credssp_client(
+    username: &str,
+    password: &str,
+    protocol: SecurityProtocol,
+    public_key: &[u8],
+) -> (CredsspSequence, Vec<u8>) {
+    let (mut client, request) = CredsspSequence::init(
+        ironrdp_connector::Credentials::UsernamePassword {
+            username: username.to_owned(),
+            password: password.to_owned(),
+        },
+        None,
+        protocol,
+        "server.example.com".to_owned().into(),
+        public_key.to_vec(),
+        CredsspAuth::Ntlm,
+    )
+    .unwrap();
+    let message = client_credssp_message(&mut client, request);
+    (client, message)
+}
+
 /// Builds a CredSSP client that wraps NTLM in SPNEGO, as mstsc does.
 /// The connector's client sends bare NTLM instead.
 fn spnego_credssp_client(username: &str, password: &str, public_key: &[u8]) -> CredSspClient {
@@ -1593,11 +1894,11 @@ fn spnego_credssp_client(username: &str, password: &str, public_key: &[u8]) -> C
         }
         .into(),
         CredSspMode::WithCredentials,
-        ClientMode::Negotiate(NegotiateConfig {
-            protocol_config: Box::new(NtlmConfig::default()),
-            package_list: Some("!kerberos,!pku2u".to_owned()),
-            client_computer_name: "client.example.com".to_owned(),
-        }),
+        ClientMode::Negotiate(NegotiateConfig::new(
+            Box::new(NtlmConfig::default()),
+            Some("!kerberos,!pku2u".to_owned()),
+            "client.example.com".to_owned(),
+        )),
         "TERMSRV/server.example.com".to_owned(),
     )
     .unwrap()
@@ -2055,19 +2356,7 @@ async fn credssp_authorization_uses_selected_protocol(
 ) {
     let mut acceptor = negotiated_acceptor(protocol);
     let public_key = vec![0x42; 32];
-    let (mut client, request) = CredsspSequence::init(
-        ironrdp_connector::Credentials::UsernamePassword {
-            username: username.to_owned(),
-            password: "secret".to_owned(),
-        },
-        None,
-        protocol,
-        "server.example.com".to_owned().into(),
-        public_key.clone(),
-        CredsspAuth::Ntlm,
-    )
-    .unwrap();
-    let first_message = client_credssp_message(&mut client, request);
+    let (client, first_message) = bare_credssp_client(username, "secret", protocol, &public_key);
     let mut framed = Framed::<HandshakeStream>::new(HandshakeStream {
         incoming: [first_message].into(),
         credssp_client: Some(client),
@@ -2162,19 +2451,7 @@ async fn credssp_failed_logon_is_reported_as_logon_failure(
 ) {
     let mut acceptor = negotiated_acceptor(protocol);
     let public_key = vec![0x42; 32];
-    let (mut client, request) = CredsspSequence::init(
-        ironrdp_connector::Credentials::UsernamePassword {
-            username: username.to_owned(),
-            password: password.to_owned(),
-        },
-        None,
-        protocol,
-        "server.example.com".to_owned().into(),
-        public_key.clone(),
-        CredsspAuth::Ntlm,
-    )
-    .unwrap();
-    let first_message = client_credssp_message(&mut client, request);
+    let (client, first_message) = bare_credssp_client(username, password, protocol, &public_key);
     let mut framed = Framed::<HandshakeStream>::new(HandshakeStream {
         incoming: [first_message].into(),
         credssp_client: Some(client),
@@ -2203,6 +2480,786 @@ async fn credssp_failed_logon_is_reported_as_logon_failure(
     }
     let ts_request = TsRequest::from_buffer(writes.next().unwrap()).unwrap();
     assert_eq!(ts_request.error_code, Some(NStatusCode::LOGON_FAILURE));
+}
+
+/// A refused logon reports the refusal status in errorCode, also for credentials that are correct,
+/// so that the client can tell the user why.
+// oracle: spec MS-CSSP §2.2.1 (errorCode carries the NTSTATUS failure code for versions 3, 4 and 6)
+// oracle: reference mstsc on Windows 10 22H2 shows "the user account has been locked" for STATUS_ACCOUNT_LOCKED_OUT
+#[rstest::rstest]
+#[tokio::test]
+async fn credssp_refused_logon_reports_the_refusal_status(
+    #[values(SecurityProtocol::HYBRID, SecurityProtocol::HYBRID_EX)] protocol: SecurityProtocol,
+) {
+    let mut acceptor = negotiated_acceptor(protocol);
+    acceptor.refuse_logon(NStatusCode::ACCOUNT_LOCKED_OUT);
+    let public_key = vec![0x42; 32];
+    let (client, first_message) = bare_credssp_client("alice", "secret", protocol, &public_key);
+    let mut framed = Framed::<HandshakeStream>::new(HandshakeStream {
+        incoming: [first_message].into(),
+        credssp_client: Some(client),
+        ..HandshakeStream::default()
+    });
+    let outgoing = Rc::clone(&framed.get_inner().0.outgoing);
+    let mut handler = SetupHandler::default();
+    let result = accept_credssp_with(
+        &mut framed,
+        &mut acceptor,
+        &mut NoNetwork,
+        "client.example.com".to_owned().into(),
+        public_key,
+        None,
+        &mut handler,
+    )
+    .await;
+
+    assert!(result.is_err(), "the logon should be refused");
+    assert!(handler.received.is_empty());
+
+    let outgoing = outgoing.borrow();
+    let mut writes = outgoing.iter().rev();
+    if protocol == SecurityProtocol::HYBRID_EX {
+        // oracle: spec MS-RDPBCGR §2.2.10.2 (Early User Authorization Result PDU, AUTHZ_ACCESS_DENIED)
+        assert_eq!(writes.next().unwrap(), &5u32.to_le_bytes());
+    }
+    let ts_request = TsRequest::from_buffer(writes.next().unwrap()).unwrap();
+    assert_eq!(ts_request.error_code, Some(NStatusCode::ACCOUNT_LOCKED_OUT));
+}
+
+/// Alice and Bob, the accounts the several-credentials tests accept.
+fn two_accounts() -> Vec<Credentials> {
+    vec![
+        Credentials {
+            username: "alice".to_owned(),
+            password: "secret".to_owned(),
+            domain: None,
+        },
+        Credentials {
+            username: "bob".to_owned(),
+            password: "hunter2".to_owned(),
+            domain: None,
+        },
+    ]
+}
+
+/// Runs a CredSSP logon as `username` / `password` against an acceptor that accepts `accounts`, and returns the
+/// result with the setup handler that saw it.
+async fn credssp_logon(
+    protocol: SecurityProtocol,
+    accounts: Vec<Credentials>,
+    username: &str,
+    password: &str,
+) -> (ConnectorResult<()>, SetupHandler) {
+    let mut acceptor = negotiated_acceptor_expecting(protocol, None);
+    acceptor.set_credential_list(accounts);
+    credssp_logon_on(&mut acceptor, protocol, username, password).await
+}
+
+/// Like [`credssp_logon`], against an acceptor the caller set up and keeps.
+async fn credssp_logon_on(
+    acceptor: &mut Acceptor,
+    protocol: SecurityProtocol,
+    username: &str,
+    password: &str,
+) -> (ConnectorResult<()>, SetupHandler) {
+    let public_key = vec![0x42; 32];
+    let (client, first_message) = bare_credssp_client(username, password, protocol, &public_key);
+    let mut framed = Framed::<HandshakeStream>::new(HandshakeStream {
+        incoming: [first_message].into(),
+        credssp_client: Some(client),
+        ..HandshakeStream::default()
+    });
+    let mut handler = SetupHandler::default();
+    let result = accept_credssp_with(
+        &mut framed,
+        acceptor,
+        &mut NoNetwork,
+        "client.example.com".to_owned().into(),
+        public_key,
+        None,
+        &mut handler,
+    )
+    .await;
+    (result, handler)
+}
+
+/// With several accepted credentials, CredSSP checks the password against the entry with the
+/// client's user name, and only that one.
+// oracle: mutant CredSSP checking only the first entry, or checking the password against any entry
+#[rstest::rstest]
+#[case::first_user("alice", "secret", true)]
+#[case::second_user("bob", "hunter2", true)]
+#[case::other_users_password("bob", "secret", false)]
+#[case::unknown_user("carol", "secret", false)]
+#[tokio::test]
+async fn credssp_accepts_any_of_several_credentials(
+    #[case] username: &str,
+    #[case] password: &str,
+    #[case] accepted: bool,
+    #[values(SecurityProtocol::HYBRID, SecurityProtocol::HYBRID_EX)] protocol: SecurityProtocol,
+) {
+    let (result, _) = credssp_logon(protocol, two_accounts(), username, password).await;
+    assert_eq!(result.is_ok(), accepted, "{result:?}");
+}
+
+/// With HYBRID_EX the credentials CredSSP delegates reach the setup handler, and they are those of the account the
+/// client logged on as, not the first one listed.
+// oracle: mutant CredSSP delegating the first entry instead of the one the client logged on as
+#[tokio::test]
+async fn credssp_hands_the_matching_account_to_the_handler() {
+    let (result, handler) = credssp_logon(SecurityProtocol::HYBRID_EX, two_accounts(), "bob", "hunter2").await;
+
+    result.unwrap();
+    assert_eq!(handler.received.len(), 1);
+    assert_eq!(handler.received[0].credentials.username, "bob");
+    assert_eq!(handler.received[0].credentials.password, "hunter2");
+}
+
+/// A logon refused against several accounts hands nothing to the setup handler.
+// oracle: mutant a refused CredSSP logon still reaching the setup handler
+#[rstest::rstest]
+#[tokio::test]
+async fn refused_credssp_logon_hands_nothing_to_the_handler(
+    #[values(SecurityProtocol::HYBRID, SecurityProtocol::HYBRID_EX)] protocol: SecurityProtocol,
+) {
+    let (result, handler) = credssp_logon(protocol, two_accounts(), "bob", "secret").await;
+
+    assert!(result.is_err());
+    assert!(handler.received.is_empty());
+}
+
+/// An empty credential list leaves CredSSP nothing to check a password against, so the logon fails, as it does with
+/// no credentials at all.
+// oracle: mutant an empty list falling back to the unchecked `None` behaviour, or CredSSP accepting anyone
+#[rstest::rstest]
+#[tokio::test]
+async fn an_empty_credential_list_fails_credssp(
+    #[values(SecurityProtocol::HYBRID, SecurityProtocol::HYBRID_EX)] protocol: SecurityProtocol,
+) {
+    let (result, handler) = credssp_logon(protocol, Vec::new(), "alice", "secret").await;
+
+    assert!(result.is_err());
+    assert!(handler.received.is_empty());
+}
+
+/// Steps an acceptor that accepts `accounts` through a TLS connection up to its Client Info PDU, sent with
+/// `credentials`, and returns the result of the step that reads it.
+fn client_info_logon(accounts: Vec<Credentials>, credentials: Credentials) -> ConnectorResult<()> {
+    client_info_logon_with(Some(accounts), false, credentials)
+}
+
+/// Like [`client_info_logon`], with `accounts` left unset when `None`, and ClientInfo credentials handed to an
+/// external validator when `unverified`.
+fn client_info_logon_with(
+    accounts: Option<Vec<Credentials>>,
+    unverified: bool,
+    credentials: Credentials,
+) -> ConnectorResult<()> {
+    let mut acceptor = Acceptor::new(SecurityProtocol::SSL, DESKTOP_SIZE, Vec::new(), None);
+    if let Some(accounts) = accounts {
+        acceptor.set_credential_list(accounts);
+    }
+    acceptor.set_allow_unverified_credentials(unverified);
+    client_info_logon_on(&mut acceptor, credentials)
+}
+
+/// Steps a TLS `acceptor` the caller set up through its Client Info PDU, sent with `credentials`.
+fn client_info_logon_on(acceptor: &mut Acceptor, credentials: Credentials) -> ConnectorResult<()> {
+    let mut client_info = CLIENT_INFO_UNICODE.clone();
+    client_info.credentials = credentials;
+    let client_info = encode_vec(&ClientInfoPdu {
+        security_header: BasicSecurityHeader {
+            flags: BasicSecurityHeaderFlags::INFO_PKT,
+        },
+        client_info,
+    })
+    .unwrap();
+    let mut client_blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
+    client_blocks.network = None;
+
+    let (user_channel_id, io_channel_id, ..) = drive_to_client_info(acceptor, client_blocks);
+    let client_info = encode_send_data_request(user_channel_id, io_channel_id, &client_info);
+    acceptor.step(&client_info, None, &mut WriteBuf::new()).map(|_| ())
+}
+
+/// Without CredSSP, the Client Info credentials must equal one of the accepted accounts.
+// oracle: mutant ClientInfo matching only the first entry, or matching the user name without the password
+#[rstest::rstest]
+#[case::second_user("bob", "hunter2", true)]
+#[case::other_users_password("bob", "secret", false)]
+#[case::unknown_user("carol", "secret", false)]
+fn client_info_credentials_must_match_an_accepted_account(
+    #[case] username: &str,
+    #[case] password: &str,
+    #[case] accepted: bool,
+) {
+    let result = client_info_logon(
+        two_accounts(),
+        Credentials {
+            username: username.to_owned(),
+            password: password.to_owned(),
+            domain: None,
+        },
+    );
+
+    assert_eq!(result.is_ok(), accepted, "{result:?}");
+}
+
+/// Two entries for one user name, as `set_credential_list` documents them: CredSSP checks only the first entry's
+/// password, while a Client Info logon matches either.
+fn one_user_twice() -> Vec<Credentials> {
+    ["alpha", "beta"]
+        .into_iter()
+        .map(|password| Credentials {
+            username: "user".to_owned(),
+            password: password.to_owned(),
+            domain: None,
+        })
+        .collect()
+}
+
+// oracle: mutant CredSSP picking the last entry for a user name, or trying every entry with it
+#[rstest::rstest]
+#[case::first_entry("alpha", true)]
+#[case::second_entry("beta", false)]
+#[tokio::test]
+async fn credssp_checks_the_first_entry_of_a_repeated_user_name(#[case] password: &str, #[case] accepted: bool) {
+    let (result, _) = credssp_logon(SecurityProtocol::HYBRID_EX, one_user_twice(), "user", password).await;
+    assert_eq!(result.is_ok(), accepted, "{result:?}");
+}
+
+// oracle: mutant ClientInfo matching only the first entry for a user name
+#[rstest::rstest]
+#[case::first_entry("alpha")]
+#[case::second_entry("beta")]
+fn client_info_matches_any_entry_of_a_repeated_user_name(#[case] password: &str) {
+    client_info_logon(
+        one_user_twice(),
+        Credentials {
+            username: "user".to_owned(),
+            password: password.to_owned(),
+            domain: None,
+        },
+    )
+    .unwrap();
+}
+
+/// An empty credential list refuses every Client Info logon: a list that has emptied, say after an account store
+/// reloads with no rows, must not open the server to anyone.
+// oracle: mutant an empty list treated like no credentials at all, leaving ClientInfo logons unchecked
+#[test]
+fn an_empty_credential_list_refuses_client_info_credentials() {
+    client_info_logon(Vec::new(), anyone()).unwrap_err();
+}
+
+fn anyone() -> Credentials {
+    Credentials {
+        username: "anyone".to_owned(),
+        password: "anything".to_owned(),
+        domain: None,
+    }
+}
+
+/// With no credentials configured at all, Client Info credentials stay unchecked, as since
+/// Devolutions/IronRDP#1150; only a configured list, empty or not, requires a match.
+// oracle: regression Devolutions/IronRDP#1150 (an acceptor without credentials refused every TLS logon)
+#[test]
+fn no_credentials_leave_client_info_credentials_unchecked() {
+    client_info_logon_with(None, false, anyone()).unwrap();
+}
+
+/// When an external validator decides ClientInfo logons, an empty list does not refuse them first: the Client Info
+/// credentials reach the setup handler, which stands in for the validator.
+// oracle: mutant an empty list refusing ClientInfo logons before the validator, or accepting them without handing the
+// credentials over
+#[tokio::test]
+async fn an_empty_credential_list_leaves_client_info_credentials_to_the_validator() {
+    let mut acceptor = negotiated_acceptor_expecting(SecurityProtocol::SSL, None);
+    acceptor.set_credential_list(Vec::new());
+    acceptor.set_allow_unverified_credentials(true);
+    // Stop the handshake once the credentials are handled, at the capability exchange.
+    let mut handler = SetupHandler {
+        reject_capabilities: true,
+        ..SetupHandler::default()
+    };
+    let framed = Framed::<HandshakeStream>::new(HandshakeStream {
+        incoming: post_credssp_messages(None),
+        ..HandshakeStream::default()
+    });
+
+    let error = accept_finalize_with(framed, &mut acceptor, &mut handler)
+        .await
+        .err()
+        .expect("the handler stops the handshake at the capability exchange");
+    assert!(error.to_string().contains("test capability rejection"), "{error}");
+    assert_eq!(handler.received.len(), 1);
+    let received = &handler.received[0];
+    assert_eq!(received.origin, ironrdp_acceptor::CredentialOrigin::ClientInfo);
+    assert_eq!(received.credentials, CLIENT_INFO_UNICODE.credentials);
+}
+
+/// The acceptor drops the credential list, and the passwords with it, once CredSSP ends, whether the logon succeeds or
+/// fails.
+// oracle: mutant keeping the list for the acceptor's lifetime, or dropping it only after a successful logon
+#[rstest::rstest]
+#[case::accepted("bob", "hunter2", true)]
+#[case::refused("bob", "secret", false)]
+#[tokio::test]
+async fn credssp_drops_the_credential_list_when_it_ends(
+    #[case] username: &str,
+    #[case] password: &str,
+    #[case] accepted: bool,
+    #[values(SecurityProtocol::HYBRID, SecurityProtocol::HYBRID_EX)] protocol: SecurityProtocol,
+) {
+    let mut acceptor = negotiated_acceptor_expecting(protocol, None);
+    acceptor.set_credential_list(two_accounts());
+    assert!(acceptor.__test_holds_credential_list());
+
+    let (result, _) = credssp_logon_on(&mut acceptor, protocol, username, password).await;
+
+    assert_eq!(result.is_ok(), accepted, "{result:?}");
+    assert!(!acceptor.__test_holds_credential_list());
+}
+
+/// Without CredSSP, the acceptor drops the credential list once it has checked the Client Info credentials.
+// oracle: mutant keeping the list for the acceptor's lifetime, or dropping it only after a successful logon
+#[rstest::rstest]
+#[case::accepted("bob", "hunter2", true)]
+#[case::refused("bob", "secret", false)]
+fn client_info_check_drops_the_credential_list(#[case] username: &str, #[case] password: &str, #[case] accepted: bool) {
+    let mut acceptor = Acceptor::new(SecurityProtocol::SSL, DESKTOP_SIZE, Vec::new(), None);
+    acceptor.set_credential_list(two_accounts());
+    assert!(acceptor.__test_holds_credential_list());
+
+    let result = client_info_logon_on(
+        &mut acceptor,
+        Credentials {
+            username: username.to_owned(),
+            password: password.to_owned(),
+            domain: None,
+        },
+    );
+
+    assert_eq!(result.is_ok(), accepted, "{result:?}");
+    assert!(!acceptor.__test_holds_credential_list());
+}
+
+/// Which framing a hand-driven CredSSP client puts its NTLM messages in.
+#[derive(Clone, Copy, Debug)]
+enum Wrapping {
+    /// Bare NTLM, as the connector's client sends it.
+    Bare,
+    /// NTLM wrapped in SPNEGO, as mstsc sends it.
+    Spnego,
+}
+
+enum HandClient {
+    Bare(Box<CredsspSequence>),
+    Spnego(Box<CredSspClient>),
+}
+
+impl HandClient {
+    /// Returns the client and its first message.
+    fn start(wrapping: Wrapping, username: &str, password: &str, public_key: &[u8]) -> (Self, Vec<u8>) {
+        match wrapping {
+            Wrapping::Bare => {
+                let (client, message) = bare_credssp_client(username, password, SecurityProtocol::HYBRID, public_key);
+                (Self::Bare(Box::new(client)), message)
+            }
+            Wrapping::Spnego => {
+                let mut client = spnego_credssp_client(username, password, public_key);
+                let message = spnego_credssp_message(&mut client, TsRequest::default());
+                (Self::Spnego(Box::new(client)), message)
+            }
+        }
+    }
+
+    fn answer(&mut self, reply: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Bare(client) => {
+                let request = client.decode_server_message(reply).unwrap().unwrap();
+                client_credssp_message(client, request)
+            }
+            Self::Spnego(client) => spnego_credssp_message(client, TsRequest::from_buffer(reply).unwrap()),
+        }
+    }
+}
+
+enum Exchange {
+    Accepted,
+    /// The server's last answer and the error its sequence ended on.
+    Refused {
+        reply: Vec<u8>,
+        error: ConnectorError,
+    },
+}
+
+/// Runs CredSSP between a client logging on as `username`/`password` and the acceptor's sequence for alice/secret,
+/// outside the panic guard of `accept_credssp_with`.
+fn hand_driven_credssp(wrapping: Wrapping, username: &str, password: &str, alteration: Alteration) -> Exchange {
+    let public_key = vec![0x42; 32];
+    let identity = AuthIdentity {
+        username: Username::new("alice", None).unwrap(),
+        password: "secret".to_owned().into(),
+    };
+    let mut server = ironrdp_acceptor::credssp::CredsspSequence::init(
+        &identity,
+        "client.example.com".to_owned().into(),
+        public_key.clone(),
+        None,
+    )
+    .unwrap();
+    let (mut client, mut message) = HandClient::start(wrapping, username, password, &public_key);
+
+    loop {
+        alteration.apply(&mut message);
+        let request = match server.decode_client_message(&message) {
+            Ok(request) => request.expect("the server reads every client message"),
+            Err(error) => {
+                return Exchange::Refused {
+                    reply: Vec::new(),
+                    error,
+                };
+            }
+        };
+        let result = {
+            let mut generator = server.process_ts_request(request);
+            let GeneratorState::Completed(result) = generator.start() else {
+                panic!("NTLM should not make network requests");
+            };
+            result
+        };
+        let mut buf = WriteBuf::new();
+        server.handle_process_result(result, &mut buf).unwrap();
+        let reply = buf.filled().to_vec();
+        match server.next_pdu_hint() {
+            Err(error) => return Exchange::Refused { reply, error },
+            Ok(None) => return Exchange::Accepted,
+            Ok(Some(_)) => message = client.answer(&reply),
+        }
+    }
+}
+
+/// The sspi error kind somewhere in `error`'s source chain.
+fn sspi_error_kind(error: &ConnectorError) -> Option<sspi::ErrorKind> {
+    let error: &dyn core::error::Error = error;
+    core::iter::successors(Some(error), |error| error.source())
+        .find_map(|error| error.downcast_ref::<sspi::Error>())
+        .map(|error| error.error_type)
+}
+
+/// The answer to a failed logon: a TsRequest that carries STATUS_LOGON_FAILURE and nothing else.
+fn logon_failure_answer() -> Vec<u8> {
+    let mut answer = Vec::new();
+    TsRequest {
+        error_code: Some(NStatusCode::LOGON_FAILURE),
+        ..TsRequest::default()
+    }
+    .encode_ts_request(&mut answer)
+    .unwrap();
+    answer
+}
+
+fn edit_ts_request(message: &mut Vec<u8>, edit: impl FnOnce(&mut TsRequest)) {
+    let mut request = TsRequest::from_buffer(message).unwrap();
+    edit(&mut request);
+    message.clear();
+    request.encode_ts_request(message).unwrap();
+}
+
+/// Start of a bare NTLM NEGOTIATE: its Signature and a MessageType of 1 ([\[MS-NLMP\] 2.2.1.1] NEGOTIATE_MESSAGE).
+///
+/// [\[MS-NLMP\] 2.2.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/b34032e5-3aae-4bc6-84c3-c6d80eadf7f2
+const NTLM_NEGOTIATE_HEADER: &[u8] = b"NTLMSSP\0\x01\0\0\0";
+
+/// Start of an NTLM AUTHENTICATE: its Signature and a MessageType of 3 ([\[MS-NLMP\] 2.2.1.3] AUTHENTICATE_MESSAGE).
+///
+/// [\[MS-NLMP\] 2.2.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/033d32cc-88f9-4483-9bf2-b273055038ce
+const NTLM_AUTHENTICATE_HEADER: &[u8] = b"NTLMSSP\0\x03\0\0\0";
+
+/// A change to the client's messages, made before the server reads them.
+#[derive(Clone, Copy, Debug)]
+enum Alteration {
+    None,
+    /// Cuts a bare NTLM NEGOTIATE to 12 bytes. An SPNEGO NegTokenInit stays whole.
+    NegotiateCutTo12Bytes,
+    /// Sets the MessageType of the NTLM AUTHENTICATE, bare or inside SPNEGO, to that of a NEGOTIATE.
+    AuthenticateRetypedAsNegotiate,
+    PublicKeyProofEmpty,
+    PublicKeyProofCutTo15Bytes,
+    PublicKeyProofAltered,
+    CredentialsAltered,
+}
+
+impl Alteration {
+    /// Rewrites a client message before the server reads it.
+    /// Each alteration applies to the message that carries its field, which depends on the framing.
+    fn apply(self, message: &mut Vec<u8>) {
+        if matches!(self, Self::None) {
+            return;
+        }
+        edit_ts_request(message, |request| match self {
+            Self::None => {}
+            Self::NegotiateCutTo12Bytes => {
+                if let Some(token) = request
+                    .nego_tokens
+                    .as_mut()
+                    .filter(|token| token.starts_with(NTLM_NEGOTIATE_HEADER))
+                {
+                    token.truncate(12);
+                }
+            }
+            Self::AuthenticateRetypedAsNegotiate => {
+                if let Some(token) = request.nego_tokens.as_mut()
+                    && let Some(start) = token
+                        .windows(NTLM_AUTHENTICATE_HEADER.len())
+                        .position(|header| header == NTLM_AUTHENTICATE_HEADER)
+                {
+                    token[start + 8] = 1;
+                }
+            }
+            Self::PublicKeyProofEmpty => request.pub_key_auth.iter_mut().for_each(Vec::clear),
+            Self::PublicKeyProofCutTo15Bytes => request.pub_key_auth.iter_mut().for_each(|proof| proof.truncate(15)),
+            Self::PublicKeyProofAltered => {
+                if let Some(byte) = request.pub_key_auth.as_mut().and_then(|proof| proof.last_mut()) {
+                    *byte ^= 1;
+                }
+            }
+            Self::CredentialsAltered => {
+                if let Some(byte) = request
+                    .auth_info
+                    .as_mut()
+                    .and_then(|credentials| credentials.last_mut())
+                {
+                    *byte ^= 1;
+                }
+            }
+        });
+    }
+}
+
+/// Once the client has sent its NTLM AUTHENTICATE, every failure gets the same answer, so that it tells neither
+/// whether the account exists nor which check refused the logon. The server's own error keeps the reason.
+#[rstest::rstest]
+#[case::wrong_password(Wrapping::Bare, "alice", "wrong", Alteration::None, sspi::ErrorKind::LogonDenied)]
+#[case::unknown_user(Wrapping::Bare, "bob", "secret", Alteration::None, sspi::ErrorKind::LogonDenied)]
+#[case::spnego_wrong_password(Wrapping::Spnego, "alice", "wrong", Alteration::None, sspi::ErrorKind::LogonDenied)]
+#[case::spnego_unknown_user(Wrapping::Spnego, "bob", "secret", Alteration::None, sspi::ErrorKind::NoCredentials)]
+// oracle: mutant the acceptor's refusal of a pubKeyAuth shorter than a message signature dropped, or giving another kind than InvalidToken
+#[case::public_key_proof_empty(
+    Wrapping::Bare,
+    "alice",
+    "secret",
+    Alteration::PublicKeyProofEmpty,
+    sspi::ErrorKind::InvalidToken
+)]
+// oracle: regression Devolutions/sspi-rs#834 (sspi panicked on a pubKeyAuth shorter than a message signature)
+// oracle: mutant the acceptor's refusal of a pubKeyAuth shorter than a message signature dropped, or giving another kind than InvalidToken
+#[case::public_key_proof_shorter_than_a_signature(
+    Wrapping::Bare,
+    "alice",
+    "secret",
+    Alteration::PublicKeyProofCutTo15Bytes,
+    sspi::ErrorKind::InvalidToken
+)]
+// oracle: reference Devolutions/sspi-rs@53467dabcd4c:src/ntlm/mod.rs (decrypt_message fails in check_signature with MessageAltered when a sealed message does not verify)
+#[case::public_key_proof_altered(
+    Wrapping::Bare,
+    "alice",
+    "secret",
+    Alteration::PublicKeyProofAltered,
+    sspi::ErrorKind::MessageAltered
+)]
+// oracle: reference Devolutions/sspi-rs@53467dabcd4c:src/ntlm/mod.rs (decrypt_message fails in check_signature with MessageAltered when a sealed message does not verify)
+#[case::credentials_altered(
+    Wrapping::Bare,
+    "alice",
+    "secret",
+    Alteration::CredentialsAltered,
+    sspi::ErrorKind::MessageAltered
+)]
+// oracle: mutant the acceptor's refusal of a pubKeyAuth shorter than a message signature dropped, or giving another kind than InvalidToken
+#[case::spnego_public_key_proof_empty(
+    Wrapping::Spnego,
+    "alice",
+    "secret",
+    Alteration::PublicKeyProofEmpty,
+    sspi::ErrorKind::InvalidToken
+)]
+// oracle: regression Devolutions/sspi-rs#834 (sspi panicked on a pubKeyAuth shorter than a message signature)
+// oracle: mutant the acceptor's refusal of a pubKeyAuth shorter than a message signature dropped, or giving another kind than InvalidToken
+#[case::spnego_public_key_proof_shorter_than_a_signature(
+    Wrapping::Spnego,
+    "alice",
+    "secret",
+    Alteration::PublicKeyProofCutTo15Bytes,
+    sspi::ErrorKind::InvalidToken
+)]
+// oracle: reference Devolutions/sspi-rs@53467dabcd4c:src/negotiate/mod.rs (decrypt_message goes to NTLM) and Devolutions/sspi-rs@53467dabcd4c:src/ntlm/mod.rs (decrypt_message fails in check_signature with MessageAltered when a sealed message does not verify)
+#[case::spnego_public_key_proof_altered(
+    Wrapping::Spnego,
+    "alice",
+    "secret",
+    Alteration::PublicKeyProofAltered,
+    sspi::ErrorKind::MessageAltered
+)]
+// oracle: reference Devolutions/sspi-rs@53467dabcd4c:src/negotiate/mod.rs (decrypt_message goes to NTLM) and Devolutions/sspi-rs@53467dabcd4c:src/ntlm/mod.rs (decrypt_message fails in check_signature with MessageAltered when a sealed message does not verify)
+#[case::spnego_credentials_altered(
+    Wrapping::Spnego,
+    "alice",
+    "secret",
+    Alteration::CredentialsAltered,
+    sspi::ErrorKind::MessageAltered
+)]
+fn credssp_answers_every_failure_after_the_authenticate_alike(
+    #[case] wrapping: Wrapping,
+    #[case] username: &str,
+    #[case] password: &str,
+    #[case] alteration: Alteration,
+    #[case] reason: sspi::ErrorKind,
+) {
+    let Exchange::Refused { reply, error } = hand_driven_credssp(wrapping, username, password, alteration) else {
+        panic!("the logon should fail");
+    };
+
+    // oracle: spec MS-CSSP §2.2.1 and MS-ERREF §2.3.1: errorCode carries STATUS_LOGON_FAILURE for bad authentication information.
+    assert_eq!(
+        TsRequest::from_buffer(&reply).unwrap().error_code,
+        Some(NStatusCode::LOGON_FAILURE)
+    );
+    // oracle: mutant an answer that echoes the client's tokens or says which check refused the logon.
+    assert_eq!(reply, logon_failure_answer());
+    // oracle: mutant answering every failure alike and losing the server's reason with it.
+    assert_eq!(sspi_error_kind(&error), Some(reason));
+}
+
+/// A failure before the client's NTLM AUTHENTICATE keeps the answer it had before.
+/// A token whose MessageType is not AUTHENTICATE is no AUTHENTICATE, bare or as the responseToken of a NegTokenResp.
+#[rstest::rstest]
+// oracle: reference Devolutions/sspi-rs@53467dabcd4c:src/ntlm/messages/server/negotiate.rs (read_header reads NegotiateFlags past the 12 bytes) and Devolutions/sspi-rs@53467dabcd4c:src/lib.rs (From<io::Error> gives InternalError)
+#[case::negotiate_cut_to_12_bytes(Wrapping::Bare, Alteration::NegotiateCutTo12Bytes, sspi::ErrorKind::InternalError)]
+// oracle: reference Devolutions/sspi-rs@53467dabcd4c:src/ntlm/messages/mod.rs (read_ntlm_header refuses an unexpected MessageType with InvalidToken)
+#[case::authenticate_retyped_as_negotiate(
+    Wrapping::Bare,
+    Alteration::AuthenticateRetypedAsNegotiate,
+    sspi::ErrorKind::InvalidToken
+)]
+// oracle: reference Devolutions/sspi-rs@53467dabcd4c:src/negotiate/server.rs (the responseToken goes to NTLM) and Devolutions/sspi-rs@53467dabcd4c:src/ntlm/messages/mod.rs (read_ntlm_header refuses an unexpected MessageType with InvalidToken)
+#[case::spnego_authenticate_retyped_as_negotiate(
+    Wrapping::Spnego,
+    Alteration::AuthenticateRetypedAsNegotiate,
+    sspi::ErrorKind::InvalidToken
+)]
+fn credssp_answers_a_failure_before_the_authenticate_as_before(
+    #[case] wrapping: Wrapping,
+    #[case] alteration: Alteration,
+    #[case] reason: sspi::ErrorKind,
+) {
+    let Exchange::Refused { reply, error } = hand_driven_credssp(wrapping, "alice", "secret", alteration) else {
+        panic!("the logon should fail");
+    };
+
+    // oracle: mutant a message other than the AUTHENTICATE taken for it.
+    assert_ne!(reply, logon_failure_answer());
+    // oracle: mutant a failure that loses the server's reason.
+    assert_eq!(sspi_error_kind(&error), Some(reason));
+}
+
+/// A negoToken that panics the parser counts as the AUTHENTICATE, so the failure it leads to gets the uniform answer.
+/// A request without a negoToken never reaches the parser.
+// The parser has no known panicking input, so the test hands the guard one that panics.
+#[test]
+fn credssp_takes_a_token_that_panics_the_parser_for_the_authenticate() {
+    // oracle: mutant a panicking parser taken for a message before the AUTHENTICATE, whose failure then tells the client more.
+    assert!(ironrdp_acceptor::credssp::__test_counts_as_authenticate(
+        Some(b"NTLMSSP\0"),
+        |_| panic!("the parser panics")
+    ));
+    // oracle: mutant a request without a negoToken, such as the one carrying authInfo, handed to the parser or taken for the AUTHENTICATE.
+    assert!(!ironrdp_acceptor::credssp::__test_counts_as_authenticate(
+        None,
+        |_| panic!("the parser panics")
+    ));
+}
+
+/// The right password over either framing still logs on.
+/// An SPNEGO exchange carries no bare NEGOTIATE, so the NEGOTIATE cut leaves it whole.
+#[rstest::rstest]
+#[case::bare(Wrapping::Bare, Alteration::None)]
+#[case::spnego(Wrapping::Spnego, Alteration::None)]
+// oracle: mutant the NEGOTIATE cut applied to an SPNEGO NegTokenInit, which the bare case before the AUTHENTICATE would not notice.
+#[case::spnego_with_the_bare_negotiate_cut(Wrapping::Spnego, Alteration::NegotiateCutTo12Bytes)]
+fn credssp_accepts_the_right_password_by_hand(#[case] wrapping: Wrapping, #[case] alteration: Alteration) {
+    // oracle: mutant a hand-driven harness that refuses every logon, which the refusal cases above would not notice.
+    assert!(matches!(
+        hand_driven_credssp(wrapping, "alice", "secret", alteration),
+        Exchange::Accepted
+    ));
+}
+
+/// An embedder that runs CredSSP itself hands the acceptor the user it authenticated. That user reaches the setup
+/// handler as delegated CredSSP credentials, and the Client Info PDU, which carries other credentials, does not
+/// replace it.
+// oracle: mutant dropping the given credentials, or tagging them with the ClientInfo origin
+#[rstest::rstest]
+#[tokio::test]
+async fn credssp_run_by_the_embedder_hands_its_user_to_the_handler(
+    #[values(SecurityProtocol::HYBRID, SecurityProtocol::HYBRID_EX)] protocol: SecurityProtocol,
+) {
+    let mut acceptor = negotiated_acceptor_expecting(protocol, None);
+    let user = Credentials {
+        username: "alice".to_owned(),
+        password: String::new(),
+        domain: Some("CORP".to_owned()),
+    };
+    acceptor.mark_credssp_as_done_with_credentials(user.clone());
+    // Stop the handshake once the credentials are handled, at the capability exchange.
+    let mut handler = SetupHandler {
+        reject_capabilities: true,
+        ..SetupHandler::default()
+    };
+    let framed = Framed::<HandshakeStream>::new(HandshakeStream {
+        incoming: post_credssp_messages(None),
+        ..HandshakeStream::default()
+    });
+
+    let error = accept_finalize_with(framed, &mut acceptor, &mut handler)
+        .await
+        .err()
+        .expect("the handler stops the handshake at the capability exchange");
+
+    assert!(error.to_string().contains("test capability rejection"), "{error}");
+    assert_eq!(handler.received.len(), 1);
+    let received = &handler.received[0];
+    assert_eq!(received.origin, ironrdp_acceptor::CredentialOrigin::CredSspDelegated);
+    assert_eq!(received.credentials, user);
+}
+
+/// The user an embedder-run CredSSP authenticated stays out of `AcceptorResult::credentials`, which holds Client Info
+/// credentials only, so the result never carries a delegated password.
+// oracle: mutant handing delegated CredSSP credentials out in the acceptor result
+#[rstest::rstest]
+fn delegated_user_stays_out_of_the_acceptor_result(
+    #[values(SecurityProtocol::HYBRID, SecurityProtocol::HYBRID_EX)] protocol: SecurityProtocol,
+) {
+    let mut acceptor = negotiated_acceptor_expecting(protocol, None);
+    acceptor.mark_credssp_as_done_with_credentials(Credentials {
+        username: "alice".to_owned(),
+        password: "secret".to_owned(),
+        domain: Some("CORP".to_owned()),
+    });
+    for message in post_credssp_messages(None) {
+        while acceptor.next_pdu_hint().is_none() {
+            acceptor.step(&[], None, &mut WriteBuf::new()).unwrap();
+        }
+        acceptor.step(&message, None, &mut WriteBuf::new()).unwrap();
+    }
+    acceptor.step(&[], None, &mut WriteBuf::new()).unwrap(); // LicensingExchange
+    acceptor.step(&[], None, &mut WriteBuf::new()).unwrap(); // MultitransportBootstrapping
+
+    let result = result_after_activation(&mut acceptor, 1002, 1003);
+
+    assert_eq!(result.credentials, None);
 }
 
 /// The server Demand Active carries `RDP` as its source descriptor, as the FreeRDP
@@ -2364,7 +3421,15 @@ async fn accept_spnego_credssp(
     username: &str,
     password: &str,
 ) -> (ConnectorResult<()>, SetupHandler, Vec<Vec<u8>>) {
-    let mut acceptor = negotiated_acceptor(protocol);
+    accept_spnego_credssp_with(negotiated_acceptor(protocol), username, password).await
+}
+
+/// Like [`accept_spnego_credssp`], against `acceptor`.
+async fn accept_spnego_credssp_with(
+    mut acceptor: Acceptor,
+    username: &str,
+    password: &str,
+) -> (ConnectorResult<()>, SetupHandler, Vec<Vec<u8>>) {
     let public_key = vec![0x42; 32];
     let mut client = spnego_credssp_client(username, password, &public_key);
     let first_message = spnego_credssp_message(&mut client, TsRequest::default());
@@ -2405,6 +3470,57 @@ async fn credssp_authenticates_ntlm_wrapped_in_spnego() {
     assert_eq!(received.credentials.username, "alice");
     assert_eq!(received.credentials.domain, None);
     assert_eq!(received.credentials.password, "secret");
+}
+
+/// Runs an SPNEGO-wrapped NTLM logon, as mstsc sends it, as `username` / `password` against an acceptor that accepts
+/// `accounts`.
+async fn spnego_logon(
+    accounts: Vec<Credentials>,
+    username: &str,
+    password: &str,
+) -> (ConnectorResult<()>, SetupHandler) {
+    let mut acceptor = negotiated_acceptor_expecting(SecurityProtocol::HYBRID_EX, None);
+    acceptor.set_credential_list(accounts);
+    let (result, handler, _) = accept_spnego_credssp_with(acceptor, username, password).await;
+    (result, handler)
+}
+
+/// SPNEGO-wrapped NTLM is checked against every accepted account, not only the first.
+// oracle: mutant SPNEGO authenticating only against the first entry of the list
+#[rstest::rstest]
+#[case::first_user("alice", "secret", true)]
+#[case::second_user("bob", "hunter2", true)]
+#[case::other_users_password("bob", "secret", false)]
+#[tokio::test]
+async fn spnego_credssp_accepts_any_of_several_credentials(
+    #[case] username: &str,
+    #[case] password: &str,
+    #[case] accepted: bool,
+) {
+    let (result, _) = spnego_logon(two_accounts(), username, password).await;
+    assert_eq!(result.is_ok(), accepted, "{result:?}");
+}
+
+/// The credentials SPNEGO delegates are those of the account the client logged on as, not the first one listed.
+// oracle: mutant SPNEGO delegating the first entry instead of the one the client logged on as
+#[tokio::test]
+async fn spnego_credssp_hands_the_matching_account_to_the_handler() {
+    let (result, handler) = spnego_logon(two_accounts(), "bob", "hunter2").await;
+
+    result.unwrap();
+    assert_eq!(handler.received.len(), 1);
+    assert_eq!(handler.received[0].credentials.username, "bob");
+    assert_eq!(handler.received[0].credentials.password, "hunter2");
+}
+
+/// An SPNEGO logon refused against several accounts hands nothing to the setup handler.
+// oracle: mutant a refused SPNEGO logon still reaching the setup handler
+#[tokio::test]
+async fn refused_spnego_credssp_logon_hands_nothing_to_the_handler() {
+    let (result, handler) = spnego_logon(two_accounts(), "bob", "secret").await;
+
+    assert!(result.is_err());
+    assert!(handler.received.is_empty());
 }
 
 #[tokio::test]
@@ -2651,7 +3767,7 @@ async fn native_credssp_delegates_authenticated_local_credentials() {
         ironrdp_acceptor::CredentialOrigin::CredSspDelegated
     );
     let expected = Username::parse(&username).unwrap();
-    let ironrdp_connector::sspi::UsernameParts::DownLevelLogonName(parts) = expected.parts() else {
+    let sspi::UsernameParts::DownLevelLogonName(parts) = expected.parts() else {
         panic!("the fixture must use a local account");
     };
     assert_eq!(handler.received[0].credentials.username, parts.account_name());

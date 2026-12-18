@@ -10,6 +10,8 @@ mod aac;
 pub mod capture;
 pub mod cpal;
 pub mod device;
+#[cfg(feature = "endpoints")]
+pub mod endpoints;
 pub mod error;
 #[cfg(windows)]
 mod session_volume;

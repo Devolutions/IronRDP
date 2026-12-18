@@ -2,10 +2,11 @@
 #![doc(html_logo_url = "https://cdnweb.devolutions.net/images/projects/devolutions/logos/devolutions-icon-shadow.svg")]
 
 use ironrdp_async::{Framed, FramedRead, FramedWrite, NetworkClient, StreamWrapper, single_sequence_step_read};
-use ironrdp_connector::sspi::credssp::EarlyUserAuthResult;
+use ironrdp_connector::sspi::credssp::{EarlyUserAuthResult, TsRequest};
 use ironrdp_connector::sspi::{AuthIdentity, KerberosServerConfig, Username};
-use ironrdp_connector::{ServerName, custom_err, general_err};
+use ironrdp_connector::{ServerName, custom_err, general_err, reason_err};
 use ironrdp_core::WriteBuf;
+use secrecy::ExposeSecret as _;
 use tracing::{debug, instrument, trace};
 
 mod channel_connection;
@@ -16,6 +17,7 @@ mod finalization;
 mod native_credssp;
 mod util;
 
+pub use ironrdp_connector::sspi::credssp::NStatusCode;
 pub use ironrdp_connector::sspi::{AuthIdentity as CredsspAuthIdentity, UsernameParts};
 pub use ironrdp_connector::{ConnectorError, ConnectorErrorExt, ConnectorResult, DesktopSize};
 use ironrdp_pdu::nego;
@@ -388,6 +390,39 @@ where
     }
 }
 
+/// Answers the client's first `TSRequest` with `status` in `errorCode` and fails, without
+/// checking any credentials; see [`Acceptor::refuse_logon`].
+async fn refuse_logon<S>(framed: &mut Framed<S>, status: NStatusCode) -> ConnectorResult<()>
+where
+    S: FramedRead + FramedWrite,
+{
+    let pdu = framed
+        .read_by_hint(&credssp::CREDSSP_TS_REQUEST_HINT)
+        .await
+        .map_err(|e| ironrdp_connector::custom_err!("read frame by hint", e))?;
+    let request = TsRequest::from_buffer(&pdu).map_err(|e| ironrdp_connector::custom_err!("TsRequest", e))?;
+
+    // MS-CSSP 2.2.1 defines errorCode for versions 3, 4 and 6 and later only.
+    if request.version >= 3 && request.version != 5 {
+        let default = TsRequest::default();
+        let response = TsRequest {
+            version: request.version.min(default.version),
+            error_code: Some(status),
+            ..default
+        };
+        let mut bytes = Vec::new();
+        response
+            .encode_ts_request(&mut bytes)
+            .map_err(|e| ironrdp_connector::custom_err!("encode TsRequest", e))?;
+        framed
+            .write_all(&bytes)
+            .await
+            .map_err(|e| ironrdp_connector::custom_err!("write all", e))?;
+    }
+
+    Err(reason_err!("CredSSP", "logon refused with {status:?}"))
+}
+
 #[instrument(level = "trace", skip_all, ret)]
 async fn perform_credssp_step<S, N, H>(
     framed: &mut Framed<S>,
@@ -473,6 +508,13 @@ where
         S: FramedRead + FramedWrite,
         N: NetworkClient,
     {
+        // Taken first, so that the list is dropped whichever way CredSSP ends.
+        let accepted = acceptor.creds.take();
+
+        if let Some(status) = acceptor.logon_refusal {
+            return refuse_logon(framed, status).await;
+        }
+
         match acceptor.credssp_backend {
             CredsspBackend::Rust => {}
             #[cfg(windows)]
@@ -483,23 +525,39 @@ where
             }
         }
 
-        let creds = acceptor
-            .creds
-            .as_ref()
-            .ok_or_else(|| general_err!("no credentials while doing credssp"))?;
-        let username = if creds.domain.is_none() && creds.username.contains(['\\', '@']) {
-            Username::parse(&creds.username)
-        } else {
-            Username::new(&creds.username, creds.domain.as_deref())
+        let accepted = accepted.as_deref().unwrap_or_default();
+        if accepted.is_empty() {
+            return Err(general_err!("no credentials while doing credssp"));
         }
-        .map_err(|e| custom_err!("invalid username", e))?;
-        let identity = AuthIdentity {
-            username,
-            password: creds.password.clone().into(),
-        };
+        let identities = accepted
+            .iter()
+            .enumerate()
+            .map(|(index, creds)| {
+                let username = if creds.domain.is_none() && creds.username.contains(['\\', '@']) {
+                    Username::parse(&creds.username)
+                } else {
+                    Username::new(&creds.username, creds.domain.as_deref())
+                }
+                .map_err(|e| {
+                    reason_err!(
+                        "invalid username",
+                        "accepted credentials entry {index} ({:?}): {e}",
+                        creds.username
+                    )
+                })?;
+                Ok(AuthIdentity {
+                    username,
+                    password: creds.password.expose_secret().clone().into(),
+                })
+            })
+            .collect::<ConnectorResult<Vec<_>>>()?;
 
-        let mut sequence =
-            credssp::CredsspSequence::init(&identity, client_computer_name, public_key, kerberos_config)?;
+        let mut sequence = credssp::CredsspSequence::init_with_identities(
+            &identities,
+            client_computer_name,
+            public_key,
+            kerberos_config,
+        )?;
 
         loop {
             let Some(next_pdu_hint) = sequence.next_pdu_hint()? else {

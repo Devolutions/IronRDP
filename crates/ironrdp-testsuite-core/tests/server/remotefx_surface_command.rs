@@ -1,7 +1,7 @@
 use core::num::{NonZeroU16, NonZeroUsize};
 
 use ironrdp_core::{ReadCursor, decode, decode_cursor};
-use ironrdp_pdu::codecs::rfx::{Block, CodecChannel, SyncPdu};
+use ironrdp_pdu::codecs::rfx::{Block, CodecChannel, OperatingMode, SyncPdu};
 use ironrdp_pdu::rdp::capability_sets::{CmdFlags, EntropyBits, LargePointerSupportFlags};
 use ironrdp_pdu::surface_commands::SurfaceCommand;
 use ironrdp_server::{
@@ -31,7 +31,11 @@ fn bitmap() -> BitmapUpdate {
 /// Encodes one bitmap and returns the surface command that carries it and its codec id.
 async fn first_surface_command(surface_flags: CmdFlags, codec: RemoteFxCodec, codec_id: u8) -> (Command, u8) {
     let mut codecs = UpdateEncoderCodecs::new();
-    codecs.set_remotefx_codec(Some((EntropyBits::Rlgr3, codec_id, codec)));
+    let mode = match codec {
+        RemoteFxCodec::RemoteFx => OperatingMode::empty(),
+        RemoteFxCodec::ImageRemoteFx => OperatingMode::IMAGE_MODE,
+    };
+    codecs.set_remotefx_codec(Some((EntropyBits::Rlgr3, codec_id, codec, mode)));
     let mut encoder = UpdateEncoder::new(
         SIZE,
         surface_flags,
@@ -48,7 +52,8 @@ async fn first_surface_command(surface_flags: CmdFlags, codec: RemoteFxCodec, co
         .await
         .unwrap()
         .unwrap();
-    match decode::<SurfaceCommand<'_>>(&fragmenter.data).unwrap() {
+    let data = super::update_data(fragmenter);
+    match decode::<SurfaceCommand<'_>>(&data).unwrap() {
         SurfaceCommand::SetSurfaceBits(pdu) => (Command::Set, pdu.extended_bitmap_data.codec_id),
         SurfaceCommand::StreamSurfaceBits(pdu) => (Command::Stream, pdu.extended_bitmap_data.codec_id),
         SurfaceCommand::FrameMarker(_) => panic!("expected a surface bits command, got a frame marker"),
@@ -89,7 +94,12 @@ async fn image_remotefx_uses_set_surface_bits() {
 #[tokio::test]
 async fn remotefx_encodes_sub_tile_and_growing_updates() {
     let mut codecs = UpdateEncoderCodecs::new();
-    codecs.set_remotefx_codec(Some((EntropyBits::Rlgr3, 3, RemoteFxCodec::RemoteFx)));
+    codecs.set_remotefx_codec(Some((
+        EntropyBits::Rlgr3,
+        3,
+        RemoteFxCodec::RemoteFx,
+        OperatingMode::empty(),
+    )));
     let mut encoder = UpdateEncoder::new(
         DesktopSize { width: 128, height: 64 },
         CmdFlags::SET_SURFACE_BITS | CmdFlags::STREAM_SURFACE_BITS,
@@ -116,7 +126,8 @@ async fn remotefx_encodes_sub_tile_and_growing_updates() {
         .await
         .unwrap()
         .unwrap();
-    let SurfaceCommand::StreamSurfaceBits(first_pdu) = decode::<SurfaceCommand<'_>>(&first.data).unwrap() else {
+    let first = super::update_data(first);
+    let SurfaceCommand::StreamSurfaceBits(first_pdu) = decode::<SurfaceCommand<'_>>(&first).unwrap() else {
         panic!("expected StreamSurfaceBits");
     };
     let mut cursor = ReadCursor::new(first_pdu.extended_bitmap_data.data);
@@ -137,7 +148,8 @@ async fn remotefx_encodes_sub_tile_and_growing_updates() {
         .await
         .unwrap()
         .unwrap();
-    let SurfaceCommand::StreamSurfaceBits(second_pdu) = decode::<SurfaceCommand<'_>>(&second.data).unwrap() else {
+    let second = super::update_data(second);
+    let SurfaceCommand::StreamSurfaceBits(second_pdu) = decode::<SurfaceCommand<'_>>(&second).unwrap() else {
         panic!("expected StreamSurfaceBits");
     };
     let mut cursor = ReadCursor::new(second_pdu.extended_bitmap_data.data);

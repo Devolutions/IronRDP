@@ -28,6 +28,10 @@ mod com;
 #[cfg(windows)]
 mod control;
 #[cfg(windows)]
+mod cursor;
+#[cfg(windows)]
+mod gdi;
+#[cfg(windows)]
 mod hosting;
 #[cfg(windows)]
 mod mstsc;
@@ -45,6 +49,8 @@ mod rdp_signature;
 mod registration;
 #[cfg(windows)]
 mod rpc;
+#[cfg(windows)]
+mod stock_state;
 #[cfg(windows)]
 mod touch;
 #[cfg(windows)]

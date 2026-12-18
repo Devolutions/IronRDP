@@ -3,6 +3,8 @@
 //! mstscax accepts a fixed set of names in `put_Property` and `get_Property`. The names IronRDP can honor are
 //! handled here; the others fail with `E_NOTIMPL`, so a host never believes a setting took effect when it did not.
 
+use ironrdp_client::config::RemoteGuardMode;
+
 use super::*;
 
 /// Every name mstscax accepts in `IMsRdpExtendedSettings::put_Property`.
@@ -124,6 +126,12 @@ pub(super) struct ExtendedSettings {
     pub(super) audio_playback_device: String,
     /// `AudioCaptureDevice`: a WASAPI endpoint ID; empty follows the system default.
     pub(super) audio_capture_device: String,
+    pub(super) restricted_logon: bool,
+    pub(super) remote_guard_mode: RemoteGuardMode,
+    pub(super) disable_credentials_delegation: bool,
+    pub(super) rdg_is_kdc_proxy: bool,
+    pub(super) kdc_proxy_name: String,
+    pub(super) kdc_proxy_url: String,
 }
 
 impl Default for ExtendedSettings {
@@ -140,16 +148,99 @@ impl Default for ExtendedSettings {
             max_touch_contacts: ironrdp_client::rdp::RDPEI_MAX_TOUCH_CONTACTS,
             audio_playback_device: String::new(),
             audio_capture_device: String::new(),
+            restricted_logon: false,
+            remote_guard_mode: RemoteGuardMode::Disabled,
+            disable_credentials_delegation: false,
+            rdg_is_kdc_proxy: false,
+            kdc_proxy_name: String::new(),
+            kdc_proxy_url: String::new(),
         }
     }
 }
 
 impl ExtendedSettings {
+    pub(super) fn apply_authentication(
+        &self,
+        builder: ConfigBuilder,
+        kerberos_config: Option<ironrdp_connector::credssp::KerberosConfig>,
+        client_name: &str,
+        gateway_endpoint: Option<&str>,
+    ) -> Result<ConfigBuilder> {
+        use ironrdp_connector::credssp::{KdcResolution, KerberosConfig};
+
+        if self.disable_credentials_delegation && !self.restricted_logon && !self.remote_guard_mode.is_enabled() {
+            return Err(Error::new(
+                E_INVALIDARG,
+                "DisableCredentialsDelegation requires RestrictedLogon or RedirectedAuthentication",
+            ));
+        }
+        let proxy_url = if !self.kdc_proxy_url.is_empty() {
+            Some(validate_kdc_proxy_url(&self.kdc_proxy_url)?)
+        } else if !self.kdc_proxy_name.is_empty() {
+            Some(kdc_proxy_name_url(&self.kdc_proxy_name)?)
+        } else if self.rdg_is_kdc_proxy {
+            let endpoint = gateway_endpoint
+                .ok_or_else(|| Error::new(E_INVALIDARG, "RDGIsKDCProxy requires an active RD Gateway transport"))?;
+            Some(kdc_proxy_name_url(endpoint)?)
+        } else {
+            None
+        };
+        let kerberos_config = match (kerberos_config, proxy_url) {
+            (Some(mut config), Some(url)) => {
+                config.kdc_resolution = KdcResolution::KdcUrl(Some(url));
+                Some(config)
+            }
+            (None, Some(url)) => Some(KerberosConfig {
+                kdc_resolution: KdcResolution::KdcUrl(Some(url)),
+                hostname: client_name.to_owned(),
+            }),
+            (config, None) => config,
+        };
+        let builder = builder
+            .with_restricted_admin(self.restricted_logon)
+            .with_remote_guard_mode(self.remote_guard_mode);
+        Ok(if let Some(config) = kerberos_config {
+            builder.with_kerberos_config(config)
+        } else {
+            builder
+        })
+    }
+
     /// The physical desktop size, when both dimensions are specified.
     pub(super) fn physical_desktop_size(&self) -> Option<(u32, u32)> {
         (self.physical_desktop_width != 0 && self.physical_desktop_height != 0)
             .then_some((self.physical_desktop_width, self.physical_desktop_height))
     }
+}
+
+fn validate_kdc_proxy_url(value: &str) -> Result<url::Url> {
+    let url = url::Url::parse(value).map_err(|_| Error::new(E_INVALIDARG, "invalid KDC proxy URL"))?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || value
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(Error::new(
+            E_INVALIDARG,
+            "KDC proxy URL must use HTTPS without credentials, a query or a fragment",
+        ));
+    }
+    Ok(url)
+}
+
+fn kdc_proxy_name_url(value: &str) -> Result<url::Url> {
+    if value.is_empty() || value.contains(['/', '\\', '@', '?', '#']) {
+        return Err(Error::new(
+            E_INVALIDARG,
+            "KDC proxy name must be a hostname with an optional port",
+        ));
+    }
+    validate_kdc_proxy_url(&format!("https://{value}/KdcProxy"))
 }
 
 /// Converts a WASAPI endpoint ID, as mstscax receives it, into an IronRDP audio device selector.
@@ -280,6 +371,7 @@ pub(super) fn put_property(control: &Control, name: &str, value: *mut VARIANT) -
     let name = MSTSCAX_PUT_PROPERTY_NAMES
         .iter()
         .copied()
+        .chain(["KDCProxyURL"])
         .find(|candidate| candidate.eq_ignore_ascii_case(name))?;
     // An unsupported name returns `None` before the value is examined, so the caller reports `E_NOTIMPL` even for a
     // null value.
@@ -297,6 +389,12 @@ type PropertyPut = fn(&Control, &VARIANT) -> Result<()>;
 /// Returns how to apply the extended property `name`, or `None` when IronRDP does not support it.
 fn supported_property_put(name: &str) -> Option<PropertyPut> {
     let apply: PropertyPut = match name {
+        "EnableFrameBufferRedirection" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.vmconnect.framebuffer_redirection = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
         // Settings the session reads at any time.
         "DisableTouchRemoting" => |control, value| {
             control.compatibility.borrow_mut().extended.disable_touch_remoting = variant_bool(value, ptr::null_mut())?;
@@ -304,6 +402,11 @@ fn supported_property_put(name: &str) -> Option<PropertyPut> {
         },
         "DisableAutoReconnectComponent" => |control, value| {
             control.compatibility.borrow_mut().extended.disable_auto_reconnect = variant_bool(value, ptr::null_mut())?;
+            Ok(())
+        },
+        // mstscax stores the value without exposing it, and IronRDP always presents and decodes graphics in software.
+        "EnableHardwareMode" => |_, value| {
+            variant_bool(value, ptr::null_mut()).map_err(|_| Error::from_hresult(E_FAIL))?;
             Ok(())
         },
         // IronRDP always sets INFO_LOGONNOTIFY, so the server always reports the session ID.
@@ -323,6 +426,58 @@ fn supported_property_put(name: &str) -> Option<PropertyPut> {
             }
         },
         // The remaining settings shape the connection, so they only change before it starts.
+        "RestrictedLogon" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.restricted_logon = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "RedirectedAuthentication" => |control, value| {
+            before_connecting(control, |compatibility| {
+                let enabled = variant_bool(value, ptr::null_mut())?;
+                compatibility.extended.remote_guard_mode = if enabled {
+                    RemoteGuardMode::Negotiate
+                } else {
+                    RemoteGuardMode::Disabled
+                };
+                if enabled {
+                    compatibility.enable_auto_reconnect = false;
+                }
+                Ok(())
+            })
+        },
+        "DisableCredentialsDelegation" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.disable_credentials_delegation = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "RDGIsKDCProxy" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.rdg_is_kdc_proxy = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "KDCProxyName" => |control, value| {
+            before_connecting(control, |compatibility| {
+                let name = validate_activex_extended_string(variant_string(value, ptr::null_mut())?)?;
+                if !name.is_empty() {
+                    kdc_proxy_name_url(&name)?;
+                }
+                compatibility.extended.kdc_proxy_name = name;
+                Ok(())
+            })
+        },
+        "KDCProxyURL" => |control, value| {
+            before_connecting(control, |compatibility| {
+                let url = validate_activex_extended_string(variant_string(value, ptr::null_mut())?)?;
+                if !url.is_empty() {
+                    validate_kdc_proxy_url(&url)?;
+                }
+                compatibility.extended.kdc_proxy_url = url;
+                Ok(())
+            })
+        },
         "AudioPlaybackDevice" => |control, value| {
             before_connecting(control, |compatibility| {
                 compatibility.extended.audio_playback_device =
@@ -421,12 +576,23 @@ pub(super) fn get_property(control: &Control, name: &str, value: *mut VARIANT) -
         .iter()
         .chain(MSTSCAX_GET_ONLY_PROPERTY_NAMES)
         .copied()
+        .chain(["KDCProxyURL"])
         .find(|candidate| candidate.eq_ignore_ascii_case(name))?;
     let compatibility = control.compatibility.borrow();
     let extended = &compatibility.extended;
     let variant = match name {
         "AudioPlaybackDevice" => variant_bstr(extended.audio_playback_device.clone()),
         "AudioCaptureDevice" => variant_bstr(extended.audio_capture_device.clone()),
+        "RestrictedLogon" => variant_bool_value(extended.restricted_logon),
+        "RedirectedAuthentication" => variant_bool_value(extended.remote_guard_mode.is_enabled()),
+        "DisableCredentialsDelegation" => variant_bool_value(
+            extended.disable_credentials_delegation
+                || extended.restricted_logon
+                || extended.remote_guard_mode.is_enabled(),
+        ),
+        "RDGIsKDCProxy" => variant_bool_value(extended.rdg_is_kdc_proxy),
+        "KDCProxyName" => variant_bstr(extended.kdc_proxy_name.clone()),
+        "KDCProxyURL" => variant_bstr(extended.kdc_proxy_url.clone()),
         "RequestSessionId" => variant_bool_value(true),
         "PhysicalDesktopWidth" => variant_u32_out(extended.physical_desktop_width),
         "PhysicalDesktopHeight" => variant_u32_out(extended.physical_desktop_height),
@@ -444,6 +610,8 @@ pub(super) fn get_property(control: &Control, name: &str, value: *mut VARIANT) -
         "DisableTouchRemoting" => variant_bool_value(extended.disable_touch_remoting),
         "MaximumTouchContacts" => variant_u32_out(u32::from(extended.max_touch_contacts)),
         "ShowConnectionInformation" | "ManualClipboardSyncEnabled" => variant_bool_value(false),
+        // Like mstscax, the value cannot be read back.
+        "EnableHardwareMode" => return Some(Err(Error::from_hresult(E_UNEXPECTED))),
         "DisableAutoReconnectComponent" => variant_bool_value(extended.disable_auto_reconnect),
         "EnableLocationRedirection" => variant_bool_value(extended.enable_location_redirection),
         "SelectedMonitors" => variant_bstr(format_selected_monitors(&extended.selected_monitors)),
@@ -451,7 +619,10 @@ pub(super) fn get_property(control: &Control, name: &str, value: *mut VARIANT) -
         // Like mstscax, zero until the server reports the session with a completed logon, and kept
         // after a disconnect.
         "RemoteSessionId" => variant_u32_out(control.remote_session_id.get()),
-        // The IronRDP ActiveX client has no UDP transport.
+        "EnableFrameBufferRedirection" => variant_bool_value(compatibility.vmconnect.framebuffer_redirection),
+        "UDPTransportConnected" if compatibility.udp_transport && control.state.get() == ConnectionState::Connected => {
+            return Some(write_out(value, VARIANT::default()).and_then(|()| Err(Error::from_hresult(E_NOTIMPL))));
+        }
         "UDPTransportConnected" => variant_bool_value(false),
         _ => return None,
     };
@@ -474,7 +645,9 @@ pub(super) fn touch_remoting_enabled(control: &Control) -> bool {
 /// Whether the session may reconnect automatically after a network failure.
 pub(super) fn auto_reconnect_enabled(control: &Control) -> bool {
     let compatibility = control.compatibility.borrow();
-    compatibility.enable_auto_reconnect && !compatibility.extended.disable_auto_reconnect
+    compatibility.enable_auto_reconnect
+        && !compatibility.extended.disable_auto_reconnect
+        && !compatibility.extended.remote_guard_mode.is_enabled()
 }
 
 #[cfg(test)]
@@ -511,6 +684,324 @@ mod tests {
         let string = variant_string(&value, ptr::null_mut()).expect("a VT_BSTR");
         free_owned_bstr_variant(&mut value);
         string
+    }
+
+    fn authentication_builder() -> ConfigBuilder {
+        ConfigBuilder::new()
+            .with_destination(Destination::from_parts("rdp.example.test", 3389))
+            .with_username("user")
+            .with_password("test-only")
+            .with_client_build(10_000)
+            .with_client_dir("C:\\")
+            .with_client_name("client.example.test")
+            .with_platform(MajorPlatformType::WINDOWS)
+            .with_certificate_validation(CertificateValidation::Strict)
+    }
+
+    #[test]
+    fn authentication_properties_select_non_delegating_modes() {
+        // oracle: IMsRdpExtendedSettings::Property documents RestrictedLogon and RedirectedAuthentication.
+        let control = Control::new();
+        put(&control, "RestrictedLogon", variant_bool_value(true)).expect("require Restricted Admin");
+        let config = control
+            .compatibility
+            .borrow()
+            .extended
+            .apply_authentication(authentication_builder(), None, "client.example.test", None)
+            .expect("apply Restricted Admin")
+            .build()
+            .expect("valid Restricted Admin configuration");
+        assert!(config.restricted_admin());
+        assert!(get_bool(&control, "DisableCredentialsDelegation"));
+
+        put(&control, "RestrictedLogon", variant_bool_value(false)).expect("clear Restricted Admin");
+        put(&control, "RedirectedAuthentication", variant_bool_value(true)).expect("require Remote Credential Guard");
+        assert!(!control.compatibility.borrow().enable_auto_reconnect);
+        assert!(!auto_reconnect_enabled(&control));
+        put(&control, "DisableCredentialsDelegation", variant_bool_value(true)).expect("disable delegation");
+        let config = control
+            .compatibility
+            .borrow()
+            .extended
+            .apply_authentication(authentication_builder(), None, "client.example.test", None)
+            .expect("apply Remote Credential Guard")
+            .build()
+            .expect("valid Remote Credential Guard configuration");
+        assert_eq!(config.remote_guard_mode(), RemoteGuardMode::Negotiate);
+        assert!(!config.restricted_admin());
+        assert!(get_bool(&control, "DisableCredentialsDelegation"));
+    }
+
+    #[test]
+    fn delegation_cannot_be_disabled_without_a_non_delegating_mode() {
+        // oracle: DisableCredentialsDelegation promises that credentials are not sent to the server.
+        let control = Control::new();
+        put(&control, "DisableCredentialsDelegation", variant_bool_value(true)).expect("stage delegation policy");
+        let error = control
+            .compatibility
+            .borrow()
+            .extended
+            .apply_authentication(authentication_builder(), None, "client.example.test", None)
+            .err()
+            .expect("ordinary CredSSP would delegate credentials");
+        assert_eq!(error.code(), E_INVALIDARG);
+    }
+
+    #[test]
+    fn authentication_modes_preserve_client_security_validation() {
+        // oracle: ConfigBuilder::with_restricted_admin and with_remote_guard_mode document their exclusions.
+        let control = Control::new();
+        put(&control, "RestrictedLogon", variant_bool_value(true)).expect("require Restricted Admin");
+        put(&control, "RedirectedAuthentication", variant_bool_value(true)).expect("stage conflicting modes");
+        assert!(
+            control
+                .compatibility
+                .borrow()
+                .extended
+                .apply_authentication(authentication_builder(), None, "client.example.test", None)
+                .expect("defer mode validation to the client")
+                .build()
+                .is_err()
+        );
+        put(&control, "RestrictedLogon", variant_bool_value(false)).expect("clear Restricted Admin");
+        assert!(
+            control
+                .compatibility
+                .borrow()
+                .extended
+                .apply_authentication(
+                    authentication_builder()
+                        .with_certificate_validation(CertificateValidation::DangerouslyAcceptInvalidCertificate),
+                    None,
+                    "client.example.test",
+                    None,
+                )
+                .expect("defer TLS policy validation to the client")
+                .build()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn authentication_and_proxy_properties_are_fixed_before_connecting() {
+        // oracle: IMsRdpExtendedSettings::Property marks these as immutable after connecting.
+        let control = Control::new();
+        control.compatibility.borrow_mut().connection_settings_sealed = true;
+        for name in [
+            "RestrictedLogon",
+            "RedirectedAuthentication",
+            "DisableCredentialsDelegation",
+            "RDGIsKDCProxy",
+        ] {
+            let error = put(&control, name, variant_bool_value(true)).expect_err("settings are sealed");
+            assert_eq!(error.code(), E_UNEXPECTED, "{name}");
+        }
+        for name in ["KDCProxyName", "KDCProxyURL"] {
+            let error = put(&control, name, variant_bstr(String::new())).expect_err("settings are sealed");
+            assert_eq!(error.code(), E_UNEXPECTED, "{name}");
+        }
+        assert_eq!(control.compatibility.borrow().extended, ExtendedSettings::default());
+    }
+
+    #[test]
+    fn unmodified_proxy_settings_preserve_the_rpc_kerberos_source() {
+        // oracle: explicit RPC Kerberos configuration remains authoritative without a COM proxy override.
+        use ironrdp_connector::credssp::KerberosConfig;
+        let kerberos = KerberosConfig::new_with_kdc_url(
+            Some("tcp://kdc.example.test:88".to_owned()),
+            "rpc-client.example.test".to_owned(),
+        )
+        .expect("valid RPC Kerberos configuration");
+        let config = ExtendedSettings::default()
+            .apply_authentication(authentication_builder(), Some(kerberos), "client.example.test", None)
+            .expect("preserve Kerberos")
+            .build()
+            .expect("valid Kerberos configuration");
+        let kerberos = config.kerberos_config().expect("RPC Kerberos remains configured");
+        assert_eq!(kerberos.hostname, "rpc-client.example.test");
+        let ironrdp_connector::credssp::KdcResolution::KdcUrl(Some(url)) = &kerberos.kdc_resolution else {
+            panic!("the RPC KDC remains configured");
+        };
+        assert_eq!(url.as_str(), "tcp://kdc.example.test:88");
+    }
+
+    #[test]
+    fn explicit_kdc_proxy_url_takes_precedence_and_can_be_cleared() {
+        // oracle: ConfigBuilder's kdcproxyurl/kdcproxyname resolution prefers the explicit URL.
+        use ironrdp_connector::credssp::KdcResolution;
+        let control = Control::new();
+        put(&control, "KDCProxyName", variant_bstr("kdc.example.test".to_owned())).expect("select a proxy name");
+        put(
+            &control,
+            "kdcproxyurl",
+            variant_bstr("https://proxy.example.test/custom-proxy".to_owned()),
+        )
+        .expect("select an explicit proxy URL");
+        let config = control
+            .compatibility
+            .borrow()
+            .extended
+            .apply_authentication(authentication_builder(), None, "client.example.test", None)
+            .expect("apply the proxy")
+            .build()
+            .expect("valid proxy configuration");
+        let KdcResolution::KdcUrl(Some(url)) =
+            &config.kerberos_config().expect("Kerberos is configured").kdc_resolution
+        else {
+            panic!("the explicit proxy is configured");
+        };
+        assert_eq!(url.as_str(), "https://proxy.example.test/custom-proxy");
+        assert_eq!(get_string(&control, "KDCProxyURL"), url.as_str());
+        put(&control, "KDCProxyURL", variant_bstr(String::new())).expect("clear the explicit URL");
+        let config = control
+            .compatibility
+            .borrow()
+            .extended
+            .apply_authentication(authentication_builder(), None, "client.example.test", None)
+            .expect("fall back to the proxy name")
+            .build()
+            .expect("valid proxy configuration");
+        let KdcResolution::KdcUrl(Some(url)) =
+            &config.kerberos_config().expect("Kerberos is configured").kdc_resolution
+        else {
+            panic!("the proxy name is configured");
+        };
+        assert_eq!(url.as_str(), "https://kdc.example.test/KdcProxy");
+    }
+
+    #[test]
+    fn kdc_proxy_overrides_resolution_without_discarding_rpc_hostname() {
+        // oracle: KDCProxyName names the KDC proxy; an existing Kerberos computer identity is independent.
+        use ironrdp_connector::credssp::{KdcResolution, KerberosConfig};
+        let control = Control::new();
+        put(&control, "KDCProxyName", variant_bstr("kdc.example.test".to_owned())).expect("select a proxy");
+        let kerberos = KerberosConfig::new_with_iakerb("rpc-client.example.test".to_owned());
+        let config = control
+            .compatibility
+            .borrow()
+            .extended
+            .apply_authentication(authentication_builder(), Some(kerberos), "client.example.test", None)
+            .expect("merge the proxy")
+            .build()
+            .expect("valid Kerberos configuration");
+        let kerberos = config.kerberos_config().expect("Kerberos remains configured");
+        assert_eq!(kerberos.hostname, "rpc-client.example.test");
+        let KdcResolution::KdcUrl(Some(url)) = &kerberos.kdc_resolution else {
+            panic!("the explicit proxy replaces IAKerb");
+        };
+        assert_eq!(url.as_str(), "https://kdc.example.test/KdcProxy");
+        assert_eq!(get_string(&control, "KDCProxyName"), "kdc.example.test");
+    }
+
+    #[test]
+    fn rd_gateway_kdc_proxy_requires_an_effective_gateway() {
+        // oracle: RDGIsKDCProxy selects the RD Gateway as the KDC proxy, never a discarded flag.
+        use ironrdp_connector::credssp::KdcResolution;
+        let control = Control::new();
+        put(&control, "RDGIsKDCProxy", variant_bool_value(true)).expect("select the gateway");
+        let error = control
+            .compatibility
+            .borrow()
+            .extended
+            .apply_authentication(authentication_builder(), None, "client.example.test", None)
+            .err()
+            .expect("no gateway is configured");
+        assert_eq!(error.code(), E_INVALIDARG);
+        let config = control
+            .compatibility
+            .borrow()
+            .extended
+            .apply_authentication(
+                authentication_builder(),
+                None,
+                "client.example.test",
+                Some("gateway.example.test:4443"),
+            )
+            .expect("use the gateway")
+            .build()
+            .expect("valid proxy configuration");
+        let KdcResolution::KdcUrl(Some(url)) =
+            &config.kerberos_config().expect("Kerberos is configured").kdc_resolution
+        else {
+            panic!("the gateway becomes the KDC proxy");
+        };
+        assert_eq!(url.as_str(), "https://gateway.example.test:4443/KdcProxy");
+    }
+
+    #[test]
+    fn explicit_kdc_proxy_overrides_gateway_fallback() {
+        // oracle: explicit KDC proxy settings take precedence over the gateway fallback.
+        use ironrdp_connector::credssp::KdcResolution;
+
+        let control = Control::new();
+        put(&control, "RDGIsKDCProxy", variant_bool_value(true)).unwrap();
+        put(
+            &control,
+            "KDCProxyName",
+            variant_bstr("explicit.example.test".to_owned()),
+        )
+        .unwrap();
+        let config = control
+            .compatibility
+            .borrow()
+            .extended
+            .apply_authentication(
+                authentication_builder(),
+                None,
+                "client.example.test",
+                Some("gateway.example.test"),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let KdcResolution::KdcUrl(Some(url)) = &config.kerberos_config().unwrap().kdc_resolution else {
+            panic!("an explicit KDC proxy must be configured");
+        };
+        assert_eq!(url.as_str(), "https://explicit.example.test/KdcProxy");
+
+        put(
+            &control,
+            "KDCProxyURL",
+            variant_bstr("https://explicit.example.test/custom-proxy".to_owned()),
+        )
+        .unwrap();
+        let config = control
+            .compatibility
+            .borrow()
+            .extended
+            .apply_authentication(authentication_builder(), None, "client.example.test", None)
+            .unwrap()
+            .build()
+            .unwrap();
+        let KdcResolution::KdcUrl(Some(url)) = &config.kerberos_config().unwrap().kdc_resolution else {
+            panic!("an explicit KDC proxy URL must be configured");
+        };
+        assert_eq!(url.as_str(), "https://explicit.example.test/custom-proxy");
+    }
+
+    #[test]
+    fn kdc_proxy_rejects_secret_bearing_and_malformed_values_without_retaining_them() {
+        // oracle: proxy properties are readable configuration, not a credential transport.
+        let control = Control::new();
+        for value in [
+            "https://user:secret@kdc.example.test/KdcProxy",
+            "https://kdc.example.test/KdcProxy?token=secret",
+            "http://kdc.example.test/KdcProxy",
+            "not a URL",
+        ] {
+            let error = put(&control, "KDCProxyURL", variant_bstr(value.to_owned())).expect_err("invalid proxy URL");
+            assert_eq!(error.code(), E_INVALIDARG);
+            assert!(!error.message().contains("secret"));
+            assert_eq!(get_string(&control, "KDCProxyURL"), "");
+        }
+        let error = put(
+            &control,
+            "KDCProxyName",
+            variant_bstr("user:secret@kdc.example.test".to_owned()),
+        )
+        .expect_err("a proxy name is not a credential container");
+        assert_eq!(error.code(), E_INVALIDARG);
+        assert_eq!(get_string(&control, "KDCProxyName"), "");
     }
 
     fn host_monitor(left: i32, width: i32, primary: bool, attributes: MonitorAttributes) -> HostMonitor {
@@ -653,8 +1144,26 @@ mod tests {
 
         let mut value = variant_bool_value(true);
         assert!(put_property(&control, "RailMode", &mut value).is_none());
-        assert!(put_property(&control, "EnableFrameBufferRedirection", &mut value).is_none());
+        put(&control, "EnableFrameBufferRedirection", variant_bool_value(true)).unwrap();
+        assert!(get_bool(&control, "EnableFrameBufferRedirection"));
         assert!(get_property(&control, "ServerSupportsEdgeActions", &mut value).is_none());
+    }
+
+    /// Oracle: mstscax 10.0.26100 accepts a `VT_BOOL` `EnableHardwareMode` even while connected.
+    /// It rejects any other type with `E_FAIL` and fails every read with `E_UNEXPECTED`.
+    #[test]
+    fn hardware_mode_is_write_only_like_mstscax() {
+        let control = Control::new();
+        put(&control, "EnableHardwareMode", variant_bool_value(true)).expect("accepted");
+        control.state.set(ConnectionState::Connected);
+        put(&control, "EnableHardwareMode", variant_bool_value(false)).expect("accepted while connected");
+        let error = put(&control, "EnableHardwareMode", variant_i32(1)).expect_err("not a Boolean");
+        assert_eq!(error.code(), E_FAIL);
+        let mut value = VARIANT::default();
+        let error = get_property(&control, "EnableHardwareMode", &mut value)
+            .expect("handled")
+            .expect_err("write-only");
+        assert_eq!(error.code(), E_UNEXPECTED);
     }
 
     #[test]

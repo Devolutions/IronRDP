@@ -440,7 +440,11 @@ mod tests {
 
     #[test]
     fn replaces_non_empty_output_after_staging() {
-        let directory = temporary_directory("replace");
+        // The backup check lists the output's parent, so the parent must be one this test owns:
+        // the system temporary directory may deny listing (`C:\Windows\Temp` for a standard user).
+        let parent = temporary_directory("replace");
+        fs::create_dir(&parent).unwrap();
+        let directory = parent.join("output");
         fs::create_dir(&directory).unwrap();
         fs::write(directory.join("keep"), "old").unwrap();
         let staging = create_staging_directory(directory.parent().unwrap(), &directory).unwrap();
@@ -462,11 +466,11 @@ mod tests {
         assert!(directory.join("frame_000000.png").exists());
         let backup_prefix = format!(".{}.previous-", directory.file_name().unwrap().to_string_lossy());
         assert!(
-            fs::read_dir(directory.parent().unwrap())
+            fs::read_dir(&parent)
                 .unwrap()
                 .all(|entry| { !entry.unwrap().file_name().to_string_lossy().starts_with(&backup_prefix) })
         );
-        fs::remove_dir_all(directory).unwrap();
+        fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]

@@ -4,6 +4,10 @@ use core::fmt::Display;
 use ironrdp::cliprdr::backend::ClipboardError;
 use ironrdp::connector::ConnectorError;
 use ironrdp::session::SessionError;
+#[cfg(target_os = "linux")]
+use ironrdp_cliprdr_native::LinuxCliprdrError;
+#[cfg(target_os = "macos")]
+use ironrdp_cliprdr_native::MacCliprdrError;
 #[cfg(target_os = "windows")]
 use ironrdp_cliprdr_native::WinCliprdrError;
 use ironrdp_rdcleanpath::der;
@@ -139,6 +143,22 @@ impl From<WinCliprdrError> for Box<ffi::IronRdpError> {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl From<LinuxCliprdrError> for Box<ffi::IronRdpError> {
+    fn from(value: LinuxCliprdrError) -> Self {
+        let repr = format!("{:#}", anyhow::Error::new(value));
+        make_ffi_error(repr, IronRdpErrorKind::Clipboard)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl From<MacCliprdrError> for Box<ffi::IronRdpError> {
+    fn from(value: MacCliprdrError) -> Self {
+        let repr = format!("{:#}", anyhow::Error::new(value));
+        make_ffi_error(repr, IronRdpErrorKind::Clipboard)
+    }
+}
+
 // DER errors - convert to anyhow::Error for proper source chain formatting
 impl From<der::Error> for Box<ffi::IronRdpError> {
     fn from(value: der::Error) -> Self {
@@ -220,7 +240,6 @@ pub mod ffi {
         /// Returns the error as a string.
         pub fn to_display(&self, writeable: &mut DiplomatWrite) {
             let _ = write!(writeable, "{}", self.0.repr);
-            writeable.flush();
         }
 
         /// Returns the error kind.

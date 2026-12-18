@@ -1,4 +1,5 @@
-use ironrdp_graphics::rdp6::{BitmapDecodeError, BitmapStreamDecoder};
+use ironrdp_graphics::rdp6::{BitmapDecodeError, BitmapStreamDecoder, BitmapStreamEncoder, RgbAChannels};
+use proptest::prelude::*;
 use rstest::rstest;
 
 /// A body too short for the declared bitmap is rejected before the output buffer grows.
@@ -14,6 +15,48 @@ fn short_body_is_rejected_before_allocating(#[case] stream: &[u8]) {
 
     assert!(matches!(result, Err(BitmapDecodeError::InvalidUncompressedDataSize)));
     assert_eq!(output.capacity(), 0);
+}
+
+// oracle: mutant reserving RGBA pixels before rejecting an incomplete body.
+#[rstest]
+#[case::rle(&[0x10, 0x00, 0x00])]
+#[case::raw(&[0x20, 0x00, 0x00])]
+fn short_rgba_body_is_rejected_before_allocating(#[case] stream: &[u8]) {
+    let mut output = Vec::new();
+    let result = BitmapStreamDecoder::default().decode_bitmap_stream_to_rgba32(stream, &mut output, 4096, 4096);
+    assert!(matches!(result, Err(BitmapDecodeError::InvalidUncompressedDataSize)));
+    assert_eq!(output.capacity(), 0);
+}
+
+// oracle: property round-trip of the RGB samples in a lossless ARGB stream.
+// The fourth output byte is always opaque, regardless of input opacity.
+proptest! {
+    #[test]
+    fn rgba_preserves_the_color_samples_of_encoded_bitmaps(
+        (width, height, source) in (1usize..=64, 1usize..=16).prop_flat_map(|(width, height)| {
+            (Just(width), Just(height), proptest::collection::vec(any::<u8>(), width * height * 4))
+        })
+    ) {
+        let mut expected = source.clone();
+        for pixel in expected.chunks_exact_mut(4) {
+            pixel[3] = 0xff;
+        }
+        let mut encoder = BitmapStreamEncoder::new(width, height);
+        let mut decoder = BitmapStreamDecoder::default();
+        let mut wire = vec![0; 2 + 2 * source.len()];
+        for rle in [false, true] {
+            for alpha in [false, true] {
+                let size = if alpha {
+                    encoder.encode_bitmap_alpha::<RgbAChannels>(&source, &mut wire, rle)
+                } else {
+                    encoder.encode_bitmap::<RgbAChannels>(&source, &mut wire, rle)
+                }.expect("room for a control byte per sample plus framing");
+                let mut actual = Vec::new();
+                decoder.decode_bitmap_stream_to_rgba32(&wire[..size], &mut actual, width, height).unwrap();
+                prop_assert_eq!(&actual, &expected, "rle={}, alpha={}", rle, alpha);
+            }
+        }
+    }
 }
 
 #[rstest]

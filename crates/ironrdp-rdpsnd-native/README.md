@@ -6,14 +6,19 @@ Native audio backends used by IronRDP clients, built on [CPAL].
 
 - **Playback (default path)**: `cpal::RdpsndBackend` implements the RDPSND client handler for the
   static and dynamic audio output channels ([MS-RDPEA]).
-  It decodes PCM, G.711, IMA and Microsoft ADPCM, Opus (`opus` feature) and, on Windows, AAC through
+  It decodes PCM, G.711, IMA and Microsoft ADPCM, GSM 6.10, Opus (`opus` feature) and, on Windows, AAC through
   Media Foundation (`aac` feature), and plays through a jitter buffer with a configurable latency
   target. It reports the buffered and device latency for Wave Confirm timing, follows the system
   default device unless a device is selected, and on Windows applies the server volume to the
   application's audio session instead of scaling samples.
 - **`capture`**: `RdpeaiCaptureBackend` implements the MS-RDPEAI `RdpeaiCaptureHandler` for the
-  `AUDIO_INPUT` dynamic channel. It records 16-bit PCM and encodes it to the negotiated format
-  (PCM, G.711 or ADPCM), offering compressed formats first.
+  `AUDIO_INPUT` dynamic channel. It tries the requested recording layout first, then the
+  selected microphone’s native layout. The backend converts samples to the negotiated
+  rate and channel count before encoding PCM, G.711 or ADPCM. A format switch keeps the
+  device open. Conversion supports 1–8 interleaved channels and 4–192 kHz. Multichannel
+  audio keeps its lane order. Mono output uses the average of the input channels.
+- **`endpoints`**: the local endpoints of audio endpoint redirection ([`ironrdp-rdpaudio`](../ironrdp-rdpaudio)):
+  the playback and capture device lists the server sees, and backends that switch to the device the server selects.
 
 `list_devices` enumerates the output and input devices; `DeviceSelector` picks one by ID or name.
 

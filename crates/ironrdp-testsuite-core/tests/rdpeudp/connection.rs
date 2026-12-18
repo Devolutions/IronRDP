@@ -150,6 +150,80 @@ fn full_handshake_client_server() {
     assert_eq!(event, Event::Connected);
 }
 
+/// The client's final ACK of the handshake.
+fn final_ack(sn_source_ack: u32) -> Vec<u8> {
+    encode_vec(&V1Datagram {
+        header: FecHeader {
+            sn_source_ack,
+            receive_window_size: 64,
+            flags: V1Flags::ACK,
+        },
+        ack_vector: Some(V1AckVectorHeader {
+            elements: vec![V1AckVectorElement {
+                state: VectorElementState::DatagramReceived,
+                length: 0,
+            }],
+        }),
+        ack_of_acks: None,
+        syn_data: None,
+        correlation_id: None,
+        syn_data_ex: None,
+        data: None,
+    })
+    .expect("encode ACK")
+}
+
+/// An ACK that does not acknowledge the SYN+ACK (whose sequence number is the
+/// server's initial sequence number) does not complete the handshake; the
+/// client's real final ACK still does.
+#[test]
+fn server_waits_for_a_final_ack_of_its_syn_ack() {
+    let t = now();
+    let mut client = RdpeudpConnection::connect(default_config(100), t).expect("connect");
+    let syn: V1Datagram = decode(&client.poll_transmit(t).expect("client SYN").contents).expect("decode SYN");
+    let mut server = RdpeudpConnection::accept(default_config(200), &syn, t).expect("accept");
+    let mut syn_ack = server.poll_transmit(t).expect("server SYN+ACK").contents;
+
+    for wrong in [0, 199, 201, 0xFFFF_FFFF] {
+        let mut ack = final_ack(wrong);
+        server
+            .handle_datagram(&mut ack, later(t, 10))
+            .expect("an ACK of something else is ignored, not an error");
+        assert!(!server.is_established(), "an ACK of {wrong} completed the handshake");
+        assert_eq!(server.poll_event(), None);
+        assert!(server.poll_transmit(later(t, 10)).is_none());
+    }
+
+    client
+        .handle_datagram(&mut syn_ack, later(t, 50))
+        .expect("handle SYN+ACK");
+    let mut ack = client.poll_transmit(later(t, 50)).expect("client final ACK").contents;
+    server
+        .handle_datagram(&mut ack, later(t, 100))
+        .expect("handle final ACK");
+    assert!(server.is_established());
+    assert_eq!(server.poll_event(), Some(Event::Connected));
+}
+
+/// Before the final ACK the server sends nothing but the SYN+ACK, also after
+/// an ACK of another sequence number.
+#[test]
+fn no_data_is_sent_before_the_final_ack() {
+    let t = now();
+    let syn = syn_datagram(UdpVersion::V2, None);
+    let mut server = RdpeudpConnection::accept(default_config(0x1234_5678), &syn, t).expect("accept");
+    let _syn_ack = server.poll_transmit(t).expect("server SYN+ACK");
+
+    let mut other = final_ack(0);
+    server.handle_datagram(&mut other, later(t, 10)).expect("ignored");
+
+    assert!(!server.is_established());
+    server
+        .send(vec![0u8; 1000])
+        .expect_err("no data is sent before the handshake completes");
+    assert!(server.poll_transmit(later(t, 10)).is_none());
+}
+
 /// End-to-end handshake AND data exchange for the server-accept role
 /// settling on version 2, exercising the already-merged MS-RDPEUDP (version
 /// 1/2) data path (`handle_v1_datagram` and friends) from the server-accept
@@ -482,6 +556,40 @@ fn idle_timeout_closes_connection() {
     assert_eq!(event, Event::ConnectionClosed);
 }
 
+/// A peer that goes away without a word, as one whose socket closed does, is noticed by its silence alone.
+///
+/// The configured 65 seconds does not apply: both sides settled on MS-RDPEUDP2, where the peer has to be heard from
+/// every 16 seconds. The client last heard from the server when the SYN+ACK arrived, at 50 ms.
+// oracle: spec MS-RDPEUDP2 §3.1.1.3 (an endpoint that receives no keepalive for 16 seconds terminates the connection)
+#[test]
+fn an_rdpeudp2_connection_closes_after_16_seconds_without_a_datagram() {
+    let (mut client, _server, t) = establish_pair();
+
+    client.handle_timeout(later(t, 16_049));
+    assert!(!client.is_closed(), "closed before 16 seconds of silence");
+
+    client.handle_timeout(later(t, 16_050));
+    assert!(client.is_closed(), "still open after 16 seconds of silence");
+    assert_eq!(client.poll_event(), Some(Event::ConnectionClosed));
+}
+
+/// The 16 seconds of MS-RDPEUDP2 do not reach a connection that settled on the MS-RDPEUDP framing, which allows 65.
+// oracle: spec MS-RDPEUDP §3.1.1.9 (the sender terminates the connection after 65 seconds without a datagram)
+#[test]
+fn an_rdpeudp_version_2_connection_waits_65_seconds_without_a_datagram() {
+    let mut client_config = default_config(100);
+    client_config.offer_version = UdpVersion::V2;
+    client_config.cookie_hash = None;
+    let (mut client, _server, t) = handshake(client_config, 200);
+    assert!(client.is_established());
+
+    client.handle_timeout(later(t, 16_050));
+    assert!(!client.is_closed(), "closed after the MS-RDPEUDP2 interval");
+
+    client.handle_timeout(later(t, 65_050));
+    assert!(client.is_closed(), "still open after 65 seconds of silence");
+}
+
 #[test]
 fn keep_alive_fires() {
     let (mut client, _server, t) = establish_pair();
@@ -802,6 +910,165 @@ fn data_is_not_mistaken_for_a_repeated_syn_ack() {
     client.handle_datagram(&mut data, later(t, 250)).expect("handle data");
 
     assert_eq!(client.poll_event(), Some(Event::DataReceived(vec![0x11; 32])));
+}
+
+// ── Peer receive window ──
+
+/// Data-bearing datagrams `sender` puts on the wire at `at`, with nothing
+/// acknowledged in between.
+fn data_packets_sent_unacknowledged(sender: &mut RdpeudpConnection, at: MonotonicInstant) -> usize {
+    let mut count = 0;
+    while let Some(transmit) = sender.poll_transmit(at) {
+        let datagram: V1Datagram = decode(&transmit.contents).expect("decode datagram");
+        if datagram.data.is_some() {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// `wire` with `window` as its uReceiveWindowSize: what the peer would have sent
+/// had its receive buffer held that many datagrams.
+fn advertising(wire: &[u8], window: u16) -> Vec<u8> {
+    let mut datagram: V1Datagram = decode(wire).expect("decode datagram");
+    datagram.header.receive_window_size = window;
+    encode_vec(&datagram).expect("encode datagram")
+}
+
+/// A version 1/2 pair, where the window is the header's uReceiveWindowSize,
+/// with the events of the handshake drained.
+fn establish_v1_pair() -> (RdpeudpConnection, RdpeudpConnection, MonotonicInstant) {
+    let mut client_config = default_config(100);
+    client_config.offer_version = UdpVersion::V2;
+    client_config.cookie_hash = None;
+    let (mut client, mut server, t) = handshake(client_config, 200);
+    while client.poll_event().is_some() {}
+    while server.poll_event().is_some() {}
+    (client, server, t)
+}
+
+/// [MS-RDPEUDP] 3.1.1.7: the receiver advertises how many datagrams it can
+/// accommodate (uReceiveWindowSize) and the sender is bound by it, even when
+/// its own window is larger; datagrams beyond it are discarded.
+// oracle: spec MS-RDPEUDP §3.1.1.7
+#[test]
+fn the_sender_never_exceeds_a_smaller_peer_receive_window() {
+    let mut client_config = default_config(100);
+    // The version 1/2 wire, where the window is the header's uReceiveWindowSize.
+    client_config.offer_version = UdpVersion::V2;
+    client_config.cookie_hash = None;
+    client_config.log_window_size = 4; // The client advertises 16 packets.
+    let (mut client, mut server, t) = handshake(client_config, 200);
+    while client.poll_event().is_some() {}
+    while server.poll_event().is_some() {}
+
+    // Small writes, so that the congestion window (counted in bytes) is not
+    // what stops the sender.
+    for _ in 0..64 {
+        server.send(vec![0x5A; 4]).expect("send");
+    }
+
+    assert_eq!(data_packets_sent_unacknowledged(&mut server, later(t, 200)), 16);
+}
+
+/// A receiver advertising a window larger than the sender's own lets more
+/// packets be outstanding: the sender's window follows the peer's
+/// uReceiveWindowSize rather than staying at its local size.
+// oracle: spec MS-RDPEUDP §3.1.1.7
+#[test]
+fn a_larger_peer_receive_window_lets_more_packets_be_outstanding() {
+    let mut client_config = default_config(100);
+    // The version 1/2 wire, where the window is the header's uReceiveWindowSize.
+    client_config.offer_version = UdpVersion::V2;
+    client_config.cookie_hash = None;
+    client_config.log_window_size = 10; // The client advertises 1024 packets.
+    let (mut client, mut server, t) = handshake(client_config, 200);
+    while client.poll_event().is_some() {}
+    while server.poll_event().is_some() {}
+
+    // The server's own log_window_size is 6: 64 packets.
+    for _ in 0..128 {
+        server.send(vec![0x5A; 4]).expect("send");
+    }
+
+    assert!(data_packets_sent_unacknowledged(&mut server, later(t, 200)) > 64);
+}
+
+/// [MS-RDPEUDP] 3.1.1.7: the sender may transmit from CumAcked + 1 to
+/// CumAcked + uReceiveWindowSize, and the window is the one of the last
+/// datagram received, not only that of the handshake. Packets sent before the
+/// peer advertised less stay outstanding, and no new one goes out until the
+/// acknowledged ones leave room in the smaller window.
+// oracle: spec MS-RDPEUDP §3.1.1.7
+#[test]
+fn the_send_window_follows_each_datagram_of_the_peer() {
+    let (mut client, mut server, t) = establish_v1_pair();
+
+    // Four packets go out, which the client does not get yet.
+    for _ in 0..4 {
+        server.send(vec![0x5A; 4]).expect("send");
+    }
+    let mut in_flight = Vec::new();
+    while let Some(transmit) = server.poll_transmit(later(t, 200)) {
+        in_flight.push(transmit.contents);
+    }
+    assert_eq!(in_flight.len(), 4);
+
+    // The client, which acknowledges none of them, now advertises 2 datagrams.
+    client.send(vec![0x11; 4]).expect("send");
+    let from_client = client.poll_transmit(later(t, 200)).expect("client data").contents;
+    let mut shrunk = advertising(&from_client, 2);
+    server.handle_datagram(&mut shrunk, later(t, 210)).expect("handle data");
+
+    // Four are outstanding against a window of two: nothing new goes out.
+    for _ in 0..4 {
+        server.send(vec![0x5A; 4]).expect("send");
+    }
+    assert_eq!(data_packets_sent_unacknowledged(&mut server, later(t, 210)), 0);
+
+    // The client gets the four and acknowledges them, still advertising 2.
+    for mut datagram in in_flight {
+        client
+            .handle_datagram(&mut datagram, later(t, 220))
+            .expect("handle data");
+    }
+    while let Some(transmit) = client.poll_transmit(later(t, 300)) {
+        let mut acknowledgement = advertising(&transmit.contents, 2);
+        server
+            .handle_datagram(&mut acknowledgement, later(t, 310))
+            .expect("handle ACK");
+    }
+
+    // Nothing is outstanding: two of the four waiting go out, and no more.
+    assert_eq!(data_packets_sent_unacknowledged(&mut server, later(t, 310)), 2);
+}
+
+/// [MS-RDPEUDP] 3.1.1.7: with uReceiveWindowSize at zero the range the sender
+/// may transmit, CumAcked + 1 to CumAcked + uReceiveWindowSize, is empty, so
+/// nothing new goes out until a later datagram advertises room.
+// oracle: spec MS-RDPEUDP §3.1.1.7
+#[test]
+fn a_zero_peer_receive_window_holds_new_packets_until_it_reopens() {
+    let (mut client, mut server, t) = establish_v1_pair();
+
+    client.send(vec![0x11; 4]).expect("send");
+    let from_client = client.poll_transmit(later(t, 200)).expect("client data").contents;
+    let mut closed = advertising(&from_client, 0);
+    server.handle_datagram(&mut closed, later(t, 210)).expect("handle data");
+
+    for _ in 0..4 {
+        server.send(vec![0x5A; 4]).expect("send");
+    }
+    assert_eq!(data_packets_sent_unacknowledged(&mut server, later(t, 210)), 0);
+
+    client.send(vec![0x22; 4]).expect("send");
+    let from_client = client.poll_transmit(later(t, 220)).expect("client data").contents;
+    let mut reopened = advertising(&from_client, 3);
+    server
+        .handle_datagram(&mut reopened, later(t, 230))
+        .expect("handle data");
+
+    assert_eq!(data_packets_sent_unacknowledged(&mut server, later(t, 230)), 3);
 }
 
 // ── Receive window lifecycle ──
@@ -1500,4 +1767,308 @@ fn the_payload_limit_follows_the_negotiated_mtu() {
         max_payload + 7 + 136 <= 1232,
         "the payload limit leaves no room for framing"
     );
+}
+
+// oracle: spec MS-RDPEUDP §3.1.1.4 requires a cumulative acknowledgment for received Source Packets.
+#[test]
+fn the_next_ack_recovers_a_lost_ack_on_the_reliable_tunnel() {
+    let (mut client, mut server, t) = establish_v1_pair();
+    for n in 1..=4 {
+        server.send(vec![n]).unwrap();
+        let mut packet = server.poll_transmit(later(t, 150)).unwrap().contents;
+        client.handle_datagram(&mut packet, later(t, 180)).unwrap();
+        assert_eq!(client.poll_event(), Some(Event::DataReceived(vec![n])));
+        let mut ack = client.poll_transmit(later(t, 180)).expect("acknowledge the packet");
+        if n == 4 {
+            server.handle_datagram(&mut ack.contents, later(t, 210)).unwrap();
+        }
+    }
+    assert_eq!(server.v1_stats().unwrap().send_pending, 0);
+    server.handle_timeout(later(t, 1200));
+    assert_eq!(data_packets_sent_unacknowledged(&mut server, later(t, 1200)), 0);
+}
+
+// oracle: spec MS-RDPEUDP §3.1.1.4. A retransmission still needs an ACK even when its payload has been delivered.
+#[test]
+fn a_repeated_final_source_packet_is_acknowledged_but_delivered_only_once() {
+    let (mut client, mut server, t) = establish_v1_pair();
+    server.send(vec![42]).unwrap();
+    let mut packet = server.poll_transmit(later(t, 150)).unwrap().contents;
+    client.handle_datagram(&mut packet, later(t, 180)).unwrap();
+    assert_eq!(client.poll_event(), Some(Event::DataReceived(vec![42])));
+    let _lost = client.poll_transmit(later(t, 180)).unwrap();
+
+    server.handle_timeout(later(t, 1200));
+    let mut repeated = server.poll_transmit(later(t, 1200)).unwrap().contents;
+    client.handle_datagram(&mut repeated, later(t, 1230)).unwrap();
+    assert_eq!(client.poll_event(), None);
+    let mut ack = client.poll_transmit(later(t, 1230)).expect("repeat the lost ACK");
+    server.handle_datagram(&mut ack.contents, later(t, 1260)).unwrap();
+    assert_eq!(server.v1_stats().unwrap().send_pending, 0);
+}
+
+// oracle: spec MS-RDPEUDP §3.1.1.4. A lost ACK must not strand a clean data stream,
+// even across sequence number wrap and multiple receive windows.
+#[test]
+fn sustained_graphics_with_every_tenth_ack_lost_needs_no_retransmission() {
+    const PACKETS: usize = 2048;
+    let mut config = default_config(100);
+    config.offer_version = UdpVersion::V2;
+    config.cookie_hash = None;
+    config.log_window_size = 9;
+    let (mut client, mut server, t) = handshake(config, u32::MAX - 100);
+    assert_eq!(client.poll_event(), Some(Event::Connected));
+    assert_eq!(server.poll_event(), Some(Event::Connected));
+
+    // Simulated 180 ms round trip. One 1140-byte payload per Source Packet.
+    let mut sent = 0;
+    let mut received = 0;
+    let mut acks = 0;
+    for round in 0..16 {
+        let start = later(t, 100 + round * 230);
+        while sent < PACKETS {
+            let value = u8::try_from(sent % 251).unwrap();
+            if server.send(vec![value; 1140]).is_err() {
+                break;
+            }
+            sent += 1;
+        }
+        let mut replies = Vec::new();
+        while let Some(mut packet) = server.poll_transmit(start) {
+            let arrival = later(start, 90);
+            client.handle_datagram(&mut packet.contents, arrival).unwrap();
+            let value = u8::try_from(received % 251).unwrap();
+            let Some(Event::DataReceived(bytes)) = client.poll_event() else {
+                panic!("packet {received} was not delivered");
+            };
+            assert_eq!(bytes.len(), 1140);
+            assert!(bytes.iter().all(|&byte| byte == value));
+            received += 1;
+            while let Some(ack) = client.poll_transmit(arrival) {
+                replies.push((arrival, ack));
+            }
+        }
+        // Also admit delayed or combined ACKs. The replay drops every tenth
+        // actual reply, irrespective of how many Source Packets it covers.
+        let flush = later(start, 140);
+        client.handle_timeout(flush);
+        while let Some(ack) = client.poll_transmit(flush) {
+            replies.push((flush, ack));
+        }
+        for (sent_at, mut ack) in replies {
+            acks += 1;
+            if acks % 10 != 0 {
+                server.handle_datagram(&mut ack.contents, later(sent_at, 90)).unwrap();
+            }
+        }
+        server.handle_timeout(later(start, 230));
+        if received == PACKETS && server.v1_stats().unwrap().send_pending == 0 {
+            break;
+        }
+    }
+    assert_eq!(received, PACKETS);
+    assert!(10 <= acks, "the replay must lose at least one ACK");
+    let stats = server.v1_stats().unwrap();
+    assert_eq!(stats.send_pending, 0);
+    // oracle: mutant retrying a Source despite a later cumulative ACK in this 180 ms replay.
+    assert_eq!(stats.retransmits, 0);
+}
+
+// oracle: mutant advancing the receive floor over an unresolved gap.
+// Such a receiver rejects the packet that would unblock ordered delivery.
+#[test]
+fn a_reset_cannot_skip_a_gap_between_retired_and_buffered_packets() {
+    let (mut client, mut server, t) = establish_v1_pair();
+    let at = later(t, 160);
+    let mut packet = |n| {
+        server.send(vec![n]).unwrap();
+        server.poll_transmit(at).unwrap().contents
+    };
+    let mut first = packet(1);
+    let mut missing = packet(2);
+    let mut third = packet(3);
+    client.handle_datagram(&mut first, at).unwrap();
+    assert_eq!(client.poll_event(), Some(Event::DataReceived(vec![1])));
+    let _lost = client.poll_transmit(at).unwrap();
+    client.handle_datagram(&mut third, at).unwrap();
+    let ack = client.poll_transmit(at).unwrap();
+    let reply: V1Datagram = decode(&ack.contents).unwrap();
+    let elements = reply.ack_vector.unwrap().elements;
+    assert_eq!(elements.len(), 3);
+    assert!(elements[0].state.is_received());
+    assert!(!elements[1].state.is_received());
+    assert!(elements[2].state.is_received());
+    assert!(client.poll_event().is_none());
+
+    let mut reset: V1Datagram = decode(&third).unwrap();
+    reset.data = None;
+    reset.ack_of_acks = Some(V1AckOfAcksHeader { reset_seq_num: 203 });
+    client.handle_datagram(&mut encode_vec(&reset).unwrap(), at).unwrap();
+    client.handle_datagram(&mut missing, at).unwrap();
+    assert_eq!(client.poll_event(), Some(Event::DataReceived(vec![2])));
+    assert_eq!(client.poll_event(), Some(Event::DataReceived(vec![3])));
+
+    reset.ack_of_acks = Some(V1AckOfAcksHeader { reset_seq_num: 202 });
+    client.handle_datagram(&mut encode_vec(&reset).unwrap(), at).unwrap();
+    let ack = client.poll_transmit(at).unwrap();
+    let reply: V1Datagram = decode(&ack.contents).unwrap();
+    let elements = reply.ack_vector.unwrap().elements;
+    assert_eq!(elements.len(), 1);
+    assert_eq!(elements[0].length, 0, "only sequence 203 remains");
+}
+
+// oracle: spec MS-RDPEUDP §3.1.1.7. An out-of-window packet has not been received.
+#[test]
+fn a_packet_beyond_the_receive_window_is_not_acknowledged() {
+    let (mut client, mut server, t) = establish_v1_pair();
+    let at = later(t, 160);
+    server.send(vec![1]).unwrap();
+    let source = server.poll_transmit(at).unwrap();
+    let mut packet: V1Datagram = decode(&source.contents).unwrap();
+    packet.data.as_mut().unwrap().header.sn_source_start = 201 + 64;
+    client.handle_datagram(&mut encode_vec(&packet).unwrap(), at).unwrap();
+    assert!(client.poll_event().is_none());
+    assert!(client.poll_transmit(at).is_none());
+    let stats = client.v1_stats().unwrap();
+    assert_eq!(stats.recv_highest, 200);
+}
+
+// Expand the wire encoding independently of the transport's range matcher.
+fn ack_positions(packet: &V1Datagram) -> Vec<bool> {
+    packet
+        .ack_vector
+        .as_ref()
+        .unwrap()
+        .elements
+        .iter()
+        .flat_map(|run| core::iter::repeat_n(run.state.is_received(), usize::from(run.length) + 1))
+        .collect()
+}
+
+fn v1_window(log_window_size: u8, mtu: u16) -> (RdpeudpConnection, RdpeudpConnection, MonotonicInstant) {
+    let mut config = default_config(100);
+    config.offer_version = UdpVersion::V2;
+    config.cookie_hash = None;
+    config.log_window_size = log_window_size;
+    config.downstream_mtu = mtu;
+    let (mut client, mut server, t) = handshake(config, 200);
+    while client.poll_event().is_some() {}
+    while server.poll_event().is_some() {}
+    (client, server, later(t, 150))
+}
+
+// oracle: spec MS-RDPEUDP §3.1.1.4 and §3.1.5.1.2. A vector must start
+// with the newest Source. Closing all holes restores cumulative coverage.
+#[test]
+fn a_truncated_standalone_ack_recovers_the_unconfirmed_prefix_when_the_gaps_close() {
+    let (mut client, mut server, at) = v1_window(11, MTU_MIN);
+    // Lose the ACKs for 512 delivered packets. Then delay every other
+    // packet to force more single-position runs than one MTU can hold.
+    let mut delayed = Vec::new();
+    for i in 0u16..2048 {
+        server.send(i.to_le_bytes().to_vec()).unwrap();
+        let mut data = server.poll_transmit(at).unwrap().contents;
+        if 512 <= i && i % 2 == 0 {
+            delayed.push(data);
+        } else {
+            client.handle_datagram(&mut data, at).unwrap();
+            if i < 512 {
+                let _lost = client.poll_transmit(at).unwrap();
+            }
+        }
+    }
+    let mut first = client.poll_transmit(at).unwrap().contents;
+    assert!(first.len() <= usize::from(MTU_MIN));
+    let vector = decode::<V1Datagram>(&first).unwrap();
+    assert_eq!(vector.header.sn_source_ack, 200 + 2048);
+    let positions = ack_positions(&vector);
+    // oracle: spec MS-RDPEUDP §2.2.2.7. The 1,132-byte MTU leaves 1,120 aligned bytes
+    // after the FEC header and optional reset. Two bytes encode the vector length.
+    assert_eq!(positions.len(), 1118);
+    for (i, received) in positions.into_iter().enumerate() {
+        assert_eq!(received, i % 2 == 0);
+    }
+    server.handle_datagram(&mut first, at).unwrap();
+    for mut bytes in delayed {
+        client.handle_datagram(&mut bytes, at).unwrap();
+    }
+    for i in 0u16..2048 {
+        assert_eq!(client.poll_event(), Some(Event::DataReceived(i.to_le_bytes().to_vec())));
+    }
+    assert_eq!(client.poll_event(), None);
+    let mut complete = client.poll_transmit(at).unwrap().contents;
+    assert_eq!(ack_positions(&decode(&complete).unwrap()), vec![true; 2048]);
+    server.handle_datagram(&mut complete, at).unwrap();
+    assert_eq!(server.v1_stats().unwrap().send_pending, 0);
+    assert!(server.poll_transmit(at).is_none());
+}
+
+proptest::proptest! {
+    // oracle: spec MS-RDPEUDP section 3.1.5.1.2 and section 2.2.2.7.1. Compare each reported
+    // position to an independent bitmap of the Sources that actually arrived.
+    #[test]
+    fn piggyback_truncation_preserves_every_reported_position(
+        mut arrivals in proptest::collection::vec(proptest::bool::ANY, 96..256),
+        mtu in MTU_MIN..=MTU_MAX,
+        spare in 0usize..96,
+    ) {
+        let (mut client, mut server, at) = v1_window(9, mtu);
+        arrivals.push(true);
+        for &received in &arrivals {
+            server.send(vec![1]).unwrap();
+            let mut packet = server.poll_transmit(at).unwrap().contents;
+            if received {
+                client.handle_datagram(&mut packet, at).unwrap();
+            }
+        }
+        client.send(vec![2; client.max_payload() - spare]).unwrap();
+        let data = client.poll_transmit(at).unwrap().contents;
+        proptest::prop_assert!(data.len() <= usize::from(mtu));
+        let packet: V1Datagram = decode(&data).unwrap();
+        proptest::prop_assert!(packet.data.is_some());
+        let highest = 200 + u32::try_from(arrivals.len()).unwrap();
+        proptest::prop_assert_eq!(packet.header.sn_source_ack, highest);
+        arrivals.reverse();
+        let positions = ack_positions(&packet);
+        proptest::prop_assert!(!positions.is_empty() && arrivals.starts_with(&positions));
+        if positions.len() < arrivals.len() {
+            let follow_up = client.poll_transmit(at).unwrap().contents;
+            let full: V1Datagram = decode(&follow_up).unwrap();
+            proptest::prop_assert_eq!(full.header.sn_source_ack, highest);
+            proptest::prop_assert_eq!(ack_positions(&full), arrivals);
+        }
+    }
+
+    // oracle: spec MS-RDPEUDP section 3.1.1.1. Reliable transport delivers every Source in order.
+    // oracle: mutant retiring a still-missing packet on a premature reset.
+    // Any interleaving of valid and early resets must permit ordered delivery.
+    #[test]
+    fn resets_never_advance_past_an_undelivered_source(
+        actions in proptest::collection::vec((0u8..3, 0u8..24), 1..96),
+    ) {
+        let (mut client, mut server, at) = v1_window(6, MTU_MIN);
+        let mut packets: Vec<_> = (0u8..24).map(|n| {
+            server.send(vec![n]).unwrap();
+            server.poll_transmit(at).unwrap().contents
+        }).collect();
+        let mut reset: V1Datagram = decode(&packets[0]).unwrap();
+        reset.data = None;
+        for (action, index) in actions {
+            match action {
+                0 => client.handle_datagram(&mut packets[usize::from(index)].clone(), at).unwrap(),
+                1 => {
+                    reset.ack_of_acks = Some(V1AckOfAcksHeader { reset_seq_num: 201 + u32::from(index) });
+                    client.handle_datagram(&mut encode_vec(&reset).unwrap(), at).unwrap();
+                }
+                _ => { let _lost = client.poll_transmit(at); }
+            }
+        }
+        for packet in &mut packets {
+            client.handle_datagram(packet, at).unwrap();
+        }
+        for i in 0u8..24 {
+            proptest::prop_assert_eq!(client.poll_event(), Some(Event::DataReceived(vec![i])));
+        }
+        proptest::prop_assert_eq!(client.poll_event(), None);
+    }
 }

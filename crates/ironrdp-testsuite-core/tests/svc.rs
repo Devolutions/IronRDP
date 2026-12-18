@@ -18,7 +18,7 @@ use rstest::rstest;
 const UNFRAGMENTED_MISMATCH: &str = "unfragmented channel data does not match its declared length";
 const EXCEEDS_DECLARED: &str = "channel fragment sequence exceeds its declared length";
 const TERMINAL_MISMATCH: &str = "terminal channel fragment does not match its declared length";
-const EXCEEDS_MAX_SIZE: &str = "static channel message exceeds configured maximum size";
+pub(crate) const EXCEEDS_MAX_SIZE: &str = "static channel message exceeds configured maximum size";
 
 #[derive(Debug)]
 struct RuntimeChannel {
@@ -186,7 +186,7 @@ fn expect_delivered(
     );
 }
 
-fn expect_invalid_length(
+pub(crate) fn expect_invalid_length(
     channel: &mut StaticVirtualChannel,
     data: &[u8],
     length: u32,
@@ -671,6 +671,101 @@ proptest! {
             }
         }
     }
+}
+
+#[test]
+fn static_channel_decompresses_chunks_before_reassembly() {
+    let mut channel = StaticVirtualChannel::new(ContextChannel::new(Some(7), None));
+    let compressed = ChannelControlFlags::PACKET_COMPRESSED;
+    let mut calls = 0;
+    let mut decompress = |chunk: &[u8], flags: ChannelControlFlags| {
+        calls += 1;
+        assert!(flags.contains(compressed));
+        Ok(match chunk {
+            b"abc" => b"hello ".to_vec(),
+            b"de" => b"world".to_vec(),
+            other => panic!("unexpected compressed chunk {other:?}"),
+        })
+    };
+
+    let reply = channel
+        .process_with_decompression(
+            &channel_chunk(b"abc", 11, ChannelControlFlags::FLAG_FIRST | compressed),
+            &mut decompress,
+        )
+        .expect("first compressed chunk should be accepted");
+    assert!(reply.is_empty());
+
+    let reply = channel
+        .process_with_decompression(
+            &channel_chunk(b"de", 11, ChannelControlFlags::FLAG_LAST | compressed),
+            &mut decompress,
+        )
+        .expect("last compressed chunk should complete the message");
+
+    assert_eq!(reply.len(), 1);
+    assert_eq!(delivered(&channel), &[(7, b"hello world".to_vec())]);
+    assert_eq!(calls, 2);
+}
+
+#[test]
+fn static_channel_invokes_decompressor_for_flush_only_chunks() {
+    let mut channel = StaticVirtualChannel::new(ContextChannel::new(Some(7), None));
+    let mut calls = Vec::new();
+    let mut decompress = |chunk: &[u8], flags: ChannelControlFlags| {
+        calls.push(flags);
+        Ok(chunk.to_vec())
+    };
+
+    let reply = channel
+        .process_with_decompression(
+            &channel_chunk(
+                b"before",
+                6,
+                ChannelControlFlags::FLAG_FIRST
+                    | ChannelControlFlags::FLAG_LAST
+                    | ChannelControlFlags::PACKET_COMPRESSED,
+            ),
+            &mut decompress,
+        )
+        .expect("a compressed chunk should be accepted");
+    assert_eq!(reply.len(), 1);
+
+    let reply = channel
+        .process_with_decompression(
+            &channel_chunk(
+                b"reset",
+                5,
+                ChannelControlFlags::FLAG_FIRST | ChannelControlFlags::FLAG_LAST | ChannelControlFlags::PACKET_FLUSHED,
+            ),
+            &mut decompress,
+        )
+        .expect("a flush-only chunk should be accepted");
+    assert_eq!(reply.len(), 1);
+
+    let reply = channel
+        .process_with_decompression(
+            &channel_chunk(
+                b"after",
+                5,
+                ChannelControlFlags::FLAG_FIRST
+                    | ChannelControlFlags::FLAG_LAST
+                    | ChannelControlFlags::PACKET_COMPRESSED,
+            ),
+            &mut decompress,
+        )
+        .expect("a compressed chunk after the flush should be accepted");
+    assert_eq!(reply.len(), 1);
+
+    assert_eq!(
+        delivered(&channel),
+        &[(7, b"before".to_vec()), (7, b"reset".to_vec()), (7, b"after".to_vec())]
+    );
+    assert_eq!(calls.len(), 3, "the flush-only chunk must reach the decompressor");
+    assert!(calls[0].contains(ChannelControlFlags::PACKET_COMPRESSED));
+    assert!(calls[1].contains(ChannelControlFlags::PACKET_FLUSHED));
+    assert!(!calls[1].contains(ChannelControlFlags::PACKET_COMPRESSED));
+    assert!(calls[2].contains(ChannelControlFlags::PACKET_COMPRESSED));
 }
 
 #[test]

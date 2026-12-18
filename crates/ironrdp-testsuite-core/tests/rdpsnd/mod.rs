@@ -1,5 +1,6 @@
 mod client;
 mod codec;
+mod gsm610;
 mod playout;
 mod server;
 mod transport;

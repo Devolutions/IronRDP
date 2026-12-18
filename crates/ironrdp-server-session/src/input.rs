@@ -1,0 +1,352 @@
+use ironrdp_ainput as ainput;
+use ironrdp_pdu::input::fast_path::{self, SynchronizeFlags};
+use ironrdp_pdu::input::mouse::PointerFlags;
+use ironrdp_pdu::input::mouse_rel::PointerRelFlags;
+use ironrdp_pdu::input::mouse_x::PointerXFlags;
+use ironrdp_pdu::input::sync::SyncToggleFlags;
+use ironrdp_pdu::input::{MousePdu, MouseRelPdu, MouseXPdu, scan_code, unicode};
+
+/// Keyboard Event
+///
+/// Describes a keyboard event received from the client
+///
+/// `extended` and `extended1` are the scancode's 0xE0 and 0xE1 prefixes, the EXTENDED and EXTENDED1 flags of
+/// [2.2.8.1.1.3.1.1.1] Keyboard Event (TS_KEYBOARD_EVENT) and
+/// [2.2.8.1.2.2.1] Fast-Path Keyboard Event (TS_FP_KEYBOARD_EVENT).
+/// Pause arrives as an `extended1` 0x1D followed by a plain 0x45, the same codes as Ctrl followed by Num Lock.
+///
+/// [2.2.8.1.1.3.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/7acaec9f-c8a6-4ee9-87d6-d9b89cf56489
+/// [2.2.8.1.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/089d362b-31eb-4a1a-b6fa-92fe61bb5dbf
+///
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeyboardEvent {
+    Pressed { code: u8, extended: bool, extended1: bool },
+    Released { code: u8, extended: bool, extended1: bool },
+    UnicodePressed(u16),
+    UnicodeReleased(u16),
+    Synchronize(SynchronizeFlags),
+}
+
+/// Mouse Event
+///
+/// Describes a mouse event received from the client
+///
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum MouseEvent {
+    Move {
+        x: u16,
+        y: u16,
+    },
+    /// A button press or release at the absolute position the event source
+    /// carries (`MousePdu`, `MouseXPdu`, `ainput::MousePdu`).
+    Button {
+        x: u16,
+        y: u16,
+        button: MouseButton,
+        pressed: bool,
+    },
+    /// A button press or release with a relative motion delta instead of an
+    /// absolute position. Per MS-RDPBCGR 2.2.8.1.1.3.1.1.7, a `MouseRelPdu`
+    /// button flag reports the press or release at the position produced by
+    /// applying `x`/`y` to the previous position, so the delta belongs to
+    /// this event and is not a separate `RelMove`.
+    ButtonRel {
+        x: i32,
+        y: i32,
+        button: MouseButton,
+        pressed: bool,
+    },
+    VerticalScroll {
+        value: i16,
+    },
+    HorizontalScroll {
+        value: i16,
+    },
+    Scroll {
+        x: i32,
+        y: i32,
+    },
+    RelMove {
+        x: i32,
+        y: i32,
+    },
+}
+
+/// Mouse button identity, shared by [`MouseEvent::Button`] and
+/// [`MouseEvent::ButtonRel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    /// Extended button 1, also known as button 4 or the "back" button.
+    X1,
+    /// Extended button 2, also known as button 5 or the "forward" button.
+    X2,
+}
+
+impl From<(u8, fast_path::KeyboardFlags)> for KeyboardEvent {
+    fn from((key, flags): (u8, fast_path::KeyboardFlags)) -> Self {
+        scancode_event(
+            key,
+            flags.contains(fast_path::KeyboardFlags::EXTENDED),
+            flags.contains(fast_path::KeyboardFlags::EXTENDED1),
+            flags.contains(fast_path::KeyboardFlags::RELEASE),
+        )
+    }
+}
+
+impl From<(u16, fast_path::KeyboardFlags)> for KeyboardEvent {
+    fn from((key, flags): (u16, fast_path::KeyboardFlags)) -> Self {
+        if flags.contains(fast_path::KeyboardFlags::RELEASE) {
+            KeyboardEvent::UnicodeReleased(key)
+        } else {
+            KeyboardEvent::UnicodePressed(key)
+        }
+    }
+}
+
+impl From<(u16, scan_code::KeyboardFlags)> for KeyboardEvent {
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "we are truncating the value on purpose"
+    )]
+    fn from((key, flags): (u16, scan_code::KeyboardFlags)) -> Self {
+        scancode_event(
+            key as u8,
+            flags.contains(scan_code::KeyboardFlags::EXTENDED),
+            flags.contains(scan_code::KeyboardFlags::EXTENDED_1),
+            flags.contains(scan_code::KeyboardFlags::RELEASE),
+        )
+    }
+}
+
+fn scancode_event(code: u8, extended: bool, extended1: bool, released: bool) -> KeyboardEvent {
+    if released {
+        KeyboardEvent::Released {
+            code,
+            extended,
+            extended1,
+        }
+    } else {
+        KeyboardEvent::Pressed {
+            code,
+            extended,
+            extended1,
+        }
+    }
+}
+
+impl From<(u16, unicode::KeyboardFlags)> for KeyboardEvent {
+    fn from((key, flags): (u16, unicode::KeyboardFlags)) -> Self {
+        if flags.contains(unicode::KeyboardFlags::RELEASE) {
+            KeyboardEvent::UnicodeReleased(key)
+        } else {
+            KeyboardEvent::UnicodePressed(key)
+        }
+    }
+}
+
+impl From<SynchronizeFlags> for KeyboardEvent {
+    fn from(value: SynchronizeFlags) -> Self {
+        KeyboardEvent::Synchronize(value)
+    }
+}
+
+impl From<SyncToggleFlags> for KeyboardEvent {
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "we are truncating the value on purpose"
+    )]
+    fn from(value: SyncToggleFlags) -> Self {
+        KeyboardEvent::Synchronize(SynchronizeFlags::from_bits_retain(value.bits() as u8))
+    }
+}
+
+impl From<MousePdu> for MouseEvent {
+    fn from(value: MousePdu) -> Self {
+        let x = value.x_position;
+        let y = value.y_position;
+        let pressed = value.flags.contains(PointerFlags::DOWN);
+
+        // Per MS-RDPBCGR 2.2.8.1.2.2.3: "If both PTRFLAGS_WHEEL and
+        // PTRFLAGS_HWHEEL are specified, then PTRFLAGS_WHEEL takes
+        // precedence." xPos/yPos are spec-defined as unreliable on wheel
+        // events ("SHOULD be ignored by the server"), so wheel variants
+        // stay position-less rather than carrying this PDU's x/y.
+        if value.flags.contains(PointerFlags::VERTICAL_WHEEL) {
+            MouseEvent::VerticalScroll {
+                value: value.number_of_wheel_rotation_units,
+            }
+        } else if value.flags.contains(PointerFlags::HORIZONTAL_WHEEL) {
+            MouseEvent::HorizontalScroll {
+                value: value.number_of_wheel_rotation_units,
+            }
+        } else if value.flags.contains(PointerFlags::LEFT_BUTTON) {
+            MouseEvent::Button {
+                x,
+                y,
+                button: MouseButton::Left,
+                pressed,
+            }
+        } else if value.flags.contains(PointerFlags::RIGHT_BUTTON) {
+            MouseEvent::Button {
+                x,
+                y,
+                button: MouseButton::Right,
+                pressed,
+            }
+        } else if value.flags.contains(PointerFlags::MIDDLE_BUTTON_OR_WHEEL) {
+            MouseEvent::Button {
+                x,
+                y,
+                button: MouseButton::Middle,
+                pressed,
+            }
+        } else {
+            // PTRFLAGS_MOVE, or no recognized flag at all: every reference
+            // server implementation studied (FreeRDP, xrdp, KDE krdp, GNOME
+            // Remote Desktop) treats this the same way, a move to whatever
+            // position the PDU carries.
+            MouseEvent::Move { x, y }
+        }
+    }
+}
+
+impl From<MouseXPdu> for MouseEvent {
+    fn from(value: MouseXPdu) -> Self {
+        let x = value.x_position;
+        let y = value.y_position;
+        let pressed = value.flags.contains(PointerXFlags::DOWN);
+
+        // Per MS-RDPBCGR 2.2.8.1.2.2.4: PTRXFLAGS_BUTTON1 is "Extended mouse
+        // button 1 (also referred to as button 4)", PTRXFLAGS_BUTTON2 is
+        // "Extended mouse button 2 (also referred to as button 5)" — the
+        // X1/X2 side buttons, not primary left/right. This PDU's pointerFlags
+        // carries no other semantics (no move/wheel bits exist for it), so
+        // the fallback genuinely always means Move, unlike MousePdu.
+        if value.flags.contains(PointerXFlags::BUTTON1) {
+            MouseEvent::Button {
+                x,
+                y,
+                button: MouseButton::X1,
+                pressed,
+            }
+        } else if value.flags.contains(PointerXFlags::BUTTON2) {
+            MouseEvent::Button {
+                x,
+                y,
+                button: MouseButton::X2,
+                pressed,
+            }
+        } else {
+            MouseEvent::Move { x, y }
+        }
+    }
+}
+
+impl From<MouseRelPdu> for MouseEvent {
+    fn from(value: MouseRelPdu) -> Self {
+        // Per MS-RDPBCGR 2.2.8.1.1.3.1.1.7, xDelta/yDelta are present on every
+        // relative event, including button events: PTRFLAGS_DOWN is defined as
+        // the press occurring at the position produced by applying this same
+        // delta to the previous position. So a button flag never discards it.
+        let x = value.x_delta.into();
+        let y = value.y_delta.into();
+        let pressed = value.flags.contains(PointerRelFlags::DOWN);
+
+        if value.flags.contains(PointerRelFlags::BUTTON1) {
+            MouseEvent::ButtonRel {
+                x,
+                y,
+                button: MouseButton::Left,
+                pressed,
+            }
+        } else if value.flags.contains(PointerRelFlags::BUTTON2) {
+            MouseEvent::ButtonRel {
+                x,
+                y,
+                button: MouseButton::Right,
+                pressed,
+            }
+        } else if value.flags.contains(PointerRelFlags::BUTTON3) {
+            MouseEvent::ButtonRel {
+                x,
+                y,
+                button: MouseButton::Middle,
+                pressed,
+            }
+        } else if value.flags.contains(PointerRelFlags::XBUTTON1) {
+            MouseEvent::ButtonRel {
+                x,
+                y,
+                button: MouseButton::X1,
+                pressed,
+            }
+        } else if value.flags.contains(PointerRelFlags::XBUTTON2) {
+            MouseEvent::ButtonRel {
+                x,
+                y,
+                button: MouseButton::X2,
+                pressed,
+            }
+        } else {
+            // PTRRELFLAGS_MOVE, or no recognized flag: a relative delta is
+            // additive rather than a teleport, so applying whatever delta
+            // the PDU carries is a safe default even for an unrecognized
+            // flag combination.
+            MouseEvent::RelMove { x, y }
+        }
+    }
+}
+
+impl From<ainput::MousePdu> for MouseEvent {
+    fn from(value: ainput::MousePdu) -> Self {
+        use ainput::MouseEventFlags;
+
+        // Unlike MousePdu/MouseXPdu, this PDU carries x/y on every event
+        // regardless of which flag is set, including button events — so
+        // buttons get position here too, not just Move.
+        // With REL set, x/y are a motion delta, for buttons too.
+        let pos = || -> (u16, u16) {
+            // assume positions are 0 <= u16::MAX
+            (value.x.try_into().unwrap_or(0), value.y.try_into().unwrap_or(0))
+        };
+        let pressed = value.flags.contains(MouseEventFlags::DOWN);
+        let relative = value.flags.contains(MouseEventFlags::REL);
+        let button = [
+            (MouseEventFlags::BUTTON1, MouseButton::Left),
+            (MouseEventFlags::BUTTON2, MouseButton::Right),
+            (MouseEventFlags::BUTTON3, MouseButton::Middle),
+            (MouseEventFlags::XBUTTON1, MouseButton::X1),
+            (MouseEventFlags::XBUTTON2, MouseButton::X2),
+        ]
+        .into_iter()
+        .find(|(flag, _)| value.flags.contains(*flag))
+        .map(|(_, button)| button);
+
+        match button {
+            Some(button) if relative => MouseEvent::ButtonRel {
+                x: value.x,
+                y: value.y,
+                button,
+                pressed,
+            },
+            Some(button) => {
+                let (x, y) = pos();
+                MouseEvent::Button { x, y, button, pressed }
+            }
+            None if value.flags.contains(MouseEventFlags::WHEEL) => MouseEvent::Scroll { x: value.x, y: value.y },
+            None if relative => MouseEvent::RelMove { x: value.x, y: value.y },
+            // MOVE, or no flag this conversion knows: without REL, x/y are the pointer position.
+            None => {
+                let (x, y) = pos();
+                MouseEvent::Move { x, y }
+            }
+        }
+    }
+}

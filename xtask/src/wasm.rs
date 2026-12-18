@@ -35,6 +35,23 @@ pub fn check(sh: &Shell) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn test(sh: &Shell) -> anyhow::Result<()> {
+    let _s = Section::new("WASM-TEST");
+
+    cargo_install(sh, &WASM_BINDGEN_CLI)?;
+    let _runner = sh.push_env("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER", "wasm-bindgen-test-runner");
+
+    for package in WASM_PACKAGES {
+        cmd!(
+            sh,
+            "{CARGO} test --locked --target wasm32-unknown-unknown --package {package} --lib"
+        )
+        .run()?;
+    }
+
+    Ok(())
+}
+
 pub fn install(sh: &Shell) -> anyhow::Result<()> {
     let _s = Section::new("WASM-INSTALL");
 

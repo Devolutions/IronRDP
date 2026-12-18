@@ -14,6 +14,7 @@ use ironrdp_pdu::x224::X224;
 use ironrdp_server::{
     OutboundQueue, QueuedWriter, RdpServer, ServerEvent, ServerResult, dispatch_static_channel_events,
 };
+use ironrdp_server_session::{ServerActiveStage, ServerActiveStageBuilder};
 use ironrdp_svc::{StaticChannelSet, SvcMessage, SvcProcessor, SvcServerProcessor};
 use ironrdp_tokio::TokioFramed;
 use rstest::rstest;
@@ -49,6 +50,11 @@ fn server() -> RdpServer {
         .build()
 }
 
+/// Wraps `static_channels` into an active stage joined under user channel 1002 and I/O channel 1003.
+pub(crate) fn stage(static_channels: StaticChannelSet) -> ServerActiveStage {
+    ServerActiveStageBuilder::new(static_channels, 1002, 1003).build()
+}
+
 fn channels(joined: bool) -> StaticChannelSet {
     let mut channels = StaticChannelSet::new();
     let key = channels.insert_dynamic(NamedChannel).unwrap();
@@ -79,7 +85,13 @@ async fn dispatch_and_write(
     transport: &mut TokioFramed<tokio::io::DuplexStream>,
 ) -> ServerResult<()> {
     let queue = OutboundQueue::default();
-    dispatch_static_channel_events(&mut server(), channels, &mut events, &mut QueuedWriter::new(&queue)).await?;
+    dispatch_static_channel_events(
+        &mut server(),
+        stage(channels),
+        &mut events,
+        &mut QueuedWriter::new(&queue),
+    )
+    .await?;
     queue.finish();
     queue.write_queued(transport).await
 }
@@ -157,7 +169,7 @@ async fn behind_event(event: ServerEvent, after_wait: impl FnOnce(), permits: &S
         let mut events = vec![blocker, event];
         tokio::time::timeout(
             Duration::from_secs(5),
-            dispatch_static_channel_events(&mut server, channels(true), &mut events, &mut writer),
+            dispatch_static_channel_events(&mut server, stage(channels(true)), &mut events, &mut writer),
         )
         .await
         .unwrap()
@@ -339,7 +351,7 @@ async fn completion_and_permit_wait_for_all_chunks_without_interleaving() {
     let mut competing_writer = writer.clone();
     let mut server = server();
     let mut events = vec![event, next];
-    dispatch_static_channel_events(&mut server, channels(true), &mut events, &mut writer)
+    dispatch_static_channel_events(&mut server, stage(channels(true)), &mut events, &mut writer)
         .await
         .unwrap();
     competing_writer.write_all(b"writer").await.unwrap();
@@ -387,7 +399,7 @@ async fn cancellation_after_transmission_starts_finishes_the_frame() {
     let mut writer = QueuedWriter::new(&queue);
     let mut server = server();
     let mut events = vec![event];
-    dispatch_static_channel_events(&mut server, channels(true), &mut events, &mut writer)
+    dispatch_static_channel_events(&mut server, stage(channels(true)), &mut events, &mut writer)
         .await
         .unwrap();
     queue.finish();
@@ -470,4 +482,77 @@ async fn stale_session_events_close_replies_and_release_permits() {
     assert!(processed.await.is_err());
     assert!(joined.await.is_err());
     assert_eq!(permits.available_permits(), 1);
+}
+
+/// The `max_message_size` of each warning `ironrdp_server` logs about the static channel message limit.
+#[derive(Clone, Default)]
+struct StaticLimitWarnings(Arc<std::sync::Mutex<Vec<u64>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StaticLimitWarnings {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+        struct MaxMessageSize(Option<u64>);
+
+        impl tracing::field::Visit for MaxMessageSize {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                if field.name() == "max_message_size" {
+                    self.0 = Some(value);
+                }
+            }
+
+            fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn core::fmt::Debug) {}
+        }
+
+        let metadata = event.metadata();
+        if *metadata.level() != tracing::Level::WARN || !metadata.target().starts_with("ironrdp_server") {
+            return;
+        }
+        let mut visitor = MaxMessageSize(None);
+        event.record(&mut visitor);
+        if let Some(max_message_size) = visitor.0 {
+            self.0.lock().unwrap().push(max_message_size);
+        }
+    }
+}
+
+/// The static channel message limit warnings logged while building a server with these limits.
+fn static_limit_warnings(max_static: Option<usize>, max_dynamic: Option<usize>) -> Vec<u64> {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let warnings = StaticLimitWarnings::default();
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(warnings.clone()), || {
+        let mut builder = RdpServer::builder()
+            .with_addr((Ipv4Addr::LOCALHOST, 0))
+            .with_no_security()
+            .with_no_input()
+            .with_no_display();
+        if let Some(max_static) = max_static {
+            builder = builder.with_max_static_channel_message_size(max_static);
+        }
+        if let Some(max_dynamic) = max_dynamic {
+            builder = builder.with_max_dynamic_channel_message_size(max_dynamic);
+        }
+        builder.build()
+    });
+    warnings.0.lock().unwrap().clone()
+}
+
+// oracle: spec MS-RDPEDYC §2.2.3.1, a DYNVC_DATA_FIRST PDU may fill 1,600 bytes; mutant building silently with a static
+// limit that refuses such a PDU when no dynamic channel limit bounds the DRDYNVC static channel instead.
+#[test]
+fn a_static_limit_below_a_full_drdynvc_pdu_is_logged() {
+    assert_eq!(static_limit_warnings(Some(1599), None), [1599]);
+}
+
+#[rstest]
+// oracle: mutant warning about a static limit that admits every conforming DRDYNVC PDU.
+#[case::at_a_full_drdynvc_pdu(Some(1600), None)]
+// oracle: mutant warning when a dynamic channel limit bounds the DRDYNVC static channel instead.
+#[case::with_a_dynamic_limit(Some(1599), Some(1 << 20))]
+// oracle: mutant warning without a static limit.
+#[case::without_a_static_limit(None, None)]
+fn a_configuration_that_admits_full_drdynvc_pdus_is_not_logged(
+    #[case] max_static: Option<usize>,
+    #[case] max_dynamic: Option<usize>,
+) {
+    assert_eq!(static_limit_warnings(max_static, max_dynamic), Vec::<u64>::new());
 }

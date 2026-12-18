@@ -29,9 +29,9 @@ categories = ["network-programming"]
 [workspace.dependencies]
 # Note that for better cross-tooling interactions, do not use workspace
 # dependencies for anything that is not "workspace internal" (e.g.: mostly
-# dev-dependencies). E.g.: release-plz can’t detect that a dependency has been
-# updated in a way warranting a version bump in the dependant if no commit is
-# touching a file associated to the crate. It is technically okay to use that
+# dev-dependencies). E.g.: updating a shared entry changes every crate inheriting
+# it at once, so `cargo xtask release prepare` releases all of them together with
+# only a generic changelog entry. It is technically okay to use that
 # for "private" (i.e.: not used in the public API) dependencies too, but we
 # still want to make follow-up releases to stay up to date with the community,
 # even for private dependencies.

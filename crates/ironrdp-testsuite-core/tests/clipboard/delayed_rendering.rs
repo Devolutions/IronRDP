@@ -322,6 +322,31 @@ fn file_descriptor_mixed_valid_invalid_names() {
 }
 
 #[test]
+fn file_copy_validation_counts_utf16_code_units() {
+    // oracle: regression #2514
+    // [MS-RDPECLIP] 2.2.5.2.3.1 - cFileName holds 260 UTF-16 code units including the null terminator.
+    let mut cliprdr = new_ready_cliprdr();
+
+    // 199 ASCII characters plus 30 surrogate pairs make 259 UTF-16 code units.
+    let valid_name = format!("{}{}", "a".repeat(199), "\u{1f600}".repeat(30));
+    // One more ASCII character makes 260 code units, which no longer fits.
+    let invalid_name = format!("{}{}", "a".repeat(200), "\u{1f600}".repeat(30));
+    // The path alone has 258 code units; the separator and file name exceed the limit.
+    let invalid_path = format!("{}{}", "a".repeat(198), "\u{1f600}".repeat(30));
+    let files = vec![
+        FileDescriptor::new(valid_name.clone()),
+        FileDescriptor::new(invalid_name),
+        FileDescriptor::new("b.txt").with_relative_path(invalid_path),
+    ];
+
+    cliprdr.initiate_file_copy(files).unwrap();
+
+    let stored = cliprdr.__test_local_file_list().as_ref().unwrap();
+    assert_eq!(stored.files.len(), 1);
+    assert_eq!(stored.files[0].name, valid_name);
+}
+
+#[test]
 fn initiate_file_copy_requires_stream_fileclip_enabled() {
     // Verify that initiate_file_copy returns Err when STREAM_FILECLIP_ENABLED is not negotiated.
     // This can happen when the server does not advertise file transfer support.

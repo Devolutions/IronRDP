@@ -1,0 +1,33 @@
+[package]
+name = "ironrdp-rdpnano-tokio"
+version = "0.1.0"
+readme = "README.md"
+description = "Tokio UDP driver for the Remote Desktop Nano transport stack"
+edition.workspace = true
+rust-version = "1.94"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+doctest = false
+test = false
+
+[features]
+default = []
+# DTLS on the bridge (`BridgeDtls::Client` and `BridgeDtls::Server`).
+dtls = ["dep:dimpl"]
+
+[dependencies]
+ironrdp-core = { path = "../ironrdp-core", version = "0.3", features = ["std"] }
+ironrdp-rdpnano = { path = "../ironrdp-rdpnano", version = "0.1.0", features = ["std"] } # public
+dimpl = { version = "0.9", default-features = false, features = ["rust-crypto"], optional = true }
+serde_json = "1" # public
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] } # public
+tracing = { version = "0.1", features = ["log"] }
+
+[lints]
+workspace = true

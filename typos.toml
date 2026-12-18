@@ -18,7 +18,7 @@
 #     3.4. Last resort: add file ignore to `extend-exclude` list.
 
 [files]
-extend-exclude = ["*.bin", "*.bmp", "package-lock.json"]
+extend-exclude = ["*.bin", "*.bmp", "package-lock.json", "crates/ironrdp-keyboard-layout/src/layouts.rs"]
 
 [default.extend-words]
 # "look-alikes" is a legitimate hyphenated word
@@ -26,8 +26,21 @@ alikes = "alikes"
 # Retransmission timeout, the RFC 6298 term used by the RDP-UDP state machine.
 rto = "rto"
 RTO = "RTO"
+# RFC 6184 single-time aggregation packets (STAP-A, STAP-B) in H.264 RTP payloads.
+STAP = "STAP"
+stap = "stap"
+# The DirectStream media stack's spelling of its broadcasting call type.
+boradcasting = "boradcasting"
 # Windows PostScript printer driver name.
 Imagesetter = "Imagesetter"
+# Windows App trace strings quoted verbatim in the Nano protocol notes.
+INITITATE = "INITITATE"
+Transfering = "Transfering"
+# Microsoft's spelling in the session host symbol `WDSendDisconectProviderRequest`.
+Disconect = "Disconect"
+# Chromium media remoting `OnSeeked` notification, mirrored by AVD multimedia redirection.
+Seeked = "Seeked"
+seeked = "seeked"
 # Windows Plug and Play field names use this abbreviation.
 Pn = "Pn"
 # "writeable" is an accepted alternate spelling of "writable".
@@ -37,16 +50,34 @@ COSE = "COSE"
 cose = "cose"
 # Microsoft's spelling of the IMsTscAdvancedSettings::BitmapPeristence ActiveX property.
 Peristence = "Peristence"
+# Microsoft's spelling of the `dwOverridenPlatformCookie` TSMF registry value.
+Overriden = "Overriden"
+# Windows App's spelling of the SlimCore `ClientHello` member `rdClientProcuctName`.
+Procuct = "Procuct"
 # Windows notification icon callback messages (`NIN_SELECT`, `NIN_BALLOONUSERCLICK`).
 NIN = "NIN"
+# TWAIN container type constants (`TWON_ONEVALUE`, `TWON_ARRAY`, ...).
+TWON = "TWON"
+# Windows time zone key name "FLE Standard Time" (Helsinki, Kyiv, Riga, Sofia, Tallinn, Vilnius).
+FLE = "FLE"
+# India and Israel Standard Time abbreviation in POSIX TZ strings.
+IST = "IST"
+# A Windows App trace string quoted verbatim in the Windows 365 protocol notes.
+Compatility = "Compatility"
 
 [default.extend-identifiers]
+# RA_ERROR_CODE value from MS-RA 2.2.2.
+MISMATCH_PARMS = "MISMATCH_PARMS"
+# Field of the Remote Assistance connection string 1, from MS-RAI 2.2.1.
+protocolSpecificParms = "protocolSpecificParms"
 # COM FORMATETC target-device field.
 ptd = "ptd"
 # Retransmission timeout, the RFC 6298 term used by the RDP-UDP state machine.
 rto = "rto"
 # Windows TRACKMOUSEEVENT flag.
 TME_LEAVE = "TME_LEAVE"
+# Shift-state column marker from the Windows keyboard layout header kbd.h.
+SHFT_INVALID = "SHFT_INVALID"
 # Misspelled property in Microsoft's published IMsRdpClientAdvancedSettings interface.
 BitmapPeristence = "BitmapPeristence"
 # WebAuthn COSE algorithm parameter identifiers / locals.
@@ -88,4 +119,7 @@ extend-ignore-re = [
    # Hex dumps in eight-digit uppercase groups, as in the protocol specification examples
    # (MS-RDPEVOR and MS-RDPEGT fixtures in ironrdp-testsuite-core).
    "\\b[0-9A-F]{8}\\b",
+
+   # The format switch of whoami, as in `whoami /user /fo csv`.
+   "\"/fo\"",
 ]

@@ -17,6 +17,7 @@ mod pr;
 mod prelude;
 mod release;
 mod section;
+mod test_inventory;
 mod wasm;
 mod web;
 
@@ -74,12 +75,23 @@ fn main() -> anyhow::Result<()> {
         Action::CheckLocks => check::lock_files(&sh)?,
         Action::CheckDependencies => check::dependencies(&sh)?,
         Action::CheckCaptures => check::capture_files(&sh)?,
+        Action::CheckMinimalVersions => check::minimal_versions(&sh)?,
+        Action::CheckTestInventory => test_inventory::report(&sh)?,
         Action::CheckTestSettings { base, head } => check::test_settings(&sh, &base, &head)?,
-        Action::CheckTests { no_run } => {
+        Action::CheckTests { no_run, group } => {
             if no_run {
+                anyhow::ensure!(group.is_none(), "--group cannot be combined with --no-run");
                 check::tests_compile(&sh)?;
             } else {
-                check::tests_run(&sh)?;
+                match group {
+                    Some(cli::TestGroup::Base) => check::tests_run_base(&sh)?,
+                    Some(cli::TestGroup::Workspace) => check::tests_run_workspace(&sh)?,
+                    Some(cli::TestGroup::ActiveX) => check::tests_run_activex(&sh)?,
+                    Some(cli::TestGroup::FeatureVariants) => check::tests_run_feature_variants(&sh)?,
+                    Some(cli::TestGroup::PackageVariants) => check::tests_run_package_variants(&sh)?,
+                    Some(cli::TestGroup::TestsuiteVariants) => check::tests_run_testsuite_variants(&sh)?,
+                    None => check::tests_run(&sh)?,
+                }
             }
         }
         Action::CheckTypos => {
@@ -103,12 +115,12 @@ fn main() -> anyhow::Result<()> {
         Action::Ci => {
             check::fmt(&sh)?;
             check::typos(&sh)?;
-            check::tests_compile(&sh)?;
             check::tests_run(&sh)?;
             check::lints(&sh)?;
             features::run_all(&sh)?;
             check::dependencies(&sh)?;
             check::capture_files(&sh)?;
+            check::minimal_versions(&sh)?;
             wasm::check(&sh)?;
             fuzz::run(&sh, None, None)?;
             web::install(&sh)?;
@@ -117,6 +129,21 @@ fn main() -> anyhow::Result<()> {
         }
         Action::Clean => clean::workspace(&sh)?,
         Action::PrCheckMessage { event_file } => pr::check_message(event_file.as_deref())?,
+        Action::ReleaseInstall => release::install(&sh)?,
+        Action::ReleasePrepare {
+            pr_body,
+            semver_checks,
+            breaking,
+        } => release::prepare(
+            &sh,
+            &release::PrepareOptions {
+                pr_body,
+                semver_checks,
+                breaking,
+            },
+        )?,
+        Action::ReleasePublish { dry_run } => release::publish(&sh, dry_run)?,
+        Action::ReleaseTag { dry_run } => release::tag(&sh, dry_run)?,
         Action::ReleaseCheckPublicDeps { fix } => release::check_public_deps(&sh, fix)?,
         Action::FuzzCorpusFetch => fuzz::corpus_fetch(&sh)?,
         Action::FuzzCorpusMin { target } => fuzz::corpus_minify(&sh, target)?,
@@ -147,6 +174,7 @@ fn main() -> anyhow::Result<()> {
         Action::BenchRfxDecodeWasm { simd } => bench::rfx_decode_wasm(&sh, simd)?,
         Action::WasmCheck => wasm::check(&sh)?,
         Action::WasmInstall => wasm::install(&sh)?,
+        Action::WasmTest => wasm::test(&sh)?,
         Action::WebCheck => web::check(&sh)?,
         Action::WebBuild => web::build(&sh, false)?,
         Action::WebInstall => web::install(&sh)?,

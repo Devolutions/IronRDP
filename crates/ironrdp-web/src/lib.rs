@@ -19,17 +19,23 @@ mod audio;
 mod camera;
 mod canvas;
 mod clipboard;
+mod credentials;
 mod cursor;
+mod display_scale;
 mod drive;
 mod entra;
 mod error;
+mod h264;
+mod held_layout;
 mod image;
 mod input;
 mod network_client;
 mod printer;
+mod rail;
 mod rdp_file;
 mod rdpdr;
 mod session;
+mod timezone;
 
 mod wasm_bridge {
     use tracing::debug;

@@ -22,6 +22,43 @@ Otherwise, you can run `npm install` targeting the `dist/` folder directly.
 
 Import the `iron-remote-desktop-rdp.umd.cjs` from `node_modules/` folder.
 
+## Credentials
+
+`credentialsCallback(callback)` is the only way to pass the RDP account credentials.
+The session ignores `withUsername`, `withPassword`, and `withServerDomain`.
+The callback runs once, before the connection opens, and returns `{ username, password, domain, kdcProxyUrl }` or a promise of it; `domain` and `kdcProxyUrl` are optional.
+Rejecting the promise ends the connection, for example when the user dismisses a login dialog.
+An empty `username` or `password` ends the connection as a logon failure, and an empty `domain` or `kdcProxyUrl` counts as left out.
+
+```ts
+import { ConfigBuilder } from '@devolutions/iron-remote-desktop';
+import { credentialsCallback } from '@devolutions/iron-remote-desktop-rdp';
+
+const config = new ConfigBuilder()
+  .withDestination('host.example.test:3389')
+  .withProxyAddress('wss://example.test/rdp')
+  .withAuthToken('token')
+  .withExtension(credentialsCallback(() => showLoginDialog()))
+  .build();
+```
+
+Split a `DOMAIN\user` entry into `username` and `domain` before returning it.
+Without CredSSP the session sends both as given in the Client Info PDU, so a qualified `username` would reach the server unsplit.
+
+For Kerberos through a KDC proxy, the callback also returns `kdcProxyUrl`; there is no other way to pass it.
+A proxy that authorizes a single realm can be set up in the callback, once the user has entered the domain.
+
+Which credentials the session needs depends on the security protocols it offers:
+
+| Configuration                                                                            | Credentials                                                                                     |
+| ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| CredSSP offered (the default)                                                            | `credentialsCallback` is required; without it, `connect()` fails before opening the connection. |
+| `entraAssertion`                                                                         | None; the server takes the user from the access token. Setting a callback as well is an error.  |
+| No CredSSP (`enableCredssp(false)` or `enableStandardRdpSecurity(true)`) with a callback | Sent in the Client Info PDU, and the server logs on with them.                                  |
+| No CredSSP without a callback                                                            | None; the user signs in on the Windows logon screen.                                            |
+
+The requirement depends on what the session offers, not on what the server picks: to let the user sign in on the Windows logon screen of a server without Network Level Authentication, call `enableCredssp(false)`.
+
 ## Standard RDP Security
 
 `enableStandardRdpSecurity(true)` opts into `PROTOCOL_RDP` with
@@ -143,6 +180,29 @@ Before encoding an H.264 frame, ask `session.invokeExtension(cameraWanted())` ho
 
 [MS-RDPECAM §2.2.3.13 Sample Request]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpecam/
 
+## RemoteApp
+
+Register `remoteApp({ program, arguments, workingDirectory })` before connecting to start the session in RemoteApp mode ([MS-RDPERP]).
+The server runs only the programs it is asked for, and the canvas shows their windows at their places on the server's desktop, over black.
+`program` is a path, or `||alias` for a program the server publishes under that alias; `arguments` and `workingDirectory` are optional.
+A server that does not support RemoteApp refuses the session, and an invalid value fails `connect`.
+
+A minimized window is not drawn and has no way back on its own.
+Register `railWindowsCallback(callback)` to receive the windows a taskbar would show whenever they change, and act on one with `session.invokeExtension(railWindowCommand(id, command))`, where `command` is `'activate'`, `'restore'`, `'minimize'`, `'maximize'` or `'close'`.
+
+| Field    | Meaning                                                  |
+| -------- | -------------------------------------------------------- |
+| `id`     | The server's window ID, which `railWindowCommand` takes. |
+| `title`  | The window's title.                                      |
+| `state`  | `'normal'`, `'minimized'` or `'maximized'`.              |
+| `active` | Whether the window is the server's active window.        |
+
+`session.invokeExtension(railExecute(app))` starts another program in the session.
+Register `railExecuteResultCallback(callback)` to receive the server's answer to each launch, `{ program, result, code }`: `result` is `'ok'`, `'hookNotLoaded'`, `'decodeFailed'`, `'notInAllowList'`, `'fileNotFound'`, `'fail'` or `'sessionLocked'` ([MS-RDPERP §2.2.2.3.2 Server Execute Result PDU]), and `code` the server's raw result.
+
+[MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
+[MS-RDPERP §2.2.2.3.2 Server Execute Result PDU]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
+
 ## Virtual Printer
 
 Register `printJobStreamCallbacks` before connecting to enable the browser-side
@@ -171,21 +231,23 @@ the queue.
 
 ## Drive Redirection
 
-A page cannot open local files, so redirected drives are served by the page
-itself. Announce them with `drives([{ deviceId, name }])` (device IDs unique among
-drives and printers) and register `driveRequestCallback(request => ...)`. Each
-filesystem request of the host arrives there as a `DriveRequest`; answer every one
-with a nonzero `id` through `session.invokeExtension(driveReply({ id, status, ... }))`,
-in any order. `status` is an NTSTATUS (0 is success).
+A page cannot open local files, so redirected drives are served by the page itself.
+Register `driveRequestCallback(request => ...)`, which turns drive redirection on.
+Announce drives at connect with `drives([{ deviceId, name }])` (device IDs unique among drives and printers), or during the session with `session.invokeExtension(addDrive({ deviceId, name }))`, and withdraw one with `session.invokeExtension(removeDrive(deviceId))`.
+Each filesystem request of the host arrives at the callback as a `DriveRequest`; answer every one with a nonzero `id` through `session.invokeExtension(driveReply({ id, status, ... }))`, in any order.
+`status` is an NTSTATUS (0 is success).
 
-The requests are `create` (path relative to the drive root, with the raw MS-SMB2
-access, disposition and options; reply with `fileId` and `information`), `close`,
-`read`, `write`, `stat`, `list` (a `\dir\pattern` query; reply with every matching
-entry at once, which WASM then enumerates), `volume` (`total` and `free` bytes),
-`setBasic`, `setSize`, `setDelete` and `rename`. `announced` reports the host's
-answer to each drive's announcement and `reset` means every handle is gone; neither
-takes a reply. Times are Unix milliseconds. Flushes, byte-range locks and device
-controls are answered in WASM; change notifications are never completed.
+The requests are `create` (path relative to the drive root, with the raw MS-SMB2 access, disposition and options; reply with `fileId` and `information`), `close`, `flush` (save what the handle wrote and reply with whether it was saved), `read`, `write`, `stat`, `list` (a `\dir\pattern` query; reply with every matching entry at once, which WASM then enumerates), `volume` (`total` and `free` bytes), `setBasic`, `setSize`, `setDelete` and `rename`.
+`announced` reports the host's answer to each drive's announcement, an added drive's included, and `reset` means every handle is gone; neither takes a reply.
+A drive that could not be announced, such as one whose device ID is taken, is reported as `announced` with STATUS_UNSUCCESSFUL.
+A removed or rejected drive's pending requests are cancelled, and replies to them are ignored.
+A removal goes to the host once the drive's cancellations have, and once the host has answered the drive's announcement; until then its device ID cannot be added again.
+A rejected drive's device ID can be added again at once.
+Removing a device ID that is not a drive the page added does nothing.
+Times are Unix milliseconds.
+The `close` of a handle that changed nothing has `id` 0 and takes no reply, and its flushes are answered in WASM; a `create` that superseded or overwrote its file counts as a change.
+Byte-range locks and device controls are answered in WASM.
+A change notification is answered when the host itself changes the directory it watches, with STATUS_NOTIFY_ENUM_DIR, so the watcher lists the directory again; changes made outside the session are not seen.
 
 The page decides what a drive exposes: it must confine paths to the shared folder
 itself (the host can send `..` or names of links).
