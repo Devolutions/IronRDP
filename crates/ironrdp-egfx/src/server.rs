@@ -1819,12 +1819,18 @@ impl GraphicsPipelineServer {
         true
     }
 
-    /// Scale the whole surface to a RemoteApp window ([MS-RDPEGFX 2.2.2.23] "RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU").
+    /// Scale the whole surface to a RemoteApp window ([MS-RDPEGFX 2.2.2.23]
+    /// "RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU").
     ///
-    /// Queues a frame so the client presents the new mapping even if no pixels changed.
-    /// Returns `false` when the channel is not ready, for an unknown surface, empty target, unsupported capability set, or a full frame queue.
+    /// Unlike [`Self::map_surface_to_window`], which queues a bare mapping during initial setup, this wraps
+    /// the mapping in `StartFrame..EndFrame` so the client presents the existing surface at the new size
+    /// immediately before replacement pixels arrive ([MS-RDPEGFX 3.3.5.12]
+    /// "Processing an RDPGFX_END_FRAME_PDU message") and paces live resizes with frame backpressure.
+    /// Returns `false` when the channel is not ready, for an unknown surface, empty target, unsupported
+    /// capability set, or a full frame queue.
     ///
     /// [MS-RDPEGFX 2.2.2.23]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/22fc0ec7-38ce-4d9d-ad6d-93a0e9f3c38c
+    /// [MS-RDPEGFX 3.3.5.12]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/e3c80bff-3e4e-4e65-b7c2-c2cd6b1fb4f5
     pub fn map_surface_to_scaled_window(
         &mut self,
         surface_id: u16,
@@ -2183,9 +2189,15 @@ impl GraphicsPipelineServer {
 
     /// Queue an H.264 AVC420 frame and an opacity plane in the same logical frame.
     ///
-    /// Bundling `RDPGFX_CODECID_ALPHA` after `RDPGFX_CODECID_AVC420` inside one `StartFrame..EndFrame` initializes a mapped [`PixelFormat::ARgb`] surface's opacity atomically without an extra frame slot; later `AVC420` frames preserve that alpha channel ([MS-RDPEGFX] 2.2.4.3 and [MS-RDPEGFX 3.3.5.1] "Processing an RDPGFX_WIRE_TO_SURFACE_PDU_1 Message").
-    /// Requires a negotiated capability set that promises AVC420 alongside other codecs in one frame ([MS-RDPEGFX 2.2.3.7] "RDPGFX_CAPSET_VERSION104", V10.4 and later without `AVC_DISABLED`).
-    /// Invalid rectangles, out-of-range AVC quantization parameters or quality values, mismatched alpha lengths, out-of-bounds regions, and non-`ARgb` surfaces reject the entire frame before queuing any PDUs.
+    /// Bundling `RDPGFX_CODECID_ALPHA` after `RDPGFX_CODECID_AVC420` inside one `StartFrame..EndFrame`
+    /// initializes a mapped [`PixelFormat::ARgb`] surface's opacity atomically without an extra frame slot;
+    /// later `AVC420` frames preserve that alpha channel ([MS-RDPEGFX] 2.2.4.3 and [MS-RDPEGFX 3.3.5.1]
+    /// "Processing an RDPGFX_WIRE_TO_SURFACE_PDU_1 Message").
+    /// Requires a negotiated capability set that promises AVC420 alongside other codecs in one frame
+    /// ([MS-RDPEGFX 2.2.3.7] "RDPGFX_CAPSET_VERSION104", V10.4 and later without `AVC_DISABLED`).
+    /// Invalid rectangles, out-of-range AVC quantization parameters or quality values, mismatched alpha
+    /// lengths, out-of-bounds regions, and non-`ARgb` surfaces reject the entire frame before queuing any
+    /// PDUs.
     ///
     /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
     /// [MS-RDPEGFX 2.2.3.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/be5ea8da-44db-478d-b55c-d42d82f11d26
@@ -2208,11 +2220,10 @@ impl GraphicsPipelineServer {
         if area != alpha.len() {
             return Err(FrameSubmissionError::InvalidFrame);
         }
-        if regions.iter().any(|region| {
-            !(region.left < region.right && region.top < region.bottom)
-                || MAX_AVC_QP < region.quantization_parameter
-                || MAX_AVC_QUALITY < region.quality
-        }) {
+        if regions
+            .iter()
+            .any(|region| Self::avc_region_args_refusal(region).is_some())
+        {
             return Err(FrameSubmissionError::InvalidFrame);
         }
         let surface = self.prepare_with(surface_id, |server| {
@@ -2479,6 +2490,18 @@ impl GraphicsPipelineServer {
         )
     }
 
+    /// Surface-independent validation of one AVC region (positive extents and MS-RDPEGFX 2.2.4.4.2
+    /// QP/quality ranges).
+    fn avc_region_args_refusal(region: &Avc420Region) -> Option<&'static str> {
+        if !(region.left < region.right && region.top < region.bottom) {
+            return Some("AVC region is empty or outside the surface");
+        }
+        if MAX_AVC_QP < region.quantization_parameter || MAX_AVC_QUALITY < region.quality {
+            return Some("AVC QP or quality is out of range");
+        }
+        None
+    }
+
     /// Why the regions of one AVC420 tile or one AVC444 sub-stream can't be sent
     /// in a mixed frame, if they can't: the list is empty, a region is empty or
     /// outside the surface, or a QP or quality is outside the ranges of
@@ -2493,14 +2516,7 @@ impl GraphicsPipelineServer {
         {
             return Some("AVC region is empty or outside the surface");
         }
-        if regions
-            .iter()
-            .any(|region| MAX_AVC_QP < region.quantization_parameter || MAX_AVC_QUALITY < region.quality)
-        {
-            return Some("AVC QP or quality is out of range");
-        }
-
-        None
+        regions.iter().find_map(Self::avc_region_args_refusal)
     }
 
     fn compute_dest_rect_for_streams(
@@ -2612,9 +2628,12 @@ impl GraphicsPipelineServer {
 
     /// Copy pixels within a surface, if requested, then apply Planar regions in order in the same frame.
     ///
-    /// The copy specifies a source rectangle and the top-left destination point ([MS-RDPEGFX 2.2.2.5] "RDPGFX_SURFACE_TO_SURFACE_PDU").
-    /// A mapped window ignores the bitmap's alpha, so supply a separate alpha plane for opacity changes ([MS-RDPEGFX 3.3.5.1] "Processing an RDPGFX_WIRE_TO_SURFACE_PDU_1 Message").
-    /// Invalid rectangles, empty bitmaps, mismatched alpha lengths, out-of-range copy coordinates, and alpha on XRGB reject the entire update.
+    /// The copy specifies a source rectangle and the top-left destination point ([MS-RDPEGFX 2.2.2.5]
+    /// "RDPGFX_SURFACE_TO_SURFACE_PDU").
+    /// A mapped window ignores the bitmap's alpha, so supply a separate alpha plane for opacity changes
+    /// ([MS-RDPEGFX 3.3.5.1] "Processing an RDPGFX_WIRE_TO_SURFACE_PDU_1 Message").
+    /// Invalid rectangles, empty bitmaps, mismatched alpha lengths, out-of-range copy coordinates, and alpha
+    /// on XRGB reject the entire update.
     ///
     /// [MS-RDPEGFX 2.2.2.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/0b19d058-fff0-43e5-8671-8c4186d60529
     /// [MS-RDPEGFX 3.3.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/3fdfcd8d-ec4f-4b7a-8e0d-0385a840ec81
@@ -2779,9 +2798,12 @@ impl GraphicsPipelineServer {
 
     /// Queue packed BGRA pixels for a surface with format [`PixelFormat::ARgb`] in one frame.
     ///
-    /// A mapped window ignores alpha in uncompressed bitmaps ([MS-RDPEGFX 3.3.5.1] "Processing an RDPGFX_WIRE_TO_SURFACE_PDU_1 Message").
-    /// Sending the Alpha command in the same frame keeps opacity and color together even with one frame in flight.
-    /// The region and rejection rules match [`Self::try_send_uncompressed_region`], except that an XRGB surface returns [`FrameSubmissionError::InvalidFrame`].
+    /// A mapped window ignores alpha in uncompressed bitmaps ([MS-RDPEGFX 3.3.5.1]
+    /// "Processing an RDPGFX_WIRE_TO_SURFACE_PDU_1 Message").
+    /// Sending the Alpha command in the same frame keeps opacity and color together even with one frame in
+    /// flight.
+    /// The region and rejection rules match [`Self::try_send_uncompressed_region`], except that an XRGB
+    /// surface returns [`FrameSubmissionError::InvalidFrame`].
     ///
     /// [MS-RDPEGFX 3.3.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/3fdfcd8d-ec4f-4b7a-8e0d-0385a840ec81
     pub fn try_send_bgra_region(
@@ -2929,15 +2951,12 @@ impl GraphicsPipelineServer {
         Ok(frame_id)
     }
 
+    // INVARIANT: callers verify positive source extents and i16-representable destination coordinates.
     fn copy_fits(destination: &Surface, source: &ExclusiveRectangle, point: &Point) -> bool {
-        source.left < source.right
-            && source.top < source.bottom
-            && i16::try_from(point.x).is_ok()
-            && i16::try_from(point.y).is_ok()
-            && point
-                .x
-                .checked_add(source.right - source.left)
-                .is_some_and(|x| x <= destination.width)
+        point
+            .x
+            .checked_add(source.right - source.left)
+            .is_some_and(|x| x <= destination.width)
             && point
                 .y
                 .checked_add(source.bottom - source.top)
