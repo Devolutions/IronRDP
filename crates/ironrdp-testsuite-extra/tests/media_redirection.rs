@@ -1916,15 +1916,20 @@ fn closing_one_multimedia_redirection_channel_leaves_another_playing() {
 
 // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (without a local renderer, the renderer's message handler drops RPC_R_FLUSHUNTIL, RPC_R_STARTPLAYINGFROM, RPC_R_SETPLAYBACKRATE, RPC_R_SETVOLUME and RPC_R_SETLOOP and sends nothing)
 #[rstest::rstest]
-#[case::never_initialized(None)]
-#[case::failed_to_initialize(Some(VideoDecoderConfig { codec: Some(MmrVideoCodec::VP9), ..h264_config() }))]
-fn a_renderer_without_a_local_renderer_answers_no_playback_request(#[case] initialization: Option<VideoDecoderConfig>) {
+#[case::never_initialized(acquire_writes().to_vec())]
+#[case::failed_to_initialize(
+    [
+        acquire_writes().as_slice(),
+        &initialize_writes_with(VideoDecoderConfig { codec: Some(MmrVideoCodec::VP9), ..h264_config() }),
+    ]
+    .concat()
+)]
+fn a_renderer_without_a_local_renderer_answers_no_playback_request(#[case] setup: Vec<Vec<u8>>) {
     const SOURCE: u32 = 7;
     const RENDERER: RendererId = RendererId {
         source_id: SOURCE,
         handle: 5,
     };
-    const DEMUXER: i32 = 9;
     let renderer_rpc = |proc, value| {
         mmr_write(&MmrMessage::cast_rpc(
             SOURCE,
@@ -1933,39 +1938,6 @@ fn a_renderer_without_a_local_renderer_answers_no_playback_request(#[case] initi
     };
     let (mut channel, player) = ironrdp_client::__test_mmr_channels(Arc::new(H264Backend))();
     channel.start(1).unwrap();
-    let mut setup = vec![
-        mmr_write(&MmrMessage::control(Control::new(ControlType::SINK_INIT))),
-        mmr_write(&MmrMessage {
-            id: Some(SOURCE),
-            ..MmrMessage::control(Control::new(ControlType::SOURCE_INIT))
-        }),
-        renderer_rpc(RpcProc::ACQUIRE_RENDERER, RpcValue::Integer(RENDERER.handle)),
-    ];
-    if let Some(video) = initialization {
-        setup.push(renderer_rpc(
-            RpcProc::R_INITIALIZE,
-            RpcValue::RendererInitialize(RendererInitialize {
-                client_handle: Some(1),
-                audio_demuxer_handle: Some(-1),
-                video_demuxer_handle: Some(DEMUXER),
-                callback_handle: Some(2),
-            }),
-        ));
-        setup.push(mmr_write(&MmrMessage::cast_rpc(
-            SOURCE,
-            RpcMessage::new(
-                DEMUXER,
-                RpcProc::DS_INITIALIZE_CALLBACK,
-                Some(RpcValue::DemuxerStreamInitializeCallback(
-                    DemuxerStreamInitializeCallback {
-                        stream_type: Some(2),
-                        audio_decoder_config: None,
-                        video_decoder_config: Some(video),
-                    },
-                )),
-            ),
-        )));
-    }
     for write in setup {
         channel.process(1, &write).unwrap();
     }
@@ -2012,6 +1984,11 @@ fn acquire_writes() -> [Vec<u8>; 3] {
 
 /// The `RPC_R_INITIALIZE` of renderer 5 of source 7 with H.264 video from demuxer 9, and the demuxer's answer.
 fn initialize_writes() -> [Vec<u8>; 2] {
+    initialize_writes_with(h264_config())
+}
+
+/// The `RPC_R_INITIALIZE` of renderer 5 of source 7 with `video` from demuxer 9, and the demuxer's answer.
+fn initialize_writes_with(video: VideoDecoderConfig) -> [Vec<u8>; 2] {
     [
         renderer_write(
             RpcProc::R_INITIALIZE,
@@ -2031,7 +2008,7 @@ fn initialize_writes() -> [Vec<u8>; 2] {
                     DemuxerStreamInitializeCallback {
                         stream_type: Some(2),
                         audio_decoder_config: None,
-                        video_decoder_config: Some(h264_config()),
+                        video_decoder_config: Some(video),
                     },
                 )),
             ),
@@ -2128,13 +2105,28 @@ fn a_renderer_initialized_again_reports_nothing_until_its_streams_report() {
 // oracle: mutant reports waiting for a batch kept when their renderer initializes again
 #[test]
 fn reports_waiting_for_a_batch_are_dropped_when_their_renderer_initializes_again() {
+    let [initialize, _] = initialize_writes();
+    assert_waiting_reports_dropped_after(&initialize);
+}
+
+// oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (an RPC_ACQUIRE_RENDERER for a handle the source already has replaces its renderer message handler, detaching the previous one from its callbacks)
+// oracle: mutant reports waiting for a batch kept when their renderer is acquired again
+#[test]
+fn reports_waiting_for_a_batch_are_dropped_when_their_renderer_is_acquired_again() {
+    let [_, _, acquire] = acquire_writes();
+    assert_waiting_reports_dropped_after(&acquire);
+}
+
+/// Plays renderer 5 of source 7 until its position report waits behind another batch, has the server send `replacing`,
+/// and checks that the next present step sends nothing.
+fn assert_waiting_reports_dropped_after(replacing: &[u8]) {
     let (mut channel, _player) = ironrdp_client::__test_mmr_channels(Arc::new(H264Backend))();
     channel.start(1).unwrap();
     let [sink_init, source_init, acquire] = acquire_writes();
     // The client's answer to SINK_INIT stands for another message holding the iteration's batch.
     let answer = channel.process(1, &sink_init).unwrap();
     let [initialize, stream_initialized] = initialize_writes();
-    for write in [source_init, acquire, initialize.clone(), stream_initialized] {
+    for write in [source_init, acquire, initialize, stream_initialized] {
         channel.process(1, &write).unwrap();
     }
     for write in [
@@ -2152,7 +2144,7 @@ fn reports_waiting_for_a_batch_are_dropped_when_their_renderer_initializes_again
         Some(false)
     );
 
-    channel.process(1, &initialize).unwrap();
+    channel.process(1, replacing).unwrap();
     let mut free = None;
     let installed = ironrdp_client::__test_mmr_present(&mut *channel, now, &mut free);
 

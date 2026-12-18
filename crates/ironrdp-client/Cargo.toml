@@ -292,7 +292,7 @@ ironrdp-rdsext = { path = "../ironrdp-rdsext", version = "0.1.0", optional = tru
 ironrdp-rdsext-native = { path = "../ironrdp-rdsext-native", version = "0.1.0", optional = true } # public
 # TSMF video redirection
 ironrdp-rdpev = { path = "../ironrdp-rdpev", version = "0.1.0", optional = true }
-ironrdp-rdpev-native = { path = "../ironrdp-rdpev-native", version = "0.1.0", optional = true }
+ironrdp-rdpev-native = { path = "../ironrdp-rdpev-native", version = "0.1.0", optional = true } # public
 ironrdp-mmr = { path = "../ironrdp-mmr", version = "0.1.0", optional = true }
 
 [target.'cfg(windows)'.dependencies]

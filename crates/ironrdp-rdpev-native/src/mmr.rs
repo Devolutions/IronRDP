@@ -204,7 +204,7 @@ impl MmrPlayer {
         lock(&self.state).engine.next_deadline(now)
     }
 
-    /// Returns the renderers the server initialized again or the processor released since the last call.
+    /// Returns the renderers the server acquired or initialized again, or the processor released, since the last call.
     ///
     /// Windows App detaches such a renderer's previous local renderer from its callbacks at once, so the requests that
     /// earlier polls returned for it and that have not been sent yet must be dropped.
@@ -235,7 +235,7 @@ struct State {
     unscoped_mappings: BTreeMap<i32, i64>,
     /// The audio and video codecs the engine plays, shared by the handlers of every opening of the channel.
     codecs: Arc<Mutex<Option<Codecs>>>,
-    /// The renderers initialized again or released since [`MmrPlayer::take_replaced`] last ran.
+    /// The renderers acquired or initialized again, or released, since [`MmrPlayer::take_replaced`] last ran.
     replaced: BTreeSet<RendererId>,
 }
 
@@ -613,7 +613,10 @@ impl MmrHandler for MmrMediaHandler {
         // A handle the source already has gets a new renderer, so nothing of the one it replaces keeps playing.
         state.engine.close(renderer);
         state.engine.open(renderer);
-        state.acquired.insert(renderer);
+        if !state.acquired.insert(renderer) {
+            // Windows App replaces the renderer's message handler, which detaches the previous one from its callbacks.
+            state.replaced.insert(renderer);
+        }
         state.renderers.insert(renderer, RendererState::default());
     }
 

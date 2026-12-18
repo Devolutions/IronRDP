@@ -200,8 +200,8 @@ pub(crate) mod mmr {
 
         fn process(&mut self, channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
             let messages = self.client.process(channel_id, payload);
-            // Windows App detaches a renderer initialized again or released from its callbacks at once, so what its
-            // previous local renderer reported and the session loop has not sent yet never reaches the server.
+            // Windows App detaches a renderer acquired or initialized again, or released, from its callbacks at once, so
+            // what its previous local renderer reported and the session loop has not sent yet never reaches the server.
             let replaced = self.player.take_replaced();
             if !replaced.is_empty() {
                 self.waiting
@@ -348,22 +348,17 @@ pub(crate) fn attach_mmr(drdynvc: DrdynvcClient, enabled: bool, sound: bool) -> 
 pub(crate) struct MediaRedirection {
     #[cfg(feature = "tsmf")]
     shared: Option<Arc<Mutex<tsmf::Shared>>>,
-    /// The open multimedia redirection channels, found through the first channel opened.
-    #[cfg(feature = "mmr")]
-    mmr_channels: Option<mmr::OpenChannels>,
+}
+
+/// Returns the set of open multimedia redirection channels, which every opening of the channel shares, once the
+/// session has the channel.
+#[cfg(feature = "mmr")]
+fn mmr_channels(active_stage: &ActiveStage) -> Option<mmr::OpenChannels> {
+    let channel = active_stage.get_dvc::<mmr::MmrChannel>()?;
+    Some(Arc::clone(&channel.processor().open))
 }
 
 impl MediaRedirection {
-    /// Returns the set of open multimedia redirection channels, once a channel was seen.
-    #[cfg(feature = "mmr")]
-    fn mmr_channels(&mut self, active_stage: &ActiveStage) -> Option<mmr::OpenChannels> {
-        if self.mmr_channels.is_none() {
-            let channel = active_stage.get_dvc::<mmr::MmrChannel>()?;
-            self.mmr_channels = Some(Arc::clone(&channel.processor().open));
-        }
-        self.mmr_channels.clone()
-    }
-
     #[cfg(feature = "tsmf")]
     fn shared(&mut self, active_stage: &ActiveStage) -> Option<Arc<Mutex<tsmf::Shared>>> {
         if self.shared.is_none() {
@@ -379,6 +374,10 @@ impl MediaRedirection {
 ///
 /// UNTESTED: the retry while messages wait, and that every open multimedia redirection channel is polled. No client
 /// test drives the session loop; check it when changing how the loop schedules media.
+#[cfg_attr(
+    not(feature = "tsmf"),
+    expect(unused_variables, reason = "only TSMF keeps state across iterations")
+)]
 pub(crate) fn deadline(media: &mut MediaRedirection, active_stage: &ActiveStage) -> Option<tokio::time::Instant> {
     let now = Instant::now();
     let mut next: Option<Instant> = None;
@@ -393,7 +392,7 @@ pub(crate) fn deadline(media: &mut MediaRedirection, active_stage: &ActiveStage)
             .min();
     }
     #[cfg(feature = "mmr")]
-    if let Some(open) = media.mmr_channels(active_stage) {
+    if let Some(open) = mmr_channels(active_stage) {
         // INVARIANT: channels open and close only while the session processes PDUs, never during this step.
         for &channel_id in open.lock().unwrap_or_else(PoisonError::into_inner).iter() {
             let Some(channel) = active_stage.get_dvc_by_channel_id::<mmr::MmrChannel>(channel_id) else {
@@ -421,6 +420,10 @@ pub(crate) fn deadline(media: &mut MediaRedirection, active_stage: &ActiveStage)
 /// multimedia redirection channels; no client test drives the session loop.
 /// The TSMF queue's rules are tested on `ironrdp_rdpev::PendingMessages`, and the multimedia redirection channel's step,
 /// with the set its openings keep, through the client's test hooks.
+#[cfg_attr(
+    not(feature = "tsmf"),
+    expect(unused_variables, reason = "only TSMF keeps state across iterations")
+)]
 pub(crate) fn present(
     media: &mut MediaRedirection,
     active_stage: &mut ActiveStage,
@@ -442,7 +445,7 @@ pub(crate) fn present(
     }
 
     #[cfg(feature = "mmr")]
-    if let Some(open) = media.mmr_channels(active_stage) {
+    if let Some(open) = mmr_channels(active_stage) {
         // INVARIANT: channels open and close only while the session processes PDUs, never during this step.
         for &channel_id in open.lock().unwrap_or_else(PoisonError::into_inner).iter() {
             let Some(mut channel) = active_stage

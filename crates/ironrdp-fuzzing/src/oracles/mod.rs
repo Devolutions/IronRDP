@@ -1186,20 +1186,12 @@ pub fn mmr_handler_process(input: &[u8]) {
 
         fn check_requests(&self, requests: &[ClientRequest]) {
             for request in requests {
-                let renderer = match request {
-                    ClientRequest::ReadUntil { renderer, .. }
-                    | ClientRequest::TimeUpdate { renderer, .. }
-                    | ClientRequest::BufferingState { renderer, .. }
-                    | ClientRequest::Ended { renderer }
-                    | ClientRequest::Error { renderer, .. }
-                    | ClientRequest::NaturalSize { renderer, .. }
-                    | ClientRequest::Seeked { renderer }
-                    | ClientRequest::Statistics { renderer, .. } => renderer,
-                    ClientRequest::WebRtc { .. } => continue,
+                let Some(renderer) = request.renderer() else {
+                    continue;
                 };
                 // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (RPC_R_INITIALIZE detaches the previous local renderer from its callbacks, and a renderer without a local renderer has nothing to report)
                 assert!(
-                    self.initialized.contains(renderer),
+                    self.initialized.contains(&renderer),
                     "{request:?} names a renderer the processor does not keep, or one not initialized"
                 );
             }
@@ -1441,49 +1433,6 @@ pub fn mmr_handler_process(input: &[u8]) {
         }
     }
 
-    fn check_closed(handler: &MmrMediaHandler) {
-        let kept = __test::kept(handler);
-        // oracle: mutant handler mappings kept after its channel closes
-        assert!(
-            kept.acquired.is_empty()
-                && kept.renderers.is_empty()
-                && kept.engine.is_empty()
-                && kept.layer_groups.is_empty()
-                && kept.mappings.is_empty()
-                && kept.unscoped_mappings.is_empty(),
-            "{kept:?}"
-        );
-    }
-
-    /// An audio configuration of `codec`, its other fields taken from `bytes`.
-    fn audio_config(codec: u8, bytes: [u8; 8]) -> AudioDecoderConfig {
-        AudioDecoderConfig {
-            codec: Some(MmrAudioCodec(i32::from(codec))),
-            sample_format: Some(i32::from(bytes[0] & 3)),
-            channel_layout: Some(i32::from(bytes[1] & 15)),
-            samples_per_second: Some(i32::from(u16::from_le_bytes([bytes[2], bytes[3]]))),
-            extra_data: Some(bytes[4..].to_vec()),
-            ..AudioDecoderConfig::default()
-        }
-    }
-
-    /// A video configuration of `codec`, its other fields taken from `bytes`.
-    fn video_config(codec: u8, bytes: [u8; 8]) -> VideoDecoderConfig {
-        VideoDecoderConfig {
-            codec: Some(MmrVideoCodec(i32::from(codec))),
-            coded_size: Some(Size {
-                width: Some(i32::from(bytes[0])),
-                height: Some(i32::from(bytes[1])),
-            }),
-            natural_size: (bytes[2] & 1 != 0).then_some(Size {
-                width: Some(i32::from(bytes[3])),
-                height: Some(i32::from(bytes[4])),
-            }),
-            extra_data: Some(bytes[5..].to_vec()),
-            ..VideoDecoderConfig::default()
-        }
-    }
-
     /// An opening of the channel.
     struct Opening {
         client: MmrClient,
@@ -1703,6 +1652,50 @@ pub fn mmr_handler_process(input: &[u8]) {
     for (opening, channel_id) in openings.iter_mut().zip(1..) {
         opening.client.close(channel_id);
         check_closed(&opening.handler);
+    }
+    return;
+
+    fn check_closed(handler: &MmrMediaHandler) {
+        let kept = __test::kept(handler);
+        // oracle: mutant handler mappings kept after its channel closes
+        assert!(
+            kept.acquired.is_empty()
+                && kept.renderers.is_empty()
+                && kept.engine.is_empty()
+                && kept.layer_groups.is_empty()
+                && kept.mappings.is_empty()
+                && kept.unscoped_mappings.is_empty(),
+            "{kept:?}"
+        );
+    }
+
+    /// An audio configuration of `codec`, its other fields taken from `bytes`.
+    fn audio_config(codec: u8, bytes: [u8; 8]) -> AudioDecoderConfig {
+        AudioDecoderConfig {
+            codec: Some(MmrAudioCodec(i32::from(codec))),
+            sample_format: Some(i32::from(bytes[0] & 3)),
+            channel_layout: Some(i32::from(bytes[1] & 15)),
+            samples_per_second: Some(i32::from(u16::from_le_bytes([bytes[2], bytes[3]]))),
+            extra_data: Some(bytes[4..].to_vec()),
+            ..AudioDecoderConfig::default()
+        }
+    }
+
+    /// A video configuration of `codec`, its other fields taken from `bytes`.
+    fn video_config(codec: u8, bytes: [u8; 8]) -> VideoDecoderConfig {
+        VideoDecoderConfig {
+            codec: Some(MmrVideoCodec(i32::from(codec))),
+            coded_size: Some(Size {
+                width: Some(i32::from(bytes[0])),
+                height: Some(i32::from(bytes[1])),
+            }),
+            natural_size: (bytes[2] & 1 != 0).then_some(Size {
+                width: Some(i32::from(bytes[3])),
+                height: Some(i32::from(bytes[4])),
+            }),
+            extra_data: Some(bytes[5..].to_vec()),
+            ..VideoDecoderConfig::default()
+        }
     }
 }
 
