@@ -108,7 +108,10 @@ fn sender_writes_the_resequencing_layout(#[case] profile: SrtpProfile, #[case] t
 
     let protected = sender.protect(&original).unwrap();
 
-    assert_eq!(protected.len(), original.len() + 2 + tag_len);
+    assert_eq!(
+        protected.len(),
+        original.len() + 2 /* original sequence number */ + tag_len
+    );
     assert_eq!(protected[..2], original[..2]);
     assert_eq!(protected[2..4], [0x00, 0x05], "the low 16 bits of the send counter");
     assert_eq!(protected[4..8], original[4..8]);
@@ -262,7 +265,10 @@ fn filter_refuses_rtcp_and_short_datagrams() {
         Err(SrtpFilterError::Srtp(SrtpError::Truncated))
     );
     let protected = sender.protect(&datagram(1, rtp::ssrc(1, 1), b"")).unwrap();
-    assert_eq!(protected.len(), 12 + 2 + 10);
+    assert_eq!(
+        protected.len(),
+        12 /* RTP fixed header */ + 2 /* original sequence number */ + 10 /* tag */
+    );
     assert_eq!(
         receiver.unprotect(&protected[..protected.len() - 1]),
         Err(SrtpFilterError::Srtp(SrtpError::Truncated))
@@ -298,7 +304,7 @@ fn receiver_unprotects_srtcp_apart_from_srtp(
 
     let report = rtcp(rtp::ssrc(1, 2), b"report block");
     let protected = peer.protect(&report).unwrap();
-    assert_eq!(protected.len(), report.len() + 4 + tag_len);
+    assert_eq!(protected.len(), report.len() + 4 /* E flag and SRTCP index */ + tag_len);
     assert_eq!(
         protected[report.len() + tag_before_index..][..4],
         [0x80, 0, 0, 0],
@@ -515,6 +521,38 @@ fn deliver(from: &mut NanoConnection, to: &mut NanoConnection) {
     }
 }
 
+// oracle: contract NanoConnection as documented in crates/ironrdp-rdpnano/PROTOCOL.md §SRTP packet layout (the connection drops RTCP before the filter, protected or not, without checking its tag)
+// oracle: mutant RTCP handed to the SRTP filter on a protected connection
+#[test]
+fn protected_connection_drops_rtcp_before_the_filter() {
+    let mut client = srtp_connection(Role::Client, 0x1234);
+    let mut server = srtp_connection(Role::Server, 0);
+    client.connect(0).unwrap();
+    deliver(&mut client, &mut server);
+    deliver(&mut server, &mut client);
+    assert!(server.is_connected());
+    while server.poll_event().is_some() {}
+    while server.poll_transmit().is_some() {}
+
+    // The client's send direction is 1, and SRTCP derives its session keys from the same master key.
+    let profile = SrtpProfile::Aes128CmHmacSha1_80;
+    let (key, salt) = keys(profile, 1);
+    let protected = SrtcpSender::with_master_key(profile, &key, &salt)
+        .unwrap()
+        .protect(&rtcp(rtp::ssrc(1, 1), b"report"))
+        .unwrap();
+    let mut forged = protected.clone();
+    *forged.last_mut().unwrap() ^= 1;
+
+    for datagram in [protected, forged, rtcp(rtp::ssrc(1, 1), b"plain")] {
+        server.handle_datagram(0, &datagram).unwrap();
+    }
+
+    assert_eq!(server.poll_event(), None);
+    assert_eq!(server.poll_transmit(), None);
+    assert!(server.is_connected());
+}
+
 // oracle: reference rdpnanoTransport.dll 3.2611.21002 as recorded in crates/ironrdp-rdpnano/PROTOCOL.md §SRTP (the SRTP filter takes the RTP filter's place below the other layers, so it protects the handshake too)
 #[test]
 fn connection_runs_over_the_srtp_filter() {
@@ -525,7 +563,10 @@ fn connection_runs_over_the_srtp_filter() {
     let request = client.poll_transmit().unwrap();
     let on_the_wire: RtpPacket<'_> = decode(&request).unwrap();
     assert_eq!(on_the_wire.header.payload_type, PayloadType::CONNECTION_HANDSHAKE);
-    assert_eq!(on_the_wire.payload.len(), 3 + 2 + 10);
+    assert_eq!(
+        on_the_wire.payload.len(),
+        3 /* handshake */ + 2 /* original sequence number */ + 10 /* tag */
+    );
     assert_ne!(
         on_the_wire.payload[..3],
         [0x00, 0x34, 0x12],

@@ -137,7 +137,7 @@ async fn udp_loopback_runs_over_the_srtp_filter(#[case] profile: SrtpProfile, #[
     let from_client = from_client.lock().unwrap();
     assert_eq!(
         from_client[0].len(),
-        plain_handshake.len() + 2 + tag_len,
+        plain_handshake.len() + 2 /* original sequence number */ + tag_len,
         "{profile:?}: the handshake carries the trailer and the tag"
     );
     assert_ne!(from_client[0][12..plain_handshake.len()], plain_handshake[12..]);

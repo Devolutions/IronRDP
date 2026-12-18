@@ -33,7 +33,7 @@ const REPLAY_WINDOW_LEN: u64 = 64;
 /// Bound of the 48-bit SRTP packet index ([RFC 3711] section 3.3.1).
 ///
 /// [RFC 3711]: https://www.rfc-editor.org/rfc/rfc3711#section-3.3.1
-const INDEX_LIMIT: u64 = 1 << 48;
+pub const PACKET_INDEX_LIMIT: u64 = 1 << 48;
 
 /// Most synchronization sources an [`SrtpReceiver`] or [`SrtcpReceiver`] tracks; packets of further sources are
 /// refused with [`SrtpError::TooManyStreams`].
@@ -591,10 +591,7 @@ fn gcm_iv(salt: &[u8; GCM_SALT_LEN], ssrc: u32, roc: u32, seq: u16) -> [u8; GCM_
 #[derive(Debug, Clone, Copy)]
 struct StreamState {
     ssrc: u32,
-    roc: u32,
-    highest_seq: u16,
-    /// Bit `n` is set when the packet `n` behind the highest index was received.
-    window: u64,
+    replay: ReplayWindow,
 }
 
 impl StreamState {
@@ -605,44 +602,106 @@ impl StreamState {
     fn first(ssrc: u32, seq: u16) -> Self {
         Self {
             ssrc,
-            roc: 0,
-            highest_seq: seq,
+            replay: ReplayWindow::fresh(u64::from(seq)),
+        }
+    }
+}
+
+/// The highest index a receiver accepted from one source, and the 64-packet replay window behind it ([RFC 3711] section
+/// 3.3.2).
+///
+/// The SRTP and SRTCP contexts of this crate keep one per source; a transport that numbers its packets another way,
+/// such as the Nano transport's SRTP filter, keeps one of its own.
+/// Only a packet that authenticates should be [accepted](Self::accept), so a forged packet leaves the window as it was.
+///
+/// [RFC 3711]: https://www.rfc-editor.org/rfc/rfc3711#section-3.3.2
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayWindow {
+    highest: u64,
+    /// Bit `n` is set when the packet `n` behind the highest index was received.
+    window: u64,
+}
+
+impl ReplayWindow {
+    /// A window whose highest index is `index` and in which nothing was received yet, so that `index` and the 63
+    /// indexes before it are each accepted once.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`SrtpError::IndexOutOfRange`] when `index` does not fit in 48 bits.
+    pub fn starting_at(index: u64) -> Result<Self, SrtpError> {
+        if PACKET_INDEX_LIMIT <= index {
+            return Err(SrtpError::IndexOutOfRange);
+        }
+        Ok(Self::fresh(index))
+    }
+
+    const fn fresh(index: u64) -> Self {
+        Self {
+            highest: index,
             window: 0,
         }
     }
 
-    /// Estimates the rollover counter of a packet ([RFC 3711] appendix A) and its distance from the highest index.
+    /// The highest index accepted, or the starting index while none above it was.
+    pub fn highest(&self) -> u64 {
+        self.highest
+    }
+
+    /// Estimates the 48-bit index of a packet from its sequence number and the highest index ([RFC 3711] appendix A).
     ///
-    /// The counter cannot go below 0: at a rollover counter of 0, a sequence number more than half the space ahead is
-    /// ahead, not behind.
+    /// INVARIANT: the returned index is below [`PACKET_INDEX_LIMIT`].
+    /// The rollover counter cannot go below 0 or past `u32::MAX`: at a rollover counter of 0, a sequence number more
+    /// than half the space ahead is ahead, not behind.
     ///
     /// [RFC 3711]: https://www.rfc-editor.org/rfc/rfc3711#appendix-A
-    fn estimate_index(&self, seq: u16) -> (u32, i64) {
-        let s_l = i64::from(self.highest_seq);
-        let seq_i = i64::from(seq);
-        let roc = i64::from(self.roc);
-        let v = if s_l < 32_768 {
-            if 32_768 < seq_i - s_l { roc - 1 } else { roc }
-        } else if seq_i < s_l - 32_768 {
-            roc + 1
+    pub fn estimate_index(&self, seq: u16) -> u64 {
+        let roc = self.highest >> 16;
+        let s_l = self.highest & 0xFFFF;
+        let seq = u64::from(seq);
+        let roc = if s_l < 0x8000 {
+            if s_l + 0x8000 < seq { roc.saturating_sub(1) } else { roc }
+        } else if seq < s_l - 0x8000 {
+            (roc + 1).min(u64::from(u32::MAX))
         } else {
             roc
         };
-        let v = v.clamp(0, i64::from(u32::MAX));
-        let delta = ((v << 16) + seq_i) - ((roc << 16) + s_l);
-        (u32::try_from(v).unwrap_or(0), delta)
+        (roc << 16) | seq
     }
 
-    /// Moves the highest index to the packet `delta` ahead of it, with rollover counter `roc` and sequence number `seq`.
-    fn advance(&mut self, roc: u32, seq: u16, delta: i64) {
-        let shift = delta.unsigned_abs();
-        self.window = if REPLAY_WINDOW_LEN <= shift {
-            1
+    /// Checks that the packet at `index` was not received yet and is not 64 or more behind the highest index.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`SrtpError::Replay`] when the window refuses the packet.
+    pub fn check(&self, index: u64) -> Result<(), SrtpError> {
+        if index <= self.highest {
+            let behind = self.highest - index;
+            if REPLAY_WINDOW_LEN <= behind || self.window & (1 << behind) != 0 {
+                return Err(SrtpError::Replay);
+            }
+        }
+        Ok(())
+    }
+
+    /// Records the packet at `index` as received, moving the highest index to it when it is ahead.
+    ///
+    /// A packet [`check`](Self::check) refuses changes nothing.
+    pub fn accept(&mut self, index: u64) {
+        if self.highest < index {
+            let shift = index - self.highest;
+            self.window = if REPLAY_WINDOW_LEN <= shift {
+                1
+            } else {
+                (self.window << shift) | 1
+            };
+            self.highest = index;
         } else {
-            (self.window << shift) | 1
-        };
-        self.highest_seq = seq;
-        self.roc = roc;
+            let behind = self.highest - index;
+            if behind < REPLAY_WINDOW_LEN {
+                self.window |= 1 << behind;
+            }
+        }
     }
 }
 
@@ -743,21 +802,13 @@ impl SrtpReceiver {
         }
         // The state stays provisional until the packet authenticates (RFC 3711 section 3.3, steps 5 and 7).
         let mut state = known.map_or_else(|| StreamState::first(ssrc, seq), |position| self.streams[position]);
-        let (roc, delta) = state.estimate_index(seq);
-        if delta <= 0 {
-            let behind = delta.unsigned_abs();
-            if REPLAY_WINDOW_LEN <= behind || state.window & (1 << behind) != 0 {
-                return Err(SrtpError::Replay);
-            }
-        }
+        let index = state.replay.estimate_index(seq);
+        state.replay.check(index)?;
+        let (roc, seq) = split_packet_index(index)?;
 
         let out = self.keys.unprotect(packet, header_len, ssrc, (roc, seq), roc)?;
 
-        if 0 < delta {
-            state.advance(roc, seq, delta);
-        } else {
-            state.window |= 1 << delta.unsigned_abs();
-        }
+        state.replay.accept(index);
         match known {
             Some(position) => self.streams[position] = state,
             None => self.streams.push(state),
@@ -849,10 +900,11 @@ impl SrtpSender {
             }
         };
         let state = &mut self.streams[position];
-        let (roc, delta) = state.estimate_index(seq);
-        if 0 < delta {
-            state.advance(roc, seq, delta);
+        let index = state.replay.estimate_index(seq);
+        if state.replay.highest() < index {
+            state.replay.accept(index);
         }
+        let (roc, seq) = split_packet_index(index)?;
         let mut out = packet.to_vec();
         self.keys.protect(&mut out, header_len, ssrc, (roc, seq), roc)?;
         Ok(out)
@@ -963,7 +1015,7 @@ impl SrtpPacketCipher {
 
 /// Splits a 48-bit packet index into its rollover counter and sequence number.
 fn split_packet_index(index: u64) -> Result<(u32, u16), SrtpError> {
-    if INDEX_LIMIT <= index {
+    if PACKET_INDEX_LIMIT <= index {
         return Err(SrtpError::IndexOutOfRange);
     }
     let [_, _, r0, r1, r2, r3, s0, s1] = index.to_be_bytes();
@@ -1046,8 +1098,8 @@ impl SrtcpSender {
 /// per sender SSRC, for at most [`MAX_STREAMS`] sender SSRCs.
 pub struct SrtcpReceiver {
     keys: SessionKeys,
-    /// Sender SSRC, highest SRTCP index, and the window behind it.
-    streams: Vec<(u32, u32, u64)>,
+    /// Sender SSRC and the replay window of its SRTCP indexes.
+    streams: Vec<(u32, ReplayWindow)>,
 }
 
 impl fmt::Debug for SrtcpReceiver {
@@ -1113,29 +1165,19 @@ impl SrtcpReceiver {
         }
         let ssrc = u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]);
         let (out, index) = self.keys.unprotect_rtcp(packet)?;
-        match self.streams.iter_mut().find(|(stream, _, _)| *stream == ssrc) {
-            Some((_, highest, window)) => {
-                if *highest < index {
-                    let shift = u64::from(index - *highest);
-                    *window = if REPLAY_WINDOW_LEN <= shift {
-                        1
-                    } else {
-                        (*window << shift) | 1
-                    };
-                    *highest = index;
-                } else {
-                    let behind = u64::from(*highest - index);
-                    if REPLAY_WINDOW_LEN <= behind || *window & (1 << behind) != 0 {
-                        return Err(SrtpError::Replay);
-                    }
-                    *window |= 1 << behind;
-                }
+        let index = u64::from(index);
+        match self.streams.iter_mut().find(|(stream, _)| *stream == ssrc) {
+            Some((_, replay)) => {
+                replay.check(index)?;
+                replay.accept(index);
             }
             None => {
                 if MAX_STREAMS <= self.streams.len() {
                     return Err(SrtpError::TooManyStreams);
                 }
-                self.streams.push((ssrc, index, 1));
+                let mut replay = ReplayWindow::fresh(index);
+                replay.accept(index);
+                self.streams.push((ssrc, replay));
             }
         }
         Ok(out)

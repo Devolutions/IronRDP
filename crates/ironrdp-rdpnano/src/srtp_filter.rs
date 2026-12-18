@@ -15,7 +15,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use ironrdp_srtp::{SrtcpReceiver, SrtpError, SrtpPacketCipher, SrtpProfile};
+use ironrdp_srtp::{PACKET_INDEX_LIMIT, ReplayWindow, SrtcpReceiver, SrtpError, SrtpPacketCipher, SrtpProfile};
 
 use crate::rtp;
 
@@ -27,8 +27,6 @@ use crate::rtp;
 const ENCRYPT_FROM: usize = 12;
 /// Length of the original RTP sequence number appended after the payload.
 const TRAILER_LEN: usize = 2;
-const INDEX_LIMIT: u64 = 1 << 48;
-const REPLAY_WINDOW_LEN: u64 = 64;
 
 /// `SRTP.KeystreamMode` of a stack description.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -211,7 +209,7 @@ impl SrtpFilterSender {
     ///
     /// Fails with [`SrtpFilterError::IndexExhausted`] when `index` does not fit in 48 bits.
     pub fn starting_at(mut self, index: u64) -> Result<Self, SrtpFilterError> {
-        if INDEX_LIMIT <= index {
+        if PACKET_INDEX_LIMIT <= index {
             return Err(SrtpFilterError::IndexExhausted);
         }
         self.next_index = index;
@@ -233,7 +231,7 @@ impl SrtpFilterSender {
             return Err(SrtpFilterError::Rtcp);
         }
         let index = self.next_index;
-        if INDEX_LIMIT <= index {
+        if PACKET_INDEX_LIMIT <= index {
             return Err(SrtpFilterError::IndexExhausted);
         }
 
@@ -265,16 +263,14 @@ impl SrtpFilterSender {
 /// tag check.
 pub struct SrtpFilterReceiver {
     cipher: SrtpPacketCipher,
-    highest: u64,
-    /// Bit `n` is set when the packet `n` behind the highest index was received.
-    window: u64,
+    replay: ReplayWindow,
     rtcp: SrtcpReceiver,
 }
 
 impl fmt::Debug for SrtpFilterReceiver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SrtpFilterReceiver")
-            .field("highest", &self.highest)
+            .field("highest", &self.replay.highest())
             .finish_non_exhaustive()
     }
 }
@@ -289,8 +285,7 @@ impl SrtpFilterReceiver {
     pub fn new(profile: SrtpProfile, master_key: &[u8], master_salt: &[u8]) -> Result<Self, SrtpFilterError> {
         Ok(Self {
             cipher: SrtpPacketCipher::with_master_key(profile, master_key, master_salt)?,
-            highest: 0,
-            window: 0,
+            replay: ReplayWindow::starting_at(0)?,
             rtcp: SrtcpReceiver::with_master_key(profile, master_key, master_salt)?,
         })
     }
@@ -301,11 +296,7 @@ impl SrtpFilterReceiver {
     ///
     /// Fails with [`SrtpFilterError::IndexExhausted`] when `index` does not fit in 48 bits.
     pub fn starting_at(mut self, index: u64) -> Result<Self, SrtpFilterError> {
-        if INDEX_LIMIT <= index {
-            return Err(SrtpFilterError::IndexExhausted);
-        }
-        self.highest = index;
-        self.window = 0;
+        self.replay = ReplayWindow::starting_at(index).map_err(|_| SrtpFilterError::IndexExhausted)?;
         Ok(self)
     }
 
@@ -325,29 +316,14 @@ impl SrtpFilterReceiver {
 
         let seq = u16::from_be_bytes([datagram[2], datagram[3]]);
         let ssrc = u32::from_be_bytes([datagram[8], datagram[9], datagram[10], datagram[11]]);
-        let index = self.estimate_index(seq);
-        if index <= self.highest {
-            let behind = self.highest - index;
-            if REPLAY_WINDOW_LEN <= behind || self.window & (1 << behind) != 0 {
-                return Err(SrtpError::Replay.into());
-            }
-        }
+        let index = self.replay.estimate_index(seq);
+        self.replay.check(index)?;
 
         let mut packet = self
             .cipher
             .unprotect(datagram, ENCRYPT_FROM, ssrc, index, authenticated_roc(index))?;
 
-        if self.highest < index {
-            let shift = index - self.highest;
-            self.window = if REPLAY_WINDOW_LEN <= shift {
-                1
-            } else {
-                (self.window << shift) | 1
-            };
-            self.highest = index;
-        } else {
-            self.window |= 1 << (self.highest - index);
-        }
+        self.replay.accept(index);
 
         let trailer_at = packet.len() - TRAILER_LEN;
         let original = u16::from_le_bytes([packet[trailer_at], packet[trailer_at + 1]]);
@@ -381,25 +357,5 @@ impl SrtpFilterReceiver {
             return Err(SrtpFilterError::NotRtcp);
         }
         Ok(self.rtcp.unprotect(datagram)?)
-    }
-
-    /// Estimates the index of a packet from its sequence number and the highest index ([RFC 3711] appendix A).
-    ///
-    /// INVARIANT: the returned roll-over counter is at most `u32::MAX`.
-    /// At 0, a sequence number more than half the space ahead is ahead, not behind.
-    ///
-    /// [RFC 3711]: https://www.rfc-editor.org/rfc/rfc3711#appendix-A
-    fn estimate_index(&self, seq: u16) -> u64 {
-        let roc = self.highest >> 16;
-        let s_l = self.highest & 0xFFFF;
-        let seq = u64::from(seq);
-        let roc = if s_l < 0x8000 {
-            if s_l + 0x8000 < seq { roc.saturating_sub(1) } else { roc }
-        } else if seq < s_l - 0x8000 {
-            (roc + 1).min(u64::from(u32::MAX))
-        } else {
-            roc
-        };
-        (roc << 16) | seq
     }
 }
