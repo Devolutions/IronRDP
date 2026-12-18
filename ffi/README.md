@@ -211,7 +211,7 @@ Keep one `MacCliprdr` alive at a time: Finder's file reads reach only the one cr
 ## Migrating from 2026.10.19
 
 - Properties replace the `GetX()` and `SetX()` methods they duplicated.
-- These types are `IDisposable`: `ActiveStage`, `ActiveStageOutput`, `ActiveStageOutputIterator`, `ClientConnectorState`, `ClipboardMessage`, `ClipboardSvcMessage`, `ConnectionResult`, `CredsspProcessGenerator`, `DecodedImage`, `DecodedPointer`, `DirectDvcEvent`, `DirectDvcEventQueue`, `FfiFileContentsResponse`, `FormatDataResponse`, `LinuxCliprdr`, `MacCliprdr`, `NativeAudio`, `PenFrameBuilder`, `TouchFrameBuilder`, `VecU8`, `WinCliprdr` and `WriteBuf`.
+- These types are `IDisposable`: `ActiveStage`, `ActiveStageOutput`, `ActiveStageOutputIterator`, `ClientConnectorState`, `ClipboardMessage`, `ClipboardSvcMessage`, `ConnectionResult`, `CredsspProcessGenerator`, `CredsspSequenceInitResult`, `DecodedImage`, `DecodedPointer`, `DirectDvcEvent`, `DirectDvcEventQueue`, `FfiFileContentsResponse`, `FormatDataResponse`, `LinuxCliprdr`, `MacCliprdr`, `NativeAudio`, `PenFrameBuilder`, `TouchFrameBuilder`, `VecU8`, `WinCliprdr` and `WriteBuf`.
   Every other type is released by its finalizer, so drop `using` and `Dispose()` on it.
 - Dispose `WinCliprdr` on the thread that created it, because only that thread can remove its window subclass.
 - Dispose a `CredsspProcessGenerator` before the next call on its `CredsspSequence`.

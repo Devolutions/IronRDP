@@ -93,6 +93,8 @@ pub mod ffi {
     #[diplomat::opaque]
     pub struct TsRequest(pub sspi::credssp::TsRequest);
 
+    /// Owns the sequence, and with it any operating-system handles of its security package, until it is taken.
+    #[diplomat::attr(dotnet, manually_disposable)]
     #[diplomat::opaque_mut]
     pub struct CredsspSequenceInitResult {
         pub credssp_sequence: Option<Box<CredsspSequence>>,

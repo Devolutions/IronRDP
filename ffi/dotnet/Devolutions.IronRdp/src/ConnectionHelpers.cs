@@ -57,11 +57,15 @@ internal static class ConnectionHelpers
             hostname = serverName.Substring(0, colonIndex);
         }
 
-        var credsspSequenceInitResult = selectedProtocol is uint protocol
+        CredsspSequence credsspSequence;
+        TsRequest tsRequest;
+        using (var credsspSequenceInitResult = selectedProtocol is uint protocol
             ? CredsspSequence.InitWithProtocol(connector, hostname, serverpubkey, protocol, package, kerberosConfig)
-            : CredsspSequence.Init(connector, hostname, serverpubkey, package, kerberosConfig);
-        var credsspSequence = credsspSequenceInitResult.GetCredsspSequence();
-        var tsRequest = credsspSequenceInitResult.GetTsRequest();
+            : CredsspSequence.Init(connector, hostname, serverpubkey, package, kerberosConfig))
+        {
+            credsspSequence = credsspSequenceInitResult.GetCredsspSequence();
+            tsRequest = credsspSequenceInitResult.GetTsRequest();
+        }
 
         while (true)
         {
