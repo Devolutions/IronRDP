@@ -1750,6 +1750,7 @@ describe('download flow edge cases', () => {
     });
 });
 
+// oracle: mutant. Replacing the active handles before validation serves the wrong bytes.
 it('keeps serving the active file after rejecting an invalid replacement', async () => {
     const { provider, session } = setupProvider();
     const { completion } = provider.uploadFiles([new File(['right'], 'good.txt')]);
@@ -1767,6 +1768,8 @@ it('keeps serving the active file after rejecting an invalid replacement', async
     });
 });
 
+// oracle: spec MS-RDPECLIP §2.2.5.2.3.1 requires a terminated name in 260 UTF-16 units.
+// oracle: mutant. Filtering a bad entry shifts later handles onto the wrong request indices.
 it.each(['bad\0name', '\u{1f600}'.repeat(130), 'C:notes.txt', '/file', '\\\\server\\file'])(
     'rejects the entire offer before an invalid entry can shift file indices (%s)',
     (name) => {
@@ -1778,6 +1781,7 @@ it.each(['bad\0name', '\u{1f600}'.repeat(130), 'C:notes.txt', '/file', '\\\\serv
     },
 );
 
+// oracle: mutant. Checking only the basename admits a rooted parent directory.
 it('rejects a rooted directory path before advertising files', () => {
     const { provider, session } = setupProvider();
     const entry = { file: null, name: 'dir', path: '\\rooted', size: 0, lastModified: 0, isDirectory: true };

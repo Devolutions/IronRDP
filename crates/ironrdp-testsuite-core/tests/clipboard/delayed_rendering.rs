@@ -389,15 +389,16 @@ fn initiate_file_copy_requires_stream_fileclip_enabled() {
 }
 
 // oracle: spec MS-RDPECLIP §2.2.5.2.3.1 terminates cFileName at the first null.
-#[test]
-fn file_copy_skips_embedded_nulls() {
+// oracle: mutant. Filtering individual descriptors reassigns a backend index to a different file.
+#[rstest::rstest]
+#[case::basename(FileDescriptor::new("bad\0name"))]
+#[case::directory(FileDescriptor::new("b.txt").with_relative_path("bad\0path"))]
+fn file_copy_rejects_embedded_nulls_before_replacing_the_offer(#[case] invalid: FileDescriptor) {
     let mut cliprdr = new_ready_cliprdr();
-    let valid = FileDescriptor::new("valid.txt");
-    let files = vec![
-        FileDescriptor::new("bad\0name"),
-        FileDescriptor::new("b.txt").with_relative_path("bad\0path"),
-        valid.clone(),
-    ];
-    cliprdr.initiate_file_copy(files).unwrap();
-    assert_eq!(cliprdr.__test_local_file_list().as_ref().unwrap().files, [valid]);
+    let previous = FileDescriptor::new("previous.txt");
+    cliprdr.initiate_file_copy(vec![previous.clone()]).unwrap();
+
+    let files = vec![invalid, FileDescriptor::new("valid.txt")];
+    assert!(cliprdr.initiate_file_copy(files).is_err());
+    assert_eq!(cliprdr.__test_local_file_list().as_ref().unwrap().files, [previous]);
 }

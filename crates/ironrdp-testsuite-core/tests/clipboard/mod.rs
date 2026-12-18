@@ -560,7 +560,7 @@ fn clipboard_names_keep_all_unterminated_units() {
     assert_clipboard_names(&[b'A', 0].repeat(260), &"A".repeat(260));
 }
 
-// oracle: spec MS-RDPECLIP 2.2.2.3 and 2.2.5.2.3.1 require null-terminated fields.
+// oracle: spec MS-RDPECLIP §2.2.2.3 and §2.2.5.2.3.1 require null-terminated fields.
 #[test]
 fn clipboard_names_stop_at_the_first_null() {
     let mut name = [b'A', 0].repeat(260);
@@ -582,7 +582,7 @@ fn assert_clipboard_names(name: &[u8], expected: &str) {
     assert_eq!(dir.temporary_directory_path().unwrap(), expected);
 }
 
-// oracle: mutant. Scanning beyond the aligned terminator would include the lone surrogate.
+// oracle: spec Standard Clipboard Formats, CF_UNICODETEXT ends at the first null character.
 #[test]
 fn unicode_clipboard_text_ignores_invalid_units_after_the_terminator() {
     let response = FormatDataResponse::new_data(vec![65, 0, 0, 0, 0, 0xd8]);

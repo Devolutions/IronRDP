@@ -1637,8 +1637,9 @@ impl<R: Role> Cliprdr<R> {
     /// - At most 259 UTF-16 units including the relative path and separator, with no embedded nulls
     /// - File name must not be empty
     ///
-    /// Invalid file descriptors are logged and skipped; if all descriptors are invalid,
-    /// an empty file list is sent.
+    /// An embedded null rejects the whole offer so filtering cannot shift backend file indices.
+    /// Other invalid descriptors are logged and skipped.
+    /// Backends must apply the same filters when retaining handles for indexed requests.
     ///
     /// [2.2.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeclip/9c01c966-e09b-438d-9391-ce31f3caddc3
     pub fn initiate_file_copy(&mut self, files: Vec<FileDescriptor>) -> PduResult<CliprdrSvcMessages<R>> {
@@ -1662,6 +1663,17 @@ impl<R: Role> Cliprdr<R> {
             .flags()
             .contains(ClipboardGeneralCapabilityFlags::FILECLIP_NO_FILE_PATHS);
 
+        if files.iter().any(|file| {
+            file.name.contains('\0') || file.relative_path.as_deref().is_some_and(|path| path.contains('\0'))
+        }) {
+            return Err(ironrdp_pdu::PduError::new(
+                "initiate_file_copy",
+                ironrdp_pdu::PduErrorKind::Other {
+                    description: "clipboard file path contains an embedded null",
+                },
+            ));
+        }
+
         let original_count = files.len();
         let validated_files: Vec<FileDescriptor> = files
             .into_iter()
@@ -1677,8 +1689,8 @@ impl<R: Role> Cliprdr<R> {
                 if file.name.is_empty() {
                     warn!(name = %file.name, "Skipping file with empty name");
                     false
-                } else if !file.has_valid_wire_name() {
-                    warn!(name = ?file.name, path = ?file.relative_path, "Skipping file with an embedded null or oversized wire name");
+                } else if !file.wire_name_fits() {
+                    warn!(name = ?file.name, path = ?file.relative_path, "Skipping file with an oversized wire name");
                     false
                 } else if file_clip_no_file_paths && wire_is_absolute {
                     warn!(

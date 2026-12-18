@@ -2660,9 +2660,9 @@ fn parse_file_metadata_array(files: JsValue) -> Result<Vec<FileMetadata>, IronEr
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        // UNTESTED: raw Extension calls bypass TypeScript. Skipping a descriptor would
-        // shift request indices. When changing the filters, verify a mixed invalid and
-        // valid batch fails here before queueing any files.
+        // UNTESTED: Raw Extension calls bypass TypeScript.
+        // Skipping a descriptor would shift request indices.
+        // Verify a mixed invalid and valid batch fails here before queueing any files.
         let relative = path.as_deref().unwrap_or_default();
         let wire_len =
             name.encode_utf16().count() + relative.encode_utf16().count() + usize::from(!relative.is_empty());
@@ -2670,13 +2670,13 @@ fn parse_file_metadata_array(files: JsValue) -> Result<Vec<FileMetadata>, IronEr
             part.starts_with(['/', '\\']) || matches!(part.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
         };
         if name.is_empty()
-            || wire_len >= 260
+            || 260 <= wire_len
             || name.contains('\0')
             || relative.contains('\0')
             || rooted(&name)
             || rooted(relative)
         {
-            return Err(anyhow::anyhow!("Invalid clipboard file at index {i}").into());
+            return Err(anyhow::anyhow!("invalid clipboard file at index {i}").into());
         }
 
         file_list.push(FileMetadata {

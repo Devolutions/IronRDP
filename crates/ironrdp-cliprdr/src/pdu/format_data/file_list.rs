@@ -154,10 +154,8 @@ impl FileDescriptor {
             .take(NAME_WIRE_UNITS)
     }
 
-    pub(crate) fn has_valid_wire_name(&self) -> bool {
-        self.wire_name()
-            .enumerate()
-            .all(|(index, unit)| index < NAME_WIRE_UNITS - 1 && unit != 0)
+    pub(crate) fn wire_name_fits(&self) -> bool {
+        self.wire_name().count() < NAME_WIRE_UNITS
     }
 
     fn checked_wire_name(&self) -> Option<FixedString<NAME_WIRE_UNITS>> {
