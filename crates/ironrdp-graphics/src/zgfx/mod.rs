@@ -518,6 +518,15 @@ pub const WINDOWS_GRAPHICS_PDUS: [(&[u8], &[u8]); 5] = [
 ];
 
 #[cfg(test)]
+impl Decompressor {
+    fn decompress_segment(&mut self, data: &[u8], output: &mut Vec<u8>) -> Result<usize, ZgfxError> {
+        self.decoder
+            .decompress_payload(data, true, output)
+            .map_err(segment_error)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -760,15 +769,5 @@ mod tests {
         // still under budget; adding the 5th pushes to 300 MiB), so output holds at
         // most 5 segments' worth, not the full declared 300 MiB + 1000.
         assert!(output.len() <= per_segment_decompressed * 5);
-    }
-}
-
-#[cfg(test)]
-impl Decompressor {
-    #[cfg(test)]
-    fn decompress_segment(&mut self, data: &[u8], output: &mut Vec<u8>) -> Result<usize, ZgfxError> {
-        self.decoder
-            .decompress_payload(data, true, output)
-            .map_err(segment_error)
     }
 }
