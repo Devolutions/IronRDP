@@ -7,6 +7,7 @@ mod dtls;
 mod media;
 mod rtp_channel;
 mod signaling;
+mod termination;
 
 pub use connect::{
     ConnectFailure, ConnectOptions, DirectStreamConnection, PendingAnswer, SessionAnswer, Signaling,
@@ -18,3 +19,4 @@ pub use ironrdp_rdpeudp_tokio::IceServerConfig;
 pub use media::{VideoDecoder, VideoStream, spawn_video_receiver};
 pub use rtp_channel::{RtpDataParams, open_rtp_data_channel};
 pub use signaling::{BoxFuture, Ic3Config, Ic3Signaling, StreamConnector, TokenSource, WebSocketStreamIo};
+pub use termination::{SessionChannel, SessionTerminated, SessionTermination, SessionTerminator, session_termination};

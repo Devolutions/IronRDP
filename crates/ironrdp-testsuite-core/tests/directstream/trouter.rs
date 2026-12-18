@@ -1,5 +1,8 @@
+use core::time::Duration;
+
 use ironrdp_directstream::trouter::{
-    ConnectRequest, ConnectionInfo, Frame, FrameKind, SsrRegistration, TrouterAuth, TrouterError, TrouterRequest,
+    ConnectRequest, ConnectionInfo, Frame, FrameKind, Reconnect, ReconnectTarget, SsrRegistration, TrouterAuth,
+    TrouterError, TrouterRequest,
 };
 use serde_json::json;
 
@@ -158,4 +161,191 @@ fn registration_limits_are_enforced() {
     assert!(registration.to_json().is_err());
     registration.context = "x".repeat(1500);
     assert!(registration.to_json().is_err());
+}
+
+// oracle: reference Windows App 2.0.1750.0 DirectStream.dll as recorded in crates/ironrdp-directstream/PROTOCOL.md §Trouter push channel
+// oracle: mutant backoff not capped at seven failures; failures kept after a lasting connection
+#[test]
+fn reconnect_delays_double_from_one_second_to_two_minutes() {
+    let mut reconnect = Reconnect::default();
+    // 512 leaves the delay unmoved.
+    let delays: Vec<u64> = core::iter::repeat_with(|| {
+        let delay = reconnect.next_delay(Duration::ZERO, 512);
+        u64::try_from(delay.as_millis()).expect("milliseconds")
+    })
+    .take(9)
+    .collect();
+    assert_eq!(
+        delays,
+        [1000, 2000, 4000, 8000, 16_000, 32_000, 64_000, 120_000, 120_000]
+    );
+    assert_eq!(reconnect.failures(), 9);
+
+    // A connection that lasted two minutes starts again at once, and clears the failures.
+    assert_eq!(reconnect.next_delay(Reconnect::QUICK_FAILURE, 512), Duration::ZERO);
+    assert_eq!(reconnect.failures(), 0);
+    let quick = Reconnect::QUICK_FAILURE - Duration::from_millis(1);
+    assert_eq!(reconnect.clone().next_delay(quick, 512), Duration::from_secs(1));
+
+    // The low ten bits move the delay from half of it to just under one and a half times it.
+    assert_eq!(
+        reconnect.clone().next_delay(Duration::ZERO, 0),
+        Duration::from_millis(500)
+    );
+    assert_eq!(
+        reconnect.clone().next_delay(Duration::ZERO, 0x3FF),
+        Duration::from_millis(1499)
+    );
+    assert_eq!(
+        reconnect.clone().next_delay(Duration::ZERO, 0xFE00),
+        Duration::from_secs(1)
+    );
+    let mut capped = Reconnect::default();
+    for _ in 0..7 {
+        capped.next_delay(Duration::ZERO, 512);
+    }
+    assert_eq!(capped.next_delay(Duration::ZERO, 0x3FF), Duration::from_millis(179_882));
+}
+
+// oracle: reference Windows App 2.0.1750.0 DirectStream.dll as recorded in crates/ironrdp-directstream/PROTOCOL.md §Trouter push channel
+// oracle: mutant reconnect URL used however soon the connection expires; query kept after three failures; ccid added twice
+#[test]
+fn reconnect_returns_to_the_reconnect_url_while_the_service_keeps_the_connection() {
+    const NOW: u64 = 1_700_000_000_000;
+    const CONNECT_URL: &str = "https://go.trouter.example/v3/c";
+    let info = |se: Option<u64>, ttl: Option<i64>| {
+        let mut value = json!({
+            "id": "conn",
+            "surl": "https://t.example/v4/f/conn",
+            "reconnectUrl": "https://t.example/v4/c?ccid=old&tc=1",
+            "ccid": "cc",
+        });
+        if let Some(se) = se {
+            value["se"] = json!(se);
+        }
+        if let Some(ttl) = ttl {
+            value["ttl"] = json!(ttl);
+        }
+        ConnectionInfo::from_json(&value).expect("connection info")
+    };
+    let reconnect = Reconnect::default();
+    let hour = Reconnect::REUSE_MARGIN_MS;
+
+    let kept = info(Some(NOW + hour + 1000), None);
+    assert_eq!(
+        reconnect.url(CONNECT_URL, &kept, NOW),
+        "https://t.example/v4/c?ccid=old&tc=1"
+    );
+    // The client compares whole seconds of `se`, and wants more than an hour.
+    assert_eq!(
+        reconnect.url(CONNECT_URL, &info(Some(NOW + hour + 999), None), NOW),
+        CONNECT_URL
+    );
+    assert_eq!(reconnect.url(CONNECT_URL, &info(None, None), NOW), CONNECT_URL);
+    assert_eq!(
+        reconnect.url(CONNECT_URL, &info(Some(NOW + 2 * hour), Some(3599)), NOW),
+        CONNECT_URL
+    );
+    assert_eq!(
+        reconnect.url(CONNECT_URL, &info(Some(NOW + 2 * hour), Some(3600)), NOW),
+        "https://t.example/v4/c?ccid=old&tc=1"
+    );
+
+    // The third failure in a row drops the query.
+    let mut failing = Reconnect::default();
+    failing.next_delay(Duration::ZERO, 512);
+    failing.next_delay(Duration::ZERO, 512);
+    assert_eq!(
+        failing.url(CONNECT_URL, &kept, NOW),
+        "https://t.example/v4/c?ccid=old&tc=1"
+    );
+    failing.next_delay(Duration::ZERO, 512);
+    assert_eq!(failing.url(CONNECT_URL, &kept, NOW), "https://t.example/v4/c");
+
+    // A URL that names a `ccid` keeps its own.
+    let request = ConnectRequest {
+        url: reconnect.url(CONNECT_URL, &kept, NOW),
+        auth: TrouterAuth::Bearer("token".to_owned()),
+        user_agent: "ua",
+        trouter_client: "client",
+        correlation_id: "corr",
+        attempt: 2,
+        ccid: Some(&kept.ccid),
+        registration: None,
+    };
+    assert_eq!(request.websocket_url(), "wss://t.example/v4/c?ccid=old&tc=1");
+    let stripped = ConnectRequest {
+        url: failing.url(CONNECT_URL, &kept, NOW),
+        ..request
+    };
+    assert_eq!(stripped.websocket_url(), "wss://t.example/v4/c?ccid=cc");
+}
+
+// oracle: reference Windows App 2.0.1750.0 DirectStream.dll as recorded in crates/ironrdp-directstream/PROTOCOL.md §Trouter push channel
+// oracle: mutant first refused attempt backed off; refused attempts never backed off; refusal kept after another failure
+#[test]
+fn a_refused_token_is_retried_at_once_only_the_first_time_in_a_row() {
+    let mut reconnect = Reconnect::default();
+    assert_eq!(reconnect.next_delay(Duration::ZERO, 512), Duration::from_secs(1));
+    assert_eq!(reconnect.failures(), 1);
+
+    // The first refusal clears the failures and does not wait.
+    assert_eq!(reconnect.next_delay_unauthorized(Duration::ZERO, 512), Duration::ZERO);
+    assert_eq!(reconnect.failures(), 0);
+    // A refusal after a refusal counts as a failure.
+    assert_eq!(
+        reconnect.next_delay_unauthorized(Duration::ZERO, 512),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        reconnect.next_delay_unauthorized(Duration::ZERO, 512),
+        Duration::from_secs(2)
+    );
+    assert_eq!(reconnect.failures(), 2);
+    // Another end in between makes the next refusal a first one again.
+    assert_eq!(reconnect.next_delay(Duration::ZERO, 512), Duration::from_secs(4));
+    assert_eq!(reconnect.next_delay_unauthorized(Duration::ZERO, 512), Duration::ZERO);
+
+    // Token requests are spaced as the attempts are.
+    assert_eq!(Reconnect::backoff(0, 512), Duration::from_secs(1));
+    assert_eq!(Reconnect::backoff(6, 0), Duration::from_secs(32));
+    assert_eq!(Reconnect::backoff(7, 512), Duration::from_secs(120));
+}
+
+// oracle: reference Windows App 2.0.1750.0 DirectStream.dll as recorded in crates/ironrdp-directstream/PROTOCOL.md §Trouter push channel
+// oracle: mutant target read from the wrong property; host URL ignored; several arguments accepted
+#[test]
+fn a_reconnect_event_names_the_url_of_the_next_connection() {
+    assert_eq!(
+        ReconnectTarget::from_event_args(&[json!({"target": "self"})]),
+        Ok(Some(ReconnectTarget::Current))
+    );
+    assert_eq!(
+        ReconnectTarget::from_event_args(&[json!({"target": "global", "url": "https://ignored.test/"})]),
+        Ok(Some(ReconnectTarget::Configured))
+    );
+    assert_eq!(
+        ReconnectTarget::from_event_args(&[json!({"target": "host", "url": "https://t.example/v4/c"})]),
+        Ok(Some(ReconnectTarget::Url("https://t.example/v4/c".to_owned())))
+    );
+
+    // Other targets, a host without a URL, and an argument that is not an object ask for nothing.
+    for args in [
+        json!({"target": "other", "url": "https://t.example/"}),
+        json!({"target": "host"}),
+        json!({"url": "https://t.example/"}),
+        json!("self"),
+    ] {
+        assert_eq!(ReconnectTarget::from_event_args(&[args]), Ok(None));
+    }
+
+    // Anything but one argument drops the connection.
+    assert_eq!(
+        ReconnectTarget::from_event_args(&[]),
+        Err(TrouterError::MissingProperty("args"))
+    );
+    assert_eq!(
+        ReconnectTarget::from_event_args(&[json!({"target": "self"}), json!({})]),
+        Err(TrouterError::MissingProperty("args"))
+    );
 }

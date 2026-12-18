@@ -2865,7 +2865,9 @@ pub fn directstream_signaling_parse(data: &[u8]) {
     use ironrdp_directstream::orchestration::{self, ClientSettings, ServerCapabilities};
     use ironrdp_directstream::pin::{CertificatePin, Fingerprint};
     use ironrdp_directstream::sdp::{DataAnswer, DataProtocol, DataProtocols, IceCandidate, SessionDescription};
-    use ironrdp_directstream::trouter::{ConnectionInfo, Frame, TrouterRequest};
+    use ironrdp_directstream::trouter::{
+        ConnectionInfo, DEFAULT_CONNECT_URL, Frame, Reconnect, ReconnectTarget, TrouterRequest,
+    };
 
     let Some((&selector, rest)) = data.split_first() else {
         return;
@@ -2886,13 +2888,43 @@ pub fn directstream_signaling_parse(data: &[u8]) {
         1 => {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
                 let _ = ClientSettings::from_json(&value);
-                let _ = ConnectionInfo::from_json(&value);
+                if let Ok(info) = ConnectionInfo::from_json(&value) {
+                    // oracle: reference Windows App 2.0.1750.0 DirectStream.dll as recorded in crates/ironrdp-directstream/PROTOCOL.md §Trouter push channel
+                    // A reconnection goes to the reconnect URL or the connect URL, which keeps its query until
+                    // `QUERY_FAILURES` quick failures in a row and loses it from then on.
+                    let mut reconnect = Reconnect::default();
+                    let full = reconnect.url(DEFAULT_CONNECT_URL, &info, 0);
+                    assert!(full == info.reconnect_url || full == DEFAULT_CONNECT_URL);
+                    for failures in 0..=Reconnect::QUERY_FAILURES {
+                        let url = reconnect.url(DEFAULT_CONNECT_URL, &info, 0);
+                        if failures < Reconnect::QUERY_FAILURES {
+                            assert_eq!(url, full);
+                        } else {
+                            assert_eq!(Some(url), full.split('?').next());
+                        }
+                        let _ = reconnect.next_delay(core::time::Duration::ZERO, 0);
+                    }
+                }
                 if let Some(answer) = ngc::find_sdp_answer(&value) {
                     let _ = DataAnswer::from_sdp(answer);
                 }
+                if let serde_json::Value::Array(args) = &value {
+                    let _ = ReconnectTarget::from_event_args(args);
+                }
+                let _ = ReconnectTarget::from_event_args(core::slice::from_ref(&value));
             }
             let _ = TrouterRequest::from_json(text);
             let _ = ngc::callback_name(text, "call");
+            let call_end = ngc::CallEnd::from_body(text);
+            let _ = (call_end.result_code(), call_end.name());
+            let _ = ngc::CallEnd::from_callback(text, "call", text);
+            let conversation_end = ngc::CallEnd::from_conversation_end_body(text);
+            let _ = (conversation_end.result_code(), conversation_end.name());
+            let _ = ngc::CallEnd::from_callback(
+                &ngc::conversation_link_path("call", ngc::CONVERSATION_END_CALLBACK),
+                "call",
+                text,
+            );
         }
         2 => {
             let Ok(frame) = Frame::parse(text) else {
