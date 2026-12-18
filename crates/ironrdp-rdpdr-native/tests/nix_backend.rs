@@ -3356,7 +3356,7 @@ fn response_file_name(messages: &[SvcMessage]) -> String {
     let FileInformationClass::BothDirectory(entry) = entry else {
         panic!("expected a FileBothDirectoryInformation entry, got {entry:?}");
     };
-    entry.file_name
+    entry.file_name.into_native().unwrap()
 }
 
 fn read_u32(messages: &[SvcMessage], field: Range<usize>) -> u32 {

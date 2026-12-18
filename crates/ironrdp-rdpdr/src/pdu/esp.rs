@@ -189,6 +189,7 @@ impl PortIoRequest {
     /// Decodes a port request, or returns `Ok(Err(rejection))` for a request that must be
     /// completed with a failure status instead of reaching the backend:
     ///
+    /// - a create request with an invalid path (STATUS_OBJECT_NAME_INVALID),
     /// - a major function that ports do not implement (`STATUS_NOT_SUPPORTED`), whose body
     ///   is discarded because only the request kind defines its layout;
     /// - a device control whose InputBufferLength exceeds the PDU (`STATUS_INVALID_PARAMETER`).
@@ -197,7 +198,15 @@ impl PortIoRequest {
         src: &mut ReadCursor<'_>,
     ) -> DecodeResult<Result<Self, PortIoRejection>> {
         let req = match dev_io_req.major_function {
-            MajorFunction::Create => Self::Create(DeviceCreateRequest::decode(dev_io_req, src)?),
+            MajorFunction::Create => match DeviceCreateRequest::decode_or_invalid_path(dev_io_req, src)? {
+                Ok(request) => Self::Create(request),
+                Err(device_io_request) => {
+                    return Ok(Err(PortIoRejection {
+                        device_io_request,
+                        io_status: NtStatus::OBJECT_NAME_INVALID,
+                    }));
+                }
+            },
             MajorFunction::Close => {
                 ensure_size!(ctx: "DR_PORT_CLOSE_REQ", in: src, size: Self::CLOSE_PADDING_SIZE);
                 src.advance(Self::CLOSE_PADDING_SIZE);

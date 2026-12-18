@@ -786,9 +786,14 @@ impl Rdpdr {
         }
 
         if device_type == DeviceType::Filesystem {
-            messages.push(SvcMessage::from(RdpdrPdu::ClientDeviceListRemove(
-                ClientDeviceListRemove::remove_device(device_id),
+            let removal = SvcMessage::from(RdpdrPdu::ClientDeviceListRemove(ClientDeviceListRemove::remove_device(
+                device_id,
             )));
+            let backend = self
+                .backend
+                .as_mut()
+                .ok_or_else(|| pdu_other_err!("missing rdpdr backend"))?;
+            messages.extend(backend.queue_rejected_drive_removal(device_id, removal));
         }
         Ok(messages)
     }
@@ -899,6 +904,7 @@ impl Rdpdr {
                     }
                     src.advance(CLOSE_REQUEST_PADDING_SIZE);
                 }
+                let device_id = dev_io_req.device_id;
                 let req = ServerDriveIoRequest::decode_or_unsupported(dev_io_req, src).map_err(|e| decode_err!(e))?;
                 // Directory control requests with an undescribed minor function have no defined body,
                 // so their decoding consumes everything and this check never rejects them.
@@ -907,7 +913,13 @@ impl Rdpdr {
                 }
                 let req = match req {
                     Ok(req) => req,
-                    Err(unsupported) => return Ok(vec![Self::unsupported_drive_io_response(unsupported)]),
+                    Err(unsupported) => {
+                        let response = Self::unsupported_drive_io_response(unsupported);
+                        return Ok(match &mut self.backend {
+                            Some(backend) => backend.queue_drive_rejection(device_id, response),
+                            None => vec![response],
+                        });
+                    }
                 };
 
                 debug!(?req);
@@ -948,13 +960,7 @@ impl Rdpdr {
                         completion_id = dev_io_req.completion_id,
                         "Failing printer create before the announcement response"
                     );
-                    return Ok(vec![SvcMessage::from(RdpdrPdu::DeviceCreateResponse(
-                        DeviceCreateResponse {
-                            device_io_reply: DeviceIoResponse::new(dev_io_req, NtStatus::UNSUCCESSFUL),
-                            file_id: 0,
-                            information: Information::empty(),
-                        },
-                    ))]);
+                    return Ok(vec![Self::create_rejection(dev_io_req, NtStatus::UNSUCCESSFUL)]);
                 }
 
                 match dev_io_req.major_function {
@@ -977,13 +983,7 @@ impl Rdpdr {
                             let path_length =
                                 u32::from_le_bytes(src.remaining()[28..32].try_into().expect("four-byte path length"));
                             if path_length != 0 {
-                                return Ok(vec![SvcMessage::from(RdpdrPdu::DeviceCreateResponse(
-                                    DeviceCreateResponse {
-                                        device_io_reply: DeviceIoResponse::new(dev_io_req, NtStatus::INVALID_PARAMETER),
-                                        file_id: 0,
-                                        information: Information::empty(),
-                                    },
-                                ))]);
+                                return Ok(vec![Self::create_rejection(dev_io_req, NtStatus::INVALID_PARAMETER)]);
                             }
                         }
                         if dev_io_req.major_function == MajorFunction::Write && src.len() >= 4 {
@@ -1062,6 +1062,12 @@ impl Rdpdr {
         }
         let req = match req {
             Ok(req) => req,
+            Err(rejection) if rejection.device_io_request.major_function == MajorFunction::Create => {
+                return Ok(vec![Self::create_rejection(
+                    rejection.device_io_request,
+                    rejection.io_status,
+                )]);
+            }
             Err(rejection) => {
                 // MS-RDPESP only describes create, close, read, write and device control for
                 // ports. Other requests are completed instead of tearing down the channel.
@@ -1095,6 +1101,14 @@ impl Rdpdr {
             .handle_port_io_request(req)
     }
 
+    fn create_rejection(request: DeviceIoRequest, status: NtStatus) -> SvcMessage {
+        SvcMessage::from(RdpdrPdu::DeviceCreateResponse(DeviceCreateResponse {
+            device_io_reply: DeviceIoResponse::new(request, status),
+            file_id: 0,
+            information: Information::empty(),
+        }))
+    }
+
     /// Completes a filesystem IRP that is well-formed but asks for a function or information class
     /// this client does not implement, so that the server receives a failure status instead of the
     /// whole channel being torn down.
@@ -1106,6 +1120,9 @@ impl Rdpdr {
         let not_supported = |device_io_request| DeviceIoResponse::new(device_io_request, NtStatus::NOT_SUPPORTED);
 
         let message = match req {
+            UnsupportedDriveIoRequest::InvalidCreatePath(request) => {
+                Self::create_rejection(request, NtStatus::OBJECT_NAME_INVALID)
+            }
             UnsupportedDriveIoRequest::SetVolumeInformation {
                 device_io_request,
                 length,
@@ -1130,9 +1147,9 @@ impl Rdpdr {
                     buffer: None,
                 }),
             ),
-            UnsupportedDriveIoRequest::QueryDirectory(device_io_request) => SvcMessage::from(
+            UnsupportedDriveIoRequest::QueryDirectory(device_io_request, status) => SvcMessage::from(
                 RdpdrPdu::ClientDriveQueryDirectoryResponse(ClientDriveQueryDirectoryResponse {
-                    device_io_reply: not_supported(device_io_request),
+                    device_io_reply: DeviceIoResponse::new(device_io_request, status),
                     buffer: None,
                 }),
             ),

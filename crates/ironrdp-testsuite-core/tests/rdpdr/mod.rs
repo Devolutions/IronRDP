@@ -197,7 +197,7 @@ fn encoded_device_control_request(
     encoded_header
 }
 
-fn encoded_printer_create_request(path_length: u32) -> Vec<u8> {
+fn encoded_create_request(path_length: u32) -> Vec<u8> {
     let mut encoded = encoded_printer_device_io_request(MajorFunction::Create);
     encoded.extend_from_slice(&0u32.to_le_bytes()); // DesiredAccess
     encoded.extend_from_slice(&0u64.to_le_bytes()); // AllocationSize
@@ -1048,7 +1048,7 @@ fn printer_irp_before_the_announcement_response_is_completed() {
 
     // A create would start a print job that a rejection could leave behind, so it fails without
     // reaching the backend, whose default answer is NOT_SUPPORTED.
-    let responses = rdpdr.process(&encoded_printer_create_request(0)).unwrap();
+    let responses = rdpdr.process(&encoded_create_request(0)).unwrap();
     assert_eq!(responses.len(), 1);
     assert_eq!(
         ntstatus_at(&responses[0].encode_unframed_pdu().unwrap(), 12),
@@ -1061,7 +1061,7 @@ fn printer_create_after_the_announcement_response_reaches_the_backend() {
     let mut rdpdr = Rdpdr::new(Box::new(NoopRdpdrBackend), "IronRDP".to_owned()).with_printer(42, "PrintMe".to_owned());
     acknowledge_printer(&mut rdpdr, NtStatus::SUCCESS);
 
-    let responses = rdpdr.process(&encoded_printer_create_request(0)).unwrap();
+    let responses = rdpdr.process(&encoded_create_request(0)).unwrap();
     assert_eq!(responses.len(), 1);
     assert_eq!(
         ntstatus_at(&responses[0].encode_unframed_pdu().unwrap(), 12),
@@ -1087,7 +1087,7 @@ fn printer_create_rejects_nonzero_wire_path_length_before_decoding_path() {
     let mut rdpdr = Rdpdr::new(Box::new(NoopRdpdrBackend), "IronRDP".to_owned()).with_printer(42, "PrintMe".to_owned());
     acknowledge_printer(&mut rdpdr, NtStatus::SUCCESS);
 
-    let responses = rdpdr.process(&encoded_printer_create_request(2)).unwrap();
+    let responses = rdpdr.process(&encoded_create_request(2)).unwrap();
     assert_eq!(responses.len(), 1);
     assert_eq!(
         ntstatus_at(&responses[0].encode_unframed_pdu().unwrap(), 12),
@@ -1986,6 +1986,46 @@ fn device_create_request_round_trips() {
         panic!("expected ServerCreateDriveRequest");
     };
     assert_eq!(decoded.path, original.path);
+}
+
+#[rstest]
+#[case::surrogate(&[0, 0xd8, 0, 0])]
+#[case::embedded_nul(&[65, 0, 0, 0, 66, 0, 0, 0])]
+#[case::second_terminator(&[65, 0, 0, 0, 0, 0])]
+#[case::partial_unit(&[65, 0, 66])]
+fn malformed_create_path_fails_only_that_request(#[case] path: &[u8]) {
+    let mut channel = acknowledged_drive();
+    let mut request = encoded_create_request(u32::try_from(path.len()).unwrap());
+    request.extend_from_slice(path);
+    // oracle: mutant an invalid name forwarded to the backend or rejected as a channel error.
+    let completion = single_drive_completion(&mut channel, &request, NtStatus::OBJECT_NAME_INVALID);
+    // oracle: spec MS-RDPEFS §2.2.1.5.1
+    assert_eq!(completion.len(), 21);
+    // oracle: mutant a failed create returns a live file identifier.
+    assert_eq!(read_u32(&completion[16..]), 0);
+
+    let mut close = encoded_drive_device_io_request(MajorFunction::Close, MinorFunction::from(0));
+    close.extend_from_slice(&[0; 32]);
+    // oracle: mutant a bad path leaves the next drive request undispatchable.
+    assert!(
+        channel
+            .process(&close)
+            .unwrap_err()
+            .to_string()
+            .contains("noop RDPDR backend")
+    );
+}
+
+// oracle: mutant an unpaired surrogate in the search pattern fails the whole channel.
+#[test]
+fn malformed_initial_query_fails_only_that_request() {
+    let mut channel = acknowledged_drive();
+    let mut request = encoded_drive_query_directory_request(3);
+    let path_offset = request.len() - 4;
+    request[path_offset..path_offset + 2].copy_from_slice(&0xd800u16.to_le_bytes());
+    let completion = single_drive_completion(&mut channel, &request, NtStatus::OBJECT_NAME_INVALID);
+    // oracle: spec MS-RDPEFS §2.2.3.4.10
+    assert_eq!(read_u32(&completion[16..]), 0);
 }
 
 #[test]
@@ -4058,4 +4098,82 @@ fn dropping_the_server_while_a_panic_unwinds_leaves_the_backend_alone() {
 
     assert!(unwound.is_err());
     assert!(channel_events.lock().unwrap().is_empty());
+}
+
+// oracle: property round-trip
+#[rstest]
+#[case::names(FileInformationClassLevel::FILE_NAMES_INFORMATION, 12, 8)]
+#[case::directory(FileInformationClassLevel::FILE_DIRECTORY_INFORMATION, 64, 60)]
+#[case::full(FileInformationClassLevel::FILE_FULL_DIRECTORY_INFORMATION, 68, 60)]
+#[case::both(FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION, 93, 60)]
+fn directory_entries_preserve_surrogates(
+    #[case] class: FileInformationClassLevel,
+    #[case] header: usize,
+    #[case] offset: usize,
+) {
+    let mut wire = vec![0; header];
+    wire[offset] = 2;
+    wire.extend_from_slice(&0xd800u16.to_le_bytes());
+    let entry = FileInformationClass::decode(class, wire.len(), &mut ReadCursor::new(&wire)).unwrap();
+    assert_eq!(encode_to_vec(wire.len(), |dst| entry.encode(dst)), wire);
+}
+
+// oracle: mutant an odd name length rejected or its final byte left in the cursor.
+#[test]
+fn odd_directory_name_length_consumes_the_partial_unit_without_reading_the_next_field() {
+    let mut wire = vec![0; 12];
+    wire[8] = 3;
+    wire.extend_from_slice(&[65, 0, 0xff, 0xaa, 0xbb]);
+    let mut src = ReadCursor::new(&wire);
+    let entry = FileInformationClass::decode(
+        FileInformationClassLevel::FILE_NAMES_INFORMATION,
+        wire.len() - 2,
+        &mut src,
+    )
+    .unwrap();
+    // oracle: spec MS-FSCC §2.4.33
+    assert_eq!(src.remaining(), &[0xaa, 0xbb]);
+    let FileInformationClass::Names(names) = entry else {
+        panic!("expected names")
+    };
+    // oracle: mutant the incomplete unit contributes a replacement character.
+    assert_eq!(names.file_name.to_native().unwrap(), "A");
+}
+
+// oracle: mutant trailing padding retained or an interior NUL truncates the name.
+#[test]
+fn directory_file_name_strips_only_trailing_nuls() {
+    let mut wire = vec![0; 12];
+    wire[8] = 10;
+    wire.extend_from_slice(&[65, 0, 0, 0, 66, 0, 0, 0, 0, 0]);
+    let entry = FileInformationClass::decode(
+        FileInformationClassLevel::FILE_NAMES_INFORMATION,
+        wire.len(),
+        &mut ReadCursor::new(&wire),
+    )
+    .unwrap();
+    let FileInformationClass::Names(names) = entry else {
+        panic!("expected names");
+    };
+    assert_eq!(names.file_name.to_native().unwrap(), "A\0B");
+}
+
+proptest::proptest! {
+    // oracle: property round-trip
+    #[test]
+    fn directory_file_names_round_trip_nonzero_units(units in proptest::collection::vec(1..=u16::MAX, 1..128)) {
+        // Trailing NULs normalize away and have a separate test above.
+        for (class, header, offset) in [
+            (FileInformationClassLevel::FILE_NAMES_INFORMATION, 12, 8),
+            (FileInformationClassLevel::FILE_DIRECTORY_INFORMATION, 64, 60),
+            (FileInformationClassLevel::FILE_FULL_DIRECTORY_INFORMATION, 68, 60),
+            (FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION, 93, 60),
+        ] {
+            let mut wire = vec![0; header];
+            wire[offset] = u8::try_from(units.len() * 2).unwrap();
+            wire.extend(units.iter().copied().flat_map(u16::to_le_bytes));
+            let entry = FileInformationClass::decode(class, wire.len(), &mut ReadCursor::new(&wire)).unwrap();
+            proptest::prop_assert_eq!(encode_to_vec(wire.len(), |dst| entry.encode(dst)), wire);
+        }
+    }
 }

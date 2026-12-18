@@ -665,3 +665,23 @@ fn port_ioctl_codes_are_named() {
         Some("IOCTL_PAR_IS_PORT_FREE")
     );
 }
+
+// oracle: mutant an invalid port name reaches the backend or fails the channel.
+#[test]
+fn invalid_port_path_completes_create_without_calling_the_backend() {
+    let mut channel = acknowledged_ports(Box::new(RecordingPortBackend::default()));
+    let mut body = vec![0; 28];
+    body.extend_from_slice(&2u32.to_le_bytes());
+    body.extend_from_slice(&0xd800u16.to_le_bytes());
+    let responses = channel
+        .process(&encoded_port_request(SERIAL_ID, MajorFunction::Create, &body))
+        .unwrap();
+    assert_eq!(responses.len(), 1);
+    let wire = responses[0].encode_unframed_pdu().unwrap();
+    assert_eq!(ntstatus_at(&wire, 12), NtStatus::OBJECT_NAME_INVALID);
+    // oracle: spec MS-RDPEFS §2.2.1.5.1
+    assert_eq!(wire.len(), 21);
+    // oracle: mutant a failed create returns a live file identifier.
+    assert_eq!(&wire[16..20], &[0; 4]);
+    assert!(recorded_requests(&channel).is_empty());
+}

@@ -8,6 +8,7 @@ use ironrdp_rdpdr::pdu::efs::{
     FileInformationClassLevel, FileNamesInformation, NtStatus, ServerDriveNotifyChangeDirectoryRequest,
     ServerDriveQueryDirectoryRequest,
 };
+use ironrdp_str::unframed::UnframedString;
 use ironrdp_svc::SvcMessage;
 use windows::Wdk::Storage::FileSystem::{
     FileBothDirectoryInformation as NativeFileBothDirectoryInformation,
@@ -234,19 +235,10 @@ fn read_file_attributes(buffer: &[u8], offset: usize) -> Result<ironrdp_rdpdr::p
     )?))
 }
 
-fn read_file_name(buffer: &[u8], offset: usize, length_offset: usize) -> Result<String, NtStatus> {
+fn read_file_name(buffer: &[u8], offset: usize, length_offset: usize) -> Result<UnframedString, NtStatus> {
     let length = usize::try_from(read_u32(buffer, length_offset)?).map_err(|_| NtStatus::UNSUCCESSFUL)?;
-    if length % size_of::<u16>() != 0 {
-        return Err(NtStatus::UNSUCCESSFUL);
-    }
-
     let bytes = read_bytes(buffer, offset, length)?;
-    let units = bytes
-        .chunks_exact(size_of::<u16>())
-        .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
-        .collect::<Vec<_>>();
-
-    String::from_utf16(&units).map_err(|_| NtStatus::UNSUCCESSFUL)
+    UnframedString::from_utf16le_bytes(bytes).ok_or(NtStatus::UNSUCCESSFUL)
 }
 
 fn read_i64(buffer: &[u8], offset: usize) -> Result<i64, NtStatus> {
@@ -274,17 +266,17 @@ fn read_bytes(buffer: &[u8], offset: usize, length: usize) -> Result<&[u8], NtSt
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use core::time::Duration;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use ironrdp_rdpdr::RdpdrBackend;
     use ironrdp_rdpdr::pdu::efs::{
         CreateDisposition, CreateOptions, DesiredAccess, DeviceCreateRequest, DeviceIoRequest, FileAttributes,
         MajorFunction, MinorFunction, ServerDriveIoRequest, SharedAccess,
     };
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
+    use super::*;
     use crate::windows::factory::RedirectedDrive;
     use crate::windows::file::create_inner;
 
@@ -335,6 +327,20 @@ mod tests {
         }
     }
 
+    // oracle: property round-trip
+    #[test]
+    fn native_file_name_preserves_lone_surrogates() {
+        let bytes = [2, 0, 0, 0, 0, 0xd8];
+        let name = read_file_name(&bytes, 4, 0).unwrap();
+        assert_eq!(name.into_wire(), bytes[4..]);
+    }
+
+    // oracle: mutant an odd native length silently truncated to a whole number of units.
+    #[test]
+    fn native_file_name_rejects_partial_units() {
+        let bytes = [1, 0, 0, 0, 65];
+        assert!(read_file_name(&bytes, 4, 0).is_err());
+    }
     #[test]
     fn query_paths_select_a_confined_directory_and_pattern() {
         let wildcard = "*".encode_utf16().collect::<Vec<_>>();
@@ -608,7 +614,7 @@ mod tests {
         }
     }
 
-    fn file_name(information: &FileInformationClass) -> &str {
+    fn file_name(information: &FileInformationClass) -> std::borrow::Cow<'_, str> {
         match information {
             FileInformationClass::BothDirectory(information) => &information.file_name,
             FileInformationClass::FullDirectory(information) => &information.file_name,
@@ -616,6 +622,8 @@ mod tests {
             FileInformationClass::Directory(information) => &information.file_name,
             _ => panic!("expected a directory information class"),
         }
+        .to_native()
+        .unwrap()
     }
 
     fn directory_create_request(path: &str) -> DeviceCreateRequest {

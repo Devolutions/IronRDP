@@ -4234,6 +4234,69 @@ mod tests {
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_rejected_drive_waits_for_its_invalid_path_reply() {
+        use ironrdp::rdpdr::pdu::RdpdrPdu;
+        use ironrdp::rdpdr::pdu::efs::{DeviceIoRequest, MajorFunction, MinorFunction, NtStatus};
+        use ironrdp_svc::SvcProcessor as _;
+
+        let (mut connector, mut rx) = device_connector(Some(vec![thesis(1000), thesis(1001)]));
+        let rdpdr = connector.get_static_channel_processor_mut::<Rdpdr>().unwrap();
+        log_on(rdpdr);
+        answer_announce(rdpdr, 1001, NtStatus::SUCCESS);
+        drive_backend(rdpdr).unwrap().handle(read_on(1001, 1)).unwrap();
+        let first = core::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|event| match event {
+                RdpInputEvent::DriveRequest(request) if request.device_id == 1001 && request.id != 0 => {
+                    Some(request.id)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let mut create = ironrdp_core::encode_vec(&RdpdrPdu::DeviceIoRequest(DeviceIoRequest {
+            device_id: 1000,
+            file_id: 0,
+            completion_id: 2,
+            major_function: MajorFunction::Create,
+            minor_function: MinorFunction::from(0),
+        }))
+        .unwrap();
+        create.extend_from_slice(&[0; 28]);
+        create.extend_from_slice(&2u32.to_le_bytes());
+        create.extend_from_slice(&0xd800u16.to_le_bytes());
+        // oracle: mutant a locally rejected create or removal overtakes an earlier read.
+        assert!(rdpdr.process(&create).unwrap().is_empty());
+        // A later read and queued rejection on another drive must not delay removal of 1000.
+        drive_backend(rdpdr).unwrap().handle(read_on(1001, 3)).unwrap();
+        create[4..8].copy_from_slice(&1001u32.to_le_bytes());
+        create[12..16].copy_from_slice(&4u32.to_le_bytes());
+        assert!(rdpdr.process(&create).unwrap().is_empty());
+        assert!(answer_announce(rdpdr, 1000, NtStatus::ACCESS_DENIED).is_empty());
+        // oracle: intent crates/ironrdp-web/INTENT.md §removal
+        assert!(change_drive(rdpdr, DriveChange::Add(thesis(1000))).is_empty());
+        let out = complete_drive_reply(
+            rdpdr,
+            DriveReply {
+                id: first,
+                data: vec![1, 2, 3],
+                ..DriveReply::default()
+            },
+        );
+        // oracle: mutant the server sees a completion after the device removal.
+        assert_eq!(
+            sent(&out),
+            [
+                Sent::Completion(1, 0),
+                Sent::Completion(2, u32::from(NtStatus::OBJECT_NAME_INVALID)),
+                Sent::List(DeviceList::Remove(vec![1000])),
+            ]
+        );
+        // oracle: intent crates/ironrdp-web/INTENT.md §removal
+        let added = change_drive(rdpdr, DriveChange::Add(thesis(1000)));
+        assert_eq!(device_lists(&added), [DeviceList::Announce(vec![1000])]);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_removed_drives_removal_follows_its_cancellations() {
         // oracle: spec MS-RDPEFS §3.1.5.2 (an answer for a removed device ends the channel, so the removal follows the drive's last answer).
         use ironrdp::rdpdr::pdu::efs::NtStatus;

@@ -10,7 +10,7 @@ use ironrdp_core::{
     DecodeError, DecodeResult, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size, ensure_size,
     invalid_field_err, invalid_field_err_with_source, unsupported_value_err,
 };
-use ironrdp_pdu::utils::{CharacterSet, decode_string, encoded_str_len, from_utf16_bytes, write_string_to_cursor};
+use ironrdp_pdu::utils::{CharacterSet, decode_string, encoded_str_len, write_string_to_cursor};
 use ironrdp_pdu::{PduError, read_padding, write_padding};
 use ironrdp_str::unframed::UnframedString;
 use tracing::error;
@@ -2394,9 +2394,9 @@ impl<T> ClassDecode<T> {
     }
 }
 
-/// A well-formed drive request asking for an operation or an information class this crate does
-/// not implement.
+/// A framed request that must be completed without dispatching it to the drive backend.
 pub(crate) enum UnsupportedDriveIoRequest {
+    InvalidCreatePath(DeviceIoRequest),
     /// IRP_MJ_SET_VOLUME_INFORMATION, which this crate never performs.
     SetVolumeInformation {
         device_io_request: DeviceIoRequest,
@@ -2409,7 +2409,7 @@ pub(crate) enum UnsupportedDriveIoRequest {
         length: u32,
     },
     QueryVolumeInformation(DeviceIoRequest),
-    QueryDirectory(DeviceIoRequest),
+    QueryDirectory(DeviceIoRequest, NtStatus),
     /// IRP_MJ_DIRECTORY_CONTROL with a MinorFunction MS-RDPEFS does not describe.
     DirectoryControl(DeviceIoRequest),
 }
@@ -2439,6 +2439,9 @@ impl ServerDriveIoRequest {
     pub fn decode(dev_io_req: DeviceIoRequest, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
         match Self::decode_or_unsupported(dev_io_req, src)? {
             Ok(req) => Ok(req),
+            Err(UnsupportedDriveIoRequest::InvalidCreatePath(_)) => {
+                Err(invalid_field_err!("DeviceCreateRequest", "path", "invalid create path", in: src))
+            }
             Err(UnsupportedDriveIoRequest::SetVolumeInformation { .. }) => Err(unsupported_value_err!(
                 "ServerDriveIoRequest::decode",
                 "MajorFunction",
@@ -2453,7 +2456,7 @@ impl ServerDriveIoRequest {
             Err(
                 UnsupportedDriveIoRequest::SetInformation { .. }
                 | UnsupportedDriveIoRequest::QueryVolumeInformation(_)
-                | UnsupportedDriveIoRequest::QueryDirectory(_),
+                | UnsupportedDriveIoRequest::QueryDirectory(..),
             ) => Err(invalid_field_err!(
                 "ServerDriveIoRequest::decode",
                 "FsInformationClass",
@@ -2470,7 +2473,10 @@ impl ServerDriveIoRequest {
         src: &mut ReadCursor<'_>,
     ) -> DecodeResult<Result<Self, UnsupportedDriveIoRequest>> {
         let req = match dev_io_req.major_function {
-            MajorFunction::Create => DeviceCreateRequest::decode(dev_io_req, src)?.into(),
+            MajorFunction::Create => match DeviceCreateRequest::decode_or_invalid_path(dev_io_req, src)? {
+                Ok(request) => request.into(),
+                Err(header) => return Ok(Err(UnsupportedDriveIoRequest::InvalidCreatePath(header))),
+            },
             MajorFunction::Close => DeviceCloseRequest::decode(dev_io_req).into(),
             MajorFunction::Read => DeviceReadRequest::decode(dev_io_req, src)?.into(),
             MajorFunction::Write => DeviceWriteRequest::decode(dev_io_req, src)?.into(),
@@ -2501,10 +2507,10 @@ impl ServerDriveIoRequest {
             },
             MajorFunction::DirectoryControl => match dev_io_req.minor_function {
                 MinorFunction::IRP_MN_QUERY_DIRECTORY => {
-                    match ServerDriveQueryDirectoryRequest::decode_class(dev_io_req, src)? {
-                        ClassDecode::Supported(req) => req.into(),
-                        ClassDecode::Unsupported { device_io_request, .. } => {
-                            return Ok(Err(UnsupportedDriveIoRequest::QueryDirectory(device_io_request)));
+                    match ServerDriveQueryDirectoryRequest::decode_or_reject(dev_io_req, src)? {
+                        Ok(req) => req.into(),
+                        Err((header, status)) => {
+                            return Ok(Err(UnsupportedDriveIoRequest::QueryDirectory(header, status)));
                         }
                     }
                 }
@@ -2679,6 +2685,16 @@ pub struct DeviceCreateRequest {
     pub path: String,
 }
 
+// Replacing an unpaired surrogate or truncating at an embedded NUL could select a different file.
+fn native_path(bytes: &[u8]) -> Option<String> {
+    // Check before constructing the string because it strips all trailing NULs.
+    let path = bytes.strip_suffix(&[0, 0]).unwrap_or(bytes);
+    if path.chunks_exact(2).any(|unit| unit == [0, 0]) {
+        return None;
+    }
+    UnframedString::from_utf16le_bytes(path)?.into_native().ok()
+}
+
 impl DeviceCreateRequest {
     const FIXED_PART_SIZE: usize = 4  // DesiredAccess
                                  + 8  // AllocationSize
@@ -2689,6 +2705,15 @@ impl DeviceCreateRequest {
                                  + 4; // PathLength
 
     pub fn decode(dev_io_req: DeviceIoRequest, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        Self::decode_or_invalid_path(dev_io_req, src)?
+            .map_err(|_| invalid_field_err!("DeviceCreateRequest", "path", "invalid create path", in: src))
+    }
+
+    /// Keep the request header for a failed completion when the path cannot be opened safely.
+    pub(super) fn decode_or_invalid_path(
+        dev_io_req: DeviceIoRequest,
+        src: &mut ReadCursor<'_>,
+    ) -> DecodeResult<Result<Self, DeviceIoRequest>> {
         ensure_size!(ctx: "DeviceCreateRequest", in: src, size: Self::FIXED_PART_SIZE);
         let desired_access = DesiredAccess::from_bits_retain(src.read_u32());
         let allocation_size = src.read_u64();
@@ -2699,11 +2724,11 @@ impl DeviceCreateRequest {
         let path_length: usize = cast_length!("DeviceCreateRequest", "path_length", src.read_u32(), in: src)?;
 
         ensure_size!(ctx: "DeviceCreateRequest", in: src, size: path_length);
-        let path = from_utf16_bytes(src.read_slice(path_length))
-            .trim_end_matches('\0')
-            .into();
+        let Some(path) = native_path(src.read_slice(path_length)) else {
+            return Ok(Err(dev_io_req));
+        };
 
-        Ok(Self {
+        Ok(Ok(Self {
             device_io_request: dev_io_req,
             desired_access,
             allocation_size,
@@ -2712,7 +2737,7 @@ impl DeviceCreateRequest {
             create_disposition,
             create_options,
             path,
-        })
+        }))
     }
 
     pub fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
@@ -2724,8 +2749,7 @@ impl DeviceCreateRequest {
         dst.write_u32(self.shared_access.bits());
         dst.write_u32(self.create_disposition.into());
         dst.write_u32(self.create_options.bits());
-        // Round-trips through decode's from_utf16_bytes(..).trim_end_matches('\0'), so the
-        // written PathLength must include the null terminator decode expects to trim.
+        // PathLength includes the terminator.
         dst.write_u32(cast_length!(
             "DeviceCreateRequest",
             "path_length",
@@ -3942,7 +3966,16 @@ pub struct FileBothDirectoryInformation {
     // reserved: u8: MUST NOT be added,
     // see https://github.com/FreeRDP/FreeRDP/blob/511444a65e7aa2f537c5e531fa68157a50c1bd4d/channels/drive/client/drive_file.c#L907
     pub short_name: [u8; 24], // 24 bytes
-    pub file_name: String,
+    pub file_name: UnframedString,
+}
+
+/// Consume the entire [FileName] field even if the last UTF-16 code unit is incomplete.
+/// Directory listings tolerate a trailing byte, but create requests must never open a truncated path.
+///
+/// [FileName]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/a289f7a8-83d2-4927-8c88-b2d328dde5a5
+fn decode_directory_name(src: &mut ReadCursor<'_>, byte_len: usize) -> DecodeResult<UnframedString> {
+    ensure_size!(in: src, size: byte_len);
+    UnframedString::decode(&mut ReadCursor::new(src.read_slice(byte_len)), byte_len / 2)
 }
 
 impl FileBothDirectoryInformation {
@@ -3970,7 +4003,7 @@ impl FileBothDirectoryInformation {
             ea_size: 0,
             short_name_length: 0,
             short_name: [0; 24],
-            file_name,
+            file_name: file_name.into(),
         }
     }
 
@@ -3988,13 +4021,13 @@ impl FileBothDirectoryInformation {
         dst.write_u32(cast_length!(
             "FileBothDirectoryInformation::encode",
             "file_name_length",
-            encoded_str_len(&self.file_name, CharacterSet::Unicode, false), in: dst)?);
+            self.file_name.wire_size(), in: dst)?);
         dst.write_u32(self.ea_size);
         dst.write_i8(self.short_name_length);
         // reserved u8 MUST NOT be added,
         // see https://github.com/FreeRDP/FreeRDP/blob/511444a65e7aa2f537c5e531fa68157a50c1bd4d/channels/drive/client/drive_file.c#L907
         dst.write_slice(&self.short_name);
-        write_string_to_cursor(dst, &self.file_name, CharacterSet::Unicode, false)?;
+        self.file_name.encode_into(dst)?;
         Ok(())
     }
 
@@ -4028,8 +4061,7 @@ impl FileBothDirectoryInformation {
         // reserved u8 MUST NOT be present, see the encode-side note above.
         let mut short_name = [0u8; 24];
         short_name.copy_from_slice(src.read_slice(24));
-        ensure_size!(ctx: "FileBothDirectoryInformation", in: src, size: file_name_length);
-        let file_name = decode_string(src.read_slice(file_name_length), CharacterSet::Unicode, false)?;
+        let file_name = decode_directory_name(src, file_name_length)?;
 
         Ok(Self {
             next_entry_offset,
@@ -4062,7 +4094,7 @@ impl FileBothDirectoryInformation {
         + 4 // EaSize
         + 1 // ShortNameLength
         + 24 // ShortName
-        + encoded_str_len(&self.file_name, CharacterSet::Unicode, false)
+        + self.file_name.wire_size()
     }
 }
 
@@ -4081,7 +4113,7 @@ pub struct FileFullDirectoryInformation {
     pub allocation_size: i64,
     pub file_attributes: FileAttributes,
     pub ea_size: u32,
-    pub file_name: String,
+    pub file_name: UnframedString,
 }
 
 impl FileFullDirectoryInformation {
@@ -4107,7 +4139,7 @@ impl FileFullDirectoryInformation {
             allocation_size: file_size,
             file_attributes,
             ea_size: 0,
-            file_name,
+            file_name: file_name.into(),
         }
     }
 
@@ -4125,9 +4157,9 @@ impl FileFullDirectoryInformation {
         dst.write_u32(cast_length!(
             "FileFullDirectoryInformation::encode",
             "file_name_length",
-            encoded_str_len(&self.file_name, CharacterSet::Unicode, false), in: dst)?);
+            self.file_name.wire_size(), in: dst)?);
         dst.write_u32(self.ea_size);
-        write_string_to_cursor(dst, &self.file_name, CharacterSet::Unicode, false)?;
+        self.file_name.encode_into(dst)?;
         Ok(())
     }
 
@@ -4155,8 +4187,7 @@ impl FileFullDirectoryInformation {
         let file_attributes = FileAttributes::from_bits_retain(src.read_u32());
         let file_name_length = cast_length!("FileFullDirectoryInformation", "file_name_length", src.read_u32())?;
         let ea_size = src.read_u32();
-        ensure_size!(ctx: "FileFullDirectoryInformation", in: src, size: file_name_length);
-        let file_name = decode_string(src.read_slice(file_name_length), CharacterSet::Unicode, false)?;
+        let file_name = decode_directory_name(src, file_name_length)?;
 
         Ok(Self {
             next_entry_offset,
@@ -4185,7 +4216,7 @@ impl FileFullDirectoryInformation {
         + 4 // FileAttributes
         + 4 // FileNameLength
         + 4 // EaSize
-        + encoded_str_len(&self.file_name, CharacterSet::Unicode, false)
+        + self.file_name.wire_size()
     }
 }
 
@@ -4196,7 +4227,7 @@ impl FileFullDirectoryInformation {
 pub struct FileNamesInformation {
     pub next_entry_offset: u32,
     pub file_index: u32,
-    pub file_name: String,
+    pub file_name: UnframedString,
 }
 
 impl FileNamesInformation {
@@ -4206,7 +4237,7 @@ impl FileNamesInformation {
         Self {
             next_entry_offset: 0,
             file_index: 0,
-            file_name,
+            file_name: file_name.into(),
         }
     }
 
@@ -4217,8 +4248,8 @@ impl FileNamesInformation {
         dst.write_u32(cast_length!(
             "FileNamesInformation::encode",
             "file_name_length",
-            encoded_str_len(&self.file_name, CharacterSet::Unicode, false), in: dst)?);
-        write_string_to_cursor(dst, &self.file_name, CharacterSet::Unicode, false)?;
+            self.file_name.wire_size(), in: dst)?);
+        self.file_name.encode_into(dst)?;
         Ok(())
     }
 
@@ -4230,8 +4261,7 @@ impl FileNamesInformation {
         let next_entry_offset = src.read_u32();
         let file_index = src.read_u32();
         let file_name_length = cast_length!("FileNamesInformation", "file_name_length", src.read_u32())?;
-        ensure_size!(ctx: "FileNamesInformation", in: src, size: file_name_length);
-        let file_name = decode_string(src.read_slice(file_name_length), CharacterSet::Unicode, false)?;
+        let file_name = decode_directory_name(src, file_name_length)?;
 
         Ok(Self {
             next_entry_offset,
@@ -4244,7 +4274,7 @@ impl FileNamesInformation {
         4 // NextEntryOffset
         + 4 // FileIndex
         + 4 // FileNameLength
-        + encoded_str_len(&self.file_name, CharacterSet::Unicode, false)
+        + self.file_name.wire_size()
     }
 }
 
@@ -4262,7 +4292,7 @@ pub struct FileDirectoryInformation {
     pub end_of_file: i64,
     pub allocation_size: i64,
     pub file_attributes: FileAttributes,
-    pub file_name: String,
+    pub file_name: UnframedString,
 }
 
 impl FileDirectoryInformation {
@@ -4287,7 +4317,7 @@ impl FileDirectoryInformation {
             end_of_file: file_size,
             allocation_size: file_size,
             file_attributes,
-            file_name,
+            file_name: file_name.into(),
         }
     }
 
@@ -4305,8 +4335,8 @@ impl FileDirectoryInformation {
         dst.write_u32(cast_length!(
             "FileDirectoryInformation::encode",
             "file_name_length",
-            encoded_str_len(&self.file_name, CharacterSet::Unicode, false), in: dst)?);
-        write_string_to_cursor(dst, &self.file_name, CharacterSet::Unicode, false)?;
+            self.file_name.wire_size(), in: dst)?);
+        self.file_name.encode_into(dst)?;
         Ok(())
     }
 
@@ -4332,8 +4362,7 @@ impl FileDirectoryInformation {
         let allocation_size = src.read_i64();
         let file_attributes = FileAttributes::from_bits_retain(src.read_u32());
         let file_name_length = cast_length!("FileDirectoryInformation", "file_name_length", src.read_u32())?;
-        ensure_size!(ctx: "FileDirectoryInformation", in: src, size: file_name_length);
-        let file_name = decode_string(src.read_slice(file_name_length), CharacterSet::Unicode, false)?;
+        let file_name = decode_directory_name(src, file_name_length)?;
 
         Ok(Self {
             next_entry_offset,
@@ -4360,7 +4389,7 @@ impl FileDirectoryInformation {
         + 8 // AllocationSize
         + 4 // FileAttributes
         + 4 // FileNameLength
-        + encoded_str_len(&self.file_name, CharacterSet::Unicode, false)
+        + self.file_name.wire_size()
     }
 }
 
@@ -4503,11 +4532,19 @@ impl ServerDriveQueryDirectoryRequest {
     const FIXED_PART_SIZE: usize = 4 /* FsInformationClass */ + 1 /* InitialQuery */ + 4 /* PathLength */ + 23 /* Padding */;
 
     pub fn decode(device_io_request: DeviceIoRequest, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
-        Self::decode_class(device_io_request, src)?
-            .supported_or_invalid("ServerDriveQueryDirectoryRequest::decode", "file_info_class_lvl")
+        Self::decode_or_reject(device_io_request, src)?.map_err(|(_, status)| {
+            if status == NtStatus::OBJECT_NAME_INVALID {
+                invalid_field_err!("ServerDriveQueryDirectoryRequest", "path", "invalid query path", in: src)
+            } else {
+                invalid_field_err!("ServerDriveQueryDirectoryRequest", "file_info_class_lvl", "received invalid level", in: src)
+            }
+        })
     }
 
-    fn decode_class(device_io_request: DeviceIoRequest, src: &mut ReadCursor<'_>) -> DecodeResult<ClassDecode<Self>> {
+    fn decode_or_reject(
+        device_io_request: DeviceIoRequest,
+        src: &mut ReadCursor<'_>,
+    ) -> DecodeResult<Result<Self, (DeviceIoRequest, NtStatus)>> {
         ensure_fixed_part_size!(in: src);
         let file_info_class_lvl = FileInformationClassLevel::from(src.read_u32());
         let initial_query = src.read_u8();
@@ -4527,10 +4564,7 @@ impl ServerDriveQueryDirectoryRequest {
                 | FileInformationClassLevel::FILE_NAMES_INFORMATION
         ) {
             read_padding!(src, path_length);
-            return Ok(ClassDecode::Unsupported {
-                device_io_request,
-                length: path_length_field,
-            });
+            return Ok(Err((device_io_request, NtStatus::NOT_SUPPORTED)));
         }
 
         let path = if initial_query == 0 {
@@ -4539,10 +4573,13 @@ impl ServerDriveQueryDirectoryRequest {
             read_padding!(src, path_length);
             String::new()
         } else {
-            decode_string(src.read_slice(path_length), CharacterSet::Unicode, true)?
+            let Some(path) = native_path(src.read_slice(path_length)) else {
+                return Ok(Err((device_io_request, NtStatus::OBJECT_NAME_INVALID)));
+            };
+            path
         };
 
-        Ok(ClassDecode::Supported(Self {
+        Ok(Ok(Self {
             device_io_request,
             file_info_class_lvl,
             initial_query,

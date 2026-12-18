@@ -524,6 +524,10 @@ pub(crate) struct WasmDriveBackend {
     next_seq: u64,
     next_out: u64,
     ready: BTreeMap<u64, Vec<SvcMessage>>,
+    /// Rejected device IDs reserved until the indicated completion batch goes out.
+    removals: HashMap<u32, u64>,
+    /// Last outstanding completion per drive, so a removal waits only for that drive.
+    last_reply: HashMap<u32, u64>,
     /// The sequence number of the IRP being handled, and whether it was deferred.
     current_seq: u64,
     deferred: bool,
@@ -612,6 +616,8 @@ impl WasmDriveBackend {
             next_seq: 0,
             next_out: 0,
             ready: BTreeMap::new(),
+            removals: HashMap::new(),
+            last_reply: HashMap::new(),
             current_seq: 0,
             deferred: false,
             listings: HashMap::new(),
@@ -637,7 +643,7 @@ impl WasmDriveBackend {
             spec.device_id
         );
         anyhow::ensure!(
-            !self.departing.contains(&spec.device_id),
+            !self.departing.contains(&spec.device_id) && !self.removals.contains_key(&spec.device_id),
             "drive deviceId {} is still being removed",
             spec.device_id
         );
@@ -657,10 +663,8 @@ impl WasmDriveBackend {
     /// Its handles and listings are dropped, and JavaScript's late replies to its requests are ignored.
     /// Returns the completions that may go out now.
     ///
-    /// The channel sends the drive's removal right after these completions.
-    /// A removal JavaScript asked for waits until none is queued ([`Self::withdraw`]).
-    /// A rejection does not wait: when an earlier IRP of another drive is still pending, a rejected
-    /// drive's cancellations follow its removal.
+    /// JavaScript withdrawals wait for queued replies via [`Self::withdraw`].
+    /// Server rejections follow their queued replies via [`Self::queue_removal`].
     pub(crate) fn release(&mut self, device_id: u32) -> PduResult<Vec<SvcMessage>> {
         self.forget(device_id);
         self.departing.retain(|departing| *departing != device_id);
@@ -691,7 +695,7 @@ impl WasmDriveBackend {
             .map(|io| notify_response(io, NtStatus::CANCELLED))
             .collect();
         if !watches.is_empty() {
-            let place = self.take_place();
+            let place = self.take_place(device_id);
             self.ready.insert(place, watches);
         }
         self.listings.retain(|(device, _), _| *device != device_id);
@@ -741,6 +745,8 @@ impl WasmDriveBackend {
     pub(crate) fn reset(&mut self) {
         self.pending.clear();
         self.ready.clear();
+        self.removals.clear();
+        self.last_reply.clear();
         self.next_out = self.next_seq;
         self.listings.clear();
         self.files.clear();
@@ -908,7 +914,23 @@ impl WasmDriveBackend {
     /// notification that waits for a change holds nothing up: its answer goes
     /// out with the completion of the IRP that made the change.
     pub(crate) fn handle(&mut self, req: ServerDriveIoRequest) -> PduResult<Vec<SvcMessage>> {
-        self.current_seq = self.take_place();
+        let device_id = match &req {
+            ServerDriveIoRequest::ServerCreateDriveRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::DeviceCloseRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::DeviceReadRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::DeviceWriteRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::ServerDriveQueryInformationRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::ServerDriveQueryDirectoryRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::ServerDriveQueryVolumeInformationRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::ServerDriveSetInformationRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::DeviceFlushBuffersRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::ServerDriveLockControlRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::ServerDriveNotifyChangeDirectoryRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::DeviceControlRequest(req) => req.header.device_id,
+            ServerDriveIoRequest::ServerDriveQuerySecurityRequest(req) => req.device_io_request.device_id,
+            ServerDriveIoRequest::ServerDriveSetSecurityRequest(req) => req.device_io_request.device_id,
+        };
+        self.current_seq = self.take_place(device_id);
         self.deferred = false;
         let out = self.handle_irp(req)?;
         if !self.deferred {
@@ -917,10 +939,29 @@ impl WasmDriveBackend {
         Ok(self.flush())
     }
 
+    /// A locally rejected IRP must wait for earlier JavaScript replies too.
+    pub(crate) fn queue_rejection(&mut self, device_id: u32, message: SvcMessage) -> Vec<SvcMessage> {
+        let place = self.take_place(device_id);
+        self.ready.insert(place, vec![message]);
+        self.flush()
+    }
+
+    /// After [`Self::release`], every remaining reply for this drive is already queued.
+    /// Append the removal to the last such batch without waiting for later pending reads.
+    pub(crate) fn queue_removal(&mut self, device_id: u32, message: SvcMessage) -> Vec<SvcMessage> {
+        let Some(place) = self.last_reply.remove(&device_id) else {
+            return vec![message];
+        };
+        self.removals.insert(device_id, place);
+        self.ready.entry(place).or_default().push(message);
+        Vec::new()
+    }
+
     /// Takes the next place in the completion order.
-    fn take_place(&mut self) -> u64 {
+    fn take_place(&mut self, device_id: u32) -> u64 {
         let place = self.next_seq;
         self.next_seq += 1;
+        self.last_reply.insert(device_id, place);
         place
     }
 
@@ -931,6 +972,8 @@ impl WasmDriveBackend {
             out.extend(messages);
             self.next_out += 1;
         }
+        self.removals.retain(|_, place| *place >= self.next_out);
+        self.last_reply.retain(|_, place| *place >= self.next_out);
         out
     }
 
@@ -1916,6 +1959,8 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn completions_go_out_in_the_order_the_irps_arrived() {
+        use ironrdp::rdpdr::backend::RdpdrBackend as _;
+
         // oracle: mutant a cached answer sent before the earlier read, or a waiting change
         // notification holding up the completions after it.
         let (mut backend, mut rx) = backend();
@@ -1932,6 +1977,15 @@ mod tests {
         let request = next_request(&mut rx);
         // The cached answer waits for the read.
         assert_eq!(query_information(&mut backend, 3), 0);
+        // oracle: mutant a channel-generated rejection overtakes the pending read.
+        let rejection = SvcMessage::from(RdpdrPdu::DeviceCreateResponse(DeviceCreateResponse {
+            device_io_reply: DeviceIoResponse::new(io(0, 6, MajorFunction::Create), NtStatus::OBJECT_NAME_INVALID),
+            file_id: 0,
+            information: Information::empty(),
+        }));
+        let mut browser = crate::rdpdr::WasmRdpdrBackend::new(None, Vec::new(), Some(backend));
+        assert!(browser.queue_drive_rejection(100, rejection).is_empty());
+        let backend = browser.drive_mut().unwrap();
         // A change notification waits for a change and holds nothing up.
         backend
             .handle(ServerDriveIoRequest::ServerDriveNotifyChangeDirectoryRequest(
@@ -1949,8 +2003,11 @@ mod tests {
                 ..DriveReply::default()
             })
             .unwrap();
-        assert_eq!(out.len(), 2, "the read and then the query");
-        assert_eq!(query_information(&mut backend, 5), 1);
+        assert_eq!(
+            out.iter().map(completed).collect::<Vec<_>>(),
+            [(2, 0), (3, 0), (6, u32::from(NtStatus::OBJECT_NAME_INVALID))]
+        );
+        assert_eq!(query_information(backend, 5), 1);
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
