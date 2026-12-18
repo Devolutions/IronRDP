@@ -1216,11 +1216,11 @@ fn the_codecs_are_checked_once_for_every_session_start() {
 #[test]
 fn the_codecs_are_checked_once_for_every_opening_of_the_channel() {
     let checks = Arc::new(Mutex::new(0));
-    let backend = Arc::new(CountingBackend {
+    let backend: Arc<dyn DecoderBackend> = Arc::new(CountingBackend {
         checks: Arc::clone(&checks),
     });
     let handlers = ironrdp_rdpev_native::mmr::MmrHandlers::new(("IronRDP".to_owned(), "1.0".to_owned()), move || {
-        MediaEngine::new(Arc::clone(&backend) as Arc<dyn DecoderBackend>)
+        MediaEngine::new(Arc::clone(&backend))
     });
     let (mut first_opening, mut second_opening) = (handlers.handler().0, handlers.handler().0);
 
