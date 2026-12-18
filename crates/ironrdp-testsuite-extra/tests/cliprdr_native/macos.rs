@@ -5,7 +5,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
 use ironrdp_cliprdr::backend::{ClipboardMessage, ClipboardMessageProxy};
-use ironrdp_cliprdr::pdu::{FileContentsFlags, FileContentsRequest, FileDescriptor, LockDataId};
+use ironrdp_cliprdr::pdu::{
+    ClipboardFormat, ClipboardFormatId, ClipboardFormatName, ClipboardGeneralCapabilityFlags, FileContentsFlags,
+    FileContentsRequest, FileDescriptor, LockDataId,
+};
 use ironrdp_cliprdr_native::macos_test_support::ClipboardHarness;
 use ironrdp_viewer::app::test_clipboard_deadline;
 
@@ -174,7 +177,6 @@ fn exhausted_stream_ids_fail_instead_of_being_reused() {
 
 #[test]
 fn clear_file_offer_retires_active_offers_while_keeping_locked_snapshots() {
-    // oracle: MS-RDPECLIP 3.1.5.3.2; retiring a file offer clears unlocked local and lazy offers while retaining locked snapshots.
     let root = TestDir::new("clear-file-offer");
     let local_path = root.0.join("local.txt");
     fs::write(&local_path, b"payload").expect("create local file");
@@ -193,6 +195,7 @@ fn clear_file_offer_retires_active_offers_while_keeping_locked_snapshots() {
     let _ = messages.try_recv().expect("lazy file request");
     assert!(clipboard.needs_poll());
 
+    // oracle: mutant leaving active lazy or unlocked local offers servable after clear_file_offer.
     clipboard.clear_file_offer();
     assert!(!clipboard.needs_poll());
     assert!(read_result.try_recv().expect("retired waiter").is_err());
@@ -210,6 +213,7 @@ fn clear_file_offer_retires_active_offers_while_keeping_locked_snapshots() {
         ClipboardMessage::SendFileContentsResponse(response) if response.is_error()
     ));
 
+    // oracle: spec MS-RDPECLIP §3.1.5.3.2
     clipboard.request_local_file(FileContentsRequest {
         stream_id: 2,
         index: 0,
@@ -226,7 +230,7 @@ fn clear_file_offer_retires_active_offers_while_keeping_locked_snapshots() {
 
 #[test]
 fn file_offers_require_negotiated_stream_fileclip_capability() {
-    // oracle: MS-RDPECLIP 2.2.2.1.1.1; file clipboard offers are gated on CB_STREAM_FILECLIP_ENABLED.
+    // oracle: spec MS-RDPECLIP §2.2.2.1.1.1
     let (mut clipboard, messages) = clipboard();
     assert!(!clipboard.offer_files());
     assert_eq!(
@@ -273,5 +277,207 @@ fn oversized_folder_clears_previous_local_file_offer() {
     assert!(matches!(
         messages.try_recv().expect("stale file response"),
         ClipboardMessage::SendFileContentsResponse(response) if response.is_error()
+    ));
+}
+
+#[test]
+fn publish_files_writes_placeholders_and_returns_new_change_count() {
+    // oracle: mutant returning stale change count or skipping pasteboard publication on matching expected count.
+    let root = TestDir::new("publish-files-ok");
+    let (mut clipboard, _) = clipboard();
+    clipboard.set_download_root(&root.0);
+    clipboard.set_capabilities(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED);
+    clipboard.set_pasteboard_change_count(10);
+
+    let published = clipboard.publish_files(vec![FileDescriptor::new("remote.txt").with_file_size(4)], Some(9), 10);
+    assert_eq!(published, Some(11));
+    assert_eq!(clipboard.pasteboard_change_count(), 11);
+    assert_eq!(clipboard.pasteboard_clear_count(), 1);
+    let written = clipboard.pasteboard_written_files();
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0].len(), 1);
+    assert_eq!(written[0][0].file_name().and_then(|n| n.to_str()), Some("remote.txt"));
+    assert!(clipboard.needs_poll());
+
+    // Clearing while our publication is still current clears the pasteboard.
+    clipboard.clear_file_offer();
+    assert_eq!(clipboard.pasteboard_clear_count(), 2);
+    assert_eq!(clipboard.pasteboard_change_count(), 12);
+    assert!(!clipboard.needs_poll());
+}
+
+#[test]
+fn publish_files_preserves_existing_offers_when_change_count_is_stale() {
+    // oracle: mutant overwriting newer pasteboard contents or clearing active offers on a stale change count.
+    let root = TestDir::new("publish-files-stale");
+    let local_path = root.0.join("local.txt");
+    fs::write(&local_path, b"keep-me").expect("create local file");
+    let staging_dir = root.0.join("staging");
+    fs::create_dir_all(&staging_dir).expect("create staging directory");
+
+    let (mut clipboard, messages) = clipboard();
+    clipboard.set_download_root(&staging_dir);
+    clipboard.set_capabilities(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED);
+    assert!(clipboard.advertise_files(core::slice::from_ref(&local_path)));
+    let _ = messages.try_recv().expect("local file offer");
+    clipboard.set_pasteboard_change_count(11);
+
+    let published = clipboard.publish_files(vec![FileDescriptor::new("remote.txt").with_file_size(4)], None, 10);
+    assert_eq!(published, None);
+    assert_eq!(clipboard.pasteboard_clear_count(), 0);
+    assert!(clipboard.pasteboard_written_files().is_empty());
+
+    clipboard.request_local_file(FileContentsRequest {
+        stream_id: 1,
+        index: 0,
+        flags: FileContentsFlags::RANGE,
+        position: 0,
+        requested_size: 7,
+        data_id: None,
+    });
+    assert!(matches!(
+        messages.try_recv().expect("local file response"),
+        ClipboardMessage::SendFileContentsResponse(response) if !response.is_error() && response.data() == b"keep-me"
+    ));
+}
+
+#[test]
+fn publish_files_aborts_when_pasteboard_changes_during_preparation() {
+    // oracle: mutant clearing the pasteboard when changeCount advances between start and publication.
+    let root = TestDir::new("publish-files-mid-prep");
+    let (mut clipboard, _) = clipboard();
+    clipboard.set_download_root(&root.0);
+    clipboard.set_capabilities(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED);
+    clipboard.queue_pasteboard_change_counts(&[10, 11]);
+
+    let published = clipboard.publish_files(vec![FileDescriptor::new("remote.txt").with_file_size(4)], None, 10);
+    assert_eq!(published, None);
+    assert_eq!(clipboard.pasteboard_clear_count(), 0);
+    assert!(clipboard.pasteboard_written_files().is_empty());
+    assert!(!clipboard.needs_poll());
+}
+
+#[test]
+fn remote_file_list_publishes_when_pasteboard_is_unchanged() {
+    // oracle: mutant rejecting a valid built-in RemoteFileList when the pasteboard did not change.
+    let root = TestDir::new("remote-file-list-ok");
+    let (mut clipboard, messages) = clipboard();
+    clipboard.set_download_root(&root.0);
+    clipboard.set_capabilities(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED);
+    clipboard.set_pasteboard_change_count(20);
+    clipboard.set_ready();
+
+    let file_list_format = ClipboardFormat::new(ClipboardFormatId::new(0xC000))
+        .with_name(ClipboardFormatName::new("FileGroupDescriptorW"));
+    clipboard.handle_remote_copy(vec![file_list_format]);
+    assert!(matches!(
+        messages.try_recv().expect("paste request"),
+        ClipboardMessage::SendInitiatePaste(_)
+    ));
+
+    clipboard.handle_remote_file_list(vec![FileDescriptor::new("remote.txt").with_file_size(4)], Some(5));
+    let written = clipboard.pasteboard_written_files();
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0].len(), 1);
+    assert_eq!(written[0][0].file_name().and_then(|n| n.to_str()), Some("remote.txt"));
+    assert!(clipboard.needs_poll());
+}
+
+#[test]
+fn remote_file_list_drops_delayed_response_after_local_pasteboard_change() {
+    // oracle: mutant publishing a delayed RemoteFileList over a newer local pasteboard copy.
+    let root = TestDir::new("remote-file-list-guard");
+    let (mut clipboard, messages) = clipboard();
+    clipboard.set_download_root(&root.0);
+    clipboard.set_capabilities(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED);
+    clipboard.set_pasteboard_change_count(20);
+    clipboard.set_ready();
+
+    let file_list_format = ClipboardFormat::new(ClipboardFormatId::new(0xC000))
+        .with_name(ClipboardFormatName::new("FileGroupDescriptorW"));
+    clipboard.handle_remote_copy(vec![file_list_format]);
+    assert!(matches!(
+        messages.try_recv().expect("paste request"),
+        ClipboardMessage::SendInitiatePaste(_)
+    ));
+    // Remote copy cleared the pasteboard once (20 -> 21).
+    assert_eq!(clipboard.pasteboard_change_count(), 21);
+    assert_eq!(clipboard.pasteboard_clear_count(), 1);
+
+    // Another local copy occurs before RemoteFileList arrives (21 -> 22).
+    clipboard.set_pasteboard_change_count(22);
+    clipboard.handle_remote_file_list(vec![FileDescriptor::new("delayed.txt").with_file_size(4)], None);
+    assert_eq!(clipboard.pasteboard_clear_count(), 1);
+    assert!(clipboard.pasteboard_written_files().is_empty());
+    assert!(!clipboard.needs_poll());
+}
+
+#[test]
+fn remote_file_list_drops_response_after_poll_advertises_local_files() {
+    // oracle: mutant overwriting local files advertised by poll_pasteboard when a delayed RemoteFileList arrives later.
+    let root = TestDir::new("remote-file-list-after-poll");
+    let staging = root.0.join("staging");
+    fs::create_dir_all(&staging).expect("create staging directory");
+    let local_file = root.0.join("local.txt");
+    fs::write(&local_file, b"local").expect("create local file");
+
+    let (mut clipboard, messages) = clipboard();
+    clipboard.set_download_root(&staging);
+    clipboard.set_capabilities(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED);
+    clipboard.set_pasteboard_change_count(30);
+    clipboard.set_ready();
+
+    let file_list_format = ClipboardFormat::new(ClipboardFormatId::new(0xC000))
+        .with_name(ClipboardFormatName::new("FileGroupDescriptorW"));
+    clipboard.handle_remote_copy(vec![file_list_format]);
+    let _ = messages.try_recv().expect("paste request");
+
+    clipboard.set_pasteboard_files(vec![local_file]);
+    clipboard.set_pasteboard_change_count(32);
+    clipboard.poll_pasteboard();
+    assert!(matches!(
+        messages.try_recv().expect("local file offer"),
+        ClipboardMessage::SendInitiateFileCopy(files) if files.len() == 1
+    ));
+
+    // A delayed RemoteFileList arrives after poll_pasteboard already advertised the local copy.
+    clipboard.handle_remote_file_list(vec![FileDescriptor::new("delayed.txt").with_file_size(4)], None);
+    assert!(clipboard.pasteboard_written_files().is_empty());
+    assert!(!clipboard.needs_poll());
+
+    clipboard.request_local_file(FileContentsRequest {
+        stream_id: 1,
+        index: 0,
+        flags: FileContentsFlags::RANGE,
+        position: 0,
+        requested_size: 5,
+        data_id: None,
+    });
+    assert!(matches!(
+        messages.try_recv().expect("local file response"),
+        ClipboardMessage::SendFileContentsResponse(response) if !response.is_error() && response.data() == b"local"
+    ));
+}
+
+#[test]
+fn offer_files_excludes_staging_root_and_deduplicates_paths() {
+    // oracle: mutant re-advertising staged remote placeholders or duplicate local file URLs.
+    let root = TestDir::new("offer-files-filter");
+    let staging = root.0.join("staging");
+    fs::create_dir_all(&staging).expect("create staging directory");
+    let staged_file = staging.join("placeholder.txt");
+    fs::write(&staged_file, b"remote").expect("create staged placeholder");
+    let local_file = root.0.join("real.txt");
+    fs::write(&local_file, b"local").expect("create local file");
+
+    let (mut clipboard, messages) = clipboard();
+    clipboard.set_download_root(&staging);
+    clipboard.set_capabilities(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED);
+    clipboard.set_pasteboard_files(vec![staged_file, local_file.clone(), local_file]);
+
+    assert!(clipboard.offer_files());
+    assert!(matches!(
+        messages.try_recv().expect("file offer"),
+        ClipboardMessage::SendInitiateFileCopy(files) if files.len() == 1 && files[0].name == "real.txt"
     ));
 }
