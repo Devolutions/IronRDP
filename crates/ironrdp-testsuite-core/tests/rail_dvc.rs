@@ -355,6 +355,37 @@ fn a_dynamic_channel_confirmation_keeps_the_static_initialization() {
     );
 }
 
+// oracle: mutant a closed dynamic channel leaving desktop_sync ready so a reopened channel releases queued launches before its own snapshot
+#[test]
+fn closing_the_dynamic_channel_resets_desktop_synchronization() {
+    let execute = ExecutePdu {
+        flags: 0,
+        executable: "app".to_owned(),
+        working_directory: String::new(),
+        arguments: String::new(),
+    };
+    let mut client = RailClient::new(1, 1024, 768);
+    client.establish_dynamic_channel().unwrap();
+    client.complete_desktop_synchronization().unwrap();
+
+    client.dynamic_channel_closed();
+    client.queue_execute(execute.clone()).unwrap();
+    let reopened: Vec<SvcMessage> = client.establish_dynamic_channel().unwrap().into();
+    assert!(reopened.iter().all(|message| {
+        !matches!(
+            decode::<RailPdu>(&message.encode_unframed_pdu().unwrap()).unwrap(),
+            RailPdu::Execute(_)
+        )
+    }));
+
+    let released: Vec<SvcMessage> = client.complete_desktop_synchronization().unwrap().into();
+    let pdus: Vec<RailPdu> = released
+        .into_iter()
+        .map(|message| decode(&message.encode_unframed_pdu().unwrap()).unwrap())
+        .collect();
+    assert_eq!(pdus, [RailPdu::Execute(execute)]);
+}
+
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rail/PROTOCOL.md §RAIL
 #[test]
 fn closing_an_open_channel_notifies_the_handler_once() {
