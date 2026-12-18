@@ -1191,7 +1191,8 @@ mod tests {
         let FileSystemInformationClass::FileFsVolumeInformation(volume_information) = volume_information else {
             panic!("volume query must return FileFsVolumeInformation");
         };
-        assert!(!volume_information.volume_label.contains('\0'));
+        // oracle: mutant the native terminator leaks into the label payload.
+        assert!(!volume_information.volume_label.to_wire_units().contains(&0));
 
         let size_information = query_volume_information_inner(
             &backend,
@@ -1215,7 +1216,8 @@ mod tests {
             panic!("attribute query must return FileFsAttributeInformation");
         };
         assert_ne!(attribute_information.max_component_name_len, 0);
-        assert!(!attribute_information.file_system_name.is_empty());
+        // oracle: mutant the backend drops the local file system name.
+        assert!(0 < attribute_information.file_system_name.utf16_len());
 
         let full_size_information = query_volume_information_inner(
             &backend,

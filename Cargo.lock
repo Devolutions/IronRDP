@@ -3647,6 +3647,7 @@ dependencies = [
  "ironrdp-pdu",
  "ironrdp-rdpdr",
  "ironrdp-rdpexps",
+ "ironrdp-str",
  "ironrdp-svc",
  "nix",
  "proptest",

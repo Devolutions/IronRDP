@@ -24,7 +24,7 @@ use ironrdp_rdpdr::pdu::efs::{
     ServerDriveIoRequest, ServerDriveLockControlRequest, ServerDriveNotifyChangeDirectoryRequest,
     ServerDriveQueryDirectoryRequest, ServerDriveQueryInformationRequest, ServerDriveQuerySecurityRequest,
     ServerDriveQueryVolumeInformationRequest, ServerDriveSetInformationRequest, ServerDriveSetSecurityRequest,
-    SharedAccess, VERSION_MINOR_RDP51, VersionAndIdPdu, VersionAndIdPduKind,
+    ServerDriveSetVolumeInformationRequest, SharedAccess, VERSION_MINOR_RDP51, VersionAndIdPdu, VersionAndIdPduKind,
 };
 use ironrdp_rdpdr::pdu::esc::{ReturnCode, ScardCall, ScardIoCtlCode};
 use ironrdp_rdpdr::server::{NoopRdpdrServerBackend, RdpdrServer, RdpdrServerBackend, RdpdrServerMessage};
@@ -1764,6 +1764,110 @@ fn client_drive_query_directory_response_round_trips_empty_buffer() {
     )
     .unwrap();
     assert!(decoded.buffer.is_none());
+}
+
+proptest::proptest! {
+    // oracle: property round-trip
+    #[test]
+    fn volume_fields_preserve_units(units in proptest::collection::vec(0..=u16::MAX, 0..100)) {
+        // Counted strings normalize trailing NULs but preserve interior ones.
+        proptest::prop_assume!(units.last() != Some(&0));
+        let bytes: Vec<_> = units.iter().copied().flat_map(u16::to_le_bytes).collect();
+        let mut request = vec![0; 36];
+        request[0] = 2; // FileFsLabelInformation
+        request[4] = u8::try_from(4 + bytes.len()).unwrap();
+        request[32] = u8::try_from(bytes.len()).unwrap();
+        request.extend_from_slice(&bytes);
+        let decoded = ServerDriveSetVolumeInformationRequest::decode(
+            some_device_io_request(MajorFunction::SetVolumeInformation, MinorFunction::from(0)),
+            &mut ReadCursor::new(&request),
+        ).unwrap();
+        proptest::prop_assert_eq!(&decoded.volume_label.into_wire_units(), &units);
+
+        for (class, header, offset, terminator) in [
+            (FileSystemInformationClassLevel::FILE_FS_VOLUME_INFORMATION, 21, 16, 2),
+            (FileSystemInformationClassLevel::FILE_FS_ATTRIBUTE_INFORMATION, 16, 12, 0),
+        ] {
+            // Only the query-volume label ends at the first NUL.
+            if terminator != 0 && units.contains(&0) {
+                continue;
+            }
+            let mut wire = vec![0; header];
+            wire.extend_from_slice(&bytes);
+            wire.resize(wire.len() + terminator, 0);
+            wire[0] = u8::try_from(wire.len() - 4).unwrap();
+            wire[offset] = u8::try_from(bytes.len() + terminator).unwrap();
+            let response = ClientDriveQueryVolumeInformationResponse::decode_for_class(
+                class,
+                some_device_io_response(),
+                &mut ReadCursor::new(&wire),
+            ).unwrap();
+            let encoded = encode_to_vec(response.size(), |dst| response.encode(dst));
+            proptest::prop_assert_eq!(&encoded[12..], wire);
+        }
+    }
+}
+
+#[test]
+fn set_volume_label_preserves_a_lone_surrogate() {
+    let mut wire = [0; 38];
+    wire[0] = 2; // FileFsLabelInformation
+    wire[4] = 6; // Length
+    wire[32] = 2; // VolumeLabelLength
+    wire[36..].copy_from_slice(&0xd800u16.to_le_bytes());
+    let decoded = ServerDriveSetVolumeInformationRequest::decode(
+        some_device_io_request(MajorFunction::SetVolumeInformation, MinorFunction::from(0)),
+        &mut ReadCursor::new(&wire),
+    )
+    .unwrap();
+    // oracle: property round-trip
+    assert_eq!(decoded.volume_label.to_wire_units().as_ref(), &[0xd800]);
+    // oracle: reference std::char::decode_utf16
+    assert!(decoded.volume_label.to_native().is_err());
+}
+
+#[test]
+fn file_system_name_preserves_a_lone_surrogate() {
+    let mut wire = [0; 18];
+    wire[0] = 14; // Length of FileFsAttributeInformation
+    wire[12] = 2; // FileSystemNameLength
+    wire[16..].copy_from_slice(&0xd800u16.to_le_bytes());
+    let decoded = ClientDriveQueryVolumeInformationResponse::decode_for_class(
+        FileSystemInformationClassLevel::FILE_FS_ATTRIBUTE_INFORMATION,
+        some_device_io_response(),
+        &mut ReadCursor::new(&wire),
+    )
+    .unwrap();
+    let Some(FileSystemInformationClass::FileFsAttributeInformation(info)) = &decoded.buffer else {
+        panic!("expected attribute information");
+    };
+    // oracle: reference std::char::decode_utf16
+    assert!(info.file_system_name.to_native().is_err());
+    // oracle: property round-trip
+    let encoded = encode_to_vec(decoded.size(), |dst| decoded.encode(dst));
+    assert_eq!(&encoded[12..], wire);
+}
+
+#[test]
+fn volume_label_preserves_a_lone_surrogate() {
+    let mut wire = [0; 25];
+    wire[0] = 21; // Length of FileFsVolumeInformation
+    wire[16] = 4; // VolumeLabelLength includes the terminator.
+    wire[21..23].copy_from_slice(&0xd800u16.to_le_bytes());
+    let decoded = ClientDriveQueryVolumeInformationResponse::decode_for_class(
+        FileSystemInformationClassLevel::FILE_FS_VOLUME_INFORMATION,
+        some_device_io_response(),
+        &mut ReadCursor::new(&wire),
+    )
+    .unwrap();
+    let Some(FileSystemInformationClass::FileFsVolumeInformation(info)) = &decoded.buffer else {
+        panic!("expected volume information");
+    };
+    // oracle: reference std::char::decode_utf16
+    assert!(info.volume_label.to_native().is_err());
+    // oracle: property round-trip
+    let encoded = encode_to_vec(decoded.size(), |dst| decoded.encode(dst));
+    assert_eq!(&encoded[12..], wire);
 }
 
 #[test]
