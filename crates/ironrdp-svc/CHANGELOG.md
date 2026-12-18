@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.11.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-svc-v0.10.1...ironrdp-svc-v0.11.0)] - 2026-12-18
+
+### <!-- 1 -->Features
+
+- Add the `rdpsec` feature, with the optional public dependency `ironrdp-rdpsec`, and `with_rdp_security` and `take_rdp_security`, which carry the Standard RDP Security state that encrypts static channel traffic ([#2105](https://github.com/Devolutions/IronRDP/issues/2105)) ([0b6e29b62a](https://github.com/Devolutions/IronRDP/commit/0b6e29b62ab7f2fdd06ca5bfcc0eb067a1a4b307))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.12
+
+
+
 ## [[0.10.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-svc-v0.10.0...ironrdp-svc-v0.10.1)] - 2026-12-11
 
 ### <!-- 0 -->Security

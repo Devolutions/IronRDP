@@ -1,6 +1,6 @@
 [package]
 name = "ironrdp-dvc-com-plugin"
-version = "0.3.1"
+version = "0.4.0"
 readme = "README.md"
 description = "DVC COM client plugin loader for IronRDP (Windows)"
 edition.workspace = true
@@ -19,10 +19,10 @@ test = false
 [dependencies]
 
 [target.'cfg(windows)'.dependencies]
-ironrdp-core = { path = "../ironrdp-core", version = "0.3" }
+ironrdp-core = { path = "../ironrdp-core", version = "0.3.1" }
 ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.12.0" } # public (PduResult type)
-ironrdp-dvc = { path = "../ironrdp-dvc", version = "0.10.1" } # public
-ironrdp-svc = { path = "../ironrdp-svc", version = "0.10.1" } # public (SvcMessage type)
+ironrdp-dvc = { path = "../ironrdp-dvc", version = "0.11.0" } # public
+ironrdp-svc = { path = "../ironrdp-svc", version = "0.11.0" } # public (SvcMessage type)
 tracing = { version = "0.1", features = ["log"] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",

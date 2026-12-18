@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.12.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-displaycontrol-v0.11.0...ironrdp-displaycontrol-v0.12.0)] - 2026-12-18
+
+### <!-- 4 -->Bug Fixes
+
+- `DisplayControlServer` bounds the messages it reassembles ([#2720](https://github.com/Devolutions/IronRDP/issues/2720)) ([29c3b593da](https://github.com/Devolutions/IronRDP/commit/29c3b593da9eaafa82cf99f45ce54f77177ee7a8))
+
+- `DisplayControlClient` bounds the messages it reassembles to 4 KiB, since a server only sends the 20-byte capabilities PDU ([#2784](https://github.com/Devolutions/IronRDP/issues/2784)) ([a57f9a8f0d](https://github.com/Devolutions/IronRDP/commit/a57f9a8f0dce743498db9c62da26cf2971a17fc4))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-dvc` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-svc` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.12
+
+
+
 ## [[0.11.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-displaycontrol-v0.10.0...ironrdp-displaycontrol-v0.11.0)] - 2026-12-11
 
 ### <!-- 1 -->Features

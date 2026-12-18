@@ -6,6 +6,44 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.14.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-connector-v0.13.0...ironrdp-connector-v0.14.0)] - 2026-12-18
+
+### <!-- 0 -->Security
+
+- [**breaking**] Support Standard RDP Security: `ClientConnector::with_rc4_encryption` opts in to RC4 for servers that require it, and the connector keeps the same cipher streams across licensing, activation, session traffic and reactivation ([#2105](https://github.com/Devolutions/IronRDP/issues/2105)) ([0b6e29b62a](https://github.com/Devolutions/IronRDP/commit/0b6e29b62ab7f2fdd06ca5bfcc0eb067a1a4b307))
+
+### <!-- 1 -->Features
+
+- [**breaking**] `Config` gains `dynamic_time_zone`; when it is set, the client announces Dynamic DST support and sends the key name if the server supports it ([#2716](https://github.com/Devolutions/IronRDP/issues/2716)) ([088d9747aa](https://github.com/Devolutions/IronRDP/commit/088d9747aa074eed9cd0c73d9c9e6c65ab4ee473))
+
+- [**breaking**] `Config` gains `redirect_multiple_audio_devices`, which sets `ClientInfoFlags::MULTIPLE_AUDIO_DEVICES` as Windows App does when it redirects audio endpoints ([#2856](https://github.com/Devolutions/IronRDP/issues/2856)) ([d14eb16788](https://github.com/Devolutions/IronRDP/commit/d14eb16788384a785c5c13ca8fd1834a4bd0693b))
+
+- Announce Server Status Info PDU support in the early capability flags, so a server can report progress while it prepares the session ([#2755](https://github.com/Devolutions/IronRDP/issues/2755)) ([e867607e1b](https://github.com/Devolutions/IronRDP/commit/e867607e1b3dccf36effb0dbe3f339390a8d50f5))
+
+- Advertise the SaveBitmap, polygon and ellipse orders, the `desktopSaveSize` they need and, when every configured codec allows it, Cache Bitmap Revision 3 ([#2757](https://github.com/Devolutions/IronRDP/issues/2757)) ([7304e2216d](https://github.com/Devolutions/IronRDP/commit/7304e2216dd216b5b50ed01237a214aabb7f6dcb))
+
+- Add `multitransport_request_data`, which keeps the multitransport request for the AVD Nano transport ([#2786](https://github.com/Devolutions/IronRDP/issues/2786)) ([87e3b738c4](https://github.com/Devolutions/IronRDP/commit/87e3b738c48ab6e37fbe1a773ca045cd50b66470))
+
+- Connect as the expert to Windows Remote Assistance invitations ([#2756](https://github.com/Devolutions/IronRDP/issues/2756)) ([a316635b78](https://github.com/Devolutions/IronRDP/commit/a316635b78bc37b92fe0e9ddfab9e6310d71b068))
+
+- Answer web sign-in redirection on its newer channel name ([#2792](https://github.com/Devolutions/IronRDP/issues/2792)) ([af34c45c0f](https://github.com/Devolutions/IronRDP/commit/af34c45c0ffe05185dc8f88de30cec4ced356f0d))
+
+### <!-- 4 -->Bug Fixes
+
+- Read the server redirection strings of `ironrdp-pdu` 0.12, which keeps them as UTF-16 ([#2821](https://github.com/Devolutions/IronRDP/issues/2821)) ([50d8b04758](https://github.com/Devolutions/IronRDP/commit/50d8b047583ae66841e104e42e1395b1ab0c40d6))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-dvc` public dependency to 0.11
+
+- Update `ironrdp-rdpear` dependency to 0.2
+
+- [**breaking**] Update `ironrdp-svc` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.12
+
+
+
 ## [[0.13.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-connector-v0.12.0...ironrdp-connector-v0.13.0)] - 2026-12-11
 
 ### <!-- 0 -->Security

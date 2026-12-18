@@ -37,12 +37,12 @@ teams = ["ironrdp-daemon/teams"]
 
 [dependencies]
 ironrdp-daemon = { path = "../ironrdp-daemon", version = "0.1" } # public
-ironrdp-rpc = { path = "../ironrdp-rpc", version = "0.3" }
+ironrdp-rpc = { path = "../ironrdp-rpc", version = "0.4" }
 ironrdp = { path = "../ironrdp", version = "0.18", features = ["connector", "cliprdr", "input", "pdu", "rdpei", "client", "client-all", "client-vmconnect", "session"] } # public
 ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.5" }
 ironrdp-propertyset = { path = "../ironrdp-propertyset", version = "0.1" }
 ironrdp-rdpfile = { path = "../ironrdp-rdpfile", version = "0.1" }
-ironrdp-rail = { path = "../ironrdp-rail", version = "0.3" }
+ironrdp-rail = { path = "../ironrdp-rail", version = "0.4" }
 
 # Windowing and rendering
 winit = { version = "0.30", features = ["rwh_06"] }
@@ -70,10 +70,10 @@ raw-window-handle = "0.6"
 url = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-ironrdp-cliprdr-native = { path = "../ironrdp-cliprdr-native", version = "0.9" }
+ironrdp-cliprdr-native = { path = "../ironrdp-cliprdr-native", version = "0.10" }
 
 [target.'cfg(windows)'.dependencies]
-ironrdp-cliprdr-native = { path = "../ironrdp-cliprdr-native", version = "0.9" }
+ironrdp-cliprdr-native = { path = "../ironrdp-cliprdr-native", version = "0.10" }
 ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.9" }
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_EnhancedStorage", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Power", "Win32_System_Variant", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 

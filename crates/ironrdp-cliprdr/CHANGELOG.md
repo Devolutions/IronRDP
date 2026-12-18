@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.10.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-v0.9.1...ironrdp-cliprdr-v0.10.0)] - 2026-12-18
+
+### <!-- 1 -->Features
+
+- Add `DVC_CHANNEL_NAME`, the `CLIPRDR_DVC` dynamic channel Windows App can carry the clipboard over ([#2731](https://github.com/Devolutions/IronRDP/issues/2731)) ([8eb753d4aa](https://github.com/Devolutions/IronRDP/commit/8eb753d4aa5e9fa9a8dbcca35707e92777788373))
+
+- `CliprdrBackend::max_message_size` lets the embedder bound the size of reassembled clipboard messages ([#2723](https://github.com/Devolutions/IronRDP/issues/2723)) ([237d0fa67a](https://github.com/Devolutions/IronRDP/commit/237d0fa67aa86c4e530d59115f3b03dd61d0804f))
+
+### <!-- 4 -->Bug Fixes
+
+- Ignore `clipDataId` in a File Contents Request when clipboard locking was not negotiated, so files pasted on xrdp servers no longer fail ([#2748](https://github.com/Devolutions/IronRDP/issues/2748)) ([a57cd84eee](https://github.com/Devolutions/IronRDP/commit/a57cd84eeed64e3e70eaba22fdbdb673cf102098))
+
+- Validate file names by their UTF-16 length, as `FileDescriptor::encode` counts them, so a name with emoji no longer passes validation and then fails to encode ([#2591](https://github.com/Devolutions/IronRDP/issues/2591)) ([7774e9a1d1](https://github.com/Devolutions/IronRDP/commit/7774e9a1d1c3d33b182a967811293358cb525c78))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-svc` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.12
+
+
+
 ## [[0.9.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-v0.9.0...ironrdp-cliprdr-v0.9.1)] - 2026-12-11
 
 ### <!-- 0 -->Security

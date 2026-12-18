@@ -1,6 +1,6 @@
 [package]
 name = "ironrdp-rdpeusb"
-version = "0.2.1"
+version = "0.3.0"
 description = "Remote Desktop Protocol: USB Devices Virtual Channel Extension implementation"
 edition.workspace = true
 rust-version = "1.94"
@@ -20,11 +20,11 @@ default = []
 std = []
 
 [dependencies]
-ironrdp-core = { path = "../ironrdp-core", version = "0.3", features = ["alloc"] } # public
+ironrdp-core = { path = "../ironrdp-core", version = "0.3.1", features = ["alloc"] } # public
 ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.12.0", features = ["alloc"] } # public
-ironrdp-dvc = { path = "../ironrdp-dvc", version = "0.10.1" } # public
-ironrdp-usb = { path = "../ironrdp-usb", version = "0.1" } # public
-ironrdp-str = { path = "../ironrdp-str", version = "0.2" }
+ironrdp-dvc = { path = "../ironrdp-dvc", version = "0.11.0" } # public
+ironrdp-usb = { path = "../ironrdp-usb", version = "0.1.1" } # public
+ironrdp-str = { path = "../ironrdp-str", version = "0.2.2" }
 
 [lints]
 workspace = true

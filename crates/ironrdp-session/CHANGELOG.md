@@ -6,6 +6,44 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.15.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-session-v0.14.1...ironrdp-session-v0.15.0)] - 2026-12-18
+
+### <!-- 0 -->Security
+
+- Encrypt and decrypt session traffic with Standard RDP Security when the connection negotiated it ([#2105](https://github.com/Devolutions/IronRDP/issues/2105)) ([0b6e29b62a](https://github.com/Devolutions/IronRDP/commit/0b6e29b62ab7f2fdd06ca5bfcc0eb067a1a4b307))
+
+### <!-- 1 -->Features
+
+- Render SaveBitmap, PolygonSC, PolygonCB, EllipseSC and EllipseCB orders, and cache Cache Bitmap Revision 3 bitmaps ([#2757](https://github.com/Devolutions/IronRDP/issues/2757)) ([7304e2216d](https://github.com/Devolutions/IronRDP/commit/7304e2216dd216b5b50ed01237a214aabb7f6dcb))
+
+- Add `take_server_error_info`, which returns the Set Error Info code the server sent ([#2744](https://github.com/Devolutions/IronRDP/issues/2744)) ([7244c251a0](https://github.com/Devolutions/IronRDP/commit/7244c251a03396bdc94a29c8714974ed2b5ec2a9))
+
+- Add `expect_reliable_udp_dvc_tunnel` and `settle_reliable_udp_dvc_tunnel` for the AVD Nano transport ([#2786](https://github.com/Devolutions/IronRDP/issues/2786)) ([87e3b738c4](https://github.com/Devolutions/IronRDP/commit/87e3b738c48ab6e37fbe1a773ca045cd50b66470))
+
+### <!-- 4 -->Bug Fixes
+
+- A graphics reset completes a resize on graphics pipeline connections, instead of timing out and reconnecting ([#2743](https://github.com/Devolutions/IronRDP/issues/2743)) ([f7d8a4dccf](https://github.com/Devolutions/IronRDP/commit/f7d8a4dccf82c115c342644a818405b560a7e5ae))
+
+- Read the server redirection strings of `ironrdp-pdu` 0.12, which keeps them as UTF-16 ([#2821](https://github.com/Devolutions/IronRDP/issues/2821)) ([50d8b04758](https://github.com/Devolutions/IronRDP/commit/50d8b047583ae66841e104e42e1395b1ab0c40d6))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-displaycontrol` public dependency to 0.12
+
+- [**breaking**] Update `ironrdp-dvc` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-egfx` public dependency to 0.6
+
+- [**breaking**] Update `ironrdp-rdpei` public dependency to 0.4
+
+- [**breaking**] Update `ironrdp-svc` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-graphics` public dependency to 0.12
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.12
+
+
+
 ## [[0.14.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-session-v0.14.0...ironrdp-session-v0.14.1)] - 2026-12-11
 
 ### <!-- 7 -->Build
