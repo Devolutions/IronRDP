@@ -35,8 +35,8 @@ cpal = "0.17"
 ironrdp-core = { path = "../ironrdp-core", version = "0.3", features = ["alloc"] }
 ironrdp-error = { path = "../ironrdp-error", version = "0.2", features = ["std"] } # public
 ironrdp-rdpaudio = { path = "../ironrdp-rdpaudio", version = "0.1.0", optional = true } # public
-ironrdp-rdpeai = { path = "../ironrdp-rdpeai", version = "0.3", optional = true } # public
-ironrdp-rdpsnd = { path = "../ironrdp-rdpsnd", version = "0.11.1" } # public
+ironrdp-rdpeai = { path = "../ironrdp-rdpeai", version = "0.4", optional = true } # public
+ironrdp-rdpsnd = { path = "../ironrdp-rdpsnd", version = "0.12.0" } # public
 opus2 = { version = "0.4", optional = true, features = ["bundled"] }
 ringbuf = "0.5"
 tracing = { version = "0.1", features = ["log"] }

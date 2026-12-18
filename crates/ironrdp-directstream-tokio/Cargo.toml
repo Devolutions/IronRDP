@@ -18,7 +18,7 @@ test = false
 
 [dependencies]
 ironrdp-directstream = { path = "../ironrdp-directstream", version = "0.1" } # public
-ironrdp-rdpeudp-tokio = { path = "../ironrdp-rdpeudp-tokio", version = "0.3", features = ["ice"] } # public
+ironrdp-rdpeudp-tokio = { path = "../ironrdp-rdpeudp-tokio", version = "0.4", features = ["ice"] } # public
 async-trait = "0.1"
 bytes = "1"
 dimpl = { version = "0.9", default-features = false, features = ["rust-crypto"] }

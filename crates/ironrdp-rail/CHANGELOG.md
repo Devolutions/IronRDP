@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.4.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-rail-v0.3.1...ironrdp-rail-v0.4.0)] - 2026-12-18
+
+### <!-- 1 -->Features
+
+- Carry RAIL over the `Microsoft::Windows::RDS::RAIL` and `RAILV2` dynamic channels, with the optional public dependency `ironrdp-dvc` ([#2731](https://github.com/Devolutions/IronRDP/issues/2731)) ([8eb753d4aa](https://github.com/Devolutions/IronRDP/commit/8eb753d4aa5e9fa9a8dbcca35707e92777788373))
+
+### <!-- 4 -->Bug Fixes
+
+- Hold queued launches and window controls until an Actively Monitored Desktop snapshot is complete ([#2867](https://github.com/Devolutions/IronRDP/issues/2867)) ([e74d25e38a](https://github.com/Devolutions/IronRDP/commit/e74d25e38a4a7e8f98b72ef9b44878b308ba65b4))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-dvc` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-svc` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.12
+
+
+
 ## [[0.3.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-rail-v0.3.0...ironrdp-rail-v0.3.1)] - 2026-12-11
 
 ### <!-- 1 -->Features

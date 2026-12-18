@@ -1,6 +1,6 @@
 [package]
 name = "ironrdp-dvc"
-version = "0.10.1"
+version = "0.11.0"
 readme = "README.md"
 description = "DRDYNVC static channel implementation and traits to implement dynamic virtual channels"
 edition.workspace = true
@@ -21,9 +21,9 @@ default = []
 std = []
 
 [dependencies]
-ironrdp-bulk = { path = "../ironrdp-bulk", version = "0.2", default-features = false, features = ["alloc"] }
-ironrdp-core = { path = "../ironrdp-core", version = "0.3", features = ["alloc"] } # public
-ironrdp-svc = { path = "../ironrdp-svc", version = "0.10.1" } # public
+ironrdp-bulk = { path = "../ironrdp-bulk", version = "0.2.0", default-features = false, features = ["alloc"] }
+ironrdp-core = { path = "../ironrdp-core", version = "0.3.1", features = ["alloc"] } # public
+ironrdp-svc = { path = "../ironrdp-svc", version = "0.11.0" } # public
 ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.12.0", features = ["alloc"] } # public
 tracing = { version = "0.1", features = ["log"] }
 

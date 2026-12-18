@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [[0.4.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpewa-v0.3.0...ironrdp-rdpewa-v0.4.0)] - 2026-12-18
+
+### <!-- 1 -->Features
+
+- Add `CTAPCBOR_RPC_COMMAND_GET_CREDENTIALS`: the server lists a client's passkeys with `get_credentials` and decodes them as `CredentialMetadata`, and client handlers answer through `get_credentials`, which defaults to `E_NOTIMPL` ([#2838](https://github.com/Devolutions/IronRDP/issues/2838)) ([1c55a1859f](https://github.com/Devolutions/IronRDP/commit/1c55a1859ff2c643e917d7b79789198f08595c53))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-dvc` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-svc` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.12
+
+
+
 ## [[0.3.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpewa-v0.2.0...ironrdp-rdpewa-v0.3.0)] - 2026-12-11
 
 ### <!-- 0 -->Security

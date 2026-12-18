@@ -23,10 +23,10 @@ std = ["ironrdp-core/std", "dep:ironrdp-pdu", "dep:ironrdp-rdpeai", "dep:ironrdp
 
 [dependencies]
 ironrdp-core = { path = "../ironrdp-core", version = "0.3", features = ["alloc"] } # public
-ironrdp-dvc = { path = "../ironrdp-dvc", version = "0.10" } # public
+ironrdp-dvc = { path = "../ironrdp-dvc", version = "0.11" } # public
 ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.12", features = ["alloc"], optional = true } # public
-ironrdp-rdpeai = { path = "../ironrdp-rdpeai", version = "0.3", optional = true } # public
-ironrdp-rdpsnd = { path = "../ironrdp-rdpsnd", version = "0.11", optional = true } # public
+ironrdp-rdpeai = { path = "../ironrdp-rdpeai", version = "0.4", optional = true } # public
+ironrdp-rdpsnd = { path = "../ironrdp-rdpsnd", version = "0.12", optional = true } # public
 tracing = { version = "0.1", features = ["log"], optional = true }
 
 [lints]

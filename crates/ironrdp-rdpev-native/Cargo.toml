@@ -29,7 +29,7 @@ __test = []
 ironrdp-mmr = { path = "../ironrdp-mmr", version = "0.1", optional = true } # public
 ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.12" } # public
 ironrdp-rdpev = { path = "../ironrdp-rdpev", version = "0.1" } # public
-ironrdp-rdpsnd = { path = "../ironrdp-rdpsnd", version = "0.11", optional = true }
+ironrdp-rdpsnd = { path = "../ironrdp-rdpsnd", version = "0.12", optional = true }
 ironrdp-rdpsnd-native = { path = "../ironrdp-rdpsnd-native", version = "0.9", default-features = false, optional = true }
 tracing = { version = "0.1", features = ["log"] }
 

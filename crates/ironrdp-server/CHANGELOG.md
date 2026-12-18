@@ -6,6 +6,88 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.15.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-server-v0.14.0...ironrdp-server-v0.15.0)] - 2026-12-18
+
+### <!-- 1 -->Features
+
+- [**breaking**] Add `RdpServerHandle::shutdown`, which always stops the server, and `ServerEvent::Shutdown` ([#2715](https://github.com/Devolutions/IronRDP/issues/2715)) ([24a6f0bf9f](https://github.com/Devolutions/IronRDP/commit/24a6f0bf9f88008040209bcf1dca96e12486f438))
+
+- [**breaking**] Add `ServerEvent::RdpdrWithCompletionId`, which hands back the CompletionId of each drive request ([#2656](https://github.com/Devolutions/IronRDP/issues/2656)) ([185dcd110f](https://github.com/Devolutions/IronRDP/commit/185dcd110f6fc33c8d8b2affc2dc07c36e81e9e3))
+
+- [**breaking**] The connection info gains `client_desktop_size` and `client_bitmap_capabilities`, so a server can keep the desktop size the client asked for ([#2737](https://github.com/Devolutions/IronRDP/issues/2737)) ([1b70ae7267](https://github.com/Devolutions/IronRDP/commit/1b70ae72678ef913d451441e009a53c108b88839))
+
+- [**breaking**] The connection info gains `client_monitors_ex`, the client's Monitor Extended Data ([#2724](https://github.com/Devolutions/IronRDP/issues/2724)) ([0ce5703598](https://github.com/Devolutions/IronRDP/commit/0ce5703598011527e18bd05e77e2c72846208493))
+
+- [**breaking**] `DisplayContext` gains `max_pointer_size`, the largest pointer the client accepts ([#2840](https://github.com/Devolutions/IronRDP/issues/2840)) ([82997725ce](https://github.com/Devolutions/IronRDP/commit/82997725ce4c77c154099af03ca20227ee0350b1))
+
+- Add `with_negotiation_timeout`, which sets the bound on X.224 negotiation, the TLS handshake and CredSSP instead of a fixed 60 seconds ([#2725](https://github.com/Devolutions/IronRDP/issues/2725)) ([b2f523c48b](https://github.com/Devolutions/IronRDP/commit/b2f523c48b21ad5793226e7ac7b123a96537d14d))
+
+- Add `ServerEvent::UserRequestedDisconnect`, which ends a session without an error dialog on the client ([#2862](https://github.com/Devolutions/IronRDP/issues/2862)) ([cbc614d68c](https://github.com/Devolutions/IronRDP/commit/cbc614d68c14f207ae87fb89979be1315c8ac917))
+
+- Add `with_honor_client_monitor_layout`, which announces the client's monitor layout ([#2865](https://github.com/Devolutions/IronRDP/issues/2865)) ([919a2384a5](https://github.com/Devolutions/IronRDP/commit/919a2384a5b69ca43e32a59084328b1a7bfa5d45))
+
+- Send audio over the UDP tunnel with EGFX ([#2869](https://github.com/Devolutions/IronRDP/issues/2869)) ([90682dca16](https://github.com/Devolutions/IronRDP/commit/90682dca169c97ebdf6f3ed7edc7c778dde74c8f))
+
+- Pace the redraws a client asks for, by `DEFAULT_REDRAW_INTERVAL` unless set otherwise ([#2788](https://github.com/Devolutions/IronRDP/issues/2788)) ([d3e863d746](https://github.com/Devolutions/IronRDP/commit/d3e863d7461be26813a8f5c6943e44bcb1ec1ed1))
+
+### <!-- 4 -->Bug Fixes
+
+- [**breaking**] `ServerEvent` is `#[non_exhaustive]` ([#2765](https://github.com/Devolutions/IronRDP/issues/2765)) ([ad2a131157](https://github.com/Devolutions/IronRDP/commit/ad2a1311577df16f4faa2ddac4f3acbc1293f871)) ([#2802](https://github.com/Devolutions/IronRDP/issues/2802)) ([f7623b8c3a](https://github.com/Devolutions/IronRDP/commit/f7623b8c3a080ba016d2dc3e3ddf97b9c0f191e0))
+
+- Encode NSCodec at the lower of the server's and the client's color loss levels ([#2412](https://github.com/Devolutions/IronRDP/issues/2412)) ([00ace08c3f](https://github.com/Devolutions/IronRDP/commit/00ace08c3ff34c273cabb1d54e4122ca6debbc5a))
+
+- Omit the bitmap compression header when the client allows it, which Jump Desktop on iOS needs to draw correctly ([#2749](https://github.com/Devolutions/IronRDP/issues/2749)) ([349eb3386c](https://github.com/Devolutions/IronRDP/commit/349eb3386ce12ed1ea58752f0ae7a511ccaf779e))
+
+- Choose ImageRemoteFX when a client offers both RemoteFX codecs, so Windows App no longer disconnects on the second frame ([#2839](https://github.com/Devolutions/IronRDP/issues/2839)) ([56ea86decb](https://github.com/Devolutions/IronRDP/commit/56ea86decb863ba1a0ec8e04806113cef05f31ae))
+
+- Check the Client Info credentials when no auto-reconnect cookie can match ([#2726](https://github.com/Devolutions/IronRDP/issues/2726)) ([d0c86be59f](https://github.com/Devolutions/IronRDP/commit/d0c86be59ff7e3fb39731d7412316d928c935491))
+
+- Send logon notifications with the UTF-16 names of `ironrdp-pdu` 0.12 ([#2822](https://github.com/Devolutions/IronRDP/issues/2822)) ([8215c34833](https://github.com/Devolutions/IronRDP/commit/8215c348332036eca4f25adfa535bc64be63ae79))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-acceptor` public dependency to 0.14
+
+- Update `ironrdp-async` dependency to 0.14
+
+- [**breaking**] Update `ironrdp-cliprdr` public dependency to 0.10
+
+- [**breaking**] Update `ironrdp-connector` public dependency to 0.14
+
+- [**breaking**] Update `ironrdp-displaycontrol` public dependency to 0.12
+
+- [**breaking**] Update `ironrdp-dvc` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-echo` public dependency to 0.7
+
+- Update `ironrdp-egfx` dependency to 0.6
+
+- [**breaking**] Update `ironrdp-rdpdr` public dependency to 0.10
+
+- [**breaking**] Update `ironrdp-rdpeai` public dependency to 0.4
+
+- [**breaking**] Update `ironrdp-rdpei` public dependency to 0.4
+
+- [**breaking**] Update `ironrdp-rdpetxt` public dependency to 0.2
+
+- [**breaking**] Update `ironrdp-rdpeudp-tokio` public dependency to 0.4
+
+- Update `ironrdp-rdpeusb` dependency to 0.3
+
+- [**breaking**] Update `ironrdp-rdpsnd` public dependency to 0.12
+
+- [**breaking**] Update `ironrdp-server-session` public dependency to 0.2
+
+- [**breaking**] Update `ironrdp-svc` public dependency to 0.11
+
+- Update `ironrdp-tokio` dependency to 0.14
+
+- [**breaking**] Update `ironrdp-graphics` public dependency to 0.12
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.12
+
+
+
 ## [[0.14.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-server-v0.13.0...ironrdp-server-v0.14.0)] - 2026-12-11
 
 ### <!-- 0 -->Security

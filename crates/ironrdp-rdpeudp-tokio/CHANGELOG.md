@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.4.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpeudp-tokio-v0.3.0...ironrdp-rdpeudp-tokio-v0.4.0)] - 2026-12-18
+
+### <!-- 1 -->Features
+
+- Add `IceConnection` and the `stream_tunnel` module, which carry an MS-RDPEMT tunnel for the AVD Nano transport, and re-export `TunnelConfig` ([#2786](https://github.com/Devolutions/IronRDP/issues/2786)) ([87e3b738c4](https://github.com/Devolutions/IronRDP/commit/87e3b738c48ab6e37fbe1a773ca045cd50b66470))
+
+### <!-- 4 -->Bug Fixes
+
+- Build the rustls configuration with an explicit crypto provider ([#2729](https://github.com/Devolutions/IronRDP/issues/2729)) ([e316fc03b7](https://github.com/Devolutions/IronRDP/commit/e316fc03b71f513472937360e9bd21d26c3edcac))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-async` public dependency to 0.14
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.12
+
+
+
 ## [[0.3.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpeudp-tokio-v0.2.0...ironrdp-rdpeudp-tokio-v0.3.0)] - 2026-12-11
 
 ### <!-- 4 -->Bug Fixes

@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-assistance"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes 0.9.4",
  "bitflags",
@@ -581,7 +581,7 @@ version = "0.2.0"
 
 [[package]]
 name = "ironrdp-cliprdr"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "bitflags",
  "ironrdp-core",
@@ -621,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-displaycontrol"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "ironrdp-core",
  "ironrdp-dvc",
@@ -632,7 +632,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-dvc"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "ironrdp-bulk",
  "ironrdp-core",
@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-egfx"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "arbitrary",
  "bit_field",
@@ -724,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-gfxredir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ironrdp-core",
  "ironrdp-dvc",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-rail"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "ironrdp-core",
  "ironrdp-pdu",
@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-rdpadrv"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ironrdp-core",
  "ironrdp-dvc",
@@ -821,7 +821,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-rdpdr"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "bitflags",
  "getrandom 0.3.4",
@@ -835,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-rdpeai"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ironrdp-core",
  "ironrdp-dvc",
@@ -847,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-rdpear"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ironrdp-core",
  "ironrdp-dvc",
@@ -856,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-rdpeci"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ironrdp-core",
  "ironrdp-dvc",
@@ -867,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-rdpei"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bitflags",
  "ironrdp-core",
@@ -879,7 +879,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-rdpel"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "ironrdp-core",
  "ironrdp-dvc",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-rdpemsc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ironrdp-core",
  "ironrdp-dvc",
@@ -911,7 +911,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-rdpepnp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ironrdp-core",
  "ironrdp-dvc",
@@ -923,7 +923,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-rdpet"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ironrdp-core",
  "ironrdp-dvc",
@@ -934,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-rdpetxt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ironrdp-core",
  "ironrdp-str",
@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-rdpeusb"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ironrdp-core",
  "ironrdp-dvc",
@@ -986,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-rdpewa"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ironrdp-core",
  "ironrdp-dvc",
@@ -1043,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-rdpsnd"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "bitflags",
  "ironrdp-core",
@@ -1078,7 +1078,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-session"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "ironrdp-bulk",
  "ironrdp-core",
@@ -1116,7 +1116,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-svc"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "bitflags",
  "ironrdp-core",
@@ -1142,7 +1142,7 @@ version = "0.1.1"
 
 [[package]]
 name = "ironrdp-w365"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ironrdp-core",
  "ironrdp-dvc",
