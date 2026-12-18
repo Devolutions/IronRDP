@@ -945,10 +945,9 @@ impl WebRtcBackend {
                         "pause" => element.state.playing = false,
                         "notifyVisibilityChanged" => {
                             let change = VisibilityChange::from_args(&request.args);
-                            element.state.visible = change
-                                .visible
-                                .or_else(|| json::member_bool(args, "visible"))
-                                .unwrap_or(true);
+                            // Windows App reads only `rpcArgs[0]`, so a flag it cannot convert, such as an object,
+                            // hides the element.
+                            element.state.visible = change.visible.unwrap_or(false);
                             // Windows App binds the mapping on every call to a video element, so a call without one
                             // unbinds it.
                             if element.video {

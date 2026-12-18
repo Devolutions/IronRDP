@@ -29,12 +29,12 @@ use ironrdp_dvc::DynamicChannelId;
 use ironrdp_error::ResultExt as _;
 #[cfg(feature = "usb")]
 use ironrdp_pdu::PduError;
-use ironrdp_pdu::codecs::rfx::Quant;
+use ironrdp_pdu::codecs::rfx::{OperatingMode, Quant};
 use ironrdp_pdu::gcc::ChannelName;
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::rdp::capability_sets::{
     BitmapCodecs, CapabilitySet, CmdFlags, Codec, CodecProperty, EntropyBits, GeneralExtraFlags,
-    LargePointerSupportFlags, RemoteFxContainer,
+    LargePointerSupportFlags, RemoteFxContainer, RfxICapFlags,
 };
 pub use ironrdp_pdu::rdp::client_info::Credentials;
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
@@ -1130,10 +1130,20 @@ fn graphics_pipeline_output(_display: &DisplayContext) -> ServerResult<Option<(u
 /// Picks the RemoteFX codec, its codec id and entropy coder out of the client's
 /// [2.2.7.2.10.1.1] Bitmap Codec (TS_BITMAPCODEC) list.
 ///
-/// `CODEC_GUID_REMOTEFX` wins over `CODEC_GUID_IMAGE_REMOTEFX` whatever the order of the
+/// `CODEC_GUID_IMAGE_REMOTEFX` wins over `CODEC_GUID_REMOTEFX` whatever the order of the
 /// client's list, so that the choice, and with it the surface command that carries the data,
 /// does not depend on that order. Each codec is a candidate only when the server enables it.
+/// Image mode makes every frame self-contained: Windows App's msrdc 1.2.7430, which offers both,
+/// disconnects on the second video-mode frame, and decodes image-mode frames as mstsc does.
 ///
+/// The operational mode follows the [2.2.1.1.1.1.1] TS_RFX_ICAP of the picked entropy coder, as [3.1.5.1] Processing
+/// the TS_RFX_CLNT_CAPS_CONTAINER Message requires: `CODEC_MODE` means image mode, its absence video mode. When several capabilities list that coder,
+/// any one with `CODEC_MODE` makes it image mode, whatever their order: image mode is the one mode every such
+/// decoder supports. [2.2.7.2.10.1.1] defines `CODEC_GUID_IMAGE_REMOTEFX` as RemoteFX in image mode, so that codec
+/// stays in image mode.
+///
+/// [2.2.1.1.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/02ff8a2d-ba59-430d-917e-48ee90a6bc76
+/// [3.1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/b253aeab-5120-4b05-8061-7c51e8e9750f
 /// [2.2.7.2.10.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/86507fed-a0ee-4242-b802-237534a8f65e
 #[cfg_attr(feature = "__test", visibility::make(pub))]
 fn pick_remotefx_codec(
@@ -1141,7 +1151,7 @@ fn pick_remotefx_codec(
     codecs: &[Codec],
     remote_fx: bool,
     image_remote_fx: bool,
-) -> Option<(EntropyBits, u8, RemoteFxCodec)> {
+) -> Option<(EntropyBits, u8, RemoteFxCodec, OperatingMode)> {
     let pick = |wanted: RemoteFxCodec| {
         codecs.iter().find_map(|codec| {
             let caps = match (&codec.property, wanted) {
@@ -1151,14 +1161,24 @@ fn pick_remotefx_codec(
                 }
                 _ => return None,
             };
-            let offered = caps.caps_data.0.0.iter().map(|icap| icap.entropy_bits);
-            pick_remotefx_entropy_coder(preferred, offered).map(|entropy_bits| (entropy_bits, codec.id, wanted))
+            let icaps = &caps.caps_data.0.0;
+            let entropy_bits = pick_remotefx_entropy_coder(preferred, icaps.iter().map(|icap| icap.entropy_bits))?;
+            let image_mode = wanted == RemoteFxCodec::ImageRemoteFx
+                || icaps
+                    .iter()
+                    .any(|icap| icap.entropy_bits == entropy_bits && icap.flags.contains(RfxICapFlags::CODEC_MODE));
+            let mode = if image_mode {
+                OperatingMode::IMAGE_MODE
+            } else {
+                OperatingMode::empty()
+            };
+            Some((entropy_bits, codec.id, wanted, mode))
         })
     };
 
     [
-        (RemoteFxCodec::RemoteFx, remote_fx),
         (RemoteFxCodec::ImageRemoteFx, image_remote_fx),
+        (RemoteFxCodec::RemoteFx, remote_fx),
     ]
     .into_iter()
     .filter(|&(_, enabled)| enabled)
@@ -1803,6 +1823,12 @@ pub enum ServerEvent {
     /// the given reason and an MCS Disconnect Provider Ultimatum. See
     /// [`ErrorInfoDisconnectHandle::disconnect`].
     Disconnect(ErrorInfo),
+    /// End the active connection at the user's request on the server, without reporting an error or logging off.
+    ///
+    /// Sends `rn-user-requested` as specified in [MS-RDPBCGR 3.1.5.1.1] Sending of MCS Disconnect Provider Ultimatum PDU.
+    ///
+    /// [MS-RDPBCGR 3.1.5.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/3efcb3f7-8fa5-488b-8388-bf4d32004b8c
+    UserRequestedDisconnect,
     /// Redirect the active client with a Server Redirection PDU, then close the connection.
     /// See [`ServerRedirectionHandle::redirect`].
     Redirect(Box<ServerRedirectionPdu>),
@@ -1988,6 +2014,7 @@ impl fmt::Debug for ServerEvent {
             Self::Shutdown(reason) => f.debug_tuple("Shutdown").field(reason).finish(),
             Self::EvictedByOtherConnection => f.write_str("EvictedByOtherConnection"),
             Self::Disconnect(error) => f.debug_tuple("Disconnect").field(error).finish(),
+            Self::UserRequestedDisconnect => f.write_str("UserRequestedDisconnect"),
             Self::Redirect(redirection) => f.debug_tuple("Redirect").field(redirection).finish(),
             Self::Clipboard(..) => f.write_str("Clipboard(..)"),
             Self::ClipboardWithCompletion(..) => f.write_str("ClipboardWithCompletion(..)"),
@@ -2550,6 +2577,7 @@ impl ConnectionDriver {
             gfx_handle: None,
             pointer_cache_size: 0,
             color_pointer_cache_size: 0,
+            max_pointer_size: 32,
         };
         Self::new(stage, display, None)
     }
@@ -3804,6 +3832,7 @@ impl RdpServer {
             gfx_handle,
             pointer_cache_size: 0,
             color_pointer_cache_size: 0,
+            max_pointer_size: 32,
         }
     }
 
@@ -5314,6 +5343,11 @@ impl RdpServer {
                     *events = pending.collect();
                     return Ok(ControlFlow::Break(LoopExit::Disconnect));
                 }
+                ServerEvent::UserRequestedDisconnect => {
+                    send_disconnect_ultimatum(writer, mcs::DisconnectReason::UserRequested).await;
+                    *events = pending.collect();
+                    return Ok(ControlFlow::Break(LoopExit::Disconnect));
+                }
                 ServerEvent::Redirect(redirection) => {
                     debug!(?redirection, "Got redirect event");
                     let data = conn
@@ -6401,13 +6435,6 @@ impl RdpServer {
                     surface_flags = c.flags;
                 }
                 CapabilitySet::BitmapCodecs(BitmapCodecs(codecs)) => {
-                    // FIXME: The encoder operates in image mode only.
-                    //
-                    // See [MS-RDPRFX] 3.1.1.1 "State Machine" for the
-                    // implementation of the video mode, which allows
-                    // skipping the header for each image.
-                    //
-                    // We should distinguish parameters for both modes.
                     if let Some(remotefx) = pick_remotefx_codec(
                         self.opts.remotefx_entropy_coder,
                         &codecs,
@@ -6491,6 +6518,7 @@ impl RdpServer {
         if omit_bitmap_compression_header {
             encoder.omit_bitmap_compression_header();
         }
+        conn.display.max_pointer_size = encoder.max_pointer_size();
         conn.display.pointer_cache_size = pointer_cache_size;
         conn.display.color_pointer_cache_size = color_pointer_cache_size;
 
@@ -7000,18 +7028,18 @@ async fn send_reason_and_ultimatum(
     reason: &str,
 ) {
     send_error_info(stage, writer, error_info, reason).await;
-    send_disconnect_ultimatum(writer).await;
+    send_disconnect_ultimatum(writer, mcs::DisconnectReason::ProviderInitiated).await;
 }
 
-/// Sends an MCS Disconnect Provider Ultimatum with reason rn-provider-initiated, as [MS-RDPBCGR 3.1.5.1.1] Sending of
-/// MCS Disconnect Provider Ultimatum PDU requires for an administrator-initiated disconnection, best-effort.
+/// Sends the reason for closing the connection, best-effort ([MS-RDPBCGR 3.1.5.1.1] Sending of MCS Disconnect Provider
+/// Ultimatum PDU).
 ///
 /// It tells a client that gets no Set Error Info PDU that the server ended the session on purpose.
 /// FreeRDP takes a connection that closes without it for a network failure and reconnects.
 ///
 /// [MS-RDPBCGR 3.1.5.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/3efcb3f7-8fa5-488b-8388-bf4d32004b8c
-async fn send_disconnect_ultimatum(writer: &mut impl FramedWrite) {
-    match encode_disconnect_provider_ultimatum(mcs::DisconnectReason::ProviderInitiated) {
+async fn send_disconnect_ultimatum(writer: &mut impl FramedWrite, reason: mcs::DisconnectReason) {
+    match encode_disconnect_provider_ultimatum(reason) {
         Ok(bytes) => {
             if let Err(error) = writer.write_all(&bytes).await {
                 debug!(%error, "Could not send the Disconnect Provider Ultimatum; disconnecting anyway");
@@ -7118,7 +7146,7 @@ async fn send_access_denied(acceptor: &Acceptor, writer: &mut impl FramedWrite) 
             .await
             .map_err(|e| ServerError::io("write access denied", e))?;
     }
-    send_disconnect_ultimatum(writer).await;
+    send_disconnect_ultimatum(writer, mcs::DisconnectReason::ProviderInitiated).await;
     Ok(())
 }
 

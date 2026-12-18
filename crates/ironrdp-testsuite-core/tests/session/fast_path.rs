@@ -8,6 +8,7 @@ use ironrdp_bulk::{BulkCompressor, CompressionType as BulkCompressionType, flags
 use ironrdp_core::{ReadCursor, WriteBuf, decode_cursor, encode_vec};
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_pdu::bitmap::{BitmapData, BitmapUpdateData, Compression};
+use ironrdp_pdu::codecs::rfx::OperatingMode;
 use ironrdp_pdu::fast_path::{EncryptionFlags, FastPathHeader, FastPathUpdatePdu, Fragmentation, UpdateCode};
 use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 use ironrdp_pdu::pointer::{
@@ -710,7 +711,12 @@ fn render_all(frames: &[Vec<u8>]) -> DecodedImage {
 
 fn remotefx_encoder() -> UpdateEncoder {
     let mut codecs = UpdateEncoderCodecs::new();
-    codecs.set_remotefx_codec(Some((EntropyBits::Rlgr3, 3, RemoteFxCodec::RemoteFx)));
+    codecs.set_remotefx_codec(Some((
+        EntropyBits::Rlgr3,
+        3,
+        RemoteFxCodec::RemoteFx,
+        OperatingMode::empty(),
+    )));
     surface_bits_encoder(codecs)
 }
 

@@ -325,6 +325,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "rdpnano_srtp"
+path = "fuzz_targets/rdpnano_srtp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "rdpnano_ice_parse"
 path = "fuzz_targets/rdpnano_ice_parse.rs"
 test = false
@@ -355,6 +362,13 @@ bench = false
 [[bin]]
 name = "srtp"
 path = "fuzz_targets/srtp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rdpewa_credentials"
+path = "fuzz_targets/rdpewa_credentials.rs"
 test = false
 doc = false
 bench = false

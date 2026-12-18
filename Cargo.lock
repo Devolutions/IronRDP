@@ -3430,6 +3430,7 @@ dependencies = [
  "ironrdp-rdpeudp",
  "ironrdp-rdpeusb",
  "ironrdp-rdpev",
+ "ironrdp-rdpewa",
  "ironrdp-rdpexps",
  "ironrdp-rdpnano",
  "ironrdp-rdpnano-tokio",
@@ -4249,6 +4250,7 @@ dependencies = [
  "async-trait",
  "expect-test",
  "hex",
+ "hmac 0.12.1",
  "ironrdp-acceptor",
  "ironrdp-ainput",
  "ironrdp-assistance",
@@ -4321,6 +4323,7 @@ dependencies = [
  "rstest",
  "secrecy",
  "serde_json",
+ "sha1 0.10.7",
  "tokio",
  "tokio-rustls",
  "visibility",
@@ -4333,6 +4336,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "futures-util",
  "ironrdp",
  "ironrdp-agent",
  "ironrdp-assistance",
@@ -4406,6 +4410,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -6905,10 +6910,11 @@ dependencies = [
 
 [[package]]
 name = "rtc"
-version = "0.21.3"
+version = "0.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6303e2fc8769fdce49d2ba58b11f653550d3c2724e0efb6be827786eefbaeb7a"
+checksum = "685c1ad85f8bd7a58aa2e6fac013f3c43379ab5dbb13686ccedae78c13cb9575"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "hex",
  "log",
@@ -7874,9 +7880,9 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "stun"
-version = "0.17.3"
+version = "0.17.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94d8b3188f40c4c2b44afda6efe78ef890bbe9cb6dab86c953f8590081f8101c"
+checksum = "892de0f5ff337b2d5c2dd36e7a0ccf33d4b5dc024e9a46dab8787bd802b45b39"
 dependencies = [
  "base64 0.22.1",
  "crc",
@@ -8178,9 +8184,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.54.1"
+version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
+checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
 dependencies = [
  "bytes",
  "libc",
@@ -8366,9 +8372,9 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
 name = "tracing"
-version = "0.1.44"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "log",
  "pin-project-lite",
@@ -8409,9 +8415,9 @@ dependencies = [
 
 [[package]]
 name = "tracing-subscriber"
-version = "0.3.23"
+version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
+checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
 dependencies = [
  "matchers",
  "nu-ansi-term",
@@ -8472,9 +8478,9 @@ dependencies = [
 
 [[package]]
 name = "turn"
-version = "0.17.3"
+version = "0.17.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d99e003b4c5118d91b258844f1e0f96e32677bd6523205d4b3c0a4dbf684485"
+checksum = "ab3ded20a139349f4268df15427a627a4810343253bd9d5ebfab24512431ba83"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -8978,9 +8984,9 @@ dependencies = [
 
 [[package]]
 name = "webrtc"
-version = "0.21.3"
+version = "0.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a8ba0acafdbdc596ab709040cc97cb96866e702e1588e738ec2d414bb159ac0"
+checksum = "96c51aba7ffa10fc9627b5bb6867cdb3f26ce3799b115ab7f898a825ccfdf2c3"
 dependencies = [
  "async-broadcast",
  "async-channel",
@@ -8991,6 +8997,7 @@ dependencies = [
  "log",
  "quinn-udp 0.6.3",
  "rtc",
+ "socket2 0.6.7",
  "tokio",
 ]
 
@@ -9011,9 +9018,9 @@ dependencies = [
 
 [[package]]
 name = "webrtc-ice"
-version = "0.17.3"
+version = "0.17.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "637ddc05fdc7d3da6471961433e18511c8544abd19c7519dac0899fde2ff84ec"
+checksum = "be8a972067f264482ea6b025ddf967a24e0a47f0b43679cd3dec0d4ef27f3d3b"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -9021,11 +9028,12 @@ dependencies = [
  "log",
  "portable-atomic",
  "rand 0.9.5",
+ "rustls",
  "serde",
- "serde_json",
  "stun",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-rustls",
  "turn",
  "url",
  "uuid",
@@ -9036,9 +9044,9 @@ dependencies = [
 
 [[package]]
 name = "webrtc-mdns"
-version = "0.17.3"
+version = "0.17.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a904897c6eb7fd770bec8dc26c4b8c0c21715d6f0e3047e5e6e45816a4fd027f"
+checksum = "c6cbf1298c9b425e3638d59927cce1fd0a2cb60d7c1488b6e6d133d5b5d70d5b"
 dependencies = [
  "log",
  "socket2 0.5.10",
@@ -9828,9 +9836,9 @@ dependencies = [
 
 [[package]]
 name = "yuv"
-version = "0.8.21"
+version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2145858fb536669bf8eef4ddfdd3dee3504239af508c4468705c4dc4d518112"
+checksum = "617aa725cf8a3c24f6d1664de9f8f778335e82c07f3e6ecf5630cb7bf2df8810"
 dependencies = [
  "num-traits",
 ]

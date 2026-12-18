@@ -67,7 +67,7 @@ ironrdp-rdpemt = { path = "../ironrdp-rdpemt", features = ["std"] }
 ironrdp-rdpeudp = { path = "../ironrdp-rdpeudp", features = ["std"] }
 ironrdp-rdpeudp-tokio.path = "../ironrdp-rdpeudp-tokio"
 ironrdp-rdpnano.path = "../ironrdp-rdpnano"
-ironrdp-rdpnano-tokio = { path = "../ironrdp-rdpnano-tokio", features = ["dtls"] }
+ironrdp-rdpnano-tokio = { path = "../ironrdp-rdpnano-tokio", features = ["dtls", "srtp"] }
 ironrdp-rdpeusb.path = "../ironrdp-rdpeusb"
 ironrdp-rdptwain.path = "../ironrdp-rdptwain"
 ironrdp-rdptwain-native = { path = "../ironrdp-rdptwain-native", features = ["__test"] }
@@ -88,6 +88,7 @@ ironrdp-tokio.path = "../ironrdp-tokio"
 ironrdp-tls = { path = "../ironrdp-tls", features = ["rustls"] }
 ironrdp-usb.path = "../ironrdp-usb"
 ironrdp-vmconnect = { path = "../ironrdp-vmconnect", features = ["__test"] }
+futures-util = { version = "0.3", features = ["sink"] }
 picky = "=7.0.0-rc.31"
 proptest.workspace = true
 rcgen = "0.14"
@@ -101,6 +102,7 @@ tokio = { version = "1", features = ["sync", "time", "net", "rt", "rt-multi-thre
 # aws-lc-rs, and enabling a second one leaves rustls unable to pick a
 # process default, which fails every TLS test in this binary.
 tokio-rustls = { version = "0.26", default-features = false }
+tokio-tungstenite = "0.29"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 

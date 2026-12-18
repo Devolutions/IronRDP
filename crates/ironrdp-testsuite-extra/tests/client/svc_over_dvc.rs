@@ -380,6 +380,40 @@ fn rail_capability_confirmation_reports_the_handshake_event() {
     );
 }
 
+// oracle: reference crates/ironrdp-rail/PROTOCOL.md §RAIL PDUs
+// oracle: spec MS-RDPERP §3.3.5.1.8 Constructing Desktop Information Orders
+#[test]
+fn split_desktop_snapshot_releases_queued_input_on_the_confirmed_dynamic_channel() {
+    use ironrdp_pdu::window::{DesktopOrder, MonitoredDesktop, WindowingOrder};
+
+    let mut stage = rail_stage();
+    establish_rail(&mut stage);
+    let marker = |arc_began| {
+        vec![WindowingOrder::Desktop(DesktopOrder::ActivelyMonitored(
+            MonitoredDesktop {
+                hooked: arc_began,
+                arc_began,
+                arc_completed: !arc_began,
+                ..MonitoredDesktop::default()
+            },
+        ))]
+    };
+    ironrdp_client::__test_rail_desktop_orders(&mut stage, marker(true)).unwrap();
+    let activate = ActivatePdu {
+        window_id: 0x20,
+        enabled: true,
+    };
+    let (batch, outputs) = ironrdp_client::__test_process_rail_input(&mut stage, RailInputEvent::Activate(activate));
+    assert!(batch.is_none() && outputs.is_empty());
+
+    let (batch, outputs) = ironrdp_client::__test_rail_desktop_orders(&mut stage, marker(false)).unwrap();
+    assert!(batch.is_none());
+    assert_eq!(
+        sent_dvc_messages(&outputs),
+        [(DVC_ID, encode_vec(&RailPdu::Activate(activate)).unwrap())]
+    );
+}
+
 /// Once the server confirmed the capabilities, client RAIL PDUs go on the dynamic channel.
 // oracle: reference crates/ironrdp-rail/PROTOCOL.md § RAIL PDUs
 #[test]

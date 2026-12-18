@@ -2,7 +2,7 @@
 //! that use the `RDPDR_CTYP_PRN` component.
 //!
 //! Printer device announcements and printer IRPs are built on [MS-RDPEFS] structures and live in
-//! [`super::efs`].
+//! [`super::efs`]; [`PrinterAnnounce`] decodes the printer-specific data of such an announcement.
 //!
 //! [\[MS-RDPEPC\]: Remote Desktop Protocol: Print Virtual Channel Extension]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/
 //! [MS-RDPEFS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/34d9de58-b2b5-40b6-b970-f82d4603bdb5
@@ -12,7 +12,12 @@ use ironrdp_core::{
     ensure_size, invalid_field_err, unsupported_value_err,
 };
 use ironrdp_str::unframed::UnframedString;
+use ironrdp_svc::SvcEncode;
 
+use super::efs::{
+    RDPDR_PRINTER_ANNOUNCE_FLAG_ASCII, RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER,
+    RDPDR_PRINTER_ANNOUNCE_FLAG_NETWORKPRINTER, RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT,
+};
 use super::{Component, PacketId, SharedHeader};
 
 /// [MS-RDPEPC 2.2.1.1] `RDPDR_ADD_PRINTER_EVENT`.
@@ -324,6 +329,8 @@ impl Encode for PrinterUsingXps {
     }
 }
 
+impl SvcEncode for PrinterUsingXps {}
+
 impl<'de> Decode<'de> for PrinterUsingXps {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
         ensure_fixed_part_size!(in: src);
@@ -335,8 +342,111 @@ impl<'de> Decode<'de> for PrinterUsingXps {
     }
 }
 
+/// Printer-specific data of a [2.2.2.1] Client Device List Announce Request (`DR_PRN_DEVICE_ANNOUNCE`).
+///
+/// This is the `DeviceData` that follows the `DEVICE_ANNOUNCE` header of a [`DeviceType::Print`] device.
+/// A server gets it from [`DeviceAnnounceHeader::printer_announce`].
+///
+/// [2.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/
+/// [`DeviceType::Print`]: super::efs::DeviceType::Print
+/// [`DeviceAnnounceHeader::printer_announce`]: super::efs::DeviceAnnounceHeader::printer_announce
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrinterAnnounce {
+    /// The `RDPDR_PRINTER_ANNOUNCE_FLAG_*` bits, kept as the client sent them.
+    ///
+    /// Bits this crate does not define are retained, so a newer client is not refused.
+    pub flags: u32,
+    /// Reserved; the client sets it to 0.
+    pub code_page: u32,
+    /// Ignored on receipt (MS-RDPEPC 2.2.2.1); empty when the client omits it.
+    ///
+    /// The Unicode names of this message keep the UTF-16 units the client sent, as the printer cache messages do, so a
+    /// unit that is not valid UTF-16 is not replaced.
+    /// [`UnframedString::to_native`] converts a name strictly.
+    pub pnp_name: UnframedString,
+    /// The client's printer driver name, which the server may use to pick a matching driver.
+    pub driver_name: UnframedString,
+    /// The user-assigned name of the client printer, which the server may use to name the redirected queue.
+    pub printer_name: UnframedString,
+    /// The opaque `CachedPrinterConfigData` blob the client saved from an earlier session; empty when there is none.
+    pub cached_config_data: Vec<u8>,
+}
+
+impl PrinterAnnounce {
+    const NAME: &'static str = "DR_PRN_DEVICE_ANNOUNCE";
+
+    const FIXED_PART_SIZE: usize = 4 /* Flags */
+        + 4 /* CodePage */
+        + 4 /* PnPNameLen */
+        + 4 /* DriverNameLen */
+        + 4 /* PrintNameLen */
+        + 4 /* CachedFieldsLen */;
+
+    /// Decodes the `DeviceData` of a printer announce.
+    ///
+    /// Every length field is checked against the bytes that are actually there, so a length past the end of `data` is
+    /// an error rather than an allocation.
+    /// Bytes after the cached configuration are not part of any field and are ignored.
+    /// A string needs no NUL terminator to be accepted; one at the end is dropped.
+    /// A Unicode name keeps its UTF-16 units as sent.
+    /// An ASCII `DriverName` is read as UTF-8, with any byte sequence that is not valid UTF-8 replaced.
+    pub fn decode_device_data(data: &[u8]) -> DecodeResult<Self> {
+        let mut src = ReadCursor::new(data);
+
+        ensure_size!(ctx: Self::NAME, in: src, size: Self::FIXED_PART_SIZE);
+        let flags = src.read_u32();
+        let code_page = src.read_u32();
+        let pnp_name_len = read_length_in(&mut src, "PnPNameLen", Self::NAME)?;
+        let driver_name_len = read_length_in(&mut src, "DriverNameLen", Self::NAME)?;
+        let print_name_len = read_length_in(&mut src, "PrintNameLen", Self::NAME)?;
+        let cached_fields_len = read_length_in(&mut src, "CachedFieldsLen", Self::NAME)?;
+
+        let pnp_name = UnframedString::decode_from_byte_len(&mut src, pnp_name_len)?;
+        let driver_name = if flags & RDPDR_PRINTER_ANNOUNCE_FLAG_ASCII != 0 {
+            ensure_size!(ctx: Self::NAME, in: src, size: driver_name_len);
+            UnframedString::from(String::from_utf8_lossy(src.read_slice(driver_name_len)).trim_end_matches('\0'))
+        } else {
+            UnframedString::decode_from_byte_len(&mut src, driver_name_len)?
+        };
+        let printer_name = UnframedString::decode_from_byte_len(&mut src, print_name_len)?;
+
+        ensure_size!(ctx: Self::NAME, in: src, size: cached_fields_len);
+        let cached_config_data = src.read_slice(cached_fields_len).to_vec();
+
+        Ok(Self {
+            flags,
+            code_page,
+            pnp_name,
+            driver_name,
+            printer_name,
+            cached_config_data,
+        })
+    }
+
+    /// Whether the client set `RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER`.
+    pub fn is_default(&self) -> bool {
+        self.flags & RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER != 0
+    }
+
+    /// Whether the client set `RDPDR_PRINTER_ANNOUNCE_FLAG_NETWORKPRINTER`.
+    pub fn is_network(&self) -> bool {
+        self.flags & RDPDR_PRINTER_ANNOUNCE_FLAG_NETWORKPRINTER != 0
+    }
+
+    /// Whether the client set `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`, which lets the server ask for XPS job data.
+    ///
+    /// The server asks by sending [`PrinterUsingXps`] before the first write of a job (MS-RDPEPC 3.3.5.1.2).
+    pub fn supports_xps(&self) -> bool {
+        self.flags & RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT != 0
+    }
+}
+
+fn read_length_in(src: &mut ReadCursor<'_>, field: &'static str, context: &'static str) -> DecodeResult<usize> {
+    cast_length!(context, field, src.read_u32(), in: src)
+}
+
 fn read_length(src: &mut ReadCursor<'_>, field: &'static str) -> DecodeResult<usize> {
-    cast_length!(PrinterCacheData::NAME, field, src.read_u32(), in: src)
+    read_length_in(src, field, PrinterCacheData::NAME)
 }
 
 fn read_bytes(src: &mut ReadCursor<'_>, length: usize) -> DecodeResult<Vec<u8>> {

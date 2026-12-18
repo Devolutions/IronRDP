@@ -86,6 +86,35 @@ pub mod video;
 #[cfg(all(windows, feature = "wslg"))]
 mod wslg;
 
+/// The error the session ends with after reading a frame failed with `error`: `Ok` when it reconnects, if it can.
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_read_frame_failure(
+    error: std::io::Error,
+) -> Result<ironrdp_session::SessionError, ironrdp_session::SessionError> {
+    rdp::ReadFailure::of(&error).end("read frame", error)
+}
+
+/// The error the session ends with after a step of the deactivation-reactivation sequence failed with `error`: `Ok`
+/// when it reconnects, if it can.
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_reactivation_step_failure(
+    error: ironrdp_connector::ConnectorError,
+) -> Result<ironrdp_session::SessionError, ironrdp_session::SessionError> {
+    rdp::ReadFailure::in_chain(&error).end("read deactivation-reactivation sequence step", error)
+}
+
+/// The error the session ends with after a transport failure `error`, such as a failed write: `Ok` when it
+/// reconnects, if it can.
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_transport_failure(
+    error: ironrdp_session::SessionError,
+) -> Result<ironrdp_session::SessionError, ironrdp_session::SessionError> {
+    rdp::transport_failure_end(error)
+}
+
 #[cfg(feature = "__test")]
 #[doc(hidden)]
 pub fn __test_apply_server_redirection(
@@ -248,6 +277,20 @@ pub fn __test_pump_rail_dvc(
         &mut Vec::new(),
     );
     Ok((dvc_batch, outputs))
+}
+
+/// Processes RAIL desktop synchronization orders as the active session does and returns the dynamic channel batch,
+/// if any, and the stage outputs.
+#[cfg(all(feature = "__test", feature = "rail-dvc"))]
+#[doc(hidden)]
+pub fn __test_rail_desktop_orders(
+    active_stage: &mut ironrdp_session::ActiveStage,
+    orders: Vec<ironrdp_pdu::window::WindowingOrder>,
+) -> ironrdp_session::SessionResult<(
+    Option<ironrdp_dvc::DvcMessageBatch>,
+    Vec<ironrdp_session::ActiveStageOutput>,
+)> {
+    rdp::__test_rail_desktop_orders(active_stage, orders)
 }
 
 /// An input channel whose queue of ordered protocol events, which Remote Assistance control requests use, stays open.

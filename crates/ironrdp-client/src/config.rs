@@ -110,6 +110,8 @@ pub struct Config {
     pub(crate) udp_transport_enabled: bool,
     #[cfg(feature = "udp")]
     pub(crate) udp_offer_version: UdpVersion,
+    #[cfg(feature = "avd-directstream")]
+    pub(crate) direct_stream_gateway_fallback: bool,
     pub(crate) certificate_validation: ironrdp_tls::CertificateValidation,
     pub(crate) certificate_validation_callback: Option<ironrdp_tls::CertificateValidationCallback>,
     #[cfg(feature = "entra-auth")]
@@ -143,6 +145,7 @@ pub struct Config {
     pub(crate) input_keepalive_interval: Option<Duration>,
     pub(crate) fake_events_interval: Option<Duration>,
     pub(crate) tcp_connect_attempt_timeout: Option<Duration>,
+    pub(crate) connection_timeout: Duration,
     pub(crate) channels: ChannelConfig,
     pub(crate) administrative_session: bool,
     pub(crate) load_balance_info: Option<String>,
@@ -211,6 +214,14 @@ impl Config {
     #[cfg(feature = "udp")]
     pub fn udp_offer_version(&self) -> UdpVersion {
         self.udp_offer_version
+    }
+
+    /// Whether an Azure Virtual Desktop connection continues through the gateway when DirectStream fails.
+    ///
+    /// See [`ConfigBuilder::with_direct_stream_gateway_fallback`].
+    #[cfg(feature = "avd-directstream")]
+    pub fn direct_stream_gateway_fallback(&self) -> bool {
+        self.direct_stream_gateway_fallback
     }
 
     /// TLS peer-certificate validation policy.
@@ -295,6 +306,12 @@ impl Config {
     /// Maximum time a direct connection waits for one resolved server address to accept TCP.
     pub fn tcp_connect_attempt_timeout(&self) -> Option<Duration> {
         self.tcp_connect_attempt_timeout
+    }
+
+    /// Maximum time one connection may take from the moment its transport is connected until the connection sequence
+    /// completes.
+    pub fn connection_timeout(&self) -> Duration {
+        self.connection_timeout
     }
 
     /// Channel/codec runtime toggles.
@@ -384,6 +401,8 @@ impl fmt::Debug for Config {
         s.field("udp_transport_enabled", &self.udp_transport_enabled);
         #[cfg(feature = "udp")]
         s.field("udp_offer_version", &self.udp_offer_version);
+        #[cfg(feature = "avd-directstream")]
+        s.field("direct_stream_gateway_fallback", &self.direct_stream_gateway_fallback);
         s.field("certificate_validation", &self.certificate_validation);
         s.field(
             "certificate_validation_callback",
@@ -410,6 +429,7 @@ impl fmt::Debug for Config {
         s.field("input_keepalive_interval", &self.input_keepalive_interval);
         s.field("fake_events_interval", &self.fake_events_interval);
         s.field("tcp_connect_attempt_timeout", &self.tcp_connect_attempt_timeout);
+        s.field("connection_timeout", &self.connection_timeout);
         s.field("channels", &self.channels);
         s.field("administrative_session", &self.administrative_session);
         s.field("load_balance_info", &self.load_balance_info);
@@ -1124,6 +1144,11 @@ impl FromStr for DvcProxyInfo {
 const RDP_DEFAULT_PORT: u16 = 3389;
 const DEFAULT_WIDTH: u16 = 1280;
 const DEFAULT_HEIGHT: u16 = 720;
+/// The overall connection timeout of the Windows App client, which reads it from its `ConnectionTimeout` core property.
+/// See [Overall connection timeout] in `PROTOCOL.md`.
+///
+/// [Overall connection timeout]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-client/PROTOCOL.md#overall-connection-timeout
+const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// A configuration value that the consumer must supply before [`ConfigBuilder::build`] can succeed.
 ///
@@ -1270,6 +1295,8 @@ pub struct ConfigBuilder {
     udp_transport_enabled: bool,
     #[cfg(feature = "udp")]
     udp_offer_version: Option<UdpVersion>,
+    #[cfg(feature = "avd-directstream")]
+    direct_stream_gateway_fallback: Option<bool>,
     graphics_pipeline: Option<bool>,
     #[cfg(feature = "vmconnect")]
     vm_id: Option<String>,
@@ -1297,6 +1324,7 @@ pub struct ConfigBuilder {
     input_keepalive_interval: Option<Duration>,
     fake_events_interval: Option<Duration>,
     tcp_connect_attempt_timeout: Option<Duration>,
+    connection_timeout: Option<Duration>,
     channels: ChannelConfig,
     #[cfg(any(feature = "sound", feature = "rdpdr"))]
     audio_quality_mode: Option<AudioQualityMode>,
@@ -2039,6 +2067,19 @@ impl ConfigBuilder {
         self
     }
 
+    /// Continue an Azure Virtual Desktop connection through the gateway when DirectStream fails; on by default.
+    ///
+    /// Windows App does not fall back: when DirectStream fails, it ends the connection with a disconnect reason.
+    /// With `false`, the client does the same, and the connection fails with an error whose source is the
+    /// [`ConnectFailure`](ironrdp_directstream_tokio::ConnectFailure) that names the reason, when there is one.
+    /// DirectStream itself is turned on with the `.rdp` property `ironrdp_avd_directstream:i:1`.
+    #[cfg(feature = "avd-directstream")]
+    #[must_use]
+    pub fn with_direct_stream_gateway_fallback(mut self, enabled: bool) -> Self {
+        self.direct_stream_gateway_fallback = Some(enabled);
+        self
+    }
+
     /// Advertises the graphics pipeline ([MS-RDPEGFX]) to the server.
     ///
     /// On by default when an H.264 decoder is configured ([`Self::with_h264_decoder`]), so the
@@ -2212,6 +2253,22 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_tcp_connect_attempt_timeout(mut self, timeout: Duration) -> Self {
         self.tcp_connect_attempt_timeout = Some(timeout);
+        self
+    }
+
+    /// Bound each connection from the moment its transport is connected until the connection sequence completes.
+    ///
+    /// The bound covers the X.224 negotiation, the TLS upgrade, CredSSP or Microsoft Entra authentication and the
+    /// connection finalization, or the RDCleanPath handshake in their place.
+    /// It starts once the TCP connection, the RD Gateway tunnel or the proxy WebSocket is up, so the TCP connect
+    /// attempts and the gateway setup before it are not counted.
+    /// A connection still running when it elapses fails with an error that names the step it was in.
+    /// Each server redirection target and each reconnection gets the full timeout again.
+    /// The default is 900 seconds, the overall connection timeout of the Windows App client.
+    /// [`build`](Self::build) rejects a zero timeout.
+    #[must_use]
+    pub fn with_connection_timeout(mut self, timeout: Duration) -> Self {
+        self.connection_timeout = Some(timeout);
         self
     }
 
@@ -2979,6 +3036,9 @@ impl ConfigBuilder {
         if let Some(timeout) = self.tcp_connect_attempt_timeout {
             anyhow::ensure!(!timeout.is_zero(), "the TCP connect attempt timeout must not be zero");
         }
+        if let Some(timeout) = self.connection_timeout {
+            anyhow::ensure!(!timeout.is_zero(), "the connection timeout must not be zero");
+        }
 
         if let Some(load_balance_info) = &self.load_balance_info {
             anyhow::ensure!(
@@ -3464,6 +3524,8 @@ impl ConfigBuilder {
             // The legacy field mirrors the mode for consumers that still read it.
             enable_audio_playback: audio_playback_mode == ironrdp_connector::AudioPlaybackMode::Client,
             enable_audio_capture: self.enable_audio_capture.unwrap_or(false),
+            // Set when connecting, from the audio endpoint redirection channel settings.
+            redirect_multiple_audio_devices: false,
             audio_playback_mode: Some(audio_playback_mode),
             request_data: None,
             pointer_software_rendering: self.pointer_software_rendering.unwrap_or(false),
@@ -3513,6 +3575,8 @@ impl ConfigBuilder {
             udp_transport_enabled: self.udp_transport_enabled,
             #[cfg(feature = "udp")]
             udp_offer_version: self.udp_offer_version.unwrap_or(UdpVersion::V3),
+            #[cfg(feature = "avd-directstream")]
+            direct_stream_gateway_fallback: self.direct_stream_gateway_fallback.unwrap_or(true),
             certificate_validation,
             certificate_validation_callback: self.certificate_validation_callback,
             #[cfg(feature = "entra-auth")]
@@ -3540,6 +3604,7 @@ impl ConfigBuilder {
             input_keepalive_interval: self.input_keepalive_interval,
             fake_events_interval: self.fake_events_interval,
             tcp_connect_attempt_timeout: self.tcp_connect_attempt_timeout,
+            connection_timeout: self.connection_timeout.unwrap_or(DEFAULT_CONNECTION_TIMEOUT),
             channels: self.channels,
             #[cfg(feature = "w365")]
             applied_cloud_pc_policy,

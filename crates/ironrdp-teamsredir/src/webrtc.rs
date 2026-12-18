@@ -190,8 +190,9 @@ impl ObjectRef {
 
 /// Server to client: a method call on a remote object.
 ///
-/// Envelope members that are missing or of another JSON type take the defaults Windows App reads for them: zero IDs,
-/// empty names, no arguments.
+/// Envelope members are converted as Windows App converts them: an ID written as a fraction, a boolean or a string of
+/// digits reads as an integer, and a member that is missing or that Windows App does not convert takes its default:
+/// a zero ID, an empty name, no arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpcRequest {
     /// Zero means the caller expects no response.
@@ -525,7 +526,9 @@ impl SessionInfo {
 /// [`PROTOCOL.md`]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-teamsredir/PROTOCOL.md#video-element-placement
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VisibilityChange {
-    /// `rpcArgs[0]`, a boolean; `None` when it is missing or not a boolean.
+    /// `rpcArgs[0]`, a boolean, converted as Windows App's `GetBoolValue` does: a string is true when it is `1` or
+    /// `true` in any case, and a number when it is not zero.
+    /// `None` when it is missing, null, an array or an object, which Windows App reads as false.
     pub visible: Option<bool>,
     /// `rpcArgs[1]`, the geometry mapping ID written as a decimal string; `None` when it is missing, not a string of
     /// decimal digits, or zero, which Windows App treats as no mapping.
@@ -538,7 +541,12 @@ impl VisibilityChange {
     /// UNTESTED: Windows App parses `renderHintId` with `wcstoull`, which also accepts leading white space, a sign,
     /// and trailing garbage; this reads only a string made of decimal digits.
     pub fn from_args(args: &[Value]) -> Self {
-        let visible = args.first().and_then(Value::as_bool);
+        let visible = match args.first() {
+            Some(Value::Bool(visible)) => Some(*visible),
+            Some(Value::String(text)) => Some(text == "1" || text.eq_ignore_ascii_case("true")),
+            Some(Value::Number(number)) => number.as_f64().map(|number| number != 0.0),
+            Some(Value::Null | Value::Array(_) | Value::Object(_)) | None => None,
+        };
         let render_hint_id = args
             .get(1)
             .and_then(Value::as_str)
@@ -722,38 +730,78 @@ impl DvcProcessor for WebRtcClient {
 
 impl DvcClientProcessor for WebRtcClient {}
 
-/// Removes `member` from `object` and reads it as an unsigned integer, or 0 when it is missing or of another JSON type.
+/// Removes `member` from `object` and reads it as an unsigned integer the way Windows App's
+/// `GetNumberValueAsInteger` does, or 0 when it is missing or of a JSON type that Windows App does not convert.
 ///
-/// Windows App reads numbers as doubles, so a whole number written with a fraction, such as `7.0`, reads as that
-/// integer.
-/// UNTESTED: a number with a nonzero fraction or a negative number reads as 0, where Windows App's conversion of it
-/// was not recovered.
+/// A number truncates toward zero, and a negative one wraps to its two's complement, as the MSVC `double` to
+/// `unsigned __int64` conversion does: `7.9` reads as 7, `-0.5` as 0, and `-1` as `u64::MAX`.
+/// A number below -2^63 or from 2^64 up reads as `0x8000_0000_0000_0000`.
+/// A boolean reads as 1 or 0.
+/// A string reads as the decimal digits it starts with, as `swscanf` with `%I64u` reads them, so `"12abc"` reads as
+/// 12; a string that does not start with a digit reads as 0.
+///
+/// Windows App holds every number as a double, while an integer written without a fraction or exponent is read here
+/// exactly, so the two can differ beyond 2^53.
+/// How Windows App rounds such an integer to a double was not recovered.
+/// How `swscanf` reads leading white space, a sign or digits beyond 64 bits was not recovered either, and those
+/// strings read as 0; see [Not recovered].
+///
+/// [Not recovered]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-teamsredir/PROTOCOL.md#not-recovered
 fn take_u64(object: &mut Map<String, Value>, context: &'static str, member: &'static str) -> u64 {
+    const OUT_OF_RANGE: u64 = 0x8000_0000_0000_0000;
+    // These are 2^63 and 2^64, whose bits are a zero mantissa under the biased exponents 1023 + 63 and 1023 + 64.
+    // Clippy's `lossy_float_literal` refuses their decimal literals, although both are exact.
+    const TWO_POW_63: f64 = f64::from_bits(1086 << 52);
+    const TWO_POW_64: f64 = f64::from_bits(1087 << 52);
+
     let Some(value) = object.remove(member) else {
         return 0;
     };
-    if let Some(integer) = value.as_u64() {
-        return integer;
-    }
-    if let Some(number) = value.as_f64() {
-        #[expect(
-            clippy::as_conversions,
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "the cast saturates, and the comparison below keeps only the exact conversions"
-        )]
-        let integer = number as u64;
-        #[expect(
-            clippy::as_conversions,
-            clippy::float_cmp,
-            reason = "an exact comparison tells whether the number is a whole number in range"
-        )]
-        let exact = integer as f64 == number;
-        if exact {
-            return integer;
+    match &value {
+        Value::Number(number) => {
+            if let Some(integer) = number.as_u64() {
+                return integer;
+            }
+            if let Some(integer) = number.as_i64() {
+                return integer.cast_unsigned();
+            }
+            // Any other number is held as a double. A JSON text cannot write a NaN or an infinity, which Windows App
+            // reads as the default.
+            let number = number.as_f64().unwrap_or(f64::NAN);
+            if (0.0..TWO_POW_64).contains(&number) {
+                #[expect(
+                    clippy::as_conversions,
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "the number is in [0, 2^64), where the cast truncates toward zero"
+                )]
+                return number as u64;
+            }
+            if (-TWO_POW_63..0.0).contains(&number) {
+                #[expect(
+                    clippy::as_conversions,
+                    clippy::cast_possible_truncation,
+                    reason = "the number is in [-2^63, 0), where the cast truncates toward zero"
+                )]
+                return (number as i64).cast_unsigned();
+            }
+            if number.is_finite() {
+                return OUT_OF_RANGE;
+            }
         }
+        Value::Bool(boolean) => return u64::from(*boolean),
+        Value::String(text) => {
+            if let Some(integer) = text
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .and_then(|digits| digits.parse::<u64>().ok())
+            {
+                return integer;
+            }
+        }
+        Value::Null | Value::Array(_) | Value::Object(_) => {}
     }
-    trace!(context, member, %value, "Reading a member of the wrong JSON type as its default");
+    trace!(context, member, %value, "Reading a member Windows App does not convert as its default");
     0
 }
 

@@ -2659,6 +2659,10 @@ fn create_client_info_pdu(
         flags |= ClientInfoFlags::AUDIO_CAPTURE;
     }
 
+    if config.redirect_multiple_audio_devices {
+        flags |= ClientInfoFlags::MULTIPLE_AUDIO_DEVICES;
+    }
+
     if config.remote_application_mode {
         flags |= ClientInfoFlags::RAIL;
         // Enhanced RemoteApp: the server presents each window from its own graphics pipeline
@@ -2849,6 +2853,7 @@ mod tests {
             autologon: false,
             enable_audio_playback: false,
             enable_audio_capture: false,
+            redirect_multiple_audio_devices: false,
             audio_playback_mode: None,
             performance_flags: Default::default(),
             license_cache: None,

@@ -548,6 +548,23 @@ fn video_element_takes_the_geometry_of_the_mapping_it_names() {
     assert_eq!(renderer.last(ELEMENT_ID).geometry, None);
 }
 
+// oracle: mutant argument member of another JSON type converted to a boolean
+#[test]
+fn other_argument_members_of_another_type_read_as_their_default() {
+    let tracked = VideoGeometry::new();
+    let renderer = Arc::new(RecordedElements::default());
+    let (mut backend, _messages) = placing_backend(&tracked, &renderer);
+    call_element(&mut backend, method::CREATE_MEDIA_ELEMENT, vec![json!("video")]);
+
+    call_element(&mut backend, "setAttribute", vec![json!("autoplay"), json!(1)]);
+    assert!(!renderer.last(ELEMENT_ID).playing, "a number is not converted");
+    call_element(&mut backend, "setAttribute", vec![json!({"autoplay": "true"})]);
+    assert!(!renderer.last(ELEMENT_ID).playing, "a string is not converted");
+
+    call_element(&mut backend, "setAttribute", vec![json!("autoplay"), json!(true)]);
+    assert!(renderer.last(ELEMENT_ID).playing, "a boolean is read");
+}
+
 // oracle: reference MsRdcWebRTCAddIn.dll 3.1.2609.30001 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Video element placement (renderHintId is read only for elements created with the video kind)
 #[test]
 fn only_video_elements_bind_a_mapping() {
@@ -592,6 +609,29 @@ fn visibility_change_without_a_mapping_unbinds_the_element() {
     let reports = renderer.count();
     tracked.update(77, Some(geometry(0, 0, 50, 50)));
     assert_eq!(renderer.count(), reports);
+}
+
+// oracle: reference MsRdcWebRTCAddIn.dll 3.1.2609.30001 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Video element placement (rpcArgs[0] is read with GetBoolValue, whose default is false)
+#[test]
+fn visibility_change_without_a_readable_flag_hides_the_element() {
+    let tracked = VideoGeometry::new();
+    let renderer = Arc::new(RecordedElements::default());
+    let (mut backend, _messages) = placing_backend(&tracked, &renderer);
+    call_element(&mut backend, method::CREATE_MEDIA_ELEMENT, vec![json!("video")]);
+    call_element(&mut backend, method::NOTIFY_VISIBILITY_CHANGED, vec![json!(true)]);
+    assert!(renderer.last(ELEMENT_ID).visible);
+
+    call_element(&mut backend, method::NOTIFY_VISIBILITY_CHANGED, vec![json!(null)]);
+    assert!(!renderer.last(ELEMENT_ID).visible);
+
+    // An object reads as no flag, even one with a `visible` member.
+    call_element(&mut backend, method::NOTIFY_VISIBILITY_CHANGED, vec![json!(true)]);
+    call_element(
+        &mut backend,
+        method::NOTIFY_VISIBILITY_CHANGED,
+        vec![json!({"visible": true})],
+    );
+    assert!(!renderer.last(ELEMENT_ID).visible);
 }
 
 // oracle: reference MsRdcWebRTCAddIn.dll 3.1.2609.30001 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Video element placement (clipRectMode is clipRegion, and notifyClipRectChanged completes without its arguments being read)

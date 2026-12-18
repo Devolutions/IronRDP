@@ -1,9 +1,10 @@
 //! Expected bytes come from the test vectors of RFC 3711, RFC 6188 and RFC 7714, and from the validation vectors of
 //! libsrtp, the reference SRTP implementation; expected behavior comes from RFC 3711, RFC 5764 and RFC 7714.
 
+use hmac::{Hmac, Mac as _};
 use ironrdp_srtp::{
-    DtlsSide, MAX_STREAMS, SrtcpReceiver, SrtcpSender, SrtpError, SrtpProfile, SrtpReceiver, SrtpSender,
-    derive_session_key,
+    DtlsSide, MAX_STREAMS, SrtcpReceiver, SrtcpSender, SrtpError, SrtpPacketCipher, SrtpProfile, SrtpReceiver,
+    SrtpSender, derive_session_key,
 };
 use proptest::prelude::*;
 
@@ -476,4 +477,174 @@ fn srtcp_protects_and_unprotects(#[case] profile: SrtpProfile, #[case] tag_len: 
     let mut same_side = SrtcpReceiver::with_profile(profile, &material, DtlsSide::Client).unwrap();
     let protected = sender.protect(&rtcp).unwrap();
     assert_eq!(same_side.unprotect(&protected), Err(SrtpError::Authentication));
+}
+
+// oracle: reference cisco/libsrtp@ccfef3e99d9e:test/srtp_driver.c §srtp_validate and §srtp_validate_gcm (the packet
+// index of sequence number 0x1234 with a rollover counter of 0, the header's SSRC and the end of the header give the
+// libsrtp bytes)
+#[rstest::rstest]
+#[case::aes_128_cm_hmac_sha1_80(
+    SrtpProfile::Aes128CmHmacSha1_80,
+    "e1f97a0d3e018be0d64fa32c06de4139",
+    "0ec675ad498afeebb6960b3aabe6",
+    "800f1234 decafbad cafebabe 4e55dc4c e79978d8 8ca4d215 949d2402 b78d6acc 99ea179b 8dbb"
+)]
+#[case::aead_aes_128_gcm(
+    SrtpProfile::AeadAes128Gcm,
+    "000102030405060708090a0b0c0d0e0f",
+    "a0a1a2a3a4a5a6a7a8a9aaab",
+    "800f1234 decafbad cafebabe c5002ede 04cfdd2e b91159e0 880aa06e d2976826 f796b201 df3131a1 27e8a392"
+)]
+fn packet_cipher_with_the_rfc_index_matches_libsrtp_vectors(
+    #[case] profile: SrtpProfile,
+    #[case] key: &str,
+    #[case] salt: &str,
+    #[case] protected: &str,
+) {
+    let cipher = SrtpPacketCipher::with_master_key(profile, &hex(key), &hex(salt)).unwrap();
+
+    assert_eq!(
+        cipher.protect(&hex(LIBSRTP_RTP), 12, 0xCAFE_BABE, 0x1234, 0),
+        Ok(hex(protected))
+    );
+    assert_eq!(
+        cipher.unprotect(&hex(protected), 12, 0xCAFE_BABE, 0x1234, 0),
+        Ok(hex(LIBSRTP_RTP))
+    );
+}
+
+// oracle: spec RFC 7714 §16.1.1 (the AEAD nonce takes the rollover counter and sequence number of the packet index)
+#[test]
+fn packet_cipher_with_the_rfc_index_matches_rfc_7714_vectors() {
+    let profile = SrtpProfile::AeadAes128Gcm;
+    let protected = hex(
+        "8040f17b 8041f8d3 5501a0b2 f24de3a3 fb34de6c acba861c 9d7e4bca be633bd5 0d294e6f 42a5f47a 51c7d19b 36de3adf \
+         8833899d 7f27beb1 6a9152cf 765ee439 0cce",
+    );
+    let cipher =
+        SrtpPacketCipher::with_session_keys(profile, &rfc_7714_key(profile), &hex(RFC_7714_SALT), &[]).unwrap();
+
+    assert_eq!(cipher.tag_len(), 16);
+    assert_eq!(
+        cipher.protect(&hex(RFC_7714_RTP), 12, 0x5501_A0B2, 0xF17B, 0),
+        Ok(protected.clone())
+    );
+    assert_eq!(
+        cipher.unprotect(&protected, 12, 0x5501_A0B2, 0xF17B, 0),
+        Ok(hex(RFC_7714_RTP))
+    );
+}
+
+// oracle: mutant offset and tag length added without an overflow check
+#[rstest::rstest]
+#[case::aes_cm(SrtpProfile::Aes128CmHmacSha1_80)]
+#[case::aes_128_gcm(SrtpProfile::AeadAes128Gcm)]
+fn packet_cipher_refuses_an_offset_past_the_packet(#[case] profile: SrtpProfile) {
+    let material = keying_material(profile);
+    let cipher = SrtpPacketCipher::with_master_key(
+        profile,
+        &material[..profile.master_key_len()],
+        &material[..profile.master_salt_len()],
+    )
+    .unwrap();
+    let packet = [0; 16];
+
+    assert_eq!(cipher.protect(&packet, usize::MAX, 1, 0, 0), Err(SrtpError::Truncated));
+    assert_eq!(
+        cipher.unprotect(&packet, usize::MAX, 1, 0, 0),
+        Err(SrtpError::Truncated)
+    );
+    assert_eq!(cipher.unprotect(&packet, 17, 1, 0, 0), Err(SrtpError::Truncated));
+}
+
+// oracle: spec RFC 3711 §4.2 (the HMAC-SHA1 tag covers the packet followed by a big-endian rollover counter) and
+// §4.1.1 (the keystream depends on the SSRC and packet index only); the HMAC comes from the `hmac` crate
+#[test]
+fn packet_cipher_authenticates_the_rollover_counter_the_caller_gives() {
+    let profile = SrtpProfile::Aes128CmHmacSha1_80;
+    let (key, salt) = (hex(LIBSRTP_MASTER_KEY), hex(LIBSRTP_MASTER_SALT));
+    let cipher = SrtpPacketCipher::with_master_key(profile, &key, &salt).unwrap();
+    let mut auth_key = [0; 20];
+    derive_session_key(&key, &salt, 1, &mut auth_key).unwrap();
+    let packet = rtp(0x1111_2222, 0x0005, &[0xAB; 20]);
+    let index = 0x0003_0005;
+
+    let rfc = cipher.protect(&packet, 12, 0x3333_4444, index, 3).unwrap();
+    let other = cipher.protect(&packet, 12, 0x3333_4444, index, 0x0102_0304).unwrap();
+
+    assert_eq!(cipher.tag_len(), 10);
+    assert_eq!(other.len(), packet.len() + 10);
+    assert_eq!(
+        other[..packet.len()],
+        rfc[..packet.len()],
+        "the counter does not change the keystream"
+    );
+    let (body, tag) = other.split_at(packet.len());
+    let mut mac = <Hmac<sha1::Sha1>>::new_from_slice(&auth_key).unwrap();
+    mac.update(body);
+    mac.update(&[0x01, 0x02, 0x03, 0x04]);
+    assert_eq!(tag, &mac.finalize().into_bytes()[..10]);
+    assert_eq!(
+        cipher.unprotect(&other, 12, 0x3333_4444, index, 0x0102_0304),
+        Ok(packet.clone())
+    );
+    assert_eq!(
+        cipher.unprotect(&other, 12, 0x3333_4444, index, 3),
+        Err(SrtpError::Authentication)
+    );
+    // The IV takes the caller's SSRC, not the header's.
+    let mut sender = SrtpSender::with_master_key(profile, &key, &salt).unwrap();
+    let header_ssrc = sender.protect(&rtp(0x3333_4444, 0x0005, &[0xAB; 20])).unwrap();
+    let caller_ssrc = cipher.protect(&packet, 12, 0x3333_4444, 0x0005, 0).unwrap();
+    assert_eq!(caller_ssrc[12..packet.len()], header_ssrc[12..packet.len()]);
+}
+
+// oracle: spec RFC 3711 §3.3.1 (the packet index is 48 bits)
+#[test]
+fn packet_cipher_refuses_an_index_past_48_bits_and_short_packets() {
+    let cipher = SrtpPacketCipher::with_master_key(
+        SrtpProfile::Aes128CmHmacSha1_80,
+        &hex(LIBSRTP_MASTER_KEY),
+        &hex(LIBSRTP_MASTER_SALT),
+    )
+    .unwrap();
+    let packet = rtp(1, 1, &[0; 4]);
+
+    assert!(cipher.protect(&packet, 12, 1, (1 << 48) - 1, 0).is_ok());
+    assert_eq!(
+        cipher.protect(&packet, 12, 1, 1 << 48, 0),
+        Err(SrtpError::IndexOutOfRange)
+    );
+    assert_eq!(
+        cipher.unprotect(&packet, 12, 1, 1 << 48, 0),
+        Err(SrtpError::IndexOutOfRange)
+    );
+    assert_eq!(cipher.protect(&packet[..11], 12, 1, 0, 0), Err(SrtpError::Truncated));
+    assert_eq!(cipher.unprotect(&packet, 12, 1, 0, 0), Err(SrtpError::Truncated));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    // oracle: property round-trip
+    #[test]
+    fn packet_cipher_round_trips(
+        profile in prop::sample::select(PROFILES.to_vec()),
+        ssrc in any::<u32>(),
+        index in 0..1u64 << 48,
+        auth_roc in any::<u32>(),
+        encrypt_from in 0..=12usize,
+        payload in prop::collection::vec(any::<u8>(), 0..300),
+    ) {
+        let material = keying_material(profile);
+        let key = &material[..profile.master_key_len()];
+        let salt = &material[2 * profile.master_key_len()..][..profile.master_salt_len()];
+        let cipher = SrtpPacketCipher::with_master_key(profile, key, salt).unwrap();
+        let packet = rtp(ssrc, 7, &payload);
+
+        let protected = cipher.protect(&packet, encrypt_from, ssrc, index, auth_roc).unwrap();
+
+        prop_assert_eq!(protected.len(), packet.len() + cipher.tag_len());
+        prop_assert_eq!(cipher.unprotect(&protected, encrypt_from, ssrc, index, auth_roc), Ok(packet));
+    }
 }

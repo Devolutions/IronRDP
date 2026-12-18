@@ -249,6 +249,7 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<ironrdp_rdpdr::pdu::RdpdrPdu>(data);
     let _ = decode::<ironrdp_rdpdr::pdu::epc::PrinterCacheData>(data);
     let _ = decode::<ironrdp_rdpdr::pdu::epc::PrinterUsingXps>(data);
+    let _ = ironrdp_rdpdr::pdu::epc::PrinterAnnounce::decode_device_data(data);
 
     let _ = decode::<ironrdp_displaycontrol::pdu::DisplayControlPdu>(data);
     let _ = decode::<ironrdp_rdpel::pdu::LocationPdu>(data);
@@ -2574,6 +2575,118 @@ pub fn rdpnano_pdu_round_trip(data: &[u8]) {
     }
 }
 
+/// Feeds datagrams a peer supplies to the receive path of the Nano transport's SRTP filter, alone and under a Nano
+/// connection, and runs the same bytes through the filter's sender.
+///
+/// The input is a sequence of records: a selector byte, a big-endian 16-bit length, and that many datagram bytes (fewer
+/// when the input ends first).
+/// The selector modulo 3 picks the profile; the selector divided by 3, modulo 4, feeds the bytes to the receiver,
+/// protects them with the sender of the receiver's direction then unprotects them, feeds them, as they are and
+/// protected by the peer's sender, to a server connection over the filter with `AES128_CM_HMAC_SHA1_80`, or feeds them
+/// to the receiver's SRTCP path, as they are and protected by an SRTCP sender of the receiver's direction.
+///
+/// Nothing may panic, and since only a packet that authenticates moves a receiver, a receiver must restore every
+/// packet its sender protected, in order, after any forged datagrams, and must refuse it the second time.
+/// The SRTCP path must restore every RTCP packet the SRTCP sender protected unless it tracks too many sender SSRCs,
+/// refuse it the second time, and refuse what is not RTCP.
+pub fn rdpnano_srtp(data: &[u8]) {
+    use ironrdp_rdpnano::srtp::{SrtcpSender, SrtpError, SrtpProfile};
+    use ironrdp_rdpnano::srtp_filter::{SrtpFilterError, SrtpFilterReceiver, SrtpFilterSender};
+    use ironrdp_rdpnano::{ConnectionConfig, NanoConnection, Role, rtp};
+
+    const PROFILES: [SrtpProfile; 3] = [
+        SrtpProfile::Aes128CmHmacSha1_80,
+        SrtpProfile::AeadAes128Gcm,
+        SrtpProfile::AeadAes256Gcm,
+    ];
+
+    let material: Vec<u8> = (0..=u8::MAX).collect();
+    // Direction 0 keys `contexts`, direction 1 the connection's sends and direction 2 its receives.
+    let keys = |profile: SrtpProfile, direction: usize| {
+        let key = &material[direction * 64..][..profile.master_key_len()];
+        let salt = &material[direction * 64 + 32..][..profile.master_salt_len()];
+        (key, salt)
+    };
+    let sender = |profile: SrtpProfile, direction: usize| {
+        let (key, salt) = keys(profile, direction);
+        SrtpFilterSender::new(profile, key, salt).expect("SRTP keys")
+    };
+    let receiver = |profile: SrtpProfile, direction: usize| {
+        let (key, salt) = keys(profile, direction);
+        SrtpFilterReceiver::new(profile, key, salt).expect("SRTP keys")
+    };
+    // Arbitrary input may authenticate under these fixed keys, so it goes to a probe receiver of its own: a round
+    // trip's receiver sees only what its sender protected.
+    let mut contexts = PROFILES.map(|profile| {
+        let (key, salt) = keys(profile, 0);
+        let rtcp_sender = SrtcpSender::with_master_key(profile, key, salt).expect("SRTCP keys");
+        (
+            sender(profile, 0),
+            receiver(profile, 0),
+            rtcp_sender,
+            receiver(profile, 0),
+        )
+    });
+    let connection_profile = SrtpProfile::Aes128CmHmacSha1_80;
+    let mut connection = NanoConnection::with_srtp(
+        ConnectionConfig::new(Role::Server, 0),
+        sender(connection_profile, 1),
+        receiver(connection_profile, 2),
+    );
+    let mut peer = sender(connection_profile, 2);
+
+    let mut rest = data;
+    while let [selector, high, low, tail @ ..] = rest {
+        let len = usize::from(u16::from_be_bytes([*high, *low])).min(tail.len());
+        let (datagram, tail) = tail.split_at(len);
+        rest = tail;
+        let (sender, receiver, rtcp_sender, probe) = &mut contexts[usize::from(*selector % 3)];
+
+        match *selector / 3 % 4 {
+            0 => drop(probe.unprotect(datagram)),
+            1 => {
+                if let Ok(protected) = sender.protect(datagram) {
+                    let unprotected = receiver
+                        .unprotect(&protected)
+                        .expect("the receiver unprotects the next packet its sender protected");
+                    assert_eq!(unprotected, datagram, "an SRTP filter round trip changed the datagram");
+                    assert!(
+                        receiver.unprotect(&protected).is_err(),
+                        "the receiver accepted a replay"
+                    );
+                }
+            }
+            2 => {
+                let _ = connection.handle_datagram(0, datagram);
+                if let Ok(protected) = peer.protect(datagram) {
+                    let _ = connection.handle_datagram(0, &protected);
+                }
+                while connection.poll_transmit().is_some() {}
+                while connection.poll_event().is_some() {}
+            }
+            _ => {
+                drop(probe.unprotect_rtcp(datagram));
+                if let Ok(protected) = rtcp_sender.protect(datagram) {
+                    match receiver.unprotect_rtcp(&protected) {
+                        Ok(unprotected) => {
+                            assert_eq!(unprotected, datagram, "an SRTCP round trip changed the datagram");
+                            assert!(
+                                receiver.unprotect_rtcp(&protected).is_err(),
+                                "the receiver accepted an SRTCP replay"
+                            );
+                        }
+                        Err(SrtpFilterError::Srtp(SrtpError::TooManyStreams)) => {}
+                        Err(error) => assert!(
+                            !rtp::is_rtcp(datagram),
+                            "the receiver refused an RTCP packet its SRTCP sender protected: {error}"
+                        ),
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Feeds hostile datagrams to the Nano connection, the side transport connection and the side stream reader, which
 /// must neither panic nor stop answering.
 pub fn rdpnano_connection(data: &[u8]) {
@@ -2752,7 +2865,9 @@ pub fn directstream_signaling_parse(data: &[u8]) {
     use ironrdp_directstream::orchestration::{self, ClientSettings, ServerCapabilities};
     use ironrdp_directstream::pin::{CertificatePin, Fingerprint};
     use ironrdp_directstream::sdp::{DataAnswer, DataProtocol, DataProtocols, IceCandidate, SessionDescription};
-    use ironrdp_directstream::trouter::{ConnectionInfo, Frame, TrouterRequest};
+    use ironrdp_directstream::trouter::{
+        ConnectionInfo, DEFAULT_CONNECT_URL, Frame, Reconnect, ReconnectTarget, TrouterRequest,
+    };
 
     let Some((&selector, rest)) = data.split_first() else {
         return;
@@ -2773,13 +2888,49 @@ pub fn directstream_signaling_parse(data: &[u8]) {
         1 => {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
                 let _ = ClientSettings::from_json(&value);
-                let _ = ConnectionInfo::from_json(&value);
+                if let Ok(info) = ConnectionInfo::from_json(&value) {
+                    // oracle: reference Windows App 2.0.1750.0 DirectStream.dll as recorded in crates/ironrdp-directstream/PROTOCOL.md §Trouter push channel
+                    // A reconnection goes to the reconnect URL or the connect URL, which keeps its query until
+                    // `QUERY_FAILURES` quick failures in a row and loses it from then on.
+                    let mut reconnect = Reconnect::default();
+                    let full = reconnect.url(DEFAULT_CONNECT_URL, &info, 0);
+                    assert!(full == info.reconnect_url || full == DEFAULT_CONNECT_URL);
+                    // A client with no previous connection, such as one a `trouter.reconnect` event started, applies the
+                    // same query rule to the URL it was given.
+                    let given = info.reconnect_url.as_str();
+                    for failures in 0..=Reconnect::QUERY_FAILURES {
+                        let url = reconnect.url(DEFAULT_CONNECT_URL, &info, 0);
+                        let fresh = reconnect.fresh_url(given);
+                        if failures < Reconnect::QUERY_FAILURES {
+                            assert_eq!(url, full);
+                            assert_eq!(fresh, given);
+                        } else {
+                            assert_eq!(Some(url), full.split('?').next());
+                            assert_eq!(Some(fresh), given.split('?').next());
+                        }
+                        let _ = reconnect.next_delay(core::time::Duration::ZERO, 0);
+                    }
+                }
                 if let Some(answer) = ngc::find_sdp_answer(&value) {
                     let _ = DataAnswer::from_sdp(answer);
                 }
+                if let serde_json::Value::Array(args) = &value {
+                    let _ = ReconnectTarget::from_event_args(args);
+                }
+                let _ = ReconnectTarget::from_event_args(core::slice::from_ref(&value));
             }
             let _ = TrouterRequest::from_json(text);
             let _ = ngc::callback_name(text, "call");
+            let call_end = ngc::CallEnd::from_body(text);
+            let _ = (call_end.result_code(), call_end.name());
+            let _ = ngc::CallEnd::from_callback(text, "call", text);
+            let conversation_end = ngc::CallEnd::from_conversation_end_body(text);
+            let _ = (conversation_end.result_code(), conversation_end.name());
+            let _ = ngc::CallEnd::from_callback(
+                &ngc::conversation_link_path("call", ngc::CONVERSATION_END_CALLBACK),
+                "call",
+                text,
+            );
         }
         2 => {
             let Ok(frame) = Frame::parse(text) else {
@@ -2961,11 +3112,18 @@ pub fn directstream_media(data: &[u8]) {
 /// The input is a sequence of records: a selector byte, a big-endian 16-bit length, and that many packet bytes (fewer
 /// when the input ends first).
 /// The selector modulo 6 picks the profile (modulo 3) and SRTP or SRTCP.
+/// An SRTP record also goes through the packet transform of the profile, with the encrypted part starting at the
+/// selector's high nibble and the packet index, IV SSRC and authenticated rollover counter read from the packet's first
+/// 12 bytes.
 ///
 /// Nothing may panic, a fresh receiver must unprotect what a fresh sender protected into the same packet, and what a
 /// receiver keyed for the peer accepts must be what the peer's sender protected.
+/// The packet transform must unprotect what it protected with the same parameters, and AES-CM must refuse it under
+/// another authenticated rollover counter.
 pub fn srtp(data: &[u8]) {
-    use ironrdp_srtp::{DtlsSide, SrtcpReceiver, SrtcpSender, SrtpProfile, SrtpReceiver, SrtpSender};
+    use ironrdp_srtp::{
+        DtlsSide, SrtcpReceiver, SrtcpSender, SrtpError, SrtpPacketCipher, SrtpProfile, SrtpReceiver, SrtpSender,
+    };
 
     const PROFILES: [SrtpProfile; 3] = [
         SrtpProfile::Aes128CmHmacSha1_80,
@@ -2990,6 +3148,11 @@ pub fn srtp(data: &[u8]) {
     // Contexts that keep their sources, rollover counters and replay windows across records.
     let mut media_contexts = PROFILES.map(media_pair);
     let mut control_contexts = PROFILES.map(control_pair);
+    let ciphers = PROFILES.map(|profile| {
+        let material = material(profile);
+        let salt = &material[2 * profile.master_key_len()..][..profile.master_salt_len()];
+        SrtpPacketCipher::with_master_key(profile, &material[..profile.master_key_len()], salt).expect("SRTP keys")
+    });
 
     let mut rest = data;
     while let [selector, high, low, tail @ ..] = rest {
@@ -3017,6 +3180,33 @@ pub fn srtp(data: &[u8]) {
                     .expect("an SRTP packet the peer protected unprotects");
                 assert_eq!(unprotected, packet, "an SRTP round trip changed the packet");
             }
+
+            let cipher = &ciphers[index];
+            let word = |at: usize| {
+                packet
+                    .get(at..at + 4)
+                    .map_or(0, |bytes| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            };
+            let encrypt_from = usize::from(*selector >> 4).min(packet.len());
+            let packet_index = ((u64::from(word(0)) << 16) | u64::from(word(4) >> 16)) & ((1 << 48) - 1);
+            let (ssrc, auth_roc) = (word(8), word(4));
+            let _ = cipher.unprotect(packet, encrypt_from, ssrc, packet_index, auth_roc);
+            let protected = cipher
+                .protect(packet, encrypt_from, ssrc, packet_index, auth_roc)
+                .expect("an index below 2^48 and a packet as long as its clear part protect");
+            assert_eq!(protected.len(), packet.len() + cipher.tag_len());
+            assert_eq!(
+                cipher.unprotect(&protected, encrypt_from, ssrc, packet_index, auth_roc),
+                Ok(packet.to_vec()),
+                "an SRTP packet transform round trip changed the packet"
+            );
+            if profile == SrtpProfile::Aes128CmHmacSha1_80 {
+                assert_eq!(
+                    cipher.unprotect(&protected, encrypt_from, ssrc, packet_index, !auth_roc),
+                    Err(SrtpError::Authentication),
+                    "the HMAC-SHA1 tag ignored the authenticated rollover counter"
+                );
+            }
         } else {
             let (sender, receiver) = &mut control_contexts[index];
             let _ = receiver.unprotect(packet);
@@ -3036,5 +3226,23 @@ pub fn srtp(data: &[u8]) {
                 assert_eq!(unprotected, packet, "an SRTCP round trip changed the packet");
             }
         }
+    }
+}
+
+/// Decodes MS-RDPEWA messages from untrusted bytes: a request as the client does, and a `GET_CREDENTIALS` response as
+/// the server does, checking that a credential list that decodes survives an encode and decode unchanged.
+pub fn rdpewa_credentials(data: &[u8]) {
+    use ironrdp_rdpewa::{CredentialMetadata, RdpewaRequest, RdpewaResponse};
+
+    let _ = RdpewaRequest::decode(data);
+    if let Ok(response) = RdpewaResponse::decode(data) {
+        let _ = CredentialMetadata::decode_list(&response.payload);
+    }
+    if let Ok(credentials) = CredentialMetadata::decode_list(data) {
+        let payload = CredentialMetadata::encode_list(&credentials).expect("a decoded credential list encodes");
+        assert_eq!(
+            CredentialMetadata::decode_list(&payload).expect("an encoded credential list decodes"),
+            credentials
+        );
     }
 }
