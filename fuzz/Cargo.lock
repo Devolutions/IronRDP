@@ -702,6 +702,7 @@ dependencies = [
  "ironrdp-rdpexps",
  "ironrdp-rdpnano",
  "ironrdp-rdpnano-tokio",
+ "ironrdp-rdpsec",
  "ironrdp-rdpsnd",
  "ironrdp-rdptwain",
  "ironrdp-rdsext",
@@ -1020,6 +1021,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-rdpsec"
+version = "0.1.0"
+dependencies = [
+ "ironrdp-core",
+ "ironrdp-pdu",
+ "md-5",
+ "rc4",
+ "sha1 0.11.0",
+ "subtle",
+]
+
+[[package]]
 name = "ironrdp-rdpsnd"
 version = "0.11.1"
 dependencies = [
@@ -1067,6 +1080,7 @@ dependencies = [
  "ironrdp-graphics",
  "ironrdp-pdu",
  "ironrdp-rdpei",
+ "ironrdp-rdpsec",
  "ironrdp-svc",
  "tracing",
 ]
@@ -1098,6 +1112,7 @@ dependencies = [
  "bitflags",
  "ironrdp-core",
  "ironrdp-pdu",
+ "ironrdp-rdpsec",
 ]
 
 [[package]]

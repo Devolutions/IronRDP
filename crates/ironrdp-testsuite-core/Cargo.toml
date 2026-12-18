@@ -37,6 +37,7 @@ openh264 = { version = "0.9", optional = true, default-features = false, feature
 visibility = { version = "0.1", optional = true }
 
 [dev-dependencies]
+ironrdp-rdpsec.path = "../ironrdp-rdpsec"
 anyhow = "1"
 async-trait = "0.1"
 expect-test.workspace = true
@@ -104,9 +105,11 @@ ironrdp-session = { path = "../ironrdp-session", features = ["qoi", "qoiz-zrip",
 ironrdp-cfg.path = "../ironrdp-cfg"
 ironrdp-propertyset.path = "../ironrdp-propertyset"
 ironrdp-rdpfile.path = "../ironrdp-rdpfile"
+md5 = { package = "md-5", version = "0.10" }
 png = "0.18"
 pretty_assertions = "1.4"
 proptest.workspace = true
+rc4 = "0.2"
 rstest.workspace = true
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt", "io-util", "sync", "test-util"] }
