@@ -28200,6 +28200,43 @@ try {
         std::fs::remove_dir_all(folder).unwrap();
     }
 
+    // oracle: regression #2872, a stalled pipe must surface a timeout rather than a successful stop.
+    #[test]
+    #[ignore = "requires MSRDPEX_XMF_DLL pointing to a matching Cadeau xmf.dll"]
+    fn msrdpex_stalled_webm_pipe_reports_recording_timeout() {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        use windows::Win32::Foundation::ERROR_TIMEOUT;
+
+        let control = windows_core::ComObject::new(Control::new());
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        let instance: msrdpex::IMsRdpExInstance = control.to_interface();
+        let name = format!("ironrdpax-stalled-{:?}", GUID::new().unwrap());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _server = {
+            let _guard = runtime.enter();
+            ServerOptions::new()
+                .in_buffer_size(4096)
+                .create(format!(r"\\.\pipe\{name}"))
+                .unwrap()
+        };
+        let mut pipe = variant_bstr(name);
+        unsafe { extended.put_Property(BSTR::from("RecordingPipeName").as_ptr(), &mut pipe) }.unwrap();
+        free_owned_bstr_variant(&mut pipe);
+        unsafe { instance.SetVideoRecordingEnabled(true) }.unwrap();
+        // Noise keeps the encoded frame larger than the pipe even at low quality.
+        let pixels = (0..640 * 480u32).map(|i| i.wrapping_mul(0x9e37_79b9)).collect();
+        control.present_frame(FrameUpdate::full(pixels, 640, 480).unwrap());
+        let timeout = HRESULT::from_win32(ERROR_TIMEOUT.0);
+        let error = unsafe { instance.SetVideoRecordingEnabled(false) }.unwrap_err();
+        assert_eq!(error.code(), timeout);
+        let mut status = VARIANT::default();
+        unsafe { extended.get_Property(BSTR::from("RecordingError").as_ptr(), &mut status) }.unwrap();
+        assert_eq!(variant_i32_value(&status, ptr::null_mut()).unwrap(), timeout.0);
+    }
+
     #[test]
     // oracle: MsRdpEx ApiHooks.cpp sends a move and return or a balanced F15 pair only during a session.
     fn msrdpex_jiggler_sends_balanced_input() {

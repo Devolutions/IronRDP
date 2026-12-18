@@ -104,7 +104,8 @@ Set each output switch to false to stop and finalize it, or disconnect to finali
 Changing an output switch closes the current segment.
 Stop both before changing destination or encoding settings, or before disabling the mirror.
 The worker queues two frames; under load it skips excess video frames but reports an error rather than silently omitting bitmap dumps.
-Check the setter HRESULT and `RecordingError`; pipe writes time out after two seconds.
+Each pipe write must complete before recording can finish.
+If a write takes longer than two seconds, the control cancels it and reports `HRESULT_FROM_WIN32(ERROR_TIMEOUT)` through `RecordingError` and the stop call.
 An output failure stops both outputs but keeps the mirror enabled.
 Turn the failed output off and select a fresh session ID before retrying disk output.
 

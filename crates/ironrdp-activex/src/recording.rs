@@ -2,12 +2,15 @@
 
 use std::fs::{self, File};
 use std::io::{self, Seek as _, Write as _};
+use std::os::windows::fs::OpenOptionsExt as _;
+use std::os::windows::io::AsRawHandle as _;
 use std::sync::atomic::AtomicI32;
 use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::io::AsyncWriteExt as _;
-use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+use windows::Win32::Foundation::{ERROR_IO_PENDING, ERROR_TIMEOUT, HANDLE, WAIT_TIMEOUT};
+use windows::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, SECURITY_IDENTIFICATION, WriteFile};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED};
 
 use super::*;
 
@@ -377,36 +380,97 @@ fn write_bitmap(path: &Path, frame: &Sample) -> io::Result<()> {
     file.write_all(&frame.pixels)
 }
 
-struct Pipe {
-    client: NamedPipeClient,
-    runtime: tokio::runtime::Runtime,
-}
+struct Pipe(File);
 
 impl Pipe {
     fn connect(name: &str) -> io::Result<Self> {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        let client = {
-            let _guard = runtime.enter();
-            ClientOptions::new()
-                .read(false)
-                .write(true)
-                .open(format!(r"\\.\pipe\{name}"))?
-        };
-        Ok(Self { client, runtime })
+        File::options()
+            .write(true)
+            .custom_flags(FILE_FLAG_OVERLAPPED.0)
+            .security_qos_flags(SECURITY_IDENTIFICATION.0)
+            .open(format!(r"\\.\pipe\{name}"))
+            .map(Self)
     }
 }
 
 impl io::Write for Pipe {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(2), self.client.write_all(buf))
-                .await
-                .map_err(|_| io::ErrorKind::TimedOut)??;
-            Ok(buf.len())
-        })
+        let handle = HANDLE(self.0.as_raw_handle());
+        let mut operation = OVERLAPPED::default();
+        let mut written = 0;
+        // The recording worker issues one write at a time, so the pipe handle itself signals completion.
+        // A queued write is not a completed write, even for the last WebM chunk.
+        unsafe {
+            if let Err(error) = WriteFile(handle, Some(buf), None, Some(&raw mut operation))
+                && error.code() != HRESULT::from_win32(ERROR_IO_PENDING.0)
+            {
+                return Err(error.into());
+            }
+            if let Err(error) = GetOverlappedResultEx(handle, &raw const operation, &mut written, 2000, false) {
+                // Cancellation can race completion; keep both borrowed buffers alive until Windows releases them.
+                let _ = CancelIoEx(handle, Some(&raw const operation));
+                let _ = GetOverlappedResult(handle, &raw const operation, &mut written, true);
+                if error.code() == HRESULT::from_win32(WAIT_TIMEOUT.0) {
+                    return Err(io::Error::from_raw_os_error(ERROR_TIMEOUT.0 as i32));
+                }
+                return Err(error.into());
+            }
+        }
+        Ok(written as usize)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        self.0.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncReadExt as _;
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    use super::*;
+
+    // oracle: regression #2872, the last write must complete before the recorder reports success.
+    #[test]
+    fn msrdpex_pipe_waits_for_a_slow_reader_before_finishing() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let name = format!("ironrdpax-slow-{:?}", GUID::new().unwrap());
+        let mut server = {
+            let _guard = runtime.enter();
+            ServerOptions::new()
+                .in_buffer_size(4096)
+                .create(format!(r"\\.\pipe\{name}"))
+                .unwrap()
+        };
+        let payload = vec![0x5a; 1024 * 1024];
+        let (finished, result) = std_mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut pipe = Pipe::connect(&name).unwrap();
+                pipe.write_all(&payload).unwrap();
+                pipe.flush().unwrap();
+                finished.send(()).unwrap();
+            });
+            runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), server.connect())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let premature = result.try_recv().is_ok();
+                let mut received = Vec::new();
+                tokio::time::timeout(Duration::from_secs(5), server.read_to_end(&mut received))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(!premature, "reported success while the last write was pending");
+                assert_eq!(received.len(), payload.len());
+                assert!(received == payload);
+            });
+        });
     }
 }
