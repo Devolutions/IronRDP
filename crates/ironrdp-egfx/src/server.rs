@@ -2173,17 +2173,11 @@ impl GraphicsPipelineServer {
         regions: &[Avc420Region],
         timestamp_ms: u32,
     ) -> Result<u32, FrameSubmissionError> {
-        if regions
-            .iter()
-            .any(|region| Self::avc_region_args_refusal(region).is_some())
-        {
+        if !Self::avc_regions_args_valid(regions) {
             return Err(FrameSubmissionError::InvalidFrame);
         }
         let surface = self.prepare_submission(surface_id, false)?;
-        if !regions
-            .iter()
-            .all(|region| Self::rect_fits_surface(&surface, &region.to_rectangle()))
-        {
+        if !Self::avc_regions_fit_surface(&surface, regions) {
             return Err(FrameSubmissionError::InvalidFrame);
         }
         Ok(self.queue_avc420_frame(&surface, h264_data, regions, None, timestamp_ms))
@@ -2213,11 +2207,7 @@ impl GraphicsPipelineServer {
         alpha_region: ExclusiveRectangle,
         timestamp_ms: u32,
     ) -> Result<u32, FrameSubmissionError> {
-        if !Self::alpha_args_valid(&alpha_region, alpha)
-            || regions
-                .iter()
-                .any(|region| Self::avc_region_args_refusal(region).is_some())
-        {
+        if !Self::alpha_args_valid(&alpha_region, alpha) || !Self::avc_regions_args_valid(regions) {
             return Err(FrameSubmissionError::InvalidFrame);
         }
         let surface = self.prepare_with(surface_id, |server| {
@@ -2229,9 +2219,7 @@ impl GraphicsPipelineServer {
         })?;
         if surface.pixel_format != PixelFormat::ARgb
             || !Self::rect_fits_surface(&surface, &alpha_region)
-            || !regions
-                .iter()
-                .all(|region| Self::rect_fits_surface(&surface, &region.to_rectangle()))
+            || !Self::avc_regions_fit_surface(&surface, regions)
         {
             return Err(FrameSubmissionError::InvalidFrame);
         }
@@ -2290,8 +2278,8 @@ impl GraphicsPipelineServer {
     /// Queue an H.264 AVC444 frame for transmission with a typed rejection.
     ///
     /// AVC444 uses two streams: luma (Y) and chroma (UV).
-    /// Set `chroma_data` to `None` for luma-only transmission.
-    /// Rejects empty, inverted, or out-of-bounds regions before queuing any PDUs.
+    /// Pass both `chroma_data` and `chroma_regions` for luma-and-chroma, or `None` for both for luma-only transmission.
+    /// Rejects half-specified chroma pairs, empty region lists, and empty, inverted, or out-of-bounds regions.
     /// Rejects QP or quality values outside [MS-RDPEGFX 2.2.4.4.2] "RDPGFX_AVC420_QUANT_QUALITY".
     ///
     /// [MS-RDPEGFX 2.2.4.4.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/bc54993f-2e3c-4285-b32b-58a4bf4cb02e
@@ -2304,12 +2292,13 @@ impl GraphicsPipelineServer {
         chroma_regions: Option<&[Avc420Region]>,
         timestamp_ms: u32,
     ) -> Result<u32, FrameSubmissionError> {
-        let (encoding, stream2_data, stream2_regions) =
-            if let (Some(chroma_data), Some(chroma_regions)) = (chroma_data, chroma_regions) {
+        let (encoding, stream2_data, stream2_regions) = match (chroma_data, chroma_regions) {
+            (Some(chroma_data), Some(chroma_regions)) => {
                 (Encoding::LUMA_AND_CHROMA, Some(chroma_data), Some(chroma_regions))
-            } else {
-                (Encoding::LUMA, None, None)
-            };
+            }
+            (None, None) => (Encoding::LUMA, None, None),
+            _ => return Err(FrameSubmissionError::InvalidFrame),
+        };
 
         self.try_send_avc444_frame_with_encoding(
             Codec1Type::Avc444,
@@ -2377,7 +2366,7 @@ impl GraphicsPipelineServer {
 
     /// Queue an AVC444v2 frame with a typed submission rejection.
     ///
-    /// Rejects empty, inverted, or out-of-bounds regions before queuing any PDUs.
+    /// Rejects empty region lists and empty, inverted, or out-of-bounds regions before queuing any PDUs.
     /// Rejects QP or quality values outside [MS-RDPEGFX 2.2.4.4.2] "RDPGFX_AVC420_QUANT_QUALITY".
     ///
     /// [MS-RDPEGFX 2.2.4.4.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/bc54993f-2e3c-4285-b32b-58a4bf4cb02e
@@ -2433,18 +2422,16 @@ impl GraphicsPipelineServer {
             return Err(FrameSubmissionError::InvalidFrame);
         }
         let stream2_regions = stream2.map_or(&[][..], |(regions, _)| regions);
-        if stream1_regions
-            .iter()
-            .chain(stream2_regions)
-            .any(|region| Self::avc_region_args_refusal(region).is_some())
+        if stream1_regions.is_empty()
+            || stream2.is_some_and(|(regions, _)| regions.is_empty())
+            || !Self::avc_regions_args_valid(stream1_regions)
+            || !Self::avc_regions_args_valid(stream2_regions)
         {
             return Err(FrameSubmissionError::InvalidFrame);
         }
         let surface = self.prepare_submission(surface_id, true)?;
-        if !stream1_regions
-            .iter()
-            .chain(stream2_regions)
-            .all(|region| Self::rect_fits_surface(&surface, &region.to_rectangle()))
+        if !Self::avc_regions_fit_surface(&surface, stream1_regions)
+            || !Self::avc_regions_fit_surface(&surface, stream2_regions)
         {
             return Err(FrameSubmissionError::InvalidFrame);
         }
@@ -2534,6 +2521,20 @@ impl GraphicsPipelineServer {
             return Some("AVC QP or quality is out of range");
         }
         None
+    }
+
+    /// Returns whether every AVC region has positive extents and in-range QP and quality values.
+    fn avc_regions_args_valid(regions: &[Avc420Region]) -> bool {
+        regions
+            .iter()
+            .all(|region| Self::avc_region_args_refusal(region).is_none())
+    }
+
+    /// Returns whether every AVC region is non-empty and fits inside `surface`.
+    fn avc_regions_fit_surface(surface: &Surface, regions: &[Avc420Region]) -> bool {
+        regions
+            .iter()
+            .all(|region| Self::rect_fits_surface(surface, &region.to_rectangle()))
     }
 
     /// Why the regions of one AVC420 tile or one AVC444 sub-stream can't be sent
