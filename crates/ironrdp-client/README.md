@@ -82,6 +82,12 @@ The account realm must be DNS-resolvable; SAM/NetBIOS identities require an expl
 Unsupported builds, invalid policies, insecure transports, RDCleanPath, VMConnect, and automatic reconnect fail rather than downgrading authentication.
 The feature is off by default and is not included in `all`.
 
+The optional `native-sspi` feature authenticates CredSSP and the RD Gateway with the Windows SSPI instead of the sspi crate on Windows.
+It changes the default of `ConfigBuilder::with_sspi_backend`, which selects `SspiBackend::Sspi` or `SspiBackend::Windows` per connection.
+The Windows SSPI uses the same security packages as sspi would, locates the KDC itself, ignores KDC proxy settings, and signs in with a smart card only through the card's minidriver.
+It does not support Remote Credential Guard.
+The feature is off by default and is not included in `all`.
+
 The optional `camera` feature enables MS-RDPECAM camera redirection, selected with `ConfigBuilder::with_cameras` or the `camerastoredirect` `.rdp` property.
 Capture uses Media Foundation and is only available on Windows; cameras attached or removed during the session are advertised or withdrawn as they come and go.
 Raw camera frames are encoded to H.264 unless the camera produces H.264 or MJPEG itself or `CameraConfig::encode_video` is off.

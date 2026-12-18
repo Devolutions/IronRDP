@@ -3639,6 +3639,14 @@ fn build_connector(
         connector = connector.with_restricted_admin()?;
     }
 
+    // UNTESTED: the test suites build the client without `native-sspi`, so nothing checks that selecting the Windows
+    // SSPI reaches CredSSP.
+    // Every connection attempt, including reconnection and redirection, must build its connector here.
+    #[cfg(all(windows, feature = "native-sspi"))]
+    if config.sspi_backend == crate::config::SspiBackend::Windows {
+        connector = connector.with_credssp_security_provider(Arc::new(ironrdp_sspi_native::WindowsSspi));
+    }
+
     #[cfg(feature = "entra-auth")]
     if config.entra_auth.is_some() {
         connector = connector.with_entra_auth();
@@ -4376,7 +4384,10 @@ fn gateway_connect_target(config: &Config, gw: &crate::config::GatewayConfig) ->
         gw_user: gw.username.clone(),
         gw_pass: gw.password.clone(),
         smart_card: gw.smart_card.clone(),
-        sspi_backend: ironrdp_mstsgu::GwSspiBackend::Sspi,
+        sspi_backend: match config.sspi_backend {
+            crate::config::SspiBackend::Sspi => ironrdp_mstsgu::GwSspiBackend::Sspi,
+            crate::config::SspiBackend::Windows => ironrdp_mstsgu::GwSspiBackend::Windows,
+        },
         server: config.destination.name().to_owned(),
     }
 }

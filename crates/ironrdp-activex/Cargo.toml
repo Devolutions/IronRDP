@@ -18,6 +18,10 @@ name = "ironrdpax"
 crate-type = ["cdylib", "rlib"]
 doctest = false
 
+[features]
+# Authenticate CredSSP and the gateway with the Windows SSPI instead of the sspi crate.
+native-sspi = ["ironrdp-client/native-sspi"]
+
 [target.'cfg(windows)'.dependencies]
 anyhow = "1"
 base64 = "0.22"

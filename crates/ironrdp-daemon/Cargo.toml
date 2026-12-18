@@ -14,6 +14,8 @@ categories.workspace = true
 
 [features]
 remote-guard = ["ironrdp-client/remote-guard"]
+# Authenticate CredSSP and the gateway with the Windows SSPI instead of the sspi crate.
+native-sspi = ["ironrdp-client/native-sspi"]
 # Teams media optimization for sessions whose `ironrdp_teams` property asks for it, with the call video drawn into
 # the frames the daemon serves.
 teams = [

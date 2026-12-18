@@ -3088,6 +3088,7 @@ dependencies = [
  "ironrdp-rdsext",
  "ironrdp-rdsext-native",
  "ironrdp-session",
+ "ironrdp-sspi-native",
  "ironrdp-svc",
  "ironrdp-teamsredir-native",
  "ironrdp-tls",
