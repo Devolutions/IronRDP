@@ -33,6 +33,14 @@ const MAX_BITRATE_BPS: i32 = 25_000_000;
 /// Quantization parameter reported in `RDPGFX_AVC420_QUANT_QUALITY` metadata (MS-RDPEGFX 2.2.4.4.2).
 pub(crate) const AVC420_QP: u8 = 22;
 
+/// Minimum 16-pixel aligned dimensions Apple Silicon VideoToolbox encodes without padding the SPS.
+///
+/// Below 192x96, hardware VideoToolbox pads the coded H.264 macroblock grid up to 192x96 and emits
+/// SPS cropping, which exceeds the EGFX surface size and causes `mstsc.exe` to reject the PDU with
+/// `GfxEventDecodingW2S1PduFailed`.
+pub(crate) const MIN_ENCODED_WIDTH: u32 = 192;
+pub(crate) const MIN_ENCODED_HEIGHT: u32 = 96;
+
 type OsStatus = i32;
 type VtCompressionOutputCallback = unsafe extern "C" fn(
     output_callback_refcon: *mut c_void,
@@ -143,10 +151,18 @@ impl Drop for VideoEncoder {
 }
 
 impl VideoEncoder {
+    /// Reports whether a window of `width` by `height` pixels can use AVC420 without SPS padding.
+    pub(crate) fn supports_window(width: u32, height: u32) -> bool {
+        MIN_ENCODED_WIDTH <= width.next_multiple_of(16) && MIN_ENCODED_HEIGHT <= height.next_multiple_of(16)
+    }
+
     pub(crate) fn new(width: u32, height: u32) -> anyhow::Result<Self> {
         ensure!(
-            width != 0 && height != 0 && width.is_multiple_of(16) && height.is_multiple_of(16),
-            "H.264 encoder dimensions must be non-zero multiples of 16, got {width}x{height}"
+            MIN_ENCODED_WIDTH <= width
+                && MIN_ENCODED_HEIGHT <= height
+                && width.is_multiple_of(16)
+                && height.is_multiple_of(16),
+            "H.264 encoder dimensions must be multiples of 16 at least {MIN_ENCODED_WIDTH}x{MIN_ENCODED_HEIGHT}, got {width}x{height}"
         );
         let width_i32 = i32::try_from(width).context("encoder width exceeds i32")?;
         let height_i32 = i32::try_from(height).context("encoder height exceeds i32")?;
@@ -953,5 +969,44 @@ mod tests {
         assert!(third.is_key_frame);
         let third_types: Vec<u8> = NalUnits::new(&third.annex_b).filter_map(nal_unit_type).collect();
         assert!(third_types.contains(&7) && third_types.contains(&8) && third_types.contains(&5));
+    }
+
+    // oracle: spec MS-RDPEGFX §2.2.4.4 (coded bitstream dimensions match the 16-pixel aligned surface)
+    #[test]
+    fn videotoolbox_rejects_undersized_surfaces_and_encodes_minimum_without_padding() {
+        assert!(!VideoEncoder::supports_window(132, 40));
+        assert!(!VideoEncoder::supports_window(176, 96));
+        assert!(!VideoEncoder::supports_window(192, 80));
+        assert!(VideoEncoder::supports_window(177, 81));
+        assert!(VideoEncoder::supports_window(MIN_ENCODED_WIDTH, MIN_ENCODED_HEIGHT));
+
+        assert!(VideoEncoder::new(144, 48).is_err());
+        assert!(VideoEncoder::new(176, 96).is_err());
+        assert!(VideoEncoder::new(192, 80).is_err());
+
+        let mut encoder = VideoEncoder::new(MIN_ENCODED_WIDTH, MIN_ENCODED_HEIGHT)
+            .expect("create minimum-size VideoToolbox H.264 encoder");
+        let mut raw: *mut CVPixelBuffer = core::ptr::null_mut();
+        // SAFETY: Output pointer is valid; null attributes use default NV12 full-range pixel buffer.
+        let status = unsafe {
+            CVPixelBufferCreate(
+                None,
+                usize::try_from(MIN_ENCODED_WIDTH).unwrap(),
+                usize::try_from(MIN_ENCODED_HEIGHT).unwrap(),
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                None,
+                NonNull::from(&mut raw),
+            )
+        };
+        assert_eq!(status, kCVReturnSuccess);
+        // SAFETY: `CVPixelBufferCreate` returned a retained pixel buffer.
+        let buffer = unsafe { CFRetained::from_raw(NonNull::new(raw).unwrap()) };
+
+        let frame = encoder.encode(&buffer).expect("encode minimum-size IDR frame");
+        let sps = NalUnits::new(&frame.annex_b)
+            .find(|nalu| nal_unit_type(nalu) == Some(7))
+            .expect("minimum-size IDR must include SPS");
+        let parsed = SequenceParameterSet::parse(sps).expect("parse minimum-size SPS");
+        assert_eq!((parsed.width, parsed.height), (MIN_ENCODED_WIDTH, MIN_ENCODED_HEIGHT));
     }
 }

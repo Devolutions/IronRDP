@@ -1,3 +1,4 @@
+use core::ptr::NonNull;
 use std::sync::{Arc, Mutex, Once, Weak};
 
 use anyhow::{Context as _, anyhow, bail, ensure};
@@ -6,14 +7,15 @@ use dispatch2::{DispatchQueue, DispatchQueueAttr};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread as _, DefinedClass as _, define_class, msg_send};
-use objc2_core_foundation::{CFArray, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFArray, CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGDataProvider, CGImage, CGPreflightScreenCaptureAccess, kCGDisplayStreamYCbCrMatrix_ITU_R_709_2,
+    CGDataProvider, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGPreflightScreenCaptureAccess,
+    kCGDisplayStreamYCbCrMatrix_ITU_R_709_2,
 };
 use objc2_core_media::CMSampleBuffer;
 use objc2_core_video::{
-    CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRow,
-    CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetDataSize, CVPixelBufferGetHeight,
+    CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane,
+    CVPixelBufferGetBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetDataSize, CVPixelBufferGetHeight,
     CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth,
     CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
     kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
@@ -38,7 +40,7 @@ pub(crate) enum CaptureFormat {
 }
 
 /// Thread-safe handle to an immutable ScreenCaptureKit `CVPixelBuffer`.
-pub(crate) struct RetainedPixelBuffer(objc2_core_foundation::CFRetained<CVPixelBuffer>);
+pub(crate) struct RetainedPixelBuffer(CFRetained<CVPixelBuffer>);
 
 // SAFETY: ScreenCaptureKit delivers a distinct read-only `CVPixelBuffer` per sample callback and never
 // mutates it afterwards; VideoToolbox and CoreVideo accept retained `CVPixelBuffer`s from any thread.
@@ -216,6 +218,34 @@ impl WindowStream {
         }
     }
 
+    fn publish_initial_avc(&self, alpha: Vec<u8>, video: Option<(VideoFrame, Option<(u64, u64)>)>) {
+        if let Ok(mut frames) = self.frames.lock()
+            && frames.failure.is_none()
+        {
+            frames.alpha = Some(alpha);
+            // Keep `display_time == 0` so the first live SCStream sample always supersedes the seed.
+            if frames.display_time == 0
+                && frames.latest_video.is_none()
+                && let Some((frame, digest)) = video
+            {
+                frames.last_video_digest = digest;
+                frames.latest_video = Some(frame);
+            }
+            frames.ready.notify_one();
+        }
+    }
+
+    fn publish_initial_bgra(&self, image: Capture) {
+        if let Ok(mut frames) = self.frames.lock()
+            && frames.failure.is_none()
+            && frames.display_time == 0
+            && frames.latest.is_none()
+        {
+            frames.latest = Some(image);
+            frames.ready.notify_one();
+        }
+    }
+
     pub(crate) fn failure(&self) -> Option<String> {
         self.frames.lock().ok()?.failure.clone()
     }
@@ -378,9 +408,7 @@ impl WindowStream {
         // UNTESTED: Close a window or disconnect during startup and check that its stream releases its buffers.
         // SAFETY: The stream has an output and ScreenCaptureKit copies the completion block.
         unsafe { stream.startCaptureWithCompletionHandler(Some(&started)) };
-        if self.format == CaptureFormat::Avc420 {
-            self.capture_initial_alpha(&filter)?;
-        }
+        self.capture_initial_frame(&filter)?;
         let running = Running {
             stream,
             _output: output,
@@ -392,8 +420,13 @@ impl WindowStream {
         Ok(())
     }
 
-    /// Captures the window's opacity plane once so an `ARgb` H.264 surface preserves macOS rounded corners.
-    fn capture_initial_alpha(self: &Arc<Self>, filter: &SCContentFilter) -> anyhow::Result<()> {
+    /// Captures a one-shot window image at stream startup.
+    ///
+    /// Static or suspended macOS windows (such as modal sheets or floating chrome) can emit only
+    /// `SCFrameStatus::Idle` or `SCFrameStatus::Suspended` until redrawn, so this seeds frame 0
+    /// alongside the `ARgb` rounded-corner opacity plane whenever `SCStream` has not yet delivered
+    /// a live `Complete` sample.
+    fn capture_initial_frame(self: &Arc<Self>, filter: &SCContentFilter) -> anyhow::Result<()> {
         let width = usize::try_from(self.width)?;
         let height = usize::try_from(self.height)?;
         let config = stream_config(width, height, false);
@@ -414,25 +447,54 @@ impl WindowStream {
         let on_image = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
             let Some(owner) = owner.upgrade() else { return };
             // SAFETY: ScreenCaptureKit lends the non-null image for the duration of this callback.
-            let alpha = unsafe { image.as_ref() }.and_then(|img| extract_alpha_plane(img, width, height));
-            let alpha = match alpha {
-                Some(alpha) => alpha,
-                None => {
-                    // SAFETY: ScreenCaptureKit lends the non-null error for the duration of this callback.
-                    let reason = unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string());
-                    tracing::debug!(
-                        id,
-                        ?reason,
-                        "Initial window alpha capture unavailable; defaulting opaque"
-                    );
-                    vec![0xFF; width.saturating_mul(height)]
+            let image = unsafe { image.as_ref() };
+            match owner.format {
+                CaptureFormat::Avc420 => {
+                    let needs_video = owner.frames.lock().ok().is_some_and(|frames| {
+                        frames.failure.is_none() && frames.display_time == 0 && frames.latest_video.is_none()
+                    });
+                    let alpha = image.and_then(|img| extract_alpha_plane(img, width, height));
+                    let alpha = match alpha {
+                        Some(alpha) => alpha,
+                        None => {
+                            // SAFETY: ScreenCaptureKit lends the non-null error for the duration of this callback.
+                            let reason = unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string());
+                            tracing::debug!(
+                                id,
+                                ?reason,
+                                "Initial window capture unavailable; defaulting alpha opaque"
+                            );
+                            vec![0xFF; width.saturating_mul(height)]
+                        }
+                    };
+                    let video = if needs_video {
+                        image.and_then(|img| {
+                            cgimage_to_nv12(
+                                img,
+                                owner.width,
+                                owner.height,
+                                owner.aligned_width,
+                                owner.aligned_height,
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    owner.publish_initial_avc(alpha, video);
                 }
-            };
-            if let Ok(mut frames) = owner.frames.lock()
-                && frames.failure.is_none()
-            {
-                frames.alpha = Some(alpha);
-                frames.ready.notify_one();
+                CaptureFormat::Bgra => {
+                    let needs_bgra = owner.frames.lock().ok().is_some_and(|frames| {
+                        frames.failure.is_none() && frames.display_time == 0 && frames.latest.is_none()
+                    });
+                    if needs_bgra && let Some(bgra) = image.and_then(|img| extract_bgra(img, width, height)) {
+                        owner.publish_initial_bgra(Capture {
+                            id: owner.id,
+                            width: owner.width,
+                            height: owner.height,
+                            bgra,
+                        });
+                    }
+                }
             }
         });
         // SAFETY: The filter, configuration, and handler are valid for the asynchronous capture request.
@@ -766,13 +828,85 @@ struct Frames {
     failure: Option<String>,
 }
 
-fn extract_alpha_plane(image: &CGImage, expected_w: usize, expected_h: usize) -> Option<Vec<u8>> {
+#[derive(Clone, Copy)]
+struct ChannelOrder {
+    r: usize,
+    g: usize,
+    b: usize,
+    a: usize,
+    has_alpha: bool,
+}
+
+fn cgimage_channel_order(image: &CGImage) -> Option<ChannelOrder> {
+    let alpha_info = CGImage::alpha_info(Some(image));
+    let byte_order = CGImage::byte_order_info(Some(image));
+    let (alpha_first, has_alpha) = match alpha_info {
+        CGImageAlphaInfo::PremultipliedFirst | CGImageAlphaInfo::First => (true, true),
+        CGImageAlphaInfo::NoneSkipFirst => (true, false),
+        CGImageAlphaInfo::PremultipliedLast | CGImageAlphaInfo::Last => (false, true),
+        CGImageAlphaInfo::NoneSkipLast => (false, false),
+        _ => return None,
+    };
+    let little = match byte_order {
+        CGImageByteOrderInfo::Order32Little => true,
+        CGImageByteOrderInfo::Order32Big | CGImageByteOrderInfo::OrderDefault => false,
+        _ => return None,
+    };
+    Some(match (little, alpha_first) {
+        // Little-endian ARGB in a u32 is [B, G, R, A] in memory.
+        (true, true) => ChannelOrder {
+            b: 0,
+            g: 1,
+            r: 2,
+            a: 3,
+            has_alpha,
+        },
+        // Little-endian RGBA in a u32 is [A, B, G, R] in memory.
+        (true, false) => ChannelOrder {
+            a: 0,
+            b: 1,
+            g: 2,
+            r: 3,
+            has_alpha,
+        },
+        // Big-endian ARGB is [A, R, G, B] in memory.
+        (false, true) => ChannelOrder {
+            a: 0,
+            r: 1,
+            g: 2,
+            b: 3,
+            has_alpha,
+        },
+        // Big-endian RGBA is [R, G, B, A] in memory.
+        (false, false) => ChannelOrder {
+            r: 0,
+            g: 1,
+            b: 2,
+            a: 3,
+            has_alpha,
+        },
+    })
+}
+
+fn with_cgimage_bytes<R>(
+    image: &CGImage,
+    expected_w: usize,
+    expected_h: usize,
+    f: impl FnOnce(&[u8], usize, ChannelOrder) -> Option<R>,
+) -> Option<R> {
     let width = CGImage::width(Some(image));
     let height = CGImage::height(Some(image));
     let stride = CGImage::bytes_per_row(Some(image));
-    if CGImage::bits_per_pixel(Some(image)) != 32 || width != expected_w || height != expected_h {
+    if CGImage::bits_per_pixel(Some(image)) != 32
+        || CGImage::bits_per_component(Some(image)) != 8
+        || width != expected_w
+        || height != expected_h
+        || width == 0
+        || height == 0
+    {
         return None;
     }
+    let order = cgimage_channel_order(image)?;
     let row_bytes = width.checked_mul(4)?;
     let total_bytes = stride.checked_mul(height)?;
     if stride < row_bytes {
@@ -787,14 +921,238 @@ fn extract_alpha_plane(image: &CGImage, expected_w: usize, expected_h: usize) ->
     }
     // SAFETY: `data` is retained for this function and owns `len >= total_bytes` immutable bytes.
     let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
-    let mut alpha = Vec::with_capacity(width.checked_mul(height)?);
-    for y in 0..height {
-        let row = &bytes[y * stride..y * stride + row_bytes];
-        for pixel in row.chunks_exact(4) {
-            alpha.push(pixel[3]);
+    f(bytes, stride, order)
+}
+
+fn extract_alpha_plane(image: &CGImage, expected_w: usize, expected_h: usize) -> Option<Vec<u8>> {
+    with_cgimage_bytes(image, expected_w, expected_h, |bytes, stride, order| {
+        let pixels = expected_w.checked_mul(expected_h)?;
+        if !order.has_alpha {
+            return Some(vec![0xFF; pixels]);
         }
+        let row_bytes = expected_w.checked_mul(4)?;
+        let mut alpha = Vec::with_capacity(pixels);
+        for y in 0..expected_h {
+            let row = &bytes[y * stride..y * stride + row_bytes];
+            for pixel in row.chunks_exact(4) {
+                alpha.push(pixel[order.a]);
+            }
+        }
+        Some(alpha)
+    })
+}
+
+fn extract_bgra(image: &CGImage, expected_w: usize, expected_h: usize) -> Option<Vec<u8>> {
+    with_cgimage_bytes(image, expected_w, expected_h, |bytes, stride, order| {
+        let row_bytes = expected_w.checked_mul(4)?;
+        let mut bgra = Vec::with_capacity(row_bytes.checked_mul(expected_h)?);
+        let already_bgra = order.b == 0 && order.g == 1 && order.r == 2 && order.a == 3 && order.has_alpha;
+        for y in 0..expected_h {
+            let row = &bytes[y * stride..y * stride + row_bytes];
+            if already_bgra {
+                bgra.extend_from_slice(row);
+            } else {
+                for pixel in row.chunks_exact(4) {
+                    let a = if order.has_alpha { pixel[order.a] } else { 0xFF };
+                    bgra.extend_from_slice(&[pixel[order.b], pixel[order.g], pixel[order.r], a]);
+                }
+            }
+        }
+        Some(bgra)
+    })
+}
+
+/// Converts a 32-bit `CGImage` into a 16-aligned full-range BT.709 NV12 (`420f`) `VideoFrame`
+/// using the [MS-RDPEGFX] §3.3.8.3.1 integer color conversion matrix.
+///
+/// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
+fn cgimage_to_nv12(
+    image: &CGImage,
+    width: u32,
+    height: u32,
+    aligned_width: u32,
+    aligned_height: u32,
+) -> Option<(VideoFrame, Option<(u64, u64)>)> {
+    let w = usize::try_from(width).ok()?;
+    let h = usize::try_from(height).ok()?;
+    let aligned_w = usize::try_from(aligned_width).ok()?;
+    let aligned_h = usize::try_from(aligned_height).ok()?;
+    if aligned_w < w || aligned_h < h || !aligned_w.is_multiple_of(2) || !aligned_h.is_multiple_of(2) {
+        return None;
     }
-    Some(alpha)
+    let buffer = with_cgimage_bytes(image, w, h, |bytes, stride, order| {
+        pixels_to_nv12_buffer(bytes, stride, order, w, h, aligned_w, aligned_h)
+    })?;
+    let digest = hash_nv12(&buffer, width, height);
+    Some((
+        VideoFrame {
+            width,
+            height,
+            aligned_width,
+            aligned_height,
+            buffer: RetainedPixelBuffer(buffer),
+        },
+        digest,
+    ))
+}
+
+fn pixels_to_nv12_buffer(
+    src: &[u8],
+    stride: usize,
+    order: ChannelOrder,
+    width: usize,
+    height: usize,
+    aligned_width: usize,
+    aligned_height: usize,
+) -> Option<CFRetained<CVPixelBuffer>> {
+    let mut raw: *mut CVPixelBuffer = core::ptr::null_mut();
+    // SAFETY: `raw` is a valid out pointer for a new 420f planar pixel buffer.
+    let status = unsafe {
+        CVPixelBufferCreate(
+            None,
+            aligned_width,
+            aligned_height,
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            None,
+            NonNull::from(&mut raw),
+        )
+    };
+    if status != kCVReturnSuccess {
+        return None;
+    }
+    // SAFETY: `CVPixelBufferCreate` returned a newly allocated retained pixel buffer.
+    let buffer = unsafe { CFRetained::from_raw(NonNull::new(raw)?) };
+    if CVPixelBufferGetPlaneCount(&buffer) < 2 {
+        return None;
+    }
+    let flags = CVPixelBufferLockFlags::empty();
+    // SAFETY: The locally owned buffer is unlocked before returning.
+    if unsafe { CVPixelBufferLockBaseAddress(&buffer, flags) } != kCVReturnSuccess {
+        return None;
+    }
+    let ok = write_locked_nv12(
+        &buffer,
+        src,
+        stride,
+        order,
+        width,
+        height,
+        aligned_width,
+        aligned_height,
+    );
+    // SAFETY: No plane references escape `write_locked_nv12`.
+    let unlocked = unsafe { CVPixelBufferUnlockBaseAddress(&buffer, flags) };
+    (ok && unlocked == kCVReturnSuccess).then_some(buffer)
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal planar pixel conversion helper")]
+fn write_locked_nv12(
+    buffer: &CVPixelBuffer,
+    src: &[u8],
+    stride: usize,
+    order: ChannelOrder,
+    width: usize,
+    height: usize,
+    aligned_width: usize,
+    aligned_height: usize,
+) -> bool {
+    let y_base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0).cast::<u8>();
+    let uv_base = CVPixelBufferGetBaseAddressOfPlane(buffer, 1).cast::<u8>();
+    let y_stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0);
+    let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1);
+    let y_rows = CVPixelBufferGetHeightOfPlane(buffer, 0);
+    let uv_rows = CVPixelBufferGetHeightOfPlane(buffer, 1);
+    let chroma_rows = aligned_height / 2;
+    if y_base.is_null()
+        || uv_base.is_null()
+        || y_stride < aligned_width
+        || uv_stride < aligned_width
+        || y_rows < aligned_height
+        || uv_rows < chroma_rows
+        || y_stride
+            .checked_mul(aligned_height)
+            .is_none_or(|n| isize::try_from(n).is_err())
+        || uv_stride
+            .checked_mul(chroma_rows)
+            .is_none_or(|n| isize::try_from(n).is_err())
+    {
+        return false;
+    }
+
+    let row_bytes = width * 4;
+    for y in 0..height {
+        let src_row = &src[y * stride..y * stride + row_bytes];
+        // SAFETY: `y < aligned_height <= y_rows`, so `y * y_stride` stays within the locked Y plane.
+        let dst_ptr = unsafe { y_base.add(y * y_stride) };
+        // SAFETY: `aligned_width <= y_stride`, and the Y plane is exclusively write-locked.
+        let dst_row = unsafe { core::slice::from_raw_parts_mut(dst_ptr, aligned_width) };
+        for (dst, pixel) in dst_row[..width].iter_mut().zip(src_row.chunks_exact(4)) {
+            let r = i32::from(pixel[order.r]);
+            let g = i32::from(pixel[order.g]);
+            let b = i32::from(pixel[order.b]);
+            *dst = u8::try_from(((54 * r + 183 * g + 18 * b) >> 8).clamp(0, 255)).expect("clamped u8");
+        }
+        dst_row[width..].fill(0);
+    }
+    for y in height..aligned_height {
+        // SAFETY: `y < aligned_height <= y_rows`, so `y * y_stride` stays within the locked Y plane.
+        let dst_ptr = unsafe { y_base.add(y * y_stride) };
+        // SAFETY: `aligned_width <= y_stride`, and the Y plane is exclusively write-locked.
+        let dst_row = unsafe { core::slice::from_raw_parts_mut(dst_ptr, aligned_width) };
+        dst_row.fill(0);
+    }
+
+    let active_chroma_h = height.div_ceil(2);
+    let active_chroma_w = width.div_ceil(2);
+    for cy in 0..active_chroma_h {
+        let y0 = cy * 2;
+        let y1 = (y0 + 1).min(height - 1);
+        let row0 = &src[y0 * stride..y0 * stride + row_bytes];
+        let row1 = &src[y1 * stride..y1 * stride + row_bytes];
+        // SAFETY: `cy < chroma_rows <= uv_rows`, so `cy * uv_stride` stays within the locked UV plane.
+        let dst_ptr = unsafe { uv_base.add(cy * uv_stride) };
+        // SAFETY: `aligned_width <= uv_stride`, and the UV plane is exclusively write-locked.
+        let dst_row = unsafe { core::slice::from_raw_parts_mut(dst_ptr, aligned_width) };
+        for cx in 0..active_chroma_w {
+            let x0 = cx * 2;
+            let x1 = (x0 + 1).min(width - 1);
+            let p00 = &row0[x0 * 4..x0 * 4 + 4];
+            let p01 = &row0[x1 * 4..x1 * 4 + 4];
+            let p10 = &row1[x0 * 4..x0 * 4 + 4];
+            let p11 = &row1[x1 * 4..x1 * 4 + 4];
+            let r = (i32::from(p00[order.r])
+                + i32::from(p01[order.r])
+                + i32::from(p10[order.r])
+                + i32::from(p11[order.r])
+                + 2)
+                >> 2;
+            let g = (i32::from(p00[order.g])
+                + i32::from(p01[order.g])
+                + i32::from(p10[order.g])
+                + i32::from(p11[order.g])
+                + 2)
+                >> 2;
+            let b = (i32::from(p00[order.b])
+                + i32::from(p01[order.b])
+                + i32::from(p10[order.b])
+                + i32::from(p11[order.b])
+                + 2)
+                >> 2;
+            let u = u8::try_from((((-29 * r - 99 * g + 128 * b) >> 8) + 128).clamp(0, 255)).expect("clamped u8");
+            let v = u8::try_from((((128 * r - 116 * g - 12 * b) >> 8) + 128).clamp(0, 255)).expect("clamped u8");
+            dst_row[cx * 2] = u;
+            dst_row[cx * 2 + 1] = v;
+        }
+        dst_row[active_chroma_w * 2..].fill(128);
+    }
+    for cy in active_chroma_h..chroma_rows {
+        // SAFETY: `cy < chroma_rows <= uv_rows`, so `cy * uv_stride` stays within the locked UV plane.
+        let dst_ptr = unsafe { uv_base.add(cy * uv_stride) };
+        // SAFETY: `aligned_width <= uv_stride`, and the UV plane is exclusively write-locked.
+        let dst_row = unsafe { core::slice::from_raw_parts_mut(dst_ptr, aligned_width) };
+        dst_row.fill(128);
+    }
+    true
 }
 
 #[cfg(test)]
@@ -992,5 +1350,172 @@ mod tests {
         write_byte(1, 17, 4, 0x55);
         let after_chroma = hash_nv12(&buffer, 18, 10).expect("valid NV12 digest");
         assert_ne!(after_chroma, after_luma);
+    }
+
+    // oracle: mutant static or suspended windows that emit no SCStream Complete frame stall until capture timeout
+    #[tokio::test]
+    async fn initial_frame_seeds_idle_streams_and_yields_to_live_samples() {
+        let ready = Arc::new(Notify::new());
+        let bgra_stream = WindowStream::new((7, 42, TARGET), CaptureFormat::Bgra, Arc::clone(&ready));
+        bgra_stream.publish_initial_bgra(frame(1));
+        tokio::select! {
+            biased;
+            () = ready.notified() => {}
+            () = core::future::ready(()) => panic!("seeded BGRA frame must wake controller"),
+        }
+        // Live SCStream sample with display_time > 0 supersedes the seeded frame.
+        bgra_stream.publish(10, frame(2));
+        assert_eq!(bgra_stream.take().unwrap().bgra, [2; 8]);
+        // Late initial screenshot after a live sample must not overwrite it.
+        bgra_stream.publish_initial_bgra(frame(3));
+        assert!(bgra_stream.take().is_none());
+
+        let ready = Arc::new(Notify::new());
+        let avc_stream = WindowStream::new((7, 42, TARGET), CaptureFormat::Avc420, Arc::clone(&ready));
+        let make_video = |luma: u8| {
+            let mut raw = core::ptr::null_mut();
+            // SAFETY: `raw` is a valid out pointer for a 16x16 420f pixel buffer.
+            let status = unsafe {
+                CVPixelBufferCreate(
+                    None,
+                    16,
+                    16,
+                    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                    None,
+                    NonNull::from(&mut raw),
+                )
+            };
+            assert_eq!(status, kCVReturnSuccess);
+            // SAFETY: CoreVideo returned a new owned pixel buffer.
+            let buffer = unsafe { CFRetained::from_raw(NonNull::new(raw).unwrap()) };
+            let flags = CVPixelBufferLockFlags::empty();
+            // SAFETY: Locally owned buffer, unlocked below.
+            let locked = unsafe { CVPixelBufferLockBaseAddress(&buffer, flags) };
+            assert_eq!(locked, kCVReturnSuccess);
+            let y_base = CVPixelBufferGetBaseAddressOfPlane(&buffer, 0).cast::<u8>();
+            // SAFETY: First byte of the 16x16 Y plane is write-locked.
+            unsafe { *y_base = luma };
+            // SAFETY: Matches the lock above.
+            let unlocked = unsafe { CVPixelBufferUnlockBaseAddress(&buffer, flags) };
+            assert_eq!(unlocked, kCVReturnSuccess);
+            let digest = hash_nv12(&buffer, 2, 1);
+            (
+                VideoFrame {
+                    width: 2,
+                    height: 1,
+                    aligned_width: 16,
+                    aligned_height: 16,
+                    buffer: RetainedPixelBuffer(buffer),
+                },
+                digest,
+            )
+        };
+        let (seed_frame, seed_digest) = make_video(42);
+        avc_stream.publish_initial_avc(vec![0x80, 0xFF], Some((seed_frame, seed_digest)));
+        tokio::select! {
+            biased;
+            () = ready.notified() => {}
+            () = core::future::ready(()) => panic!("seeded AVC420 frame must wake controller"),
+        }
+        assert_eq!(avc_stream.take_alpha().as_deref(), Some([0x80, 0xFF].as_slice()));
+        assert!(avc_stream.take_video().is_some());
+
+        // A live SCStream sample supersedes the seed and prevents a late seed from overwriting video,
+        // while still allowing late alpha delivery.
+        let (live_frame, live_digest) = make_video(99);
+        avc_stream.publish_video(100, live_frame, live_digest);
+        let (late_seed, late_digest) = make_video(11);
+        avc_stream.publish_initial_avc(vec![0x40, 0xC0], Some((late_seed, late_digest)));
+        assert_eq!(avc_stream.take_alpha().as_deref(), Some([0x40, 0xC0].as_slice()));
+        let taken = avc_stream.take_video().expect("live video frame preserved");
+        assert_eq!(hash_nv12(taken.buffer.as_pixel_buffer(), 2, 1), live_digest);
+    }
+
+    // oracle: spec MS-RDPEGFX §3.3.8.3.1 (full-range BT.709 RGB-to-YCbCr integer matrix and 16-pixel alignment)
+    #[test]
+    fn cgimage_to_nv12_converts_bgra_and_pads_to_16_pixel_alignment() {
+        use objc2_core_graphics::{CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace};
+
+        // 5x3 BGRA image: row 0 = pure red, row 1 = pure green, row 2 = pure blue (with varied alpha).
+        let width = 5usize;
+        let height = 3usize;
+        let mut bgra = vec![0u8; width * height * 4];
+        for x in 0..width {
+            // Row 0: pure red (B=0, G=0, R=255, A=0x80)
+            let i0 = x * 4;
+            bgra[i0..i0 + 4].copy_from_slice(&[0, 0, 255, 0x80]);
+            // Row 1: pure green (B=0, G=255, R=0, A=0xC0)
+            let i1 = (width + x) * 4;
+            bgra[i1..i1 + 4].copy_from_slice(&[0, 255, 0, 0xC0]);
+            // Row 2: pure blue (B=255, G=0, R=0, A=0xFF)
+            let i2 = (2 * width + x) * 4;
+            bgra[i2..i2 + 4].copy_from_slice(&[255, 0, 0, 0xFF]);
+        }
+        let color_space = CGColorSpace::new_device_rgb().expect("RGB color space");
+        let bitmap_info = CGImageByteOrderInfo::Order32Little.0 | CGImageAlphaInfo::PremultipliedFirst.0;
+        // SAFETY: `bgra` outlives `ctx` and has `width * height * 4` bytes.
+        let ctx = unsafe {
+            CGBitmapContextCreate(
+                bgra.as_mut_ptr().cast(),
+                width,
+                height,
+                8,
+                width * 4,
+                Some(&color_space),
+                bitmap_info,
+            )
+        }
+        .expect("bitmap context");
+        let image = CGBitmapContextCreateImage(Some(&ctx)).expect("CGImage");
+
+        let alpha = extract_alpha_plane(&image, width, height).expect("alpha plane");
+        assert_eq!(alpha[0], 0x80);
+        assert_eq!(alpha[width], 0xC0);
+        assert_eq!(alpha[2 * width], 0xFF);
+        assert_eq!(extract_bgra(&image, width, height).as_deref(), Some(bgra.as_slice()));
+
+        let (video, digest) = cgimage_to_nv12(&image, 5, 3, 16, 16).expect("NV12 conversion");
+        assert!(digest.is_some());
+        let buf = video.buffer.as_pixel_buffer();
+        let flags = CVPixelBufferLockFlags::ReadOnly;
+        // SAFETY: Read-locked locally and unlocked below.
+        let locked = unsafe { CVPixelBufferLockBaseAddress(buf, flags) };
+        assert_eq!(locked, kCVReturnSuccess);
+        let y_base = CVPixelBufferGetBaseAddressOfPlane(buf, 0).cast::<u8>();
+        let y_stride = CVPixelBufferGetBytesPerRowOfPlane(buf, 0);
+        let uv_base = CVPixelBufferGetBaseAddressOfPlane(buf, 1).cast::<u8>();
+        let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(buf, 1);
+
+        let y_at = |x: usize, y: usize| {
+            // SAFETY: Coordinates stay within the read-locked 16x16 Y plane.
+            let ptr = unsafe { y_base.add(y * y_stride + x) };
+            // SAFETY: `ptr` points to an initialized byte in the read-locked Y plane.
+            unsafe { *ptr }
+        };
+        let uv_at = |cx: usize, cy: usize| {
+            // SAFETY: Coordinates stay within the read-locked 16x8 UV plane.
+            let ptr = unsafe { uv_base.add(cy * uv_stride + cx * 2) };
+            // SAFETY: `ptr..ptr + 2` stays within the read-locked UV plane row.
+            let pair = unsafe { core::slice::from_raw_parts(ptr, 2) };
+            (pair[0], pair[1])
+        };
+
+        // MS-RDPEGFX §3.3.8.3.1 exact integer luma:
+        // Red (255,0,0): (54*255)>>8 = 53; Green (0,255,0): (183*255)>>8 = 182; Blue (0,0,255): (18*255)>>8 = 17.
+        assert_eq!(y_at(0, 0), 53);
+        assert_eq!(y_at(4, 1), 182);
+        assert_eq!(y_at(4, 2), 17);
+        // Padding outside 5x3 must be black (Y=0, U=128, V=128).
+        assert_eq!(y_at(5, 0), 0);
+        assert_eq!(y_at(0, 3), 0);
+        // Odd bottom row 2 (pure blue, clamped y1=2): U = ((128*255)>>8)+128 = 255, V = ((-12*255)>>8)+128 = 116.
+        assert_eq!(uv_at(0, 1), (255, 116));
+        assert_eq!(uv_at(2, 1), (255, 116));
+        // Chroma padding outside ceil(5/2)=3 x ceil(3/2)=2 must be neutral (128, 128).
+        assert_eq!(uv_at(3, 0), (128, 128));
+        assert_eq!(uv_at(0, 2), (128, 128));
+
+        // SAFETY: Matches the read lock above.
+        assert_eq!(unsafe { CVPixelBufferUnlockBaseAddress(buf, flags) }, kCVReturnSuccess);
     }
 }

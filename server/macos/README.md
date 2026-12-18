@@ -82,12 +82,14 @@ This requires the packaged `IronRDPMacServer.app`, not the standalone Cargo bina
 The `package` command in [Development VM](#development-vm) builds and signs the server and its Swift launcher on the Mac without deploying them.
 
 Search by name and press Return to open the first result, or click a result.
+Currently running macOS Dock applications appear in a live **Running** section at the top of Mac Apps so you can switch to, reopen, or quit active apps even when they have no visible window.
 For an application outside the standard Applications folders, enter its full path, such as `~/Tools/Example.app`.
 Opening `||launcher` again brings Mac Apps back to the front.
 When shown, Mac Apps tries to move clear of macOS modal panels that can block clicks and scrolling without appearing in RemoteApp.
 If a prompt appears later, move the window clear of it or review the prompt on the Mac.
 
 The server shares the windows of the process that Launch Services starts or reopens, not unrelated apps or separate helper processes.
+Pass `--publish-running` to automatically adopt all running macOS Dock applications on connect and as they launch, so existing Mac windows appear on the Windows taskbar without selecting each app first.
 Apps without a bundle identifier or a capturable window may not appear.
 Disconnecting closes Mac Apps but leaves the selected applications running for reconnect.
 

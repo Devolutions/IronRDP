@@ -15,12 +15,14 @@ USAGE:
   ironrdp-macos-server --cert <PEM> --key <PEM> [--bind <ADDR>] [--credentials-file <PATH>]
                        [--clipboard-text] [--clipboard-rich] [--clipboard-files]
                        (--desktop [--native-pixels] [--show-cursor] |
-                        [--publish <ALIAS>=<BUNDLE ID>]... [--publish-launcher] [--publish-test-pattern]
-                        [--windows-shortcuts] [--client-keyboard-layout] [--no-menu-bar])
+                        [--publish <ALIAS>=<BUNDLE ID>]... [--publish-launcher] [--publish-running]
+                        [--publish-test-pattern] [--windows-shortcuts] [--client-keyboard-layout]
+                        [--no-menu-bar])
   ironrdp-macos-server --check-permissions
 
 Publish at least one alias or use --desktop to share and control the entire main display.
 --publish-launcher lets clients open any installed application as the console user through ||launcher.
+--publish-running automatically shares all running macOS Dock applications on connect and as they launch.
 Use --native-pixels for backing pixels instead of points and --show-cursor to capture the Mac pointer.
 For RemoteApp, --windows-shortcuts maps common Ctrl shortcuts and Ctrl+click to Command outside known terminals.
 --client-keyboard-layout translates typing with an installed Mac layout matching the RemoteApp client's layout.
@@ -61,6 +63,7 @@ pub(crate) struct Config {
     pub(crate) username: String,
     pub(crate) password: String,
     pub(crate) desktop: Option<DesktopOptions>,
+    pub(crate) publish_running: bool,
     pub(crate) windows_shortcuts: bool,
     pub(crate) client_keyboard_layout: bool,
     pub(crate) menu_bar: bool,
@@ -90,11 +93,14 @@ fn parse_args(mut args: pico_args::Arguments) -> anyhow::Result<Action> {
     let key: PathBuf = args.value_from_str("--key").context("--key is required")?;
 
     let desktop = args.contains("--desktop");
+    let publish_running = args.contains("--publish-running");
     let windows_shortcuts = args.contains("--windows-shortcuts");
     let client_keyboard_layout = args.contains("--client-keyboard-layout");
     let no_menu_bar = args.contains("--no-menu-bar");
-    if desktop && (windows_shortcuts || client_keyboard_layout || no_menu_bar) {
-        bail!("--windows-shortcuts, --client-keyboard-layout, and --no-menu-bar cannot be used with --desktop");
+    if desktop && (publish_running || windows_shortcuts || client_keyboard_layout || no_menu_bar) {
+        bail!(
+            "--publish-running, --windows-shortcuts, --client-keyboard-layout, and --no-menu-bar cannot be used with --desktop"
+        );
     }
     let menu_bar = !desktop && !no_menu_bar;
     let clipboard_text = args.contains("--clipboard-text");
@@ -159,6 +165,7 @@ fn parse_args(mut args: pico_args::Arguments) -> anyhow::Result<Action> {
         username,
         password,
         desktop: desktop.then_some(options),
+        publish_running,
         windows_shortcuts,
         client_keyboard_layout,
         menu_bar,
@@ -226,12 +233,18 @@ mod tests {
     fn remote_app_keyboard_options_are_independent_opt_ins() {
         let options = |flags: &[&str]| {
             let config = configured(&[&["--publish", "editor=com.apple.TextEdit"], flags].concat()).unwrap();
-            (config.windows_shortcuts, config.client_keyboard_layout, config.menu_bar)
+            (
+                config.publish_running,
+                config.windows_shortcuts,
+                config.client_keyboard_layout,
+                config.menu_bar,
+            )
         };
-        assert_eq!(options(&[]), (false, false, true));
-        assert_eq!(options(&["--windows-shortcuts"]), (true, false, true));
-        assert_eq!(options(&["--client-keyboard-layout"]), (false, true, true));
-        assert_eq!(options(&["--no-menu-bar"]), (false, false, false));
+        assert_eq!(options(&[]), (false, false, false, true));
+        assert_eq!(options(&["--publish-running"]), (true, false, false, true));
+        assert_eq!(options(&["--windows-shortcuts"]), (false, true, false, true));
+        assert_eq!(options(&["--client-keyboard-layout"]), (false, false, true, true));
+        assert_eq!(options(&["--no-menu-bar"]), (false, false, false, false));
     }
 
     // oracle: mutant an empty publication list or a mixed command silently shares the desktop
@@ -251,6 +264,7 @@ mod tests {
         reject(&[]);
         reject(&["--desktop", "--publish-test-pattern"]);
         reject(&["--desktop", "--publish-launcher"]);
+        reject(&["--desktop", "--publish-running"]);
         reject(&["--desktop", "--windows-shortcuts"]);
         reject(&["--desktop", "--client-keyboard-layout"]);
         reject(&["--desktop", "--no-menu-bar"]);

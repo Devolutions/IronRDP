@@ -133,6 +133,7 @@ pub(crate) enum ControllerEvent {
     },
     EncodedVideo {
         generation: u64,
+        avc_generation: u64,
         window_id: u32,
         surface_id: u16,
         epoch: u64,
@@ -267,6 +268,8 @@ struct RemoteWindow {
     retry_after: Option<Instant>,
     pending_frame: Option<Capture>,
     avc_encoder: Option<Arc<Mutex<Option<VideoEncoder>>>>,
+    /// Monotonic counter incremented whenever the AVC420 encoder state is invalidated.
+    avc_generation: u64,
     encoding: bool,
     pending_encoded: Option<PendingEncoded>,
     avc_alpha_applied: bool,
@@ -421,10 +424,16 @@ impl RemoteWindow {
         placed
     }
 
+    fn reset_avc_encoder(&mut self) {
+        self.avc_encoder = None;
+        self.pending_encoded = None;
+        self.avc_generation = self.avc_generation.wrapping_add(1);
+    }
+
     fn retire_stream(&mut self) {
         self.stream = None;
         self.pending_frame = None;
-        self.pending_encoded = None;
+        self.reset_avc_encoder();
         self.avc_alpha_applied = false;
         self.retry_after = None;
         self.streaming = false;
@@ -435,8 +444,7 @@ impl RemoteWindow {
         let had_surface = self.surface.is_some();
         self.surface = None;
         self.preview = None;
-        self.avc_encoder = None;
-        self.pending_encoded = None;
+        self.reset_avc_encoder();
         self.avc_alpha_applied = false;
         self.avc_surface_visible = false;
         self.valid.clear();
@@ -492,6 +500,7 @@ impl RemoteWindow {
         if mapped && self.preview.is_none() {
             self.preview = Some(surface);
             self.surface = None;
+            self.reset_avc_encoder();
         }
     }
 
@@ -928,6 +937,7 @@ pub(crate) struct Controller {
     scroll_confirm: Option<ScrollConfirm>,
     console_confirmed_at: Option<Instant>,
     last_pointer_sample: Option<(u16, u16)>,
+    next_running_scan: Option<Instant>,
 }
 
 impl Controller {
@@ -994,6 +1004,7 @@ impl Controller {
             scroll_confirm: None,
             console_confirmed_at: None,
             last_pointer_sample: None,
+            next_running_scan: None,
         }
     }
 
@@ -1406,6 +1417,7 @@ impl Controller {
             } => self.on_launched(generation, request, bundle_id, result),
             ControllerEvent::EncodedVideo {
                 generation,
+                avc_generation,
                 window_id,
                 surface_id,
                 epoch,
@@ -1413,7 +1425,17 @@ impl Controller {
                 height,
                 result,
                 elapsed,
-            } => self.on_encoded_video(generation, window_id, surface_id, epoch, width, height, result, elapsed),
+            } => self.on_encoded_video(
+                generation,
+                avc_generation,
+                window_id,
+                surface_id,
+                epoch,
+                width,
+                height,
+                result,
+                elapsed,
+            ),
             ControllerEvent::Snapshot { generation, snapshot } => {
                 self.snapshot_in_flight = false;
                 if generation == self.generation && self.desktop_hooked && !self.layout_dirty {
@@ -1467,9 +1489,7 @@ impl Controller {
         self.graphics_epoch = self.gfx_handler.epoch();
         drop(gfx);
         for window in self.windows.values_mut() {
-            window.surface = None;
-            window.preview = None;
-            window.valid.clear();
+            window.clear_surface_state();
             window.retire_stream();
         }
         self.send_graphics(Vec::new())?;
@@ -1579,6 +1599,7 @@ impl Controller {
         self.scroll_confirm = None;
         self.console_confirmed_at = None;
         self.last_pointer_sample = None;
+        self.next_running_scan = None;
     }
 
     fn window_shortcut(&mut self, event: &KeyboardEvent) -> Option<ironrdp_rail::SystemCommandPdu> {
@@ -2349,6 +2370,49 @@ impl Controller {
         }
     }
 
+    fn poll_running_apps(&mut self, now: Instant) {
+        if !self.config.publish_running || !self.desktop_hooked || !Permissions::query().screen_capture {
+            return;
+        }
+        self.adopt_running_apps(now, native::running_regular_applications, native::application_icons);
+    }
+
+    fn adopt_running_apps(
+        &mut self,
+        now: Instant,
+        running: impl FnOnce() -> Vec<(i32, String)>,
+        mut icons: impl FnMut(i32) -> Option<[IconInfo; 3]>,
+    ) {
+        if !self.config.publish_running || !self.desktop_hooked {
+            return;
+        }
+        if self.next_running_scan.is_some_and(|deadline| now < deadline) {
+            return;
+        }
+        self.next_running_scan = Some(now + Duration::from_secs(1));
+        for (pid, bundle_id) in running() {
+            if pid <= 0
+                || bundle_id.is_empty()
+                || bundle_id.eq_ignore_ascii_case(launcher::BUNDLE_ID)
+                || self.apps.contains_key(&pid)
+            {
+                continue;
+            }
+            let app_icons = icons(pid);
+            if app_icons.is_none() {
+                debug!(pid, "Application icon unavailable");
+            }
+            info!(pid, bundle_id, "Adopting running macOS application");
+            self.apps.insert(
+                pid,
+                PublishedApp {
+                    bundle_id,
+                    icons: app_icons,
+                },
+            );
+        }
+    }
+
     fn on_launched(&mut self, generation: u64, request: ExecutePdu, bundle_id: String, result: anyhow::Result<i32>) {
         let alias = request.executable.trim_start_matches("||");
         match result {
@@ -2897,6 +2961,7 @@ impl Controller {
         }
         self.refresh_applications(native::is_running).await;
         let now = Instant::now();
+        self.poll_running_apps(now);
         let scrolling = now < self.scroll_until;
         // Stream-only ticks check the console before submitting pixels.
         // Do not make a second WindowServer round trip before taking the newest frame.
@@ -3175,10 +3240,15 @@ impl Controller {
             )
         });
         let updated = !orders.is_empty();
-        if deleting && let Err(error) = self.send_graphics(Vec::new()) {
-            warn!(%error, "Could not delete graphics surfaces; disconnecting the client");
-            self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
-            return;
+        if deleting {
+            if let Err(error) = self.flush_pending_graphics(deadline).await {
+                warn!(%error, "Could not delete graphics surfaces; disconnecting the client");
+                self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
+                return;
+            }
+            if self.client_status.is_none() {
+                return;
+            }
         }
         // Until mstsc receives Min Max Info, snapping moves the window but preserves its initial size.
         let mut new_documents = Vec::new();
@@ -3340,6 +3410,7 @@ impl Controller {
 
     async fn apply_snapshot(&mut self, snapshot: NativeSnapshot) {
         self.refresh_applications(native::is_running).await;
+        self.poll_running_apps(Instant::now());
         if self.gfx.is_some() {
             if snapshot.console_active {
                 self.console_confirmed_at = Some(Instant::now());
@@ -3354,6 +3425,9 @@ impl Controller {
             return;
         }
         if self.layout_dirty || self.resize.is_some() && self.graphics_epoch != self.gfx_handler.epoch() {
+            if !self.graphics_writable(Instant::now()) {
+                return;
+            }
             if let Err(error) = self.reset_graphics() {
                 warn!(%error, "Failed to apply RemoteApp layout");
                 self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
@@ -3510,10 +3584,15 @@ impl Controller {
             )
         });
         let updated = !orders.is_empty();
-        if deleting && let Err(error) = self.send_graphics(Vec::new()) {
-            warn!(%error, "Could not delete graphics surfaces; disconnecting the client");
-            self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
-            return;
+        if deleting {
+            if let Err(error) = self.flush_pending_graphics(deadline).await {
+                warn!(%error, "Could not delete graphics surfaces; disconnecting the client");
+                self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
+                return;
+            }
+            if self.client_status.is_none() {
+                return;
+            }
         }
         let mut new_documents = Vec::new();
         if self
@@ -3580,6 +3659,10 @@ impl Controller {
 
     // Send the scaled frame after the window order, or mstsc can briefly restore the old size.
     fn send_resize_preview(&mut self) -> bool {
+        if !self.graphics_writable(Instant::now()) {
+            // Leave the queued preview mapping in the EGFX output queue until the in-flight write completes.
+            return self.client_status.is_some();
+        }
         if let Err(error) = self.send_graphics(Vec::new()) {
             warn!(%error, "Could not present resize preview; disconnecting the client");
             self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
@@ -3664,6 +3747,7 @@ impl Controller {
 
     fn desktop_synchronized(&mut self) {
         self.desktop_hooked = true;
+        self.poll_running_apps(Instant::now());
         while let Some(request) = self.pending_executes.pop_front() {
             self.on_execute(request);
         }
@@ -3798,6 +3882,7 @@ impl Controller {
                     stream: None,
                     pending_frame: None,
                     avc_encoder: None,
+                    avc_generation: 0,
                     encoding: false,
                     pending_encoded: None,
                     avc_alpha_applied: false,
@@ -4207,7 +4292,7 @@ impl Controller {
                 "window {id}: frame budget exceeded ({bytes} bytes)"
             );
             let target = (id, window.native.pid, pixels);
-            let format = if avc420_supported {
+            let format = if avc420_supported && VideoEncoder::supports_window(pixels.width, pixels.height) {
                 CaptureFormat::Avc420
             } else {
                 CaptureFormat::Bgra
@@ -4224,10 +4309,7 @@ impl Controller {
             }
             if let Some(error) = window.stream.as_ref().and_then(|stream| stream.failure()) {
                 warn!(id, %error, "Retrying interrupted window stream");
-                window.stream = None;
-                window.pending_frame = None;
-                window.pending_encoded = None;
-                window.streaming = false;
+                window.retire_stream();
                 window.retry_after = Some(now + POLL_INTERVAL);
             }
             if window.stream.is_none() && window.retry_after.is_none_or(|retry| retry <= now) {
@@ -4319,17 +4401,13 @@ impl Controller {
                     u16::try_from(pending.width.next_multiple_of(16)),
                     u16::try_from(pending.height.next_multiple_of(16)),
                 ) else {
+                    gfx.delete_surface(pending.surface_id);
+                    if let Some(preview) = window.preview.take() {
+                        gfx.delete_surface(preview);
+                    }
+                    window.clear_surface_state();
                     continue;
                 };
-                if let Some(preview) = window.preview.take() {
-                    gfx.map_surface_to_window(
-                        pending.surface_id,
-                        u64::from(window.rail_id),
-                        pending.width,
-                        pending.height,
-                    );
-                    gfx.delete_surface(preview);
-                }
                 let region = Avc420Region::full_frame(w, h, AVC420_QP);
                 // Bundle initial opacity into frame 0 so a new ARgb surface appears atomically with rounded
                 // corners and zero transparent blink (MS-RDPEGFX 3.3.5.1).
@@ -4369,6 +4447,16 @@ impl Controller {
                 };
                 match submit {
                     Ok(_) => {
+                        // Swap to the newly painted replacement surface only after the frame is queued.
+                        if let Some(preview) = window.preview.take() {
+                            gfx.map_surface_to_window(
+                                pending.surface_id,
+                                u64::from(window.rail_id),
+                                pending.width,
+                                pending.height,
+                            );
+                            gfx.delete_surface(preview);
+                        }
                         if captured_alpha.is_some() {
                             window.avc_alpha_applied = true;
                             debug!(
@@ -4395,6 +4483,10 @@ impl Controller {
                     }
                     Err(error) => {
                         debug!(?error, window = window.native.id, "AVC420 frame submission rejected");
+                        gfx.delete_surface(pending.surface_id);
+                        if let Some(preview) = window.preview.take() {
+                            gfx.delete_surface(preview);
+                        }
                         window.clear_surface_state();
                     }
                 }
@@ -4518,14 +4610,14 @@ impl Controller {
                             gfx.map_surface_to_window(sid, u64::from(window.rail_id), frame.width, frame.height);
                         }
                         window.surface = Some((sid, frame.width, frame.height));
-                        window.avc_encoder = None;
-                        window.pending_encoded = None;
+                        window.reset_avc_encoder();
                         window.avc_alpha_applied = false;
                         window.avc_surface_visible = false;
                         sid
                     }
                 };
                 let encoder = Arc::clone(window.avc_encoder.get_or_insert_with(|| Arc::new(Mutex::new(None))));
+                let avc_generation = window.avc_generation;
                 window.encoding = true;
                 encoding_count = encoding_count.saturating_add(1);
                 let tx = self.tx.clone();
@@ -4549,6 +4641,7 @@ impl Controller {
                     });
                     let _ = tx.blocking_send(ControllerEvent::EncodedVideo {
                         generation,
+                        avc_generation,
                         window_id: id,
                         surface_id,
                         epoch,
@@ -4583,6 +4676,7 @@ impl Controller {
     fn on_encoded_video(
         &mut self,
         generation: u64,
+        avc_generation: u64,
         window_id: u32,
         surface_id: u16,
         epoch: u64,
@@ -4613,6 +4707,7 @@ impl Controller {
             "Encoded AVC420 frame"
         );
         if let Some(window) = self.windows.get_mut(&window_id)
+            && window.avc_generation == avc_generation
             && window.surface == Some((surface_id, width, height))
         {
             window.pending_encoded = Some(PendingEncoded {
@@ -4780,6 +4875,29 @@ impl Controller {
             self.frame_ack_deadline = None;
         }
         self.graphics_permit.available_permits() != 0
+    }
+
+    async fn flush_pending_graphics(&mut self, deadline: Instant) -> anyhow::Result<()> {
+        if let Some(pending) = self.pending_graphics.take() {
+            let wait_until = deadline.min(pending.deadline);
+            match tokio::time::timeout_at(wait_until, pending.written).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) if pending.epoch != self.gfx_handler.epoch() => {}
+                Ok(Err(_)) => anyhow::bail!("pending graphics write failed"),
+                Err(_) => anyhow::bail!("timed out waiting for pending graphics write"),
+            }
+        }
+        // Wait for the transport task to release the single write permit after signaling completion.
+        match tokio::time::timeout_at(deadline, self.graphics_permit.acquire()).await {
+            Ok(Ok(permit)) => drop(permit),
+            Ok(Err(_)) => anyhow::bail!("graphics write semaphore closed"),
+            Err(_) => anyhow::bail!("timed out waiting for graphics write permit"),
+        }
+        if current_generation() != self.generation {
+            self.reset_connection();
+            return Ok(());
+        }
+        self.send_graphics(Vec::new())
     }
 
     fn send_graphics(&mut self, captures: Vec<Capture>) -> anyhow::Result<()> {
@@ -5404,6 +5522,7 @@ mod tests {
             username: String::new(),
             password: String::new(),
             desktop: None,
+            publish_running: false,
             windows_shortcuts: false,
             client_keyboard_layout: false,
             menu_bar: false,
@@ -7688,6 +7807,39 @@ mod tests {
         );
     }
 
+    // oracle: spec MS-RDPEGFX §2.2.4.4 (windows below VideoToolbox's uncropped 192x96 minimum use BGRA)
+    #[test]
+    fn small_windows_fall_back_to_bgra_when_avc420_is_negotiated() {
+        let (mut controller, _client, _rx) = connected_avc_controller();
+
+        let mut doc = window(42, 0);
+        doc.bounds = Bounds {
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 480,
+        };
+        let mut floating_controls = window(43, 0);
+        floating_controls.owner = Some(42);
+        floating_controls.bounds = Bounds {
+            x: 16,
+            y: 12,
+            width: 132,
+            height: 40,
+        };
+        controller.window_orders(&[doc, floating_controls]);
+        controller.update_streams(true, |_| {}).unwrap();
+
+        assert_eq!(
+            controller.windows[&42].stream.as_ref().unwrap().format(),
+            CaptureFormat::Avc420
+        );
+        assert_eq!(
+            controller.windows[&43].stream.as_ref().unwrap().format(),
+            CaptureFormat::Bgra
+        );
+    }
+
     // oracle: reference TextEdit File is at (113, 31) on the Mac regardless of the document position.
     // oracle: mutant a menu opens at the Mac screen origin or its submenu loses its offset from the floating bar.
     #[test]
@@ -8188,9 +8340,7 @@ mod tests {
             && u.data.last_chunk::<4>() == Some(&[6, 5, 4, 128])));
     }
 
-    // oracle: spec MS-RDPEGFX §2.2.4.4 (AVC420 uses 16-aligned surfaces, never drops an encoded P-frame under backpressure)
-    #[tokio::test]
-    async fn avc420_stream_preserves_encoded_frames_across_backpressure() {
+    fn connected_avc_controller() -> (Controller, GraphicsPipelineClient, mpsc::UnboundedReceiver<ServerEvent>) {
         struct AvcClient;
         impl GraphicsPipelineHandler for AvcClient {
             fn capabilities(&self) -> Vec<CapabilitySet> {
@@ -8203,7 +8353,7 @@ mod tests {
         let mut controller = controller();
         controller.generation = current_generation();
         controller.client_status = Some(ClientStatusPdu { flags: 0 });
-        let (events, mut rx) = mpsc::unbounded_channel();
+        let (events, rx) = mpsc::unbounded_channel();
         controller.events = Some(events);
         let mut gfx_server = GraphicsPipelineServer::new(Box::new(controller.gfx_handler.clone()));
         gfx_server.start(1).unwrap();
@@ -8219,9 +8369,16 @@ mod tests {
             client.process(1, &encode_vec(message.as_ref()).unwrap()).unwrap();
         }
         gfx_server.set_max_frames_in_flight(1);
-        let gfx = Arc::new(Mutex::new(gfx_server));
-        controller.gfx = Some(Arc::clone(&gfx));
+        controller.gfx = Some(Arc::new(Mutex::new(gfx_server)));
         controller.desktop_synchronized();
+        (controller, client, rx)
+    }
+
+    // oracle: spec MS-RDPEGFX §2.2.4.4 (AVC420 uses 16-aligned surfaces, never drops an encoded P-frame under backpressure)
+    #[tokio::test]
+    async fn avc420_stream_preserves_encoded_frames_across_backpressure() {
+        let (mut controller, mut client, mut rx) = connected_avc_controller();
+        let gfx = controller.gfx.clone().unwrap();
 
         let mut doc = window(42, 0);
         doc.bounds = Bounds {
@@ -8244,11 +8401,13 @@ mod tests {
             .unwrap();
         let entry = controller.windows.get_mut(&42).unwrap();
         entry.surface = Some((sid, 310, 230));
+        let avc_generation = entry.avc_generation;
         let epoch = controller.gfx_handler.epoch();
 
         // Deliver frame 0 (IDR) so the single flight slot is occupied.
         controller.on_encoded_video(
             controller.generation,
+            avc_generation,
             42,
             sid,
             epoch,
@@ -8267,6 +8426,7 @@ mod tests {
         // Frame 1 (P-frame) arrives under backpressure: must stay queued, never dropped.
         controller.on_encoded_video(
             controller.generation,
+            avc_generation,
             42,
             sid,
             epoch,
@@ -8289,6 +8449,186 @@ mod tests {
             rx.try_recv().is_ok(),
             "queued P-frame must be sent once backpressure clears"
         );
+    }
+
+    // oracle: mutant keeping avc_encoder across retire_stream or accepting stale P-frames desyncs H.264 decoding
+    #[test]
+    fn retire_stream_resets_avc_encoder_and_discards_stale_encoded_frames() {
+        let (mut controller, _client, mut rx) = connected_avc_controller();
+        let gfx = controller.gfx.clone().unwrap();
+        let mut doc = window(42, 0);
+        doc.bounds = Bounds {
+            x: 0,
+            y: 0,
+            width: 310,
+            height: 230,
+        };
+        controller.window_orders(&[doc]);
+        let sid = {
+            let mut pipeline = gfx.lock().unwrap();
+            let sid = pipeline
+                .create_surface_with_format(320, 240, PixelFormat::ARgb)
+                .unwrap();
+            let _ = pipeline.drain_output();
+            sid
+        };
+        let entry = controller.windows.get_mut(&42).unwrap();
+        entry.surface = Some((sid, 310, 230));
+        entry.avc_encoder = Some(Arc::new(Mutex::new(None)));
+        entry.encoding = true;
+        let stale_gen = entry.avc_generation;
+        let epoch = controller.gfx_handler.epoch();
+
+        // Retiring the stream must drop the encoder and advance its generation.
+        entry.retire_stream();
+        assert!(entry.avc_encoder.is_none());
+        assert_ne!(entry.avc_generation, stale_gen);
+
+        // A stale P-frame from the retired encoder completes on the same surface dimensions.
+        controller.on_encoded_video(
+            controller.generation,
+            stale_gen,
+            42,
+            sid,
+            epoch,
+            310,
+            230,
+            Ok(EncodedFrame {
+                annex_b: vec![0, 0, 0, 1, 0x41, 0x9a],
+                is_key_frame: false,
+            }),
+            Duration::from_millis(3),
+        );
+        assert!(!controller.windows[&42].encoding);
+        assert!(controller.windows[&42].pending_encoded.is_none());
+        assert_eq!(gfx.lock().unwrap().frames_in_flight(), 0);
+        assert!(
+            rx.try_recv().is_err(),
+            "stale P-frame from retired encoder must not be sent"
+        );
+    }
+
+    // oracle: mutant deleting preview before AVC420 submission succeeds drops the resize preview under backpressure
+    #[test]
+    fn avc420_backpressured_frame_preserves_resize_preview_until_submitted() {
+        let (mut controller, mut client, mut rx) = connected_avc_controller();
+        let gfx = controller.gfx.clone().unwrap();
+        let mut doc = window(42, 0);
+        doc.bounds = Bounds {
+            x: 0,
+            y: 0,
+            width: 310,
+            height: 230,
+        };
+        controller.window_orders(&[doc]);
+        let (preview_sid, replacement_sid) = {
+            let mut pipeline = gfx.lock().unwrap();
+            let preview_sid = pipeline
+                .create_surface_with_format(256, 208, PixelFormat::ARgb)
+                .unwrap();
+            let replacement_sid = pipeline
+                .create_surface_with_format(320, 240, PixelFormat::ARgb)
+                .unwrap();
+            (preview_sid, replacement_sid)
+        };
+        let epoch = controller.gfx_handler.epoch();
+
+        // Occupy the single in-flight frame slot on the preview surface.
+        {
+            let entry = controller.windows.get_mut(&42).unwrap();
+            entry.surface = Some((preview_sid, 250, 200));
+        }
+        let gen0 = controller.windows[&42].avc_generation;
+        controller.on_encoded_video(
+            controller.generation,
+            gen0,
+            42,
+            preview_sid,
+            epoch,
+            250,
+            200,
+            Ok(EncodedFrame {
+                annex_b: vec![0, 0, 0, 1, 0x65, 0x88],
+                is_key_frame: true,
+            }),
+            Duration::from_millis(5),
+        );
+        let first_batch = rx.try_recv().expect("preview frame sent");
+        let ack_replies = receive_graphics(&mut client, first_batch);
+
+        // Simulate an in-progress resize whose replacement IDR arrives while backpressured.
+        {
+            let entry = controller.windows.get_mut(&42).unwrap();
+            entry.preview = Some(preview_sid);
+            entry.surface = Some((replacement_sid, 310, 230));
+            entry.reset_avc_encoder();
+        }
+        let gen1 = controller.windows[&42].avc_generation;
+        controller.on_encoded_video(
+            controller.generation,
+            gen1,
+            42,
+            replacement_sid,
+            epoch,
+            310,
+            230,
+            Ok(EncodedFrame {
+                annex_b: vec![0, 0, 0, 1, 0x65, 0x99],
+                is_key_frame: true,
+            }),
+            Duration::from_millis(5),
+        );
+        assert_eq!(
+            controller.windows[&42].preview,
+            Some(preview_sid),
+            "preview must remain mapped while replacement submission is backpressured"
+        );
+        assert!(controller.windows[&42].pending_encoded.is_some());
+
+        // Once FrameAcknowledge arrives, the replacement submits and retires the preview.
+        send_graphics_replies(&gfx, ack_replies);
+        controller.pump_video();
+        assert!(controller.windows[&42].preview.is_none());
+        assert!(controller.windows[&42].pending_encoded.is_none());
+        assert!(rx.try_recv().is_ok());
+    }
+
+    // oracle: mutant calling send_graphics while graphics_permit is busy fails with no permits available
+    #[tokio::test]
+    async fn flush_pending_graphics_waits_for_in_flight_write_before_surface_deletion() {
+        let (mut controller, _client, mut rx) = connected_controller();
+        let gfx = controller.gfx.clone().unwrap();
+        let sid = gfx
+            .lock()
+            .unwrap()
+            .create_surface_with_format(64, 64, PixelFormat::ARgb)
+            .unwrap();
+        // Start an initial write that holds the sole graphics write permit.
+        controller.send_graphics(Vec::new()).unwrap();
+        let first = rx.try_recv().expect("initial CreateSurface batch queued");
+        assert!(controller.pending_graphics.is_some());
+
+        // Queue a surface deletion while the previous graphics write is still in flight.
+        gfx.lock().unwrap().delete_surface(sid);
+
+        // Complete the first write concurrently so flush_pending_graphics unblocks cleanly.
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            if let ServerEvent::DynamicChannelWithCompletion { completion, permit, .. } = first {
+                let _ = completion.send(());
+                drop(permit);
+            }
+        });
+
+        controller
+            .flush_pending_graphics(Instant::now() + Duration::from_secs(1))
+            .await
+            .expect("surface deletion must wait for the in-flight graphics write");
+        assert!(
+            rx.try_recv().is_ok(),
+            "DeleteSurface batch must be flushed once the previous write completes"
+        );
+        assert!(controller.client_status.is_some());
     }
 
     // oracle: mutant a changing first strip starves the bottom rows or the other window
@@ -8515,6 +8855,77 @@ mod tests {
                 },
             ]
         );
+    }
+
+    // oracle: mutant running apps are adopted without --publish-running, before desktop sync, or including the launcher
+    #[test]
+    fn publish_running_adopts_only_eligible_dock_apps_after_sync() {
+        let mut controller = controller();
+        let now = Instant::now();
+        controller.desktop_hooked = true;
+        controller.adopt_running_apps(now, || vec![(10, "com.apple.TextEdit".into())], |_| None);
+        assert!(controller.apps.is_empty());
+
+        Arc::get_mut(&mut controller.config).unwrap().publish_running = true;
+        controller.desktop_hooked = false;
+        controller.adopt_running_apps(now, || vec![(10, "com.apple.TextEdit".into())], |_| None);
+        assert!(controller.apps.is_empty());
+
+        controller.desktop_hooked = true;
+        let mut icon_lookups = Vec::new();
+        controller.adopt_running_apps(
+            now,
+            || {
+                vec![
+                    (0, "com.apple.Invalid".into()),
+                    (11, String::new()),
+                    (12, launcher::BUNDLE_ID.into()),
+                    (13, "com.apple.TextEdit".into()),
+                    (14, "com.apple.finder".into()),
+                ]
+            },
+            |pid| {
+                icon_lookups.push(pid);
+                None
+            },
+        );
+        assert_eq!(icon_lookups, vec![13, 14]);
+        assert_eq!(controller.apps.len(), 2);
+        assert_eq!(controller.apps[&13].bundle_id, "com.apple.TextEdit");
+        assert_eq!(controller.apps[&14].bundle_id, "com.apple.finder");
+
+        // Within the 1s throttle window, no scan runs.
+        controller.adopt_running_apps(
+            now + Duration::from_millis(500),
+            || panic!("throttled scan should not run"),
+            |_| None,
+        );
+
+        // After the throttle window, already-adopted PIDs are not re-fetched while newly launched ones are added.
+        controller.adopt_running_apps(
+            now + Duration::from_secs(1),
+            || vec![(13, "com.apple.TextEdit".into()), (15, "com.apple.Safari".into())],
+            |pid| {
+                icon_lookups.push(pid);
+                None
+            },
+        );
+        assert_eq!(icon_lookups, vec![13, 14, 15]);
+        assert_eq!(controller.apps[&15].bundle_id, "com.apple.Safari");
+
+        // Reconnecting clears the throttle so the new client adopts immediately.
+        controller.reset_connection();
+        controller.desktop_hooked = true;
+        controller.adopt_running_apps(
+            now + Duration::from_millis(1200),
+            || vec![(16, "com.apple.Terminal".into())],
+            |pid| {
+                icon_lookups.push(pid);
+                None
+            },
+        );
+        assert_eq!(icon_lookups, vec![13, 14, 15, 16]);
+        assert_eq!(controller.apps[&16].bundle_id, "com.apple.Terminal");
     }
 
     pub(super) fn window(id: u32, layer: i64) -> NativeWindow {

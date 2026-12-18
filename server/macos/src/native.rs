@@ -7,6 +7,7 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use core::time::Duration;
+use std::collections::HashSet;
 use std::process::Command;
 use std::time::Instant;
 
@@ -15,7 +16,9 @@ use block2::RcBlock;
 use ironrdp_pdu::window::IconInfo;
 use objc2::rc::Retained;
 use objc2::{AnyThread as _, MainThreadMarker};
-use objc2_app_kit::{NSApplicationActivationOptions, NSCursor, NSRunningApplication, NSScreen};
+use objc2_app_kit::{
+    NSApplicationActivationOptions, NSApplicationActivationPolicy, NSCursor, NSRunningApplication, NSScreen,
+};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
@@ -563,6 +566,47 @@ pub(crate) fn is_running(pid: i32, bundle_id: &str) -> Option<bool> {
         return Some(false);
     }
     Some(app.bundleIdentifier()?.to_string().eq_ignore_ascii_case(bundle_id))
+}
+
+/// Lists running macOS Dock applications (`NSApplicationActivationPolicyRegular`) that own windows.
+pub(crate) fn running_regular_applications() -> Vec<(i32, String)> {
+    // Query WindowServer and LaunchServices per PID rather than NSWorkspace.runningApplications,
+    // which freezes on its initial snapshot when called from a thread without an AppKit RunLoop.
+    let options = CGWindowListOption::OptionAll | CGWindowListOption::ExcludeDesktopElements;
+    let Some(list) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
+        return Vec::new();
+    };
+    // SAFETY: CFArray and NSArray are toll-free bridged, and the window list holds dictionaries.
+    let list: &NSArray<NSDictionary<NSString, objc2::runtime::AnyObject>> =
+        unsafe { &*(core::ptr::from_ref::<CFArray>(&list).cast()) };
+
+    let current_pid = i32::try_from(std::process::id()).ok();
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for entry in list.iter() {
+        let Some(pid) = number(&entry, cf_key(window_key!(kCGWindowOwnerPID))).and_then(|n| i32::try_from(n).ok())
+        else {
+            continue;
+        };
+        if pid <= 0 || Some(pid) == current_pid || !seen.insert(pid) {
+            continue;
+        }
+        let Some(app) = running_application(pid) else {
+            continue;
+        };
+        if app.isTerminated() || app.activationPolicy() != NSApplicationActivationPolicy::Regular {
+            continue;
+        }
+        let Some(bundle_id) = app.bundleIdentifier() else {
+            continue;
+        };
+        let bundle_id = bundle_id.to_string();
+        if bundle_id.is_empty() || bundle_id.eq_ignore_ascii_case(crate::launcher::BUNDLE_ID) {
+            continue;
+        }
+        result.push((pid, bundle_id));
+    }
+    result
 }
 
 fn running_application(pid: i32) -> Option<Retained<NSRunningApplication>> {

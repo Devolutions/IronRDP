@@ -22,6 +22,7 @@
 #   IRONRDP_CLIENT_KEYBOARD_LAYOUT 1 to type with the client's layout in RemoteApp (default: 0)
 #   IRONRDP_PUBLISH          space-separated ALIAS=BUNDLE_ID publications (default: textedit=com.apple.TextEdit)
 #   IRONRDP_PUBLISH_LAUNCHER 1 to let clients open any Mac app through ||launcher (default: 0)
+#   IRONRDP_PUBLISH_RUNNING  1 to share running macOS Dock apps automatically in RemoteApp (default: 0)
 #   IRONRDP_PORT             listener port in the guest (default: 3389)
 #   CARGO_PROFILE            cargo profile (default: dev)
 #   IRONRDP_LOG              server log filter (default: info)
@@ -251,12 +252,12 @@ chmod 600 \"\$dir/credentials\" \"\$dir/tls/key.pem\"
 }
 
 select_mode() {
-    local launcher=${IRONRDP_PUBLISH_LAUNCHER:-0}
+    local launcher=${IRONRDP_PUBLISH_LAUNCHER:-0} running=${IRONRDP_PUBLISH_RUNNING:-0}
     local publication pixels=${IRONRDP_NATIVE_PIXELS:-0} cursor=${IRONRDP_SHOW_CURSOR:-0}
     local shortcuts=${IRONRDP_WINDOWS_SHORTCUTS:-0} layout=${IRONRDP_CLIENT_KEYBOARD_LAYOUT:-0}
     local text=${IRONRDP_CLIPBOARD_TEXT:-0} rich=${IRONRDP_CLIPBOARD_RICH:-0} files=${IRONRDP_CLIPBOARD_FILES:-0}
     [[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$PORT" -le 65535 ] || fail "invalid IRONRDP_PORT"
-    [[ "$launcher" =~ ^[01]$ ]] || fail "IRONRDP_PUBLISH_LAUNCHER must be 0 or 1"
+    [[ "$launcher$running" =~ ^[01]{2}$ ]] || fail "IRONRDP_PUBLISH_LAUNCHER and IRONRDP_PUBLISH_RUNNING must be 0 or 1"
     [[ "$pixels$cursor" =~ ^[01][01]$ ]] || fail "IRONRDP_NATIVE_PIXELS and IRONRDP_SHOW_CURSOR must be 0 or 1"
     [[ "$shortcuts$layout" =~ ^[01]{2}$ ]] || fail "IRONRDP_WINDOWS_SHORTCUTS and IRONRDP_CLIENT_KEYBOARD_LAYOUT must be 0 or 1"
     [[ "$text$rich$files" =~ ^[01]{3}$ ]] || fail "IRONRDP_CLIPBOARD_TEXT, IRONRDP_CLIPBOARD_RICH and IRONRDP_CLIPBOARD_FILES must be 0 or 1"
@@ -265,6 +266,7 @@ select_mode() {
             [ "$pixels$cursor" = 00 ] || fail "IRONRDP_NATIVE_PIXELS and IRONRDP_SHOW_CURSOR require desktop mode"
             mode_args=--publish-test-pattern
             [ "$launcher" = 0 ] || mode_args="$mode_args --publish-launcher"
+            [ "$running" = 0 ] || mode_args="$mode_args --publish-running"
             [ "$shortcuts" = 0 ] || mode_args="$mode_args --windows-shortcuts"
             [ "$layout" = 0 ] || mode_args="$mode_args --client-keyboard-layout"
             ready='Serving RemoteApp'
@@ -274,7 +276,7 @@ select_mode() {
             done
             ;;
         desktop)
-            [ "$launcher" = 0 ] || fail "IRONRDP_PUBLISH_LAUNCHER requires RemoteApp mode"
+            [ "$launcher$running" = 00 ] || fail "IRONRDP_PUBLISH_LAUNCHER and IRONRDP_PUBLISH_RUNNING require RemoteApp mode"
             [ "$shortcuts$layout" = 00 ] || fail "keyboard options require RemoteApp mode"
             [ -z "${IRONRDP_PUBLISH:-}" ] || fail "unset IRONRDP_PUBLISH for desktop mode"
             mode_args=--desktop
