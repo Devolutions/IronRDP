@@ -3343,8 +3343,10 @@ fn build_connector(
 
     // Audio endpoint redirection: the RDPAUDIO channels, which play and capture on several local devices.
     #[cfg(feature = "audio-endpoints")]
+    let audio_endpoints;
+    #[cfg(feature = "audio-endpoints")]
     {
-        drdynvc = crate::audio_endpoints::attach(
+        (drdynvc, audio_endpoints) = crate::audio_endpoints::attach(
             drdynvc,
             config.channels.audio_endpoints,
             &config.channels.audio,
@@ -3353,10 +3355,18 @@ fn build_connector(
             input_sender,
         );
     }
+    #[cfg(not(feature = "audio-endpoints"))]
+    let audio_endpoints = false;
 
     // Clone the connector config so we can apply runtime overrides before handing it to the connector.
     let mut connector_config = config.connector.clone();
     connector_config.audio_playback_mode = Some(audio_playback_mode);
+    // The Client Info flag of audio endpoint redirection is set exactly when the device enumerator channel is
+    // registered.
+    // The data channels are registered only for the directions that are on, so with one direction off the flag is set
+    // while that direction's data channel is not served: a server that opens it gets NO_LISTENER, as for any channel the
+    // client does not register.
+    connector_config.redirect_multiple_audio_devices = audio_endpoints;
     #[cfg(feature = "nano-side")]
     let enable_udp = enable_udp || crate::avd_nano_side::enabled(&config.properties);
     #[cfg(feature = "udp")]

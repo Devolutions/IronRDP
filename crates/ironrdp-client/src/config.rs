@@ -3464,6 +3464,8 @@ impl ConfigBuilder {
             // The legacy field mirrors the mode for consumers that still read it.
             enable_audio_playback: audio_playback_mode == ironrdp_connector::AudioPlaybackMode::Client,
             enable_audio_capture: self.enable_audio_capture.unwrap_or(false),
+            // Set when connecting, from the audio endpoint redirection channel settings.
+            redirect_multiple_audio_devices: false,
             audio_playback_mode: Some(audio_playback_mode),
             request_data: None,
             pointer_software_rendering: self.pointer_software_rendering.unwrap_or(false),

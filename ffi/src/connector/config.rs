@@ -429,6 +429,7 @@ pub mod ffi {
                 enable_audio_playback: false,
                 audio_playback_mode: self.audio_playback_mode.map(Into::into),
                 enable_audio_capture: false,
+                redirect_multiple_audio_devices: false,
                 request_data: None,
                 compression_type: None,
                 pointer_software_rendering: self.pointer_software_rendering.unwrap_or(false),
