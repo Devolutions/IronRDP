@@ -4180,6 +4180,7 @@ dependencies = [
  "arbitrary",
  "bytemuck",
  "ironrdp-core 0.3.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -4346,6 +4347,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "visibility",
+ "zeroize",
 ]
 
 [[package]]

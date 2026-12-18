@@ -1,5 +1,6 @@
 use arbitrary::Arbitrary;
 
+use crate::encoded::{EncodedString, Encoding, SecretString};
 use crate::fixed::FixedString;
 use crate::multi_sz::MultiSzString;
 use crate::prefixed::{LengthPrefix, NullTerminatorPolicy, PrefixedString};
@@ -46,5 +47,27 @@ impl<'a> Arbitrary<'a> for MultiSzString {
         units.push(0); // List sentinel.
         // Keep the constructor authoritative if segment validation changes.
         Self::from_wire_units_flat(units).map_err(|_| arbitrary::Error::IncorrectFormat)
+    }
+}
+
+impl<'a> Arbitrary<'a> for Encoding {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        Ok(if u.arbitrary()? {
+            Self::Unicode
+        } else {
+            Self::Ansi(u.arbitrary()?)
+        })
+    }
+}
+
+impl<'a> Arbitrary<'a> for EncodedString {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        Ok(Self::from_wire(u.arbitrary()?, u.arbitrary()?))
+    }
+}
+
+impl<'a> Arbitrary<'a> for SecretString {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        Ok(Self::from_wire(u.arbitrary()?, u.arbitrary()?))
     }
 }

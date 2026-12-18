@@ -1,7 +1,7 @@
 //! Internal dual-representation string value.
 //!
-//! This module contains `StringRepr`, the common backing store for all string types in
-//! this crate.
+//! This module contains `StringRepr`, the backing store for UTF-16 fields.
+//! Packet-selected encodings and opaque secrets retain bytes in the encoded module.
 
 use alloc::borrow::Cow;
 #[cfg(not(feature = "std"))]
@@ -12,11 +12,19 @@ use core::fmt;
 
 use crate::InvalidUtf16;
 
+pub(crate) fn encode_utf16le(text: &str) -> Vec<u8> {
+    // UNTESTED: Reallocation can leave secret bytes in freed memory.
+    // Keep the initial capacity large enough for every UTF-16 unit, including surrogate pairs.
+    let mut bytes = Vec::with_capacity(crate::utf16_byte_len(text));
+    bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    bytes
+}
+
 // ── StringRepr ────────────────────────────────────────────────────────────────
 
 /// The internal representation of an RDP string field value.
 ///
-/// All string types in this crate use `StringRepr` as their internal storage.
+/// UTF-16 field types use `StringRepr` as their internal storage.
 /// The choice of variant is an implementation detail invisible to callers.
 ///
 /// - `Wire`: produced by decoding from the wire. Stores UTF-16 code unit values as `u16`;
@@ -102,17 +110,8 @@ impl StringRepr {
     /// For `Native`, or on big-endian targets, this encodes to UTF-16LE and allocates.
     pub(crate) fn as_wire_bytes(&self) -> Cow<'_, [u8]> {
         match self {
-            Self::Wire(units) => {
-                #[cfg(target_endian = "little")]
-                {
-                    Cow::Borrowed(bytemuck::cast_slice(units.as_slice()))
-                }
-                #[cfg(not(target_endian = "little"))]
-                {
-                    Cow::Owned(units.iter().flat_map(|u| u.to_le_bytes()).collect())
-                }
-            }
-            Self::Native(s) => Cow::Owned(s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()),
+            Self::Wire(units) => crate::utf16_units_to_le_bytes(units),
+            Self::Native(s) => Cow::Owned(encode_utf16le(s)),
         }
     }
 
