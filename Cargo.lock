@@ -3508,10 +3508,13 @@ dependencies = [
  "ironrdp-sspi-native",
  "ironrdp-tls",
  "log",
+ "md-5 0.11.0",
  "picky",
  "picky-asn1-der",
  "picky-asn1-x509",
  "portpicker",
+ "rstest",
+ "sha2 0.11.3",
  "sspi",
  "time",
  "tokio",
@@ -3520,6 +3523,7 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "uuid",
+ "x509-cert",
 ]
 
 [[package]]
@@ -4432,6 +4436,7 @@ dependencies = [
 name = "ironrdp-tls"
 version = "0.3.2"
 dependencies = [
+ "base64 0.22.1",
  "rustls-native-certs",
  "tokio",
  "tokio-native-tls",

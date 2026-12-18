@@ -818,6 +818,7 @@ fn test_target() -> GwConnectTarget {
         gw_pass: "pass".to_owned(),
         smart_card: None,
         sspi_backend: ironrdp_mstsgu::GwSspiBackend::Sspi,
+        send_channel_binding: true,
         server: "server.test".to_owned(),
     }
 }

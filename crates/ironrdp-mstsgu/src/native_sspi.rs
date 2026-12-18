@@ -80,6 +80,24 @@ impl NativeContext {
         }
     }
 
+    /// Binds the tokens to the TLS connection they are sent on, whose `tls-server-end-point` binding is `binding`.
+    ///
+    /// Call it before the first [`initialize`](Self::initialize) call.
+    pub(crate) fn set_channel_binding(&mut self, binding: &[u8]) -> Result<(), Error> {
+        #[cfg(all(windows, feature = "native-sspi"))]
+        {
+            self.0
+                .set_channel_binding(binding)
+                .map_err(|error| Error::custom("bind Windows SSPI to the TLS connection", error))
+        }
+
+        #[cfg(not(all(windows, feature = "native-sspi")))]
+        {
+            let _ = binding;
+            match self.0 {}
+        }
+    }
+
     /// Returns the next token for the server and whether the context is established.
     pub(crate) fn initialize(&mut self, input: Option<&[u8]>) -> Result<(Vec<u8>, bool), Error> {
         #[cfg(all(windows, feature = "native-sspi"))]

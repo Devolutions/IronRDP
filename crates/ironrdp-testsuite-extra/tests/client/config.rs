@@ -126,6 +126,15 @@ fn no_credssp_cli_flag_overrides_rdp_enable_credssp_property() {
 }
 
 #[test]
+fn gateway_channel_binding_is_on_unless_the_cli_flag_turns_it_off() {
+    // oracle: mutant dropping the flag, or turning the binding off without it.
+    let rdp = "full address:s:rdp.example.com\nusername:s:test-user\nClearTextPassword:s:test-pass\n";
+
+    assert!(parse_config_from_rdp(rdp, &[]).gateway_channel_binding());
+    assert!(!parse_config_from_rdp(rdp, &["--no-gw-channel-binding"]).gateway_channel_binding());
+}
+
+#[test]
 fn windows_sspi_cli_flag_fails_in_a_build_without_it() {
     // oracle: mutant silently falling back to sspi when the requested Windows backend is unavailable.
     let error = parse_config_from_rdp_result(

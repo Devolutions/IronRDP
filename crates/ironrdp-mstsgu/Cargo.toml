@@ -110,11 +110,13 @@ ironrdp-error = { path = "../ironrdp-error", version = "0.2.1" } # public
 ironrdp-tls = { path = "../ironrdp-tls", version = "0.3.2" } # public
 log = "0.4"
 sspi = { version = "0.24", features = ["network_client"] }
+sha2 = "0.11"
 tokio-tungstenite = { version = "0.29" }
 tokio-util = { version = "0.7" }
 tokio = { version = "1.52", features = ["macros", "rt", "io-util"] }
 tokio-socks = "0.5.3"
 uuid = { version = "1", features = ["v4"] } # public, exposed by RpcSyntaxIdentifier
+x509-cert = { version = "0.3", default-features = false, features = ["std"] }
 picky = { version = "=7.0.0-rc.31", optional = true }
 picky-asn1-der = { version = "0.5.7", optional = true }
 picky-asn1-x509 = { version = "0.16", optional = true }
@@ -131,6 +133,8 @@ ironrdp-sspi-native = { path = "../ironrdp-sspi-native", version = "0.1.0", opti
 
 [dev-dependencies]
 hyper = { version = "1.9", features = ["server", "http1"] }
+md-5 = "0.11"
+rstest.workspace = true
 tokio = { version = "1.52", features = ["io-util", "macros", "net", "rt", "sync"] }
 tokio-native-tls = "0.3"
 

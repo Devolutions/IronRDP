@@ -2,6 +2,8 @@
 #![doc(html_logo_url = "https://cdnweb.devolutions.net/images/projects/devolutions/logos/devolutions-icon-shadow.svg")]
 
 #[cfg(test)]
+use md5 as _;
+#[cfg(test)]
 use tokio_native_tls as _;
 // Floors for dependencies of `sspi`, which it requires too low; see `Cargo.toml`.
 #[cfg(feature = "smartcard")]
@@ -11,6 +13,8 @@ use time as _;
 
 #[macro_use]
 mod macros;
+
+mod channel_binding;
 
 #[doc(hidden)]
 pub mod http_auth;
@@ -112,6 +116,14 @@ pub struct GwConnectTarget {
     pub smart_card: Option<Box<GwSmartCardCredentials>>,
     /// The implementation of the NTLM and Negotiate security packages that authenticate to the gateway.
     pub sspi_backend: GwSspiBackend,
+    /// Whether HTTP NTLM and Negotiate authentication carries the channel binding of the gateway's TLS certificate.
+    ///
+    /// Set it to `true` unless a proxy terminates TLS with its own certificate in front of the gateway.
+    /// The binding then names the proxy's certificate, and a gateway that checks bindings refuses the sign-in.
+    /// Without a binding, a gateway that requires one refuses the sign-in, and one that does not can no longer detect a
+    /// relayed sign-in.
+    /// RPC over HTTP never sends a binding.
+    pub send_channel_binding: bool,
 
     pub server: String,
 }

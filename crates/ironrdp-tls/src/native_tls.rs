@@ -44,14 +44,7 @@ where
     let tls_cert = {
         use x509_cert::der::Decode as _;
 
-        let cert = tls_stream
-            .get_ref()
-            .peer_certificate()
-            .map_err(io::Error::other)?
-            .ok_or_else(|| io::Error::other("peer certificate is missing"))?;
-        let cert = cert.to_der().map_err(io::Error::other)?;
-
-        x509_cert::Certificate::from_der(&cert).map_err(io::Error::other)?
+        x509_cert::Certificate::from_der(&peer_certificate_der(&tls_stream)?).map_err(io::Error::other)?
     };
 
     Ok((tls_stream, tls_cert))
@@ -84,6 +77,23 @@ where
 {
     let _ = endpoint;
     upgrade_with_certificate_validation_callback(stream, server_name, callback).await
+}
+
+/// The peer's leaf certificate as the platform TLS library returns it.
+///
+/// Its signed part has the bytes received in the handshake, which encoding the parsed certificate again can change.
+/// OpenSSL encodes the wrapper around the signed part again, so a wrapper that is not DER gives other bytes.
+pub fn peer_certificate_der<S>(stream: &TlsStream<S>) -> io::Result<Vec<u8>>
+where
+    S: Unpin + AsyncRead + AsyncWrite,
+{
+    stream
+        .get_ref()
+        .peer_certificate()
+        .map_err(io::Error::other)?
+        .ok_or_else(|| io::Error::other("peer certificate is missing"))?
+        .to_der()
+        .map_err(io::Error::other)
 }
 
 /// The `native-tls` backend does not expose the negotiated version or cipher.

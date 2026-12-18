@@ -162,6 +162,7 @@ pub struct Config {
     pub(crate) vmconnect_framebuffer_redirection: bool,
     pub(crate) kerberos_config: Option<ironrdp_connector::credssp::KerberosConfig>,
     pub(crate) sspi_backend: SspiBackend,
+    pub(crate) gateway_channel_binding: bool,
     pub(crate) remote_guard_mode: RemoteGuardMode,
     /// The Remote Assistance invitation this connection answers as the expert.
     #[cfg(feature = "remote-assistance")]
@@ -305,6 +306,11 @@ impl Config {
     /// The implementation of the security packages that authenticates CredSSP and the gateway.
     pub fn sspi_backend(&self) -> SspiBackend {
         self.sspi_backend
+    }
+
+    /// Whether HTTP gateway authentication is bound to the gateway's TLS certificate.
+    pub fn gateway_channel_binding(&self) -> bool {
+        self.gateway_channel_binding
     }
 
     /// Required Remote Credential Guard policy.
@@ -465,6 +471,7 @@ impl fmt::Debug for Config {
         }
         s.field("kerberos_config", &self.kerberos_config);
         s.field("sspi_backend", &self.sspi_backend);
+        s.field("gateway_channel_binding", &self.gateway_channel_binding);
         s.field("remote_guard_mode", &self.remote_guard_mode);
         #[cfg(feature = "remote-assistance")]
         s.field("remote_assistance", &self.remote_assistance);
@@ -1365,6 +1372,7 @@ pub struct ConfigBuilder {
     avd_sso_logon_token: Option<zeroize::Zeroizing<String>>,
     kerberos_config: Option<ironrdp_connector::credssp::KerberosConfig>,
     sspi_backend: SspiBackend,
+    gateway_channel_binding: Option<bool>,
     remote_guard_mode: RemoteGuardMode,
     restricted_admin: bool,
     input_send_interval: Option<Duration>,
@@ -1454,6 +1462,16 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_gateway_password(mut self, password: impl Into<String>) -> Self {
         self.gateway_password = Some(password.into());
+        self
+    }
+
+    /// Selects whether HTTP gateway authentication is bound to the gateway's TLS certificate, which is the default.
+    ///
+    /// Turn it off only when a proxy terminates TLS with its own certificate in front of the gateway.
+    /// The gateway must then accept a sign-in without a channel binding, and can no longer detect a relayed one.
+    #[must_use]
+    pub fn with_gateway_channel_binding(mut self, enabled: bool) -> Self {
+        self.gateway_channel_binding = Some(enabled);
         self
     }
 
@@ -3686,6 +3704,7 @@ impl ConfigBuilder {
             vmconnect_framebuffer_redirection,
             kerberos_config,
             sspi_backend: self.sspi_backend,
+            gateway_channel_binding: self.gateway_channel_binding.unwrap_or(true),
             remote_guard_mode: self.remote_guard_mode,
             restricted_admin: self.restricted_admin,
             input_send_interval: self.input_send_interval,

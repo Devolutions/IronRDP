@@ -32,6 +32,8 @@ pub(crate) struct GatewayTunnelConfig {
     pub(crate) username: String,
     /// Gateway password for HTTP authentication.
     pub(crate) password: String,
+    /// Whether the authentication is bound to the gateway's TLS certificate.
+    pub(crate) send_channel_binding: bool,
     /// Client name presented to the gateway.
     pub(crate) client_name: String,
 }
@@ -85,6 +87,7 @@ async fn open_tunnel(config: &GatewayTunnelConfig, target_host: &str, target_por
         gw_pass: config.password.clone(),
         smart_card: None,
         sspi_backend: ironrdp_mstsgu::GwSspiBackend::default(),
+        send_channel_binding: config.send_channel_binding,
         server: target_host.to_owned(),
     };
 

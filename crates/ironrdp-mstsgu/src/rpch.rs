@@ -693,7 +693,7 @@ async fn step_http_auth(
         Some(mut auth) => {
             let (auth, step) = run_http_auth(move || {
                 let challenges: Vec<&str> = challenges.iter().map(String::as_str).collect();
-                let step = auth.step_www_authenticate(challenges)?;
+                let step = auth.step_www_authenticate(&challenges)?;
                 Ok((auth, step))
             })
             .await?;
@@ -748,7 +748,7 @@ async fn finish_http_auth(http_auth: &mut Option<GatewayHttpAuth>, www_authentic
     let challenges = www_authenticate.to_vec();
     auth = run_http_auth(move || {
         let challenges: Vec<&str> = challenges.iter().map(String::as_str).collect();
-        auth.finish_www_authenticate(challenges)?;
+        auth.finish_www_authenticate(&challenges)?;
         Ok(auth)
     })
     .await?;
@@ -2405,6 +2405,7 @@ mod tests {
             gw_pass: "secret".to_owned(),
             smart_card: None,
             sspi_backend: GwSspiBackend::Sspi,
+            send_channel_binding: true,
             server: "rdp.contoso.com".to_owned(),
         };
         let stream = RpchStream::connect(

@@ -62,6 +62,8 @@ struct GwConnectTarget {
     gw_pass: String,
     smart_card: Option<GwSmartCardCredentials>,
     sspi_backend: GwSspiBackend,
+    #[expect(dead_code, reason = "RPC over HTTP never sends a channel binding")]
+    send_channel_binding: bool,
     server: String,
 }
 

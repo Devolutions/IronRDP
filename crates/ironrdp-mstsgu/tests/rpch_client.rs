@@ -865,6 +865,7 @@ fn gateway_target(port: u16) -> GwConnectTarget {
         gw_pass: "pass".to_owned(),
         smart_card: None,
         sspi_backend: ironrdp_mstsgu::GwSspiBackend::Sspi,
+        send_channel_binding: true,
         server: "rdp-server.test".to_owned(),
     }
 }
