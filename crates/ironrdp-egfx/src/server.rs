@@ -2161,8 +2161,11 @@ impl GraphicsPipelineServer {
 
     /// Queue an H.264 AVC420 frame for transmission with a typed rejection.
     ///
-    /// Rejects invalid or out-of-bounds regions and out-of-range QP or quality values before queuing any PDUs.
+    /// Rejects empty, inverted, or out-of-bounds regions before queuing any PDUs.
+    /// Rejects QP or quality values outside [MS-RDPEGFX 2.2.4.4.2] "RDPGFX_AVC420_QUANT_QUALITY".
     /// An empty `regions` slice falls back to the full surface bounds.
+    ///
+    /// [MS-RDPEGFX 2.2.4.4.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/bc54993f-2e3c-4285-b32b-58a4bf4cb02e
     pub fn try_send_avc420_frame(
         &mut self,
         surface_id: u16,
@@ -2286,8 +2289,12 @@ impl GraphicsPipelineServer {
 
     /// Queue an H.264 AVC444 frame for transmission with a typed rejection.
     ///
-    /// AVC444 uses two streams: luma (Y) and chroma (UV). Set `chroma_data` to
-    /// `None` for luma-only transmission.
+    /// AVC444 uses two streams: luma (Y) and chroma (UV).
+    /// Set `chroma_data` to `None` for luma-only transmission.
+    /// Rejects empty, inverted, or out-of-bounds regions before queuing any PDUs.
+    /// Rejects QP or quality values outside [MS-RDPEGFX 2.2.4.4.2] "RDPGFX_AVC420_QUANT_QUALITY".
+    ///
+    /// [MS-RDPEGFX 2.2.4.4.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/bc54993f-2e3c-4285-b32b-58a4bf4cb02e
     pub fn try_send_avc444_frame(
         &mut self,
         surface_id: u16,
@@ -2369,6 +2376,11 @@ impl GraphicsPipelineServer {
     }
 
     /// Queue an AVC444v2 frame with a typed submission rejection.
+    ///
+    /// Rejects empty, inverted, or out-of-bounds regions before queuing any PDUs.
+    /// Rejects QP or quality values outside [MS-RDPEGFX 2.2.4.4.2] "RDPGFX_AVC420_QUANT_QUALITY".
+    ///
+    /// [MS-RDPEGFX 2.2.4.4.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/bc54993f-2e3c-4285-b32b-58a4bf4cb02e
     #[expect(
         clippy::too_many_arguments,
         reason = "the public API mirrors the two AVC444v2 streams"
@@ -2420,7 +2432,22 @@ impl GraphicsPipelineServer {
         if !Self::avc444_stream_shape_is_valid(encoding, stream2.is_some()) {
             return Err(FrameSubmissionError::InvalidFrame);
         }
+        let stream2_regions = stream2.map_or(&[][..], |(regions, _)| regions);
+        if stream1_regions
+            .iter()
+            .chain(stream2_regions)
+            .any(|region| Self::avc_region_args_refusal(region).is_some())
+        {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
         let surface = self.prepare_submission(surface_id, true)?;
+        if !stream1_regions
+            .iter()
+            .chain(stream2_regions)
+            .all(|region| Self::rect_fits_surface(&surface, &region.to_rectangle()))
+        {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
         let timestamp = Self::make_timestamp(timestamp_ms);
         let frame_id = self.frames.begin_frame(timestamp);
         let wire_pdu = Self::avc444_wire_pdu(codec_id, &surface, encoding, (stream1_regions, stream1_data), stream2);
