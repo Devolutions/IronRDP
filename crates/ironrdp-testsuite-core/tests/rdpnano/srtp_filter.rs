@@ -1,7 +1,7 @@
 //! No Windows App packet protected by the SRTP filter was captured, so these tests pin the reading of
 //! `rdpnanoTransport.dll` 3.2611.21002 recorded in `crates/ironrdp-rdpnano/PROTOCOL.md`, not observed bytes.
 
-use hmac::{Hmac, Mac as _};
+use hmac::{Hmac, KeyInit as _, Mac as _};
 use ironrdp_core::{decode, encode_vec};
 use ironrdp_rdpnano::rtp::{self, PayloadType, RtpHeader, RtpPacket};
 use ironrdp_rdpnano::srtp::{SrtcpSender, SrtpError, SrtpPacketCipher, SrtpProfile, derive_session_key};
