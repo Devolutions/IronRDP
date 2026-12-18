@@ -214,7 +214,8 @@ async fn live_rpch_rejects_unsupported_rts_flags() {
 fn established_rpc_ntlm_contexts() -> (RpcNtlmAuth, Ntlm) {
     let username = "rpch-test-user";
     let password = "rpch-test-password";
-    let mut client = RpcNtlmAuth::new(username, password).expect("create client NTLM context");
+    let mut client =
+        RpcNtlmAuth::new(ironrdp_mstsgu::GwSspiBackend::Sspi, username, password).expect("create client NTLM context");
     let mut server = Ntlm::new();
     let identity = AuthIdentity {
         username: Username::parse(username).expect("parse test username"),
@@ -863,6 +864,7 @@ fn gateway_target(port: u16) -> GwConnectTarget {
         gw_user: "user".to_owned(),
         gw_pass: "pass".to_owned(),
         smart_card: None,
+        sspi_backend: ironrdp_mstsgu::GwSspiBackend::Sspi,
         server: "rdp-server.test".to_owned(),
     }
 }

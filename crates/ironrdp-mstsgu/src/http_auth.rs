@@ -13,7 +13,8 @@ use sspi::{
     SecurityStatus, Sspi as _, SspiImpl as _, Username,
 };
 
-use crate::{Error, GwErrorExt as _, GwErrorKind};
+use crate::native_sspi::{NativeContext, NativeIdentity, NativePackage};
+use crate::{Error, GwErrorExt as _, GwErrorKind, GwSspiBackend};
 
 /// Result of consuming one HTTP auth challenge/response.
 #[derive(Debug)]
@@ -37,6 +38,7 @@ enum AuthBackend {
         negotiate: Negotiate,
         credentials_handle: Option<CredentialsBuffers>,
     },
+    Native(NativeContext),
 }
 
 /// Multi-leg HTTP auth state for `Authorization: NTLM …` / `Negotiate …`.
@@ -52,8 +54,12 @@ pub struct GatewayHttpAuth {
 
 impl GatewayHttpAuth {
     /// Build SSPI state for the MS-TSGU NTLM extended-authentication exchange.
-    pub(crate) fn new_extended_auth_ntlm(username: &str, password: &str) -> Result<Self, Error> {
-        Self::new_ntlm(username, password, None)
+    pub(crate) fn new_extended_auth_ntlm(
+        backend: GwSspiBackend,
+        username: &str,
+        password: &str,
+    ) -> Result<Self, Error> {
+        Self::new_ntlm(backend, username, password, None)
     }
 
     /// Process one NTLM token from the MS-TSGU extended-authentication exchange.
@@ -70,6 +76,7 @@ impl GatewayHttpAuth {
     ///
     /// Prefers Negotiate (Kerberos → NTLM SPNEGO) when advertised, otherwise pure NTLM.
     pub fn from_challenges(
+        backend: GwSspiBackend,
         username: &str,
         password: &str,
         smart_card: Option<&crate::GwSmartCardCredentials>,
@@ -78,8 +85,9 @@ impl GatewayHttpAuth {
     ) -> Result<(Option<Self>, AuthStep), Error> {
         let challenges: Vec<&str> = iter_auth_challenges(challenges.iter().copied()).collect();
 
-        #[cfg(feature = "smartcard")]
         if let Some(smart_card) = smart_card {
+            // An unusable backend is a configuration error, so report it before anything the gateway sent.
+            check_smart_card_backend(backend, smart_card)?;
             let Some(negotiate_token) = challenges
                 .iter()
                 .find_map(|challenge| split_auth_challenge(challenge, "Negotiate"))
@@ -99,18 +107,10 @@ impl GatewayHttpAuth {
                 )
             };
 
-            let mut auth = Self::new_negotiate_smartcard(smart_card, target_name)?;
+            let mut auth = Self::new_negotiate_smartcard(backend, smart_card, target_name)?;
             let token = auth.initialize(negotiate_token.as_deref())?;
             let header = auth.format_authorization(&token);
             return Ok((Some(auth), AuthStep::Continue(header)));
-        }
-
-        #[cfg(not(feature = "smartcard"))]
-        if smart_card.is_some() {
-            return Err(Error::new(
-                "smart-card gateway authentication requires the `smartcard` feature",
-                GwErrorKind::UnsupportedFeature,
-            ));
         }
 
         let mut saw_negotiate = false;
@@ -152,7 +152,7 @@ impl GatewayHttpAuth {
         }
 
         if saw_negotiate {
-            let mut auth = Self::new_negotiate(username, password, target_name.clone())?;
+            let mut auth = Self::new_negotiate(backend, username, password, target_name.clone())?;
             let input = negotiate_token.as_deref().filter(|t| !t.is_empty());
             // Kerberos SPNEGO can fail without a reachable KDC (for example a gateway SPN
             // with no ticket path); fall back to plain NTLM, which needs no network.
@@ -169,7 +169,7 @@ impl GatewayHttpAuth {
         }
 
         if saw_ntlm {
-            let mut auth = Self::new_ntlm(username, password, target_name)?;
+            let mut auth = Self::new_ntlm(backend, username, password, target_name)?;
             let input = ntlm_token.as_deref().filter(|t| !t.is_empty());
             let token = auth.initialize(input)?;
             let header = auth.format_authorization(&token);
@@ -186,22 +186,38 @@ impl GatewayHttpAuth {
         ))
     }
 
-    fn new_ntlm(username: &str, password: &str, target_name: Option<String>) -> Result<Self, Error> {
-        let identity = auth_identity(username, password)?;
-        let mut ntlm = Ntlm::new();
-        let credentials_handle = ntlm
-            .acquire_credentials_handle()
-            .with_credential_use(CredentialUse::Outbound)
-            .with_auth_data(&identity)
-            .execute(&mut ntlm)
-            .map_err(|e| Error::custom("acquire ntlm credentials", e))?
-            .credentials_handle;
+    fn new_ntlm(
+        backend: GwSspiBackend,
+        username: &str,
+        password: &str,
+        target_name: Option<String>,
+    ) -> Result<Self, Error> {
+        let backend = match backend {
+            GwSspiBackend::Sspi => {
+                let identity = auth_identity(username, password)?;
+                let mut ntlm = Ntlm::new();
+                let credentials_handle = ntlm
+                    .acquire_credentials_handle()
+                    .with_credential_use(CredentialUse::Outbound)
+                    .with_auth_data(&identity)
+                    .execute(&mut ntlm)
+                    .map_err(|e| Error::custom("acquire ntlm credentials", e))?
+                    .credentials_handle;
+                AuthBackend::Ntlm {
+                    ntlm,
+                    credentials_handle,
+                }
+            }
+            GwSspiBackend::Windows => AuthBackend::Native(NativeContext::new(
+                NativePackage::Ntlm,
+                NativeIdentity::Password { username, password },
+                target_name.as_deref(),
+                default_context_flags(),
+            )?),
+        };
 
         Ok(Self {
-            backend: AuthBackend::Ntlm {
-                ntlm,
-                credentials_handle,
-            },
+            backend,
             scheme: "NTLM",
             target_name,
             complete: false,
@@ -209,7 +225,28 @@ impl GatewayHttpAuth {
         })
     }
 
-    fn new_negotiate(username: &str, password: &str, target_name: Option<String>) -> Result<Self, Error> {
+    fn new_negotiate(
+        backend: GwSspiBackend,
+        username: &str,
+        password: &str,
+        target_name: Option<String>,
+    ) -> Result<Self, Error> {
+        if backend == GwSspiBackend::Windows {
+            let context = NativeContext::new(
+                NativePackage::Negotiate,
+                NativeIdentity::Password { username, password },
+                target_name.as_deref(),
+                default_context_flags(),
+            )?;
+            return Ok(Self {
+                backend: AuthBackend::Native(context),
+                scheme: "Negotiate",
+                target_name,
+                complete: false,
+                allow_basic_fallback: true,
+            });
+        }
+
         let identity = auth_identity(username, password)?;
         let credentials = Credentials::AuthIdentity(identity);
         let client_computer_name = client_computer_name();
@@ -243,8 +280,44 @@ impl GatewayHttpAuth {
         })
     }
 
-    #[cfg(feature = "smartcard")]
     fn new_negotiate_smartcard(
+        backend: GwSspiBackend,
+        smart_card: &crate::GwSmartCardCredentials,
+        target_name: Option<String>,
+    ) -> Result<Self, Error> {
+        match backend {
+            GwSspiBackend::Sspi => Self::new_sspi_negotiate_smartcard(smart_card, target_name),
+            GwSspiBackend::Windows => {
+                let context = NativeContext::new(
+                    NativePackage::Kerberos,
+                    NativeIdentity::SmartCard {
+                        certificate: &smart_card.certificate,
+                        pin: &smart_card.pin,
+                    },
+                    target_name.as_deref(),
+                    default_context_flags(),
+                )?;
+                Ok(Self {
+                    backend: AuthBackend::Native(context),
+                    scheme: "Negotiate",
+                    target_name,
+                    complete: false,
+                    allow_basic_fallback: false,
+                })
+            }
+        }
+    }
+
+    #[cfg(not(feature = "smartcard"))]
+    fn new_sspi_negotiate_smartcard(
+        _smart_card: &crate::GwSmartCardCredentials,
+        _target_name: Option<String>,
+    ) -> Result<Self, Error> {
+        Err(smartcard_feature_error())
+    }
+
+    #[cfg(feature = "smartcard")]
+    fn new_sspi_negotiate_smartcard(
         smart_card: &crate::GwSmartCardCredentials,
         target_name: Option<String>,
     ) -> Result<Self, Error> {
@@ -484,6 +557,11 @@ impl GatewayHttpAuth {
                     .map_err(|e| Error::custom("negotiate initialize security context", e))?;
                 status
             }
+            AuthBackend::Native(context) => {
+                let (token, complete) = context.initialize(input)?;
+                self.complete = complete;
+                return Ok(token);
+            }
         };
 
         match status {
@@ -526,6 +604,25 @@ fn auth_identity(username: &str, password: &str) -> Result<AuthIdentity, Error> 
         username,
         password: password.to_owned().into(),
     })
+}
+
+fn check_smart_card_backend(backend: GwSspiBackend, smart_card: &crate::GwSmartCardCredentials) -> Result<(), Error> {
+    match backend {
+        GwSspiBackend::Sspi if cfg!(not(feature = "smartcard")) => Err(smartcard_feature_error()),
+        // The Windows SSPI reads the key from the card through its CSP, never from memory.
+        GwSspiBackend::Windows if smart_card.private_key.is_some() => Err(Error::new(
+            "Windows SSPI cannot use a smart-card private key from memory",
+            GwErrorKind::UnsupportedFeature,
+        )),
+        GwSspiBackend::Sspi | GwSspiBackend::Windows => Ok(()),
+    }
+}
+
+fn smartcard_feature_error() -> Error {
+    Error::new(
+        "smart-card gateway authentication requires the `smartcard` feature",
+        GwErrorKind::UnsupportedFeature,
+    )
 }
 
 fn client_computer_name() -> String {

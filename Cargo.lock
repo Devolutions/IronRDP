@@ -3501,6 +3501,7 @@ dependencies = [
  "hyper-util",
  "ironrdp-core 0.3.1",
  "ironrdp-error 0.2.1",
+ "ironrdp-sspi-native",
  "ironrdp-tls",
  "log",
  "picky",

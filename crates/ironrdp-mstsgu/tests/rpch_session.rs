@@ -54,18 +54,14 @@ macro_rules! custom_err {
     ( $context:expr, $source:expr $(,)? ) => {{ <$crate::Error as $crate::GwErrorExt>::custom($context, $source) }};
 }
 
-#[cfg(feature = "smartcard")]
-use ironrdp_mstsgu::GwSmartCardCredentials;
-
-#[cfg(not(feature = "smartcard"))]
-#[derive(Clone)]
-struct GwSmartCardCredentials;
+use ironrdp_mstsgu::{GwSmartCardCredentials, GwSspiBackend};
 
 struct GwConnectTarget {
     gw_endpoint: String,
     gw_user: String,
     gw_pass: String,
     smart_card: Option<GwSmartCardCredentials>,
+    sspi_backend: GwSspiBackend,
     server: String,
 }
 
@@ -92,6 +88,8 @@ struct GwRpchRedirectionFlags {
 mod http_auth;
 #[path = "../src/mock_rpch.rs"]
 mod mock_rpch;
+#[path = "../src/native_sspi.rs"]
+mod native_sspi;
 #[path = "../src/rpc.rs"]
 #[expect(
     dead_code,

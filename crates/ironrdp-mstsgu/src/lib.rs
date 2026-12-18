@@ -16,6 +16,7 @@ mod macros;
 pub mod http_auth;
 #[cfg(test)]
 mod mock_rpch;
+mod native_sspi;
 mod packet_io;
 mod proto;
 #[doc(hidden)]
@@ -109,8 +110,35 @@ pub struct GwConnectTarget {
     pub gw_pass: String,
     /// Optional smart-card credentials for HTTP Negotiate Kerberos PKINIT authentication.
     pub smart_card: Option<Box<GwSmartCardCredentials>>,
+    /// The implementation of the NTLM and Negotiate security packages that authenticate to the gateway.
+    pub sspi_backend: GwSspiBackend,
 
     pub server: String,
+}
+
+/// The implementation of the security packages that authenticate to the gateway.
+///
+/// It covers the HTTP authentication, the `HTTP_EXTENDED_AUTH_PACKET` NTLM exchange, and the RPC over HTTP binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GwSspiBackend {
+    /// The sspi crate.
+    Sspi,
+    /// The Windows SSPI, which requires the `native-sspi` feature on Windows.
+    ///
+    /// A smart card must be a device whose minidriver publishes its certificate in the user's personal certificate
+    /// store, since Windows cannot use a private key from [`GwSmartCardCredentials::private_key`].
+    Windows,
+}
+
+impl Default for GwSspiBackend {
+    /// [`Windows`](Self::Windows) when the `native-sspi` feature is enabled on Windows, [`Sspi`](Self::Sspi) otherwise.
+    fn default() -> Self {
+        if cfg!(all(windows, feature = "native-sspi")) {
+            Self::Windows
+        } else {
+            Self::Sspi
+        }
+    }
 }
 
 /// Policy parameters reported by the gateway during [tunnel authorization][MS-TSGU 2.2.10.17].
@@ -727,7 +755,11 @@ impl GwConn {
     }
 
     async fn extended_auth_sspi_ntlm(&mut self) -> Result<(), Error> {
-        let mut auth = http_auth::GatewayHttpAuth::new_extended_auth_ntlm(&self.target.gw_user, &self.target.gw_pass)?;
+        let mut auth = http_auth::GatewayHttpAuth::new_extended_auth_ntlm(
+            self.target.sspi_backend,
+            &self.target.gw_user,
+            &self.target.gw_pass,
+        )?;
         let (token, mut complete) = auth.step_extended_auth(None)?;
         self.send_packet(&ExtendedAuthPkt {
             error_code: 0,

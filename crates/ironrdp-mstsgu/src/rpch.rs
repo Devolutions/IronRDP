@@ -48,7 +48,7 @@ use crate::rpc_transport::{
     RpchCookieJar, RpchInRequest, RpchRequestHead, RpchResponseHead, drain_body, read_rpch_response_head,
     write_rpch_request_head,
 };
-use crate::{Error, GwConnectTarget, GwErrorKind, GwRpchRedirectionFlags, GwSmartCardCredentials};
+use crate::{Error, GwConnectTarget, GwErrorKind, GwRpchRedirectionFlags, GwSmartCardCredentials, GwSspiBackend};
 
 /// IN body reserved by the low-level channel, which does not recycle and stops at this limit.
 const CHANNEL_IN_CONTENT_LENGTH: u32 = 128 * 1024;
@@ -72,6 +72,7 @@ pub(crate) struct RpchHttpCredentials {
     pub(crate) username: String,
     pub(crate) password: String,
     pub(crate) smart_card: Option<GwSmartCardCredentials>,
+    pub(crate) sspi_backend: GwSspiBackend,
 }
 
 pub(crate) trait RpchStreamProvider<Out, In>: Send {
@@ -259,7 +260,7 @@ where
     let ping = setup
         .ping_schedule(Duration::ZERO, Duration::ZERO)
         .map_err(|error| custom_err!("create rpch ping schedule", error))?;
-    let rpc_auth = RpcNtlmAuth::new(&credentials.username, &credentials.password)?;
+    let rpc_auth = RpcNtlmAuth::new(credentials.sspi_backend, &credentials.username, &credentials.password)?;
     let mut session = RpchSession::<Out, In, Provider> {
         out: channel.out,
         input,
@@ -704,6 +705,7 @@ async fn step_http_auth(
             let (new_auth, step) = run_http_auth(move || {
                 let challenges: Vec<&str> = challenges.iter().map(String::as_str).collect();
                 GatewayHttpAuth::from_challenges(
+                    credentials.sspi_backend,
                     &credentials.username,
                     &credentials.password,
                     credentials.smart_card.as_ref(),
@@ -1854,6 +1856,7 @@ impl RpchStream {
                 username: target.gw_user.clone(),
                 password: target.gw_pass.clone(),
                 smart_card: None,
+                sspi_backend: target.sspi_backend,
             },
             settings,
             in_content_length,
@@ -2299,6 +2302,7 @@ mod tests {
             username: "CONTOSO\\alice".to_owned(),
             password: "secret".to_owned(),
             smart_card: None,
+            sspi_backend: GwSspiBackend::Sspi,
         }
     }
 
@@ -2372,6 +2376,7 @@ mod tests {
             gw_user: "CONTOSO\\alice".to_owned(),
             gw_pass: "secret".to_owned(),
             smart_card: None,
+            sspi_backend: GwSspiBackend::Sspi,
             server: "rdp.contoso.com".to_owned(),
         };
         let stream = RpchStream::connect(

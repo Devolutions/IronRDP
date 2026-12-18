@@ -1,7 +1,7 @@
 #![allow(unused_crate_dependencies)]
 
-use ironrdp_mstsgu::GwSmartCardCredentials;
 use ironrdp_mstsgu::http_auth::{AuthStep, GatewayHttpAuth, basic_authorization, split_auth_challenge};
+use ironrdp_mstsgu::{GwSmartCardCredentials, GwSspiBackend};
 
 fn smart_card_credentials() -> GwSmartCardCredentials {
     GwSmartCardCredentials {
@@ -37,6 +37,7 @@ fn basic_authorization_format() {
 #[test]
 fn negotiate_type1_from_challenge() {
     let (auth, step) = GatewayHttpAuth::from_challenges(
+        GwSspiBackend::Sspi,
         r"CONTOSO\alice",
         "secret",
         None,
@@ -58,7 +59,8 @@ fn negotiate_type1_from_challenge() {
 #[test]
 fn ntlm_type1_from_challenge() {
     let (auth, step) =
-        GatewayHttpAuth::from_challenges(r"CONTOSO\alice", "secret", None, None, &["NTLM"]).expect("ntlm init");
+        GatewayHttpAuth::from_challenges(GwSspiBackend::Sspi, r"CONTOSO\alice", "secret", None, None, &["NTLM"])
+            .expect("ntlm init");
     let auth = auth.expect("ntlm backend");
     assert_eq!(auth.scheme(), "NTLM");
     match step {
@@ -72,8 +74,15 @@ fn ntlm_type1_from_challenge() {
 
 #[test]
 fn try_basic_when_only_basic_offered() {
-    let (auth, step) =
-        GatewayHttpAuth::from_challenges("alice", "secret", None, None, &["Basic realm=\"RDG\""]).expect("basic");
+    let (auth, step) = GatewayHttpAuth::from_challenges(
+        GwSspiBackend::Sspi,
+        "alice",
+        "secret",
+        None,
+        None,
+        &["Basic realm=\"RDG\""],
+    )
+    .expect("basic");
     assert!(auth.is_none());
     assert!(matches!(step, AuthStep::TryBasic));
 }
@@ -81,6 +90,7 @@ fn try_basic_when_only_basic_offered() {
 #[test]
 fn prefer_negotiate_over_ntlm() {
     let (auth, _) = GatewayHttpAuth::from_challenges(
+        GwSspiBackend::Sspi,
         "alice",
         "secret",
         None,
@@ -94,6 +104,7 @@ fn prefer_negotiate_over_ntlm() {
 #[test]
 fn combined_www_authenticate_prefers_negotiate() {
     let (auth, step) = GatewayHttpAuth::from_challenges(
+        GwSspiBackend::Sspi,
         "alice",
         "secret",
         None,
@@ -107,8 +118,15 @@ fn combined_www_authenticate_prefers_negotiate() {
 
 #[test]
 fn quoted_comma_in_basic_realm_is_one_challenge() {
-    let (auth, step) =
-        GatewayHttpAuth::from_challenges("alice", "secret", None, None, &[r#"Basic realm="a, b""#]).expect("basic");
+    let (auth, step) = GatewayHttpAuth::from_challenges(
+        GwSspiBackend::Sspi,
+        "alice",
+        "secret",
+        None,
+        None,
+        &[r#"Basic realm="a, b""#],
+    )
+    .expect("basic");
     assert!(auth.is_none());
     assert!(matches!(step, AuthStep::TryBasic));
 }
@@ -122,11 +140,39 @@ fn smart_card_debug_redacts_secrets() {
     assert!(!debug.contains("sensitive-private-key"));
 }
 
+#[test]
+fn windows_smart_card_rejects_a_private_key_in_memory() {
+    // oracle: the Windows SSPI signs with the card's key through its CSP and takes no key from the caller.
+    let smart_card = smart_card_credentials();
+    let result = GatewayHttpAuth::from_challenges(
+        GwSspiBackend::Windows,
+        "alice",
+        "password",
+        Some(&smart_card),
+        None,
+        &["Negotiate"],
+    );
+    let Err(error) = result else {
+        panic!("the Windows SSPI cannot use a private key from memory");
+    };
+    let error = error.to_string();
+
+    assert!(error.contains("private key"));
+    assert!(!error.contains("sensitive-private-key"));
+}
+
 #[cfg(not(feature = "smartcard"))]
 #[test]
 fn smart_card_without_feature_is_an_explicit_error() {
     let smart_card = smart_card_credentials();
-    let result = GatewayHttpAuth::from_challenges("alice", "password", Some(&smart_card), None, &["Negotiate"]);
+    let result = GatewayHttpAuth::from_challenges(
+        GwSspiBackend::Sspi,
+        "alice",
+        "password",
+        Some(&smart_card),
+        None,
+        &["Negotiate"],
+    );
     let Err(error) = result else {
         panic!("smart-card authentication needs its feature");
     };
@@ -144,7 +190,14 @@ fn smart_card_without_feature_is_an_explicit_error() {
 fn smart_card_requires_username() {
     let mut smart_card = smart_card_credentials();
     smart_card.username.clear();
-    let result = GatewayHttpAuth::from_challenges("alice", "password", Some(&smart_card), None, &["Negotiate"]);
+    let result = GatewayHttpAuth::from_challenges(
+        GwSspiBackend::Sspi,
+        "alice",
+        "password",
+        Some(&smart_card),
+        None,
+        &["Negotiate"],
+    );
     let Err(error) = result else {
         panic!("smart-card authentication requires a username");
     };
@@ -156,7 +209,14 @@ fn smart_card_requires_username() {
 #[test]
 fn smart_card_requires_negotiate() {
     let smart_card = smart_card_credentials();
-    let result = GatewayHttpAuth::from_challenges("alice", "password", Some(&smart_card), None, &["NTLM"]);
+    let result = GatewayHttpAuth::from_challenges(
+        GwSspiBackend::Sspi,
+        "alice",
+        "password",
+        Some(&smart_card),
+        None,
+        &["NTLM"],
+    );
     let Err(error) = result else {
         panic!("smart-card authentication requires Negotiate");
     };
@@ -172,7 +232,14 @@ fn smart_card_requires_negotiate() {
 #[test]
 fn smart_card_rejects_malformed_negotiate_token() {
     let smart_card = smart_card_credentials();
-    let result = GatewayHttpAuth::from_challenges("alice", "password", Some(&smart_card), None, &["Negotiate !"]);
+    let result = GatewayHttpAuth::from_challenges(
+        GwSspiBackend::Sspi,
+        "alice",
+        "password",
+        Some(&smart_card),
+        None,
+        &["Negotiate !"],
+    );
     let Err(error) = result else {
         panic!("malformed Negotiate token must fail before PKINIT initialization");
     };
@@ -189,6 +256,7 @@ fn smart_card_rejects_malformed_negotiate_token() {
 fn smart_card_recognizes_combined_negotiate_challenge() {
     let smart_card = smart_card_credentials();
     let result = GatewayHttpAuth::from_challenges(
+        GwSspiBackend::Sspi,
         "alice",
         "password",
         Some(&smart_card),
