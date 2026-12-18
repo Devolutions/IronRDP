@@ -83,11 +83,9 @@ impl<'de> Decode<'de> for RdstlsCapabilities {
 pub struct RdstlsPasswordAuthenticationRequest {
     /// `RedirectionGuid` of the Server Redirection Packet, as received.
     pub redirection_guid: Vec<u8>,
-    /// User name in UTF-16 code units, validated only when converted to text.
-    /// For compatibility, decoding accepts missing or redundant trailing NULs within the declared length.
-    /// Encoding adds one counted NUL and fails if the resulting byte count exceeds the 16-bit prefix.
+    /// User name from the Server Redirection Packet.
     pub username: CbStringNullIncluded,
-    /// Domain with the same termination and conversion rules as the [user name](Self::username).
+    /// Domain the user connected to, from the Server Redirection Packet.
     pub domain: CbStringNullIncluded,
     /// Encrypted password blob of the Server Redirection Packet, as received.
     pub password: Vec<u8>,
@@ -298,6 +296,7 @@ fn read_bytes_field<'de>(src: &mut ReadCursor<'de>) -> DecodeResult<&'de [u8]> {
 
 /// Accept omitted or redundant terminators within the declared length, then encode exactly one.
 fn read_unicode_field(src: &mut ReadCursor<'_>) -> DecodeResult<CbStringNullIncluded> {
+    // Accept peers that omit or repeat the terminator within the declared field.
     CbStringNullIncluded::from_utf16le_bytes(read_bytes_field(src)?)
         .ok_or_else(|| invalid_field_err!("length", "odd length of a Unicode string", in: src))
 }
