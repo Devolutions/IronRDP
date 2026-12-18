@@ -34,6 +34,8 @@ openh264 = ["ironrdp/client-openh264"]
 # Microsoft Teams media optimization: the `--teams` option, the call video drawn over the session, and the
 # `ironrdp_teams` connect property of RPC sessions.
 teams = ["ironrdp-daemon/teams"]
+# Authenticate CredSSP and the gateway with the Windows SSPI by default on Windows; see the `--sspi` option.
+native-sspi = ["ironrdp/client-native-sspi"]
 
 [dependencies]
 ironrdp-daemon = { path = "../ironrdp-daemon", version = "0.1" } # public

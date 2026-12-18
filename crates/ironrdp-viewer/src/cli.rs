@@ -8,7 +8,7 @@ use clap::Parser;
 use clap::clap_derive::ValueEnum;
 use ironrdp::client::config::{
     ClipboardType as ResolvedClipboardType, Config, ConfigBuilder, Destination, DriveRedirection, DvcProxyInfo,
-    MissingField, TransportKind, TwainRedirectionConfig, VmConnectMode,
+    MissingField, SspiBackend as ResolvedSspiBackend, TransportKind, TwainRedirectionConfig, VmConnectMode,
 };
 use ironrdp::client::usb::UsbRedirectionConfig;
 use ironrdp::pdu::rdp::capability_sets::{MajorPlatformType, client_codecs_capabilities};
@@ -28,6 +28,15 @@ pub enum ClipboardType {
     Disable,
     /// Use a stub clipboard backend (for testing or headless usage).
     Stub,
+}
+
+/// CLI selection for the implementation of the security packages (`--sspi`).
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
+pub enum SspiBackend {
+    /// The sspi crate.
+    Sspi,
+    /// The Windows SSPI, in Windows builds with the `native-sspi` feature.
+    Windows,
 }
 
 /// A Microsoft Teams media optimization channel the viewer can offer (`--teams`).
@@ -281,6 +290,12 @@ struct Args {
     /// It's not recommended to disable this.
     #[clap(long, alias = "no-nla")]
     no_credssp: bool,
+
+    /// The implementation of the security packages that authenticates CredSSP and the gateway
+    ///
+    /// Defaults to `windows` in Windows builds with the `native-sspi` feature, and to `sspi` otherwise.
+    #[clap(long, value_enum)]
+    sspi: Option<SspiBackend>,
 
     /// The clipboard type
     #[clap(long, value_enum, default_value_t = ClipboardType::Enable)]
@@ -1130,6 +1145,12 @@ fn apply_cli_to_builder(
     }
     if let Some(domain) = args.domain {
         builder = builder.with_domain(domain);
+    }
+    if let Some(backend) = args.sspi {
+        builder = builder.with_sspi_backend(match backend {
+            SspiBackend::Sspi => ResolvedSspiBackend::Sspi,
+            SspiBackend::Windows => ResolvedSspiBackend::Windows,
+        });
     }
     if let Some(scale) = args.scale_desktop {
         builder = builder.with_desktop_scale_factor(scale);
