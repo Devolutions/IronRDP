@@ -4145,6 +4145,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-sspi-native"
+version = "0.0.0"
+dependencies = [
+ "ironrdp-connector",
+ "num-traits",
+ "sha1 0.10.7",
+ "sspi",
+ "tracing",
+ "windows",
+ "zeroize",
+]
+
+[[package]]
 name = "ironrdp-str"
 version = "0.2.2"
 dependencies = [
@@ -4382,6 +4395,7 @@ dependencies = [
  "ironrdp-server",
  "ironrdp-server-session",
  "ironrdp-session",
+ "ironrdp-sspi-native",
  "ironrdp-svc",
  "ironrdp-teamsredir",
  "ironrdp-teamsredir-native",

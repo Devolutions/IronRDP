@@ -436,6 +436,11 @@ nusb backend for the MS-RDPEUSB client, handling device selection, discovery, an
 Backends for the clients of [`crates/ironrdp-rdsext`](./crates/ironrdp-rdsext): a bridge from shared pipes to local Windows pipe servers on a tokio runtime, monitor descriptions built from the Windows display configuration, the ShellExecute redirection URI allow-list and URI launches through the operating system, and MMCSS scheduling on Windows.
 [`crates/ironrdp-client`](./crates/ironrdp-client) integrates the named pipe, notify, and monitor configuration channels through its optional `rdsext` feature, and ShellExecute and RemoteApp auxiliary redirection through its optional `rdsredir` feature.
 
+#### [`crates/ironrdp-sspi-native`](./crates/ironrdp-sspi-native)
+
+Windows SSPI security packages in place of the sspi crate's: a CredSSP security provider for `ironrdp-connector`, and the SSPI client context with which `ironrdp-mstsgu` authenticates to an RD Gateway.
+[`crates/ironrdp-mstsgu`](./crates/ironrdp-mstsgu) and [`crates/ironrdp-client`](./crates/ironrdp-client) integrate it through their optional `native-sspi` features.
+
 #### [`crates/ironrdp-cfg`](./crates/ironrdp-cfg)
 
 IronRDP-related utilities for ironrdp-propertyset.

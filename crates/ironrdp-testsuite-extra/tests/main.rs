@@ -33,6 +33,8 @@ mod rdpnano_side_tunnel;
 mod rdpnano_udp_srtp;
 mod rdptwain_native;
 mod rdsext_native;
+#[cfg(windows)]
+mod sspi_native;
 mod static_channel;
 mod teams_slimcore;
 mod teams_webrtc;

@@ -1,0 +1,35 @@
+[package]
+name = "ironrdp-sspi-native"
+version = "0.0.0"
+publish = false
+readme = "README.md"
+description = "Windows SSPI security packages for IronRDP authentication"
+edition.workspace = true
+rust-version = "1.94"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+doctest = false
+test = false
+
+[target.'cfg(windows)'.dependencies]
+ironrdp-connector = { path = "../ironrdp-connector", version = "0.14.0" } # public
+num-traits = "0.2.19"
+sha1 = "0.10"
+sspi = "0.24" # public
+tracing = { version = "0.1", features = ["log"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Credentials",
+] }
+zeroize = "1"
+
+[lints]
+workspace = true
