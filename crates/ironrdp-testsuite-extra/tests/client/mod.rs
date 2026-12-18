@@ -28,6 +28,7 @@ mod timezone;
 mod timezone_rules;
 mod twain;
 mod viewer_rail;
+mod viewer_resize;
 mod viewer_teams_video;
 mod windows_zones_oracle;
 #[cfg(windows)]
