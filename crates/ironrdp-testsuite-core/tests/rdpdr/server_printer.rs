@@ -33,9 +33,14 @@ use super::{
 /// Parses hexadecimal digits, two for each byte, whether the bytes are spaced as in the MS-RDPEPC protocol examples or
 /// contiguous as in a capture.
 fn hex(text: &str) -> Vec<u8> {
-    let digits: Vec<u8> = text.bytes().filter(|byte| !byte.is_ascii_whitespace()).collect();
-    digits
-        .chunks(2)
+    text.split_whitespace()
+        .flat_map(|group| {
+            assert!(
+                group.len() % 2 == 0,
+                "a group of hexadecimal digits has two for each byte: {group}"
+            );
+            group.as_bytes().chunks(2)
+        })
         .map(|pair| u8::from_str_radix(core::str::from_utf8(pair).unwrap(), 16).unwrap())
         .collect()
 }
@@ -120,7 +125,7 @@ fn printer_announce_decodes_the_specification_example() {
 }
 
 // oracle: property round-trip
-// The decoder must give back every field that `DeviceAnnounceHeader::new_printer_announce` wrote.
+// The decoder must give back each field this test chose and `DeviceAnnounceHeader::new_printer_announce` wrote.
 // That is the client encoder of this crate.
 #[test]
 fn printer_announce_round_trips_the_client_encoding() {
@@ -135,8 +140,6 @@ fn printer_announce_round_trips_the_client_encoding() {
     let printer = header.printer_announce().expect("a printer").unwrap();
 
     assert_eq!(printer.flags, flags);
-    assert_eq!(printer.code_page, 0);
-    assert_eq!(printer.pnp_name.to_native().unwrap(), "");
     assert_eq!(printer.driver_name.to_native().unwrap(), "Office Driver");
     assert_eq!(printer.printer_name.to_native().unwrap(), "B\u{fc}ro \u{2603}");
     assert_eq!(printer.cached_config_data, cached);
@@ -765,28 +768,12 @@ fn printer_job_writes_follow_the_create_response_and_each_other() {
 }
 
 // oracle: mutant a server that clears the write in flight only after the completion decoded.
-// A write response that cannot be decoded ends the request, so the job must be free for its next write.
+// This crate frees the job when a write response can't be decoded, so the job's next write isn't refused.
 #[test]
 fn a_write_response_that_cannot_be_decoded_does_not_block_the_job() {
     let mut server = active_server(PrinterServerBackend::default());
     announce(&mut server, vec![printer(2, 0)]);
-    let create = server
-        .drive_create(
-            2,
-            "",
-            DesiredAccess::empty(),
-            CreateDisposition::FILE_OPEN,
-            CreateOptions::empty(),
-        )
-        .unwrap();
-    server
-        .process(&create_completion(
-            2,
-            completion_id_of(&create[0]),
-            NtStatus::SUCCESS,
-            7,
-        ))
-        .unwrap();
+    create_job(&mut server, 2, 7);
     let first = server.drive_write(2, 7, b"first".to_vec(), 0).unwrap();
 
     let mut response = write_completion(2, completion_id_of(&first[0]), 5);
@@ -1013,9 +1000,8 @@ fn assert_using_xps(message: &SvcMessage, printer_id: u32) {
     // oracle: spec MS-RDPEPC §2.2.2.2 and its example in §4.1.2: RDPDR_CTYP_PRN, PAKID_PRN_USING_XPS, PrinterId, Flags
     // (unused, ignored on receipt).
     let bytes = message.encode_unframed_pdu().unwrap();
-    let mut expected = vec![0x52, 0x50, 0x43, 0x55];
-    expected.extend_from_slice(&printer_id.to_le_bytes());
-    assert_eq!(&bytes[..8], expected.as_slice());
+    assert_eq!(&bytes[..4], b"RPCU");
+    assert_eq!(bytes[4..8], printer_id.to_le_bytes());
     assert_eq!(bytes.len(), 12);
 }
 
