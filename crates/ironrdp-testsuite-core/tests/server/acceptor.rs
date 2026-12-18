@@ -3278,7 +3278,7 @@ fn demand_active_uses_rdp_source_descriptor() {
     let ShareControlPdu::ServerDemandActive(demand_active) = decode_share_control(indication).unwrap().pdu else {
         panic!("expected a Server Demand Active PDU");
     };
-    // oracle: mutant. Dropping the terminal zero changes the acceptor identifier.
+    // oracle: spec MS-RDPBCGR §4.1.12 shows a four-byte sourceDescriptor of 52 44 50 00.
     assert_eq!(demand_active.pdu.source_descriptor, b"RDP\0");
 }
 
