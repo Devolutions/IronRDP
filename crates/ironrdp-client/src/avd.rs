@@ -856,7 +856,7 @@ pub(crate) async fn connect_avd_gateway(
             http,
         } = direct_stream;
         let mut signaling = crate::avd_directstream::ic3_signaling(http, acquire_token, AVD_USER_AGENT);
-        if let Some(connection) = plan.connect_or_fall_back(&mut signaling, &ice_servers).await {
+        if let Some(connection) = plan.connect_or_fall_back(config, &mut signaling, &ice_servers).await? {
             info!(target = %outcome.avd_config.destination, "Connected over DirectStream");
             // The data channel is the transport, so the connection timeout starts now and bounds the graphics setup
             // too.

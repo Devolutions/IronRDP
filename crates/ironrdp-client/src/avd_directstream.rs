@@ -3,7 +3,10 @@
 //! With the `.rdp` property `ironrdp_avd_directstream:i:1`, the client advertises DirectStream the way the Windows App
 //! client does, with a fresh DTLS certificate whose private key it keeps.
 //! When the service selects DirectStream, the client signals the session through the calling service, opens the
-//! `main-channel` data channel over ICE, DTLS and SCTP, and runs RDP over it; any failure falls back to the RD Gateway.
+//! `main-channel` data channel over ICE, DTLS and SCTP, and runs RDP over it.
+//! By default any failure falls back to the RD Gateway, which Windows App does not do: with
+//! [`ConfigBuilder::with_direct_stream_gateway_fallback`](crate::config::ConfigBuilder::with_direct_stream_gateway_fallback)
+//! off, the connection ends with the failure instead, carrying the disconnect reason Windows App reports.
 //!
 //! The module is public only with the internal `__test` feature, for the shared integration tests.
 #![cfg_attr(
@@ -15,13 +18,14 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use anyhow::Context as _;
+use ironrdp_connector::ConnectorError;
 use ironrdp_directstream::orchestration::{
     self, ClientCapabilities, ClientSettings, DirectStreamParameters, ServerCapabilities,
 };
 use ironrdp_directstream::session::{SessionConfig, TokenPurpose};
 use ironrdp_directstream_tokio::{
-    BoxFuture, ConnectOptions, DirectStreamConnection, DtlsIdentity, Ic3Config, Ic3Signaling, IceServerConfig,
-    Signaling, StreamConnector, TokenSource, WebSocketStreamIo, connect_session,
+    BoxFuture, ConnectFailure, ConnectOptions, DirectStreamConnection, DtlsIdentity, Ic3Config, Ic3Signaling,
+    IceServerConfig, Signaling, StreamConnector, TokenSource, WebSocketStreamIo, connect_session,
 };
 use picky::hash::HashAlgorithm;
 use picky::key::{EcCurve, PrivateKey};
@@ -33,6 +37,7 @@ use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
 use crate::avd::AvdIceServer;
+use crate::config::Config;
 
 /// `.rdp` property that turns DirectStream on; off by default.
 pub(crate) const PROPERTY: &str = "ironrdp_avd_directstream";
@@ -141,14 +146,18 @@ pub struct DirectStreamPlan {
 pub(crate) type Ic3TokenAcquirer = Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<String>> + Send + Sync>;
 
 impl DirectStreamPlan {
-    /// Signals the session through `signaling` and opens its data channel, or returns `None` once that fails, for the
-    /// caller to continue through the gateway.
+    /// Signals the session through `signaling` and opens its data channel.
+    ///
+    /// When that fails, it returns `None` for the caller to continue through the gateway when `config` has
+    /// [`direct_stream_gateway_fallback`](Config::direct_stream_gateway_fallback) on, and otherwise the failure, whose
+    /// source is the [`ConnectFailure`] naming the Windows App disconnect reason when there is one.
     // UNTESTED: against the Microsoft calling service and a session host.
     pub async fn connect_or_fall_back<S: Signaling>(
         self,
+        config: &Config,
         signaling: &mut S,
         ice_servers: &[AvdIceServer],
-    ) -> Option<DirectStreamConnection> {
+    ) -> Result<Option<DirectStreamConnection>, ConnectorError> {
         let options = ConnectOptions {
             ice_servers: ice_server_configs(ice_servers),
             gather_timeout: GATHER_TIMEOUT,
@@ -166,11 +175,20 @@ impl DirectStreamPlan {
                 if let Some(video) = &connection.video {
                     debug!(channel = %video.channel, "DirectStream answer offers a video media channel");
                 }
-                Some(connection)
+                Ok(Some(connection))
             }
             Err(error) => {
-                warn!(%error, "DirectStream failed; falling back to the gateway");
-                None
+                let failure = ConnectFailure::from_io_error(&error);
+                let disconnect_reason = failure.and_then(ConnectFailure::disconnect_reason);
+                if config.direct_stream_gateway_fallback {
+                    warn!(%error, ?disconnect_reason, "DirectStream failed; falling back to the gateway");
+                    return Ok(None);
+                }
+                warn!(%error, ?disconnect_reason, "DirectStream failed; ending the connection");
+                Err(match failure {
+                    Some(failure) => ironrdp_connector::custom_err!("DirectStream connection", failure),
+                    None => ironrdp_connector::custom_err!("DirectStream connection", error),
+                })
             }
         }
     }
