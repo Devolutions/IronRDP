@@ -28,6 +28,8 @@ const SERVER_CLIENT_HASH_MAGIC: &[u8] = b"CredSSP Server-To-Client Binding Hash\
 /// [\[MS-CSSP\] 3.1.5 Processing Events and Sequencing Rules]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-cssp/385a7489-d46b-464c-b224-f7340e308a5c
 pub trait CredsspSecurityProvider: Send + Sync + fmt::Debug + RefUnwindSafe {
     /// Starts the client security context of one CredSSP exchange.
+    ///
+    /// The exchange drops the context as soon as it ends, successfully or not.
     fn client_context(&self, request: &CredsspClientRequest<'_>) -> sspi::Result<Box<dyn CredsspSecurityContext>>;
 }
 
@@ -81,8 +83,12 @@ enum State {
 
 /// The client side of CredSSP over a [`CredsspSecurityContext`].
 pub(super) struct ProviderClient {
-    context: Box<dyn CredsspSecurityContext>,
+    /// `None` once the exchange ends, successfully or not, so that the provider's handles, such as an operating
+    /// system's credentials and security context, live no longer than the exchange needs them.
+    context: Option<Box<dyn CredsspSecurityContext>>,
     state: State,
+    /// Whether the context authenticated with Kerberos, once it is established.
+    kerberos: Option<bool>,
     public_key: Vec<u8>,
     nonce: [u8; NONCE_SIZE],
     peer_version: Option<u32>,
@@ -114,8 +120,9 @@ impl ProviderClient {
         // Check the generator's documentation when changing this.
         rand::rng().fill_bytes(&mut nonce);
         Self {
-            context,
+            context: Some(context),
             state: State::Start,
+            kerberos: None,
             public_key,
             nonce,
             peer_version: None,
@@ -125,14 +132,24 @@ impl ProviderClient {
 
     /// Whether the exchange authenticated with Kerberos, once the security context is established.
     pub(super) fn kerberos(&self) -> Option<bool> {
-        matches!(self.state, State::ServerBinding | State::Done).then(|| self.context.kerberos())
+        self.kerberos
     }
 
     /// Produces the client's answer to `request`, which is ignored on the first call.
+    ///
+    /// The exchange ends when this fails or sends the credentials, and the security context is released then.
     pub(super) fn process(&mut self, request: TsRequest) -> sspi::Result<ClientState> {
+        let result = self.step(request);
+        if result.is_err() || self.state == State::Done {
+            self.context = None;
+        }
+        result
+    }
+
+    fn step(&mut self, request: TsRequest) -> sspi::Result<ClientState> {
         match self.state {
             State::Start => {
-                let CredsspSecurityStep::Continue(token) = self.context.initialize(None)? else {
+                let CredsspSecurityStep::Continue(token) = live(&mut self.context)?.initialize(None)? else {
                     return Err(Error::new(
                         ErrorKind::OutOfSequence,
                         "security context completed before the server answered",
@@ -155,13 +172,16 @@ impl ProviderClient {
                 let token = request
                     .nego_tokens
                     .ok_or_else(|| Error::new(ErrorKind::InvalidToken, "server sent no negoToken"))?;
-                match self.context.initialize(Some(&token))? {
+                match live(&mut self.context)?.initialize(Some(&token))? {
                     CredsspSecurityStep::Continue(token) => Ok(ClientState::ReplyNeeded(TsRequest {
                         nego_tokens: Some(token),
                         ..TsRequest::default()
                     })),
                     CredsspSecurityStep::Complete(token) => {
-                        let pub_key_auth = self.context.encrypt(&self.client_binding(), 0)?;
+                        let binding = self.client_binding();
+                        let context = live(&mut self.context)?;
+                        let pub_key_auth = context.encrypt(&binding, 0)?;
+                        self.kerberos = Some(context.kerberos());
                         self.state = State::ServerBinding;
                         debug!("CredSSP security context established");
                         Ok(ClientState::ReplyNeeded(TsRequest {
@@ -178,14 +198,14 @@ impl ProviderClient {
                 let pub_key_auth = request
                     .pub_key_auth
                     .ok_or_else(|| Error::new(ErrorKind::InvalidToken, "server sent no public key binding"))?;
-                let binding = self.context.decrypt(&pub_key_auth, 0)?;
+                let binding = live(&mut self.context)?.decrypt(&pub_key_auth, 0)?;
                 if binding != self.server_binding() {
                     return Err(Error::new(
                         ErrorKind::MessageAltered,
                         "server public key binding does not match the TLS public key",
                     ));
                 }
-                let auth_info = self.context.encrypt(&self.ts_credentials, 1)?;
+                let auth_info = live(&mut self.context)?.encrypt(&self.ts_credentials, 1)?;
                 self.state = State::Done;
                 Ok(ClientState::FinalMessage(TsRequest {
                     auth_info: Some(auth_info),
@@ -251,4 +271,13 @@ impl ProviderClient {
         input.extend_from_slice(&self.public_key);
         HashAlgorithm::SHA2_256.digest(&input)
     }
+}
+
+/// The security context of an exchange that has not ended.
+fn live(
+    context: &mut Option<Box<dyn CredsspSecurityContext>>,
+) -> sspi::Result<&mut (dyn CredsspSecurityContext + 'static)> {
+    context
+        .as_deref_mut()
+        .ok_or_else(|| Error::new(ErrorKind::OutOfSequence, "CredSSP exchange has ended"))
 }

@@ -1,3 +1,6 @@
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use ironrdp_connector::credssp::{
     CredsspAuth, CredsspClientRequest, CredsspSecurityContext, CredsspSecurityProvider, CredsspSecurityStep,
     CredsspSequence,
@@ -22,7 +25,9 @@ const NTLM_SIGNATURE_SIZE: usize = 16;
 fn provider_delegates_credentials_to_an_sspi_server() {
     // oracle: the acceptor's sspi CredSSP server, which checks the client's public key binding and decrypts the
     // delegated credentials as [MS-CSSP] 3.1.5 requires.
-    let server_identity = run_exchange(Tamper::None).expect("the server accepts the provider's exchange");
+    let server_identity = run_exchange(Tamper::None)
+        .result
+        .expect("the server accepts the provider's exchange");
 
     assert_eq!(server_identity.username.account_name(), "alice");
     assert_eq!(server_identity.password.expose_secret(), "secret");
@@ -31,28 +36,40 @@ fn provider_delegates_credentials_to_an_sspi_server() {
 #[test]
 fn provider_exchange_rejects_a_server_bound_to_another_public_key() {
     // oracle: spec MS-CSSP 3.1.5 step 4: the client verifies the server's pubKeyAuth and stops when it does not match.
-    let error = run_exchange(Tamper::ServerBinding).expect_err("the client must refuse the server binding");
+    let error = run_exchange(Tamper::ServerBinding)
+        .result
+        .expect_err("the client must refuse the server binding");
 
     let sspi_error = sspi_error(&error).expect("the refusal comes from the CredSSP client");
     assert_eq!(sspi_error.error_type, sspi::ErrorKind::MessageAltered);
 }
 
+#[test]
+fn provider_context_is_released_when_the_exchange_ends() {
+    // oracle: the documentation of `CredsspSecurityProvider::client_context`: the exchange drops the context as soon
+    // as it ends, successfully or not.
+    for tamper in [Tamper::None, Tamper::ServerBinding] {
+        let exchange = run_exchange(tamper);
+
+        assert!(exchange.context_released.load(Ordering::SeqCst), "{tamper:?}");
+        drop(exchange.client);
+    }
+}
+
+/// A finished exchange between the provider-backed client and the acceptor's sspi server.
+struct Exchange {
+    /// The identity the server received, or the client's error.
+    result: Result<AuthIdentity, ConnectorError>,
+    /// The client, still alive, so that what it releases is observable.
+    client: CredsspSequence,
+    /// Whether the client dropped the provider's security context.
+    context_released: Arc<AtomicBool>,
+}
+
 /// Runs CredSSP between the provider-backed client and the acceptor's sspi server for alice/secret.
-///
-/// Returns the identity the server received, or the client's error.
-fn run_exchange(tamper: Tamper) -> Result<AuthIdentity, ConnectorError> {
+fn run_exchange(tamper: Tamper) -> Exchange {
     let public_key = vec![0x42; 32];
-    let server_identity = AuthIdentity {
-        username: Username::new("alice", None).unwrap(),
-        password: "secret".to_owned().into(),
-    };
-    let mut server = ironrdp_acceptor::credssp::CredsspSequence::init(
-        &server_identity,
-        "client.example.com".to_owned().into(),
-        public_key.clone(),
-        None,
-    )
-    .unwrap();
+    let context_released = Arc::new(AtomicBool::new(false));
     let (mut client, request) = CredsspSequence::init_with_provider(
         Credentials::UsernamePassword {
             username: "alice".to_owned(),
@@ -61,11 +78,40 @@ fn run_exchange(tamper: Tamper) -> Result<AuthIdentity, ConnectorError> {
         None,
         SecurityProtocol::HYBRID_EX,
         "server.example.com".to_owned().into(),
-        public_key,
+        public_key.clone(),
         CredsspAuth::Ntlm,
-        &NtlmProvider { tamper },
-    )?;
-    let mut message = client_message(&mut client, request)?;
+        &NtlmProvider {
+            tamper,
+            context_released: Arc::clone(&context_released),
+        },
+    )
+    .expect("the provider starts a context");
+    let result = exchange(&mut client, request, public_key);
+    Exchange {
+        result,
+        client,
+        context_released,
+    }
+}
+
+/// Answers `request` and every later server message until the server holds the client's identity.
+fn exchange(
+    client: &mut CredsspSequence,
+    request: TsRequest,
+    public_key: Vec<u8>,
+) -> Result<AuthIdentity, ConnectorError> {
+    let server_identity = AuthIdentity {
+        username: Username::new("alice", None).unwrap(),
+        password: "secret".to_owned().into(),
+    };
+    let mut server = ironrdp_acceptor::credssp::CredsspSequence::init(
+        &server_identity,
+        "client.example.com".to_owned().into(),
+        public_key,
+        None,
+    )
+    .unwrap();
+    let mut message = client_message(client, request)?;
 
     loop {
         let request = server
@@ -85,7 +131,7 @@ fn run_exchange(tamper: Tamper) -> Result<AuthIdentity, ConnectorError> {
             return Ok(server.into_identity().expect("a finished server holds the identity"));
         }
         let request = client.decode_server_message(buf.filled())?.unwrap();
-        message = client_message(&mut client, request)?;
+        message = client_message(client, request)?;
     }
 }
 
@@ -120,6 +166,7 @@ enum Tamper {
 #[derive(Debug)]
 struct NtlmProvider {
     tamper: Tamper,
+    context_released: Arc<AtomicBool>,
 }
 
 impl CredsspSecurityProvider for NtlmProvider {
@@ -142,6 +189,7 @@ impl CredsspSecurityProvider for NtlmProvider {
             ntlm,
             credentials,
             tamper: self.tamper,
+            released: Arc::clone(&self.context_released),
         }))
     }
 }
@@ -151,6 +199,13 @@ struct NtlmContext {
     ntlm: Ntlm,
     credentials: Option<AuthIdentityBuffers>,
     tamper: Tamper,
+    released: Arc<AtomicBool>,
+}
+
+impl Drop for NtlmContext {
+    fn drop(&mut self) {
+        self.released.store(true, Ordering::SeqCst);
+    }
 }
 
 impl CredsspSecurityContext for NtlmContext {
