@@ -28039,6 +28039,69 @@ try {
         assert_eq!(unsafe { source.GetFrameVersion() }, 1);
     }
 
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2872#discussion_r4980010038
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/OutputMirror.c uses a recursive critical section.
+    #[test]
+    fn msrdpex_nested_reader_keeps_its_bitmap_without_blocking_the_apartment() {
+        let control = windows_core::ComObject::new(Control::new());
+        let instance: msrdpex::IMsRdpExInstance = control.to_interface();
+        let source: msrdpex::IMsRdpExFrameSource = control.to_interface();
+        unsafe { instance.SetOutputMirrorEnabled(true) }.unwrap();
+        control.present_frame(full_frame_update(1, 1, 0x0012_3456));
+        let raw = instance.as_raw() as usize;
+        let raw_source = source.as_raw() as usize;
+        let (locked, ready) = std_mpsc::channel();
+        let (finished, updated) = std_mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                // The apartment retains both interfaces until the reader exits.
+                let reader = ManuallyDrop::new(unsafe { msrdpex::IMsRdpExInstance::from_raw(raw as *mut c_void) });
+                let source =
+                    ManuallyDrop::new(unsafe { msrdpex::IMsRdpExFrameSource::from_raw(raw_source as *mut c_void) });
+                let bitmap = || unsafe {
+                    let mut data = ptr::null_mut();
+                    reader
+                        .GetShadowBitmap(
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            &mut data,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                        )
+                        .then_some(data)
+                        .filter(|data| !data.is_null())
+                };
+                assert!(bitmap().is_some());
+                unsafe {
+                    reader.LockShadowBitmap();
+                    reader.LockShadowBitmap();
+                    reader.UnlockShadowBitmap();
+                }
+                let borrowed = bitmap().unwrap();
+                locked.send(()).unwrap();
+                let progress = updated.recv_timeout(Duration::from_secs(3));
+                let held = bitmap();
+                let pixel = held.map(|data| unsafe { data.cast::<[u8; 4]>().read() });
+                let version = unsafe { source.GetFrameVersion() };
+                unsafe { reader.UnlockShadowBitmap() };
+                progress.expect("the apartment must not wait for the last unlock");
+                assert_eq!(held, Some(borrowed));
+                assert_eq!(pixel, Some([0x56, 0x34, 0x12, 0]));
+                assert_eq!(version, 1);
+                assert_eq!(unsafe { source.GetFrameVersion() }, 3);
+                assert!(bitmap().is_none());
+            });
+            ready.recv().unwrap();
+            unsafe { instance.UnlockShadowBitmap() };
+            control.present_frame(full_frame_update(2, 2, 0x00ff_ffff));
+            control.present_frame(full_frame_update(2, 2, 0));
+            assert_eq!(unsafe { source.GetFrameVersion() }, 3);
+            unsafe { instance.SetOutputMirrorEnabled(false) }.unwrap();
+            let _ = finished.send(());
+        });
+    }
+
     #[test]
     // oracle: MsRdpEx VideoRecordingCursor and the Win32 ICONINFO hotspot.
     fn msrdpex_cursor_overlay_restores_the_underlying_desktop_when_hidden() {

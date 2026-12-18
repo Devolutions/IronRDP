@@ -123,8 +123,11 @@ Private object pointers, window attachment, shell containers and WTS plugin hand
 
 Acquire and release the interfaces on the owning apartment.
 One background reader may check the version and probe `GetShadowBitmap`, which returns false without a frame.
-Call `LockShadowBitmap`, call `GetShadowBitmap` again, copy the top-down BGRX pixels using the returned byte stride, then always call `UnlockShadowBitmap` on the same thread.
-Do not retain the borrowed HDC, HBITMAP or data pointer, reenter the control or wait for the apartment while locked.
+After a successful probe, call `LockShadowBitmap`, call `GetShadowBitmap` again and copy the top-down BGRX pixels using the returned byte stride.
+Pair every lock, including nested locks, with `UnlockShadowBitmap` on the same thread even if the second lookup fails.
+The lock pins the bitmap and its version until the final unlock, not the renderer: updates can continue in a second buffer.
+A different thread cannot release the lease or acquire another one.
+Do not retain the borrowed HDC, HBITMAP or data pointer after unlocking, or release the control while a reader is active.
 
 ## Local agent RPC
 

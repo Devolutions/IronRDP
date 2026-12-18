@@ -68,18 +68,41 @@ pub(super) struct Capture {
     position: Cell<(i32, i32)>,
     mirror: Cell<bool>,
     shadow: Mutex<Shadow>,
-    unlocked: Condvar,
-    version: AtomicU32,
     recorder: RefCell<recording::Recorder>,
 }
 
-// Only the apartment creates, modifies or drops the DIB.
-// Readers borrow its handles across COM calls, so their leases must outlive the mutex guard.
 #[derive(Default)]
 struct Shadow {
-    bitmap: Option<PresentationBackbuffer>,
-    reader: Option<ThreadId>,
+    /// INVARIANT: Only the apartment creates, writes or drops a DIB, and never while its slot is leased.
+    bitmaps: [Option<PresentationBackbuffer>; 2],
+    /// INVARIANT: The current slot is 0 or 1 and contains the last committed frame, if any.
+    current: usize,
+    version: u32,
+    /// INVARIANT: A reader pins its slot across COM calls, beyond the lifetime of the mutex guard.
+    reader: Option<ShadowReader>,
+}
+
+struct ShadowReader {
+    owner: ThreadId,
+    slot: usize,
+    version: u32,
+    /// INVARIANT: Only the owner's final matching unlock releases the slot, as with a Win32 critical section.
     depth: usize,
+}
+
+impl Shadow {
+    fn writable_slot(&self) -> usize {
+        self.reader.as_ref().map_or(self.current, |reader| reader.slot ^ 1)
+    }
+
+    fn clear(&mut self) {
+        if self.reader.is_some() {
+            self.current = self.writable_slot();
+            self.bitmaps[self.current] = None;
+        } else {
+            self.bitmaps = [None, None];
+        }
+    }
 }
 
 impl Capture {
@@ -92,17 +115,12 @@ impl Capture {
     }
 
     fn shadow(&self) -> std::sync::MutexGuard<'_, Shadow> {
-        let guard = self.shadow.lock().unwrap_or_else(|error| error.into_inner());
-        self.unlocked
-            .wait_while(guard, |state| {
-                state.reader.is_some_and(|reader| reader != std::thread::current().id())
-            })
-            .unwrap_or_else(|error| error.into_inner())
+        self.shadow.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     pub(super) fn clear_frame(&self) {
         self.position.set((0, 0));
-        self.shadow().bitmap = None;
+        self.shadow().clear();
     }
 
     pub(super) fn end_session(&self) {
@@ -115,7 +133,11 @@ impl Capture {
 
 impl IMsRdpExFrameSource_Impl for Control_Impl {
     unsafe fn GetFrameVersion(&self) -> u32 {
-        self.capture.version.load(Ordering::Acquire)
+        let shadow = self.capture.shadow();
+        match &shadow.reader {
+            Some(reader) if reader.owner == std::thread::current().id() => reader.version,
+            _ => shadow.version,
+        }
     }
 }
 
@@ -220,7 +242,12 @@ impl IMsRdpExInstance_Impl for Control_Impl {
         step: *mut u32,
     ) -> bool {
         let shadow = self.capture.shadow();
-        let Some(dib) = &shadow.bitmap else {
+        let slot = match &shadow.reader {
+            Some(reader) if reader.owner == std::thread::current().id() => reader.slot,
+            Some(_) => return false,
+            None => shadow.current,
+        };
+        let Some(dib) = &shadow.bitmaps[slot] else {
             return false;
         };
         let _ = write_out(dc, dib.device_context);
@@ -234,18 +261,30 @@ impl IMsRdpExInstance_Impl for Control_Impl {
 
     unsafe fn LockShadowBitmap(&self) {
         let mut state = self.capture.shadow();
-        state.reader = Some(std::thread::current().id());
-        state.depth += 1;
+        let owner = std::thread::current().id();
+        match &mut state.reader {
+            Some(reader) if reader.owner == owner => reader.depth += 1,
+            Some(_) => tracing::warn!("ActiveX shadow bitmap already has a reader"),
+            None => {
+                state.reader = Some(ShadowReader {
+                    owner,
+                    slot: state.current,
+                    version: state.version,
+                    depth: 1,
+                });
+            }
+        }
     }
 
     unsafe fn UnlockShadowBitmap(&self) {
-        let mut state = self.capture.shadow.lock().unwrap_or_else(|error| error.into_inner());
-        if state.reader == Some(std::thread::current().id()) {
-            state.depth -= 1;
-            if state.depth == 0 {
-                state.reader = None;
-                self.capture.unlocked.notify_all();
-            }
+        let mut state = self.capture.shadow();
+        let Some(reader) = state.reader.as_mut().filter(|r| r.owner == std::thread::current().id()) else {
+            tracing::warn!("ActiveX shadow bitmap unlock without a matching lock on this thread");
+            return;
+        };
+        reader.depth -= 1;
+        if reader.depth == 0 {
+            state.reader = None;
         }
     }
 
@@ -346,15 +385,13 @@ fn copy_shadow(control: &Control) -> Result<()> {
     let surface = control.presentation_surface.borrow();
     let Some(surface) = surface.as_ref() else { return Ok(()) };
     let (width, height) = (i32::from(surface.width), i32::from(surface.height));
-    let mut shadow = control.capture.shadow();
-    if !shadow
-        .bitmap
-        .as_ref()
-        .is_some_and(|dib| dib.matches_extent(width, height))
-    {
-        shadow.bitmap = Some(PresentationBackbuffer::new(width, height)?);
+    let shadow = &mut *control.capture.shadow();
+    let slot = shadow.writable_slot();
+    let bitmap = &mut shadow.bitmaps[slot];
+    if !bitmap.as_ref().is_some_and(|dib| dib.matches_extent(width, height)) {
+        *bitmap = Some(PresentationBackbuffer::new(width, height)?);
     }
-    let dib = shadow.bitmap.as_ref().ok_or_else(|| Error::from_hresult(E_FAIL))?;
+    let dib = bitmap.as_ref().ok_or_else(|| Error::from_hresult(E_FAIL))?;
     let count = usize::from(surface.width)
         .checked_mul(usize::from(surface.height))
         .filter(|count| *count <= isize::MAX as usize / 4)
@@ -367,7 +404,8 @@ fn copy_shadow(control: &Control) -> Result<()> {
     {
         draw_cursor(dib, cursor, control.capture.position.get())?;
     }
-    control.capture.version.fetch_add(1, Ordering::Release);
+    shadow.current = slot;
+    shadow.version = shadow.version.wrapping_add(1);
     if recorder.settings.video || recorder.settings.dump {
         let pixels = unsafe { slice::from_raw_parts(dib.pixels.cast::<u8>(), count * 4) };
         recorder.submit(control.capture.id()?, surface.width, surface.height, pixels)?;
@@ -396,7 +434,7 @@ fn set_capture_flag(control: &Control, name: &str, enabled: bool) -> Result<()> 
     }
     drop(recorder);
     if !capture.mirror.get() {
-        capture.shadow().bitmap = None;
+        capture.shadow().clear();
     } else if enabled || name == "videorecordingcursor" {
         if let Err(error) = copy_shadow(control) {
             capture.recorder.borrow_mut().fail(error.code());
