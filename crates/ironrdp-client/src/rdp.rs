@@ -4561,7 +4561,6 @@ where
         // The Hyper-V TCP connection is created by the gateway during channel-create, so
         // the MS-RDPEPS PCB deadline starts once that channel is established.
         let pcb_deadline = tokio::time::Instant::now() + ironrdp_vmconnect::PCB_TRANSMIT_DEADLINE;
-        timer.enter(ConnectStep::Preconnection);
         return Box::pin(vmconnect_handshake_and_finalize(
             framed,
             connector,
@@ -5037,6 +5036,10 @@ async fn acquire_entra_aad_nonce(auth: &crate::entra::EntraAuthSession) -> Conne
 }
 
 /// Hyper-V console connect via ironrdp-vmconnect, then shared RDP tail.
+///
+/// Like `security_upgrade_and_finalize`, it runs under the timer its transport started, entering its own first step.
+/// Over a DirectStream data channel, that timer has already bounded the graphics setup, as it does for the RDP security
+/// upgrade.
 #[cfg(feature = "vmconnect")]
 async fn vmconnect_handshake_and_finalize<S>(
     mut framed: ironrdp_tokio::TokioFramed<S>,
@@ -5055,6 +5058,7 @@ where
         .vmconnect_mode()
         .ok_or_else(|| ironrdp_connector::general_err!("vmconnect path requires a console mode"))?;
 
+    timer.enter(ConnectStep::Preconnection);
     Box::pin(timer.bound(async {
         // MS-RDPEPS: complete PCB within ten seconds of TCP connection creation.
         let pcb_sent = tokio::time::timeout_at(

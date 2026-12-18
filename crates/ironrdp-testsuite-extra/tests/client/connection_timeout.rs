@@ -78,15 +78,6 @@ async fn read_tls_record_header(stream: &mut TcpStream) {
     assert_eq!(record_header[0], 0x16, "the client starts the TLS handshake");
 }
 
-/// Reads a preconnection blob, which starts with its size.
-async fn read_preconnection_blob(stream: &mut TcpStream) {
-    let mut size = [0u8; 4];
-    stream.read_exact(&mut size).await.expect("read the blob size");
-    let size = usize::try_from(u32::from_le_bytes(size)).expect("blob size");
-    let mut rest = vec![0u8; size.checked_sub(4).expect("the size counts itself")];
-    stream.read_exact(&mut rest).await.expect("read the blob");
-}
-
 async fn confirm(stream: &mut TcpStream, protocol: SecurityProtocol) {
     let confirm = encode_vec(&X224(ConnectionConfirm::Response {
         flags: ResponseFlags::empty(),
@@ -138,7 +129,12 @@ async fn assert_fails_at_timeout(stall: Stall, step: &str) {
             }
             Stall::VmconnectTls => {
                 // A vmconnect connection starts TLS right after its preconnection blob, without an X.224 negotiation.
-                read_preconnection_blob(&mut stream).await;
+                // The blob starts with its size, which counts itself.
+                let mut size = [0u8; 4];
+                stream.read_exact(&mut size).await.expect("read the blob size");
+                let size = usize::try_from(u32::from_le_bytes(size)).expect("blob size");
+                let mut rest = vec![0u8; size.checked_sub(4).expect("the size counts itself")];
+                stream.read_exact(&mut rest).await.expect("read the blob");
                 read_tls_record_header(&mut stream).await;
                 Box::new(stream)
             }
@@ -173,9 +169,10 @@ async fn assert_fails_at_timeout(stall: Stall, step: &str) {
         .with_destination(Destination::from_parts("127.0.0.1", port))
         .with_certificate_validation(ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate)
         .with_connection_timeout(timeout);
-    let builder = match stall {
-        Stall::VmconnectTls => builder.with_vmconnect(VM_ID),
-        Stall::Negotiation | Stall::TlsHandshake | Stall::Credssp => builder,
+    let builder = if matches!(stall, Stall::VmconnectTls) {
+        builder.with_vmconnect(VM_ID)
+    } else {
+        builder
     };
     let config = builder.build().expect("valid configuration");
     let (output_sender, mut output) = output_channel(16);
@@ -265,7 +262,7 @@ async fn server_silent_during_credssp_fails_at_the_timeout() {
     assert_fails_at_timeout(Stall::Credssp, "CredSSP or the connection finalization").await;
 }
 
-// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-client/PROTOCOL.md §Overall connection timeout, Span (the timer runs from the transport's connection through the TLS upgrade)
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-client/PROTOCOL.md §Overall connection timeout
 // oracle: mutant vmconnect handshake under a timer of twice the timeout; vmconnect TLS step marker removed
 #[tokio::test(start_paused = true)]
 async fn vmconnect_server_silent_during_the_tls_handshake_fails_at_the_timeout() {

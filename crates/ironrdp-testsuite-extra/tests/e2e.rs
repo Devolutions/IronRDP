@@ -11537,12 +11537,16 @@ async fn strict_validation_accepts_the_target_certificate_the_redirecting_server
     assert!(follows_redirection_under_strict_validation(true, None, Duration::ZERO).await);
 }
 
+// oracle: spec MS-RDPBCGR §2.2.13.1
+// Without a TargetCertificate, the target's certificate is trusted only as any other is, and neither the strict
+// validation nor the client's callback trusts it.
 #[tokio::test]
 async fn strict_validation_rejects_an_unreported_target_certificate() {
     assert!(!follows_redirection_under_strict_validation(false, None, Duration::ZERO).await);
 }
 
-// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-client/PROTOCOL.md §Overall connection timeout (each connection, including a redirection target, gets the full duration again)
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-client/PROTOCOL.md §Overall connection timeout (each connection, including a redirection target, gets a timer of its own)
+// The target connects within the renewed deadline at once, so the test does not pin that deadline's length.
 // oracle: mutant redirection target bounded by the deadline of the client's first connection
 #[tokio::test]
 async fn a_redirection_target_is_not_held_to_the_first_connections_deadline() {
