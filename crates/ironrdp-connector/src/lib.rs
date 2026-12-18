@@ -407,14 +407,18 @@ pub struct Config {
     /// in the [`ClientInfoPdu`](ironrdp_pdu::rdp::ClientInfoPdu).
     pub enable_audio_capture: bool,
     /// If true, [`ClientInfoFlags::MULTIPLE_AUDIO_DEVICES`](ironrdp_pdu::rdp::client_info::ClientInfoFlags::MULTIPLE_AUDIO_DEVICES)
-    /// is set in the [`ClientInfoPdu`](ironrdp_pdu::rdp::ClientInfoPdu), as Windows App does when its
+    /// is set in the [`ClientInfoPdu`](ironrdp_pdu::rdp::ClientInfoPdu), as Windows App 2.0.1747.0 does when its
     /// `RedirectMultipleAudioDevices` setting is on.
     ///
-    /// The bit tells the server that the client redirects several local audio endpoints over the `RDPAUDIO_*` dynamic
-    /// channels.
-    /// The connector only sets the bit: registering those channels is the caller's job, and setting it without them
-    /// advertises channels nothing serves.
+    /// [MS-RDPBCGR 2.2.1.11.1.1 Info Packet (TS_INFO_PACKET)] does not define the bit.
+    /// That it tells the server the client redirects several local audio endpoints over the `RDPAUDIO_*` dynamic
+    /// channels is inferred from the setting that sets it, as the `ironrdp-rdpaudio` crate's [Overview] records.
+    /// The connector only sets the bit: registering those channels is the caller's job, so set it only when the
+    /// channels are registered.
     /// `ironrdp-client` sets it from the channels it registers, in place of any value its configuration holds.
+    ///
+    /// [MS-RDPBCGR 2.2.1.11.1.1 Info Packet (TS_INFO_PACKET)]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
+    /// [Overview]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-rdpaudio/PROTOCOL.md#overview
     pub redirect_multiple_audio_devices: bool,
     /// Where audio playback goes. When set, this takes precedence over the legacy `enable_audio_playback`.
     ///

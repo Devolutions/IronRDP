@@ -39,7 +39,10 @@ pub struct AudioEndpointsConfig {
 /// Registers the audio endpoint redirection channels for the directions that are on, and reports whether it did.
 ///
 /// It registers none when the redirection is off or has no direction to carry.
-/// The connector advertises the redirection in the Client Info flags exactly when this registered the channels.
+/// The connector advertises the redirection in the Client Info flags exactly when this registered the device
+/// enumerator channel.
+/// A data channel is registered only for a direction that is on, so a server that opens the other one gets
+/// `NO_LISTENER`.
 pub(crate) fn attach(
     drdynvc: DrdynvcClient,
     config: AudioEndpointsConfig,

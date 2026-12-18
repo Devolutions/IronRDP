@@ -20,7 +20,6 @@ fn complete_builder() -> ConfigBuilder {
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdpaudio/PROTOCOL.md §Overview (the output channel only when audio plays on the local computer, and the input channel only when the microphone is redirected)
-// oracle: contract ironrdp_connector::Config::redirect_multiple_audio_devices, which ironrdp-client sets from the channels it registers (the enumerator and the Client Info bit only with a direction on, where Windows App needs only the setting)
 // oracle: mutant Client Info flag set while the channels are not registered; channels registered with the redirection off; enumerator registered with no direction to carry
 #[rstest]
 fn the_client_info_flag_follows_the_rdpaudio_channels(

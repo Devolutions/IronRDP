@@ -3361,8 +3361,11 @@ fn build_connector(
     // Clone the connector config so we can apply runtime overrides before handing it to the connector.
     let mut connector_config = config.connector.clone();
     connector_config.audio_playback_mode = Some(audio_playback_mode);
-    // The Client Info flag of audio endpoint redirection is set exactly when the RDPAUDIO channels are registered, so
-    // the server never uses channels the client does not serve.
+    // The Client Info flag of audio endpoint redirection is set exactly when the device enumerator channel is
+    // registered.
+    // The data channels are registered only for the directions that are on, so with one direction off the flag is set
+    // while that direction's data channel is not served: a server that opens it gets NO_LISTENER, as for any channel the
+    // client does not register.
     connector_config.redirect_multiple_audio_devices = audio_endpoints;
     #[cfg(feature = "nano-side")]
     let enable_udp = enable_udp || crate::avd_nano_side::enabled(&config.properties);
