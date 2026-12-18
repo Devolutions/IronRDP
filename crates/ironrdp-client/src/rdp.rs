@@ -2428,8 +2428,8 @@ impl core::fmt::Display for ConnectStep {
 /// connection completes or its transport disconnects.
 /// Each connection sequence takes the timer its caller started and bounds its own steps with it, so a connection that
 /// times out fails like any other, and a fallback to another transport starts a timer of its own.
-// UNTESTED: that a fallback after a timeout, from the Nano bridge to TCP or from a direct attempt to the gateway, gets a
-// timer of its own; no test falls back. When adding a transport, start its timer once it connects and pass it on.
+// UNTESTED: that a fallback after a timeout from a direct attempt to the gateway gets a timer of its own; the suite has
+// no gateway server. When adding a transport, start its timer once it connects and pass it on.
 pub(crate) struct ConnectionTimer {
     timeout: Duration,
     /// `None` when the timeout is too large to add to the clock, so it never elapses.
@@ -4073,10 +4073,12 @@ async fn connect_direct(
     )?;
     #[cfg(feature = "vmconnect")]
     if config.vm_id().is_some() {
+        let timer = ConnectionTimer::start(config.connection_timeout, ConnectStep::Preconnection);
         return Box::pin(vmconnect_handshake_and_finalize(
             framed,
             connector,
             config,
+            timer,
             pcb_deadline,
         ))
         .await;
@@ -4559,10 +4561,12 @@ where
         // The Hyper-V TCP connection is created by the gateway during channel-create, so
         // the MS-RDPEPS PCB deadline starts once that channel is established.
         let pcb_deadline = tokio::time::Instant::now() + ironrdp_vmconnect::PCB_TRANSMIT_DEADLINE;
+        timer.enter(ConnectStep::Preconnection);
         return Box::pin(vmconnect_handshake_and_finalize(
             framed,
             connector,
             config,
+            timer,
             pcb_deadline,
         ))
         .await;
@@ -5038,6 +5042,7 @@ async fn vmconnect_handshake_and_finalize<S>(
     mut framed: ironrdp_tokio::TokioFramed<S>,
     mut connector: ironrdp_connector::ClientConnector,
     config: &Config,
+    timer: ConnectionTimer,
     pcb_deadline: tokio::time::Instant,
 ) -> ConnectorResult<ConnectOutput>
 where
@@ -5050,7 +5055,6 @@ where
         .vmconnect_mode()
         .ok_or_else(|| ironrdp_connector::general_err!("vmconnect path requires a console mode"))?;
 
-    let timer = ConnectionTimer::start(config.connection_timeout, ConnectStep::Preconnection);
     Box::pin(timer.bound(async {
         // MS-RDPEPS: complete PCB within ten seconds of TCP connection creation.
         let pcb_sent = tokio::time::timeout_at(

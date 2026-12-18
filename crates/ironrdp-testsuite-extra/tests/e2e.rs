@@ -11422,7 +11422,13 @@ async fn rdstls_redirection_rejects_an_unreported_tls_certificate_before_authent
 ///
 /// The client's own validation callback accepts the redirecting server's endpoint only, so the target is accepted only
 /// through the certificate the Server Redirection PDU reports, when `report_certificate` is set.
-async fn follows_redirection_under_strict_validation(report_certificate: bool) -> bool {
+/// The client's connection timeout is `connection_timeout` when given, and the server redirects the session
+/// `before_redirect` after the client connected.
+async fn follows_redirection_under_strict_validation(
+    report_certificate: bool,
+    connection_timeout: Option<Duration>,
+    before_redirect: Duration,
+) -> bool {
     use ironrdp::pdu::rdp::server_redirection::{ServerRedirectionPdu, TargetCertificateContainer};
     use ironrdp_client::config::{ConfigBuilder, Destination};
     use ironrdp_client::rdp::{RdpClient, RdpOutputEvent};
@@ -11456,7 +11462,7 @@ async fn follows_redirection_under_strict_validation(report_certificate: bool) -
         let server_addr = local_addr_of(&ev).await;
 
         let redirecting_endpoint = format!("127.0.0.1:{}", server_addr.port());
-        let config = ConfigBuilder::new()
+        let builder = ConfigBuilder::new()
             .with_destination(Destination::from_parts("127.0.0.1", server_addr.port()))
             .with_username(HYBRID_USER)
             .with_password(HYBRID_PASSWORD)
@@ -11466,11 +11472,14 @@ async fn follows_redirection_under_strict_validation(report_certificate: bool) -
             .with_client_name("client")
             .with_clipboard(ironrdp_client::config::ClipboardType::Disable)
             .with_certificate_validation(ironrdp_tls::CertificateValidation::Strict)
-            .with_certificate_validation_callback(Arc::new(move |_certificate: &[u8], endpoint: &str, _error: &str| {
-                endpoint == redirecting_endpoint
-            }))
-            .build()
-            .expect("client configuration");
+            .with_certificate_validation_callback(Arc::new(
+                move |_certificate: &[u8], endpoint: &str, _error: &str| endpoint == redirecting_endpoint,
+            ));
+        let builder = match connection_timeout {
+            Some(timeout) => builder.with_connection_timeout(timeout),
+            None => builder,
+        };
+        let config = builder.build().expect("client configuration");
         let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
         let client = RdpClient::new(config, output_tx);
         let input = client.input_sender();
@@ -11486,6 +11495,7 @@ async fn follows_redirection_under_strict_validation(report_certificate: bool) -
                         if connections == 2 {
                             return true;
                         }
+                        tokio::time::sleep(before_redirect).await;
                         redirection_handle
                             .redirect(ServerRedirectionPdu {
                                 session_id: 1,
@@ -11524,12 +11534,21 @@ async fn follows_redirection_under_strict_validation(report_certificate: bool) -
 // TargetCertificate "encapsulates the X.509 certificate of the target server".
 #[tokio::test]
 async fn strict_validation_accepts_the_target_certificate_the_redirecting_server_reports() {
-    assert!(follows_redirection_under_strict_validation(true).await);
+    assert!(follows_redirection_under_strict_validation(true, None, Duration::ZERO).await);
 }
 
 #[tokio::test]
 async fn strict_validation_rejects_an_unreported_target_certificate() {
-    assert!(!follows_redirection_under_strict_validation(false).await);
+    assert!(!follows_redirection_under_strict_validation(false, None, Duration::ZERO).await);
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-client/PROTOCOL.md §Overall connection timeout (each connection, including a redirection target, gets the full duration again)
+// oracle: mutant redirection target bounded by the deadline of the client's first connection
+#[tokio::test]
+async fn a_redirection_target_is_not_held_to_the_first_connections_deadline() {
+    let timeout = Duration::from_secs(2);
+    // The session outlives the first connection's deadline before the server redirects it.
+    assert!(follows_redirection_under_strict_validation(true, Some(timeout), timeout + Duration::from_secs(1)).await);
 }
 
 /// Level and message of the "Connection ended" events that `ironrdp_server::server`
