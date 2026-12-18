@@ -37,6 +37,7 @@ ironrdp-async.path = "../ironrdp-async"
 ironrdp-agent.path = "../ironrdp-agent"
 ironrdp-daemon = { path = "../ironrdp-daemon", features = ["teams"] }
 ironrdp-bulk.path = "../ironrdp-bulk"
+ironrdp-fuzzing = { path = "../ironrdp-fuzzing", features = ["rdpev-native"] }
 ironrdp-client = { path = "../ironrdp-client", features = ["__test", "audio-endpoints", "avd-directstream", "avd-nano", "camera", "clipboard", "cloud", "core-input", "dsgfx", "easy-print", "entra-auth", "gateway", "mmr", "multipoint", "nano", "nano-side", "rail-dvc", "rdpdr", "rdsext", "rdsredir", "remote-assistance", "rustls", "smartcard", "sound", "teams-webrtc", "telemetry", "text-input", "tsmf", "twain", "udp", "usb", "video", "w365", "wslg"] }
 ironrdp-connector = { path = "../ironrdp-connector", features = ["__test"] }
 ironrdp-core.path = "../ironrdp-core"

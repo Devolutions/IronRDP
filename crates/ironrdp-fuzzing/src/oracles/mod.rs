@@ -1040,6 +1040,665 @@ pub fn mmr_channel_process(input: &[u8]) {
     client.close(CHANNEL_ID);
 }
 
+/// Drives the multimedia redirection media handler of `ironrdp-rdpev-native` through the channel processor, with the
+/// server messages and player polls `input` describes, and checks the handler's bookkeeping after each.
+///
+/// The input is a sequence of 13-byte records: an operation, an auxiliary byte, a source id, a 16-bit little-endian
+/// renderer, demuxer or stream handle, and a 64-bit little-endian value.
+/// The operation byte is taken modulo 18: operations 0 to 14 send a server message, 15 polls the player, and 16
+/// closes and reopens the channel.
+/// The operation byte divided by 18 picks, by its parity, one of two openings of the channel, whose handlers come from
+/// one `MmrHandlers` as the client's do.
+/// Operation 17 repeats the next record up to 1021 times, adding the repetition's index to its source, handle and
+/// value, so that one record reaches the processor's and the handler's limits.
+/// A flush (operation 7) leaves out its audio count when the auxiliary byte has bit 0 set, and its video count when it
+/// has bit 1 set.
+/// Each handler plays on an engine that decodes inline, with a backend that takes H.264 video and Opus audio and
+/// decodes each sample to a 2x2 picture or to PCM, and with a silent audio output, so that 16-bit PCM plays too.
+/// After each operation it checks, for both openings, that:
+/// - the handler knows exactly the renderers its processor keeps, and it and its engine play the same renderers among
+///   them;
+/// - the engine plays no stream the handler does not read frames for, and the handler counts each ended stream once;
+/// - a renderer starts each initialization as a new one: with no stream ended, not started, at rate 1, its clock
+///   stopped at 0, at full volume and not muted;
+/// - the layer groups, and the renderer mappings, stay within `MAX_PLACEMENTS`;
+/// - no renderer mapping is left for a renderer the processor released, and a mapping without a source the handler
+///   took stays until the server removes it, or until the processor releases a renderer with its handle and keeps no
+///   other one;
+/// - the processor passes a flush, start, rate, volume or loop request only for a renderer whose latest
+///   initialization succeeded, and the handler asks for nothing about a renderer its processor does not keep or whose
+///   latest initialization did not succeed, nor about one from an `RPC_R_INITIALIZE` until that initialization
+///   succeeds;
+/// - the processor answers a flush only for a renderer whose latest initialization succeeded, and only when the flush
+///   carries a count.
+///
+/// Once a channel closes, its handler keeps nothing.
+#[cfg(feature = "rdpev-native")]
+pub fn mmr_handler_process(input: &[u8]) {
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::time::Instant;
+
+    use ironrdp_core::encode_vec;
+    use ironrdp_dvc::DvcProcessor as _;
+    use ironrdp_mmr::client::{ClientRequest, MmrClient, MmrHandler, Outbox, RendererId, StreamKind};
+    use ironrdp_mmr::frame::FramePrefix;
+    use ironrdp_mmr::msg::{
+        Capabilities, Control, ControlPayload, ControlType, LayerGroupParameters, MessageType, MmrMessage,
+        SinkInitParams,
+    };
+    use ironrdp_mmr::remoting::{
+        AudioCodec as MmrAudioCodec, AudioDecoderConfig, DecoderBuffer, DemuxerStreamInitializeCallback,
+        DemuxerStreamReadUntilCallback, MediaFrame, ReadUntilStatus, Rect, RendererFlushUntil, RendererInitialize,
+        RpcMessage, RpcProc, RpcValue, Size, VideoCodec as MmrVideoCodec, VideoDecoderConfig,
+    };
+    use ironrdp_mmr::webrtc::WebRtcControl;
+    use ironrdp_rdpev_native::engine::{
+        AudioCodec, AudioFormat, AudioOutput, Decoded, Decoder, DecoderBackend, MediaEngine, Packet, PcmBlock,
+        TrackFormat, TrackKind, VideoCodec, VideoFormat,
+    };
+    use ironrdp_rdpev_native::mmr::{__test, MAX_PLACEMENTS, MmrHandlers, MmrMediaHandler, MmrPlayer};
+    use ironrdp_rdpev_native::picture::Picture;
+
+    const RECORD_LEN: usize = 13;
+    const OPERATIONS: u8 = 18;
+    const REPEAT: u8 = 17;
+    const CHANNELS: u8 = 2;
+
+    /// Takes H.264 video and Opus audio.
+    struct SolidBackend;
+
+    impl DecoderBackend for SolidBackend {
+        fn supports(&self, format: &TrackFormat) -> bool {
+            matches!(
+                format,
+                TrackFormat::Video(VideoFormat {
+                    codec: VideoCodec::H264,
+                    ..
+                }) | TrackFormat::Audio(AudioFormat {
+                    codec: AudioCodec::Opus,
+                    ..
+                })
+            )
+        }
+
+        fn create(&self, format: &TrackFormat) -> Option<Box<dyn Decoder>> {
+            let decoder: Box<dyn Decoder> = Box::new(SolidDecoder(format.kind()?));
+            self.supports(format).then_some(decoder)
+        }
+    }
+
+    /// Decodes each sample to a 2x2 picture, or to two PCM samples, of its first byte.
+    struct SolidDecoder(TrackKind);
+
+    impl Decoder for SolidDecoder {
+        fn decode(&mut self, packet: &Packet, out: &mut Vec<Decoded>) {
+            let byte = packet.data.first().copied().unwrap_or(0);
+            out.push(match self.0 {
+                TrackKind::Video => Decoded::Picture(Picture {
+                    time: packet.time.unwrap_or(0),
+                    width: 2,
+                    height: 2,
+                    rgba: vec![byte; 16],
+                }),
+                TrackKind::Audio => Decoded::Audio(PcmBlock {
+                    time: packet.time,
+                    sample_rate: 48_000,
+                    channels: 1,
+                    samples: vec![i16::from(byte); 2],
+                }),
+            });
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    struct SilentOutput;
+
+    impl AudioOutput for SilentOutput {
+        fn play(&mut self, _block: &PcmBlock) {}
+
+        fn set_volume(&mut self, _volume: f32) {}
+
+        fn flush(&mut self) {}
+    }
+
+    /// What the processor told the handler.
+    #[derive(Default)]
+    struct Seen {
+        /// The renderers the processor keeps.
+        kept: BTreeSet<RendererId>,
+        /// The renderers the processor keeps whose latest initialization succeeded.
+        initialized: BTreeSet<RendererId>,
+        /// Renderers the processor released, not mapped again since.
+        released: BTreeSet<RendererId>,
+        /// Renderers with a mapping the handler has to keep.
+        mapped: BTreeSet<RendererId>,
+        /// Handles of the mappings without a source the handler has to keep.
+        unscoped: BTreeSet<i32>,
+    }
+
+    impl Seen {
+        /// Whether the handler is to refuse a new mapping, which it does once it keeps `MAX_PLACEMENTS` of them.
+        fn mappings_full(&self) -> bool {
+            MAX_PLACEMENTS <= self.mapped.len() + self.unscoped.len()
+        }
+
+        fn check_requests(&self, requests: &[ClientRequest]) {
+            for request in requests {
+                let Some(renderer) = request.renderer() else {
+                    continue;
+                };
+                // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (RPC_R_INITIALIZE detaches the previous local renderer from its callbacks, and a renderer without a local renderer has nothing to report)
+                assert!(
+                    self.initialized.contains(&renderer),
+                    "{request:?} names a renderer the processor does not keep, or one not initialized"
+                );
+            }
+        }
+
+        /// Checks that the processor passes a playback request only for a renderer whose latest initialization
+        /// succeeded, as Windows App has no local renderer for the others.
+        fn check_playback(&self, renderer: RendererId) {
+            // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (the renderer's message handler drops the five playback requests while the renderer has no local renderer)
+            assert!(
+                self.initialized.contains(&renderer),
+                "a playback request for {renderer:?}, which is not initialized"
+            );
+        }
+
+        fn check(&self, handler: &MmrMediaHandler) {
+            let kept = __test::kept(handler);
+            // oracle: mutant renderer kept by the handler after the processor released it; engine renderer left open after its release
+            assert!(
+                kept.acquired.iter().eq(self.kept.iter()),
+                "the handler's renderers are not the processor's: {kept:?}"
+            );
+            assert!(kept.renderers.keys().eq(kept.engine.keys()), "{kept:?}");
+            assert!(kept.renderers.len() <= MAX_PLACEMENTS);
+            assert!(
+                kept.renderers.keys().all(|renderer| self.kept.contains(renderer)),
+                "{kept:?}"
+            );
+            for (renderer, streams) in &kept.engine {
+                let playing = &kept.renderers[renderer];
+                // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (each RPC_R_INITIALIZE drops the renderer's demuxer streams and hands the new local renderer only the new ones)
+                assert!(
+                    streams.iter().all(|stream| playing.streams.contains(stream)),
+                    "{renderer:?} plays a stream it reads no frames for: {kept:?}"
+                );
+                // oracle: mutant stream end counted twice
+                assert_eq!(
+                    playing.ended.iter().collect::<BTreeSet<_>>().len(),
+                    playing.ended.len(),
+                    "{renderer:?} counts a stream's end twice: {kept:?}"
+                );
+            }
+            // oracle: mutant renderer mapping limit not enforced; layer group limit not enforced
+            assert!(kept.layer_groups.len() <= MAX_PLACEMENTS);
+            assert!(kept.mappings.len() + kept.unscoped_mappings.len() <= MAX_PLACEMENTS);
+            // oracle: mutant mapping refused within the limit; mapping taken past the limit
+            assert!(
+                kept.mappings.iter().eq(self.mapped.iter()),
+                "the mappings are not those of {:?}: {kept:?}",
+                self.mapped
+            );
+            // oracle: mutant mapping kept after its renderer is released
+            assert!(
+                kept.mappings.iter().all(|renderer| !self.released.contains(renderer)),
+                "a mapping outlived its released renderer: {kept:?}"
+            );
+            // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Overlay (mapping creation does not look at the renderer's initialization)
+            // oracle: mutant mapping without a source dropped while a renderer whose initialization failed has its handle; mapping without a source kept after the last renderer with its handle is released
+            assert!(
+                kept.unscoped_mappings.iter().eq(self.unscoped.iter()),
+                "the mappings without a source are not those of {:?}: {kept:?}",
+                self.unscoped
+            );
+        }
+    }
+
+    /// Hands every call to the media handler, and records what the processor told it.
+    struct Recording {
+        handler: MmrMediaHandler,
+        seen: Arc<Mutex<Seen>>,
+    }
+
+    impl Recording {
+        fn seen(&self) -> MutexGuard<'_, Seen> {
+            self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
+    impl MmrHandler for Recording {
+        fn sink_init(&mut self, host_version: Option<i64>, params: Option<&SinkInitParams>) -> Capabilities {
+            self.handler.sink_init(host_version, params)
+        }
+
+        fn source_created(&mut self, source_id: u32) {
+            self.handler.source_created(source_id);
+        }
+
+        fn renderer_mapping(&mut self, source_id: Option<u32>, renderer_id: u32, mapping_id: Option<i64>) {
+            self.handler.renderer_mapping(source_id, renderer_id, mapping_id);
+            let handle = i32::from_ne_bytes(renderer_id.to_ne_bytes());
+            let mut seen = self.seen();
+            // A new mapping past the limit is refused; one that replaces a kept mapping is not.
+            match (source_id, mapping_id) {
+                (Some(source_id), Some(_)) => {
+                    let renderer = RendererId { source_id, handle };
+                    seen.released.remove(&renderer);
+                    if !seen.mappings_full() || seen.mapped.contains(&renderer) {
+                        seen.mapped.insert(renderer);
+                    }
+                }
+                (Some(source_id), None) => {
+                    seen.mapped.remove(&RendererId { source_id, handle });
+                }
+                (None, Some(_)) => {
+                    if !seen.mappings_full() || seen.unscoped.contains(&handle) {
+                        seen.unscoped.insert(handle);
+                    }
+                }
+                (None, None) => {
+                    seen.unscoped.remove(&handle);
+                }
+            }
+        }
+
+        fn configure_layer_group(
+            &mut self,
+            source_id: Option<u32>,
+            mapping_id: Option<i64>,
+            params: &LayerGroupParameters,
+        ) {
+            self.handler.configure_layer_group(source_id, mapping_id, params);
+        }
+
+        fn destroy_layer_group(&mut self, mapping_id: Option<i64>) {
+            self.handler.destroy_layer_group(mapping_id);
+        }
+
+        fn renderer_created(&mut self, renderer: RendererId) {
+            {
+                let mut seen = self.seen();
+                seen.kept.insert(renderer);
+                seen.initialized.remove(&renderer);
+            }
+            self.handler.renderer_created(renderer);
+        }
+
+        fn renderer_released(&mut self, renderer: RendererId) {
+            {
+                let mut seen = self.seen();
+                assert!(seen.kept.remove(&renderer), "released {renderer:?}, which was not kept");
+                seen.initialized.remove(&renderer);
+                seen.released.insert(renderer);
+                seen.mapped.remove(&renderer);
+                if !seen.kept.iter().any(|kept| kept.handle == renderer.handle) {
+                    seen.unscoped.remove(&renderer.handle);
+                }
+            }
+            self.handler.renderer_released(renderer);
+        }
+
+        fn initialization_started(&mut self, renderer: RendererId) {
+            self.seen().initialized.remove(&renderer);
+            self.handler.initialization_started(renderer);
+        }
+
+        fn initialize_renderer(
+            &mut self,
+            renderer: RendererId,
+            audio: Option<&AudioDecoderConfig>,
+            video: Option<&VideoDecoderConfig>,
+            out: &mut Outbox,
+        ) -> bool {
+            let ready = self.handler.initialize_renderer(renderer, audio, video, out);
+            {
+                let mut seen = self.seen();
+                if ready {
+                    seen.initialized.insert(renderer);
+                } else {
+                    seen.initialized.remove(&renderer);
+                }
+                seen.check_requests(out.requests());
+            }
+            if ready {
+                let kept = __test::kept(&self.handler);
+                #[expect(clippy::float_cmp, reason = "a new renderer's rate is exactly 1")]
+                let new = kept.renderers.get(&renderer).is_some_and(|initialized| {
+                    initialized.ended.is_empty()
+                        && !initialized.started
+                        && initialized.rate == 1.0
+                        && initialized.clock == Some((0, false))
+                        && initialized.volume == Some((1.0, false))
+                });
+                // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (each RPC_R_INITIALIZE plays on a new local renderer, paused at time 0 with the default rate and volume, unmuted, which keeps nothing of the previous one's ended streams)
+                assert!(new, "{renderer:?} is not a new renderer once initialized: {kept:?}");
+            }
+            ready
+        }
+
+        fn flush(&mut self, renderer: RendererId, audio_count: Option<u32>, video_count: Option<u32>) {
+            self.seen().check_playback(renderer);
+            self.handler.flush(renderer, audio_count, video_count);
+        }
+
+        fn start_playing_from(&mut self, renderer: RendererId, time_usec: Option<i64>, out: &mut Outbox) {
+            self.seen().check_playback(renderer);
+            self.handler.start_playing_from(renderer, time_usec, out);
+            self.seen().check_requests(out.requests());
+        }
+
+        fn set_playback_rate(&mut self, renderer: RendererId, rate: f64, out: &mut Outbox) {
+            self.seen().check_playback(renderer);
+            self.handler.set_playback_rate(renderer, rate, out);
+            self.seen().check_requests(out.requests());
+        }
+
+        fn set_volume(&mut self, renderer: RendererId, volume: f64) {
+            self.seen().check_playback(renderer);
+            self.handler.set_volume(renderer, volume);
+        }
+
+        fn set_loop(&mut self, renderer: RendererId, enabled: bool) {
+            self.seen().check_playback(renderer);
+            self.handler.set_loop(renderer, enabled);
+        }
+
+        fn media_frame(&mut self, renderer: RendererId, stream: StreamKind, frame: MediaFrame, out: &mut Outbox) {
+            self.handler.media_frame(renderer, stream, frame, out);
+            self.seen().check_requests(out.requests());
+        }
+
+        fn read_until_callback(
+            &mut self,
+            renderer: RendererId,
+            stream: StreamKind,
+            callback: &DemuxerStreamReadUntilCallback,
+            out: &mut Outbox,
+        ) {
+            self.handler.read_until_callback(renderer, stream, callback, out);
+            self.seen().check_requests(out.requests());
+        }
+
+        fn webrtc(&mut self, object_id: Option<u32>, control: WebRtcControl, out: &mut Outbox) {
+            self.handler.webrtc(object_id, control, out);
+        }
+
+        fn channel_closed(&mut self) {
+            *self.seen() = Seen::default();
+            self.handler.channel_closed();
+        }
+    }
+
+    /// An opening of the channel.
+    struct Opening {
+        client: MmrClient,
+        handler: MmrMediaHandler,
+        player: MmrPlayer,
+        seen: Arc<Mutex<Seen>>,
+    }
+
+    let handlers = MmrHandlers::new(("IronRDP".to_owned(), "1.0".to_owned()), || {
+        MediaEngine::new(Arc::new(SolidBackend))
+            .with_audio(Arc::new(|| -> Box<dyn AudioOutput> { Box::new(SilentOutput) }))
+            .with_inline_decoding()
+    });
+    let mut openings: Vec<_> = (1..=u32::from(CHANNELS))
+        .map(|channel_id| {
+            let (handler, player) = handlers.handler();
+            let seen = Arc::new(Mutex::new(Seen::default()));
+            let mut client = MmrClient::new(Box::new(Recording {
+                handler: handler.clone(),
+                seen: Arc::clone(&seen),
+            }));
+            let _ = client.start(channel_id);
+            Opening {
+                client,
+                handler,
+                player,
+                seen,
+            }
+        })
+        .collect();
+
+    let mut records = input.chunks_exact(RECORD_LEN);
+    while let Some(record) = records.next() {
+        let (repetitions, record) = if record[0] % OPERATIONS == REPEAT {
+            match records.next() {
+                Some(repeated) => (u16::from(record[1]) * 4 + 1, repeated),
+                None => break,
+            }
+        } else {
+            (1, record)
+        };
+        let index = record[0] / OPERATIONS % CHANNELS;
+        let channel_id = u32::from(index) + 1;
+        for step in 0..repetitions {
+            let Opening {
+                client,
+                handler,
+                player,
+                seen,
+            } = &mut openings[usize::from(index)];
+            let aux = record[1];
+            let source = u32::from(record[2]) + u32::from(step);
+            let handle = i32::from(u16::from_le_bytes([record[3], record[4]])) + i32::from(step);
+            let value = i64::from_le_bytes(record[5..].try_into().expect("8 bytes")).wrapping_add(i64::from(step));
+            let bytes = value.to_le_bytes();
+            let renderer_rpc = |proc, value| MmrMessage::cast_rpc(source, RpcMessage::new(handle, proc, Some(value)));
+            let message = match record[0] % OPERATIONS {
+                0 => {
+                    let mut control = Control::new(ControlType::SINK_INIT);
+                    control.sink_init = Some(SinkInitParams {
+                        stream_is_demuxer_handle: Some(aux & 1 != 0),
+                        ..SinkInitParams::default()
+                    });
+                    Some(MmrMessage::control(control))
+                }
+                1 => Some(MmrMessage {
+                    id: Some(source),
+                    ..MmrMessage::control(Control::new(ControlType::SOURCE_INIT))
+                }),
+                2 => Some(renderer_rpc(RpcProc::ACQUIRE_RENDERER, RpcValue::Integer(handle))),
+                3 => Some(renderer_rpc(
+                    RpcProc::R_INITIALIZE,
+                    RpcValue::RendererInitialize(RendererInitialize {
+                        client_handle: Some(handle),
+                        audio_demuxer_handle: (aux & 1 != 0).then_some(i32::from(bytes[0])),
+                        video_demuxer_handle: (aux & 2 != 0).then_some(i32::from(bytes[1])),
+                        callback_handle: Some(handle),
+                    }),
+                )),
+                4 => Some(renderer_rpc(
+                    RpcProc::DS_INITIALIZE_CALLBACK,
+                    RpcValue::DemuxerStreamInitializeCallback(DemuxerStreamInitializeCallback {
+                        stream_type: None,
+                        audio_decoder_config: (aux & 1 != 0).then(|| audio_config(aux >> 2, bytes)),
+                        video_decoder_config: (aux & 2 != 0).then(|| video_config(aux >> 2, bytes)),
+                    }),
+                )),
+                5 => Some(renderer_rpc(
+                    RpcProc::DS_READUNTIL_CALLBACK,
+                    RpcValue::DemuxerStreamReadUntilCallback(DemuxerStreamReadUntilCallback {
+                        status: Some(ReadUntilStatus(i32::from(aux & 3))),
+                        count: Some(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])),
+                        audio_decoder_config: Some(audio_config(aux >> 2, bytes)),
+                        video_decoder_config: Some(video_config(aux >> 2, bytes)),
+                    }),
+                )),
+                6 => {
+                    let buffer = DecoderBuffer {
+                        timestamp_usec: Some(value),
+                        duration_usec: Some(i64::from(aux >> 2) * 10_000),
+                        is_key_frame: Some(aux & 1 != 0),
+                        is_eos: Some(aux & 2 != 0),
+                        ..DecoderBuffer::default()
+                    };
+                    encode_vec(&MediaFrame::new(buffer, vec![aux; 4]))
+                        .ok()
+                        .map(|frame| MmrMessage {
+                            id: Some(source),
+                            message_type: Some(MessageType::MSRDC_DATA),
+                            stream: Some(u32::from(u16::from_le_bytes([record[3], record[4]])) + u32::from(step)),
+                            data: Some(frame),
+                            ..MmrMessage::default()
+                        })
+                }
+                7 => Some(renderer_rpc(
+                    RpcProc::R_FLUSHUNTIL,
+                    RpcValue::RendererFlushUntil(RendererFlushUntil {
+                        audio_count: (aux & 1 == 0)
+                            .then(|| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+                        video_count: (aux & 2 == 0)
+                            .then(|| u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])),
+                        callback_handle: Some(handle),
+                    }),
+                )),
+                8 => Some(renderer_rpc(RpcProc::R_STARTPLAYINGFROM, RpcValue::Integer64(value))),
+                9 => Some(renderer_rpc(
+                    RpcProc::R_SETPLAYBACKRATE,
+                    RpcValue::Double(f64::from_le_bytes(bytes)),
+                )),
+                10 => Some(renderer_rpc(
+                    RpcProc::R_SETVOLUME,
+                    RpcValue::Double(f64::from_le_bytes(bytes)),
+                )),
+                11 => Some(renderer_rpc(RpcProc::R_SETLOOP, RpcValue::Boolean(aux & 1 != 0))),
+                12 => {
+                    let mut control = Control::new(ControlType::SET_RENDERER_MAPPING);
+                    control.target = Some(i64::from(handle));
+                    control.payload = (aux & 2 != 0).then_some(ControlPayload::Value(value));
+                    Some(MmrMessage {
+                        id: (aux & 1 != 0).then_some(source),
+                        ..MmrMessage::control(control)
+                    })
+                }
+                13 => {
+                    let mut control = Control::new(ControlType::CONFIGURE_LAYER_GROUP);
+                    control.target = (aux & 2 != 0).then_some(value);
+                    control.payload = Some(ControlPayload::LayerGroup(LayerGroupParameters {
+                        rect: Some(Rect {
+                            x: Some(i32::from(i16::from_le_bytes([bytes[0], bytes[1]]))),
+                            y: Some(i32::from(i16::from_le_bytes([bytes[2], bytes[3]]))),
+                            width: Some(i32::from(i16::from_le_bytes([bytes[4], bytes[5]]))),
+                            height: Some(i32::from(i16::from_le_bytes([bytes[6], bytes[7]]))),
+                        }),
+                        ..LayerGroupParameters::default()
+                    }));
+                    Some(MmrMessage {
+                        id: (aux & 1 != 0).then_some(source),
+                        ..MmrMessage::control(control)
+                    })
+                }
+                14 => {
+                    let mut control = Control::new(ControlType::DESTROY_LAYER_GROUP);
+                    control.target = (aux & 1 != 0).then_some(value);
+                    Some(MmrMessage::control(control))
+                }
+                15 => {
+                    let poll = player.poll(Instant::now(), 64, 64);
+                    seen.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .check_requests(&poll.requests);
+                    let _ = client.send(poll.requests);
+                    None
+                }
+                16 => {
+                    client.close(channel_id);
+                    check_closed(handler);
+                    let _ = client.start(channel_id);
+                    None
+                }
+                // A repetition of a repetition repeats nothing.
+                _ => None,
+            };
+            // Windows App answers a flush only with a local renderer, and only when the flush carries a count.
+            // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams and §Playback (no answer without a local renderer; RPC_R_FLUSHUNTIL_CALLBACK only for a flush with a count)
+            let flush_answered = (record[0] % OPERATIONS == 7).then(|| {
+                let renderer = RendererId {
+                    source_id: source,
+                    handle,
+                };
+                let initialized = seen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .initialized
+                    .contains(&renderer);
+                initialized && aux & 3 != 3
+            });
+            if let Some(Ok(encoded)) = message.map(|message| encode_vec(&message)) {
+                let length = u32::try_from(encoded.len()).expect("a message of a few bytes");
+                let mut write = encode_vec(&FramePrefix { length }).expect("a length prefix");
+                write.extend_from_slice(&encoded);
+                let answered = client
+                    .process(channel_id, &write)
+                    .is_ok_and(|written| !written.is_empty());
+                if let Some(expected) = flush_answered {
+                    assert_eq!(answered, expected, "the answer to a flush with auxiliary byte {aux}");
+                }
+            }
+            for opening in &openings {
+                opening
+                    .seen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .check(&opening.handler);
+            }
+        }
+    }
+    for (opening, channel_id) in openings.iter_mut().zip(1..) {
+        opening.client.close(channel_id);
+        check_closed(&opening.handler);
+    }
+    return;
+
+    fn check_closed(handler: &MmrMediaHandler) {
+        let kept = __test::kept(handler);
+        // oracle: mutant handler mappings kept after its channel closes
+        assert!(
+            kept.acquired.is_empty()
+                && kept.renderers.is_empty()
+                && kept.engine.is_empty()
+                && kept.layer_groups.is_empty()
+                && kept.mappings.is_empty()
+                && kept.unscoped_mappings.is_empty(),
+            "{kept:?}"
+        );
+    }
+
+    /// An audio configuration of `codec`, its other fields taken from `bytes`.
+    fn audio_config(codec: u8, bytes: [u8; 8]) -> AudioDecoderConfig {
+        AudioDecoderConfig {
+            codec: Some(MmrAudioCodec(i32::from(codec))),
+            sample_format: Some(i32::from(bytes[0] & 3)),
+            channel_layout: Some(i32::from(bytes[1] & 15)),
+            samples_per_second: Some(i32::from(u16::from_le_bytes([bytes[2], bytes[3]]))),
+            extra_data: Some(bytes[4..].to_vec()),
+            ..AudioDecoderConfig::default()
+        }
+    }
+
+    /// A video configuration of `codec`, its other fields taken from `bytes`.
+    fn video_config(codec: u8, bytes: [u8; 8]) -> VideoDecoderConfig {
+        VideoDecoderConfig {
+            codec: Some(MmrVideoCodec(i32::from(codec))),
+            coded_size: Some(Size {
+                width: Some(i32::from(bytes[0])),
+                height: Some(i32::from(bytes[1])),
+            }),
+            natural_size: (bytes[2] & 1 != 0).then_some(Size {
+                width: Some(i32::from(bytes[3])),
+                height: Some(i32::from(bytes[4])),
+            }),
+            extra_data: Some(bytes[5..].to_vec()),
+            ..VideoDecoderConfig::default()
+        }
+    }
+}
+
 /// Drives the Easy Print ([MS-RDPEXPS]) processors, whose interface and dialog bookkeeping parses what the server
 /// sends, with the messages `input` carries.
 ///

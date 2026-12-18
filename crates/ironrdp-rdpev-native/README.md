@@ -3,7 +3,7 @@
 `ironrdp-rdpev-native` plays redirected media on the client for two channels whose protocol crates perform no I/O:
 
 - TSMF video redirection ([MS-RDPEV], `ironrdp-rdpev`): `tsmf_handler` returns a `MediaHandler` and the `TsmfPlayer` the session loop polls.
-- Azure Virtual Desktop multimedia redirection (`ironrdp-mmr`, `mmr` feature): `mmr_handler` returns an `MmrHandler` and the `MmrPlayer` the session loop polls.
+- Azure Virtual Desktop multimedia redirection (`ironrdp-mmr`, `mmr` feature): `MmrHandlers` creates, for each opening of the channel, an `MmrHandler` with renderers of its own and the `MmrPlayer` the session loop polls.
 
 Both drive a `MediaEngine`, which keeps a clock per presentation, decodes each stream on a worker thread of its own,
 plays audio on the outputs it is given, and composes the due video pictures over the

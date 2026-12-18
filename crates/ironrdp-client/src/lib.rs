@@ -196,6 +196,46 @@ pub fn __test_queue_tsmf_events(
     media_redirection::__test_queue_tsmf_events(session, player, events)
 }
 
+/// Creates the processor of each opening of the multimedia redirection channel as the session does, on `backend`
+/// without audio, with the player of its renderers.
+#[cfg(all(feature = "__test", feature = "mmr"))]
+#[doc(hidden)]
+pub fn __test_mmr_channels(
+    backend: std::sync::Arc<dyn ironrdp_rdpev_native::engine::DecoderBackend>,
+) -> impl FnMut() -> (Box<dyn ironrdp_dvc::DvcProcessor>, ironrdp_rdpev_native::mmr::MmrPlayer) {
+    let mut channels = media_redirection::mmr::channels(backend, None);
+    move || {
+        let channel = channels();
+        let player = channel.player.clone();
+        (Box::new(channel), player)
+    }
+}
+
+/// Returns the IDs in the set of open multimedia redirection channels that the session loop polls, as the processor
+/// of one opening of the channel keeps it with the others, or `None` when `channel` is not such a processor.
+#[cfg(all(feature = "__test", feature = "mmr"))]
+#[doc(hidden)]
+pub fn __test_mmr_open_channels(channel: &dyn ironrdp_dvc::DvcProcessor) -> Option<Vec<u32>> {
+    let channel = ironrdp_core::AsAny::as_any(channel).downcast_ref::<media_redirection::mmr::MmrChannel>()?;
+    let open = channel.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(open.iter().copied().collect())
+}
+
+/// Runs the session loop's media step for one multimedia redirection channel on a 10 by 10 desktop: shows what is due
+/// at `now` and moves the requests that wait into `dvc_batch` when it holds no messages.
+///
+/// Returns whether `dvc_batch` now holds them, or `None` when `channel` is not a multimedia redirection channel.
+#[cfg(all(feature = "__test", feature = "mmr"))]
+#[doc(hidden)]
+pub fn __test_mmr_present(
+    channel: &mut dyn ironrdp_dvc::DvcProcessor,
+    now: std::time::Instant,
+    dvc_batch: &mut Option<ironrdp_dvc::DvcMessageBatch>,
+) -> Option<bool> {
+    let channel = ironrdp_core::AsAny::as_any_mut(channel).downcast_mut::<media_redirection::mmr::MmrChannel>()?;
+    Some(media_redirection::mmr::present(channel, now, 10, 10, dvc_batch).1)
+}
+
 #[cfg(feature = "__test")]
 #[doc(hidden)]
 pub fn __test_reconnect_through_broker(config: &mut config::Config) -> bool {

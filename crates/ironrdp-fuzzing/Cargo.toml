@@ -46,12 +46,17 @@ ironrdp-teamsredir.path = "../ironrdp-teamsredir"
 ironrdp-rdpexps.path = "../ironrdp-rdpexps"
 ironrdp-rdsext.path = "../ironrdp-rdsext"
 ironrdp-rdpev.path = "../ironrdp-rdpev"
+ironrdp-rdpev-native = { path = "../ironrdp-rdpev-native", features = ["mmr", "__test"], optional = true }
 ironrdp-rdpnano = { path = "../ironrdp-rdpnano", features = ["srtp"] }
 ironrdp-rdpnano-tokio.path = "../ironrdp-rdpnano-tokio"
 ironrdp-directstream.path = "../ironrdp-directstream"
 ironrdp-srtp.path = "../ironrdp-srtp"
 serde_json = "1"
 ironrdp-mmr.path = "../ironrdp-mmr"
+
+[features]
+# The oracles of the media handlers of ironrdp-rdpev-native, whose engine runs on the system clock.
+rdpev-native = ["dep:ironrdp-rdpev-native"]
 
 [lints]
 workspace = true
