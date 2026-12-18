@@ -398,7 +398,7 @@ impl MenuCommand {
         root: Bounds,
         require_active: bool,
     ) -> anyhow::Result<Self> {
-        let item = confirm_target(popup, x, y, require_active)?;
+        let item = confirm_target(popup, x, y, require_active, |_| false)?;
         limit_activation_wait(&item)?;
         ensure!(
             ax_string(&item, "AXRole").as_deref() == Some("AXMenuItem") && flag(&item, "AXEnabled")?,

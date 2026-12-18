@@ -46,6 +46,9 @@ unsafe extern "C" {
 
 const WINDOW_ACTION_MATCH_TIMEOUT: Duration = Duration::from_secs(2);
 const WINDOW_ACTION_MATCH_INTERVAL: Duration = Duration::from_millis(100);
+const RAISE_SETTLE_TIMEOUT: Duration = Duration::from_millis(100);
+const RAISE_SETTLE_INTERVAL: Duration = Duration::from_millis(5);
+const RAISE_SETTLE_RETRIES: usize = 20;
 pub(crate) const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Reads a CoreGraphics window-list key constant.
@@ -751,7 +754,7 @@ pub(crate) fn pointer_shape(
     let event = CGEvent::new(None)?;
     let location = CGEvent::location(Some(&event));
     if (round_i32(location.x), round_i32(location.y)) != (i32::from(x), i32::from(y))
-        || confirm_target(window, x, y, false).is_err()
+        || confirm_target(window, x, y, false, |_| false).is_err()
     {
         return None;
     }
@@ -844,60 +847,115 @@ pub(crate) fn is_hidden(pid: i32) -> bool {
     running_application(pid).is_some_and(|app| app.isHidden())
 }
 
+struct ConfirmTarget<'a> {
+    window: &'a NativeWindow,
+    x: u16,
+    y: u16,
+    raise: bool,
+}
+
 /// AX excludes foreign processes; the front-to-back window list distinguishes documents in the same process.
 pub(crate) fn confirm_target(
     window: &NativeWindow,
     x: u16,
     y: u16,
     raise: bool,
+    is_published: impl Fn(i32) -> bool,
 ) -> anyhow::Result<CFRetained<AXUIElement>> {
-    for retry in [false, true] {
-        let hit = pointer_element(window.pid, x, y)?;
-        // A hit test needs only visible windows, already ordered front to back in one query.
-        let mut snapshot = window_info(&[window.pid], CGWindowListOption::OptionOnScreenOnly)?;
-        // Only overlapping hits need AX stacking order, but activation also needs sheet ownership.
-        if snapshot
-            .iter()
-            .any(|w| w.id != window.id && !w.minimized && w.bounds.contains_point(x, y))
-            || raise && !is_active(window.pid)
-        {
-            reconcile_windows(window.pid, &mut snapshot)?;
+    let mut settle_deadline = None;
+    let mut settle_attempts = 0;
+    confirm_target_with(
+        ConfirmTarget { window, x, y, raise },
+        is_published,
+        || pointer_element_at(x, y),
+        || {
+            // A hit test needs only visible windows, already ordered front to back in one query.
+            let mut snapshot = window_info(&[window.pid], CGWindowListOption::OptionOnScreenOnly)?;
+            let active = is_active(window.pid);
+            // Only overlapping hits need AX stacking order, but activation also needs sheet ownership.
+            if snapshot
+                .iter()
+                .any(|w| w.id != window.id && !w.minimized && w.bounds.contains_point(x, y))
+                || raise && !active
+            {
+                reconcile_windows(window.pid, &mut snapshot)?;
+            }
+            Ok((snapshot, is_active(window.pid)))
+        },
+        |snapshot| window_action_once(snapshot, window, WindowAction::Raise),
+        || {
+            let now = Instant::now();
+            let deadline = *settle_deadline.get_or_insert_with(|| now + RAISE_SETTLE_TIMEOUT);
+            if !(settle_attempts < RAISE_SETTLE_RETRIES && now < deadline) {
+                return false;
+            }
+            settle_attempts += 1;
+            std::thread::sleep(RAISE_SETTLE_INTERVAL.min(deadline.saturating_duration_since(now)));
+            true
+        },
+    )
+}
+
+fn confirm_target_with<T>(
+    target: ConfirmTarget<'_>,
+    is_published: impl Fn(i32) -> bool,
+    mut query_hit: impl FnMut() -> anyhow::Result<(i32, T)>,
+    mut query_snapshot: impl FnMut() -> anyhow::Result<(Vec<NativeWindow>, bool)>,
+    mut raise_window: impl FnMut(&[NativeWindow]) -> anyhow::Result<Option<Bounds>>,
+    mut wait_settle: impl FnMut() -> bool,
+) -> anyhow::Result<T> {
+    let window = target.window;
+    let mut raised = false;
+    loop {
+        let (hit_pid, hit) = query_hit()?;
+        let same_process = hit_pid == window.pid;
+        if !same_process {
+            if raised && is_published(hit_pid) && wait_settle() {
+                continue;
+            }
+            ensure!(
+                !raised && target.raise && !window.is_popup() && is_published(hit_pid),
+                "pointer is over process {hit_pid}, not {}",
+                window.pid
+            );
         }
+        let (snapshot, active) = query_snapshot()?;
         let current = snapshot
             .iter()
             .find(|w| w.id == window.id && !w.minimized && w.bounds == window.bounds)
             .context("window moved or closed before input")?;
         let front = snapshot
             .iter()
-            .find(|w| !w.minimized && w.bounds.contains_point(x, y))
+            .find(|w| !w.minimized && w.bounds.contains_point(target.x, target.y))
             .context("no window at pointer")?;
-        if front.id == current.id && (!raise || is_active(window.pid)) {
+        if same_process && front.id == current.id && (!target.raise || active) {
             return Ok(hit);
         }
         tracing::trace!(
             target = current.id,
             front = front.id,
-            active = is_active(window.pid),
-            retry,
+            hit_pid,
+            active,
+            raised,
             "Checking window activation"
         );
-        ensure!(
-            raise && !retry && !window.is_popup(),
-            "another window is above the target"
-        );
+        if raised {
+            if wait_settle() {
+                continue;
+            }
+            bail!("another window is above the target");
+        }
+        ensure!(target.raise && !window.is_popup(), "another window is above the target");
         ensure!(
             !snapshot.iter().any(|w| !w.minimized && w.owner == Some(window.id)),
             "target has an open sheet or menu"
         );
-        ensure!(
-            window_action_once(&snapshot, window, WindowAction::Raise)?.is_some(),
-            "cannot identify window to raise"
-        );
+        ensure!(raise_window(&snapshot)?.is_some(), "cannot identify window to raise");
+        raised = true;
     }
-    bail!("target not confirmed after activation")
 }
 
-fn pointer_element(pid: i32, x: u16, y: u16) -> anyhow::Result<CFRetained<AXUIElement>> {
+fn pointer_element_at(x: u16, y: u16) -> anyhow::Result<(i32, CFRetained<AXUIElement>)> {
     // SAFETY: Creating the system-wide element has no preconditions.
     let system = unsafe { AXUIElement::new_system_wide() };
     let mut hit = core::ptr::null();
@@ -910,6 +968,11 @@ fn pointer_element(pid: i32, x: u16, y: u16) -> anyhow::Result<CFRetained<AXUIEl
     let mut target = 0;
     // SAFETY: `target` is a valid process ID out pointer.
     ax_check(unsafe { hit.pid(NonNull::from(&mut target)) }, "AXUIElementGetPid")?;
+    Ok((target, hit))
+}
+
+fn pointer_element(pid: i32, x: u16, y: u16) -> anyhow::Result<CFRetained<AXUIElement>> {
+    let (target, hit) = pointer_element_at(x, y)?;
     ensure!(target == pid, "pointer is over process {target}, not {pid}");
     Ok(hit)
 }
@@ -1275,20 +1338,53 @@ pub(crate) enum InputEvent {
     },
 }
 
-/// Posts `event` to the session's event stream.
+/// Key-local Quartz flags that `CGEvent::new_keyboard_event` sets on arrow, navigation,
+/// function, and keypad keys without clearing on key-up, causing `HIDEventTap` to latch
+/// them into `HIDSystemState` for subsequent events.
+const TRANSIENT_KEY_FLAGS: CGEventFlags = CGEventFlags::from_bits_retain(
+    CGEventFlags::MaskNumericPad.bits() | CGEventFlags::MaskHelp.bits() | CGEventFlags::MaskSecondaryFn.bits(),
+);
+
+/// Returns the key-local Quartz flags that belong on a press of `keycode`.
+fn transient_key_flags(keycode: u16) -> CGEventFlags {
+    match keycode {
+        // Arrow keys carry both numeric-pad and function flags on macOS.
+        0x7B..=0x7E => CGEventFlags::MaskNumericPad | CGEventFlags::MaskSecondaryFn,
+        // Insert maps to macOS Help.
+        0x72 => CGEventFlags::MaskHelp | CGEventFlags::MaskSecondaryFn,
+        // Keypad keys.
+        0x41 | 0x43 | 0x45 | 0x4B | 0x4C | 0x4E | 0x51..=0x59 | 0x5B | 0x5C => CGEventFlags::MaskNumericPad,
+        // Navigation keys (Home, Page Up, Forward Delete, End, Page Down) and function keys.
+        0x40 | 0x47 | 0x4F | 0x50 | 0x60..=0x65 | 0x67 | 0x69..=0x6B | 0x6D | 0x6F | 0x71 | 0x73..=0x7A => {
+            CGEventFlags::MaskSecondaryFn
+        }
+        _ => CGEventFlags::empty(),
+    }
+}
+
+/// Clears latched key-local flags from `flags` and re-applies only those belonging to `input`.
+fn sanitize_event_flags(input: InputEvent, mut flags: CGEventFlags) -> CGEventFlags {
+    flags.remove(TRANSIENT_KEY_FLAGS);
+    if let InputEvent::Key { keycode, pressed: true } = input {
+        flags.insert(transient_key_flags(keycode));
+    }
+    flags
+}
+
+/// Posts `input` to the session's event stream.
 pub(crate) fn post_input(
-    event: InputEvent,
+    input: InputEvent,
     pressed_buttons: &mut u8,
     click_count: u32,
     modifiers: Option<CGEventFlags>,
     release_flags: Option<&mut CGEventFlags>,
 ) -> anyhow::Result<()> {
     ensure!(CGPreflightPostEventAccess(), "event posting permission is not granted");
-    let button_state = match event {
+    let button_state = match input {
         InputEvent::Button { button, pressed, .. } => Some((button.bit(), pressed)),
         _ => None,
     };
-    let created = match event {
+    let created = match input {
         InputEvent::Move { x, y } => {
             let kind = match *pressed_buttons {
                 b if b & 1 != 0 => CGEventType::LeftMouseDragged,
@@ -1345,6 +1441,9 @@ pub(crate) fn post_input(
     if let Some(flags) = modifiers {
         // UNTESTED: Check Ctrl+C and Ctrl+click in a published app to verify that it honors
         // event-local Command without changing the console's held modifier keys.
+        CGEvent::set_flags(Some(&event), flags);
+    } else {
+        let flags = sanitize_event_flags(input, CGEvent::flags(Some(&event)));
         CGEvent::set_flags(Some(&event), flags);
     }
     if let Some(flags) = release_flags {
@@ -2005,5 +2104,264 @@ mod tests {
         assert!(windows[1].is_popup());
         assert_eq!(windows[2].owner, None);
         assert!(!windows[2].is_popup());
+    }
+
+    fn launcher_window() -> NativeWindow {
+        NativeWindow {
+            id: 10767,
+            pid: 91973,
+            owner: None,
+            layer: 0,
+            bounds: Bounds {
+                x: 594,
+                y: 90,
+                width: 540,
+                height: 572,
+            },
+            minimized: false,
+            title: Some("Mac Apps".into()),
+        }
+    }
+
+    // oracle: reference Safari (pid 91578) stayed over Mac Apps (pid 91973) on macOS after moving on Windows.
+    #[test]
+    fn clicking_a_window_behind_another_published_app_raises_and_confirms_it() {
+        let window = launcher_window();
+        let hit_calls = core::cell::Cell::new(0usize);
+        let raises = core::cell::Cell::new(0usize);
+        let waits = core::cell::Cell::new(0usize);
+        let hit = confirm_target_with(
+            ConfirmTarget {
+                window: &window,
+                x: 800,
+                y: 100,
+                raise: true,
+            },
+            |pid| pid == 91578 || pid == window.pid,
+            || {
+                let call = hit_calls.get() + 1;
+                hit_calls.set(call);
+                // First check sees Safari; first post-raise poll is still settling; second sees Mac Apps.
+                if call < 3 {
+                    Ok((91578, "safari"))
+                } else {
+                    Ok((window.pid, "mac-apps"))
+                }
+            },
+            || Ok((vec![window.clone()], raises.get() > 0)),
+            |_| {
+                raises.set(raises.get() + 1);
+                Ok(Some(window.bounds))
+            },
+            || {
+                let count = waits.get() + 1;
+                waits.set(count);
+                count <= 4
+            },
+        )
+        .unwrap();
+        assert_eq!(hit, "mac-apps");
+        assert_eq!(raises.get(), 1);
+        assert_eq!(waits.get(), 1);
+    }
+
+    // oracle: mutant raising over an unpublished process could click through a local or system prompt
+    #[test]
+    fn clicking_a_window_behind_an_unpublished_process_never_raises_it() {
+        let window = launcher_window();
+        let mut raises = 0;
+        let mut waits = 0;
+        let error = confirm_target_with(
+            ConfirmTarget {
+                window: &window,
+                x: 800,
+                y: 100,
+                raise: true,
+            },
+            |pid| pid == window.pid,
+            || Ok((77777, "foreign")),
+            || Ok((vec![window.clone()], false)),
+            |_| {
+                raises += 1;
+                Ok(Some(window.bounds))
+            },
+            || {
+                waits += 1;
+                true
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "pointer is over process 77777, not 91973");
+        assert_eq!(raises, 0);
+        assert_eq!(waits, 0);
+    }
+
+    // oracle: mutant hover over a published window behind another published app steals focus
+    #[test]
+    fn hovering_over_a_window_behind_another_published_app_does_not_raise_it() {
+        let window = launcher_window();
+        let mut raises = 0;
+        let error = confirm_target_with(
+            ConfirmTarget {
+                window: &window,
+                x: 800,
+                y: 100,
+                raise: false,
+            },
+            |pid| pid == 91578 || pid == window.pid,
+            || Ok((91578, "safari")),
+            || Ok((vec![window.clone()], false)),
+            |_| {
+                raises += 1;
+                Ok(Some(window.bounds))
+            },
+            || true,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "pointer is over process 91578, not 91973");
+        assert_eq!(raises, 0);
+    }
+
+    // oracle: mutant waiting or retrying after raising reveals a higher-layer unpublished prompt
+    #[test]
+    fn foreign_window_appearing_after_raise_is_rejected_without_waiting() {
+        let window = launcher_window();
+        let raises = core::cell::Cell::new(0usize);
+        let waits = core::cell::Cell::new(0usize);
+        let error = confirm_target_with(
+            ConfirmTarget {
+                window: &window,
+                x: 800,
+                y: 100,
+                raise: true,
+            },
+            |pid| pid == 91578 || pid == window.pid,
+            || {
+                if raises.get() == 0 {
+                    Ok((91578, "safari"))
+                } else {
+                    Ok((88888, "security-agent"))
+                }
+            },
+            || Ok((vec![window.clone()], raises.get() > 0)),
+            |_| {
+                raises.set(raises.get() + 1);
+                Ok(Some(window.bounds))
+            },
+            || {
+                waits.set(waits.get() + 1);
+                true
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "pointer is over process 88888, not 91973");
+        assert_eq!(raises.get(), 1);
+        assert_eq!(waits.get(), 0);
+    }
+
+    // oracle: reference macOS Quartz HIDSystemState latched 0x20a00000 after posting Up arrow release, causing Fn+E and Fn+A to drop letters in Terminal.
+    #[test]
+    fn transient_flags_clear_on_release_and_never_leak_into_later_events() {
+        let shift = CGEventFlags::MaskShift | CGEventFlags::from_bits_retain(0x2000_0002);
+        let latched = shift | CGEventFlags::MaskNumericPad | CGEventFlags::MaskHelp | CGEventFlags::MaskSecondaryFn;
+
+        let arrow_down = sanitize_event_flags(
+            InputEvent::Key {
+                keycode: 0x7E,
+                pressed: true,
+            },
+            latched,
+        );
+        assert_eq!(
+            arrow_down,
+            shift | CGEventFlags::MaskNumericPad | CGEventFlags::MaskSecondaryFn
+        );
+
+        let arrow_up = sanitize_event_flags(
+            InputEvent::Key {
+                keycode: 0x7E,
+                pressed: false,
+            },
+            arrow_down,
+        );
+        assert_eq!(arrow_up, shift);
+
+        for input in [
+            InputEvent::Key {
+                keycode: 0x0E, // E
+                pressed: true,
+            },
+            InputEvent::Key {
+                keycode: 0x00, // A
+                pressed: true,
+            },
+            InputEvent::Unicode {
+                units: [u16::from(b'e'), 0],
+                len: 1,
+                pressed: true,
+            },
+            InputEvent::Move { x: 10.0, y: 20.0 },
+        ] {
+            assert_eq!(sanitize_event_flags(input, latched), shift);
+        }
+    }
+
+    // oracle: reference Apple HIToolbox/Events.h key classes verified against Quartz CGEventSourceStateID::PrivateState on macOS 26.
+    #[test]
+    fn transient_key_flags_cover_all_non_modifier_flag_bearing_key_classes() {
+        let arrow_flags = CGEventFlags::MaskNumericPad | CGEventFlags::MaskSecondaryFn;
+        for scan in [0x48, 0x4B, 0x4D, 0x50] {
+            let keycode = crate::keymap::mac_keycode(scan, true).unwrap();
+            assert_eq!(transient_key_flags(keycode), arrow_flags);
+        }
+
+        let insert_keycode = crate::keymap::mac_keycode(0x52, true).unwrap();
+        assert_eq!(
+            transient_key_flags(insert_keycode),
+            CGEventFlags::MaskHelp | CGEventFlags::MaskSecondaryFn,
+        );
+
+        for (scan, extended) in [
+            (0x47, true),  // Home
+            (0x49, true),  // Page Up
+            (0x4F, true),  // End
+            (0x51, true),  // Page Down
+            (0x53, true),  // Forward Delete
+            (0x3B, false), // F1
+            (0x58, false), // F12
+        ] {
+            let keycode = crate::keymap::mac_keycode(scan, extended).unwrap();
+            assert_eq!(transient_key_flags(keycode), CGEventFlags::MaskSecondaryFn);
+        }
+
+        for (scan, extended) in [
+            (0x1C, true),  // Keypad Enter
+            (0x35, true),  // Keypad Divide
+            (0x37, false), // Keypad Multiply
+            (0x4A, false), // Keypad Subtract
+            (0x4E, false), // Keypad Add
+            (0x4F, false), // Keypad 1
+            (0x53, false), // Keypad Decimal
+        ] {
+            let keycode = crate::keymap::mac_keycode(scan, extended).unwrap();
+            assert_eq!(transient_key_flags(keycode), CGEventFlags::MaskNumericPad);
+        }
+
+        for (scan, extended) in [
+            (0x2E, false), // C
+            (0x26, false), // L
+            (0x12, false), // E
+            (0x1E, false), // A
+            (0x13, false), // R
+            (0x1C, false), // Return
+            (0x2A, false), // Left Shift
+            (0x1D, false), // Left Control
+            (0x38, false), // Left Option
+            (0x5B, true),  // Left Command
+            (0x3A, false), // Caps Lock
+        ] {
+            let keycode = crate::keymap::mac_keycode(scan, extended).unwrap();
+            assert_eq!(transient_key_flags(keycode), CGEventFlags::empty());
+        }
     }
 }

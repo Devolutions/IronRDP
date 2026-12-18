@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex};
 use anyhow::Context as _;
 use ironrdp_core::Encode as _;
 use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
-use ironrdp_dvc::{DvcMessageBatch, encode_dvc_messages};
 use ironrdp_egfx::pdu::{Avc420Region, PixelFormat, Point};
 use ironrdp_egfx::server::{GraphicsPipelineServer, PlanarRegion};
 use ironrdp_graphics::diff::{Rect, find_different_rects_sub};
@@ -30,10 +29,9 @@ use ironrdp_rail::{
     LocalMoveSizePdu, MinMaxInfoPdu, MoveSizeType, RailPdu, SystemCommand,
 };
 use ironrdp_server::{
-    DesktopSize, GfxServerHandle, KeyboardEvent, MouseButton, MouseEvent, RGBAPointer, ServerEvent, WindowingOrders,
-    WindowingOrdersStatus,
+    DesktopSize, EgfxServerMessage, GfxServerHandle, KeyboardEvent, MouseButton, MouseEvent, RGBAPointer, ServerEvent,
+    WindowingOrders, WindowingOrdersStatus,
 };
-use ironrdp_svc::ChannelFlags;
 use objc2_core_graphics::CGEventFlags;
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -2760,12 +2758,14 @@ impl Controller {
                 });
             if !cached_scroll {
                 let start = Instant::now();
-                let confirmed = native::confirm_target(&entry.native, x, y, raise).and_then(|hit| {
-                    if hover != mapped {
-                        native::menu::confirm_hover(pid, mapped.0, y, &hit)?;
-                    }
-                    Ok(())
-                });
+                let confirmed =
+                    native::confirm_target(&entry.native, x, y, raise, |other| self.apps.contains_key(&other))
+                        .and_then(|hit| {
+                            if hover != mapped {
+                                native::menu::confirm_hover(pid, mapped.0, y, &hit)?;
+                            }
+                            Ok(())
+                        });
                 trace!(us = start.elapsed().as_micros(), "Pointer query");
                 if let Err(error) = confirmed {
                     self.scroll_confirm = None;
@@ -4988,26 +4988,22 @@ impl Controller {
         self.flush_gfx_output(gfx)
     }
 
-    fn flush_gfx_output(&mut self, mut gfx: std::sync::MutexGuard<'_, GraphicsPipelineServer>) -> anyhow::Result<()> {
+    fn flush_gfx_output(&mut self, gfx: std::sync::MutexGuard<'_, GraphicsPipelineServer>) -> anyhow::Result<()> {
         let permit = Arc::clone(&self.graphics_permit).try_acquire_owned()?;
-        let channel_id = gfx.channel_id().context("graphics channel closed")?;
+        let _ = gfx.channel_id().context("graphics channel closed")?;
         let handler = self.gfx_handler.clone();
         let epoch = handler.epoch();
-        let output = gfx.drain_output();
         drop(gfx);
-        let messages = encode_dvc_messages(channel_id, output, ChannelFlags::empty())?;
-        let batch = DvcMessageBatch::try_new(channel_id, messages)?;
         let generation = self.generation;
         let (completion, written) = oneshot::channel();
         self.events
             .as_ref()
             .context("server event loop unavailable")?
-            .send(ServerEvent::DynamicChannelWithCompletion {
-                batch,
+            .send(ServerEvent::Egfx(EgfxServerMessage::FlushWithCompletion {
                 completion,
                 permit,
                 is_current: Box::new(move || current_generation() == generation && handler.epoch() == epoch),
-            })
+            }))
             .map_err(|_| anyhow::anyhow!("server event loop stopped"))?;
         self.pending_graphics = Some(GraphicsWrite {
             epoch,
@@ -6290,6 +6286,12 @@ mod tests {
     }
 
     fn connected_controller() -> (Controller, GraphicsPipelineClient, mpsc::UnboundedReceiver<ServerEvent>) {
+        connected_controller_with_compression(ironrdp_graphics::zgfx::CompressionMode::Never)
+    }
+
+    fn connected_controller_with_compression(
+        compression: ironrdp_graphics::zgfx::CompressionMode,
+    ) -> (Controller, GraphicsPipelineClient, mpsc::UnboundedReceiver<ServerEvent>) {
         struct Client;
         impl GraphicsPipelineHandler for Client {
             fn capabilities(&self) -> Vec<CapabilitySet> {
@@ -6304,7 +6306,7 @@ mod tests {
         controller.client_status = Some(ClientStatusPdu { flags: 0 });
         let (events, rx) = mpsc::unbounded_channel();
         controller.events = Some(events);
-        let mut gfx = GraphicsPipelineServer::new(Box::new(controller.gfx_handler.clone()));
+        let mut gfx = GraphicsPipelineServer::with_compression(Box::new(controller.gfx_handler.clone()), compression);
         gfx.start(1).unwrap();
         let mut client = GraphicsPipelineClient::new(Box::new(Client), None);
         let initial = encode_vec(client.start(1).unwrap()[0].as_ref()).unwrap();
@@ -6922,9 +6924,14 @@ mod tests {
             bgra: vec![value; 4],
         };
         controller.finish_capture(Instant::now(), Ok(vec![capture(0)]));
-        let ServerEvent::DynamicChannelWithCompletion { completion, .. } = rx.try_recv().unwrap() else {
+        let ServerEvent::Egfx(EgfxServerMessage::FlushWithCompletion { completion, permit, .. }) =
+            rx.try_recv().unwrap()
+        else {
             panic!("missing first graphics write");
         };
+        let gfx = controller.gfx.clone().unwrap();
+        let _ = gfx.lock().unwrap().drain_output();
+        drop(permit);
         completion.send(()).unwrap();
         let suspend = encode_vec(&GfxPdu::FrameAcknowledge(FrameAcknowledgePdu {
             frame_id: 0,
@@ -6932,21 +6939,24 @@ mod tests {
             total_frames_decoded: 1,
         }))
         .unwrap();
-        let gfx = controller.gfx.clone().unwrap();
         gfx.lock().unwrap().process(1, &suspend).unwrap();
         for value in 1..=64 {
             controller.finish_capture(Instant::now(), Ok(vec![capture(value)]));
         }
         assert_eq!(gfx.lock().unwrap().frames_in_flight(), 0);
         assert_eq!(rx.len(), 1, "only the stalled write should be pending");
-        let ServerEvent::DynamicChannelWithCompletion { completion, .. } = rx.try_recv().unwrap() else {
+        let ServerEvent::Egfx(EgfxServerMessage::FlushWithCompletion { completion, permit, .. }) =
+            rx.try_recv().unwrap()
+        else {
             panic!("missing transport completion");
         };
+        let _ = gfx.lock().unwrap().drain_output();
+        drop(permit);
         completion.send(()).unwrap();
         controller.finish_capture(Instant::now(), Ok(vec![capture(64)]));
         assert!(matches!(
             rx.try_recv(),
-            Ok(ServerEvent::DynamicChannelWithCompletion { .. })
+            Ok(ServerEvent::Egfx(EgfxServerMessage::FlushWithCompletion { .. }))
         ));
     }
 
@@ -6969,11 +6979,11 @@ mod tests {
             controller.finish_capture(start + Duration::from_secs(u64::from(seconds)), Ok(vec![image]));
         };
         capture(&mut controller, 0);
-        let replies = receive_graphics(&mut client, rx.try_recv().unwrap());
+        let replies = receive_graphics(&mut client, &gfx, rx.try_recv().unwrap());
         capture(&mut controller, 1);
         send_graphics_replies(&gfx, replies);
         capture(&mut controller, 5);
-        let _withheld = receive_graphics(&mut client, rx.try_recv().unwrap());
+        let _withheld = receive_graphics(&mut client, &gfx, rx.try_recv().unwrap());
         capture(&mut controller, 6);
         capture(&mut controller, 9);
         assert!(rx.try_recv().is_err());
@@ -6999,7 +7009,8 @@ mod tests {
             bgra: vec![0; 4],
         };
         controller.finish_capture(Instant::now(), Ok(vec![capture()]));
-        let ServerEvent::DynamicChannelWithCompletion { completion, .. } = rx.try_recv().unwrap() else {
+        let ServerEvent::Egfx(EgfxServerMessage::FlushWithCompletion { completion, .. }) = rx.try_recv().unwrap()
+        else {
             panic!("missing graphics write");
         };
         // oracle: mutant a blocked repaint stalls the transport again by querying WindowServer.
@@ -7481,7 +7492,7 @@ mod tests {
         controller.update_pixels();
         assert!(
             !core::iter::from_fn(|| events.try_recv().ok())
-                .any(|e| matches!(e, ServerEvent::DynamicChannelWithCompletion { .. }))
+                .any(|e| matches!(e, ServerEvent::Egfx(EgfxServerMessage::FlushWithCompletion { .. })))
         );
         controller
             .on_rail(RailPdu::WindowMove(ironrdp_rail::WindowMovePdu {
@@ -7500,7 +7511,7 @@ mod tests {
         assert!(controller.grab.is_none());
         controller.update_pixels();
         let pixels = core::iter::from_fn(|| events.try_recv().ok())
-            .find(|e| matches!(e, ServerEvent::DynamicChannelWithCompletion { .. }))
+            .find(|e| matches!(e, ServerEvent::Egfx(EgfxServerMessage::FlushWithCompletion { .. })))
             .expect("missing repaint after release");
         deliver_graphics(&mut client, controller.gfx.as_ref().unwrap(), pixels);
         assert_eq!(
@@ -8153,15 +8164,8 @@ mod tests {
             };
             controller.finish_capture(Instant::now(), Ok(vec![capture]));
             let event = rx.try_recv().unwrap();
-            let ServerEvent::DynamicChannelWithCompletion { batch, .. } = &event else {
-                panic!("missing window pixels");
-            };
-            let bytes: usize = batch
-                .messages()
-                .iter()
-                .map(|m| m.encode_unframed_pdu().unwrap().len())
-                .sum();
-            deliver_graphics(&mut client, &gfx, event);
+            let (replies, bytes) = receive_graphics_with_bytes(&mut client, &gfx, event);
+            send_graphics_replies(&gfx, replies);
             for update in client.drain_window_updates() {
                 let r = update.region;
                 let stride = usize::from(r.right - r.left) * 4;
@@ -8477,7 +8481,7 @@ mod tests {
         );
         let first_batch = rx.try_recv().expect("IDR batch sent");
         // Complete transport write while withholding the client's FrameAcknowledge (EGFX backpressure).
-        let ack_replies = receive_graphics(&mut client, first_batch);
+        let ack_replies = receive_graphics(&mut client, &gfx, first_batch);
 
         // Frame 1 (P-frame) arrives under backpressure: must stay queued, never dropped.
         controller.on_encoded_video(
@@ -8610,7 +8614,7 @@ mod tests {
             Duration::from_millis(5),
         );
         let first_batch = rx.try_recv().expect("preview frame sent");
-        let ack_replies = receive_graphics(&mut client, first_batch);
+        let ack_replies = receive_graphics(&mut client, &gfx, first_batch);
 
         // Simulate an in-progress resize whose replacement IDR arrives while backpressured.
         let preview = ResizePreview {
@@ -8660,7 +8664,7 @@ mod tests {
             })
         );
         let replacement_batch = rx.try_recv().expect("replacement IDR sent");
-        let replacement_acks = receive_graphics(&mut client, replacement_batch);
+        let replacement_acks = receive_graphics(&mut client, &gfx, replacement_batch);
 
         // Once the replacement IDR is acknowledged, finish_resize sends a 1:1 scaled mapping
         // for the unpadded (310x230) region wrapped in StartFrame..EndFrame and deletes preview_sid.
@@ -8668,7 +8672,7 @@ mod tests {
         controller.pump_video();
         assert!(controller.windows[&42].preview.is_none());
         let swap_batch = rx.try_recv().expect("swap frame sent");
-        let swap_pdus = decode_graphics_batch(swap_batch);
+        let swap_pdus = decode_graphics_batch(&gfx, swap_batch);
         assert!(
             swap_pdus.iter().any(|pdu| matches!(
                 pdu,
@@ -8711,9 +8715,9 @@ mod tests {
         // Complete the first write concurrently so flush_pending_graphics unblocks cleanly.
         tokio::spawn(async move {
             tokio::task::yield_now().await;
-            if let ServerEvent::DynamicChannelWithCompletion { completion, permit, .. } = first {
-                let _ = completion.send(());
+            if let ServerEvent::Egfx(EgfxServerMessage::FlushWithCompletion { completion, permit, .. }) = first {
                 drop(permit);
+                let _ = completion.send(());
             }
         });
 
@@ -8767,26 +8771,56 @@ mod tests {
     }
 
     fn deliver_graphics(client: &mut GraphicsPipelineClient, gfx: &GfxServerHandle, event: ServerEvent) {
-        send_graphics_replies(gfx, receive_graphics(client, event));
+        send_graphics_replies(gfx, receive_graphics(client, gfx, event));
     }
 
     fn send_graphics_replies(gfx: &GfxServerHandle, replies: Vec<ironrdp_dvc::DvcMessage>) {
         for reply in replies {
-            gfx.lock()
+            let responses = gfx
+                .lock()
                 .unwrap()
                 .process(1, &encode_vec(reply.as_ref()).unwrap())
                 .unwrap();
+            assert!(
+                responses.is_empty(),
+                "FrameAcknowledge replies must not drain queued server EGFX output"
+            );
         }
     }
 
-    fn receive_graphics(client: &mut GraphicsPipelineClient, event: ServerEvent) -> Vec<ironrdp_dvc::DvcMessage> {
-        let ServerEvent::DynamicChannelWithCompletion { batch, completion, .. } = event else {
+    fn receive_graphics(
+        client: &mut GraphicsPipelineClient,
+        gfx: &GfxServerHandle,
+        event: ServerEvent,
+    ) -> Vec<ironrdp_dvc::DvcMessage> {
+        receive_graphics_with_bytes(client, gfx, event).0
+    }
+
+    fn receive_graphics_with_bytes(
+        client: &mut GraphicsPipelineClient,
+        gfx: &GfxServerHandle,
+        event: ServerEvent,
+    ) -> (Vec<ironrdp_dvc::DvcMessage>, usize) {
+        let ServerEvent::Egfx(EgfxServerMessage::FlushWithCompletion {
+            completion,
+            permit,
+            is_current,
+        }) = event
+        else {
             panic!("expected a graphics write");
         };
+        assert!(is_current());
+        let (channel_id, output) = {
+            let mut gfx = gfx.lock().unwrap();
+            (gfx.channel_id().unwrap(), gfx.drain_output())
+        };
+        let messages =
+            ironrdp_dvc::encode_dvc_messages(channel_id, output, ironrdp_svc::ChannelFlags::empty()).unwrap();
+        let bytes: usize = messages.iter().map(|m| m.encode_unframed_pdu().unwrap().len()).sum();
         let mut replies = Vec::new();
         let mut payload = Vec::new();
         let mut length = 0;
-        for message in batch.into_messages() {
+        for message in messages {
             let packet = decode::<DrdynvcServerPdu>(&message.encode_unframed_pdu().unwrap()).unwrap();
             match packet {
                 DrdynvcServerPdu::Data(DrdynvcDataPdu::DataFirst(first)) => {
@@ -8804,19 +8838,32 @@ mod tests {
             length = 0;
         }
         assert!(payload.is_empty());
+        drop(permit);
         completion.send(()).unwrap();
-        replies
+        (replies, bytes)
     }
 
-    fn decode_graphics_batch(event: ServerEvent) -> Vec<ironrdp_egfx::pdu::GfxPdu> {
-        let ServerEvent::DynamicChannelWithCompletion { batch, completion, .. } = event else {
+    fn decode_graphics_batch(gfx: &GfxServerHandle, event: ServerEvent) -> Vec<ironrdp_egfx::pdu::GfxPdu> {
+        let ServerEvent::Egfx(EgfxServerMessage::FlushWithCompletion {
+            completion,
+            permit,
+            is_current,
+        }) = event
+        else {
             panic!("expected a graphics write");
         };
+        assert!(is_current());
+        let (channel_id, output) = {
+            let mut gfx = gfx.lock().unwrap();
+            (gfx.channel_id().unwrap(), gfx.drain_output())
+        };
+        let messages =
+            ironrdp_dvc::encode_dvc_messages(channel_id, output, ironrdp_svc::ChannelFlags::empty()).unwrap();
         let mut decompressor = ironrdp_graphics::zgfx::Decompressor::new();
         let mut pdus = Vec::new();
         let mut payload = Vec::new();
         let mut length = 0;
-        for message in batch.into_messages() {
+        for message in messages {
             let packet = decode::<DrdynvcServerPdu>(&message.encode_unframed_pdu().unwrap()).unwrap();
             match packet {
                 DrdynvcServerPdu::Data(DrdynvcDataPdu::DataFirst(first)) => {
@@ -8839,6 +8886,7 @@ mod tests {
             length = 0;
         }
         assert!(payload.is_empty());
+        drop(permit);
         completion.send(()).unwrap();
         pdus
     }
@@ -8856,7 +8904,8 @@ mod tests {
         };
         controller.finish_capture(Instant::now(), Ok(vec![capture()]));
         {
-            let ServerEvent::DynamicChannelWithCompletion { is_current, .. } = rx.try_recv().unwrap() else {
+            let ServerEvent::Egfx(EgfxServerMessage::FlushWithCompletion { is_current, .. }) = rx.try_recv().unwrap()
+            else {
                 panic!("missing initial graphics write");
             };
             assert!(is_current());
@@ -8870,8 +8919,74 @@ mod tests {
         controller.finish_capture(Instant::now(), Ok(vec![capture()]));
         assert!(matches!(
             rx.try_recv(),
-            Ok(ServerEvent::DynamicChannelWithCompletion { .. })
+            Ok(ServerEvent::Egfx(EgfxServerMessage::FlushWithCompletion { .. }))
         ));
+    }
+
+    // oracle: spec MS-RDPEGFX §3.1.9.1.2 (ZGFX sliding history order must match wire order)
+    // oracle: mutant draining DeleteSurface during FrameAcknowledge or compressing stale pre-reset batches desynchronizes ZGFX
+    #[test]
+    fn zgfx_history_stays_in_sync_across_frame_ack_delete_surface_and_readvertise() {
+        let (mut controller, mut client, mut rx) =
+            connected_controller_with_compression(ironrdp_graphics::zgfx::CompressionMode::Auto);
+        let gfx = controller.gfx.clone().unwrap();
+
+        let doc = window(42, 0);
+        let popup = window(43, 0);
+        controller.window_orders(&[doc.clone(), popup]);
+        let paint = |id: u32, shade: u8| Capture {
+            id,
+            width: 32,
+            height: 32,
+            bgra: [shade, shade.wrapping_add(17), shade.wrapping_add(53), 255].repeat(32 * 32),
+        };
+
+        // Frame 0: paint both windows and deliver to client, holding back the second frame's ack.
+        controller.finish_capture(Instant::now(), Ok(vec![paint(42, 10), paint(43, 20)]));
+        deliver_graphics(&mut client, &gfx, rx.try_recv().unwrap());
+
+        // Frame 1: repaint window 42 (leaving a FlushWithCompletion pending on rx while holding the sole permit).
+        controller.finish_capture(Instant::now(), Ok(vec![paint(42, 30), paint(43, 20)]));
+        let frame1_event = rx.try_recv().expect("frame 1 flush queued");
+        let frame1_replies = receive_graphics(&mut client, &gfx, frame1_event);
+
+        // Frame 2: repaint window 42 again (now queued on rx, not yet drained on the connection task).
+        controller.finish_capture(Instant::now(), Ok(vec![paint(42, 40), paint(43, 20)]));
+        let frame2_event = rx.try_recv().expect("frame 2 flush queued");
+
+        // Close window 43 while frame 2's FlushWithCompletion is still in flight: DeleteSurface queues in gfx.
+        controller.window_orders(&[doc]);
+
+        // Frame 1's FrameAcknowledge arrives before frame 2 flushes; it must not steal DeleteSurface out of order.
+        send_graphics_replies(&gfx, frame1_replies);
+
+        // Now deliver frame 2 (which carries both frame 2 and DeleteSurface in wire order) under ZGFX Auto mode.
+        deliver_graphics(&mut client, &gfx, frame2_event);
+
+        // Next, queue frame 3 without draining it, then trigger a mid-session CapabilitiesAdvertise reset.
+        controller.finish_capture(Instant::now(), Ok(vec![paint(42, 50)]));
+        let stale_event = rx.try_recv().expect("frame 3 flush queued");
+        let ServerEvent::Egfx(EgfxServerMessage::FlushWithCompletion {
+            is_current,
+            permit,
+            completion,
+        }) = stale_event
+        else {
+            panic!("expected FlushWithCompletion");
+        };
+        assert!(is_current());
+        let advertise = encode_vec(&client.request_protocol_reset().unwrap()).unwrap();
+        let confirm_messages = gfx.lock().unwrap().process(1, &advertise).unwrap();
+        assert!(!is_current());
+        drop(permit);
+        drop(completion);
+        for message in confirm_messages {
+            client.process(1, &encode_vec(message.as_ref()).unwrap()).unwrap();
+        }
+
+        // Post-reset repaint must decompress cleanly with the same client ZGFX history.
+        controller.finish_capture(Instant::now(), Ok(vec![paint(42, 60)]));
+        deliver_graphics(&mut client, &gfx, rx.try_recv().expect("post-reset flush"));
     }
 
     // oracle: spec MS-RDPEGFX §3.2.5.18 Processing an RDPGFX_CAPS_ADVERTISE_PDU message

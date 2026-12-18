@@ -29,7 +29,6 @@ ironrdp-cliprdr-format = { path = "../../crates/ironrdp-cliprdr-format", version
 ironrdp-cliprdr-native = { path = "../../crates/ironrdp-cliprdr-native", version = "0.9" }
 ironrdp-core = { path = "../../crates/ironrdp-core", version = "0.3" }
 ironrdp-displaycontrol = { path = "../../crates/ironrdp-displaycontrol", version = "0.11" }
-ironrdp-dvc = { path = "../../crates/ironrdp-dvc", version = "0.10" }
 ironrdp-egfx = { path = "../../crates/ironrdp-egfx", version = "0.5" }
 ironrdp-graphics = { path = "../../crates/ironrdp-graphics", version = "0.11" }
 ironrdp-pdu = { path = "../../crates/ironrdp-pdu", version = "0.11" }
@@ -52,6 +51,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+ironrdp-dvc = { path = "../../crates/ironrdp-dvc", version = "0.10" }
 png = "0.18"
 tempfile = "3"
 
