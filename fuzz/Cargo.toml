@@ -379,3 +379,10 @@ path = "fuzz_targets/rdpewa_credentials.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "rdpsec"
+path = "fuzz_targets/rdpsec.rs"
+test = false
+doc = false
+bench = false

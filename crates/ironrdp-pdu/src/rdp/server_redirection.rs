@@ -11,9 +11,9 @@ use ironrdp_core::{
     Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size,
     ensure_size, invalid_field_err, read_padding, write_padding,
 };
+pub use ironrdp_str::prefixed::CbU32StringNullIncluded;
 
 use crate::rdp::headers::{BasicSecurityHeader, BasicSecurityHeaderFlags};
-use crate::utils::{self, CharacterSet};
 
 /// `SEC_REDIRECTION_PKT`, the value of the Server Redirection Packet `Flags` field.
 const SEC_REDIRECTION_PKT: u16 = 0x0400;
@@ -77,6 +77,9 @@ impl ServerRedirectionFlags {
 /// The RDP_SERVER_REDIRECTION_PACKET structure contains information to enable a client to reconnect to a session on a
 /// specified server.
 ///
+/// Use [`redirection_text`] to read a Unicode field up to its first null.
+/// [`CbU32StringNullIncluded::to_native`] validates the entire counted payload, including any padding after that null.
+///
 /// Each optional field is present on the wire exactly when it is `Some`: encoding derives the field-presence bits of
 /// `RedirFlags` from the fields and takes every other bit from [`Self::flags`].
 ///
@@ -91,19 +94,19 @@ pub struct ServerRedirectionPdu {
     /// `RedirFlags` as received.
     pub flags: ServerRedirectionFlags,
     /// IP address of the target server.
-    pub target_net_address: Option<String>,
+    pub target_net_address: Option<CbU32StringNullIncluded>,
     /// Opaque load-balancing information, sent back as the X.224 routing token on reconnection.
     pub load_balance_info: Option<Vec<u8>>,
-    pub username: Option<String>,
-    pub domain: Option<String>,
+    pub username: Option<CbU32StringNullIncluded>,
+    pub domain: Option<CbU32StringNullIncluded>,
     /// Password or opaque password cookie for the target server.
     ///
     /// When [`ServerRedirectionFlags::PASSWORD_IS_PK_ENCRYPTED`] is set this is an encrypted blob for RDSTLS.
     pub password: Option<Vec<u8>>,
     /// Fully qualified domain name of the target machine.
-    pub target_fqdn: Option<String>,
+    pub target_fqdn: Option<CbU32StringNullIncluded>,
     /// NetBIOS name of the target machine.
-    pub target_netbios_name: Option<String>,
+    pub target_netbios_name: Option<CbU32StringNullIncluded>,
     /// The `TsvUrl` that the client previously sent in its load-balancing information.
     pub tsv_url: Option<Vec<u8>>,
     /// Base64-encoded GUID in Unicode format identifying the redirected connection.
@@ -111,7 +114,7 @@ pub struct ServerRedirectionPdu {
     /// The certificate of the target server.
     pub target_certificate: Option<TargetCertificateContainer>,
     /// IP addresses of the target server.
-    pub target_net_addresses: Option<Vec<String>>,
+    pub target_net_addresses: Option<Vec<CbU32StringNullIncluded>>,
 }
 
 impl fmt::Debug for ServerRedirectionPdu {
@@ -198,27 +201,17 @@ impl Encode for ServerRedirectionPdu {
         dst.write_u32(self.session_id);
         dst.write_u32(self.wire_flags().bits());
 
-        if let Some(value) = &self.target_net_address {
-            write_unicode_field(dst, value)?;
-        }
+        write_unicode_field(dst, self.target_net_address.as_ref())?;
         if let Some(value) = &self.load_balance_info {
             write_bytes_field(dst, value)?;
         }
-        if let Some(value) = &self.username {
-            write_unicode_field(dst, value)?;
-        }
-        if let Some(value) = &self.domain {
-            write_unicode_field(dst, value)?;
-        }
+        write_unicode_field(dst, self.username.as_ref())?;
+        write_unicode_field(dst, self.domain.as_ref())?;
         if let Some(value) = &self.password {
             write_bytes_field(dst, value)?;
         }
-        if let Some(value) = &self.target_fqdn {
-            write_unicode_field(dst, value)?;
-        }
-        if let Some(value) = &self.target_netbios_name {
-            write_unicode_field(dst, value)?;
-        }
+        write_unicode_field(dst, self.target_fqdn.as_ref())?;
+        write_unicode_field(dst, self.target_netbios_name.as_ref())?;
         if let Some(value) = &self.tsv_url {
             write_bytes_field(dst, value)?;
         }
@@ -239,7 +232,7 @@ impl Encode for ServerRedirectionPdu {
             )?);
             dst.write_u32(cast_length!("addressCount", addresses.len(), in: dst)?);
             for address in addresses {
-                write_unicode_field(dst, address)?;
+                terminated_field(address).encode(dst)?;
             }
         }
 
@@ -253,7 +246,8 @@ impl Encode for ServerRedirectionPdu {
     }
 
     fn size(&self) -> usize {
-        let unicode = |value: &Option<String>| value.as_deref().map_or(0, |value| 4 /* Length */ + unicode_size(value));
+        let unicode =
+            |value: &Option<CbU32StringNullIncluded>| value.as_ref().map_or(0, |text| terminated_field(text).size());
         let bytes = |value: &Option<Vec<u8>>| value.as_ref().map_or(0, |value| 4 /* Length */ + value.len());
 
         Self::FIXED_PART_SIZE
@@ -604,7 +598,7 @@ impl EnhancedSecurityServerRedirectionBody {
 /// Both the Enhanced Security variant, behind a Share Control Header of type `PDUTYPE_SERVER_REDIR_PKT`, and the
 /// Standard Security variant, behind a Basic Security Header carrying `SEC_REDIRECTION_PKT`, are recognized.
 /// Returns `Ok(None)` for any other PDU.
-pub fn decode_server_redirection(user_data: &[u8]) -> DecodeResult<Option<ServerRedirectionPdu>> {
+pub fn decode_server_redirection(user_data: &[u8]) -> DecodeResult<Option<Box<ServerRedirectionPdu>>> {
     // PDU type of a Share Control Header, in the second 16-bit word.
     const PDUTYPE_SERVER_REDIR_PKT: u16 = 0x000A;
     const PDU_TYPE_MASK: u16 = 0x000F;
@@ -622,7 +616,7 @@ pub fn decode_server_redirection(user_data: &[u8]) -> DecodeResult<Option<Server
             return Ok(None);
         }
         let pdu: StandardSecurityServerRedirection = ironrdp_core::decode(user_data)?;
-        return Ok(Some(pdu.redirection));
+        return Ok(Some(Box::new(pdu.redirection)));
     }
 
     if second & PDU_TYPE_MASK != PDUTYPE_SERVER_REDIR_PKT {
@@ -635,21 +629,30 @@ pub fn decode_server_redirection(user_data: &[u8]) -> DecodeResult<Option<Server
     }
 }
 
-fn unicode_size(value: &str) -> usize {
-    utils::encoded_str_len(value, CharacterSet::Unicode, true)
+fn write_unicode_field(dst: &mut WriteCursor<'_>, field: Option<&CbU32StringNullIncluded>) -> EncodeResult<()> {
+    if let Some(value) = field {
+        terminated_field(value).encode(dst)?;
+    }
+    Ok(())
 }
 
-fn target_net_addresses_size(addresses: &[String]) -> usize {
+// Native strings can already include terminators.
+// Match the normalization of decoded fields.
+fn terminated_field(value: &CbU32StringNullIncluded) -> std::borrow::Cow<'_, CbU32StringNullIncluded> {
+    let units = value.to_wire_units();
+    if units.last() == Some(&0) {
+        std::borrow::Cow::Owned(CbU32StringNullIncluded::from_wire_units(units.into_owned()))
+    } else {
+        std::borrow::Cow::Borrowed(value)
+    }
+}
+
+fn target_net_addresses_size(addresses: &[CbU32StringNullIncluded]) -> usize {
     4 /* addressCount */
         + addresses
             .iter()
-            .map(|address| 4 /* addressLength */ + unicode_size(address))
+            .map(|address| terminated_field(address).size())
             .sum::<usize>()
-}
-
-fn write_unicode_field(dst: &mut WriteCursor<'_>, value: &str) -> EncodeResult<()> {
-    dst.write_u32(cast_length!("length", unicode_size(value), in: dst)?);
-    utils::write_string_to_cursor(dst, value, CharacterSet::Unicode, true)
 }
 
 fn write_bytes_field(dst: &mut WriteCursor<'_>, value: &[u8]) -> EncodeResult<()> {
@@ -665,12 +668,23 @@ fn read_bytes_field<'de>(src: &mut ReadCursor<'de>) -> DecodeResult<&'de [u8]> {
     Ok(src.read_slice(length))
 }
 
-fn read_unicode_field(src: &mut ReadCursor<'_>, field: &'static str) -> DecodeResult<String> {
-    let bytes = read_bytes_field(src)?;
-    if !bytes.len().is_multiple_of(2) {
-        return Err(invalid_field_err!(field, "odd Unicode string length", in: src));
-    }
-    utils::decode_string(bytes, CharacterSet::Unicode, true)
+/// Converts the text before the first null, ignoring any padding after it.
+///
+/// Returns an error if that prefix contains an unpaired surrogate.
+/// See [2.2.13.1] Server Redirection Packet (RDP_SERVER_REDIRECTION_PACKET).
+///
+/// [2.2.13.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+pub fn redirection_text(value: &CbU32StringNullIncluded) -> Result<String, ironrdp_str::InvalidUtf16> {
+    let units = value.to_wire_units();
+    let end = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
+    String::from_utf16(&units[..end]).map_err(|_| ironrdp_str::InvalidUtf16)
+}
+
+fn read_unicode_field(src: &mut ReadCursor<'_>, field: &'static str) -> DecodeResult<CbU32StringNullIncluded> {
+    // The counted string decoder requires a terminator, but redirection also accepts unterminated fields.
+    // Encoding always includes one counted terminator.
+    CbU32StringNullIncluded::from_utf16le_bytes(read_bytes_field(src)?)
+        .ok_or_else(|| invalid_field_err!(field, "odd Unicode string length", in: src))
 }
 
 const BASE64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

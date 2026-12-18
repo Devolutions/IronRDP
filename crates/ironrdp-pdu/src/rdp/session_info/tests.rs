@@ -231,15 +231,15 @@ const SESSION_ID: u32 = 0x02;
 
 static LOGON_INFO_V1: LazyLock<LogonInfoVersion1> = LazyLock::new(|| LogonInfoVersion1 {
     logon_info: LogonInfo {
-        domain_name: DOMAIN_NAME.to_owned(),
-        user_name: USER_NAME.to_owned(),
+        domain_name: DOMAIN_NAME.into(),
+        user_name: USER_NAME.into(),
         session_id: SESSION_ID,
     },
 });
 static LOGON_INFO_V2: LazyLock<LogonInfoVersion2> = LazyLock::new(|| LogonInfoVersion2 {
     logon_info: LogonInfo {
-        domain_name: DOMAIN_NAME.to_owned(),
-        user_name: USER_NAME.to_owned(),
+        domain_name: DOMAIN_NAME.into(),
+        user_name: USER_NAME.into(),
         session_id: SESSION_ID,
     },
 });

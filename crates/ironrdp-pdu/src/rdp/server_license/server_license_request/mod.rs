@@ -223,10 +223,13 @@ impl ServerCertificate {
 
         match &self.certificate {
             CertificateType::Proprietary(certificate) => {
-                let public_exponent = certificate.public_key.public_exponent.to_le_bytes();
+                // RDP pads the little-endian modulus with eight zeros; DER integers are big-endian.
+                let key = &certificate.public_key;
+                let modulus: Vec<_> = key.unpadded_modulus()?.iter().rev().copied().collect();
+                let public_exponent = key.public_exponent.to_be_bytes();
 
                 let rsa_public_key = pkcs1::RsaPublicKey {
-                    modulus: pkcs1::UintRef::new(&certificate.public_key.modulus)?,
+                    modulus: pkcs1::UintRef::new(&modulus)?,
                     public_exponent: pkcs1::UintRef::new(&public_exponent)?,
                 };
 

@@ -50,6 +50,7 @@ ironrdp-rdpev-native = { path = "../ironrdp-rdpev-native", features = ["mmr", "_
 ironrdp-rdpnano = { path = "../ironrdp-rdpnano", features = ["srtp"] }
 ironrdp-rdpnano-tokio.path = "../ironrdp-rdpnano-tokio"
 ironrdp-directstream.path = "../ironrdp-directstream"
+ironrdp-rdpsec.path = "../ironrdp-rdpsec"
 ironrdp-srtp.path = "../ironrdp-srtp"
 serde_json = "1"
 ironrdp-mmr.path = "../ironrdp-mmr"

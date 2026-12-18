@@ -58,6 +58,7 @@ mod rdpevor;
 mod rdpewa;
 mod rdpexps;
 mod rdpnano;
+mod rdpsec;
 mod rdpsnd;
 mod rdptwain;
 mod rdsext;

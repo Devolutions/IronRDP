@@ -3194,6 +3194,7 @@ dependencies = [
  "ironrdp-error 0.2.1",
  "ironrdp-pdu",
  "ironrdp-rdpear",
+ "ironrdp-rdpsec",
  "ironrdp-svc",
  "picky",
  "picky-asn1-der",
@@ -3433,6 +3434,7 @@ dependencies = [
  "ironrdp-rdpexps",
  "ironrdp-rdpnano",
  "ironrdp-rdpnano-tokio",
+ "ironrdp-rdpsec",
  "ironrdp-rdpsnd",
  "ironrdp-rdptwain",
  "ironrdp-rdsext",
@@ -3647,6 +3649,7 @@ dependencies = [
  "ironrdp-pdu",
  "ironrdp-rdpdr",
  "ironrdp-rdpexps",
+ "ironrdp-str",
  "ironrdp-svc",
  "nix",
  "proptest",
@@ -3971,6 +3974,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-rdpsec"
+version = "0.1.0"
+dependencies = [
+ "ironrdp-core 0.3.1",
+ "ironrdp-pdu",
+ "md-5 0.10.6",
+ "rc4",
+ "sha1 0.11.0",
+ "subtle",
+]
+
+[[package]]
 name = "ironrdp-rdpsnd"
 version = "0.11.1"
 dependencies = [
@@ -4134,6 +4149,7 @@ dependencies = [
  "ironrdp-graphics",
  "ironrdp-pdu",
  "ironrdp-rdpei",
+ "ironrdp-rdpsec",
  "ironrdp-svc",
  "qoicoubeh",
  "tracing",
@@ -4173,6 +4189,7 @@ dependencies = [
  "bitflags 2.13.2",
  "ironrdp-core 0.3.1",
  "ironrdp-pdu",
+ "ironrdp-rdpsec",
 ]
 
 [[package]]
@@ -4301,6 +4318,7 @@ dependencies = [
  "ironrdp-rdpfile",
  "ironrdp-rdpnano",
  "ironrdp-rdpnano-tokio",
+ "ironrdp-rdpsec",
  "ironrdp-rdpsnd",
  "ironrdp-rdptwain",
  "ironrdp-rdsext",
@@ -4314,11 +4332,13 @@ dependencies = [
  "ironrdp-tokio",
  "ironrdp-usb",
  "ironrdp-w365",
+ "md-5 0.10.6",
  "openh264",
  "paste",
  "png",
  "pretty_assertions",
  "proptest",
+ "rc4",
  "rstest",
  "secrecy",
  "serde_json",

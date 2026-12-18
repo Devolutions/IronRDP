@@ -3520,8 +3520,8 @@ impl RdpServer {
                 .as_ref()
                 .map(|credentials| LogonInfo {
                     session_id: self.auto_reconnect_cookie.as_ref().map_or(0, |cookie| cookie.logon_id),
-                    user_name: credentials.username.clone(),
-                    domain_name: credentials.domain.clone().unwrap_or_default(),
+                    user_name: credentials.username.clone().into(),
+                    domain_name: credentials.domain.clone().unwrap_or_default().into(),
                 })
         } else {
             None

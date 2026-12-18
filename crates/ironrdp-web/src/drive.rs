@@ -1496,7 +1496,7 @@ fn local_volume_information(
                 volume_creation_time: 0,
                 volume_serial_number: 0x7E4D_0000 | (device_id & 0xFFFF),
                 supports_objects: Boolean::False,
-                volume_label: label.chars().take(32).collect(),
+                volume_label: label.chars().take(32).collect::<String>().into(),
             }),
         ),
         // NTFS, so Windows does not refuse files over 4 GiB as it does for FAT32.
@@ -1505,7 +1505,7 @@ fn local_volume_information(
                 file_system_attributes: FileSystemAttributes::FILE_CASE_PRESERVED_NAMES
                     | FileSystemAttributes::FILE_UNICODE_ON_DISK,
                 max_component_name_len: 255,
-                file_system_name: "NTFS".to_owned(),
+                file_system_name: "NTFS".into(),
             }),
         ),
         FileSystemInformationClassLevel::FILE_FS_DEVICE_INFORMATION => Some(

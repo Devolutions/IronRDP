@@ -3905,3 +3905,184 @@ pub fn rdpewa_credentials(data: &[u8]) {
         );
     }
 }
+
+/// Feeds arbitrary server certificates and frames to the Standard RDP Security entry points.
+///
+/// The input first exercises certificate encryption and every framing entry point directly from offset 0.
+/// It then runs `[selector, len_hi, len_lo, bytes..]` records against fresh and persistent contexts across all valid encryption methods and levels.
+/// Nothing may panic, accepted frames must remain decodable with bounded bandwidth counts, and a MAC mismatch must invalidate every clone.
+pub fn rdpsec(data: &[u8]) {
+    use ironrdp_core::{ReadCursor, decode_cursor};
+    use ironrdp_pdu::Action;
+    use ironrdp_pdu::fast_path::FastPathHeader;
+    use ironrdp_pdu::gcc::{EncryptionLevel, EncryptionMethod};
+    use ironrdp_pdu::mcs::McsMessage;
+    use ironrdp_pdu::x224::X224;
+    use ironrdp_rdpsec::{SecurityError, SharedSecurity, encrypt_client_random};
+
+    const CLIENT_RANDOM: [u8; 32] = [0x11; 32];
+    const SERVER_RANDOM: [u8; 32] = [0x22; 32];
+    const IO_CHANNEL: u16 = 1003;
+    const MSG_CHANNEL: u16 = 1005;
+    const CONFIGS: [(EncryptionMethod, EncryptionLevel); 7] = [
+        (EncryptionMethod::BIT_40, EncryptionLevel::Low),
+        (EncryptionMethod::BIT_40, EncryptionLevel::ClientCompatible),
+        (EncryptionMethod::BIT_56, EncryptionLevel::Low),
+        (EncryptionMethod::BIT_56, EncryptionLevel::ClientCompatible),
+        (EncryptionMethod::BIT_128, EncryptionLevel::Low),
+        (EncryptionMethod::BIT_128, EncryptionLevel::ClientCompatible),
+        (EncryptionMethod::BIT_128, EncryptionLevel::High),
+    ];
+
+    let new_security = |(method, level): (EncryptionMethod, EncryptionLevel)| {
+        SharedSecurity::new(&CLIENT_RANDOM, &SERVER_RANDOM, method, level).expect("valid RDP security config")
+    };
+
+    let check_decrypt = |security: &SharedSecurity,
+                         action: Action,
+                         packet: &[u8],
+                         msg_channel: Option<u16>,
+                         license_channel: Option<u16>|
+     -> bool {
+        let clone = security.clone();
+        match security.decrypt_frame(action, packet, msg_channel, license_channel) {
+            Ok((plain, byte_count)) => {
+                assert!(
+                    byte_count <= plain.len(),
+                    "bandwidth byte count {byte_count} exceeded reconstructed frame length {}",
+                    plain.len()
+                );
+                let mut src = ReadCursor::new(&plain);
+                match action {
+                    Action::FastPath => {
+                        let header = decode_cursor::<FastPathHeader>(&mut src)
+                            .expect("decrypted fast-path frame has a valid header");
+                        assert!(
+                            header.flags.is_empty(),
+                            "decrypted fast-path frame retains encryption flags: {:?}",
+                            header.flags
+                        );
+                        assert_eq!(
+                            header.data_length,
+                            src.remaining().len(),
+                            "decrypted fast-path frame length matches remaining payload"
+                        );
+                    }
+                    Action::X224 => {
+                        let _ = decode_cursor::<X224<McsMessage<'_>>>(&mut src)
+                            .expect("decrypted X.224 frame decodes as an MCS message");
+                    }
+                }
+                true
+            }
+            Err(SecurityError::InvalidMac) => {
+                assert_eq!(
+                    clone.decrypt_frame(action, packet, msg_channel, license_channel),
+                    Err(SecurityError::InvalidState),
+                    "MAC failure must invalidate every handle to the stream"
+                );
+                false
+            }
+            Err(SecurityError::InvalidState) => false,
+            Err(_) => true,
+        }
+    };
+
+    let check_encrypt = |security: &SharedSecurity, packet: &[u8]| -> bool {
+        match security.encrypt_frame(packet, IO_CHANNEL, Some(MSG_CHANNEL)) {
+            Ok(encrypted) => {
+                assert_eq!(
+                    packet.is_empty(),
+                    encrypted.is_empty(),
+                    "encrypt_frame emptiness must match input emptiness"
+                );
+                true
+            }
+            Err(SecurityError::InvalidState) => false,
+            Err(_) => security.encrypt_frame(&[], IO_CHANNEL, Some(MSG_CHANNEL)).is_ok(),
+        }
+    };
+
+    // Exercise raw attacker bytes directly from offset 0 for certificates and single frames.
+    let _ = encrypt_client_random(data, &CLIENT_RANDOM);
+    for config in [
+        (EncryptionMethod::BIT_128, EncryptionLevel::ClientCompatible),
+        (EncryptionMethod::BIT_40, EncryptionLevel::Low),
+    ] {
+        let _ = check_decrypt(&new_security(config), Action::FastPath, data, None, None);
+        let _ = check_decrypt(
+            &new_security(config),
+            Action::X224,
+            data,
+            Some(MSG_CHANNEL),
+            Some(IO_CHANNEL),
+        );
+    }
+    let _ = check_encrypt(
+        &new_security((EncryptionMethod::BIT_128, EncryptionLevel::ClientCompatible)),
+        data,
+    );
+    let _ = new_security((EncryptionMethod::BIT_128, EncryptionLevel::ClientCompatible)).encrypt_with_header(data);
+    let _ = new_security((EncryptionMethod::BIT_128, EncryptionLevel::ClientCompatible)).encrypt_confirm_active(
+        data,
+        IO_CHANNEL,
+        data.first().is_some_and(|byte| byte & 1 != 0),
+    );
+
+    // Exercise stateful sequences across all valid method and level pairs.
+    let mut contexts = CONFIGS.map(new_security);
+    let mut rest = data;
+    while let [selector, high, low, tail @ ..] = rest {
+        let len = usize::from(u16::from_be_bytes([*high, *low])).min(tail.len());
+        let (packet, tail) = tail.split_at(len);
+        rest = tail;
+
+        let index = usize::from(*selector) % CONFIGS.len();
+        let config = CONFIGS[index];
+        let op = (usize::from(*selector) / CONFIGS.len()) % 6;
+
+        match op {
+            0 => {
+                let _ = check_decrypt(&new_security(config), Action::FastPath, packet, None, None);
+                if !check_decrypt(&contexts[index], Action::FastPath, packet, None, None) {
+                    contexts[index] = new_security(config);
+                }
+            }
+            1 => {
+                let _ = check_decrypt(
+                    &new_security(config),
+                    Action::X224,
+                    packet,
+                    Some(MSG_CHANNEL),
+                    Some(IO_CHANNEL),
+                );
+                if !check_decrypt(
+                    &contexts[index],
+                    Action::X224,
+                    packet,
+                    Some(MSG_CHANNEL),
+                    Some(IO_CHANNEL),
+                ) {
+                    contexts[index] = new_security(config);
+                }
+            }
+            2 => {
+                let _ = check_decrypt(&new_security(config), Action::X224, packet, None, None);
+            }
+            3 => {
+                let _ = check_encrypt(&new_security(config), packet);
+                if !check_encrypt(&contexts[index], packet) {
+                    contexts[index] = new_security(config);
+                }
+            }
+            4 => {
+                let _ = new_security(config).encrypt_with_header(packet);
+                let _ = contexts[index].encrypt_with_header(packet);
+            }
+            _ => {
+                let _ = encrypt_client_random(packet, &CLIENT_RANDOM);
+                let _ = contexts[index].encrypt_confirm_active(packet, IO_CHANNEL, *selector & 0x80 != 0);
+            }
+        }
+    }
+}

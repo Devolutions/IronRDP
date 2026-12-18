@@ -232,7 +232,7 @@ pub enum IoChannelPdu {
     /// Received when the server wants the client to establish a sideband UDP transport.
     MultitransportRequest(MultitransportRequestPdu),
     /// Server Redirection PDU, in either its Enhanced Security or Standard Security variant (MS-RDPBCGR 2.2.13).
-    ServerRedirection(ServerRedirectionPdu),
+    ServerRedirection(Box<ServerRedirectionPdu>),
 }
 
 /// Decodes a PDU received on the RDP IO channel from the user data of a Send Data Indication.
@@ -463,7 +463,7 @@ pub enum ShareControlPdu {
     Data(ShareDataHeader),
     ServerDeactivateAll(ServerDeactivateAll),
     /// Enhanced Security Server Redirection PDU (MS-RDPBCGR 2.2.13.3.1).
-    ServerRedirect(ServerRedirectionPdu),
+    ServerRedirect(Box<ServerRedirectionPdu>),
 }
 
 impl ShareControlPdu {
@@ -512,9 +512,9 @@ impl ShareControlPdu {
             ShareControlPduType::DeactivateAllPdu => {
                 Ok(ShareControlPdu::ServerDeactivateAll(ServerDeactivateAll::decode(src)?))
             }
-            ShareControlPduType::ServerRedirect => Ok(ShareControlPdu::ServerRedirect(
+            ShareControlPduType::ServerRedirect => Ok(ShareControlPdu::ServerRedirect(Box::new(
                 EnhancedSecurityServerRedirectionBody::decode(src)?,
-            )),
+            ))),
         }
     }
 }
@@ -880,7 +880,9 @@ bitflags! {
         const IGNORE_SEQNO = 0x0020;
         const INFO_PKT = 0x0040;
         const LICENSE_PKT = 0x0080;
-        const LICENSE_ENCRYPT_CS = 0x0100;
+        // MS-RDPBCGR 2.2.8.1.1.2.1 assigns both directions 0x0200, not 0x0100.
+        // The server advertises CS in licensing PDUs and the client advertises SC in Security Exchange.
+        const LICENSE_ENCRYPT_CS = 0x0200;
         const LICENSE_ENCRYPT_SC = 0x0200;
         const REDIRECTION_PKT = 0x0400;
         const SECURE_CHECKSUM = 0x0800;

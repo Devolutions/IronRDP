@@ -12,6 +12,7 @@ use ironrdp_core::{
 };
 use ironrdp_pdu::utils::{CharacterSet, decode_string, encoded_str_len, from_utf16_bytes, write_string_to_cursor};
 use ironrdp_pdu::{PduError, read_padding, write_padding};
+use ironrdp_str::unframed::UnframedString;
 use tracing::error;
 
 use super::epc::PrinterAnnounce;
@@ -4776,7 +4777,7 @@ pub struct ServerDriveSetVolumeInformationRequest {
     ///
     /// Implementations may reject relabeling according to their local security
     /// policy, but retaining the value keeps the request fully decoded.
-    pub volume_label: String,
+    pub volume_label: UnframedString,
 }
 
 impl ServerDriveSetVolumeInformationRequest {
@@ -4805,21 +4806,7 @@ impl ServerDriveSetVolumeInformationRequest {
             "volume_label_length",
             u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]])
         )?;
-        let label_end = 4usize.checked_add(label_length).ok_or_else(|| {
-            invalid_field_err!(
-                "ServerDriveSetVolumeInformationRequest::decode",
-                "volume_label_length",
-                "too large"
-            )
-        })?;
-        if label_end > buffer.len() || label_length % 2 != 0 {
-            return Err(invalid_field_err!(
-                "ServerDriveSetVolumeInformationRequest::decode",
-                "volume_label_length",
-                "invalid label length"
-            ));
-        }
-        let volume_label = decode_string(&buffer[4..label_end], CharacterSet::Unicode, false)?;
+        let volume_label = UnframedString::decode_from_byte_len(&mut ReadCursor::new(&buffer[4..]), label_length)?;
 
         Ok(Self {
             device_io_request,
@@ -4991,10 +4978,12 @@ pub struct FileFsVolumeInformation {
     pub volume_creation_time: i64,
     pub volume_serial_number: u32,
     pub supports_objects: Boolean,
-    pub volume_label: String,
+    pub volume_label: UnframedString,
 }
 
 impl FileFsVolumeInformation {
+    const TERMINATOR_SIZE: usize = 2;
+
     pub fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(in: dst, size: self.size());
         dst.write_i64(self.volume_creation_time);
@@ -5002,11 +4991,12 @@ impl FileFsVolumeInformation {
         dst.write_u32(cast_length!(
             "FileFsVolumeInformation::encode",
             "volume_label_length",
-            encoded_str_len(&self.volume_label, CharacterSet::Unicode, true), in: dst)?);
+            self.volume_label.wire_size() + Self::TERMINATOR_SIZE, in: dst)?);
         dst.write_u8(self.supports_objects.into());
         // MS-RDPEFS requires the FileFsVolumeInformation reserved byte to be
         // omitted from the RDPDR query-volume response.
-        write_string_to_cursor(dst, &self.volume_label, CharacterSet::Unicode, true)?;
+        self.volume_label.encode_into(dst)?;
+        dst.write_u16(0);
         Ok(())
     }
 
@@ -5018,7 +5008,12 @@ impl FileFsVolumeInformation {
         let supports_objects = Boolean::from(src.read_u8());
         // MS-RDPEFS omits the FileFsVolumeInformation reserved byte from this response, matching encode above.
         ensure_size!(ctx: "FileFsVolumeInformation", in: src, size: volume_label_length);
-        let volume_label = decode_string(src.read_slice(volume_label_length), CharacterSet::Unicode, true)?;
+        let bytes = src.read_slice(volume_label_length);
+        let count = bytes
+            .chunks_exact(2)
+            .position(|unit| unit == [0, 0])
+            .unwrap_or(bytes.len() / 2);
+        let volume_label = UnframedString::decode(&mut ReadCursor::new(bytes), count)?;
 
         Ok(Self {
             volume_creation_time,
@@ -5033,7 +5028,8 @@ impl FileFsVolumeInformation {
         + 4 // VolumeSerialNumber
         + 4 // VolumeLabelLength
         + 1 // SupportsObjects
-        + encoded_str_len(&self.volume_label, CharacterSet::Unicode, true)
+        + self.volume_label.wire_size() // VolumeLabel
+        + Self::TERMINATOR_SIZE // Null terminator
     }
 }
 
@@ -5088,7 +5084,7 @@ impl FileFsSizeInformation {
 pub struct FileFsAttributeInformation {
     pub file_system_attributes: FileSystemAttributes,
     pub max_component_name_len: u32,
-    pub file_system_name: String,
+    pub file_system_name: UnframedString,
 }
 
 impl FileFsAttributeInformation {
@@ -5099,8 +5095,8 @@ impl FileFsAttributeInformation {
         dst.write_u32(cast_length!(
             "FileFsAttributeInformation::encode",
             "file_system_name_length",
-            encoded_str_len(&self.file_system_name, CharacterSet::Unicode, false), in: dst)?);
-        write_string_to_cursor(dst, &self.file_system_name, CharacterSet::Unicode, false)?;
+            self.file_system_name.wire_size(), in: dst)?);
+        self.file_system_name.encode_into(dst)?;
         Ok(())
     }
 
@@ -5111,7 +5107,10 @@ impl FileFsAttributeInformation {
         let file_system_name_length =
             cast_length!("FileFsAttributeInformation", "file_system_name_length", src.read_u32())?;
         ensure_size!(ctx: "FileFsAttributeInformation", in: src, size: file_system_name_length);
-        let file_system_name = decode_string(src.read_slice(file_system_name_length), CharacterSet::Unicode, false)?;
+        let file_system_name = UnframedString::decode(
+            &mut ReadCursor::new(src.read_slice(file_system_name_length)),
+            file_system_name_length / 2,
+        )?;
 
         Ok(Self {
             file_system_attributes,
@@ -5124,7 +5123,7 @@ impl FileFsAttributeInformation {
         4 // FileSystemAttributes
         + 4 // MaximumComponentNameLength
         + 4 // FileSystemNameLength
-        + encoded_str_len(&self.file_system_name, CharacterSet::Unicode, false)
+        + self.file_system_name.wire_size() // FileSystemName
     }
 }
 
@@ -6129,12 +6128,12 @@ mod tests {
             volume_creation_time: 0,
             volume_serial_number: 0,
             supports_objects: Boolean::from(0),
-            volume_label: "C".to_owned(),
+            volume_label: "C".into(),
         };
         let attributes = FileFsAttributeInformation {
             file_system_attributes: FileSystemAttributes::empty(),
             max_component_name_len: 255,
-            file_system_name: "NTFS".to_owned(),
+            file_system_name: "NTFS".into(),
         };
 
         let mut volume_bytes = vec![0; volume.size()];
@@ -6174,7 +6173,7 @@ mod tests {
                 FileFsAttributeInformation {
                     file_system_attributes: FileSystemAttributes::FILE_NAMED_STREAMS,
                     max_component_name_len: 255,
-                    file_system_name: "NTFS".to_owned(),
+                    file_system_name: "NTFS".into(),
                 }
                 .into(),
             ),
@@ -6450,7 +6449,8 @@ mod tests {
             .expect("valid set-volume request");
 
         assert_eq!(decoded.device_io_request, request);
-        assert_eq!(decoded.volume_label, "CD");
+        // oracle: reference std::char::decode_utf16
+        assert_eq!(decoded.volume_label.to_native().unwrap(), "CD");
 
         payload[4..8].copy_from_slice(&4u32.to_le_bytes()); // Length
         assert!(ServerDriveSetVolumeInformationRequest::decode(request, &mut ReadCursor::new(&payload)).is_err());

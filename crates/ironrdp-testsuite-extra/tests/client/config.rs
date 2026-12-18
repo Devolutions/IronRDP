@@ -256,7 +256,7 @@ fn vmconnect_framebuffer_redirection_is_disabled_after_redirect_to_remote_host()
     assert!(config.vmconnect_framebuffer_redirection());
     let redirection = ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu {
         session_id: 1,
-        target_net_address: Some("192.0.2.1".to_owned()),
+        target_net_address: Some("192.0.2.1".into()),
         ..Default::default()
     };
 
@@ -2600,7 +2600,7 @@ fn server_redirection_is_rejected_over_hvsocket() {
     let mut config = parse_config_from_rdp(&wslg_launch_rdp(), &[]);
     let redirection = ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu {
         session_id: 1,
-        target_net_address: Some("192.0.2.1".to_owned()),
+        target_net_address: Some("192.0.2.1".into()),
         ..Default::default()
     };
 
@@ -2642,4 +2642,25 @@ fn web_sign_in_redirection_writes_redirectwebsignin(#[case] enabled: bool) {
         .expect("complete config");
 
     assert_eq!(config.properties().redirect_web_sign_in(), Some(enabled));
+}
+
+// oracle: mutant validating an unused username with smart card credentials
+#[test]
+fn smart_card_redirection_ignores_the_username() {
+    use ironrdp_pdu::rdp::server_redirection::{CbU32StringNullIncluded, ServerRedirectionPdu};
+
+    let mut config = complete_builder()
+        .with_credentials(smart_card_credentials())
+        .build()
+        .unwrap();
+    let redirect = ServerRedirectionPdu {
+        username: Some(CbU32StringNullIncluded::from_wire_units(vec![0xd800])),
+        target_fqdn: Some("target.invalid".into()),
+        ..ServerRedirectionPdu::default()
+    };
+    ironrdp_client::__test_apply_server_redirection(&mut config, &redirect).unwrap();
+    assert!(matches!(
+        &config.connector().credentials,
+        ironrdp_connector::Credentials::SmartCard { .. }
+    ));
 }
