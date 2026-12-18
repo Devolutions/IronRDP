@@ -1,5 +1,6 @@
 use core::net::SocketAddr;
 use core::num::{NonZeroU16, NonZeroUsize};
+#[cfg(feature = "gateway")]
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "location")]
@@ -1682,137 +1683,228 @@ impl RdpClient {
             let used_auto_reconnect_cookie = reconnect_cookie.is_some();
             #[cfg(feature = "telemetry")]
             let connection_started = Instant::now();
-            let close_receiver = &mut self.close_receiver;
-            let (input_event_sender, output_event_sender) = (&self.input_event_sender, &self.output_event_sender);
-            let connect: Pin<Box<dyn Future<Output = Option<ConnectorResult<ConnectOutput>>> + '_>> =
-                match &self.config.transport {
-                    Transport::Direct => Box::pin(cancelable_operation(
-                        connect_direct(
-                            &self.config,
-                            input_event_sender,
-                            output_event_sender,
-                            cliprdr_factory,
-                            rdpdr_factory,
-                            reconnect_cookie,
-                        ),
-                        close_receiver,
-                    )),
-
-                    #[cfg(feature = "gateway")]
-                    Transport::Gateway(gw) | Transport::GatewayRpch(gw) => {
-                        let gw = gw.clone();
-                        let use_rpch = matches!(&self.config.transport, Transport::GatewayRpch(_));
-                        let direct_config = gw.prefer_direct.then(|| self.config.clone());
-                        let config = &mut self.config;
-                        Box::pin(async move {
-                            let gateway_connect = async {
-                                if use_rpch {
-                                    connect_gateway_rpch(
-                                        config,
-                                        &gw,
-                                        input_event_sender,
-                                        output_event_sender,
-                                        cliprdr_factory,
-                                        rdpdr_factory,
-                                        reconnect_cookie,
-                                    )
-                                    .await
-                                } else {
-                                    connect_gateway(
-                                        config,
-                                        &gw,
-                                        input_event_sender,
-                                        output_event_sender,
-                                        cliprdr_factory,
-                                        rdpdr_factory,
-                                        reconnect_cookie,
-                                    )
-                                    .await
-                                }
-                            };
-                            if let Some(direct_config) = &direct_config {
-                                Box::pin(connect_preferring_direct(
-                                    close_receiver,
-                                    connect_direct(
-                                        direct_config,
-                                        input_event_sender,
-                                        output_event_sender,
-                                        cliprdr_factory,
-                                        rdpdr_factory,
-                                        reconnect_cookie,
-                                    ),
-                                    || gateway_connect,
-                                ))
-                                .await
-                            } else {
-                                Box::pin(cancelable_operation(gateway_connect, close_receiver)).await
-                            }
-                        })
+            let (connection_outcome, framed, udp_tunnel) = match &self.config.transport {
+                Transport::Direct => match Box::pin(cancelable_operation(
+                    connect_direct(
+                        &self.config,
+                        &self.input_event_sender,
+                        &self.output_event_sender,
+                        cliprdr_factory,
+                        rdpdr_factory,
+                        reconnect_cookie,
+                    ),
+                    &mut self.close_receiver,
+                ))
+                .await
+                {
+                    Some(Ok(result)) => result,
+                    Some(Err(error)) => {
+                        if self
+                            .try_auto_reconnect(
+                                auto_reconnect_policy,
+                                &mut reconnect_attempt,
+                                auto_reconnect_cookie.as_ref(),
+                            )
+                            .await
+                        {
+                            continue;
+                        }
+                        if !self.send_output_event(RdpOutputEvent::ConnectionFailure(error)).await {
+                            self.emit_user_initiated_termination();
+                        }
+                        break;
                     }
-
-                    Transport::RDCleanPath(rdcp) => Box::pin(cancelable_operation(
-                        connect_rdcleanpath_transport(
-                            &self.config,
-                            rdcp,
-                            input_event_sender,
-                            output_event_sender,
-                            cliprdr_factory,
-                            rdpdr_factory,
-                            reconnect_cookie,
-                        ),
-                        close_receiver,
-                    )),
-
-                    #[cfg(windows)]
-                    Transport::NamedPipe { path } => Box::pin(cancelable_operation(
-                        connect_named_pipe(
-                            &self.config,
-                            path,
-                            input_event_sender,
-                            output_event_sender,
-                            cliprdr_factory,
-                            rdpdr_factory,
-                            reconnect_cookie,
-                        ),
-                        close_receiver,
-                    )),
-
-                    #[cfg(windows)]
-                    Transport::HvSocket { service_id } => Box::pin(cancelable_operation(
-                        connect_hvsocket(
-                            &self.config,
-                            service_id,
-                            input_event_sender,
-                            output_event_sender,
-                            cliprdr_factory,
-                            rdpdr_factory,
-                            reconnect_cookie,
-                        ),
-                        close_receiver,
-                    )),
-                };
-            let (connection_outcome, framed, udp_tunnel) = match connect.await {
-                Some(Ok(result)) => result,
-                Some(Err(error)) => {
-                    if self
-                        .try_auto_reconnect(
-                            auto_reconnect_policy,
-                            &mut reconnect_attempt,
-                            auto_reconnect_cookie.as_ref(),
-                        )
-                        .await
-                    {
-                        continue;
-                    }
-                    if !self.send_output_event(RdpOutputEvent::ConnectionFailure(error)).await {
+                    None => {
                         self.emit_user_initiated_termination();
+                        break;
                     }
-                    break;
+                },
+
+                #[cfg(feature = "gateway")]
+                Transport::Gateway(gw) | Transport::GatewayRpch(gw) => {
+                    let gw = gw.clone();
+                    let use_rpch = matches!(&self.config.transport, Transport::GatewayRpch(_));
+                    let direct_config = gw.prefer_direct.then(|| self.config.clone());
+                    let gateway_connect = async {
+                        if use_rpch {
+                            connect_gateway_rpch(
+                                &self.config,
+                                &gw,
+                                &self.input_event_sender,
+                                &self.output_event_sender,
+                                cliprdr_factory,
+                                rdpdr_factory,
+                                reconnect_cookie,
+                            )
+                            .await
+                        } else {
+                            connect_gateway(
+                                &mut self.config,
+                                &gw,
+                                &self.input_event_sender,
+                                &self.output_event_sender,
+                                cliprdr_factory,
+                                rdpdr_factory,
+                                reconnect_cookie,
+                            )
+                            .await
+                        }
+                    };
+                    let connect_result = if let Some(direct_config) = &direct_config {
+                        Box::pin(connect_preferring_direct(
+                            &mut self.close_receiver,
+                            connect_direct(
+                                direct_config,
+                                &self.input_event_sender,
+                                &self.output_event_sender,
+                                cliprdr_factory,
+                                rdpdr_factory,
+                                reconnect_cookie,
+                            ),
+                            || gateway_connect,
+                        ))
+                        .await
+                    } else {
+                        Box::pin(cancelable_operation(gateway_connect, &mut self.close_receiver)).await
+                    };
+
+                    match connect_result {
+                        Some(Ok(result)) => result,
+                        Some(Err(error)) => {
+                            if self
+                                .try_auto_reconnect(
+                                    auto_reconnect_policy,
+                                    &mut reconnect_attempt,
+                                    auto_reconnect_cookie.as_ref(),
+                                )
+                                .await
+                            {
+                                continue;
+                            }
+                            if !self.send_output_event(RdpOutputEvent::ConnectionFailure(error)).await {
+                                self.emit_user_initiated_termination();
+                            }
+                            break;
+                        }
+                        None => {
+                            self.emit_user_initiated_termination();
+                            break;
+                        }
+                    }
                 }
-                None => {
-                    self.emit_user_initiated_termination();
-                    break;
-                }
+
+                Transport::RDCleanPath(rdcp) => match Box::pin(cancelable_operation(
+                    connect_rdcleanpath_transport(
+                        &self.config,
+                        rdcp,
+                        &self.input_event_sender,
+                        &self.output_event_sender,
+                        cliprdr_factory,
+                        rdpdr_factory,
+                        reconnect_cookie,
+                    ),
+                    &mut self.close_receiver,
+                ))
+                .await
+                {
+                    Some(Ok(result)) => result,
+                    Some(Err(error)) => {
+                        if self
+                            .try_auto_reconnect(
+                                auto_reconnect_policy,
+                                &mut reconnect_attempt,
+                                auto_reconnect_cookie.as_ref(),
+                            )
+                            .await
+                        {
+                            continue;
+                        }
+                        if !self.send_output_event(RdpOutputEvent::ConnectionFailure(error)).await {
+                            self.emit_user_initiated_termination();
+                        }
+                        break;
+                    }
+                    None => {
+                        self.emit_user_initiated_termination();
+                        break;
+                    }
+                },
+
+                #[cfg(windows)]
+                Transport::NamedPipe { path } => match Box::pin(cancelable_operation(
+                    connect_named_pipe(
+                        &self.config,
+                        path,
+                        &self.input_event_sender,
+                        &self.output_event_sender,
+                        cliprdr_factory,
+                        rdpdr_factory,
+                        reconnect_cookie,
+                    ),
+                    &mut self.close_receiver,
+                ))
+                .await
+                {
+                    Some(Ok(result)) => result,
+                    Some(Err(error)) => {
+                        if self
+                            .try_auto_reconnect(
+                                auto_reconnect_policy,
+                                &mut reconnect_attempt,
+                                auto_reconnect_cookie.as_ref(),
+                            )
+                            .await
+                        {
+                            continue;
+                        }
+                        if !self.send_output_event(RdpOutputEvent::ConnectionFailure(error)).await {
+                            self.emit_user_initiated_termination();
+                        }
+                        break;
+                    }
+                    None => {
+                        self.emit_user_initiated_termination();
+                        break;
+                    }
+                },
+
+                #[cfg(windows)]
+                Transport::HvSocket { service_id } => match Box::pin(cancelable_operation(
+                    connect_hvsocket(
+                        &self.config,
+                        service_id,
+                        &self.input_event_sender,
+                        &self.output_event_sender,
+                        cliprdr_factory,
+                        rdpdr_factory,
+                        reconnect_cookie,
+                    ),
+                    &mut self.close_receiver,
+                ))
+                .await
+                {
+                    Some(Ok(result)) => result,
+                    Some(Err(error)) => {
+                        if self
+                            .try_auto_reconnect(
+                                auto_reconnect_policy,
+                                &mut reconnect_attempt,
+                                auto_reconnect_cookie.as_ref(),
+                            )
+                            .await
+                        {
+                            continue;
+                        }
+                        if !self.send_output_event(RdpOutputEvent::ConnectionFailure(error)).await {
+                            self.emit_user_initiated_termination();
+                        }
+                        break;
+                    }
+                    None => {
+                        self.emit_user_initiated_termination();
+                        break;
+                    }
+                },
             };
 
             // A successful ARC connection consumes the session-bound cookie.
@@ -3856,7 +3948,7 @@ async fn connect_direct(
         )?;
         let framed = ironrdp_tokio::TokioFramed::new(stream);
         let timer = ConnectionTimer::start(config.connection_timeout, ConnectStep::Negotiation);
-        match Box::pin(security_upgrade_and_finalize(framed, connector, config, None, timer)).await {
+        match Box::pin(security_upgrade_and_finalize(framed, connector, config, timer, None)).await {
             Ok(output) => return Ok(output),
             Err(error) => warn!(%error, "RDP connection over the Nano bridge failed; continuing over TCP"),
         }
@@ -3920,7 +4012,7 @@ async fn connect_direct(
     let udp_peer = None;
     let timer = ConnectionTimer::start(config.connection_timeout, ConnectStep::Negotiation);
     Box::pin(security_upgrade_and_finalize(
-        framed, connector, config, udp_peer, timer,
+        framed, connector, config, timer, udp_peer,
     ))
     .await
 }
@@ -4057,7 +4149,7 @@ async fn connect_named_pipe(
     )?;
 
     let timer = ConnectionTimer::start(config.connection_timeout, ConnectStep::Negotiation);
-    Box::pin(security_upgrade_and_finalize(framed, connector, config, None, timer)).await
+    Box::pin(security_upgrade_and_finalize(framed, connector, config, timer, None)).await
 }
 
 /// Hyper-V socket RDP stream to a service inside a local VM (e.g. the WSLg RDP server).
@@ -4101,7 +4193,7 @@ async fn connect_hvsocket(
     )?;
 
     let timer = ConnectionTimer::start(config.connection_timeout, ConnectStep::Negotiation);
-    Box::pin(security_upgrade_and_finalize(framed, connector, config, None, timer)).await
+    Box::pin(security_upgrade_and_finalize(framed, connector, config, timer, None)).await
 }
 
 /// RDS gateway TCP → gateway auth → TLS connection.
@@ -4403,7 +4495,7 @@ where
         .await;
     }
     Box::pin(security_upgrade_and_finalize(
-        framed, connector, config, udp_peer, timer,
+        framed, connector, config, timer, udp_peer,
     ))
     .await
 }
@@ -4512,6 +4604,7 @@ async fn security_upgrade_and_finalize<S>(
     mut framed: ironrdp_tokio::TokioFramed<S>,
     mut connector: ironrdp_connector::ClientConnector,
     config: &Config,
+    timer: ConnectionTimer,
     #[cfg_attr(
         not(feature = "udp"),
         expect(
@@ -4520,7 +4613,6 @@ async fn security_upgrade_and_finalize<S>(
         )
     )]
     udp_peer: Option<SocketAddr>,
-    timer: ConnectionTimer,
 ) -> ConnectorResult<ConnectOutput>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,

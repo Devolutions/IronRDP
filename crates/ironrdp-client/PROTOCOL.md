@@ -53,3 +53,4 @@ If the timer cannot be armed, the arming function disconnects with reason 1544 (
   Where the client falls back to another transport, such as the Nano bridge falling back to TCP or a direct attempt falling back to the gateway, the next transport gets the full timeout again once it connects.
 - When it elapses, the connection fails with a `connection timeout` error that names the step still running: the AVD DirectStream graphics setup, the X.224 negotiation, the TLS upgrade, Microsoft Entra authentication, the RDCleanPath handshake, or CredSSP and the connection finalization, which IronRDP runs as one step.
   Its source is an `rdp::ConnectionTimeout` whose `disconnect_reason` is 264, the reason Windows App reports.
+  Only an embedder that reads the error's source gets that reason: `ironrdp-activex` reports a connection error of this kind with reason 0, and reports 264 only when its own overall connection timer fires.

@@ -65,17 +65,25 @@ async fn confirm(stream: &mut TcpStream, protocol: SecurityProtocol) {
     stream.write_all(&confirm).await.expect("write X.224 confirm");
 }
 
+/// Keeps the paused clock from advancing until the returned sender is dropped and the returned task awaited.
+///
+/// A paused clock advances only while every task is idle, and a blocking task that waits is not idle, so the client and
+/// the server can exchange data without the clock moving.
+fn hold_clock() -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let hold = tokio::task::spawn_blocking(move || {
+        let _ = released.recv();
+    });
+    (release, hold)
+}
+
 /// Checks that a connection to a server that stops answering at `stall` fails exactly at the connection timeout after
 /// its transport connected, naming `step`.
 async fn assert_fails_at_timeout(stall: Stall, step: &str) {
     // Not the default, so that the configured timeout is what elapses.
     let timeout = Duration::from_secs(37);
-    // A blocking task keeps the paused clock from advancing while the client and the server exchange data, so the
-    // connection reaches the stall at the instant it started.
-    let (release, released) = std::sync::mpsc::channel::<()>();
-    let clock_hold = tokio::task::spawn_blocking(move || {
-        let _ = released.recv();
-    });
+    // The connection reaches the stall at the instant it started.
+    let (release, clock_hold) = hold_clock();
     let started = Instant::now();
 
     let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -228,18 +236,8 @@ async fn server_silent_during_credssp_fails_at_the_timeout() {
 async fn the_timeout_starts_once_the_rdcleanpath_websocket_connected() {
     let timeout = Duration::from_secs(37);
     let websocket_delay = Duration::from_secs(25);
-    // A blocking task keeps the paused clock from advancing while the client and the server exchange data; the server
-    // lets it advance only while it delays the WebSocket handshake.
-    let hold = || {
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        (
-            release,
-            tokio::task::spawn_blocking(move || {
-                let _ = released.recv();
-            }),
-        )
-    };
-    let (release_connect, connect_hold) = hold();
+    // The server lets the clock advance only while it delays the WebSocket handshake.
+    let (release_connect, connect_hold) = hold_clock();
     let started = Instant::now();
 
     let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -252,7 +250,7 @@ async fn the_timeout_starts_once_the_rdcleanpath_websocket_connected() {
         drop(release_connect);
         connect_hold.await.expect("the hold ends");
         tokio::time::sleep(websocket_delay).await;
-        let (release_handshake, handshake_hold) = hold();
+        let (release_handshake, handshake_hold) = hold_clock();
         let mut websocket = tokio_tungstenite::accept_async(stream)
             .await
             .expect("WebSocket handshake");
