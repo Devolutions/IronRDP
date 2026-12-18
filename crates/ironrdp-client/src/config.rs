@@ -2246,7 +2246,7 @@ impl ConfigBuilder {
         self
     }
 
-    /// Dial this address for direct TCP connections before server redirection.
+    /// Dial this address for direct TCP connections until a redirection supplies a new target.
     /// TLS and CredSSP still authenticate the server named by [`Self::with_destination`].
     #[must_use]
     pub fn with_initial_tcp_destination(mut self, destination: Destination) -> Self {

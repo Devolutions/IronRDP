@@ -18,7 +18,7 @@ pub(crate) const MAX_SERVER_REDIRECTIONS: u32 = 8;
 pub(crate) struct RedirectionHop {
     /// Hosts to try for the TCP connection of a direct transport, in order of preference.
     ///
-    /// Empty means the destination name itself.
+    /// Empty keeps the initial TCP route, which may differ from the authentication name.
     pub(crate) connect_hosts: Vec<String>,
     /// Session to reconnect to, sent as `RedirectedSessionID` in the Client Cluster Data.
     pub(crate) session_id: u32,
@@ -209,7 +209,12 @@ pub(crate) fn apply_server_redirection(
     let target = match connect_hosts.first() {
         // Without any target, the client reconnects to the same server, which routes the connection with the
         // load-balancing information ([MS-RDPBCGR] 1.3.8).
-        None => config.destination.clone(),
+        None => {
+            if let Some(hop) = &config.redirection {
+                connect_hosts.clone_from(&hop.connect_hosts);
+            }
+            config.destination.clone()
+        }
         // TLS and CredSSP authenticate the target by name when there is one, even when connecting to an address.
         Some(first) if is_direct => Destination::from_parts(names.clone().next().unwrap_or(first.as_str()), port),
         Some(first) => Destination::from_parts(first.clone(), port),
