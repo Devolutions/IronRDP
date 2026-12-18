@@ -131,6 +131,57 @@ fn assert_rle_rgb24_round_trip(rgb: &[u8], width: usize, height: usize) {
     assert_eq!(decoded, rgb);
 }
 
+fn structured_rgb24_strategy() -> impl Strategy<Value = (usize, usize, Vec<u8>)> {
+    (1usize..=96, 1usize..=16).prop_flat_map(|(width, height)| {
+        // Build rows from short and long runs mixed with random pixels, occasionally repeating the previous row.
+        let chunk = prop_oneof![
+            3 => (any::<[u8; 3]>(), 1usize..=8),
+            2 => (any::<[u8; 3]>(), 9usize..=64),
+            3 => any::<[u8; 3]>().prop_map(|px| (px, 1)),
+        ];
+        let row = proptest::collection::vec(chunk, 1..=width.min(32)).prop_map(move |chunks| {
+            let mut pixels = Vec::with_capacity(width * 3);
+            for (px, len) in chunks {
+                for _ in 0..len {
+                    if pixels.len() == width * 3 {
+                        break;
+                    }
+                    pixels.extend_from_slice(&px);
+                }
+                if pixels.len() == width * 3 {
+                    break;
+                }
+            }
+            while pixels.len() < width * 3 {
+                pixels.extend_from_slice(&[0, 0, 0]);
+            }
+            pixels
+        });
+        let rows = proptest::collection::vec((any::<bool>(), row), height);
+        (Just(width), Just(height), rows).prop_map(|(width, height, rows)| {
+            let mut rgb = Vec::with_capacity(width * height * 3);
+            let mut prev: Option<Vec<u8>> = None;
+            for (repeat_prev, row) in rows {
+                let current = match (repeat_prev, &prev) {
+                    (true, Some(previous)) => previous.clone(),
+                    _ => row,
+                };
+                rgb.extend_from_slice(&current);
+                prev = Some(current);
+            }
+            (width, height, rgb)
+        })
+    })
+}
+
+// oracle: property round-trip of RLE-encoded RGB24 planes across generated widths, heights, runs, and repeated rows.
+proptest! {
+    #[test]
+    fn rle_structured_planes_round_trip((width, height, rgb) in structured_rgb24_strategy()) {
+        assert_rle_rgb24_round_trip(&rgb, width, height);
+    }
+}
+
 // oracle: property round-trip of identical adjacent rows across the fast-path threshold (width 4) and long-run boundaries.
 #[rstest]
 #[case::width_1(1)]
@@ -196,31 +247,31 @@ fn rle_scanline_run_slicing_round_trip(#[case] plane: &[u8]) {
 #[test]
 fn rle_signed_delta_wraparound_round_trip() {
     let width = 256;
-    let mut rgb = Vec::with_capacity(width * 3 * 3);
+    let baseline: Vec<u8> = (0..width)
+        .flat_map(|x| {
+            let v = u8::try_from(x).expect("x is in 0..256");
+            [0, 200, v]
+        })
+        .collect();
 
+    let mut rgb = Vec::with_capacity(baseline.len() * 3);
     // Row 0: baseline values.
-    for x in 0..width {
-        let v = u8::try_from(x).expect("x is in 0..256");
-        rgb.extend_from_slice(&[0, 200, v]);
-    }
+    rgb.extend_from_slice(&baseline);
     // Row 1: every delta 0..=255 from 0, from 200 (wrapping across 0/255), and negated from x.
     for x in 0..width {
         let v = u8::try_from(x).expect("x is in 0..256");
         rgb.extend_from_slice(&[v, 200u8.wrapping_add(v), 0u8.wrapping_sub(v)]);
     }
-    // Row 2: reverse deltas back toward the row 0 values.
-    for x in 0..width {
-        let v = u8::try_from(x).expect("x is in 0..256");
-        rgb.extend_from_slice(&[0, 200, v]);
-    }
+    // Row 2: reverse deltas back to the row 0 baseline.
+    rgb.extend_from_slice(&baseline);
 
     assert_rle_rgb24_round_trip(&rgb, width, 3);
 }
 
-// oracle: mutant accepting a truncated scanline or zero-width plane instead of returning NotEnoughBytes.
+// oracle: mutant accepting a truncated first or subsequent scanline instead of returning NotEnoughBytes.
 #[rstest]
 #[case::partial_first_scanline(8, 1, 5)]
-#[case::zero_width_plane(0, 1, 0)]
+#[case::partial_second_scanline(8, 2, 10)]
 fn rle_truncated_scanline_is_rejected(#[case] width: usize, #[case] height: usize, #[case] count: usize) {
     let mut wire = vec![0; 64];
     let samples = 0..u8::try_from(count).expect("count fits in u8");

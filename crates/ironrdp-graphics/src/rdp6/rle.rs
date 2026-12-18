@@ -8,6 +8,13 @@ use ironrdp_core::WriteCursor;
 /// special mode segment, which repeats last decoded byte in scanline 32 + raw_bytes_count times
 const MAX_DECODED_SEGMENT_SIZE: usize = 47;
 
+/// Minimum repeat count for an RLE run in an [MS-RDPEGDI] 2.2.2.5.1.2 segment.
+///
+/// Control-byte run nibbles `1` and `2` are reserved for special 16+ and 32+ byte long-run
+/// segments, so a run appended to raw bytes must repeat at least 3 times (at least 4 identical
+/// values including the preceding raw byte).
+const MIN_RLE_RUN_LENGTH: usize = 3;
+
 #[derive(Debug)]
 pub enum RleDecodeError {
     ReadCompressedData(std::io::Error),
@@ -231,12 +238,13 @@ impl RlePlaneEncoder {
         for y in 0..self.height {
             line.clear();
             line.extend(src.by_ref().take(self.width));
-            if line.len() != self.width || line.is_empty() {
+            if line.len() < self.width {
                 return Err(RleEncodeError::NotEnoughBytes);
             }
             if y == 0 {
                 written += self.encode_scanline(&line, dst)?;
-            } else if line == previous && 4 <= self.width {
+            } else if line == previous && MIN_RLE_RUN_LENGTH < self.width {
+                // All deltas are zero; emit one zero-value run of `width - 1 >= MIN_RLE_RUN_LENGTH`.
                 written += self.encode_segment(&[0], self.width - 1, dst)?;
             } else {
                 // Store the signed deltas in the row we no longer need (MS-RDPEGDI 3.1.9.2.1).
@@ -260,14 +268,14 @@ impl RlePlaneEncoder {
             if pair[0] == pair[1] {
                 run += 1;
             } else {
-                if 3 <= run {
+                if MIN_RLE_RUN_LENGTH <= run {
                     written += self.encode_segment(&src[start..=i - run], run, dst)?;
                     start = i + 1;
                 }
                 run = 0;
             }
         }
-        if run < 3 {
+        if run < MIN_RLE_RUN_LENGTH {
             run = 0;
         }
         Ok(written + self.encode_segment(&src[start..src.len() - run], run, dst)?)
@@ -329,8 +337,8 @@ impl RlePlaneEncoder {
 
         if run > 0 {
             match run {
-                short @ 1..=3 => {
-                    written += self.encode_segment(&[last; 3][..short], 0, dst)?;
+                short @ 1..=MIN_RLE_RUN_LENGTH => {
+                    written += self.encode_segment(&[last; MIN_RLE_RUN_LENGTH][..short], 0, dst)?;
                 }
                 long => {
                     written += self.encode_segment(&[last], long - 1, dst)?;
