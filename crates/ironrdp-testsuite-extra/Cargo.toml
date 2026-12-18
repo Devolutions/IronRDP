@@ -73,6 +73,7 @@ ironrdp-client = { path = "../ironrdp-client", features = [
     "udp",
     "usb",
     "video",
+    "vmconnect",
     "w365",
     "wslg",
 ] }
