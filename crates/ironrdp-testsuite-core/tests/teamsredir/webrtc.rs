@@ -271,7 +271,7 @@ fn ids_convert_as_windows_app_reads_them(#[case] written: &str, #[case] expected
     assert_eq!(call_id(written), expected);
 }
 
-// oracle: contract crates/ironrdp-teamsredir/PROTOCOL.md §Not recovered (IronRDP reads an ID string with leading white space, a sign, or more digits than 64 bits hold as 0, since how the plugin's swscanf reads them was not traced)
+// oracle: mutant ID string parsed as a whole with str::parse; ID string read to its last digit, saturating at u64::MAX
 #[rstest]
 #[case::minus_sign(r#""-1""#)]
 #[case::plus_sign(r#""+7""#)]

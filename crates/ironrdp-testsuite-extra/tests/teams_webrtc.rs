@@ -548,7 +548,7 @@ fn video_element_takes_the_geometry_of_the_mapping_it_names() {
     assert_eq!(renderer.last(ELEMENT_ID).geometry, None);
 }
 
-// oracle: contract crates/ironrdp-teamsredir/PROTOCOL.md §Framing (IronRDP converts only the envelope IDs and the arguments of notifyVisibilityChanged, so an argument member of another JSON type reads as its default)
+// oracle: mutant argument member of another JSON type converted to a boolean
 #[test]
 fn other_argument_members_of_another_type_read_as_their_default() {
     let tracked = VideoGeometry::new();
