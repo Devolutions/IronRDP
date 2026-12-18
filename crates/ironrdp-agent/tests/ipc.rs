@@ -670,3 +670,245 @@ fn session_info_prints_json_facts(
     let document: serde_json::Value = serde_json::from_slice(&output.stdout).expect("session info JSON");
     assert_eq!(document, expected);
 }
+
+fn announced_rail_windows() -> ironrdp_rpc::ipc::RailWindowList {
+    ironrdp_rpc::ipc::RailWindowList {
+        generation: 2,
+        windows: vec![
+            ironrdp_rpc::ipc::RailWindowInfo {
+                window_id: 1,
+                owner_window_id: None,
+                title: Some("Editor".to_owned()),
+                x: 10,
+                y: 20,
+                width: 300,
+                height: 200,
+                visible: true,
+                z_index: Some(0),
+                active: true,
+            },
+            ironrdp_rpc::ipc::RailWindowInfo {
+                window_id: 2,
+                owner_window_id: Some(1),
+                title: None,
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+                visible: false,
+                z_index: None,
+                active: false,
+            },
+        ],
+    }
+}
+
+// oracle: mutant a `rail windows` formatter that drops fields or breaks human/json/ndjson output
+#[test]
+fn rail_windows_prints_human_json_and_ndjson_formats() {
+    use ironrdp_rpc::ipc::{Payload, Request, Response};
+
+    let reply = || Response::Ok(Payload::RailWindows(announced_rail_windows()));
+
+    let human = answer_one_request(
+        "rail-windows-human",
+        &["rail", "windows"],
+        Request::RailWindows,
+        reply(),
+    );
+    assert!(human.status.success(), "{}", String::from_utf8_lossy(&human.stderr));
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    assert_eq!(
+        human_stdout.lines().collect::<Vec<_>>(),
+        [
+            "generation: 2",
+            "0x00000001 active z=0 owner=- visible 10,20 300x200 Editor",
+            "0x00000002 z=- owner=0x00000001 hidden 0,0 0x0",
+        ]
+    );
+
+    let json_output = answer_one_request(
+        "rail-windows-json",
+        &["rail", "--format", "json", "windows"],
+        Request::RailWindows,
+        reply(),
+    );
+    assert!(
+        json_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_output.stderr)
+    );
+    let document: serde_json::Value = serde_json::from_slice(&json_output.stdout).expect("rail windows JSON");
+    assert_eq!(
+        document,
+        serde_json::json!({
+            "type": "rail_windows",
+            "generation": 2,
+            "windows": [
+                {
+                    "window_id": 1,
+                    "owner_window_id": null,
+                    "title": "Editor",
+                    "x": 10,
+                    "y": 20,
+                    "width": 300,
+                    "height": 200,
+                    "visible": true,
+                    "z_index": 0,
+                    "active": true,
+                },
+                {
+                    "window_id": 2,
+                    "owner_window_id": 1,
+                    "title": null,
+                    "x": 0,
+                    "y": 0,
+                    "width": 0,
+                    "height": 0,
+                    "visible": false,
+                    "z_index": null,
+                    "active": false,
+                },
+            ],
+        })
+    );
+
+    let ndjson_output = answer_one_request(
+        "rail-windows-ndjson",
+        &["rail", "--format", "ndjson", "windows"],
+        Request::RailWindows,
+        reply(),
+    );
+    assert!(
+        ndjson_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ndjson_output.stderr)
+    );
+    let records: Vec<serde_json::Value> = String::from_utf8_lossy(&ndjson_output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("rail window NDJSON line"))
+        .collect();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["type"], "rail_window");
+    assert_eq!(records[0]["generation"], 2);
+    assert_eq!(records[0]["window_id"], 1);
+    assert_eq!(records[1]["window_id"], 2);
+}
+
+// oracle: mutant a `rail windows` human formatter that prints server-controlled ESC or newline bytes verbatim
+#[test]
+fn rail_windows_escapes_control_characters_in_human_output_only() {
+    use ironrdp_rpc::ipc::{Payload, RailWindowInfo, RailWindowList, Request, Response};
+
+    let raw_title = "App\x1b]52;c;YQ==\x07\n0x00000099 forged";
+    let reply = || {
+        Response::Ok(Payload::RailWindows(RailWindowList {
+            generation: 1,
+            windows: vec![RailWindowInfo {
+                window_id: 1,
+                owner_window_id: None,
+                title: Some(raw_title.to_owned()),
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 50,
+                visible: true,
+                z_index: Some(0),
+                active: true,
+            }],
+        }))
+    };
+
+    let human = answer_one_request(
+        "rail-windows-escape-human",
+        &["rail", "windows"],
+        Request::RailWindows,
+        reply(),
+    );
+    assert!(human.status.success(), "{}", String::from_utf8_lossy(&human.stderr));
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(!human_stdout.contains('\x1b'));
+    assert_eq!(
+        human_stdout.lines().collect::<Vec<_>>(),
+        [
+            "generation: 1",
+            "0x00000001 active z=0 owner=- visible 0,0 100x50 App\\u{1b}]52;c;YQ==\\u{7}\\n0x00000099 forged",
+        ]
+    );
+
+    let json_output = answer_one_request(
+        "rail-windows-escape-json",
+        &["rail", "--format", "json", "windows"],
+        Request::RailWindows,
+        reply(),
+    );
+    assert!(
+        json_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_output.stderr)
+    );
+    let document: serde_json::Value = serde_json::from_slice(&json_output.stdout).expect("rail windows JSON");
+    assert_eq!(document["windows"][0]["title"], raw_title);
+}
+
+// oracle: mutant a `rail window` CLI that misparses hex IDs, negative coordinates, or SC_* codes
+#[rstest]
+#[case::activate(
+    "rail-window-activate",
+    &["rail", "window", "0x7f000001", "activate"],
+    0x7F00_0001,
+    ironrdp_rpc::ipc::RailWindowAction::Activate,
+)]
+#[case::close(
+    "rail-window-close",
+    &["rail", "window", "5", "close"],
+    5,
+    ironrdp_rpc::ipc::RailWindowAction::SystemCommand(0xF060),
+)]
+#[case::minimize(
+    "rail-window-minimize",
+    &["rail", "window", "5", "minimize"],
+    5,
+    ironrdp_rpc::ipc::RailWindowAction::SystemCommand(0xF020),
+)]
+#[case::maximize(
+    "rail-window-maximize",
+    &["rail", "window", "5", "maximize"],
+    5,
+    ironrdp_rpc::ipc::RailWindowAction::SystemCommand(0xF030),
+)]
+#[case::restore(
+    "rail-window-restore",
+    &["rail", "window", "5", "restore"],
+    5,
+    ironrdp_rpc::ipc::RailWindowAction::SystemCommand(0xF120),
+)]
+#[case::move_negative(
+    "rail-window-move",
+    &["rail", "window", "5", "move", "--left", "-10", "--top", "-20", "--right", "300", "--bottom", "400"],
+    5,
+    ironrdp_rpc::ipc::RailWindowAction::Move { left: -10, top: -20, right: 300, bottom: 400 },
+)]
+#[case::raw_command(
+    "rail-window-command",
+    &["rail", "window", "5", "command", "0xF010"],
+    5,
+    ironrdp_rpc::ipc::RailWindowAction::SystemCommand(0xF010),
+)]
+fn rail_window_sends_expected_control_request(
+    #[case] name: &str,
+    #[case] args: &'static [&'static str],
+    #[case] window_id: u32,
+    #[case] action: ironrdp_rpc::ipc::RailWindowAction,
+) {
+    use ironrdp_rpc::ipc::{RailWindowControlRequest, Request, Response};
+
+    let output = answer_one_request(
+        name,
+        args,
+        Request::RailWindowControl(RailWindowControlRequest { window_id, action }),
+        Response::ok(),
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
+}
