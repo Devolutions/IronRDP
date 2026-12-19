@@ -14,6 +14,7 @@ use ironrdp_connector::sspi::{
 use ironrdp_connector::{ConnectorError, ConnectorErrorKind, Credentials};
 use ironrdp_core::WriteBuf;
 use ironrdp_pdu::nego::SecurityProtocol;
+use rstest::rstest;
 use secrecy::ExposeSecret as _;
 
 /// The size of an NTLM message signature ([\[MS-NLMP\] 2.2.2.9] NTLMSSP_MESSAGE_SIGNATURE).
@@ -23,8 +24,7 @@ const NTLM_SIGNATURE_SIZE: usize = 16;
 
 #[test]
 fn provider_delegates_credentials_to_an_sspi_server() {
-    // oracle: the acceptor's sspi CredSSP server, which checks the client's public key binding and decrypts the
-    // delegated credentials as [MS-CSSP] 3.1.5 requires.
+    // oracle: reference sspi 0.24 CredSSP server checks the binding and decrypts the delegated credentials.
     let server_identity = run_exchange(Tamper::None)
         .result
         .expect("the server accepts the provider's exchange");
@@ -35,19 +35,92 @@ fn provider_delegates_credentials_to_an_sspi_server() {
 
 #[test]
 fn provider_exchange_rejects_a_server_bound_to_another_public_key() {
-    // oracle: spec MS-CSSP 3.1.5 step 4: the client verifies the server's pubKeyAuth and stops when it does not match.
+    // oracle: spec MS-CSSP §3.1.5 requires the client to verify the server's pubKeyAuth.
     let error = run_exchange(Tamper::ServerBinding)
         .result
         .expect_err("the client must refuse the server binding");
 
-    let sspi_error = sspi_error(&error).expect("the refusal comes from the CredSSP client");
+    let ConnectorErrorKind::Credssp(sspi_error) = error.kind() else {
+        panic!("the refusal must come from the CredSSP client: {error}");
+    };
     assert_eq!(sspi_error.error_type, sspi::ErrorKind::MessageAltered);
+}
+
+#[rstest]
+#[case::ordinary(2, [0x30, 0x42], [0x31, 0x42])]
+#[case::wrap(4, [0xff, 0x42], [0x00, 0x42])]
+fn legacy_provider_binding_increments_only_the_first_byte(
+    #[case] version: u32,
+    #[case] key: [u8; 2],
+    #[case] echo: [u8; 2],
+) {
+    // oracle: spec MS-CSSP §3.1.5 steps 3 and 4 use the raw key and increment only its first byte for versions 2-4.
+    let (mut client, request) = CredsspSequence::init_with_provider(
+        Credentials::UsernamePassword {
+            username: "alice".to_owned(),
+            password: "secret".to_owned(),
+        },
+        None,
+        SecurityProtocol::HYBRID,
+        "server.example.com".to_owned().into(),
+        key.to_vec(),
+        CredsspAuth::Ntlm,
+        &Plaintext,
+    )
+    .unwrap();
+    client_message(&mut client, request).unwrap();
+    let challenge = TsRequest {
+        version,
+        nego_tokens: Some(vec![2]),
+        ..TsRequest::default()
+    };
+    let binding = TsRequest::from_buffer(&client_message(&mut client, challenge).unwrap()).unwrap();
+    assert_eq!(binding.pub_key_auth.as_deref(), Some(key.as_slice()));
+    assert!(binding.client_nonce.is_none());
+
+    let reply = TsRequest {
+        version,
+        pub_key_auth: Some(echo.to_vec()),
+        ..TsRequest::default()
+    };
+    let delegation = TsRequest::from_buffer(&client_message(&mut client, reply).unwrap()).unwrap();
+    assert!(delegation.auth_info.is_some());
+}
+
+/// Exposes the binding bytes without involving a particular security package.
+#[derive(Debug)]
+struct Plaintext;
+
+impl CredsspSecurityProvider for Plaintext {
+    fn client_context(&self, _: &CredsspClientRequest<'_>) -> sspi::Result<Box<dyn CredsspSecurityContext>> {
+        Ok(Box::new(Self))
+    }
+}
+
+impl CredsspSecurityContext for Plaintext {
+    fn initialize(&mut self, input: Option<&[u8]>) -> sspi::Result<CredsspSecurityStep> {
+        Ok(match input {
+            None => CredsspSecurityStep::Continue(vec![1]),
+            Some(_) => CredsspSecurityStep::Complete(vec![3]),
+        })
+    }
+
+    fn encrypt(&mut self, plaintext: &[u8], _: u32) -> sspi::Result<Vec<u8>> {
+        Ok(plaintext.to_vec())
+    }
+
+    fn decrypt(&mut self, ciphertext: &[u8], _: u32) -> sspi::Result<Vec<u8>> {
+        Ok(ciphertext.to_vec())
+    }
+
+    fn kerberos(&self) -> bool {
+        false
+    }
 }
 
 #[test]
 fn provider_context_is_released_when_the_exchange_ends() {
-    // oracle: the documentation of `CredsspSecurityProvider::client_context`: the exchange drops the context as soon
-    // as it ends, successfully or not.
+    // oracle: mutant retaining the provider context until the caller drops the finished sequence.
     for tamper in [Tamper::None, Tamper::ServerBinding] {
         let exchange = run_exchange(tamper);
 
@@ -146,13 +219,6 @@ fn client_message(client: &mut CredsspSequence, request: TsRequest) -> Result<Ve
     let mut buf = WriteBuf::new();
     client.handle_process_result(result, &mut buf)?;
     Ok(buf.filled().to_vec())
-}
-
-fn sspi_error(error: &ConnectorError) -> Option<&sspi::Error> {
-    match error.kind() {
-        ConnectorErrorKind::Credssp(error) => Some(error),
-        _ => None,
-    }
 }
 
 #[derive(Clone, Copy, Debug)]

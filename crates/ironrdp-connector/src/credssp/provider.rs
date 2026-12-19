@@ -250,17 +250,10 @@ impl ProviderClient {
         if self.binds_hash() {
             return self.binding_hash(SERVER_CLIENT_HASH_MAGIC);
         }
-        // Versions 2 to 4 echo the public key incremented by one as a little-endian integer, as the sspi crate does, so
-        // both backends accept the same servers.
-        // [MS-CSSP] 3.1.5 increments only the first byte, which differs only when that byte is 0xff.
-        // The first byte of an RSA key's DER SEQUENCE or of an EC point never is.
+        // [MS-CSSP] 3.1.5 changes only the first byte, even when it wraps.
         let mut public_key = self.public_key.clone();
-        for byte in &mut public_key {
-            let (value, carry) = byte.overflowing_add(1);
-            *byte = value;
-            if !carry {
-                break;
-            }
+        if let Some(first) = public_key.first_mut() {
+            *first = first.wrapping_add(1);
         }
         public_key
     }
