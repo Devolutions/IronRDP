@@ -733,7 +733,7 @@ pub const PORT_CAPABILITY_VERSION_01: u32 = 0x0000_0001;
 
 /// [MS-RDPEPC 2.2.2.1] RDPDR_PRINTER_ANNOUNCE flag: ASCII encoding for the DriverName.
 ///
-/// [MS-RDPEPC 2.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/
+/// [MS-RDPEPC 2.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/993fd26f-b31b-4524-90ec-3efb59445f2a
 pub const RDPDR_PRINTER_ANNOUNCE_FLAG_ASCII: u32 = 0x0000_0001;
 /// [MS-RDPEPC 2.2.2.1] RDPDR_PRINTER_ANNOUNCE flag: this printer is the default.
 pub const RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER: u32 = 0x0000_0002;
@@ -1488,8 +1488,6 @@ impl DeviceAnnounceHeader {
         // FreeRDP leaves PnPName empty and lets the server resolve the queue from
         // DriverName + PrintName. Matching that behavior avoids exercising server-side
         // PnP-name edge cases.
-        //
-        // [2.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/2057a02f-57d5-47db-9a32-e337ac3f50e9
         assert!(
             (1..=MAX_PRINTER_PORT_NUMBER).contains(&port_number),
             "printer port number must fit the PRN<n> DOS name"
@@ -2746,7 +2744,7 @@ impl DeviceCreateRequest {
 /// The other fields are unused and ignored by the client (MS-RDPEPC 2.2.2.7); they take the values of the Windows
 /// request in the specification's example (MS-RDPEPC 4.1.7).
 ///
-/// [2.2.2.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/
+/// [2.2.2.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/7f28e93f-3f56-49b4-a00e-6f02bf6ac569
 #[derive(Debug, PartialEq, Clone)]
 pub(crate) struct PrinterCreateRequest {
     /// The MajorFunction field in this header MUST be set to IRP_MJ_CREATE.
@@ -3009,13 +3007,13 @@ impl DeviceCreateResponse {
         })
     }
 
-    /// Decodes the body of a printer's create response, the [MS-RDPEPC] 2.2.2.10 Client Printer Create Response
+    /// Decodes the body of a printer's create response, the [MS-RDPEPC 2.2.2.10] Client Printer Create Response
     /// (`DR_PRN_CREATE_RSP`).
     ///
     /// That message is the completion header and `FileId` and nothing else, whatever the status.
     /// So `Information` is read when the response has it, and is 0 when the response ends at `FileId`.
     ///
-    /// [MS-RDPEPC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/
+    /// [MS-RDPEPC 2.2.2.10]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/2654f0b5-0694-4d4d-997f-1e9bf2e1caeb
     pub fn decode_printer(device_io_reply: DeviceIoResponse, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
         ensure_size!(ctx: Self::NAME, in: src, size: 4 /* FileId */);
         let file_id = src.read_u32();
