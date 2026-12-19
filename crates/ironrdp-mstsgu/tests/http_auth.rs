@@ -140,9 +140,27 @@ fn smart_card_debug_redacts_secrets() {
     assert!(!debug.contains("sensitive-private-key"));
 }
 
+#[cfg(not(all(windows, feature = "native-sspi")))]
+#[test]
+fn unavailable_windows_sspi_does_not_fall_back_to_sspi_or_basic() {
+    // oracle: mutant silently ignoring the caller's choice of Windows SSPI.
+    let Err(error) = GatewayHttpAuth::from_challenges(
+        GwSspiBackend::Windows,
+        "alice",
+        "secret",
+        None,
+        None,
+        &["NTLM", "Basic"],
+    ) else {
+        panic!("Windows SSPI is not available in this build");
+    };
+
+    assert!(matches!(error.kind(), ironrdp_mstsgu::GwErrorKind::UnsupportedFeature));
+}
+
 #[test]
 fn windows_smart_card_rejects_a_private_key_in_memory() {
-    // oracle: the Windows SSPI signs with the card's key through its CSP and takes no key from the caller.
+    // oracle: mutant accepting an in-memory private key that Windows SSPI cannot use.
     let smart_card = smart_card_credentials();
     let result = GatewayHttpAuth::from_challenges(
         GwSspiBackend::Windows,

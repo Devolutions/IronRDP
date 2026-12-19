@@ -2,7 +2,7 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use ironrdp::pdu::pcb::{PcbVersion, PreconnectionBlob};
-use ironrdp_connector::ClientConnector;
+use ironrdp_connector::{ClientConnector, ConnectorErrorKind, sspi};
 use ironrdp_core::decode;
 use ironrdp_tokio::TokioFramed;
 use ironrdp_tokio::reqwest::ReqwestNetworkClient;
@@ -156,8 +156,7 @@ async fn vmconnect_reports_kerberos_host_authentication() {
     assert!(connector.__test_kerberos_authenticated());
 }
 
-// oracle: the documentation of `ClientConnector::with_credssp_security_provider`: CredSSP authenticates with the
-// provider instead of sspi, including in front ends that run CredSSP outside the connector's state machine.
+// oracle: mutant VMConnect bypassing the configured provider and failing on transport I/O instead.
 #[tokio::test]
 async fn vmconnect_authenticates_with_the_connectors_security_provider() {
     let provider = Arc::new(RecordingProvider::default());
@@ -178,7 +177,13 @@ async fn vmconnect_authenticates_with_the_connectors_security_provider() {
     )
     .await;
 
-    assert!(result.is_err(), "the provider stops the exchange");
+    let Err(error) = result else {
+        panic!("the provider stops the exchange");
+    };
+    assert!(matches!(
+        error.kind(),
+        ConnectorErrorKind::Credssp(source) if source.error_type == sspi::ErrorKind::InternalError
+    ));
     assert!(provider.initialize_thread().is_some());
 }
 

@@ -11,8 +11,7 @@ use ironrdp_pdu::nego::SecurityProtocol;
 use ironrdp_tokio::TokioFramed;
 use ironrdp_tokio::reqwest::ReqwestNetworkClient;
 
-// oracle: the documentation of `tokio::task::spawn_blocking`, which runs the closure on the blocking thread pool,
-// never on the thread of a current-thread runtime.
+// oracle: mutant running a blocking provider step on the runtime thread.
 #[tokio::test]
 async fn security_provider_runs_off_the_runtime_thread() {
     let provider = RecordingProvider::default();

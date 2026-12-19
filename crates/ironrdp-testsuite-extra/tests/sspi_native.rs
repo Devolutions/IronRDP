@@ -1,10 +1,12 @@
+use core::error::Error as _;
+
 use ironrdp::acceptor::credssp::CredsspSequence as ServerSequence;
 use ironrdp::connector::credssp::{CredsspAuth, CredsspSequence};
 use ironrdp::connector::sspi::credssp::TsRequest;
 use ironrdp::connector::sspi::generator::GeneratorState;
 use ironrdp::connector::sspi::{
-    AuthIdentity, BufferType, CredentialUse, DataRepresentation, Ntlm, SecurityBuffer, SecurityBufferRef,
-    SecurityStatus, ServerRequestFlags, Sspi as _, SspiImpl as _, Username,
+    AuthIdentity, BufferType, CredentialUse, DataRepresentation, Error, ErrorKind, Ntlm, SecurityBuffer,
+    SecurityBufferRef, SecurityStatus, ServerRequestFlags, Sspi as _, SspiImpl as _, Username,
 };
 use ironrdp::connector::{ConnectorError, ConnectorErrorKind, Credentials};
 use ironrdp::pdu::nego::SecurityProtocol;
@@ -19,23 +21,25 @@ use rstest::rstest;
 use secrecy::ExposeSecret as _;
 
 #[rstest]
-#[case::account_name("alice", None)]
-#[case::domain_argument("alice", Some("EXAMPLE"))]
-#[case::down_level_logon_name("EXAMPLE\\alice", None)]
-#[case::user_principal_name("alice@example.com", None)]
-fn windows_ntlm_delegates_credentials_to_an_sspi_server(#[case] username: &str, #[case] domain: Option<&str>) {
-    // oracle: the acceptor's sspi CredSSP server, which checks the NTLM response for its account alice and the public
-    // key binding, and decrypts the delegated credentials, as [MS-CSSP] 3.1.5 requires.
+#[case::account_name("alice", None, "alice")]
+#[case::domain_argument("alice", Some("EXAMPLE"), r"EXAMPLE\alice")]
+#[case::down_level_logon_name(r"EXAMPLE\alice", None, r"EXAMPLE\alice")]
+#[case::user_principal_name("alice@example.com", None, "alice@example.com")]
+fn windows_ntlm_delegates_credentials_to_an_sspi_server(
+    #[case] username: &str,
+    #[case] domain: Option<&str>,
+    #[case] expected_username: &str,
+) {
+    // oracle: reference sspi 0.24 verifies the NTLM response and decrypts the delegated credentials.
     let identity = run_exchange(username, domain);
 
-    assert_eq!(identity.username.account_name(), "alice");
+    assert_eq!(identity.username.inner(), expected_username);
     assert_eq!(identity.password.expose_secret(), "secret");
 }
 
 #[rstest]
 fn windows_rpc_ntlm_signs_requests_and_verifies_responses(#[values(false, true)] header_signing: bool) {
-    // oracle: sspi's NTLM server, which signs and verifies the ranges [MS-RPCE] 3.3.1.5.2.2 selects with the
-    // per-direction sequence numbers [MS-NLMP] 3.4.4 requires.
+    // oracle: reference sspi 0.24 signs and verifies NTLM packets with per-direction sequence numbers.
     let (mut client, mut server) = established_rpc_ntlm();
 
     for (sequence, length) in [0, 1, 3, 4, 5, 255].into_iter().enumerate() {
@@ -66,25 +70,32 @@ fn windows_rpc_ntlm_signs_requests_and_verifies_responses(#[values(false, true)]
 
 #[test]
 fn windows_rpc_ntlm_rejects_a_tampered_response() {
-    // oracle: [MS-RPCE] 3.3.1.5.2.2 protects the stub of every packet-integrity PDU.
+    // oracle: spec MS-RPCE §3.3.1.5.2.2 protects the stub of every packet-integrity PDU.
     let (mut client, mut server) = established_rpc_ntlm();
-    let mut response = rpc_fragment(PTYPE_RESPONSE, b"response");
-    server
-        .make_signature(0, &mut server_signature_buffers(&mut response, false), 0)
+    let mut signed_response = |sequence| {
+        let mut response = rpc_fragment(PTYPE_RESPONSE, b"response");
+        server
+            .make_signature(0, &mut server_signature_buffers(&mut response, false), sequence)
+            .unwrap();
+        response
+    };
+    client
+        .verify_fragment(&mut signed_response(0), ntlm_authentication(), 0, false)
         .unwrap();
+    let mut response = signed_response(1);
     response[24] ^= 1;
 
-    assert!(
-        client
-            .verify_fragment(&mut response, ntlm_authentication(), 0, false)
-            .is_err()
-    );
+    let error = client
+        .verify_fragment(&mut response, ntlm_authentication(), 1, false)
+        .unwrap_err();
+    let source = error.source().unwrap().downcast_ref::<Error>().unwrap();
+    assert_eq!(source.error_type, ErrorKind::MessageAltered);
+    assert!(!client.is_complete());
 }
 
 #[test]
 fn concurrent_windows_ntlm_handshakes_with_the_same_credentials_succeed() {
-    // oracle: each connection owns its security context, so a handshake must not depend on others running at the
-    // same time with the same credentials.
+    // oracle: mutant concurrent Windows NTLM steps for the same identity fail with SEC_E_INVALID_TOKEN.
     let threads: Vec<_> = core::iter::repeat_with(|| {
         std::thread::spawn(|| {
             for _ in 0..25 {

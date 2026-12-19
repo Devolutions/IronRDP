@@ -127,8 +127,7 @@ fn no_credssp_cli_flag_overrides_rdp_enable_credssp_property() {
 
 #[test]
 fn windows_sspi_cli_flag_fails_in_a_build_without_it() {
-    // oracle: `SspiBackend::Windows` is documented as available only in Windows builds with the `native-sspi` feature,
-    // which this suite does not enable, so selecting it must fail rather than authenticate through sspi.
+    // oracle: mutant silently falling back to sspi when the requested Windows backend is unavailable.
     let error = parse_config_from_rdp_result(
         "full address:s:rdp.example.com\nusername:s:test-user\nClearTextPassword:s:test-pass\n",
         &["--sspi", "windows"],
