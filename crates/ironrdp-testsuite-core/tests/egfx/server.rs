@@ -5640,6 +5640,41 @@ fn scaled_window_mapping_rejects_closed_channel() {
     assert_eq!(server.frames_in_flight(), 0);
 }
 
+// oracle: spec MS-RDPEGFX §2.2.2.23 RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU (mappedWidth/mappedHeight may be a leading sub-region of an aligned surface)
+#[test]
+fn scaled_window_region_mapping_maps_subregion_and_rejects_out_of_bounds() {
+    let (mut server, surface) = mixed_frame_server(CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::empty(),
+    });
+
+    assert!(!server.map_surface_region_to_scaled_window(surface, 7, 0, 50, 128, 96));
+    assert!(!server.map_surface_region_to_scaled_window(surface, 7, 50, 0, 128, 96));
+    assert!(!server.map_surface_region_to_scaled_window(surface, 7, 65, 50, 128, 96));
+    assert!(!server.map_surface_region_to_scaled_window(surface, 7, 50, 65, 128, 96));
+    assert!(server.drain_output().is_empty());
+    assert_eq!(server.frames_in_flight(), 0);
+
+    assert!(server.map_surface_region_to_scaled_window(surface, 0x1_0000_0007, 58, 50, 116, 100));
+    assert_eq!(server.frames_in_flight(), 1);
+
+    match decode_drained_pdus(&mut server).as_slice() {
+        [
+            GfxPdu::StartFrame(start),
+            GfxPdu::MapSurfaceToScaledWindow(map),
+            GfxPdu::EndFrame(end),
+        ] => {
+            assert_eq!(end.frame_id, start.frame_id);
+            assert_eq!(map.surface_id, surface);
+            assert_eq!(map.window_id, 0x1_0000_0007);
+            assert_eq!(map.mapped_width, 58);
+            assert_eq!(map.mapped_height, 50);
+            assert_eq!(map.target_width, 116);
+            assert_eq!(map.target_height, 100);
+        }
+        pdus => panic!("expected StartFrame, MapSurfaceToScaledWindow, EndFrame; got {pdus:?}"),
+    }
+}
+
 #[test]
 fn an_unknown_surface_is_not_mapped_to_a_window() {
     let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));

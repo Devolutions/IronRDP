@@ -1821,15 +1821,12 @@ impl GraphicsPipelineServer {
         true
     }
 
-    /// Scale the whole surface to a RemoteApp window ([MS-RDPEGFX 2.2.2.23]
-    /// "RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU").
+    /// Map a full surface to a RemoteApp window with client-side scaling
+    /// ([MS-RDPEGFX 2.2.2.23], "RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU").
     ///
-    /// Unlike [`Self::map_surface_to_window`], which queues a bare mapping during initial setup, this wraps
-    /// the mapping in `StartFrame..EndFrame` so clients flush and present the rescaled window before
-    /// replacement pixels arrive and live resizes pace with frame backpressure.
-    /// The synthetic frame uses a zero timestamp (`0`) because a mapping-only update has no capture time.
-    /// Returns `false` when the channel is not ready, for an unknown surface, empty target, unsupported
-    /// capability set, or a full frame queue.
+    /// Maps the full surface dimensions to `target_width` × `target_height`.
+    /// Call [`Self::map_surface_region_to_scaled_window`] when only a leading sub-region of an aligned
+    /// surface (such as a 16-aligned AVC420 surface) contains active pixels.
     ///
     /// [MS-RDPEGFX 2.2.2.23]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/22fc0ec7-38ce-4d9d-ad6d-93a0e9f3c38c
     pub fn map_surface_to_scaled_window(
@@ -1839,7 +1836,44 @@ impl GraphicsPipelineServer {
         target_width: u32,
         target_height: u32,
     ) -> bool {
-        if !self.is_ready() || target_width == 0 || target_height == 0 {
+        let Some(surface) = self.surfaces.get(surface_id) else {
+            return false;
+        };
+        let mapped_width = u32::from(surface.width);
+        let mapped_height = u32::from(surface.height);
+        self.map_surface_region_to_scaled_window(
+            surface_id,
+            window_id,
+            mapped_width,
+            mapped_height,
+            target_width,
+            target_height,
+        )
+    }
+
+    /// Map a leading surface sub-region to a RAIL window with client-side scaling
+    /// ([MS-RDPEGFX 2.2.2.23], "RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU").
+    ///
+    /// Unlike [`Self::map_surface_to_window`], which queues a bare mapping during initial setup, this wraps
+    /// the mapping in `StartFrame..EndFrame` so clients flush and present the rescaled window before
+    /// replacement pixels arrive and live resizes pace with frame backpressure.
+    /// Sending a 1:1 `mapped_width == target_width` and `mapped_height == target_height` mapping also
+    /// resets any prior scaled-window transform on the replacement surface.
+    /// The synthetic frame uses a zero timestamp (`0`) because a mapping-only update has no capture time.
+    /// Returns `false` when the channel is not ready, for an unknown surface, out-of-bounds mapped region,
+    /// empty target, unsupported capability set, or a full frame queue.
+    ///
+    /// [MS-RDPEGFX 2.2.2.23]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/22fc0ec7-38ce-4d9d-ad6d-93a0e9f3c38c
+    pub fn map_surface_region_to_scaled_window(
+        &mut self,
+        surface_id: u16,
+        window_id: u64,
+        mapped_width: u32,
+        mapped_height: u32,
+        target_width: u32,
+        target_height: u32,
+    ) -> bool {
+        if !self.is_ready() || mapped_width == 0 || mapped_height == 0 || target_width == 0 || target_height == 0 {
             return false;
         }
         // MS-RDPEGFX 1.5.1 requires scaled mappings in 10.5 and 10.6, with an opt-out in 10.7.
@@ -1854,12 +1888,13 @@ impl GraphicsPipelineServer {
         let Some(surface) = self.surfaces.get(surface_id) else {
             return false;
         };
+        if u32::from(surface.width) < mapped_width || u32::from(surface.height) < mapped_height {
+            return false;
+        }
         if self.should_backpressure() {
             self.qoe.record_backpressure();
             return false;
         }
-        let mapped_width = u32::from(surface.width);
-        let mapped_height = u32::from(surface.height);
         let timestamp = Self::make_timestamp(0);
         let frame_id = self.frames.begin_frame(timestamp);
         self.output_queue
