@@ -3966,3 +3966,20 @@ async fn native_credssp_rejects_a_different_tls_public_key() {
     assert!(result.is_err());
     assert!(handler.received.is_empty());
 }
+
+// oracle: reference String::from_utf16_lossy substitutes U+FFFD for each unpaired surrogate.
+#[test]
+fn acceptor_exposes_lossy_client_and_ime_names() {
+    use ironrdp_str::unframed::UnframedString;
+
+    let mut acceptor = negotiated_acceptor(SecurityProtocol::SSL);
+    let mut blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
+    blocks.core.client_name = UnframedString::from_wire_units(vec![0x41, 0xd800]);
+    blocks.core.ime_file_name = UnframedString::from_wire_units(vec![0xdc00, 0x42]);
+    let mut initial = WriteBuf::new();
+    encode_x224_packet(&ConnectInitial::with_gcc_blocks(blocks).unwrap(), &mut initial).unwrap();
+    acceptor.step(initial.filled(), None, &mut WriteBuf::new()).unwrap();
+
+    assert_eq!(acceptor.client_name(), "A\u{fffd}");
+    assert_eq!(acceptor.ime_file_name(), "\u{fffd}B");
+}
