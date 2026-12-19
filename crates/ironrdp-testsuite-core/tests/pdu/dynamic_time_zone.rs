@@ -16,7 +16,7 @@ fn reconnect_cookie() -> [u8; 28] {
 
 fn utc_disabled() -> DynamicTimeZone {
     DynamicTimeZone {
-        key_name: "UTC".to_owned(),
+        key_name: "UTC".into(),
         daylight_time_disabled: true,
     }
 }
@@ -110,7 +110,7 @@ fn reserved_fields_alone_carry_no_dynamic_time_zone() {
 fn empty_key_name_carries_no_dynamic_time_zone() {
     let optional_info = base_builder()
         .dynamic_time_zone(DynamicTimeZone {
-            key_name: String::new(),
+            key_name: "".into(),
             daylight_time_disabled: true,
         })
         .build();
@@ -147,7 +147,13 @@ fn terminating_null_is_not_part_of_the_key_name(#[case] key_name: &[u8], #[case]
 
     let decoded: ExtendedClientOptionalInfo = decode(&encoded).unwrap();
 
-    assert_eq!(decoded.dynamic_time_zone().map(|zone| zone.key_name.as_str()), expected);
+    assert_eq!(
+        decoded
+            .dynamic_time_zone()
+            .map(|zone| zone.key_name.to_native().unwrap())
+            .as_deref(),
+        expected
+    );
 }
 
 // oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1 (dynamicDSTTimeZoneKeyName is at most 254 bytes)
@@ -156,7 +162,7 @@ fn key_name_longer_than_254_bytes_is_not_encoded() {
     let encode_key_name = |key_name: String| {
         let optional_info = base_builder()
             .dynamic_time_zone(DynamicTimeZone {
-                key_name,
+                key_name: key_name.into(),
                 daylight_time_disabled: false,
             })
             .build();
@@ -207,7 +213,7 @@ fn key_name_without_disabled_flag_is_accepted() {
     assert_eq!(
         decoded.dynamic_time_zone(),
         Some(&DynamicTimeZone {
-            key_name: "UTC".to_owned(),
+            key_name: "UTC".into(),
             daylight_time_disabled: false,
         })
     );
@@ -216,6 +222,21 @@ fn key_name_without_disabled_flag_is_accepted() {
 // oracle: property round-trip
 // oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1 (encode writes exactly the size it reports)
 proptest! {
+    // oracle: property round-trip
+    #[test]
+    fn time_zone_names_preserve_wire_units(
+        standard in proptest::collection::vec(any::<u16>(), 0..=32),
+        daylight in proptest::collection::vec(any::<u16>(), 0..=32),
+    ) {
+        let zone = TimezoneInfo {
+            standard_name: ironrdp_str::unframed::UnframedString::from_wire_units(standard),
+            daylight_name: ironrdp_str::unframed::UnframedString::from_wire_units(daylight),
+            ..TimezoneInfo::default()
+        };
+        let bytes = encode_vec(&zone).unwrap();
+        prop_assert_eq!(decode::<TimezoneInfo>(&bytes).unwrap(), zone);
+    }
+
     #[test]
     fn dynamic_time_zone_round_trips(
         // ASCII and non-ASCII characters, one of them a surrogate pair in UTF-16, so at most 252 bytes.
@@ -223,7 +244,7 @@ proptest! {
         daylight_time_disabled in any::<bool>(),
         with_cookie in any::<bool>(),
     ) {
-        let dynamic_time_zone = DynamicTimeZone { key_name, daylight_time_disabled };
+        let dynamic_time_zone = DynamicTimeZone { key_name: key_name.into(), daylight_time_disabled };
         let optional_info = if with_cookie {
             base_builder().reconnect_cookie(reconnect_cookie()).dynamic_time_zone(dynamic_time_zone).build()
         } else {
@@ -234,4 +255,36 @@ proptest! {
         prop_assert_eq!(encoded.len(), optional_info.size());
         prop_assert_eq!(decode::<ExtendedClientOptionalInfo>(&encoded).unwrap(), optional_info);
     }
+}
+
+// oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1.1 defines StandardName and DaylightName as "An array of 32 Unicode characters."
+#[test]
+fn full_width_time_zone_names_preserve_unpaired_surrogates() {
+    const NAME_BYTES: usize = 32 /* WCHARs per name */ * 2 /* bytes per WCHAR */;
+    const STANDARD: usize = 4; // Bias
+    const DAYLIGHT: usize = STANDARD + NAME_BYTES + 16 /* StandardDate */ + 4 /* StandardBias */;
+    const PACKET_SIZE: usize = DAYLIGHT + NAME_BYTES + 16 /* DaylightDate */ + 4 /* DaylightBias */;
+    let mut packet = [0; PACKET_SIZE];
+    for (offset, letter) in [(STANDARD, b'S'), (DAYLIGHT, b'D')] {
+        let name = &mut packet[offset..offset + NAME_BYTES];
+        for unit in name.chunks_exact_mut(2) {
+            unit[0] = letter;
+        }
+        name[NAME_BYTES - 2..].copy_from_slice(&0xd800u16.to_le_bytes());
+    }
+    let zone: TimezoneInfo = decode(&packet).unwrap();
+    assert_eq!(encode_vec(&zone).unwrap(), packet);
+}
+
+// oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1.1 defines StandardName and DaylightName as "An array of 32 Unicode characters."
+#[rstest::rstest]
+#[case::standard(33, 0)]
+#[case::daylight(0, 33)]
+fn oversized_time_zone_names_are_not_silently_truncated(#[case] standard: usize, #[case] daylight: usize) {
+    let zone = TimezoneInfo {
+        standard_name: "s".repeat(standard).into(),
+        daylight_name: "d".repeat(daylight).into(),
+        ..TimezoneInfo::default()
+    };
+    assert!(encode_vec(&zone).is_err());
 }

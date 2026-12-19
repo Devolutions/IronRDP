@@ -1501,12 +1501,12 @@ fn time_zone_follows_the_explicit_zone_then_the_local_zone() {
     let tokyo = (
         TimezoneInfo {
             bias: -540,
-            standard_name: "Tokyo Standard Time".to_owned(),
-            daylight_name: "Tokyo Daylight Time".to_owned(),
+            standard_name: "Tokyo Standard Time".into(),
+            daylight_name: "Tokyo Daylight Time".into(),
             ..TimezoneInfo::default()
         },
         Some(DynamicTimeZone {
-            key_name: "Tokyo Standard Time".to_owned(),
+            key_name: "Tokyo Standard Time".into(),
             daylight_time_disabled: false,
         }),
     );

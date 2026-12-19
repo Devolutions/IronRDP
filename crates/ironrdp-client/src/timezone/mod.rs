@@ -74,16 +74,16 @@ mod imp {
             };
         let timezone_info = TimezoneInfo {
             bias: info.Bias,
-            standard_name: utf16_name(&info.StandardName),
+            standard_name: utf16_name(&info.StandardName).into(),
             standard_date: OptionalSystemTime(standard_date),
             standard_bias: info.StandardBias,
-            daylight_name: utf16_name(&info.DaylightName),
+            daylight_name: utf16_name(&info.DaylightName).into(),
             daylight_date: OptionalSystemTime(daylight_date),
             daylight_bias,
         };
         let key_name = utf16_name(&info.TimeZoneKeyName);
         let dynamic_time_zone = (!key_name.is_empty()).then_some(DynamicTimeZone {
-            key_name,
+            key_name: key_name.into(),
             daylight_time_disabled: info.DynamicDaylightTimeDisabled,
         });
 
@@ -196,7 +196,7 @@ mod imp {
             ZoneRules::PosixTz(posix_tz) => rules::timezone_info_from_posix_tz(posix_tz, windows_id, now)?,
         };
         let dynamic_time_zone = windows_id.map(|id| DynamicTimeZone {
-            key_name: id.to_owned(),
+            key_name: id.into(),
             daylight_time_disabled: false,
         });
 

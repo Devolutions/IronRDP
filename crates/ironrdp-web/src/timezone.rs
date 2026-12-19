@@ -11,7 +11,7 @@
 
 use ironrdp::pdu::rdp::client_info::{OptionalSystemTime, TimezoneInfo};
 
-/// UTF-16 code units a zone name may take: the field holds 32, with the null that ends it.
+/// Reserve one of the 32 units for peers that read the name as a null-terminated string.
 const MAX_NAME_UNITS: usize = 31;
 
 /// The largest offset from UTC any zone has, in minutes (UTC+14:00; the westmost is UTC-12:00).
@@ -40,10 +40,10 @@ fn timezone_info(offset_minutes: f64, name: Option<&str>) -> TimezoneInfo {
 
     TimezoneInfo {
         bias,
-        standard_name: name.clone(),
+        standard_name: name.clone().into(),
         standard_date: OptionalSystemTime(None),
         standard_bias: 0,
-        daylight_name: name,
+        daylight_name: name.into(),
         daylight_date: OptionalSystemTime(None),
         daylight_bias: 0,
     }
@@ -90,8 +90,8 @@ mod tests {
         assert_eq!(info.standard_date, OptionalSystemTime(None));
         assert_eq!(info.daylight_date, OptionalSystemTime(None));
         // oracle: mutant names other than the browser's zone.
-        assert_eq!(info.standard_name, "Europe/Berlin");
-        assert_eq!(info.daylight_name, "Europe/Berlin");
+        assert_eq!(info.standard_name.to_native().unwrap(), "Europe/Berlin");
+        assert_eq!(info.daylight_name.to_native().unwrap(), "Europe/Berlin");
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -109,6 +109,9 @@ mod tests {
     fn a_long_name_leaves_room_for_the_null() {
         // oracle: mutant a name cut past 31 UTF-16 code units, leaving no null in the 32-unit field.
         let info = timezone_info(180.0, Some("America/Argentina/ComodRivadavia"));
-        assert_eq!(info.standard_name, "America/Argentina/ComodRivadavi");
+        assert_eq!(
+            info.standard_name.to_native().unwrap(),
+            "America/Argentina/ComodRivadavi"
+        );
     }
 }
