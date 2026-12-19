@@ -232,17 +232,31 @@ jobs:
           VERSION: ${{ needs.select-package.outputs.version }}
           BINARY: ${{ needs.select-package.outputs.binary }}
           WINDOWS_EXTENSION: ${{ needs.select-package.outputs.windows_extension }}
+          KIND: ${{ needs.select-package.outputs.kind }}
           TARGET: ${{ matrix.target }}
           OS_ARCH: ${{ matrix.os_arch }}
         run: |
           $ErrorActionPreference = 'Stop'
           $extension = if ($env:RUNNER_OS -eq 'Windows') { $env:WINDOWS_EXTENSION } else { '' }
           $file = "$env:BINARY$extension"
-          $binary = Join-Path (Join-Path (Join-Path 'target' $env:TARGET) 'release') $file
-          $assetName = "$env:PACKAGE-$env:VERSION-$env:OS_ARCH.tar.gz"
+          $releaseDirectory = Join-Path (Join-Path 'target' $env:TARGET) 'release'
+          $binary = Join-Path $releaseDirectory $file
           $assetDirectory = 'release-assets'
 
           New-Item -ItemType Directory -Force -Path $assetDirectory | Out-Null
+
+          if ($env:KIND -eq 'activex') {
+            # Named and laid out like the MsRdpEx release assets: `<name>-<version>-<arch>.zip` with the DLL at
+            # its root, `<name>-<version>-<arch>.symbols.zip` with the PDB, and one `checksums` file per release,
+            # written in the publish job.
+            $arch = $env:OS_ARCH -replace '^windows-', ''
+            $symbols = Join-Path $releaseDirectory "$env:BINARY.pdb"
+            Compress-Archive -LiteralPath $binary -DestinationPath (Join-Path $assetDirectory "$env:PACKAGE-$env:VERSION-$arch.zip") -CompressionLevel Optimal
+            Compress-Archive -LiteralPath $symbols -DestinationPath (Join-Path $assetDirectory "$env:PACKAGE-$env:VERSION-$arch.symbols.zip") -CompressionLevel Optimal
+            return
+          }
+
+          $assetName = "$env:PACKAGE-$env:VERSION-$env:OS_ARCH.tar.gz"
           Copy-Item $binary (Join-Path $assetDirectory $file)
 
           Push-Location $assetDirectory
@@ -281,6 +295,20 @@ jobs:
           pattern: release-assets-*
           path: release-assets
           merge-multiple: true
+
+      - name: Write checksums
+        if: ${{ needs.select-package.outputs.kind == 'activex' }}
+        shell: pwsh
+        working-directory: release-assets
+        run: |
+          # One file for every asset, as the MsRdpEx releases have: `<SHA256>  <file name>` per line.
+          $ErrorActionPreference = 'Stop'
+          # Hash every asset before creating the file, so the listing never includes `checksums` itself.
+          $lines = Get-ChildItem -File | Where-Object Name -ne 'checksums' | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash)  $($_.Name)"
+          }
+          $lines | Out-File -FilePath checksums -Encoding ascii
+          Get-Content checksums
 
       - name: Upload release assets
         env:
@@ -361,12 +389,13 @@ jobs:
           <!-- BEGIN prebuilt-binaries -->
           ## Prebuilt binaries
 
-          Prebuilt, checksummed archives of the IronRDP ActiveX control are attached to this release:
+          Prebuilt archives of the IronRDP ActiveX control are attached to this release, named like the MsRdpEx release assets:
 
           ${ASSET_LIST}
 
-          Each archive contains `ironrdpax.dll` for one Windows architecture and has a matching `.sha256` sidecar.
-          Use the archive matching the architecture of the process that hosts the control.
+          Each `.zip` contains `ironrdpax.dll` for one Windows architecture, and each `.symbols.zip` its `ironrdpax.pdb`.
+          The `checksums` file lists the SHA-256 hash of every asset.
+          Use the architecture of the process that hosts the control.
 
           ### Download, verify and register
 
@@ -374,9 +403,10 @@ jobs:
           $Asset = "<archive name from the list above>"
           $Base = "https://github.com/Devolutions/IronRDP/releases/download/${PACKAGE}-v${VERSION}"
           curl.exe -fLO "$Base/$Asset"
-          curl.exe -fLO "$Base/$Asset.sha256"
-          if ((Get-FileHash -Algorithm SHA256 $Asset).Hash.ToLowerInvariant() -ne (Get-Content "$Asset.sha256").Split(' ')[0]) { throw 'checksum mismatch' }
-          tar -xzf $Asset
+          curl.exe -fLO "$Base/checksums"
+          $Expected = (Select-String -LiteralPath checksums -SimpleMatch "  $Asset").Line.Split(' ')[0]
+          if ((Get-FileHash -Algorithm SHA256 $Asset).Hash -ne $Expected) { throw 'checksum mismatch' }
+          Expand-Archive $Asset -DestinationPath .
           regsvr32 .\ironrdpax.dll
           ```
 
@@ -393,7 +423,8 @@ jobs:
 
           # Build the asset list from the archives actually attached to this release, so it can never
           # drift from the build matrix (adding/renaming a target updates the notes automatically).
-          $assetList = (Get-ChildItem -Path release-assets -Filter *.tar.gz | Sort-Object Name | ForEach-Object { "- ``$($_.Name)``" }) -join "`n"
+          $assetFilter = if ($env:KIND -eq 'activex') { '*.zip' } else { '*.tar.gz' }
+          $assetList = (Get-ChildItem -Path release-assets -Filter $assetFilter | Sort-Object Name | ForEach-Object { "- ``$($_.Name)``" }) -join "`n"
 
           $block = $template.Replace('${PACKAGE}', $env:PACKAGE).Replace('${VERSION}', $env:VERSION).Replace('${ASSET_LIST}', $assetList)
 
