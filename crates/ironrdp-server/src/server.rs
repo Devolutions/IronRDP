@@ -1585,6 +1585,8 @@ pub struct RdpServer {
     heartbeat: Option<HeartbeatConfig>,
     /// See [`Self::enable_redraw_pacing`].
     redraw_interval: Option<Duration>,
+    /// See [`Self::enable_rtt_probes`].
+    rtt_probe_interval: Option<Duration>,
     /// Shared, not owned outright: under [`ConnectionPolicy::Preempt`] the live
     /// connection (which borrows `self` for the whole race) and a candidate's
     /// `on_accept` must both reach the handler. Reach it only through
@@ -3175,6 +3177,7 @@ impl RdpServer {
             autodetect_enabled: false,
             heartbeat: None,
             redraw_interval: None,
+            rtt_probe_interval: None,
             connection_handler: connection_handler.map(|h| Rc::new(RefCell::new(h))),
             recently_evicted: None,
             auto_reconnect_cookie: None,
@@ -3690,15 +3693,39 @@ impl RdpServer {
 
     /// Enable protocol-level auto-detect ([MS-RDPBCGR 2.2.14]).
     ///
-    /// Auto-detect uses lightweight Share Data PDUs on the IO channel,
+    /// Auto-detect uses lightweight PDUs on the MCS message channel,
     /// separate from the ECHO DVC. It supports bandwidth measurement
     /// in addition to RTT and works even when DVC is unavailable.
     ///
-    /// Send probes via [`ServerEvent::AutoDetectRttRequest`]. The display
-    /// backend reads the results through [`DisplayContext::autodetect`]. Each connection measures its own network
-    /// path, starting from scratch.
+    /// Send probes via [`ServerEvent::AutoDetectRttRequest`], or have each connection send them on a schedule with
+    /// [`Self::enable_rtt_probes`].
+    /// The display backend reads the results through [`DisplayContext::autodetect`].
+    /// Each connection measures its own network path, starting from scratch.
     pub fn enable_autodetect(&mut self) {
         self.autodetect_enabled = true;
+    }
+
+    /// Has each connection send an RTT probe every `interval`, for as long as it lasts (requires
+    /// [`Self::enable_autodetect`]).
+    ///
+    /// A probe is what [`ServerEvent::AutoDetectRttRequest`] sends: The RTT request, and the network characteristics
+    /// result and bandwidth measurement that the same tick drives.
+    /// The display backend reads the results the same way through [`DisplayContext::autodetect`].
+    /// The connection's own timer sends the probes, so there is no event to send and no probe for a connection that is
+    /// not running yet.
+    /// A client that did not join the message channel the requests ride gets none, and a tick that falls while a write
+    /// is queued is skipped.
+    /// Probes count as traffic for the heartbeat, so with [`Self::enable_heartbeat`] an interval shorter than its
+    /// period leaves no idle time for a heartbeat.
+    /// The interval also paces the bandwidth measurements, each of which stays open for a few ticks.
+    /// Without this call, probes are sent only when the application sends the event.
+    /// The event still works when this is on.
+    ///
+    /// See [`TimerConfig::rtt_probe_interval`].
+    ///
+    /// [`TimerConfig::rtt_probe_interval`]: ironrdp_server_session::TimerConfig::rtt_probe_interval
+    pub fn enable_rtt_probes(&mut self, interval: Duration) {
+        self.rtt_probe_interval = Some(interval);
     }
 
     /// Enable periodic Server Heartbeat PDUs (MS-RDPBCGR 2.2.16.1).
@@ -5905,17 +5932,20 @@ impl RdpServer {
         let mut cliprdr_interval = tokio::time::interval(CLIPRDR_DRIVE_TIMEOUTS_INTERVAL);
         cliprdr_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         cliprdr_interval.tick().await;
-        // The session owns the heartbeat and cookie timers, and spaces the redraws the client asks for when the pacing
-        // is on.
+        // The session owns the heartbeat, cookie and RTT probe timers, and spaces the redraws the client asks for when
+        // the pacing is on.
         // Each timer skips the ticks it misses rather than bursting after a stalled write.
-        // The heartbeat starts one period from now, and a cookie rotation that is already running keeps its deadline
-        // across a Deactivation-Reactivation Sequence.
+        // The heartbeat starts one period from now, and a cookie rotation or the RTT probes that are already running
+        // keep their deadline across a Deactivation-Reactivation Sequence.
         let mut timers = TimerConfig::default().with_cookie_rotation(AUTO_RECONNECT_COOKIE_UPDATE_INTERVAL);
         if let Some(heartbeat) = self.heartbeat {
             timers = timers.with_heartbeat(heartbeat);
         }
         if let Some(interval) = self.redraw_interval {
             timers = timers.with_redraw_interval(interval);
+        }
+        if let Some(interval) = self.rtt_probe_interval {
+            timers = timers.with_rtt_probe_interval(interval);
         }
         let clock = conn.clock;
         conn.stage
@@ -6069,7 +6099,8 @@ impl RdpServer {
                     }
                 } => {
                     // The session decides what is due: A heartbeat only when the connection was idle, a skipped tick
-                    // while a write is queued, the hourly cookie rotation, and a redraw that waited for its interval.
+                    // while a write is queued, the hourly cookie rotation, an RTT probe, and a redraw that waited for
+                    // its interval.
                     let outputs = conn
                         .stage
                         .handle_timeout(clock.now(), LinkState::new(queue.writes.get(), queue_idle))

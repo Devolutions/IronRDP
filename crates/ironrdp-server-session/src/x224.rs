@@ -430,6 +430,12 @@ impl Processor {
         encode_send_data_indication(self.user_channel_id, message_channel_id, user_data).map(Some)
     }
 
+    /// Whether [`drive_autodetect`](Self::drive_autodetect) has requests to send: Auto-detect is on and the client
+    /// joined the MCS message channel they ride.
+    pub(crate) fn can_drive_autodetect(&self) -> bool {
+        self.autodetect.is_some() && self.message_channel_id.is_some()
+    }
+
     /// Encodes the auto-detect requests due at an RTT probe tick, in the order they are sent: the
     /// RTT request, the network characteristics result, then a bandwidth measurement PDU.
     ///

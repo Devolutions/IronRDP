@@ -49,6 +49,24 @@ pub struct TimerConfig {
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
     pub redraw_interval: Option<Duration>,
+    /// How often the server probes the round-trip time of the connection.
+    /// Each probe is the Auto-Detect requests that
+    /// [`ServerActiveStage::drive_autodetect`](crate::ServerActiveStage::drive_autodetect) encodes, which
+    /// [`ServerActiveStage::handle_timeout`](crate::ServerActiveStage::handle_timeout) returns as
+    /// [`ServerActiveStageOutput::ResponseFrame`](crate::ServerActiveStageOutput::ResponseFrame)s.
+    ///
+    /// The server sends these for as long as the connection lasts ([MS-RDPBCGR] 1.3.9 Connect-Time and Continuous
+    /// Network Characteristics Detection).
+    /// Nothing runs when the stage has auto-detect off, or no message channel to send the requests on
+    /// ([MS-RDPBCGR] 2.2.14.3 Server Auto-Detect Request PDU).
+    /// A tick that falls while a write is queued is skipped, as the heartbeat's is, so a client that stops reading is
+    /// not sent a burst of probes, and the round trip a probe times doesn't include the wait in the queue.
+    /// The probes count as traffic for the heartbeat, so a period shorter than the heartbeat's leaves it no idle
+    /// interval.
+    /// A period of zero counts as one millisecond.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    pub rtt_probe_interval: Option<Duration>,
 }
 
 impl TimerConfig {
@@ -70,6 +88,13 @@ impl TimerConfig {
     #[must_use]
     pub fn with_redraw_interval(mut self, interval: Duration) -> Self {
         self.redraw_interval = Some(interval);
+        self
+    }
+
+    /// Probes the round-trip time every `interval`.
+    #[must_use]
+    pub fn with_rtt_probe_interval(mut self, interval: Duration) -> Self {
+        self.rtt_probe_interval = Some(interval);
         self
     }
 }
@@ -99,6 +124,7 @@ impl LinkState {
 pub(crate) struct Due {
     pub(crate) heartbeat: Option<HeartbeatConfig>,
     pub(crate) cookie: bool,
+    pub(crate) rtt_probe: bool,
     pub(crate) redraw: Option<InclusiveRectangle>,
 }
 
@@ -130,6 +156,12 @@ struct CookieTimer {
     due: MonotonicInstant,
 }
 
+#[derive(Debug)]
+struct RttProbeTimer {
+    period: Duration,
+    due: MonotonicInstant,
+}
+
 /// Spaces the redraws the client asks for.
 #[derive(Debug, Default)]
 struct RedrawPacer {
@@ -148,6 +180,7 @@ struct RedrawPacer {
 pub(crate) struct Schedule {
     heartbeat: Option<HeartbeatTimer>,
     cookie: Option<CookieTimer>,
+    rtt_probe: Option<RttProbeTimer>,
     redraw: Option<RedrawPacer>,
 }
 
@@ -155,18 +188,20 @@ impl Schedule {
     /// Starts the timers in `config` from `now`, each first due one period later.
     ///
     /// Starting them again, as a driver does when its loop begins anew after a Deactivation-Reactivation Sequence,
-    /// restarts the heartbeat, whose write counter belongs to the loop, and keeps the cookie rotation's deadline and the
-    /// redraw pacing, which belong to the connection.
+    /// restarts the heartbeat, whose write counter belongs to the loop, and keeps the deadlines of the cookie rotation
+    /// and the RTT probes, and the redraw pacing, which belong to the connection.
     /// A redraw that waits keeps its deadline, so a new interval applies from the next request on, and a `config`
     /// without a redraw interval drops it.
     ///
-    /// `heartbeat_supported` is whether the client advertised heartbeat support.
+    /// `heartbeat_supported` is whether the client advertised heartbeat support, and `autodetect_active` whether the
+    /// stage can send Auto-Detect requests.
     pub(crate) fn start(
         &mut self,
         now: MonotonicInstant,
         link: LinkState,
         config: TimerConfig,
         heartbeat_supported: bool,
+        autodetect_active: bool,
     ) {
         self.heartbeat = config.heartbeat.filter(|_| heartbeat_supported).map(|heartbeat| {
             // The Heartbeat PDU advertises the period, so it has to be the one the timer runs at.
@@ -194,6 +229,17 @@ impl Schedule {
                 },
             }
         });
+        let running = self.rtt_probe.take();
+        self.rtt_probe = config.rtt_probe_interval.filter(|_| autodetect_active).map(|period| {
+            let period = period.max(Duration::from_millis(1));
+            match running {
+                Some(timer) if timer.period == period => timer,
+                _ => RttProbeTimer {
+                    period,
+                    due: now.saturating_add(period),
+                },
+            }
+        });
         let running = self.redraw.take();
         self.redraw = config.redraw_interval.map(|interval| RedrawPacer {
             interval,
@@ -205,12 +251,13 @@ impl Schedule {
     pub(crate) fn poll_timeout(&self) -> Option<MonotonicInstant> {
         let heartbeat = self.heartbeat.as_ref().map(|timer| timer.due);
         let cookie = self.cookie.as_ref().map(|timer| timer.due);
+        let rtt_probe = self.rtt_probe.as_ref().map(|timer| timer.due);
         let redraw = self
             .redraw
             .as_ref()
             .and_then(|pacer| pacer.pending.as_ref())
             .map(|(_, due)| *due);
-        heartbeat.into_iter().chain(cookie).chain(redraw).min()
+        heartbeat.into_iter().chain(cookie).chain(rtt_probe).chain(redraw).min()
     }
 
     /// Runs every timer that is due at `now` and moves each one past `now`.
@@ -244,6 +291,15 @@ impl Schedule {
         {
             timer.due = next_after(now, timer.due, timer.period);
             due.cookie = true;
+        }
+
+        if let Some(timer) = self.rtt_probe.as_mut()
+            && timer.due <= now
+        {
+            timer.due = next_after(now, timer.due, timer.period);
+            // Skip the tick while a write is queued: The requests would wait behind it, and the round trip they time
+            // would include that wait.
+            due.rtt_probe = link.queue_idle;
         }
 
         if let Some(pacer) = self.redraw.as_mut()
