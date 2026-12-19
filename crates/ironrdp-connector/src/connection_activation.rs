@@ -842,7 +842,7 @@ fn create_client_confirm_active(
     Ok(ClientConfirmActive {
         originator_id: SERVER_CHANNEL_ID,
         pdu: DemandActive {
-            source_descriptor: "IRONRDP".to_owned(),
+            source_descriptor: b"IRONRDP\0".to_vec(),
             capability_sets: server_capability_sets,
         },
     })

@@ -2032,7 +2032,7 @@ mod tests {
             share_id,
             share_control_pdu: ShareControlPdu::ServerDemandActive(ServerDemandActive {
                 pdu: DemandActive {
-                    source_descriptor: "test".to_owned(),
+                    source_descriptor: b"test\0".to_vec(),
                     capability_sets,
                 },
             }),
