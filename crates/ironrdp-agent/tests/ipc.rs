@@ -671,6 +671,93 @@ fn session_info_prints_json_facts(
     assert_eq!(document, expected);
 }
 
+// oracle: mutant a `browser prompts` printer that drops a field, or JSON that renames one
+#[test]
+fn browser_prompts_print_each_question() {
+    use ironrdp_rpc::ipc::{BrowserPrompt, BrowserPrompts, BrowserScope, Payload, Request, Response};
+
+    let prompts = BrowserPrompts {
+        connected: true,
+        client_ui: true,
+        prompts: vec![BrowserPrompt {
+            id: 4,
+            tab: 2,
+            kind: "permission".to_owned(),
+            origin: "localhost:8080".to_owned(),
+            title: "localhost:8080 wants to show notifications".to_owned(),
+            message: String::new(),
+            default_value: String::new(),
+            permissions: vec!["show notifications".to_owned()],
+            scopes: vec![BrowserScope::Once],
+        }],
+    };
+    let reply = Response::Ok(Payload::BrowserPrompts(prompts));
+
+    let output = answer_one_request(
+        "browser-prompts",
+        &["browser", "prompts"],
+        Request::BrowserPrompts,
+        reply.clone(),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "browser channel: open; prompts come here"),
+        "{stdout}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "#4 permission tab 2 localhost:8080: show notifications [scopes: once]"),
+        "{stdout}"
+    );
+
+    let output = answer_one_request(
+        "browser-prompts-json",
+        &["browser", "--format", "json", "prompts"],
+        Request::BrowserPrompts,
+        reply,
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON output");
+    assert_eq!(json["client_ui"], true);
+    assert_eq!(json["prompts"][0]["id"], 4);
+    assert_eq!(json["prompts"][0]["permissions"][0], "show notifications");
+    assert_eq!(json["prompts"][0]["scopes"][0], "once");
+}
+
+// oracle: mutant a `browser answer` command line that drops or swaps the decision, scope or text
+#[test]
+fn browser_answer_sends_its_options() {
+    use ironrdp_rpc::ipc::{BrowserDecision, BrowserScope, Request, Response};
+
+    let output = answer_one_request(
+        "browser-answer",
+        &[
+            "browser",
+            "answer",
+            "--id",
+            "9",
+            "--decision",
+            "deny",
+            "--scope",
+            "session",
+            "--text",
+            "Grace",
+        ],
+        Request::BrowserAnswer {
+            id: 9,
+            decision: BrowserDecision::Deny,
+            scope: Some(BrowserScope::Session),
+            text: Some("Grace".to_owned()),
+        },
+        Response::ok(),
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
 fn announced_rail_windows() -> ironrdp_rpc::ipc::RailWindowList {
     ironrdp_rpc::ipc::RailWindowList {
         generation: 2,

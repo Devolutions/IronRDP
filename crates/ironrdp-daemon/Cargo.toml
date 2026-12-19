@@ -47,6 +47,7 @@ ironrdp-rail = { version = "0.4.0", path = "../ironrdp-rail" }
 sha2 = "0.10"
 # `NowClientConfig::client_capset` takes `now_proto_pdu::NowChannelCapsetMsg`, which `now-client` does not re-export.
 now-proto-pdu = "0.5"
+now-browser-pdu = { git = "https://github.com/Devolutions/now-libraries", rev = "a903a7c1d9208bdfbacaff1a99bbd95fc360a55d", features = ["std"] }
 
 [dev-dependencies]
 ironrdp-connector = { path = "../ironrdp-connector" }

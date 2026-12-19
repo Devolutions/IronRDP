@@ -44,6 +44,7 @@ use ironrdp_rdpdr_native::{
     FIRST_NAMED_DRIVE_DEVICE_ID, LogicalDriveWatcher, RedirectedDrive, WindowsRdpdrBackendFactory,
 };
 
+use crate::browser::BrowserEndpoint;
 use crate::ipc::{
     ClipboardFileEntry, ConnState, KeyFilter, KeyInput, MAX_CLIPBOARD_FILE_BYTES, MAX_CLIPBOARD_FILE_LIST_ENTRIES,
     MAX_KEY_BATCH_EVENTS, MAX_RAIL_RETAINED_EVENTS, MAX_UNICODE_TEXT_CHARS, NowDiagnostics, Payload, PenFrameRequest,
@@ -294,6 +295,9 @@ pub struct DaemonOptions {
     /// Composites the remote cursor into decoded frames when `true`, or emits separate pointer
     /// state updates for a frontend overlay when `false`.
     pointer_software_rendering: bool,
+    /// Accepts a remote browser's NOW-BROWSER channel, so that its prompts reach this daemon
+    /// instead of being drawn in the remote desktop.
+    browser_channel: bool,
 }
 
 impl Default for DaemonOptions {
@@ -304,6 +308,7 @@ impl Default for DaemonOptions {
             rdpdr_download_dir: None,
             smartcard: false,
             pointer_software_rendering: true,
+            browser_channel: true,
         }
     }
 }
@@ -348,6 +353,15 @@ impl DaemonOptions {
     #[must_use]
     pub fn with_smartcard(mut self, enabled: bool) -> Self {
         self.smartcard = enabled;
+        self
+    }
+
+    /// Configures whether sessions accept a remote browser's NOW-BROWSER channel.
+    ///
+    /// Defaults to `true`. Without it the browser draws its prompts in the remote desktop.
+    #[must_use]
+    pub fn with_browser_channel(mut self, enabled: bool) -> Self {
+        self.browser_channel = enabled;
         self
     }
 
@@ -397,6 +411,8 @@ pub struct Daemon {
     smartcard_default: bool,
     /// Whether the RDP session composites the remote cursor into decoded frames.
     pointer_software_rendering: bool,
+    /// Whether sessions accept a remote browser's NOW-BROWSER channel.
+    browser_channel: bool,
     #[cfg(windows)]
     rdpdr_backend_factory: Option<WindowsRdpdrBackendFactory>,
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -427,6 +443,8 @@ struct Session {
     /// advances or finishes; see `crate::clipboard::AgentCliprdrBackend`.
     clipboard_file_notify: Arc<tokio::sync::Notify>,
     now_endpoint: Arc<NowEndpoint>,
+    /// The remote browser's prompt channel, unless the daemon declines it.
+    browser_endpoint: Option<Arc<BrowserEndpoint>>,
     operations: OperationManager,
     /// Announces drives connected during the session (`DynamicDrives`) until the session ends.
     #[cfg(windows)]
@@ -833,6 +851,7 @@ impl Live {
 struct PreparedConnect {
     config: ironrdp_client::config::Config,
     now_endpoint: Arc<NowEndpoint>,
+    browser_endpoint: Option<Arc<BrowserEndpoint>>,
     certificate_rejection: Arc<Mutex<Option<CertificateRejection>>>,
     #[cfg(windows)]
     rdpdr_factory: Option<WindowsRdpdrBackendFactory>,
@@ -857,6 +876,7 @@ impl Daemon {
             rdpdr_download_dir,
             smartcard,
             pointer_software_rendering,
+            browser_channel,
             ..
         } = options;
         #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -914,6 +934,7 @@ impl Daemon {
             certificate_validation,
             smartcard_default,
             pointer_software_rendering,
+            browser_channel,
             #[cfg(windows)]
             rdpdr_backend_factory,
             #[cfg(windows)]
@@ -1015,6 +1036,13 @@ impl Daemon {
             Request::Disconnect => DaemonResponse::Single(self.disconnect()),
             Request::DisconnectMatching { server } => DaemonResponse::Single(self.disconnect_matching(Some(&server))),
             Request::Logoff => DaemonResponse::Single(self.logoff().await),
+            Request::BrowserPrompts => DaemonResponse::Single(self.browser_prompts()),
+            Request::BrowserAnswer {
+                id,
+                decision,
+                scope,
+                text,
+            } => DaemonResponse::Single(self.browser_answer(id, decision, scope, text)),
             Request::DaemonStop => DaemonResponse::Single(Response::ok()),
             Request::Status => DaemonResponse::Single(self.status()),
             Request::SessionInfo => DaemonResponse::Single(self.session_info()),
@@ -1114,6 +1142,16 @@ impl Daemon {
                 format!("failed to allocate NOW endpoint: {error}"),
             )
         })?;
+        let browser_endpoint = if self.browser_channel {
+            Some(BrowserEndpoint::new().map(Arc::new).map_err(|error| {
+                Response::typed_error(
+                    crate::ipc::AgentErrorCategory::Internal,
+                    format!("failed to allocate browser endpoint: {error}"),
+                )
+            })?)
+        } else {
+            None
+        };
         let certificate_validation = match properties.get::<&str>("ironrdp_certificate_validation") {
             None | Some("strict") => self.certificate_validation,
             Some(value) => {
@@ -1146,6 +1184,10 @@ impl Daemon {
             // Composite the remote cursor into the framebuffer by default so headless screenshots
             // include it, or emit separate pointer events when software rendering is disabled.
             .with_pointer_software_rendering(self.pointer_software_rendering);
+        let builder = match &browser_endpoint {
+            Some(endpoint) => builder.with_dvc_pipe_proxy(endpoint.dvc_proxy_info()),
+            None => builder,
+        };
         // Under strict validation, a certificate that fails is still accepted when the user has
         // pinned its exact fingerprint for this endpoint in the known-certificates store.
         // Entra RDS AAD connections forbid caller certificate-validation callbacks (AVD pins
@@ -1327,6 +1369,7 @@ impl Daemon {
         Ok(PreparedConnect {
             config,
             now_endpoint,
+            browser_endpoint,
             certificate_rejection,
             #[cfg(windows)]
             rdpdr_factory,
@@ -1365,6 +1408,7 @@ impl Daemon {
         let PreparedConnect {
             config,
             now_endpoint,
+            browser_endpoint,
             certificate_rejection,
             #[cfg(windows)]
             rdpdr_factory,
@@ -1525,6 +1569,7 @@ impl Daemon {
             clipboard_file_notify,
             operations: OperationManager::new(Arc::clone(&now_endpoint)),
             now_endpoint,
+            browser_endpoint,
             #[cfg(windows)]
             _drive_watcher: drive_watcher,
         };
@@ -1540,8 +1585,12 @@ impl Daemon {
         // The negotiator runs under the session's dispatch so its logs reach the session's log
         // buffer.
         tokio::spawn(
-            negotiate_until_session_ends(Arc::clone(&session.now_endpoint), consumer)
-                .with_subscriber(negotiator_dispatch),
+            negotiate_until_session_ends(
+                Arc::clone(&session.now_endpoint),
+                session.browser_endpoint.clone(),
+                consumer,
+            )
+            .with_subscriber(negotiator_dispatch),
         );
 
         info!(destination = %session.destination, "Started RDP session");
@@ -2737,6 +2786,50 @@ impl Daemon {
         }
     }
 
+    /// The session's browser endpoint, or the reply to send when there is none.
+    fn browser_endpoint(&self) -> Result<Option<Arc<BrowserEndpoint>>, Response> {
+        let state = self.state.lock().expect("daemon state poisoned");
+        let session = state.as_ref().ok_or_else(|| {
+            Response::typed_error(crate::ipc::AgentErrorCategory::Unavailable, "no active RDP session")
+        })?;
+        Ok(session.browser_endpoint.clone())
+    }
+
+    fn browser_prompts(&self) -> Response {
+        match self.browser_endpoint() {
+            Ok(endpoint) => Response::Ok(Payload::BrowserPrompts(
+                endpoint.map(|endpoint| endpoint.prompts()).unwrap_or_default(),
+            )),
+            Err(response) => response,
+        }
+    }
+
+    fn browser_answer(
+        &self,
+        id: u32,
+        decision: crate::ipc::BrowserDecision,
+        scope: Option<crate::ipc::BrowserScope>,
+        text: Option<String>,
+    ) -> Response {
+        let endpoint = match self.browser_endpoint() {
+            Ok(Some(endpoint)) => endpoint,
+            Ok(None) => {
+                return Response::typed_error(
+                    crate::ipc::AgentErrorCategory::Unavailable,
+                    "the daemon was started without the browser channel",
+                );
+            }
+            Err(response) => return response,
+        };
+        match endpoint.answer(id, decision, scope, text) {
+            Ok(()) => Response::ok(),
+            Err(error @ crate::browser::AnswerError::Disconnected) => {
+                Response::typed_error(crate::ipc::AgentErrorCategory::Unavailable, error.to_string())
+            }
+            Err(error) => Response::typed_error(crate::ipc::AgentErrorCategory::InvalidRequest, error.to_string()),
+        }
+    }
+
     fn now_diagnostics(&self) -> Response {
         let endpoint = match self
             .state
@@ -2775,11 +2868,22 @@ impl Daemon {
     }
 }
 
-/// Keeps the endpoint negotiated until the session's output consumer ends, which is when the
+/// Keeps the endpoints serving until the session's output consumer ends, which is when the
 /// session ends.
-async fn negotiate_until_session_ends(endpoint: Arc<NowEndpoint>, consumer: tokio::task::JoinHandle<()>) {
+async fn negotiate_until_session_ends(
+    endpoint: Arc<NowEndpoint>,
+    browser: Option<Arc<BrowserEndpoint>>,
+    consumer: tokio::task::JoinHandle<()>,
+) {
+    let browser = async {
+        match browser {
+            Some(browser) => browser.keep_connected().await,
+            None => core::future::pending().await,
+        }
+    };
     tokio::select! {
         () = endpoint.keep_negotiated() => {}
+        () = browser => {}
         _ = consumer => {}
     }
 }
@@ -3615,6 +3719,7 @@ mod tests {
             clipboard_file_notify: Arc::new(tokio::sync::Notify::new()),
             operations: OperationManager::new(Arc::clone(&now_endpoint)),
             now_endpoint,
+            browser_endpoint: None,
             #[cfg(windows)]
             _drive_watcher: None,
         });
@@ -3882,7 +3987,7 @@ mod tests {
 
         tokio::time::timeout(
             Duration::from_secs(10),
-            negotiate_until_session_ends(endpoint, consumer),
+            negotiate_until_session_ends(endpoint, None, consumer),
         )
         .await
         .expect("the negotiator must end with the session's output consumer");
