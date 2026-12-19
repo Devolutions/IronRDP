@@ -186,6 +186,7 @@ async fn run_remote_app_session(frames: Vec<Vec<u8>>, launch: Option<ExecutePdu>
         rail_execute_result_callback: None,
         initial_rail_execute: RefCell::new(launch),
         held_layout: HeldLayout::default(),
+        stats: Rc::new(crate::stats::SessionStats::default()),
         input_events_rx: RefCell::new(Some(input_events_rx)),
         rdp_reader: RefCell::new(Some((reader, BytesMut::new()))),
         clipboard: RefCell::new(Some(None)),

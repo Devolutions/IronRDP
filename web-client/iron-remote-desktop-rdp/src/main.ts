@@ -340,6 +340,13 @@ export function railExecute(app: RemoteApp): Extension {
     return new Extension('rail_execute', { ...app });
 }
 
+// --- Session statistics ---
+
+/** Asks the session for its figures so far, through `invokeExtension`: see README.md, Session statistics. */
+export function stats(): Extension {
+    return new Extension('stats', null);
+}
+
 // --- RDCleanPath ---
 
 export { RDCleanPathErrorCode } from './RDCleanPathErrorCode';
