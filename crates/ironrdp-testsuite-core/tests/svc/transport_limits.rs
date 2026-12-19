@@ -1,11 +1,8 @@
 use core::error::Error as _;
 
-use bitflags as _;
 use ironrdp_core::{DecodeError, DecodeErrorKind};
 use ironrdp_pdu::gcc::ChannelName;
 use ironrdp_pdu::{PduError, PduErrorKind, PduResult, pdu_other_err};
-#[cfg(feature = "rdpsec")]
-use ironrdp_rdpsec as _;
 use ironrdp_svc::{StaticVirtualChannel, SvcMessage, SvcProcessor};
 
 const FIRST: u32 = 1;
