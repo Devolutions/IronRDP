@@ -226,11 +226,13 @@ impl ServerActiveStage {
     ///
     /// Call it when the driver's loop for the connection starts.
     /// A second call restarts the heartbeat, whose write counter belongs to the loop.
-    /// It keeps the deadline of a cookie rotation that is already running with the same period, and a redraw that waits
-    /// with its deadline, unless `config` has no redraw interval, which drops it.
+    /// It keeps the deadline of a cookie rotation or of the RTT probes that is already running with the same period,
+    /// and a redraw that waits with its deadline, unless `config` has no redraw interval, which drops it.
     pub fn start_timers(&mut self, now: MonotonicInstant, link: LinkState, config: TimerConfig) {
         let heartbeat_supported = self.client_supports_heartbeat();
-        self.schedule.start(now, link, config, heartbeat_supported);
+        let autodetect_active = self.x224_processor.can_drive_autodetect();
+        self.schedule
+            .start(now, link, config, heartbeat_supported, autodetect_active);
     }
 
     /// The next instant at which [`handle_timeout`](Self::handle_timeout) should be called, or `None` when no timer
@@ -248,7 +250,8 @@ impl ServerActiveStage {
     /// A heartbeat whose tick fell while a write was queued is skipped, and is due again one period later.
     /// A redraw that comes due while a write is queued waits for the queue to drain, and at most one more redraw
     /// interval.
-    /// Fails when a Heartbeat PDU cannot be encoded.
+    /// An RTT probe that comes due returns the frames [`drive_autodetect`](Self::drive_autodetect) encodes.
+    /// Fails when a Heartbeat PDU or an Auto-Detect request cannot be encoded.
     pub fn handle_timeout(
         &mut self,
         now: MonotonicInstant,
@@ -263,6 +266,9 @@ impl ServerActiveStage {
         }
         if due.cookie {
             outputs.push(ServerActiveStageOutput::RotateAutoReconnectCookie);
+        }
+        if due.rtt_probe {
+            outputs.extend(self.drive_autodetect(now)?);
         }
         outputs.extend(due.redraw.map(ServerActiveStageOutput::Redraw));
         Ok(outputs)

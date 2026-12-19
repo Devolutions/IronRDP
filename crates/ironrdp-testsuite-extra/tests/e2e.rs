@@ -8923,6 +8923,26 @@ where
     }
 }
 
+/// Reads server PDUs until an RTT Measure Request ([MS-RDPBCGR] 2.2.14.1.1) comes on the message channel, and returns
+/// its sequence number.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+async fn read_rtt_request<S>(framed: &mut Framed<TokioStream<S>>, message_channel_id: u16) -> u16
+where
+    S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
+{
+    loop {
+        let (_, frame) = framed.read_pdu().await.expect("read server PDU");
+        if let Ok(indication) = pdu::mcs::decode_send_data_indication(&frame)
+            && indication.channel_id == message_channel_id
+            && let Ok(request) = decode::<pdu::rdp::autodetect::AutoDetectReqPdu>(indication.user_data)
+            && let pdu::rdp::autodetect::AutoDetectRequest::RttRequest { sequence_number, .. } = request.request
+        {
+            return sequence_number;
+        }
+    }
+}
+
 struct WriteGate<S> {
     inner: S,
     paused: Arc<AtomicBool>,
@@ -9011,6 +9031,91 @@ async fn idle_heartbeats_continue_after_a_queued_heartbeat_is_written() {
     )
     .await
     .expect("heartbeat test finished");
+}
+
+// oracle: spec MS-RDPBCGR §1.3.9 (Continuous Auto-Detection: the server sends RTT Measure Requests after the connection
+// sequence), §2.2.14.1.1 (each request carries a sequence number)
+// oracle: mutant sending probes only for the application's `AutoDetectRttRequest` event, or the same sequence number
+// twice
+#[tokio::test]
+async fn a_server_that_enables_rtt_probes_sends_them_without_events() {
+    let (mut server, _display_tx) = hybrid_server();
+    server.enable_autodetect();
+    server.enable_rtt_probes(Duration::from_millis(100));
+    let handle = server.handle().clone();
+
+    let local = tokio::task::LocalSet::new();
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        local.run_until(async {
+            let server_task = tokio::task::spawn_local(async move { server.run().await });
+            let addr = handle
+                .local_addr()
+                .await
+                .expect("local address")
+                .expect("listener bound");
+            let (mut framed, result) = connect_client_with(
+                addr,
+                |client_addr| connector::ClientConnector::new(hybrid_client_config(), client_addr),
+                |stream| stream,
+            )
+            .await
+            .expect("connect");
+            let channel_id = result.message_channel_id.expect("message channel");
+
+            let first = tokio::time::timeout(Duration::from_secs(3), read_rtt_request(&mut framed, channel_id))
+                .await
+                .expect("a probe arrives although the application sent no event");
+            let second = tokio::time::timeout(Duration::from_secs(3), read_rtt_request(&mut framed, channel_id))
+                .await
+                .expect("the next probe arrives");
+            assert_ne!(first, second, "each probe has its own sequence number");
+            server_task.abort();
+        }),
+    )
+    .await
+    .expect("RTT probe test finished");
+}
+
+// oracle: mutant starting the probe timer without `enable_rtt_probes`, which sends probes the application did not ask
+// for
+#[tokio::test]
+async fn a_server_without_rtt_probes_sends_none_on_its_own() {
+    let (mut server, _display_tx) = hybrid_server();
+    server.enable_autodetect();
+    let handle = server.handle().clone();
+
+    let local = tokio::task::LocalSet::new();
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        local.run_until(async {
+            let server_task = tokio::task::spawn_local(async move { server.run().await });
+            let addr = handle
+                .local_addr()
+                .await
+                .expect("local address")
+                .expect("listener bound");
+            let (mut framed, result) = connect_client_with(
+                addr,
+                |client_addr| connector::ClientConnector::new(hybrid_client_config(), client_addr),
+                |stream| stream,
+            )
+            .await
+            .expect("connect");
+            let channel_id = result.message_channel_id.expect("message channel");
+
+            // The probe interval of the test above is 100 ms, so a window of seven of them is long enough to see one.
+            let probe =
+                tokio::time::timeout(Duration::from_millis(700), read_rtt_request(&mut framed, channel_id)).await;
+            assert!(
+                probe.is_err(),
+                "a probe arrived with no event and no probe interval: {probe:?}"
+            );
+            server_task.abort();
+        }),
+    )
+    .await
+    .expect("no-probe test finished");
 }
 
 // oracle: spec MS-RDPBCGR §1.3.10, §2.2.16.1
