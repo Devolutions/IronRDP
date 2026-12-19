@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to (re)build binaries for (e.g. ironrdp-agent-v0.1.0)"
+        description: "Release tag to (re)build binaries for (e.g. ironrdp-agent-v0.1.0 or ironrdp-activex-v0.1.0)"
         required: true
         type: string
 
@@ -31,27 +31,54 @@ jobs:
     outputs:
       package: ${{ steps.select.outputs.package }}
       version: ${{ steps.select.outputs.version }}
+      # The file the build produces: the executable name for a CLI, the DLL name for the ActiveX control.
+      binary: ${{ steps.select.outputs.binary }}
+      # Appended to `binary` on Windows; Linux and macOS executables have none.
+      windows_extension: ${{ steps.select.outputs.windows_extension }}
+      kind: ${{ steps.select.outputs.kind }}
+      matrix: ${{ steps.select.outputs.matrix }}
 
     steps:
-      - name: Select released CLI
+      - name: Select released package
         id: select
         env:
           TAG_NAME: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
+          # `target` is each runner's native triple; it is passed to cargo (see the build step) so a
+          # runner/target mismatch fails the build loudly instead of silently mislabeling an asset.
+          # `os_arch` is the friendly, triple-free label used for the asset and artifact names.
+          windows='{"runner":"windows-2022","target":"x86_64-pc-windows-msvc","os_arch":"windows-x64"},{"runner":"windows-11-arm","target":"aarch64-pc-windows-msvc","os_arch":"windows-arm64"}'
+          unix='{"runner":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","os_arch":"linux-x64"},{"runner":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu","os_arch":"linux-arm64"},{"runner":"macos-15-intel","target":"x86_64-apple-darwin","os_arch":"macos-x64","macos_deployment_target":"10.13"},{"runner":"macos-15","target":"aarch64-apple-darwin","os_arch":"macos-arm64","macos_deployment_target":"11.0"}'
+
           case "$TAG_NAME" in
-            ironrdp-agent-v*)
-              package=ironrdp-agent
+            ironrdp-agent-v*|ironrdp-viewer-v*)
+              package="${TAG_NAME%-v*}"
+              binary="$package"
+              windows_extension=.exe
+              kind=cli
+              targets="$windows,$unix"
               ;;
-            ironrdp-viewer-v*)
-              package=ironrdp-viewer
+            ironrdp-activex-v*)
+              # A COM server DLL, which only Windows hosts load.
+              package=ironrdp-activex
+              binary=ironrdpax
+              windows_extension=.dll
+              kind=activex
+              targets="$windows"
               ;;
             *)
               exit 0
               ;;
           esac
 
-          echo "package=$package" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG_NAME#"$package-v"}" >> "$GITHUB_OUTPUT"
+          {
+            echo "package=$package"
+            echo "version=${TAG_NAME#"$package-v"}"
+            echo "binary=$binary"
+            echo "windows_extension=$windows_extension"
+            echo "kind=$kind"
+            echo "matrix={\"include\":[$targets]}"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     name: Build ${{ needs.select-package.outputs.package }} [${{ matrix.target }}]
@@ -60,31 +87,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
-      matrix:
-        # `target` is each runner's native triple; it is passed to cargo (see the build step) so a
-        # runner/target mismatch fails the build loudly instead of silently mislabeling an asset.
-        # `os_arch` is the friendly, triple-free label used for the asset and artifact names.
-        include:
-          - runner: windows-2022
-            target: x86_64-pc-windows-msvc
-            os_arch: windows-x64
-          - runner: windows-11-arm
-            target: aarch64-pc-windows-msvc
-            os_arch: windows-arm64
-          - runner: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            os_arch: linux-x64
-          - runner: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
-            os_arch: linux-arm64
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-            os_arch: macos-x64
-            macos_deployment_target: '10.13'
-          - runner: macos-15
-            target: aarch64-apple-darwin
-            os_arch: macos-arm64
-            macos_deployment_target: '11.0'
+      # The targets of the released package, chosen in `select-package`.
+      matrix: ${{ fromJSON(needs.select-package.outputs.matrix) }}
 
     steps:
       # Keep the runner's logical paths intact for checkout, caching, artifacts and post steps.
@@ -203,6 +207,8 @@ jobs:
 
       - name: Build release binary
         shell: pwsh
+        env:
+          PACKAGE: ${{ needs.select-package.outputs.package }}
         run: |
           if ($env:RUNNER_OS -eq 'Windows') {
             $env:RUSTFLAGS = '-C target-feature=+crt-static'
@@ -216,29 +222,48 @@ jobs:
           }
 
           rustup target add '${{ matrix.target }}'
-          cargo build --locked --release --target '${{ matrix.target }}' --package '${{ needs.select-package.outputs.package }}'
+          cargo build --locked --release --target '${{ matrix.target }}' --package $env:PACKAGE
+          if ($LASTEXITCODE) { throw "cargo build failed with exit code $LASTEXITCODE" }
 
       - name: Package binary
         shell: pwsh
         env:
           PACKAGE: ${{ needs.select-package.outputs.package }}
           VERSION: ${{ needs.select-package.outputs.version }}
+          BINARY: ${{ needs.select-package.outputs.binary }}
+          WINDOWS_EXTENSION: ${{ needs.select-package.outputs.windows_extension }}
+          KIND: ${{ needs.select-package.outputs.kind }}
           TARGET: ${{ matrix.target }}
           OS_ARCH: ${{ matrix.os_arch }}
         run: |
-          $extension = if ($env:RUNNER_OS -eq 'Windows') { '.exe' } else { '' }
-          $binary = Join-Path (Join-Path (Join-Path 'target' $env:TARGET) 'release') "$env:PACKAGE$extension"
-          $assetName = "$env:PACKAGE-$env:VERSION-$env:OS_ARCH.tar.gz"
+          $ErrorActionPreference = 'Stop'
+          $extension = if ($env:RUNNER_OS -eq 'Windows') { $env:WINDOWS_EXTENSION } else { '' }
+          $file = "$env:BINARY$extension"
+          $releaseDirectory = Join-Path (Join-Path 'target' $env:TARGET) 'release'
+          $binary = Join-Path $releaseDirectory $file
           $assetDirectory = 'release-assets'
 
           New-Item -ItemType Directory -Force -Path $assetDirectory | Out-Null
-          Copy-Item $binary (Join-Path $assetDirectory "$env:PACKAGE$extension")
+
+          if ($env:KIND -eq 'activex') {
+            # Named and laid out like the MsRdpEx release assets: `<name>-<version>-<arch>.zip` with the DLL at
+            # its root, `<name>-<version>-<arch>.symbols.zip` with the PDB, and one `checksums` file per release,
+            # written in the publish job.
+            $arch = $env:OS_ARCH -replace '^windows-', ''
+            $symbols = Join-Path $releaseDirectory "$env:BINARY.pdb"
+            Compress-Archive -LiteralPath $binary -DestinationPath (Join-Path $assetDirectory "$env:PACKAGE-$env:VERSION-$arch.zip") -CompressionLevel Optimal
+            Compress-Archive -LiteralPath $symbols -DestinationPath (Join-Path $assetDirectory "$env:PACKAGE-$env:VERSION-$arch.symbols.zip") -CompressionLevel Optimal
+            return
+          }
+
+          $assetName = "$env:PACKAGE-$env:VERSION-$env:OS_ARCH.tar.gz"
+          Copy-Item $binary (Join-Path $assetDirectory $file)
 
           Push-Location $assetDirectory
-          tar -czf $assetName "$env:PACKAGE$extension"
+          tar -czf $assetName $file
           $hash = (Get-FileHash -Algorithm SHA256 $assetName).Hash.ToLowerInvariant()
           "$hash  $assetName" | Set-Content -NoNewline -Encoding ascii "$assetName.sha256"
-          Remove-Item "$env:PACKAGE$extension"
+          Remove-Item $file
           Pop-Location
 
       - name: Upload release asset
@@ -271,6 +296,20 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - name: Write checksums
+        if: ${{ needs.select-package.outputs.kind == 'activex' }}
+        shell: pwsh
+        working-directory: release-assets
+        run: |
+          # One file for every asset, as the MsRdpEx releases have: `<SHA256>  <file name>` per line.
+          $ErrorActionPreference = 'Stop'
+          # Hash every asset before creating the file, so the listing never includes `checksums` itself.
+          $lines = Get-ChildItem -File | Where-Object Name -ne 'checksums' | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash)  $($_.Name)"
+          }
+          $lines | Out-File -FilePath checksums -Encoding ascii
+          Get-Content checksums
+
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -286,6 +325,7 @@ jobs:
           TAG_NAME: ${{ github.event.release.tag_name || inputs.tag }}
           PACKAGE: ${{ needs.select-package.outputs.package }}
           VERSION: ${{ needs.select-package.outputs.version }}
+          KIND: ${{ needs.select-package.outputs.kind }}
         run: |
           $ErrorActionPreference = 'Stop'
 
@@ -339,14 +379,52 @@ jobs:
           - macOS archives target macOS 10.13 or later on Intel and macOS 11.0 or later on Apple Silicon.
 
           Assets are attached to this release (tag `${PACKAGE}-v${VERSION}`). Don't rely on the `latest` release URL:
-          releases are tagged per package (`ironrdp-agent-v*`, `ironrdp-viewer-v*`), so `latest` may resolve
-          to the other package.
+          releases are tagged per package (`ironrdp-agent-v*`, `ironrdp-viewer-v*`, `ironrdp-activex-v*`), so `latest`
+          may resolve to another package.
           <!-- END prebuilt-binaries -->
           '@
 
+          if ($env:KIND -eq 'activex') {
+            $template = @'
+          <!-- BEGIN prebuilt-binaries -->
+          ## Prebuilt binaries
+
+          Prebuilt archives of the IronRDP ActiveX control are attached to this release, named like the MsRdpEx release assets:
+
+          ${ASSET_LIST}
+
+          Each `.zip` contains `ironrdpax.dll` for one Windows architecture, and each `.symbols.zip` its `ironrdpax.pdb`.
+          The `checksums` file lists the SHA-256 hash of every asset.
+          Use the architecture of the process that hosts the control.
+
+          ### Download, verify and register
+
+          ```powershell
+          $Asset = "<archive name from the list above>"
+          $Base = "https://github.com/Devolutions/IronRDP/releases/download/${PACKAGE}-v${VERSION}"
+          curl.exe -fLO "$Base/$Asset"
+          curl.exe -fLO "$Base/checksums"
+          $Expected = (Select-String -LiteralPath checksums -SimpleMatch "  $Asset").Line.Split(' ')[0]
+          if ((Get-FileHash -Algorithm SHA256 $Asset).Hash -ne $Expected) { throw 'checksum mismatch' }
+          Expand-Archive $Asset -DestinationPath .
+          regsvr32 .\ironrdpax.dll
+          ```
+
+          Registration is needed only for hosts that create the control by its ProgID or CLSID; see the
+          [crate README](https://github.com/Devolutions/IronRDP/tree/${PACKAGE}-v${VERSION}/crates/ironrdp-activex) for
+          hosting it, including with MsRdpEx.
+
+          Assets are attached to this release (tag `${PACKAGE}-v${VERSION}`). Don't rely on the `latest` release URL:
+          releases are tagged per package (`ironrdp-agent-v*`, `ironrdp-viewer-v*`, `ironrdp-activex-v*`), so `latest`
+          may resolve to another package.
+          <!-- END prebuilt-binaries -->
+          '@
+          }
+
           # Build the asset list from the archives actually attached to this release, so it can never
           # drift from the build matrix (adding/renaming a target updates the notes automatically).
-          $assetList = (Get-ChildItem -Path release-assets -Filter *.tar.gz | Sort-Object Name | ForEach-Object { "- ``$($_.Name)``" }) -join "`n"
+          $assetFilter = if ($env:KIND -eq 'activex') { '*.zip' } else { '*.tar.gz' }
+          $assetList = (Get-ChildItem -Path release-assets -Filter $assetFilter | Sort-Object Name | ForEach-Object { "- ``$($_.Name)``" }) -join "`n"
 
           $block = $template.Replace('${PACKAGE}', $env:PACKAGE).Replace('${VERSION}', $env:VERSION).Replace('${ASSET_LIST}', $assetList)
 

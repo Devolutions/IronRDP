@@ -1,7 +1,6 @@
 [package]
 name = "ironrdp-activex"
 version = "0.1.0"
-publish = false
 readme = "README.md"
 description = "Windows COM Automation server foundation for IronRDP"
 edition.workspace = true
@@ -92,3 +91,7 @@ embed-resource = "3.0"
 
 [lints]
 workspace = true
+
+[package.metadata.release]
+# Each release gets a GitHub Release, to which release-binaries.yml attaches prebuilt Windows DLLs.
+github-release = true
