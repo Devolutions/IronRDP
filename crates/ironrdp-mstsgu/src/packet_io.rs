@@ -36,6 +36,13 @@ pub(crate) trait GatewayIo: AsyncRead + AsyncWrite + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Unpin + ?Sized> GatewayIo for T {}
 
 pub(crate) type GatewayStream = Box<dyn GatewayIo + Send + 'static>;
+
+/// A connection to the gateway and the channel binding of its TLS session, if any.
+pub(crate) struct BoundGatewayStream {
+    pub(crate) io: GatewayStream,
+    /// The `tls-server-end-point` channel binding of the gateway certificate on this connection.
+    pub(crate) tls_server_end_point: Option<Vec<u8>>,
+}
 type RdgBody = BoxBody<Bytes, Infallible>;
 
 const MAX_AUTH_RESPONSE_SIZE: usize = 16 * 1024;
@@ -141,6 +148,8 @@ struct RdgRequestContext<'a> {
     connection_id: &'a str,
     target: &'a GwConnectTarget,
     websocket_upgrade: bool,
+    /// Channel binding of the TLS connection this request goes out on.
+    tls_server_end_point: Option<&'a [u8]>,
 }
 
 /// Session cookies returned by an RD Gateway or its load balancer.
@@ -359,7 +368,7 @@ pub(crate) async fn open_rpch_gateway_stream(
         certificate_validation_callback,
     )
     .await?;
-    Ok((stream, client_addr))
+    Ok((stream.io, client_addr))
 }
 
 pub(crate) async fn upgrade_gateway_tls(
@@ -368,24 +377,28 @@ pub(crate) async fn upgrade_gateway_tls(
     gw_endpoint: &str,
     certificate_validation: CertificateValidation,
     certificate_validation_callback: Option<CertificateValidationCallback>,
-) -> Result<GatewayStream, Error> {
-    let (stream, _) = match select_gateway_tls_upgrade(certificate_validation, certificate_validation_callback) {
-        GatewayTlsUpgrade::CertificateValidation(certificate_validation) => {
-            ironrdp_tls::upgrade_with_certificate_validation(stream, gw_host, certificate_validation).await
+) -> Result<BoundGatewayStream, Error> {
+    let (stream, certificate) =
+        match select_gateway_tls_upgrade(certificate_validation, certificate_validation_callback) {
+            GatewayTlsUpgrade::CertificateValidation(certificate_validation) => {
+                ironrdp_tls::upgrade_with_certificate_validation(stream, gw_host, certificate_validation).await
+            }
+            GatewayTlsUpgrade::CertificateValidationCallback(certificate_validation_callback) => {
+                ironrdp_tls::upgrade_with_certificate_validation_callback_for_endpoint(
+                    stream,
+                    gw_host,
+                    gw_endpoint,
+                    certificate_validation_callback,
+                )
+                .await
+            }
         }
-        GatewayTlsUpgrade::CertificateValidationCallback(certificate_validation_callback) => {
-            ironrdp_tls::upgrade_with_certificate_validation_callback_for_endpoint(
-                stream,
-                gw_host,
-                gw_endpoint,
-                certificate_validation_callback,
-            )
-            .await
-        }
-    }
-    .map_err(|e| custom_err!("tls connect", e))?;
+        .map_err(|e| custom_err!("tls connect", e))?;
 
-    Ok(Box::new(stream))
+    Ok(BoundGatewayStream {
+        io: Box::new(stream),
+        tls_server_end_point: crate::channel_binding::tls_server_end_point(&certificate),
+    })
 }
 
 pub(crate) fn parse_gateway_endpoint(endpoint: &str) -> Result<GatewayEndpoint, Error> {
@@ -863,7 +876,7 @@ fn select_gateway_tls_upgrade(
 }
 
 async fn open_transport_with_out_stream<F, Fut>(
-    out_stream: GatewayStream,
+    out_stream: BoundGatewayStream,
     client_addr: core::net::SocketAddr,
     gw_host: &str,
     target: &GwConnectTarget,
@@ -871,11 +884,11 @@ async fn open_transport_with_out_stream<F, Fut>(
 ) -> Result<(GatewayTransport, core::net::SocketAddr), Error>
 where
     F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<GatewayStream, Error>>,
+    Fut: Future<Output = Result<BoundGatewayStream, Error>>,
 {
     let connection_id = format!("{{{}}}", uuid::Uuid::new_v4());
     let spn = format!("HTTP/{gw_host}");
-    let out_io = hyper_util::rt::tokio::TokioIo::new(out_stream);
+    let out_io = hyper_util::rt::tokio::TokioIo::new(out_stream.io);
     let (mut out_sender, out_conn) = hyper::client::conn::http1::handshake(out_io)
         .await
         .map_err(|e| custom_err!("http/1 out handshake", e))?;
@@ -903,6 +916,7 @@ where
         connection_id: &connection_id,
         target,
         websocket_upgrade: true,
+        tls_server_end_point: out_stream.tls_server_end_point.as_deref(),
     };
     let authenticated = authenticated_rdg_request(&mut out_sender, &context, &spn, &mut cookies, None).await?;
     let session_authentication = authenticated.session_authentication;
@@ -977,13 +991,18 @@ pub(crate) async fn open_test_transport(
         .parse()
         .map_err(|e| custom_err!("parse test client address", e))?;
     open_transport_with_out_stream(
-        Box::new(out_stream),
+        BoundGatewayStream {
+            io: Box::new(out_stream),
+            tls_server_end_point: None,
+        },
         client_addr,
         "gateway.test",
         &target,
         move || async move {
-            let stream: GatewayStream = Box::new(in_stream);
-            Ok(stream)
+            Ok(BoundGatewayStream {
+                io: Box::new(in_stream),
+                tls_server_end_point: None,
+            })
         },
     )
     .await
@@ -995,7 +1014,7 @@ pub(crate) async fn open_test_transport(
     reason = "carries both established dual HTTP channel states"
 )]
 async fn open_in_channel(
-    in_stream: GatewayStream,
+    in_stream: BoundGatewayStream,
     gw_host: &str,
     target: &GwConnectTarget,
     connection_id: &str,
@@ -1007,7 +1026,7 @@ async fn open_in_channel(
     out_conn: tokio::task::JoinHandle<()>,
     session_authentication: GwSessionAuthentication,
 ) -> Result<PacketIo, Error> {
-    let in_io = hyper_util::rt::tokio::TokioIo::new(in_stream);
+    let in_io = hyper_util::rt::tokio::TokioIo::new(in_stream.io);
     let (mut in_sender, in_conn) = hyper::client::conn::http1::handshake(in_io)
         .await
         .map_err(|e| custom_err!("http/1 in handshake", e))?;
@@ -1023,6 +1042,7 @@ async fn open_in_channel(
         connection_id,
         target,
         websocket_upgrade: false,
+        tls_server_end_point: in_stream.tls_server_end_point.as_deref(),
     };
     let authenticated =
         authenticated_rdg_request(&mut in_sender, &context, spn, cookies, Some(session_authentication)).await?;
@@ -1133,6 +1153,7 @@ async fn authenticated_rdg_request(
         let smart_card = context.target.smart_card.clone();
         let sspi_backend = context.target.sspi_backend;
         let target_name = spn.to_owned();
+        let tls_server_end_point = context.tls_server_end_point.map(<[u8]>::to_vec);
         let step = if requested_session_authentication.is_none()
             && http_auth.is_none()
             && smart_card.is_none()
@@ -1154,12 +1175,13 @@ async fn authenticated_rdg_request(
         } else {
             let (auth, step) = run_http_auth(move || {
                 let refs: Vec<&str> = challenges.iter().map(String::as_str).collect();
-                GatewayHttpAuth::from_challenges(
+                GatewayHttpAuth::from_challenges_with_channel_binding(
                     sspi_backend,
                     &user,
                     &pass,
                     smart_card.as_deref(),
                     Some(target_name),
+                    tls_server_end_point.as_deref(),
                     &refs,
                 )
             })

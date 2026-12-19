@@ -167,6 +167,207 @@ async fn callback_validates_both_dual_http_gateway_tls_connections() {
     server.await.expect("dual-HTTP server task");
 }
 
+/// The gateway's half of an NTLM sign-in on one connection that requires Extended Protection.
+///
+/// It accepts the AUTHENTICATE message only if it carries the binding of the gateway's TLS certificate.
+struct ProtectedGateway {
+    ntlm: sspi::Ntlm,
+    credentials: Option<sspi::AuthIdentityBuffers>,
+    binding_hash: [u8; 16],
+    signed_in: bool,
+}
+
+impl ProtectedGateway {
+    fn new() -> Self {
+        use sha2::Digest as _;
+        use sspi::Sspi as _;
+
+        let pem = include_str!("../../ironrdp-tls/tests/certs/server-cert.pem");
+        let body: String = pem.lines().filter(|line| !line.starts_with("-----")).collect();
+        let der = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body).expect("fixture is base64");
+        let application = [b"tls-server-end-point:".as_slice(), &sha2::Sha256::digest(&der)].concat();
+        // MsvAvChannelBindings is the MD5 hash of a gss_channel_bindings_struct, here with empty initiator and acceptor
+        // addresses.
+        let mut bindings = Vec::new();
+        for field in [0u32, 0, 0, 0, u32::try_from(application.len()).expect("short")] {
+            bindings.extend_from_slice(&field.to_le_bytes());
+        }
+        bindings.extend_from_slice(&application);
+        let binding_hash = <md5::Md5 as md5::Digest>::digest(&bindings).into();
+
+        let mut ntlm = sspi::Ntlm::new();
+        let identity = sspi::AuthIdentity {
+            username: sspi::Username::parse("user").expect("username"),
+            password: "pass".to_owned().into(),
+        };
+        let credentials = ntlm
+            .acquire_credentials_handle()
+            .with_credential_use(sspi::CredentialUse::Inbound)
+            .with_auth_data(&identity)
+            .execute(&mut ntlm)
+            .expect("gateway credentials")
+            .credentials_handle;
+        Self {
+            ntlm,
+            credentials,
+            binding_hash,
+            signed_in: false,
+        }
+    }
+
+    /// The response that continues or refuses the sign-in, or `None` once this connection is signed in.
+    fn sign_in(&mut self, request: &Request<hyper::body::Incoming>) -> Option<Response<TestBody>> {
+        use sspi::{Sspi as _, SspiImpl as _};
+
+        if self.signed_in {
+            return None;
+        }
+        let authorization = request
+            .headers()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok());
+        let Some(token) = authorization.and_then(|value| value.strip_prefix("NTLM ")) else {
+            return Some(challenge("NTLM".to_owned()));
+        };
+        let token = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, token).expect("base64 token");
+        if token.get(8) == Some(&3) {
+            // The NTLMv2 response in an AUTHENTICATE message carries the binding hash in plain text.
+            self.signed_in = token.windows(16).any(|window| window == self.binding_hash);
+            return (!self.signed_in).then(|| response(StatusCode::FORBIDDEN, Bytes::new()));
+        }
+
+        let mut input = [sspi::SecurityBuffer::new(token, sspi::BufferType::Token)];
+        let mut output = [sspi::SecurityBuffer::new(Vec::new(), sspi::BufferType::Token)];
+        let builder = self
+            .ntlm
+            .accept_security_context()
+            .with_credentials_handle(&mut self.credentials)
+            .with_context_requirements(sspi::ServerRequestFlags::ALLOCATE_MEMORY)
+            .with_target_data_representation(sspi::DataRepresentation::Native)
+            .with_input(&mut input)
+            .with_output(&mut output);
+        self.ntlm
+            .accept_security_context_impl(builder)
+            .expect("accept NEGOTIATE")
+            .resolve_to_result()
+            .expect("accept NEGOTIATE");
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &output[0].buffer);
+        Some(challenge(format!("NTLM {encoded}")))
+    }
+}
+
+fn challenge(value: String) -> Response<TestBody> {
+    let mut response = response(StatusCode::UNAUTHORIZED, Bytes::new());
+    response
+        .headers_mut()
+        .insert("www-authenticate", value.parse().expect("challenge header"));
+    response
+}
+
+fn upgraded() -> Response<TestBody> {
+    let mut response = response(StatusCode::SWITCHING_PROTOCOLS, Bytes::new());
+    response
+        .headers_mut()
+        .insert("connection", "Upgrade".parse().expect("connection header"));
+    response
+        .headers_mut()
+        .insert("upgrade", "websocket".parse().expect("upgrade header"));
+    response
+}
+
+type TlsConnection = tokio_native_tls::TlsStream<tokio::net::TcpStream>;
+
+async fn accept_tls(listener: &tokio::net::TcpListener, acceptor: &TlsAcceptor) -> TlsConnection {
+    let (stream, _) = listener.accept().await.expect("accept TLS client");
+    acceptor.accept(stream).await.expect("accept TLS client")
+}
+
+/// Signs the client in with a [`ProtectedGateway`], then answers its requests on this connection with `respond`.
+async fn serve_protected<F, Fut>(stream: TlsConnection, respond: F)
+where
+    F: Fn(Request<hyper::body::Incoming>) -> Fut + Clone,
+    Fut: Future<Output = Response<TestBody>>,
+{
+    let gateway = Arc::new(std::sync::Mutex::new(ProtectedGateway::new()));
+    let service = service_fn(move |request: Request<hyper::body::Incoming>| {
+        let refusal = gateway.lock().expect("gateway lock").sign_in(&request);
+        let respond = respond.clone();
+        async move {
+            match refusal {
+                Some(refusal) => Ok::<_, Infallible>(refusal),
+                None => Ok(respond(request).await),
+            }
+        }
+    });
+    let _ = http1::Builder::new()
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades()
+        .await;
+}
+
+// oracle: spec MS-NLMP §2.2.2.1
+// oracle: spec RFC 5929 §4.1
+// oracle: spec RFC 2744 §3.11
+#[tokio::test]
+async fn ntlm_binds_the_websocket_connection() {
+    let (listener, acceptor) = tls_listener().await;
+    let target = gateway_target(listener.local_addr().expect("gateway listener address"));
+    let server = tokio::spawn(async move {
+        serve_protected(accept_tls(&listener, &acceptor).await, |_| async { upgraded() }).await;
+    });
+
+    let accept_any: CertificateValidationCallback = Arc::new(|_, _, _| true);
+    let transport = GatewayTransport::connect_tls(&target, CertificateValidation::Strict, Some(accept_any)).await;
+
+    assert!(
+        transport.is_ok(),
+        "the gateway refused the sign-in: {:?}",
+        transport.err().map(|error| error.to_string())
+    );
+    server.abort();
+}
+
+// oracle: spec MS-NLMP §2.2.2.1
+// oracle: spec RFC 5929 §4.1
+// oracle: spec RFC 2744 §3.11
+#[tokio::test]
+async fn ntlm_binds_both_dual_http_connections() {
+    let (listener, acceptor) = tls_listener().await;
+    let target = gateway_target(listener.local_addr().expect("gateway listener address"));
+    let server = tokio::spawn(async move {
+        // The client signs the OUT connection in before it opens the IN connection.
+        let out = tokio::spawn(serve_protected(
+            accept_tls(&listener, &acceptor).await,
+            |request: Request<hyper::body::Incoming>| async move {
+                assert_eq!(request.method(), "RDG_OUT_DATA");
+                response(StatusCode::OK, Bytes::from_static(b"0123456789"))
+            },
+        ));
+        serve_protected(
+            accept_tls(&listener, &acceptor).await,
+            |request: Request<hyper::body::Incoming>| async move {
+                assert_eq!(request.method(), "RDG_IN_DATA");
+                if request.headers().contains_key("content-type") {
+                    request.into_body().collect().await.expect("drain IN request");
+                }
+                response(StatusCode::OK, Bytes::new())
+            },
+        )
+        .await;
+        out.await.expect("serve OUT");
+    });
+
+    let accept_any: CertificateValidationCallback = Arc::new(|_, _, _| true);
+    let transport = GatewayTransport::connect_tls(&target, CertificateValidation::Strict, Some(accept_any)).await;
+
+    let mut transport = match transport {
+        Ok(transport) => transport,
+        Err(error) => panic!("the gateway refused the sign-in: {error}"),
+    };
+    transport.close().await.expect("close dual-HTTP transport");
+    server.await.expect("dual-HTTP server task");
+}
+
 fn response(status: StatusCode, body: Bytes) -> Response<TestBody> {
     let mut response = Response::new(Full::new(body).boxed());
     *response.status_mut() = status;

@@ -52,7 +52,7 @@ rustls-verifier = [
     "tokio-rustls/tls12",
 ]
 native-tls = ["dep:tokio-native-tls", "dep:x509-cert", "tokio/io-util"]
-stub = []
+stub = ["dep:x509-cert"]
 
 [dependencies]
 tokio = { version = "1.52" }

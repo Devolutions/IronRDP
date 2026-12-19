@@ -15,6 +15,7 @@ This crate
 - authenticates gateway setup with HTTP Negotiate (Kerberos then NTLM), NTLM, Basic fallback, or MS-TSGU `SSPI_NTLM` extended authentication when negotiated,
 - can use Kerberos PKINIT with application-supplied UPN `smartcard` credentials for HTTP Negotiate authentication only,
 - selects the `sspi` crate or Windows SSPI through `GwConnectTarget::sspi_backend`,
+- binds HTTP NTLM and Negotiate authentication to the gateway's TLS certificate, as gateways that require Extended Protection for Authentication demand, but not RPC over HTTP, `SSPI_NTLM` extended authentication, or certificates signed with RSASSA-PSS or EdDSA,
 - does not implement `HTTP_EXTENDED_AUTH_SC` or PAA exchanges without a credential-provider UI,
 - encodes and decodes RDG-UDP PDUs (`CONNECT_PKT`, `DATA_PKT`, `DISC_PKT`, and correlation info) without opening that side channel,
 - encodes and decodes DCE/RPC fragments, including the NTLM bind/bind_ack/rpc_auth_3 association exchange, caller-owned packet-integrity trailer framing, and response reassembly, and
@@ -22,6 +23,7 @@ This crate
 
 Set `GwConnectTarget::sspi_backend` to `GwSspiBackend::default()` to use Windows SSPI on Windows with `native-sspi` and the `sspi` crate otherwise.
 Pass the same backend as the first argument to `GatewayHttpAuth::from_challenges` and `RpcNtlmAuth::new` when calling them directly.
+`GatewayHttpAuth::from_challenges` sends no channel binding; use `GatewayHttpAuth::from_challenges_with_channel_binding` to send one.
 
 ## Bounded RPC-over-HTTP channel
 

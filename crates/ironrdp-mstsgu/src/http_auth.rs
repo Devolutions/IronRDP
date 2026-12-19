@@ -50,6 +50,8 @@ pub struct GatewayHttpAuth {
     target_name: Option<String>,
     complete: bool,
     allow_basic_fallback: bool,
+    /// `SEC_CHANNEL_BINDINGS` of the TLS connection the tokens are sent on, which a native backend keeps itself.
+    channel_bindings: Option<Vec<u8>>,
 }
 
 impl GatewayHttpAuth {
@@ -83,6 +85,33 @@ impl GatewayHttpAuth {
         target_name: Option<String>,
         challenges: &[&str],
     ) -> Result<(Option<Self>, AuthStep), Error> {
+        Self::from_challenges_with_channel_binding(
+            backend,
+            username,
+            password,
+            smart_card,
+            target_name,
+            None,
+            challenges,
+        )
+    }
+
+    /// [`Self::from_challenges`] for tokens bound to the TLS connection they are sent on.
+    ///
+    /// `tls_server_end_point` is the [`tls-server-end-point`] channel binding: `tls-server-end-point:` followed by the
+    /// certificate hash.
+    /// A gateway that enforces Extended Protection for Authentication rejects tokens without it.
+    ///
+    /// [`tls-server-end-point`]: https://www.rfc-editor.org/rfc/rfc5929#section-4.1
+    pub fn from_challenges_with_channel_binding(
+        backend: GwSspiBackend,
+        username: &str,
+        password: &str,
+        smart_card: Option<&crate::GwSmartCardCredentials>,
+        target_name: Option<String>,
+        tls_server_end_point: Option<&[u8]>,
+        challenges: &[&str],
+    ) -> Result<(Option<Self>, AuthStep), Error> {
         // Validate the configuration before a Basic-only challenge can bypass SSPI initialization.
         check_backend(backend, smart_card)?;
         let challenges: Vec<&str> = iter_auth_challenges(challenges.iter().copied()).collect();
@@ -107,7 +136,8 @@ impl GatewayHttpAuth {
                 )
             };
 
-            let mut auth = Self::new_negotiate_smartcard(backend, smart_card, target_name)?;
+            let mut auth =
+                Self::new_negotiate_smartcard(backend, smart_card, target_name)?.bound_to(tls_server_end_point)?;
             let token = auth.initialize(negotiate_token.as_deref())?;
             let header = auth.format_authorization(&token);
             return Ok((Some(auth), AuthStep::Continue(header)));
@@ -152,7 +182,8 @@ impl GatewayHttpAuth {
         }
 
         if saw_negotiate {
-            let mut auth = Self::new_negotiate(backend, username, password, target_name.clone())?;
+            let mut auth = Self::new_negotiate(backend, username, password, target_name.clone())?
+                .bound_to(tls_server_end_point)?;
             let input = negotiate_token.as_deref().filter(|t| !t.is_empty());
             // Kerberos SPNEGO can fail without a reachable KDC (for example a gateway SPN
             // with no ticket path); fall back to plain NTLM, which needs no network.
@@ -169,7 +200,7 @@ impl GatewayHttpAuth {
         }
 
         if saw_ntlm {
-            let mut auth = Self::new_ntlm(backend, username, password, target_name)?;
+            let mut auth = Self::new_ntlm(backend, username, password, target_name)?.bound_to(tls_server_end_point)?;
             let input = ntlm_token.as_deref().filter(|t| !t.is_empty());
             let token = auth.initialize(input)?;
             let header = auth.format_authorization(&token);
@@ -184,6 +215,18 @@ impl GatewayHttpAuth {
             "websocket upgrade auth challenge",
             GwErrorKind::UnsupportedFeature,
         ))
+    }
+
+    fn bound_to(mut self, tls_server_end_point: Option<&[u8]>) -> Result<Self, Error> {
+        if let Some(binding) = tls_server_end_point {
+            match &mut self.backend {
+                AuthBackend::Native(context) => context.set_channel_binding(binding)?,
+                AuthBackend::Ntlm { .. } | AuthBackend::Negotiate { .. } => {
+                    self.channel_bindings = Some(sec_channel_bindings(binding));
+                }
+            }
+        }
+        Ok(self)
     }
 
     fn new_ntlm(
@@ -222,6 +265,7 @@ impl GatewayHttpAuth {
             target_name,
             complete: false,
             allow_basic_fallback: true,
+            channel_bindings: None,
         })
     }
 
@@ -244,6 +288,7 @@ impl GatewayHttpAuth {
                 target_name,
                 complete: false,
                 allow_basic_fallback: true,
+                channel_bindings: None,
             });
         }
 
@@ -277,6 +322,7 @@ impl GatewayHttpAuth {
             target_name,
             complete: false,
             allow_basic_fallback: true,
+            channel_bindings: None,
         })
     }
 
@@ -303,6 +349,7 @@ impl GatewayHttpAuth {
                     target_name,
                     complete: false,
                     allow_basic_fallback: false,
+                    channel_bindings: None,
                 })
             }
         }
@@ -401,11 +448,12 @@ impl GatewayHttpAuth {
             target_name,
             complete: false,
             allow_basic_fallback: false,
+            channel_bindings: None,
         })
     }
 
     /// Consume a subsequent `WWW-Authenticate` challenge and produce the next step.
-    pub(crate) fn step_www_authenticate<'a, I>(&mut self, challenges: I) -> Result<AuthStep, Error>
+    pub fn step_www_authenticate<'a, I>(&mut self, challenges: I) -> Result<AuthStep, Error>
     where
         I: IntoIterator<Item = &'a str>,
     {
@@ -507,10 +555,16 @@ impl GatewayHttpAuth {
     }
 
     fn initialize(&mut self, input: Option<&[u8]>) -> Result<Vec<u8>, Error> {
-        let mut input_token = [SecurityBuffer::new(
+        let mut input_token = vec![SecurityBuffer::new(
             input.map(<[u8]>::to_vec).unwrap_or_default(),
             BufferType::Token,
         )];
+        if let Some(channel_bindings) = &self.channel_bindings {
+            input_token.push(SecurityBuffer::new(
+                channel_bindings.clone(),
+                BufferType::ChannelBindings,
+            ));
+        }
         let mut output_token = [SecurityBuffer::new(Vec::with_capacity(1024), BufferType::Token)];
 
         let status = match &mut self.backend {
@@ -577,6 +631,34 @@ impl GatewayHttpAuth {
 
         Ok(core::mem::take(&mut output_token[0].buffer))
     }
+}
+
+/// Size of the fixed part of [`SEC_CHANNEL_BINDINGS`], after which the application data starts.
+///
+/// [`SEC_CHANNEL_BINDINGS`]: https://learn.microsoft.com/en-us/windows/win32/api/sspi/ns-sspi-sec_channel_bindings
+const SEC_CHANNEL_BINDINGS_FIXED_PART_SIZE: u32 = 4 /* dwInitiatorAddrType */
+    + 4 /* cbInitiatorLength */
+    + 4 /* dwInitiatorOffset */
+    + 4 /* dwAcceptorAddrType */
+    + 4 /* cbAcceptorLength */
+    + 4 /* dwAcceptorOffset */
+    + 4 /* cbApplicationDataLength */
+    + 4 /* dwApplicationDataOffset */;
+
+/// `application_data` in a [`SEC_CHANNEL_BINDINGS`] structure, the form SSPI takes a channel binding in.
+///
+/// [`SEC_CHANNEL_BINDINGS`]: https://learn.microsoft.com/en-us/windows/win32/api/sspi/ns-sspi-sec_channel_bindings
+fn sec_channel_bindings(application_data: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(application_data.len()).expect("a hashed binding is a few dozen bytes");
+    // The initiator and acceptor addresses are empty, so their type, length and offset are 0.
+    let fixed_part = [0, 0, 0, 0, 0, 0, length, SEC_CHANNEL_BINDINGS_FIXED_PART_SIZE];
+
+    let mut bindings = Vec::new();
+    for field in fixed_part {
+        bindings.extend_from_slice(&field.to_le_bytes());
+    }
+    bindings.extend_from_slice(application_data);
+    bindings
 }
 
 /// Build a Basic authorization header value.

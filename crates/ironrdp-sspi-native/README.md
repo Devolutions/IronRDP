@@ -9,6 +9,7 @@ Use the `sspi` crate for emulated smart cards, in-memory private keys or Remote 
 - `WindowsSspi` implements `CredsspSecurityProvider`.
   Pass it to `ClientConnector::with_credssp_security_provider` so that the connection's CredSSP exchange authenticates through Windows.
 - `ClientContext` is the client side of one SSPI security context, for protocols that carry SSPI tokens themselves, such as the RD Gateway's HTTP and RPC authentication.
+  Windows does not know the connection that carries the tokens, so pass a TLS channel binding to `ClientContext::set_channel_binding` when the server requires one.
 
 The client serializes SSPI handshake steps for the same identity because concurrent NTLM handshakes with the same credentials can fail on Windows.
 It releases the lock between steps while the peer responds.

@@ -2,6 +2,8 @@
 #![doc(html_logo_url = "https://cdnweb.devolutions.net/images/projects/devolutions/logos/devolutions-icon-shadow.svg")]
 
 #[cfg(test)]
+use md5 as _;
+#[cfg(test)]
 use tokio_native_tls as _;
 // Floors for dependencies of `sspi`, which it requires too low; see `Cargo.toml`.
 #[cfg(feature = "smartcard")]
@@ -11,6 +13,8 @@ use time as _;
 
 #[macro_use]
 mod macros;
+
+mod channel_binding;
 
 #[doc(hidden)]
 pub mod http_auth;
