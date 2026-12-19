@@ -3262,6 +3262,23 @@ fn delegated_user_stays_out_of_the_acceptor_result(
     assert_eq!(result.credentials, None);
 }
 
+/// An embedder that runs CredSSP itself never reaches the acceptor's CredSSP, so marking it done drops the list.
+#[rstest::rstest]
+#[case::without_user(|acceptor: &mut Acceptor| acceptor.mark_credssp_as_done())]
+#[case::with_user(|acceptor: &mut Acceptor| acceptor.mark_credssp_as_done_with_credentials(two_accounts().remove(0)))]
+fn credssp_marked_done_drops_the_credential_list(
+    #[case] mark_done: fn(&mut Acceptor),
+    #[values(SecurityProtocol::HYBRID, SecurityProtocol::HYBRID_EX)] protocol: SecurityProtocol,
+) {
+    let mut acceptor = negotiated_acceptor_expecting(protocol, None);
+    acceptor.set_credential_list(two_accounts());
+    assert!(acceptor.should_perform_credssp());
+
+    mark_done(&mut acceptor);
+
+    assert!(!acceptor.__test_holds_credential_list());
+}
+
 /// The server Demand Active carries `RDP` as its source descriptor, as the FreeRDP
 /// server does; some clients (Jump Desktop) refuse an empty one.
 #[test]

@@ -179,7 +179,8 @@ pub struct Acceptor {
     /// `None` (nothing configured) leaves ClientInfo credentials unchecked; a list, even an empty one, requires a
     /// match.
     /// CredSSP fails without an entry.
-    /// Taken when CredSSP starts or the ClientInfo credentials are checked, so it is dropped once used.
+    /// Taken when CredSSP starts or the ClientInfo credentials are checked, and dropped when CredSSP is marked done,
+    /// so it does not outlive the logon.
     pub(crate) creds: Option<Vec<AcceptedCredentials>>,
     pub(crate) credssp_backend: crate::CredsspBackend,
     pub(crate) logon_refusal: Option<NStatusCode>,
@@ -789,8 +790,8 @@ impl Acceptor {
     /// With `CredsspBackend::Windows`, the operating system checks CredSSP logons and the list applies to
     /// ClientInfo logons only.
     ///
-    /// The acceptor wipes the passwords from memory when it drops the list: when CredSSP ends, whether it succeeds or
-    /// fails, or once it has checked the ClientInfo credentials.
+    /// The acceptor wipes the passwords from memory when it drops the list: when CredSSP ends, whether it succeeds,
+    /// fails or is marked done, or once it has checked the ClientInfo credentials.
     pub fn set_credential_list(&mut self, creds: Vec<Credentials>) {
         self.creds = Some(creds.into_iter().map(AcceptedCredentials::from).collect());
     }
@@ -1305,11 +1306,14 @@ impl Acceptor {
         self.credentials_handled = false;
     }
 
+    /// Moves past CredSSP and drops the accepted credentials, which a CredSSP exchange run elsewhere did not use.
+    ///
     /// # Panics
     ///
     /// Panics if state is not [AcceptorState::Credssp].
     pub fn mark_credssp_as_done(&mut self) {
         assert!(self.should_perform_credssp());
+        self.creds = None;
         let res = self
             .step(&[], None, &mut WriteBuf::new())
             .expect("transition to next state");
