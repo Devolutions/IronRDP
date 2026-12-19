@@ -45,8 +45,7 @@ test("a tariff estimate differentiates cached prompt components and does not bil
 
 test("runtime HTTP telemetry distinguishes retries of a logical call from later new calls", () => {
   // oracle: reference Devolutions/IronRDP@2d883d125854:.github/actions/openai-agent/src/provider.js
-  const cap = { prompt: 1.2, completion: 4, request: 0 };
-  const common = { requestedModel: "sample/model", reasoningEffort: "max", priceCap: cap };
+  const common = { requestedModel: "sample/model", reasoningEffort: "max", requireParameters: true };
   const attempts = [{ phase: "primary", caseId: "a", profileId: "R0", stage: "classifier",
     invocation: 1, started: 100, outcome: "retry", durationMs: 40, waitMs: 17, diagnostics: {
       outputRepairCount: 1, requestRetryCount: 1, providerAttempts: [
@@ -66,7 +65,9 @@ test("runtime HTTP telemetry distinguishes retries of a logical call from later 
     [429, "request-1", null], [200, "request-2", "gen-2"], [200, "request-3", "gen-3"],
   ]);
   assert.deepEqual(rows.map((row) => row.requestDurationMs), [4, 12, 10]);
-  assert.deepEqual(rows[2].priceCap, cap);
+  // oracle: intent .github/actions/openai-agent/INTENT.md §Provider routing
+  assert.equal(rows[2].requireParameters, true);
+  assert.equal(Object.hasOwn(rows[2], "priceCap"), false);
   assert.equal(rows[2].onWireSettings, true);
   assert.equal(rows[2].outerDelayScheduledMs, 17);
   assert.equal(rows[2].invocationDurationMs, 40);

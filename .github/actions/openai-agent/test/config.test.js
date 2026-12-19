@@ -78,11 +78,11 @@ test("configuration rejects unknown fields, unsafe models, and empty capabilitie
     { reasoning_effort: "medium" },
     { reasoning_effort: false },
     { reasoning_effort: null },
-    { provider: { max_price: { prompt: 1.2, completion: 4 }, require_parameters: true } },
-    { provider: { max_price: { prompt: 1.2, completion: 4, request: -1 }, require_parameters: true } },
-    { provider: { max_price: { prompt: "1.2", completion: 4, request: 0 }, require_parameters: true } },
-    { provider: { max_price: { prompt: 1.2, completion: 4, request: 0 }, require_parameters: false } },
-    { provider: { max_price: { prompt: 1.2, completion: 4, request: 0 }, allow_fallbacks: false } },
+    { provider: {} },
+    { provider: { require_parameters: false } },
+    { provider: { require_parameters: true, max_price: { prompt: 1.2, completion: 4, request: 0 } } },
+    { provider: { require_parameters: true, only: [] } },
+    { provider: { require_parameters: true, allow_fallbacks: false } },
     { allowed_roots: [], allowed_files: [] },
     { max_output_bytes: 32 * 1024 },
     { max_turns: 51 },
@@ -103,12 +103,9 @@ test("configuration rejects unknown fields, unsafe models, and empty capabilitie
 });
 
 // oracle: intent .github/actions/openai-agent/INTENT.md §Streaming and stage limits
-// oracle: intent .github/actions/openai-agent/INTENT.md §Provider price constraints
-test("configuration accepts explicit efforts and bounded provider controls", () => {
-  const provider = {
-    max_price: { prompt: 1.2, completion: 4, request: 0 },
-    require_parameters: true,
-  };
+// oracle: intent .github/actions/openai-agent/INTENT.md §Provider routing
+test("configuration accepts explicit efforts and required parameter support", () => {
+  const provider = { require_parameters: true };
   for (const effort of ["low", "high", "max"]) {
     const workspace = configurationFixture({ reasoning_effort: effort, provider });
     try {

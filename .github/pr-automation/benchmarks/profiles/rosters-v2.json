@@ -2,18 +2,18 @@
   "version": 2,
   "baselineCommit": "7f949785872d8e4f378773bfac12b986242f06d0",
   "baselinePullRequest": "https://github.com/Devolutions/IronRDP/pull/2818",
-  "priceCap": {
-    "prompt": 1.2,
-    "completion": 4,
-    "request": 0
-  },
   "priceReference": {
     "model": "z-ai/glm-5.4",
     "endpoint": "primeintellect",
     "observedOn": "2026-12-17",
     "source": "https://openrouter.ai/api/v1/models/z-ai/glm-5.4/endpoints",
     "currency": "USD",
-    "units": "prompt and completion per million tokens, request per call"
+    "units": "prompt and completion per million tokens, request per call",
+    "rates": {
+      "prompt": 1.2,
+      "completion": 4,
+      "request": 0
+    }
   },
   "excludedModels": [
     "z-ai/glm-5.4",

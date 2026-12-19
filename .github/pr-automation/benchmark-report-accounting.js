@@ -70,7 +70,9 @@ function ledgerEntry(attempt, providerAttempt, index, retry = null) {
     reasoningEffort: providerAttempt?.reasoningEffort ?? attempt.reasoning_effort ?? null,
     resolvedModel: providerAttempt?.resolvedModel ?? null,
     provider: providerAttempt?.provider ?? null,
-    priceCap: providerAttempt?.priceCap ?? null,
+    ...(providerAttempt?.priceCap == null ? {} : { priceCap: providerAttempt.priceCap }),
+    ...(typeof providerAttempt?.requireParameters === "boolean"
+      ? { requireParameters: providerAttempt.requireParameters } : {}),
     onWireSettings: typeof providerAttempt?.requestedModel === "string" &&
       typeof providerAttempt?.reasoningEffort === "string",
     httpStatus: count(providerAttempt?.status),
