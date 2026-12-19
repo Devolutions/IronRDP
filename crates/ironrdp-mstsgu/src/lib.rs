@@ -519,6 +519,9 @@ impl GwClient {
             let iv = Duration::from_secs(15 * 60);
             let mut keepalive_interval = tokio::time::interval_at(tokio::time::Instant::now() + iv, iv);
             let mut inbound_open = true;
+            // Holds an inbound packet the reader has no room for yet.
+            // While one waits, the loop stops reading from the gateway but keeps forwarding outbound data, since the reader may wait for its own writes before it reads again.
+            let mut pending_inbound: Option<Bytes> = None;
             let mut reauthentication: Option<ReauthenticationFuture> = None;
 
             loop {
@@ -546,7 +549,18 @@ impl GwClient {
 
                         gw.io.send_bytes(&wsbuf[..pos]).await?;
                     },
-                    next = gw.io.read_packet_buf() => {
+                    permit = in_tx.reserve(), if pending_inbound.is_some() => match permit {
+                        Ok(permit) => permit.send(pending_inbound.take().expect("guarded by the select precondition")),
+                        // Reader gone or shutdown closed the inbound channel.
+                        // UNTESTED: a pending packet is dropped and outbound data keeps flowing.
+                        // A reader that shut down must not keep the task holding data it will never read.
+                        // When changing this arm, check that the task still drains outbound data and closes the WebSocket.
+                        Err(_) => {
+                            pending_inbound = None;
+                            inbound_open = false;
+                        }
+                    },
+                    next = gw.io.read_packet_buf(), if pending_inbound.is_none() => {
                         // A clean close or an exhausted stream ends the work task with
                         // `Ok`, so readers observe end-of-stream rather than an error.
                         let Some(msg) = next? else {
@@ -563,10 +577,16 @@ impl GwClient {
                             },
                             PktTy::Data => {
                                 let p = HttpDataPkt::decode(&mut cur).map_err(|e| custom_err!("PktDecode", e))?;
-                                if inbound_open && in_tx.send(Bytes::from(p.data.to_vec())).await.is_err() {
-                                    // Reader gone or shutdown closed the inbound channel.
-                                    // Keep draining outbound bytes before closing the WebSocket.
-                                    inbound_open = false;
+                                if inbound_open {
+                                    match in_tx.try_send(Bytes::from(p.data.to_vec())) {
+                                        Ok(()) => {}
+                                        Err(tokio::sync::mpsc::error::TrySendError::Full(data)) => {
+                                            pending_inbound = Some(data);
+                                        }
+                                        // Reader gone or shutdown closed the inbound channel.
+                                        // Keep draining outbound bytes before closing the WebSocket.
+                                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => inbound_open = false,
+                                    }
                                 }
                             },
                             PktTy::ServiceMessage => {
@@ -1032,9 +1052,8 @@ impl AsyncWrite for GwClient {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut core::task::Context<'_>) -> Poll<Result<(), io::Error>> {
-        // Closing the outbound sender ends the write queue. Closing the inbound
-        // receiver unblocks a worker parked on `in_tx.send` when the caller is not
-        // reading, so the work task can close the WebSocket and finish.
+        // Closing the outbound sender ends the write queue, so the work task can close the WebSocket and finish.
+        // Closing the inbound receiver makes a pending delivery fail, so the task stops holding it.
         self.tx.close();
         self.rx.close();
         if self.work_done {
