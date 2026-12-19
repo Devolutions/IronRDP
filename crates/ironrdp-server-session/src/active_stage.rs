@@ -315,10 +315,18 @@ impl ServerActiveStage {
 
     /// Like [`Self::encode_egfx_messages`].
     /// The one Soft-Sync request that moves EGFX onto the UDP tunnel also moves `udp_channels`.
-    /// Only those that are open when the request is made move.
+    /// The request is the Soft-Sync Request PDU of [MS-RDPEDYC 2.2.5.1].
+    /// It is sent as [MS-RDPEDYC 3.3.5.3.1] "Sending the Soft-Sync Request PDU" describes.
+    /// Only the channels that are open when it is made move, and the rest stay on TCP for the whole connection.
     ///
     /// The request is made once per connection, and a channel it does not list stays on TCP.
+    /// Have each channel you name open before the first EGFX frame is sent.
+    /// The request says that no more data goes over TCP for the channels it lists ([MS-RDPEDYC 2.2.5.1]).
     /// Route the data of the listed channels with [`Self::encode_dvc_messages`].
+    /// A channel the server sends on over TCP itself, such as Echo, isn't one to name.
+    ///
+    /// [MS-RDPEDYC 2.2.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/f82105dd-0abd-4126-a61b-41a7909e974f
+    /// [MS-RDPEDYC 3.3.5.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/b64bcbe9-569f-4cec-906d-b02659aee043
     pub fn encode_egfx_messages_with_udp_channels(
         &mut self,
         egfx_channel_id: Option<u32>,
@@ -334,6 +342,8 @@ impl ServerActiveStage {
     ///
     /// The data of a channel that moved onto the UDP tunnel comes back as [`ServerActiveStageOutput::TunnelData`].
     /// Everything else comes back as [`ServerActiveStageOutput::ResponseFrame`] for the TCP connection.
+    ///
+    /// INVARIANT: The TCP messages of one call come back in one `ResponseFrame`, after the `TunnelData` outputs.
     pub fn encode_dvc_messages(
         &mut self,
         messages: Vec<SvcMessage>,
