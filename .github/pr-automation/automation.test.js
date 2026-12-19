@@ -1752,8 +1752,7 @@ test("review skills own methodology while stage prompts own pipeline contracts",
   for (const agent of ["classifier", ...REVIEWER_ORDER, "general-reviewer"]) {
     const config = JSON.parse(fs.readFileSync(path.join(__dirname, "agents", `${agent}.json`), "utf8"));
     const flash = ["classifier", "rust-style", "code-compressor"].includes(agent);
-    const reviewerModel = agent === "skeptical" ? "deepseek/deepseek-v4.1-flash" : "z-ai/glm-5.3";
-    assert.equal(config.model, flash ? "z-ai/glm-5.3-flash" : reviewerModel, agent);
+    assert.equal(config.model, flash ? "z-ai/glm-5.3-flash" : "deepseek/deepseek-v4.1-flash", agent);
     // oracle: intent .github/workflows/pr-automation.intent.md §Classification
     // oracle: intent .github/workflows/review-pipeline.intent.md §Model selection
     assert.deepEqual(config.provider, {

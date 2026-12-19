@@ -106,8 +106,7 @@ It cannot establish typical defect prevalence, false alarms on clean PRs or effe
 Classification and review use [OpenRouter's OpenAI-compatible endpoint](https://openrouter.ai/api/v1).
 OpenRouter enforces the provider allowlist assigned to the workflow key.
 The classifier, Rust style reviewer, and code compressor use `z-ai/glm-5.3-flash`.
-The skeptical reviewer uses `deepseek/deepseek-v4.1-flash` to examine the diff independently of the GLM reviewers.
-The general reviewer and remaining specialists use `z-ai/glm-5.3`.
+The general reviewer and remaining specialists use `deepseek/deepseek-v4.1-flash`.
 
 The pipeline performs these stages:
 

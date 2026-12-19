@@ -91,6 +91,9 @@ function providerFailure(error) {
   }
   if (status === 402) return failure("provider quota exhausted", "provider-quota");
   if (status === 403) return failure("provider access forbidden", "provider-access");
+  if (status === 404) {
+    return failure("provider found no eligible model or endpoint for the request", "provider-request");
+  }
   if (status === 408) return failure("provider request timed out", "provider-timeout", true);
   if (status === 409) return failure("provider request conflict", "provider-conflict", true);
   if (status === 429 && knownQuotaError(error)) {

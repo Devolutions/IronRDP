@@ -34,6 +34,15 @@ test("provider error codes use bounded documented locations", () => {
   }), "surface_not_credit_eligible");
   assert.equal(providerErrorCode({ detail: { code: "metering_unavailable" } }), "metering_unavailable");
   assert.equal(providerErrorCode({ body: { error: { code: "monthly_cap_reached" } } }), "monthly_cap_reached");
+  // oracle: intent .github/actions/openai-agent/INTENT.md §Diagnostics
+  assert.equal(
+    providerErrorCode({ error: { code: 402, metadata: { reason: "in_flight_budget_exhausted" } } }),
+    "in_flight_budget_exhausted",
+  );
+  assert.equal(
+    providerErrorCode({ error: { code: 404, metadata: { reason: "raw provider sentence" } } }),
+    undefined,
+  );
   assert.equal(providerErrorCode({ code: "unsafe value" }), undefined);
 });
 

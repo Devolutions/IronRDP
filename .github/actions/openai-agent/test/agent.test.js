@@ -2637,6 +2637,11 @@ test("runtime does not request object-only JSON mode for non-object schemas", as
 test("provider errors are reduced to fixed non-sensitive categories", () => {
   assert.equal(providerFailureReason({ status: 401, message: "secret" }), "provider credential rejected");
   assert.equal(providerFailureReason({ status: 403, message: "secret" }), "provider access forbidden");
+  // oracle: intent .github/actions/openai-agent/INTENT.md §Diagnostics
+  assert.equal(
+    providerFailureReason({ status: 404, message: "secret" }),
+    "provider found no eligible model or endpoint for the request",
+  );
   assert.equal(providerFailureReason({ status: 429, message: "secret" }), "provider rate limit reached");
   assert.equal(providerFailureReason({
     status: 429,

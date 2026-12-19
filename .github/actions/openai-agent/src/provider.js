@@ -58,6 +58,8 @@ function providerErrorCode(error) {
     error?.body?.error?.provider_specific_fields?.code,
     error?.error?.code,
     error?.body?.error?.code,
+    error?.error?.metadata?.reason,
+    error?.body?.error?.metadata?.reason,
     error?.code,
     error?.type,
   ].find((value) => typeof value === "string" && SAFE_DIAGNOSTIC_VALUE.test(value));
