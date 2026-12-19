@@ -22,6 +22,7 @@ mod e2e;
 mod fuzz_regression;
 mod gateway_detect;
 mod media_redirection;
+mod mstsgu;
 mod outbound_queue;
 mod playback_device;
 mod rdpdr_completion;
