@@ -123,6 +123,29 @@ public partial class ClientConnector
     }
 
     /// <exception cref="IronRdpException"></exception>
+    public void SetSspiBackend(SspiBackend backend)
+    {
+        unsafe
+        {
+            BorrowLease<Raw.ClientConnector>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                var result = Raw.ClientConnector.SetSspiBackend(selfLease!.Ptr, backend);
+                if (!result.IsOk)
+                {
+                    throw new IronRdpException(new IronRdpError(result.Err));
+                }
+                return;
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
     public void WithStaticChannelRdpSnd()
     {
         unsafe

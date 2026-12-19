@@ -57,6 +57,23 @@ public partial class CredsspSequence
         }
     }
 
+    public void Dispose()
+    {
+        unsafe
+        {
+            BorrowLease<Raw.CredsspSequence>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                Raw.CredsspSequence.Dispose(selfLease!.Ptr);
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
     /// <returns>
     /// A <c>PduHint</c> allocated on Rust side.
     /// </returns>

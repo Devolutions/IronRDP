@@ -57,16 +57,18 @@ internal static class ConnectionHelpers
             hostname = serverName.Substring(0, colonIndex);
         }
 
-        var credsspSequenceInitResult = selectedProtocol is uint protocol
+        using var init = selectedProtocol is uint protocol
             ? CredsspSequence.InitWithProtocol(connector, hostname, serverpubkey, protocol, package, kerberosConfig)
             : CredsspSequence.Init(connector, hostname, serverpubkey, package, kerberosConfig);
-        var credsspSequence = credsspSequenceInitResult.GetCredsspSequence();
-        var tsRequest = credsspSequenceInitResult.GetTsRequest();
+        using var credsspSequence = init.GetCredsspSequence();
+        var tsRequest = init.GetTsRequest();
 
         while (true)
         {
             ClientState clientState;
-            using (var generator = credsspSequence.ProcessTsRequest(tsRequest))
+            // UNTESTED: the Windows SSPI authenticates inside ProcessTsRequest and may wait for a KDC or a smart card, so
+            // it runs on the thread pool; calling it directly would block the caller's synchronization context.
+            using (var generator = await Task.Run(() => credsspSequence.ProcessTsRequest(tsRequest), cancellationToken))
             {
                 clientState = await Connection.ResolveGenerator(generator, cancellationToken, kdcProxyClient);
             }

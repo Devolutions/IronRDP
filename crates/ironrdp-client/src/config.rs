@@ -92,6 +92,32 @@ impl AudioQualityMode {
     }
 }
 
+/// The implementation of the Windows security packages that authenticates CredSSP and the gateway.
+///
+/// The default is [`SspiBackend::Windows`] in Windows builds with the `native-sspi` feature, and
+/// [`SspiBackend::Sspi`] otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SspiBackend {
+    /// The sspi crate, available on every platform.
+    Sspi,
+    /// The Windows SSPI, available in Windows builds with the `native-sspi` feature.
+    ///
+    /// Windows locates the KDC itself and ignores KDC proxy settings.
+    /// It signs in with a smart card through the card's minidriver, so an emulated smart card is not supported,
+    /// and it does not support Remote Credential Guard.
+    Windows,
+}
+
+impl Default for SspiBackend {
+    fn default() -> Self {
+        if cfg!(all(windows, feature = "native-sspi")) {
+            Self::Windows
+        } else {
+            Self::Sspi
+        }
+    }
+}
+
 /// Fully resolved client configuration.
 ///
 /// This is the typed surface consumed by [`crate::rdp::RdpClient`]. Build it with
@@ -133,6 +159,7 @@ pub struct Config {
     #[cfg(all(windows, feature = "vmconnect"))]
     pub(crate) vmconnect_framebuffer_redirection: bool,
     pub(crate) kerberos_config: Option<ironrdp_connector::credssp::KerberosConfig>,
+    pub(crate) sspi_backend: SspiBackend,
     pub(crate) remote_guard_mode: RemoteGuardMode,
     /// The Remote Assistance invitation this connection answers as the expert.
     #[cfg(feature = "remote-assistance")]
@@ -265,6 +292,11 @@ impl Config {
     /// Optional Kerberos/KDC proxy configuration.
     pub fn kerberos_config(&self) -> Option<&ironrdp_connector::credssp::KerberosConfig> {
         self.kerberos_config.as_ref()
+    }
+
+    /// The implementation of the security packages that authenticates CredSSP and the gateway.
+    pub fn sspi_backend(&self) -> SspiBackend {
+        self.sspi_backend
     }
 
     /// Required Remote Credential Guard policy.
@@ -422,6 +454,7 @@ impl fmt::Debug for Config {
             );
         }
         s.field("kerberos_config", &self.kerberos_config);
+        s.field("sspi_backend", &self.sspi_backend);
         s.field("remote_guard_mode", &self.remote_guard_mode);
         #[cfg(feature = "remote-assistance")]
         s.field("remote_assistance", &self.remote_assistance);
@@ -1319,6 +1352,7 @@ pub struct ConfigBuilder {
     #[cfg(all(feature = "gateway", feature = "entra-auth"))]
     avd_sso_logon_token: Option<zeroize::Zeroizing<String>>,
     kerberos_config: Option<ironrdp_connector::credssp::KerberosConfig>,
+    sspi_backend: SspiBackend,
     remote_guard_mode: RemoteGuardMode,
     restricted_admin: bool,
     input_send_interval: Option<Duration>,
@@ -2185,6 +2219,15 @@ impl ConfigBuilder {
             self.properties.clear_kdc_proxy_url();
         }
         self.kerberos_config = Some(cfg);
+        self
+    }
+
+    /// Select the implementation of the security packages that authenticates CredSSP and the gateway.
+    ///
+    /// Defaults to [`SspiBackend::default`].
+    #[must_use]
+    pub fn with_sspi_backend(mut self, backend: SspiBackend) -> Self {
+        self.sspi_backend = backend;
         self
     }
 
@@ -3405,6 +3448,15 @@ impl ConfigBuilder {
             }
         }
 
+        if self.sspi_backend == SspiBackend::Windows {
+            if !cfg!(all(windows, feature = "native-sspi")) {
+                anyhow::bail!("the Windows SSPI requires a Windows build with the native-sspi feature");
+            }
+            if self.remote_guard_mode.is_enabled() {
+                anyhow::bail!("remote credential guard does not support the Windows SSPI");
+            }
+        }
+
         if self.remote_guard_mode.is_enabled() {
             if !cfg!(feature = "remote-guard") {
                 anyhow::bail!("remote credential guard requires the experimental remote-guard build feature");
@@ -3608,6 +3660,7 @@ impl ConfigBuilder {
             #[cfg(all(windows, feature = "vmconnect"))]
             vmconnect_framebuffer_redirection,
             kerberos_config,
+            sspi_backend: self.sspi_backend,
             remote_guard_mode: self.remote_guard_mode,
             restricted_admin: self.restricted_admin,
             input_send_interval: self.input_send_interval,

@@ -331,6 +331,8 @@ where
 /// Runs NLA without discarding the authenticated context.
 ///
 /// Pass the returned sequence to [`ClientConnector::complete_credssp`] before continuing RDP.
+/// A sequence that [uses a security provider](CredsspSequence::uses_security_provider) processes each server message
+/// through [`NetworkClient::run_blocking`].
 #[instrument(level = "trace", skip_all)]
 pub async fn perform_credssp_with_context<S, N>(
     framed: &mut Framed<S>,
@@ -344,7 +346,23 @@ where
     N: NetworkClient,
 {
     loop {
-        let client_state = {
+        let client_state = if sequence.uses_security_provider() {
+            let (returned, client_state) = network_client
+                .run_blocking(move || {
+                    let client_state = match sequence.process_ts_request(ts_request).start() {
+                        GeneratorState::Completed(client_state) => client_state.map_err(|e| {
+                            ConnectorError::new("CredSSP", ironrdp_connector::ConnectorErrorKind::Credssp(e))
+                        }),
+                        GeneratorState::Suspended(_) => {
+                            Err(general_err!("CredSSP security provider requested a network request"))
+                        }
+                    };
+                    (sequence, client_state)
+                })
+                .await?;
+            sequence = returned;
+            client_state?
+        } else {
             let mut generator = sequence.process_ts_request(ts_request);
             trace!("resolving network");
             resolve_generator(&mut generator, network_client).await?

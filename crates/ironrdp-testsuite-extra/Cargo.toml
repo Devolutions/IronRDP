@@ -162,6 +162,8 @@ ironrdp-rdpei-native = { path = "../ironrdp-rdpei-native", features = ["__test"]
 ironrdp-cliprdr = { path = "../ironrdp-cliprdr", features = ["__test"] }
 ironrdp-cliprdr-native = { path = "../ironrdp-cliprdr-native", features = ["__test"] }
 ironrdp-rdpdr-native.path = "../ironrdp-rdpdr-native"
+ironrdp-mstsgu = { path = "../ironrdp-mstsgu", features = ["native-sspi"] }
+ironrdp-sspi-native.path = "../ironrdp-sspi-native"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

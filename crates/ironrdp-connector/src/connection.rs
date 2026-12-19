@@ -508,6 +508,8 @@ pub struct ClientConnector {
     // False rejects Kerberos operations on the redirection channel, restricting the session to NTLM.
     #[cfg(feature = "remote-guard")]
     remote_guard_kerberos: bool,
+    /// Set via [`ClientConnector::with_credssp_security_provider`].
+    pub(crate) credssp_security_provider: Option<Arc<dyn crate::credssp::CredsspSecurityProvider>>,
     /// Body of the last Initiate Multitransport Request, after its security header.
     multitransport_request_data: Vec<u8>,
     /// Set via [`ClientConnector::with_license_rng`].
@@ -549,6 +551,7 @@ impl ClientConnector {
             remote_guard_ntlm: None,
             #[cfg(feature = "remote-guard")]
             remote_guard_kerberos: false,
+            credssp_security_provider: None,
             multitransport_request_data: Vec::new(),
             license_rng: Arc::new(DefaultLicenseRng),
             offer_rc4: false,
@@ -832,6 +835,25 @@ impl ClientConnector {
     pub fn with_license_rng(mut self, rng: Arc<dyn LicenseRng>) -> Self {
         self.license_rng = rng;
         self
+    }
+
+    /// Authenticate CredSSP with `provider` instead of sspi, for example with the operating system's SSPI.
+    ///
+    /// [`CredsspSequence::init_for_connector`](crate::credssp::CredsspSequence::init_for_connector) uses it, and so
+    /// does any front end that runs CredSSP outside the connector's state machine.
+    /// It excludes Remote Credential Guard, whose delegated logon sspi builds from its own Kerberos context.
+    #[must_use]
+    pub fn with_credssp_security_provider(
+        mut self,
+        provider: Arc<dyn crate::credssp::CredsspSecurityProvider>,
+    ) -> Self {
+        self.credssp_security_provider = Some(provider);
+        self
+    }
+
+    /// The provider set by [`Self::with_credssp_security_provider`], if any.
+    pub fn credssp_security_provider(&self) -> Option<&dyn crate::credssp::CredsspSecurityProvider> {
+        self.credssp_security_provider.as_deref()
     }
 
     /// Send the password cookie of a Server Redirection PDU in the Client Info PDU.

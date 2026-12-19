@@ -21,6 +21,8 @@ test = false
 
 [features]
 remote-guard = ["ironrdp-daemon/remote-guard"]
+# Authenticate CredSSP and the gateway with the Windows SSPI instead of the sspi crate.
+native-sspi = ["ironrdp-daemon/native-sspi", "ironrdp-mstsgu/native-sspi"]
 
 [dependencies]
 # Configuration model and codecs

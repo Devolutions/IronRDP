@@ -126,6 +126,18 @@ fn no_credssp_cli_flag_overrides_rdp_enable_credssp_property() {
 }
 
 #[test]
+fn windows_sspi_cli_flag_fails_in_a_build_without_it() {
+    // oracle: mutant silently falling back to sspi when the requested Windows backend is unavailable.
+    let error = parse_config_from_rdp_result(
+        "full address:s:rdp.example.com\nusername:s:test-user\nClearTextPassword:s:test-pass\n",
+        &["--sspi", "windows"],
+    )
+    .expect_err("the Windows SSPI is not in this build");
+
+    assert!(format!("{error:#}").contains("native-sspi"));
+}
+
+#[test]
 fn bare_destination_keeps_the_ordinary_rdp_default() {
     let bare = Destination::new("rdp.example.com").expect("valid bare destination");
     let explicit = Destination::new("rdp.example.com:3389").expect("valid explicit destination");
