@@ -36,6 +36,14 @@ type Inner = ironrdp_sspi_native::ClientContext;
 #[cfg(not(all(windows, feature = "native-sspi")))]
 enum Inner {}
 
+#[cfg(not(all(windows, feature = "native-sspi")))]
+pub(crate) fn unavailable() -> Error {
+    Error::new(
+        "Windows SSPI requires the native-sspi feature on Windows",
+        crate::GwErrorKind::UnsupportedFeature,
+    )
+}
+
 impl NativeContext {
     pub(crate) fn new(
         package: NativePackage,
@@ -68,10 +76,7 @@ impl NativeContext {
         #[cfg(not(all(windows, feature = "native-sspi")))]
         {
             let _ = (package, identity, target_name, requirements);
-            Err(Error::new(
-                "Windows SSPI requires the native-sspi feature on Windows",
-                crate::GwErrorKind::UnsupportedFeature,
-            ))
+            Err(unavailable())
         }
     }
 

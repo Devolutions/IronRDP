@@ -83,11 +83,11 @@ impl GatewayHttpAuth {
         target_name: Option<String>,
         challenges: &[&str],
     ) -> Result<(Option<Self>, AuthStep), Error> {
+        // Validate the configuration before a Basic-only challenge can bypass SSPI initialization.
+        check_backend(backend, smart_card)?;
         let challenges: Vec<&str> = iter_auth_challenges(challenges.iter().copied()).collect();
 
         if let Some(smart_card) = smart_card {
-            // An unusable backend is a configuration error, so report it before anything the gateway sent.
-            check_smart_card_backend(backend, smart_card)?;
             let Some(negotiate_token) = challenges
                 .iter()
                 .find_map(|challenge| split_auth_challenge(challenge, "Negotiate"))
@@ -606,15 +606,17 @@ fn auth_identity(username: &str, password: &str) -> Result<AuthIdentity, Error> 
     })
 }
 
-fn check_smart_card_backend(backend: GwSspiBackend, smart_card: &crate::GwSmartCardCredentials) -> Result<(), Error> {
-    match backend {
-        GwSspiBackend::Sspi if cfg!(not(feature = "smartcard")) => Err(smartcard_feature_error()),
+fn check_backend(backend: GwSspiBackend, smart_card: Option<&crate::GwSmartCardCredentials>) -> Result<(), Error> {
+    match (backend, smart_card) {
+        (GwSspiBackend::Sspi, Some(_)) if cfg!(not(feature = "smartcard")) => Err(smartcard_feature_error()),
         // The Windows SSPI reads the key from the card through its CSP, never from memory.
-        GwSspiBackend::Windows if smart_card.private_key.is_some() => Err(Error::new(
+        (GwSspiBackend::Windows, Some(card)) if card.private_key.is_some() => Err(Error::new(
             "Windows SSPI cannot use a smart-card private key from memory",
             GwErrorKind::UnsupportedFeature,
         )),
-        GwSspiBackend::Sspi | GwSspiBackend::Windows => Ok(()),
+        #[cfg(not(all(windows, feature = "native-sspi")))]
+        (GwSspiBackend::Windows, _) => Err(crate::native_sspi::unavailable()),
+        _ => Ok(()),
     }
 }
 

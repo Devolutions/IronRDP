@@ -74,8 +74,9 @@ fn ntlm_type1_from_challenge() {
 
 #[test]
 fn try_basic_when_only_basic_offered() {
+    // oracle: mutant disabling Basic for a supported backend along with an unavailable one.
     let (auth, step) = GatewayHttpAuth::from_challenges(
-        GwSspiBackend::Sspi,
+        GwSspiBackend::default(),
         "alice",
         "secret",
         None,
@@ -143,19 +144,16 @@ fn smart_card_debug_redacts_secrets() {
 #[cfg(not(all(windows, feature = "native-sspi")))]
 #[test]
 fn unavailable_windows_sspi_does_not_fall_back_to_sspi_or_basic() {
-    // oracle: mutant silently ignoring the caller's choice of Windows SSPI.
-    let Err(error) = GatewayHttpAuth::from_challenges(
-        GwSspiBackend::Windows,
-        "alice",
-        "secret",
-        None,
-        None,
-        &["NTLM", "Basic"],
-    ) else {
-        panic!("Windows SSPI is not available in this build");
-    };
+    // oracle: regression #2880 reported Basic fallback when Windows SSPI is unavailable.
+    for challenges in [&["NTLM", "Basic"][..], &["Basic"]] {
+        let Err(error) =
+            GatewayHttpAuth::from_challenges(GwSspiBackend::Windows, "alice", "secret", None, None, challenges)
+        else {
+            panic!("unavailable Windows SSPI accepted {challenges:?}");
+        };
 
-    assert!(matches!(error.kind(), ironrdp_mstsgu::GwErrorKind::UnsupportedFeature));
+        assert!(matches!(error.kind(), ironrdp_mstsgu::GwErrorKind::UnsupportedFeature));
+    }
 }
 
 #[test]
