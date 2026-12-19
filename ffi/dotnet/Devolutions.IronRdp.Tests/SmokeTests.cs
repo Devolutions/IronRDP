@@ -636,6 +636,23 @@ internal static class SmokeTests
             True(!Contains(kerberosOnly, NtlmOid) && !Contains(kerberosOnly, NtlmSignature), "Kerberos package never offers NTLM");
         });
 
+        // oracle: intent ffi/INTENT.md §Deterministic disposal in .NET bindings and §Concurrency.
+        yield return ("CredSSP can be abandoned once its generator is disposed", () =>
+        {
+            var connector = CredsspConnector("alice");
+            using var init = CredsspSequence.Init(connector, "rdp.example.invalid", new byte[32], CredsspPackage.Ntlm, null);
+            using var sequence = init.GetCredsspSequence();
+            using (var generator = sequence.ProcessTsRequest(init.GetTsRequest()))
+            {
+                Throws<InvalidOperationException>(sequence.Dispose);
+                True(generator.Start().IsCompleted(), "NTLM produces its first token locally");
+            }
+
+            True(sequence.NextPduHint() is not null, "the exchange is waiting for the server");
+            sequence.Dispose();
+            True(sequence.NextPduHint() is null, "an abandoned exchange no longer expects a server reply");
+        });
+
         // oracle: mutant the FFI accepting a Kerberos configuration with the NTLM package (ffi/src/credssp/mod.rs validates the pair)
         yield return ("ntlm package refuses a Kerberos configuration", () =>
         {
@@ -1931,8 +1948,7 @@ internal static class SmokeTests
     private static readonly byte[] Krb5Oid = { 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02 };
     private static readonly byte[] MsKrb5Oid = { 0x2a, 0x86, 0x48, 0x82, 0xf7, 0x12, 0x01, 0x02, 0x02 };
 
-    // The first TsRequest CredSSP sends, from a connector that negotiated HYBRID and finished TLS.
-    private static byte[] FirstCredsspToken(string username, CredsspPackage package, KerberosConfig? kerberosConfig)
+    private static ClientConnector CredsspConnector(string username)
     {
         var builder = ConfigBuilder.New();
         builder.WithUsernameAndPassword(username, "password");
@@ -1943,7 +1959,7 @@ internal static class SmokeTests
         builder.EnableCredssp = true;
         builder.PerformanceFlags = PerformanceFlags.NewDefault();
         var connector = ClientConnector.New(builder.Build(), "127.0.0.1:33890");
-        var buf = WriteBuf.New();
+        using var buf = WriteBuf.New();
         connector.StepNoInput(buf);
         buf.Clear();
         var confirmSelectingHybrid = TpktX224ConfirmSelectingTls.ToArray();
@@ -1951,9 +1967,15 @@ internal static class SmokeTests
         connector.Step(confirmSelectingHybrid, buf);
         connector.MarkSecurityUpgradeAsDone();
         True(connector.ShouldPerformCredssp(), "CredSSP is next");
+        return connector;
+    }
 
-        var init = CredsspSequence.Init(connector, "rdp.example.invalid", new byte[32], package, kerberosConfig);
-        var sequence = init.GetCredsspSequence();
+    private static byte[] FirstCredsspToken(string username, CredsspPackage package, KerberosConfig? kerberosConfig)
+    {
+        var connector = CredsspConnector(username);
+        connector.SetSspiBackend(SspiBackend.Sspi);
+        using var init = CredsspSequence.Init(connector, "rdp.example.invalid", new byte[32], package, kerberosConfig);
+        using var sequence = init.GetCredsspSequence();
         ClientState clientState;
         using (var generator = sequence.ProcessTsRequest(init.GetTsRequest()))
         {
@@ -1964,7 +1986,7 @@ internal static class SmokeTests
         }
 
         True(clientState.IsReplyNeeded(), "CredSSP sends a first token");
-        buf.Clear();
+        using var buf = WriteBuf.New();
         sequence.HandleProcessResult(clientState, buf);
         var filled = buf.Filled;
         var bytes = new byte[(int)filled.Size];

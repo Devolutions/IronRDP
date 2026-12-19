@@ -88,7 +88,7 @@ pub mod ffi {
     }
 
     #[diplomat::opaque_mut]
-    pub struct CredsspSequence(pub ironrdp::connector::credssp::CredsspSequence);
+    pub struct CredsspSequence(Option<ironrdp::connector::credssp::CredsspSequence>);
 
     #[diplomat::opaque]
     pub struct TsRequest(pub sspi::credssp::TsRequest);
@@ -118,8 +118,20 @@ pub mod ffi {
     }
 
     impl CredsspSequence {
+        /// Releases the security context even if the exchange stopped before the server replied.
+        /// Dispose the process generator first.
+        pub fn dispose(&mut self) {
+            self.0 = None;
+        }
+
+        fn sequence(&mut self) -> Result<&mut ironrdp::connector::credssp::CredsspSequence, ValueConsumedError> {
+            self.0
+                .as_mut()
+                .ok_or_else(|| ValueConsumedError::for_item("credssp_sequence"))
+        }
+
         pub fn next_pdu_hint<'a>(&'a self) -> Option<Box<PduHint<'a>>> {
-            self.0.next_pdu_hint().map(|hint| Box::new(PduHint(hint)))
+            self.0.as_ref()?.next_pdu_hint().map(|hint| Box::new(PduHint(hint)))
         }
 
         pub fn init(
@@ -216,8 +228,8 @@ pub mod ffi {
                     server_public_key,
                     auth,
                 )?,
-                // UNTESTED: the FFI tests build without `native-sspi`, so nothing checks that this arm authenticates
-                // through Windows; check with a .NET connection from a build with the feature when changing it.
+                // UNTESTED: the .NET smoke test stops after the first token and cannot tell which backend produced it.
+                // Check a full Windows SSPI sign-in with `native-sspi` when changing this arm.
                 #[cfg(all(windows, feature = "native-sspi"))]
                 SspiBackend::Windows => ironrdp::connector::credssp::CredsspSequence::init_with_provider(
                     credentials,
@@ -233,13 +245,13 @@ pub mod ffi {
             };
 
             Ok(Box::new(CredsspSequenceInitResult {
-                credssp_sequence: Some(Box::new(CredsspSequence(credssp_sequence))),
+                credssp_sequence: Some(Box::new(CredsspSequence(Some(credssp_sequence)))),
                 ts_request: Some(Box::new(TsRequest(ts_request))),
             }))
         }
 
         pub fn decode_server_message(&mut self, pdu: &[u8]) -> Result<Option<Box<TsRequest>>, Box<IronRdpError>> {
-            let ts_request = self.0.decode_server_message(pdu)?;
+            let ts_request = self.sequence()?.decode_server_message(pdu)?;
             Ok(ts_request.map(|ts_request| Box::new(TsRequest(ts_request))))
         }
 
@@ -248,7 +260,7 @@ pub mod ffi {
             ts_request: &TsRequest,
         ) -> Result<Box<CredsspProcessGenerator<'a>>, Box<IronRdpError>> {
             let ts_request = ts_request.0.clone();
-            let generator = self.0.process_ts_request(ts_request);
+            let generator = self.sequence()?.process_ts_request(ts_request);
             Ok(Box::new(CredsspProcessGenerator(generator)))
         }
 
@@ -258,7 +270,7 @@ pub mod ffi {
             buf: &mut WriteBuf,
         ) -> Result<Box<Written>, Box<IronRdpError>> {
             let client_state = client_state.0.clone();
-            let written = self.0.handle_process_result(client_state, &mut buf.0)?;
+            let written = self.sequence()?.handle_process_result(client_state, &mut buf.0)?;
             Ok(Box::new(Written(written)))
         }
     }
