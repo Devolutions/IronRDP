@@ -1,6 +1,6 @@
 [package]
 name = "ironrdp-daemon"
-version = "0.1.0"
+version = "0.2.0"
 readme = "README.md"
 description = "Reusable persistent RDP session daemon support"
 edition.workspace = true
@@ -23,16 +23,16 @@ teams = [
 ]
 
 [dependencies]
-ironrdp-client = { path = "../ironrdp-client", version = "0.2", features = ["rustls", "dvc-pipe-proxy", "rdpdr", "smartcard", "vmconnect", "gateway", "entra-auth", "clipboard", "video"] } # public
-ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.5" }
-ironrdp-cliprdr = { path = "../ironrdp-cliprdr", version = "0.10" }
-ironrdp-cliprdr-format = { path = "../ironrdp-cliprdr-format", version = "0.3" }
-ironrdp-input = { path = "../ironrdp-input", version = "0.10" }
-ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.12" }
-ironrdp-egfx = { path = "../ironrdp-egfx", version = "0.6" }
-ironrdp-propertyset = { path = "../ironrdp-propertyset", version = "0.1" } # public
-ironrdp-rpc = { path = "../ironrdp-rpc", version = "0.4" } # public
-ironrdp-tls = { path = "../ironrdp-tls", version = "0.3" }
+ironrdp-client = { path = "../ironrdp-client", version = "0.3.0", features = ["rustls", "dvc-pipe-proxy", "rdpdr", "smartcard", "vmconnect", "gateway", "entra-auth", "clipboard", "video"] } # public
+ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.5.0" }
+ironrdp-cliprdr = { path = "../ironrdp-cliprdr", version = "0.10.0" }
+ironrdp-cliprdr-format = { path = "../ironrdp-cliprdr-format", version = "0.3.1" }
+ironrdp-input = { path = "../ironrdp-input", version = "0.10.0" }
+ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.12.0" }
+ironrdp-egfx = { path = "../ironrdp-egfx", version = "0.6.0" }
+ironrdp-propertyset = { path = "../ironrdp-propertyset", version = "0.1.1" } # public
+ironrdp-rpc = { path = "../ironrdp-rpc", version = "0.4.0" } # public
+ironrdp-tls = { path = "../ironrdp-tls", version = "0.3.2" }
 anyhow = "1"
 now-client = "0.2.0" # public
 png = "0.18"
@@ -56,12 +56,12 @@ tokio = { version = "1", features = ["test-util"] }
 libc = "0.2"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.10" }
+ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.10.0" }
 
 [target.'cfg(windows)'.dependencies]
 # WebAuthn redirection is Windows-only (webauthn.dll / WebAuthN* APIs).
-ironrdp-client = { path = "../ironrdp-client", version = "0.2", features = ["camera", "webauthn", "wslg"] }
-ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.10" }
+ironrdp-client = { path = "../ironrdp-client", version = "0.3.0", features = ["camera", "webauthn", "wslg"] }
+ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.10.0" }
 
 [lints]
 workspace = true

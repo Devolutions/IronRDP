@@ -6,6 +6,128 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.3.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-client-v0.2.0...ironrdp-client-v0.3.0)] - 2026-12-19
+
+### <!-- 0 -->Security
+
+- Add `with_local_transport_enhanced_security`, which negotiates NLA over named pipes and Hyper-V sockets for a server that requires it ([#2844](https://github.com/Devolutions/IronRDP/issues/2844)) ([c2e68391fc](https://github.com/Devolutions/IronRDP/commit/c2e68391fc79454b75ba61ef175864941ebe304a))
+
+### <!-- 1 -->Features
+
+- [**breaking**] Send the local time zone in the Client Info PDU instead of an empty UTC zone, and add `with_time_zone` and `with_local_time_zone` to choose another zone or turn it off ([#2716](https://github.com/Devolutions/IronRDP/issues/2716)) ([088d9747aa](https://github.com/Devolutions/IronRDP/commit/088d9747aa074eed9cd0c73d9c9e6c65ab4ee473))
+
+- Add `with_clipboard_dvc`, `with_rdpdr_dvc` and `with_rail_dvc`, which carry the clipboard, device redirection and RemoteApp over dynamic channels as Windows App can ([#2731](https://github.com/Devolutions/IronRDP/issues/2731)) ([8eb753d4aa](https://github.com/Devolutions/IronRDP/commit/8eb753d4aa5e9fa9a8dbcca35707e92777788373))
+
+- Add `RemoteAssistance`, behind the `remote-assistance` feature, which connects as the expert to a Windows Remote Assistance invitation ([#2756](https://github.com/Devolutions/IronRDP/issues/2756)) ([a316635b78](https://github.com/Devolutions/IronRDP/commit/a316635b78bc37b92fe0e9ddfab9e6310d71b068))
+
+- Add `with_easy_print`, which prints with Easy Print (MS-RDPEXPS) ([#2754](https://github.com/Devolutions/IronRDP/issues/2754)) ([5505178ba6](https://github.com/Devolutions/IronRDP/commit/5505178ba62f46bd930b844191d2e4cfd70e8bbc))
+
+- Add `AudioEndpointsConfig`, which redirects several local audio devices at once over the audio endpoint channels ([#2767](https://github.com/Devolutions/IronRDP/issues/2767)) ([0fcfde2f08](https://github.com/Devolutions/IronRDP/commit/0fcfde2f08824cee90ca02ce69128fbc2ef892fb)) ([#2773](https://github.com/Devolutions/IronRDP/issues/2773)) ([9b1f82d8ee](https://github.com/Devolutions/IronRDP/commit/9b1f82d8ee385e6919430a8104e4c0f85df631b6))
+
+- Add `with_twain_redirection`, which redirects TWAIN scanners ([#2766](https://github.com/Devolutions/IronRDP/issues/2766)) ([7457c449ea](https://github.com/Devolutions/IronRDP/commit/7457c449ea17bdd44bf077d0e350460998f682d1))
+
+- Add `CloudPcLaunchMode`, which applies the Windows 365 Boot and Switch launch modes and the Switch mode redirection policy ([#2768](https://github.com/Devolutions/IronRDP/issues/2768)) ([e94d6cadd4](https://github.com/Devolutions/IronRDP/commit/e94d6cadd4b705439aa173fc0c1521b7443fc012))
+
+- Add the URI redirection, RemoteApp auxiliary, UI Automation notification, named pipe and monitor configuration channels that Windows App opens ([#2774](https://github.com/Devolutions/IronRDP/issues/2774)) ([c8d9089574](https://github.com/Devolutions/IronRDP/commit/c8d9089574ac7dd12720c0cbf5f11a0c2c0b4244))
+
+- Add `with_tsmf`, which redirects TSMF video (MS-RDPEV) ([#2775](https://github.com/Devolutions/IronRDP/issues/2775)) ([a81923df46](https://github.com/Devolutions/IronRDP/commit/a81923df463d67ff29716023389b2fc96caabfae))
+
+- Add the AVD Nano transport, an RTP-framed UDP transport and a side transport beside a gateway connection ([#2786](https://github.com/Devolutions/IronRDP/issues/2786)) ([87e3b738c4](https://github.com/Devolutions/IronRDP/commit/87e3b738c48ab6e37fbe1a773ca045cd50b66470))
+
+- Add the `teams` module and `with_teams`, which offer the Microsoft Teams media optimization channels ([#2785](https://github.com/Devolutions/IronRDP/issues/2785)) ([59c25aeb59](https://github.com/Devolutions/IronRDP/commit/59c25aeb594761a33041601f6b54f283379233c3))
+
+- Add `with_multimedia_redirection`, which redirects the media of web pages in Azure Virtual Desktop (MMR) ([#2791](https://github.com/Devolutions/IronRDP/issues/2791)) ([6914473363](https://github.com/Devolutions/IronRDP/commit/6914473363bf0b220d4e9caba5a0ac5f767d34ad))
+
+- Answer web sign-in redirection on `Microsoft::Windows::RDS::WebSignInRedirection`, the channel name newer Windows App versions use ([#2792](https://github.com/Devolutions/IronRDP/issues/2792)) ([af34c45c0f](https://github.com/Devolutions/IronRDP/commit/af34c45c0ffe05185dc8f88de30cec4ced356f0d))
+
+- Add the AVD DirectStream transport and its DsGfx graphics channel: `DirectStreamOffer` and `DirectStreamPlan` ([#2795](https://github.com/Devolutions/IronRDP/issues/2795)) ([6b7a97c3ce](https://github.com/Devolutions/IronRDP/commit/6b7a97c3ce3fba0e2da1007887dad1d870eac495))
+
+- Set the audio endpoint redirection flag in the Client Info PDU when audio endpoint redirection is on, as Windows App does ([#2856](https://github.com/Devolutions/IronRDP/issues/2856)) ([d14eb16788](https://github.com/Devolutions/IronRDP/commit/d14eb16788384a785c5c13ca8fd1834a4bd0693b))
+
+- Add `with_connection_timeout`, which bounds the whole connection sequence after the transport connects, and report a timeout as `ConnectionTimeout` ([#2855](https://github.com/Devolutions/IronRDP/issues/2855)) ([c5d4bf5f98](https://github.com/Devolutions/IronRDP/commit/c5d4bf5f9866b89eea9af492de4cc4dc08e8f126)) ([#2870](https://github.com/Devolutions/IronRDP/issues/2870)) ([63362a2937](https://github.com/Devolutions/IronRDP/commit/63362a2937fc444bee13c5a2e74f142c2ae52b01))
+
+- Add `ic3_token_source`, which ends a DirectStream session when the calling service ends the call, across Trouter reconnections ([#2854](https://github.com/Devolutions/IronRDP/issues/2854)) ([987d9b7eb8](https://github.com/Devolutions/IronRDP/commit/987d9b7eb8f1e5b94b379e2cdf692ca651324098))
+
+- Add `with_direct_stream_gateway_fallback`, which falls back to the gateway when DirectStream fails ([#2853](https://github.com/Devolutions/IronRDP/issues/2853)) ([e75c7d7a59](https://github.com/Devolutions/IronRDP/commit/e75c7d7a5962cc4578dd93487f156333bbf973d9))
+
+- Add `with_initial_tcp_destination`, which connects to one address while keeping the server name for TLS ([#2872](https://github.com/Devolutions/IronRDP/issues/2872)) ([4c68d34d97](https://github.com/Devolutions/IronRDP/commit/4c68d34d97afd64ec4e58bd6bb7b3b7d6816e3b3))
+
+- Add `with_server_error_info_handler`, which reports the Set Error Info code the server sends ([#2744](https://github.com/Devolutions/IronRDP/issues/2744)) ([7244c251a0](https://github.com/Devolutions/IronRDP/commit/7244c251a03396bdc94a29c8714974ed2b5ec2a9))
+
+### <!-- 4 -->Bug Fixes
+
+- A graphics reset completes a resize on graphics pipeline connections, instead of timing out and reconnecting ([#2743](https://github.com/Devolutions/IronRDP/issues/2743)) ([f7d8a4dccf](https://github.com/Devolutions/IronRDP/commit/f7d8a4dccf82c115c342644a818405b560a7e5ae))
+
+- Send a shutdown request before reconnecting when a resize falls back to reconnection, so slow servers accept the new connection ([#1804](https://github.com/Devolutions/IronRDP/issues/1804)) ([c3f2293a9c](https://github.com/Devolutions/IronRDP/commit/c3f2293a9c46e97a200f5ead80c0ee58bcdf60a6))
+
+- A DsGfx media channel belongs to the stream that opened it, and a failed DirectStream connection reports the disconnect reasons Windows App reports ([#2853](https://github.com/Devolutions/IronRDP/issues/2853)) ([e75c7d7a59](https://github.com/Devolutions/IronRDP/commit/e75c7d7a5962cc4578dd93487f156333bbf973d9))
+
+- Bound the media sources and renderers that multimedia redirection keeps, and follow the renderer lifecycle of Windows App ([#2807](https://github.com/Devolutions/IronRDP/issues/2807)) ([1f3c110619](https://github.com/Devolutions/IronRDP/commit/1f3c110619e23e64de03681a1960f746310c2525)) ([#2852](https://github.com/Devolutions/IronRDP/issues/2852)) ([5539f619fc](https://github.com/Devolutions/IronRDP/commit/5539f619fcfd348d2211bd002641e17dba828ca5))
+
+- RemoteApp input is released only once the desktop synchronization is complete ([#2867](https://github.com/Devolutions/IronRDP/issues/2867)) ([e74d25e38a](https://github.com/Devolutions/IronRDP/commit/e74d25e38a4a7e8f98b72ef9b44878b308ba65b4))
+
+- Read the server redirection strings as UTF-16, so unpaired surrogates no longer fail a redirection ([#2821](https://github.com/Devolutions/IronRDP/issues/2821)) ([50d8b04758](https://github.com/Devolutions/IronRDP/commit/50d8b047583ae66841e104e42e1395b1ab0c40d6))
+
+- Build without lint failures when only some features are enabled ([#2794](https://github.com/Devolutions/IronRDP/issues/2794)) ([6b5bc8ff07](https://github.com/Devolutions/IronRDP/commit/6b5bc8ff077fb2217822fd30b72f3cd42fd07795))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.12
+
+- [**breaking**] Update `ironrdp-svc` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-dvc` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-connector` public dependency to 0.14
+
+- [**breaking**] Update `ironrdp-session` public dependency to 0.15
+
+- [**breaking**] Update `ironrdp-graphics` public dependency to 0.12
+
+- [**breaking**] Update `ironrdp-egfx` public dependency to 0.6
+
+- [**breaking**] Update `ironrdp-rdpei` public dependency to 0.4
+
+- [**breaking**] Update `ironrdp-cfg` public dependency to 0.5
+
+- [**breaking**] Update `ironrdp-cliprdr` public dependency to 0.10
+
+- [**breaking**] Update `ironrdp-rdpdr` public dependency to 0.10
+
+- [**breaking**] Update `ironrdp-rdpet` public dependency to 0.2
+
+- [**breaking**] Update `ironrdp-rdpadrv` public dependency to 0.2
+
+- [**breaking**] Update `ironrdp-w365` public dependency to 0.2
+
+- [**breaking**] Update `ironrdp-rdpepnp` public dependency to 0.2
+
+- [**breaking**] Update `ironrdp-rdpsnd-native` public dependency to 0.10
+
+- [**breaking**] Update `ironrdp-rdpeusb-native` public dependency to 0.2
+
+- Add `ironrdp-rail` as a public dependency
+
+- Add `ironrdp-assistance` as a public dependency
+
+- Add `ironrdp-rdpeudp-tokio` as a public dependency
+
+- Add `ironrdp-directstream` as a public dependency
+
+- Add `ironrdp-directstream-tokio` as a public dependency
+
+- Add `ironrdp-rdptwain-native` as a public dependency
+
+- Add `ironrdp-teamsredir-native` as a public dependency
+
+- Add `ironrdp-rdsext` as a public dependency
+
+- Add `ironrdp-rdsext-native` as a public dependency
+
+- Add `ironrdp-rdpev-native` as a public dependency
+
+
+
 ## [[0.2.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-client-v0.1.0...ironrdp-client-v0.2.0)] - 2026-12-11
 
 ### <!-- 1 -->Features

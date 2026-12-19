@@ -6,6 +6,60 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.19.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-v0.18.0...ironrdp-v0.19.0)] - 2026-12-19
+
+### <!-- 1 -->Features
+
+- Add the `client-rail-dvc` feature, which carries RemoteApp over dynamic channels ([#2731](https://github.com/Devolutions/IronRDP/issues/2731)) ([8eb753d4aa](https://github.com/Devolutions/IronRDP/commit/8eb753d4aa5e9fa9a8dbcca35707e92777788373))
+
+- Add the `client-remote-assistance` feature, which answers Windows Remote Assistance invitations ([#2756](https://github.com/Devolutions/IronRDP/issues/2756)) ([a316635b78](https://github.com/Devolutions/IronRDP/commit/a316635b78bc37b92fe0e9ddfab9e6310d71b068))
+
+- Add the `client-teams-webrtc`, `client-teams-webrtc-audio`, `client-teams-webview` and `client-teams-slimcore` features, which offer the Microsoft Teams media optimization channels ([#2785](https://github.com/Devolutions/IronRDP/issues/2785)) ([59c25aeb59](https://github.com/Devolutions/IronRDP/commit/59c25aeb594761a33041601f6b54f283379233c3))
+
+### <!-- 6 -->Documentation
+
+- The `screenshot` example can connect with Standard RDP Security, with RC4 only when asked ([#2105](https://github.com/Devolutions/IronRDP/issues/2105)) ([0b6e29b62a](https://github.com/Devolutions/IronRDP/commit/0b6e29b62ab7f2fdd06ca5bfcc0eb067a1a4b307))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-client` public dependency to 0.3
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.12
+
+- [**breaking**] Update `ironrdp-cliprdr` public dependency to 0.10
+
+- [**breaking**] Update `ironrdp-connector` public dependency to 0.14
+
+- [**breaking**] Update `ironrdp-acceptor` public dependency to 0.14
+
+- [**breaking**] Update `ironrdp-session` public dependency to 0.15
+
+- [**breaking**] Update `ironrdp-graphics` public dependency to 0.12
+
+- [**breaking**] Update `ironrdp-input` public dependency to 0.10
+
+- [**breaking**] Update `ironrdp-server` public dependency to 0.15
+
+- [**breaking**] Update `ironrdp-svc` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-dvc` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-rdpdr` public dependency to 0.10
+
+- [**breaking**] Update `ironrdp-rdpsnd` public dependency to 0.12
+
+- [**breaking**] Update `ironrdp-displaycontrol` public dependency to 0.12
+
+- [**breaking**] Update `ironrdp-rdpei` public dependency to 0.4
+
+- [**breaking**] Update `ironrdp-echo` public dependency to 0.7
+
+- [**breaking**] Update `ironrdp-vmconnect` public dependency to 0.3
+
+- Update `ironrdp-mstsgu` public dependency to 0.1.2
+
+
+
 ## [[0.18.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-v0.17.0...ironrdp-v0.18.0)] - 2026-12-11
 
 ### <!-- 1 -->Features

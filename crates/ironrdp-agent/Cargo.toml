@@ -1,6 +1,6 @@
 [package]
 name = "ironrdp-agent"
-version = "0.1.0"
+version = "0.2.0"
 readme = "README.md"
 description = "CLI-driven, daemon-backed agentic RDP client suitable for LLM consumption"
 edition.workspace = true
@@ -24,13 +24,13 @@ remote-guard = ["ironrdp-daemon/remote-guard"]
 
 [dependencies]
 # Configuration model and codecs
-ironrdp-propertyset = { path = "../ironrdp-propertyset", version = "0.1" }
-ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.5" }
-ironrdp-rdpfile = { path = "../ironrdp-rdpfile", version = "0.1" }
-ironrdp-input = { path = "../ironrdp-input", version = "0.10" }
-ironrdp-daemon = { path = "../ironrdp-daemon", version = "0.1" }
-ironrdp-rpc = { path = "../ironrdp-rpc", version = "0.4" }
-ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.12" }
+ironrdp-propertyset = { path = "../ironrdp-propertyset", version = "0.1.1" }
+ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.5.0" }
+ironrdp-rdpfile = { path = "../ironrdp-rdpfile", version = "0.1.1" }
+ironrdp-input = { path = "../ironrdp-input", version = "0.10.0" }
+ironrdp-daemon = { path = "../ironrdp-daemon", version = "0.2.0" }
+ironrdp-rpc = { path = "../ironrdp-rpc", version = "0.4.0" }
+ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.12.0" }
 
 # Async runtime
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "rt"] }
