@@ -12,6 +12,8 @@ const MAX_BATCH: usize = 192;
 
 pub(crate) struct TileWorkers;
 
+pub(super) static WORKERS: Mutex<()> = Mutex::new(());
+
 fn worker_pool() -> Option<&'static ThreadPool> {
     static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
@@ -30,18 +32,25 @@ fn worker_pool() -> Option<&'static ThreadPool> {
 
 impl TileExecutor for TileWorkers {
     fn run(&self, jobs: &mut [TileJob<'_>]) {
-        static WORKERS: Mutex<()> = Mutex::new(());
-        let Some(pool) = (MIN_TILES <= jobs.len()).then(worker_pool).flatten() else {
+        if jobs.len() < MIN_TILES {
             jobs.iter_mut().for_each(TileJob::run);
             return;
-        };
+        }
 
         // Spread jobs evenly so the last batch also has work for every thread.
         let batches = jobs.len().div_ceil(MAX_BATCH);
         let batch_size = jobs.len().div_ceil(batches);
         for batch in jobs.chunks_mut(batch_size) {
+            // Take the lease before initializing the pool so a second
+            // session need not wait for worker threads to start.
             let Ok(_lease) = WORKERS.try_lock() else {
-                // Another session is using the pool. Keep making progress locally.
+                batch.iter_mut().for_each(TileJob::run);
+                continue;
+            };
+
+            // UNTESTED: hosts that cannot start worker threads still need a complete frame.
+            // Check this path by forcing ThreadPoolBuilder::build to fail on a large region.
+            let Some(pool) = worker_pool() else {
                 batch.iter_mut().for_each(TileJob::run);
                 continue;
             };

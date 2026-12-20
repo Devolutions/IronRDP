@@ -95,6 +95,15 @@ pub fn __test_progressive_executor() -> Box<dyn ironrdp_graphics::progressive::T
     Box::new(progressive::TileWorkers)
 }
 
+/// Hold the tile workers as a session decoding a batch would.
+#[cfg(all(feature = "parallel-graphics", feature = "__test"))]
+#[doc(hidden)]
+pub fn __test_hold_progressive_workers() -> std::sync::MutexGuard<'static, ()> {
+    progressive::WORKERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The error the session ends with after reading a frame failed with `error`: `Ok` when it reconnects, if it can.
 #[cfg(feature = "__test")]
 #[doc(hidden)]
