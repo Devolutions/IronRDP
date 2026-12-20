@@ -17,7 +17,7 @@ use core::task::{Context, Poll};
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use ironrdp_rdpeudp::pdu::{V1Datagram, V1Flags};
+use ironrdp_rdpeudp::pdu::{UdpVersion, V1Datagram, V1Flags};
 use ironrdp_rdpeudp::{Event, RdpeudpConnection, RdpeudpError, RdpeudpErrorKind, SendError};
 use tokio::net::UdpSocket;
 use tokio::sync::Notify;
@@ -378,6 +378,15 @@ impl<S: DatagramIo> Driver<S> {
                     if !self.connected_signaled {
                         debug!("RDP-UDP handshake complete");
                         self.connected_signaled = true;
+                        if self
+                            .conn
+                            .v1_stats()
+                            .is_some_and(|stats| stats.version == UdpVersion::V2.0)
+                        {
+                            if let Ok(mut shared) = self.shared.lock() {
+                                shared.v2_established_at = Some(tokio::time::Instant::now());
+                            }
+                        }
                         self.connected_notify.notify_one();
                     }
                 }

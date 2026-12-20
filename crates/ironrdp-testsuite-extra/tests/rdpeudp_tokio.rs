@@ -1,8 +1,7 @@
 //! Full-stack integration tests: client <-> server over loopback UDP.
 //!
-//! Each test establishes a complete RDPEUDP2 + TLS + RDPEMT tunnel
-//! between a client (`connect_udp`) and server (`accept_udp`) on
-//! localhost, then exercises bidirectional data transfer.
+//! Exercise connection setup and bidirectional traffic over RDP-UDP, TLS and RDPEMT.
+//! Check the timing of the first packets sent to the server.
 //!
 //! Most tests use a multithreaded runtime.
 //! A dedicated test also covers the current-thread runtime used by ActiveX workers.
@@ -12,7 +11,8 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use ironrdp_rdpemt::{SubHeaderType, TunnelConfig, TunnelSubHeader};
-use ironrdp_rdpeudp::ConnectionConfig;
+use ironrdp_rdpeudp::pdu::UdpVersion;
+use ironrdp_rdpeudp::{ConnectionConfig, MonotonicInstant, RdpeudpConnection};
 use ironrdp_rdpeudp_tokio::{
     MultitransportBootstrap, TunnelMessage, UdpAcceptConfig, UdpTlsConfig, UdpTransport, UdpTransportConfig,
     accept_udp, connect_udp,
@@ -86,6 +86,127 @@ async fn establish_loopback_pair_on(bind_addr: &str) -> (UdpTransport, UdpTransp
     let client_transport = client_result.expect("client join").expect("client connect_udp");
 
     (client_transport, server_transport)
+}
+
+struct Acknowledged {
+    client: tokio::task::JoinHandle<Result<UdpTransport, ironrdp_rdpeudp_tokio::UdpTransportError>>,
+    socket: UdpSocket,
+    server: RdpeudpConnection,
+    ack_at: tokio::time::Instant,
+}
+
+async fn receive_client_ack(offer: UdpVersion, selected: UdpVersion, tls_timeout: Duration) -> Acknowledged {
+    use ironrdp_core::decode;
+    use ironrdp_rdpeudp::Event;
+    use ironrdp_rdpeudp::pdu::{V1Datagram, V1Flags};
+    use tokio::time::{self, Instant};
+
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut config = UdpTransportConfig::new(socket.local_addr().unwrap(), "localhost".into(), test_tunnel_config());
+    config.connection_config.offer_version = offer;
+    config.tls_timeout = tls_timeout;
+    let client = tokio::spawn(connect_udp(config));
+
+    let mut buf = [0u8; 2048];
+    let (n, peer) = time::timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+        .await
+        .expect("client SYN")
+        .unwrap();
+    let syn: V1Datagram = decode(&buf[..n]).unwrap();
+    let now = MonotonicInstant::from_millis(0);
+    // A mismatched cookie on a v3 offer selects v2.
+    let cookie_hash = if selected == UdpVersion::V3 {
+        syn.syn_data_ex.as_ref().unwrap().cookie_hash
+    } else {
+        Some([0; 32])
+    };
+    let server_config = ConnectionConfig {
+        cookie_hash,
+        ..Default::default()
+    };
+    let mut server = RdpeudpConnection::accept(server_config, &syn, now).unwrap();
+    let reply = server.poll_transmit(now).unwrap();
+    let syn_ack: V1Datagram = decode(&reply.contents).unwrap();
+    assert_eq!(syn_ack.syn_data_ex.unwrap().udp_ver, selected);
+
+    // Freeze the runtime so a slow builder cannot create an artificial gap.
+    time::pause();
+    socket.send_to(&reply.contents, peer).await.unwrap();
+    let (n, _) = time::timeout(Duration::from_secs(1), socket.recv_from(&mut buf))
+        .await
+        .expect("client ACK")
+        .unwrap();
+    let ack_at = Instant::now();
+    let ack: V1Datagram = decode(&buf[..n]).unwrap();
+    assert!(ack.header.flags.contains(V1Flags::ACK));
+    assert!(ack.data.is_none());
+    server.handle_datagram(&mut buf[..n], now).unwrap();
+    assert_eq!(server.poll_event(), Some(Event::Connected));
+    Acknowledged {
+        client,
+        socket,
+        server,
+        ack_at,
+    }
+}
+
+async fn first_data_gap(offer: UdpVersion, selected: UdpVersion) -> Duration {
+    use ironrdp_rdpeudp::Event;
+    use tokio::time;
+
+    let Acknowledged {
+        client,
+        socket,
+        mut server,
+        ack_at,
+    } = receive_client_ack(offer, selected, Duration::from_secs(3)).await;
+    let mut buf = [0u8; 2048];
+    let now = MonotonicInstant::from_millis(0);
+    let (n, _) = time::timeout(Duration::from_millis(200), socket.recv_from(&mut buf))
+        .await
+        .expect("initial Source packet before the first retransmission timeout")
+        .unwrap();
+    let gap = ack_at.elapsed();
+    client.abort();
+    server.handle_datagram(&mut buf[..n], now).unwrap();
+    assert!(matches!(server.poll_event(), Some(Event::DataReceived(_))));
+    gap
+}
+
+// oracle: mutant Remove the initial wait or choose it from the offered version.
+// The 8 ms timer is empirical.
+// See the Windows v2 timings at https://github.com/Devolutions/IronRDP/pull/2898#issuecomment-7883926953.
+#[rstest::rstest]
+#[case::direct(UdpVersion::V2)]
+#[case::negotiated_down(UdpVersion::V3)]
+#[tokio::test]
+async fn v2_separates_first_data_from_the_handshake_ack(#[case] offer: UdpVersion) {
+    let gap = first_data_gap(offer, UdpVersion::V2).await;
+    assert!(gap >= Duration::from_millis(8), "first data followed ACK by {gap:?}");
+}
+
+// oracle: mutant Pace every negotiated version.
+#[rstest::rstest]
+#[case::v1(UdpVersion::V1)]
+#[case::v3(UdpVersion::V3)]
+#[tokio::test]
+async fn other_versions_send_first_data_immediately(#[case] version: UdpVersion) {
+    let gap = first_data_gap(version, version).await;
+    assert!(gap.is_zero(), "unexpected delay of {gap:?}");
+}
+
+// oracle: mutant Start the TLS timeout after the v2 pacing delay.
+#[tokio::test]
+async fn v2_pacing_consumes_the_tls_timeout() {
+    use ironrdp_rdpeudp_tokio::UdpTransportErrorKind;
+
+    let peer = receive_client_ack(UdpVersion::V2, UdpVersion::V2, Duration::from_millis(2)).await;
+    // Keep the UDP peer alive and silent.
+    // The 2 ms TLS budget must expire before the 8 ms pacing timer, even if the server never replies.
+    let error = peer.client.await.unwrap().expect_err("TLS timeout");
+    assert!(matches!(error.kind(), UdpTransportErrorKind::TlsTimeout), "{error}");
+    let elapsed = peer.ack_at.elapsed();
+    assert!(elapsed < Duration::from_millis(8), "timeout after {elapsed:?}");
 }
 
 /// Verify the full connection sequence completes on loopback.
