@@ -88,6 +88,30 @@ fn assert_matches_serial(decoder: &mut ProgressiveDecoder, count: usize, stream:
     }
 }
 
+// oracle: mutant Run every tile on the caller even when the pool is available.
+#[rstest]
+#[case::small_update(31, false)]
+#[case::at_threshold(32, true)]
+#[case::multiple_batches(193, true)]
+fn large_updates_use_both_the_caller_and_a_worker(#[case] count: usize, #[case] parallel: bool) {
+    use std::sync::mpsc;
+    use std::thread;
+
+    let caller = thread::current().id();
+    let (send, done) = mpsc::channel();
+    let executor = ironrdp_client::__test_progressive_threads(move || {
+        send.send(thread::current().id()).unwrap();
+    });
+    let mut decoder = ProgressiveDecoder::with_executor(executor);
+    assert_matches_serial(&mut decoder, count, &frame(count));
+
+    // Decoding joins every job before returning, so no scheduling deadline is needed.
+    let threads = done.try_iter().collect::<Vec<_>>();
+    assert_eq!(threads.len(), count);
+    assert!(threads.contains(&caller));
+    assert_eq!(threads.iter().any(|id| *id != caller), parallel);
+}
+
 // oracle: mutant a blocking worker lease holds the second session until the first finishes.
 #[test]
 fn another_session_can_decode_while_the_workers_are_busy() {

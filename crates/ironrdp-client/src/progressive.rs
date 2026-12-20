@@ -52,13 +52,15 @@ impl Pool {
     }
 }
 
-fn run_batches(
-    jobs: &mut [TileJob<'_>],
+fn run_batches<'a>(
+    jobs: &mut [TileJob<'a>],
+    run: impl Fn(&mut TileJob<'a>) + Sync,
     workers: &Mutex<Pool>,
     start: impl Fn() -> Result<Option<ThreadPool>, ThreadPoolBuildError>,
 ) {
+    let run = &run;
     if jobs.len() < MIN_TILES {
-        jobs.iter_mut().for_each(TileJob::run);
+        jobs.iter_mut().for_each(run);
         return;
     }
 
@@ -70,7 +72,7 @@ fn run_batches(
         let mut lease = try_lease(workers);
         let Some(pool) = lease.as_mut().and_then(|state| state.get(&start)) else {
             drop(lease);
-            batch.iter_mut().for_each(TileJob::run);
+            batch.iter_mut().for_each(run);
             continue;
         };
 
@@ -78,9 +80,9 @@ fn run_batches(
         let (local, rest) = batch.split_at_mut(chunk_size);
         pool.in_place_scope(|scope| {
             for chunk in rest.chunks_mut(chunk_size) {
-                scope.spawn(move |_| chunk.iter_mut().for_each(TileJob::run));
+                scope.spawn(move |_| chunk.iter_mut().for_each(run));
             }
-            local.iter_mut().for_each(TileJob::run);
+            local.iter_mut().for_each(run);
         });
     }
 }
@@ -97,7 +99,7 @@ impl TileExecutor for TileWorkers {
         #[cfg(feature = "__test")]
         SUBMITTED.set(SUBMITTED.get() + jobs.len());
 
-        run_batches(jobs, &WORKERS, || {
+        run_batches(jobs, TileJob::run, &WORKERS, || {
             let cores = std::thread::available_parallelism().map_or(1, usize::from);
             if cores < 2 {
                 return Ok(None);
@@ -117,17 +119,23 @@ pub(super) fn hold_workers() -> impl Drop {
 }
 
 #[cfg(feature = "__test")]
-pub(super) fn with_start_hook(
+pub(super) fn with_hooks(
     before_start: impl Fn() -> std::io::Result<()> + Send + Sync + 'static,
+    after_tile: impl Fn() + Send + Sync + 'static,
 ) -> Box<dyn TileExecutor> {
-    struct Isolated<F> {
+    struct Isolated<F, G> {
         pool: Mutex<Pool>,
         before_start: F,
+        after_tile: G,
     }
 
-    impl<F: Fn() -> std::io::Result<()> + Send + Sync> TileExecutor for Isolated<F> {
+    impl<F: Fn() -> std::io::Result<()> + Send + Sync, G: Fn() + Send + Sync> TileExecutor for Isolated<F, G> {
         fn run(&self, jobs: &mut [TileJob<'_>]) {
-            run_batches(jobs, &self.pool, || {
+            let run = |job: &mut TileJob<'_>| {
+                job.run();
+                (self.after_tile)();
+            };
+            run_batches(jobs, run, &self.pool, || {
                 ThreadPoolBuilder::new()
                     .num_threads(1)
                     .spawn_handler(|worker| {
@@ -144,5 +152,6 @@ pub(super) fn with_start_hook(
     Box::new(Isolated {
         pool: Mutex::new(Pool::default()),
         before_start,
+        after_tile,
     })
 }

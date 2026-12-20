@@ -109,13 +109,22 @@ pub fn __test_hold_progressive_workers() -> impl Drop {
     progressive::hold_workers()
 }
 
+/// Observe completed tile jobs on an isolated pool with one worker.
+#[cfg(all(feature = "parallel-graphics", feature = "__test"))]
+#[doc(hidden)]
+pub fn __test_progressive_threads(
+    after_tile: impl Fn() + Send + Sync + 'static,
+) -> Box<dyn ironrdp_graphics::progressive::TileExecutor> {
+    progressive::with_hooks(|| Ok(()), after_tile)
+}
+
 /// Exercise worker startup on a pool isolated from other sessions.
 #[cfg(all(feature = "parallel-graphics", feature = "__test"))]
 #[doc(hidden)]
 pub fn __test_progressive_start(
     before_start: impl Fn() -> std::io::Result<()> + Send + Sync + 'static,
 ) -> Box<dyn ironrdp_graphics::progressive::TileExecutor> {
-    progressive::with_start_hook(before_start)
+    progressive::with_hooks(before_start, || {})
 }
 
 /// The error the session ends with after reading a frame failed with `error`: `Ok` when it reconnects, if it can.
