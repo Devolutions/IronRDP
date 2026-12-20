@@ -37,6 +37,11 @@ The library is winit-agnostic. Output events are emitted on a bounded
 `tokio::sync::mpsc::Sender<RdpOutputEvent>` channel: the embedder is responsible
 for consuming them and dispatching them to whatever event loop or runtime it wishes.
 
+Enable `parallel-graphics` to decode large RemoteFX Progressive updates on the session thread and up to two reusable workers.
+Sessions in the same process share the workers.
+Small updates and batches that find the workers busy run on the session thread, as do updates when the pool cannot start.
+The decoder reports the first failing block in wire order, but with an executor the other tiles in that region can advance even when one block fails.
+
 The optional `entra-auth` feature provides an experimental implementation of the [MS-RDPBCGR] RDS AAD authorization-code and proof-of-possession flow.
 Call `EntraAuthorization::begin(client_id, redirect_uri, resource)` with an application client ID you are authorized to use and its registered redirect URI; there are no first-party registration defaults.
 The method returns a browser URL; the embedder must capture the `form_post` response at its redirect URI and pass the authorization code and state to `complete`.

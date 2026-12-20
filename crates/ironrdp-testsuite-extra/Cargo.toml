@@ -57,6 +57,7 @@ ironrdp-client = { path = "../ironrdp-client", features = [
     "multipoint",
     "nano",
     "nano-side",
+    "parallel-graphics",
     "rail-dvc",
     "rdpdr",
     "rdsext",

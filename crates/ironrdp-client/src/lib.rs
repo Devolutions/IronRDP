@@ -65,6 +65,8 @@ use rstest as _;
 pub mod output_channel;
 #[cfg(feature = "pnp")]
 pub mod pnp;
+#[cfg(feature = "parallel-graphics")]
+mod progressive;
 pub use ironrdp_rail::client as rail;
 #[cfg(feature = "rail-dvc")]
 mod rail_dvc;
@@ -85,6 +87,13 @@ mod twain;
 pub mod video;
 #[cfg(all(windows, feature = "wslg"))]
 mod wslg;
+
+/// The tile executor the client installs on the graphics channel.
+#[cfg(all(feature = "parallel-graphics", feature = "__test"))]
+#[doc(hidden)]
+pub fn __test_progressive_executor() -> Box<dyn ironrdp_graphics::progressive::TileExecutor> {
+    Box::new(progressive::TileWorkers)
+}
 
 /// The error the session ends with after reading a frame failed with `error`: `Ok` when it reconnects, if it can.
 #[cfg(feature = "__test")]
