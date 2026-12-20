@@ -380,3 +380,71 @@ fn multitransport_handler_receives_the_request_body_as_it_arrived() {
     assert_eq!(error.to_string(), "[stop after the handoff] general error");
     assert_eq!(handed.lock().unwrap().as_deref(), Some(body.as_slice()));
 }
+
+// oracle: regression 87e3b738 (an async closure borrowing the handler made the finalization futures non-`Send`)
+#[test]
+fn connection_finalization_futures_are_send() {
+    // Applications spawn the connection on a multi-threaded runtime, which needs a `Send` future.
+    // The futures are built and dropped, never polled: this test passes once it compiles.
+    fn assert_send<T: Send>(_: T) {}
+
+    fn upgraded_connector() -> (ironrdp_async::Upgraded, ironrdp::connector::ClientConnector) {
+        let mut connector = ironrdp::connector::ClientConnector::new(
+            crate::e2e::default_client_config(),
+            "127.0.0.1:3389".parse().unwrap(),
+        );
+        connector.state = ironrdp::connector::ClientConnectorState::EnhancedSecurityUpgrade {
+            selected_protocol: ironrdp_pdu::nego::SecurityProtocol::empty(),
+        };
+        let should_upgrade = ironrdp_async::skip_connect_begin(&mut connector);
+        let upgraded = ironrdp_async::mark_as_upgraded(should_upgrade, &mut connector);
+        (upgraded, connector)
+    }
+
+    let (stream, _) = tokio::io::duplex(64);
+    let mut framed = ironrdp_tokio::TokioFramed::new(stream);
+    let mut network_client = UnusedNetworkClient;
+
+    let (upgraded, connector) = upgraded_connector();
+    assert_send(ironrdp_async::connect_finalize(
+        upgraded,
+        connector,
+        &mut framed,
+        &mut network_client,
+        ironrdp::connector::ServerName::new("server"),
+        Vec::new(),
+        None,
+    ));
+
+    let (upgraded, connector) = upgraded_connector();
+    assert_send(ironrdp_async::connect_finalize_with_multitransport(
+        upgraded,
+        connector,
+        &mut framed,
+        &mut network_client,
+        ironrdp::connector::ServerName::new("server"),
+        Vec::new(),
+        None,
+        |_request: MultitransportRequestPdu, _soft_sync: bool| async {
+            Ok(ironrdp::connector::MultitransportResult::Failure(
+                MultitransportResponsePdu::E_ABORT,
+            ))
+        },
+    ));
+
+    let (upgraded, connector) = upgraded_connector();
+    assert_send(ironrdp_async::connect_finalize_with_multitransport_data(
+        upgraded,
+        connector,
+        &mut framed,
+        &mut network_client,
+        ironrdp::connector::ServerName::new("server"),
+        Vec::new(),
+        None,
+        |_request: MultitransportRequestPdu, _data: Vec<u8>, _soft_sync: bool| async {
+            Ok(ironrdp::connector::MultitransportResult::Failure(
+                MultitransportResponsePdu::E_ABORT,
+            ))
+        },
+    ));
+}
