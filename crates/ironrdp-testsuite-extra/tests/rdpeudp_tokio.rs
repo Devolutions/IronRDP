@@ -1,7 +1,7 @@
 //! Full-stack integration tests: client <-> server over loopback UDP.
 //!
-//! Exercise connection setup and bidirectional traffic over RDP-UDP,
-//! TLS and RDPEMT, including the first packets sent to the server.
+//! Exercise connection setup and bidirectional traffic over RDP-UDP, TLS and RDPEMT.
+//! Check the timing of the first packets sent to the server.
 //!
 //! Most tests use a multithreaded runtime.
 //! A dedicated test also covers the current-thread runtime used by ActiveX workers.
@@ -174,8 +174,8 @@ async fn first_data_gap(offer: UdpVersion, selected: UdpVersion) -> Duration {
 }
 
 // oracle: mutant Remove the initial wait or choose it from the offered version.
-// The 8 ms timer is empirical. For the Windows v2 trace and the two paced runs, see
-// https://github.com/Devolutions/IronRDP/pull/2898#issuecomment-7883926953
+// The 8 ms timer is empirical.
+// See the Windows v2 timings at https://github.com/Devolutions/IronRDP/pull/2898#issuecomment-7883926953.
 #[rstest::rstest]
 #[case::direct(UdpVersion::V2)]
 #[case::negotiated_down(UdpVersion::V3)]
@@ -201,8 +201,8 @@ async fn v2_pacing_consumes_the_tls_timeout() {
     use ironrdp_rdpeudp_tokio::UdpTransportErrorKind;
 
     let peer = receive_client_ack(UdpVersion::V2, UdpVersion::V2, Duration::from_millis(2)).await;
-    // Keep the UDP peer alive and silent. The 2 ms TLS budget must expire before
-    // the 8 ms pacing timer, even if the server never replies.
+    // Keep the UDP peer alive and silent.
+    // The 2 ms TLS budget must expire before the 8 ms pacing timer, even if the server never replies.
     let error = peer.client.await.unwrap().expect_err("TLS timeout");
     assert!(matches!(error.kind(), UdpTransportErrorKind::TlsTimeout), "{error}");
     let elapsed = peer.ack_at.elapsed();

@@ -685,14 +685,12 @@ pub(crate) async fn connect_udp_with_datagram_io<S: DatagramIo>(
 
     debug!("RDPEUDP2 handshake complete, starting TLS");
 
-    // Phase 3: TLS handshake over the reliable RDP-UDP stream
+    // Run the TLS handshake over the reliable RDP-UDP stream.
     let rdpeudp_stream = RdpeudpStream::new(Arc::clone(&shared));
     let v2_established_at = shared.lock().ok().and_then(|state| state.v2_established_at);
     let tls_stream = tokio::time::timeout(config.tls_timeout, async {
-        // On a Windows v2 link, sending both ClientHello fragments in the
-        // same burst as the final ACK cost two retransmissions. Give the
-        // peer time to process the ACK once, counting time already spent
-        // waiting for this task to run.
+        // A Windows v2 peer needed both ClientHello fragments retransmitted when they followed the ACK by 1.3 ms.
+        // Give the peer time to process the ACK, counting any time this task has already spent waiting to run.
         if let Some(ack) = v2_established_at {
             tokio::time::sleep_until(ack + Duration::from_millis(8)).await;
         }
