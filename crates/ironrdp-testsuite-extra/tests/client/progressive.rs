@@ -56,7 +56,7 @@ pub(super) fn frame(count: usize) -> Vec<u8> {
     .unwrap()
 }
 
-// oracle: reference the serial decoder applies the same tile passes in wire order without workers.
+// oracle: reference The serial decoder applies the same tile passes in wire order without workers.
 #[rstest]
 #[case::one_tile(1)]
 #[case::below_threshold(31)]
@@ -119,8 +119,8 @@ fn large_updates_use_both_the_caller_and_a_worker(#[case] count: usize, #[case] 
 fn the_caller_releases_and_reacquires_workers_between_batches(#[case] count: usize, #[case] leases: usize) {
     use ironrdp_client::{__test_progressive_leases, __test_progressive_threads};
 
-    // No other session can take this isolated pool. A second successful
-    // try_lock requires the first guard to have been dropped.
+    // No other session can take this isolated pool.
+    // A second successful try_lock requires the caller to have dropped the first guard.
     let mut decoder = ProgressiveDecoder::with_executor(__test_progressive_threads(|| {}));
     let stream = frame(count);
     let before = __test_progressive_leases();
@@ -142,7 +142,7 @@ fn the_pool_reserves_the_caller_and_caps_workers_at_two(#[case] cores: usize, #[
     );
 }
 
-// oracle: mutant a blocking worker lease holds the second session until the first finishes.
+// oracle: mutant Block the second session until the first releases the workers.
 #[test]
 fn another_session_can_decode_while_the_workers_are_busy() {
     use core::time::Duration;
@@ -167,7 +167,7 @@ fn another_session_can_decode_while_the_workers_are_busy() {
     assert_eq!(completed, Ok((193, 193)));
 }
 
-// oracle: mutant caching a failed pool forever or starting another worker for every batch.
+// oracle: mutant Cache a failed pool forever or start a worker for every batch.
 #[tokio::test(start_paused = true)]
 async fn a_temporary_worker_start_failure_falls_back_and_can_recover() {
     use core::sync::atomic::{AtomicUsize, Ordering};
@@ -193,7 +193,7 @@ async fn a_temporary_worker_start_failure_falls_back_and_can_recover() {
     assert_eq!(attempts.load(Ordering::Relaxed), 2);
 }
 
-// oracle: mutant treating a poisoned lease as permanently busy.
+// oracle: mutant Treat a poisoned lease as permanently busy.
 #[test]
 fn a_panic_during_startup_leaves_the_next_batch_eligible() {
     use core::panic::AssertUnwindSafe;

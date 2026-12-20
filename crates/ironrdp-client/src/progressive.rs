@@ -95,8 +95,8 @@ fn run_batches<'a>(
     }
 }
 
-// Count successful uncontended locks separately from jobs offered to the shared
-// pool. Those jobs can fall back to the caller when workers are busy.
+// Count successful locks separately from jobs offered to the shared pool.
+// The caller can run those jobs when the workers are busy.
 #[cfg(feature = "__test")]
 std::thread_local! {
     pub(super) static LEASES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
