@@ -39,7 +39,7 @@ pub(crate) struct Processor {
 ///
 /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
 pub(crate) fn process(frame: &[u8], core_mouse: bool) -> ServerSessionResult<Vec<ServerActiveStageOutput>> {
-    let input: FastPathInput = decode(frame).map_err(ServerSessionError::decode)?;
+    let input: FastPathInput<'_> = decode(frame).map_err(ServerSessionError::decode)?;
     let mouse_output = |event: MouseEvent| core_mouse.then_some(ServerActiveStageOutput::Mouse(event));
     Ok(input
         .input_events()
