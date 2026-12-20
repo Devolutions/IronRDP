@@ -1226,7 +1226,7 @@ fn complete_builder() -> ConfigBuilder {
         .with_client_name("client")
 }
 
-// oracle: mutant the connector installs its executor for every session or skips it for all sessions.
+// oracle: mutant Give each connector a private pool, ignore the opt-out or skip the executor entirely.
 #[test]
 fn a_connection_can_opt_out_of_shared_progressive_workers() {
     use ironrdp_client::{__test_build_connector, __test_progressive_jobs};
@@ -1235,9 +1235,11 @@ fn a_connection_can_opt_out_of_shared_progressive_workers() {
     let serial = complete_builder().with_parallel_graphics(false).build().unwrap();
     let default = complete_builder().build().unwrap();
     let mut serial = __test_build_connector(&serial, None).expect("opted-out session");
-    let mut default = __test_build_connector(&default, None).expect("default session");
+    let mut first = __test_build_connector(&default, None).expect("first default session");
+    let mut second = __test_build_connector(&default, None).expect("second default session");
     let mut serial_send = open_graphics(&mut serial, 1024, 832);
-    let mut default_send = open_graphics(&mut default, 1024, 832);
+    let mut first_send = open_graphics(&mut first, 1024, 832);
+    let mut second_send = open_graphics(&mut second, 1024, 832);
     let frame = GfxPdu::WireToSurface2(WireToSurface2Pdu {
         surface_id: 1,
         codec_id: Codec2Type::RemoteFxProgressive,
@@ -1248,8 +1250,10 @@ fn a_connection_can_opt_out_of_shared_progressive_workers() {
     let before = __test_progressive_jobs();
     serial_send(&frame);
     assert_eq!(__test_progressive_jobs(), before);
-    default_send(&frame);
+    first_send(&frame);
     assert_eq!(__test_progressive_jobs() - before, 32);
+    second_send(&frame);
+    assert_eq!(__test_progressive_jobs() - before, 64);
 }
 
 /// A builder for a local transport, with the destination that transport takes.

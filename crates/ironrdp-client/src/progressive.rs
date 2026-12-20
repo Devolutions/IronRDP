@@ -69,6 +69,10 @@ fn run_batches<'a>(
     let batch_size = jobs.len().div_ceil(batches);
     for batch in jobs.chunks_mut(batch_size) {
         // Take the lease before starting threads so a second session can continue locally.
+        #[cfg(feature = "__test")]
+        if core::ptr::eq(workers, &WORKERS) {
+            SHARED_JOBS.set(SHARED_JOBS.get() + batch.len());
+        }
         let mut lease = try_lease(workers);
         let Some(pool) = lease.as_mut().and_then(|state| state.get(&start)) else {
             drop(lease);
@@ -87,18 +91,15 @@ fn run_batches<'a>(
     }
 }
 
-// The decoder hands jobs to the executor synchronously on the session thread.
-// Keep the probe independent of other tests and of the number of available CPUs.
+// Count attempts to use the process-wide pool on this session thread.
+// A busy pool or a single available CPU still takes this path.
 #[cfg(feature = "__test")]
 std::thread_local! {
-    pub(crate) static SUBMITTED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    pub(crate) static SHARED_JOBS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 impl TileExecutor for TileWorkers {
     fn run(&self, jobs: &mut [TileJob<'_>]) {
-        #[cfg(feature = "__test")]
-        SUBMITTED.set(SUBMITTED.get() + jobs.len());
-
         run_batches(jobs, TileJob::run, &WORKERS, || {
             let cores = std::thread::available_parallelism().map_or(1, usize::from);
             if cores < 2 {

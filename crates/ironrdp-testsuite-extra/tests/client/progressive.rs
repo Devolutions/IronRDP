@@ -125,7 +125,8 @@ fn another_session_can_decode_while_the_workers_are_busy() {
         let tiles = ProgressiveDecoder::with_executor(ironrdp_client::__test_progressive_executor())
             .decode_bitmap(1, 0, 1024, 832, &stream)
             .unwrap();
-        sender.send(tiles.len()).unwrap();
+        let shared = ironrdp_client::__test_progressive_jobs();
+        sender.send((tiles.len(), shared)).unwrap();
     });
 
     // Use a timeout only to break a deadlock.
@@ -133,7 +134,7 @@ fn another_session_can_decode_while_the_workers_are_busy() {
     let completed = receiver.recv_timeout(Duration::from_secs(5));
     drop(lease);
     other.join().unwrap();
-    assert_eq!(completed, Ok(193));
+    assert_eq!(completed, Ok((193, 193)));
 }
 
 // oracle: mutant caching a failed pool forever or starting another worker for every batch.

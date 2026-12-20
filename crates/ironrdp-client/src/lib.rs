@@ -95,11 +95,11 @@ pub fn __test_progressive_executor() -> Box<dyn ironrdp_graphics::progressive::T
     Box::new(progressive::TileWorkers)
 }
 
-/// Count jobs handed to the Progressive executor on this thread, including its serial fallback.
+/// Count tile jobs offered to the shared pool on this thread, including its serial fallback.
 #[cfg(all(feature = "parallel-graphics", feature = "__test"))]
 #[doc(hidden)]
 pub fn __test_progressive_jobs() -> usize {
-    progressive::SUBMITTED.get()
+    progressive::SHARED_JOBS.get()
 }
 
 /// Hold the tile workers as a session decoding a batch would.
