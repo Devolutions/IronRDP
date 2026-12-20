@@ -1,25 +1,37 @@
 #[cfg(windows)]
 mod addins;
 mod assistance;
+mod audio_endpoints;
 mod audio_playback;
 mod avd;
+mod avd_directstream;
+mod avd_nano;
 mod cloud;
+mod cloud_pc_policy;
 mod config;
+mod connection_timeout;
 mod core_input;
 mod egfx_cache;
 mod entra;
+mod geometry_tracking;
 mod input;
 mod multipoint;
 mod network_characteristics;
 mod output_channel;
+mod rds;
 mod rdstls_redirection;
 mod remote_guard;
 mod svc_over_dvc;
+mod teams_geometry;
+mod teams_video_events;
 mod telemetry;
 mod text_input;
 mod timezone;
 mod timezone_rules;
+mod twain;
 mod viewer_rail;
+mod viewer_resize;
+mod viewer_teams_video;
 mod windows_zones_oracle;
 #[cfg(windows)]
 mod wslg;

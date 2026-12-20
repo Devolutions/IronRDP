@@ -16,6 +16,7 @@
 
 mod entropy;
 mod frame;
+mod progressive;
 mod stage;
 mod tile;
 
@@ -25,5 +26,12 @@ use ironrdp::pdu::codecs::rfx::EntropyAlgorithm;
 /// IronRDP advertises RLGR3 in RemoteFX client caps.
 const ENTROPY_ALGORITHM: EntropyAlgorithm = EntropyAlgorithm::Rlgr3;
 
-criterion_group!(benches, frame::frame, tile::tile, entropy::entropy, stage::stage);
+criterion_group!(
+    benches,
+    frame::frame,
+    tile::tile,
+    entropy::entropy,
+    stage::stage,
+    progressive::progressive
+);
 criterion_main!(benches);

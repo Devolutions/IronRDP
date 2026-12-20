@@ -57,6 +57,16 @@ impl WinCliprdrBackend {
             tracing::error!("Failed to post message to wake up subproc event loop: {}", err);
         }
     }
+
+    fn send_remote_format_list(&self, formats: Vec<ClipboardFormat>, explicitly_empty: bool) {
+        // Data of the previous remote clipboard stops being fetched right away.
+        let generation = self.shared.next_generation();
+        self.send_event(BackendEvent::RemoteFormatList {
+            formats,
+            generation,
+            explicitly_empty,
+        });
+    }
 }
 
 impl CliprdrBackend for WinCliprdrBackend {
@@ -90,9 +100,11 @@ impl CliprdrBackend for WinCliprdrBackend {
     }
 
     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
-        // Data of the previous remote clipboard stops being fetched right away.
-        let generation = self.shared.next_generation();
-        self.send_event(BackendEvent::RemoteFormatList(available_formats.to_vec(), generation));
+        self.send_remote_format_list(available_formats.to_vec(), false);
+    }
+
+    fn on_remote_empty_copy(&mut self) {
+        self.send_remote_format_list(Vec::new(), true);
     }
 
     fn on_format_data_request(&mut self, request: FormatDataRequest) {

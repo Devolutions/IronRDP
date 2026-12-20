@@ -7,8 +7,26 @@ runtime, input/output event types, the WebSocket transport, and the session driv
 consumed by `ironrdp-viewer` (the portable GUI client binary) and by any other embedder
 (for example, a headless agent).
 
+Like Windows App, the client gives each connection 900 seconds from the moment its transport connects to complete the connection sequence, and fails it with an error naming the step still running when they elapse.
+Unlike Windows App, it does not bound name resolution, TCP connects or the gateway setup by default.
+The error's source is an `rdp::ConnectionTimeout` carrying 264, the disconnect reason Windows App reports; an embedder that wants that reason reads it from the source.
+`ConfigBuilder::with_connection_timeout` changes the timeout, and `PROTOCOL.md`, next to this README in the repository, records the Windows App behavior it follows.
+
+By default, direct TCP connections dial the server named by `ConfigBuilder::with_destination`.
+Use `ConfigBuilder::with_initial_tcp_destination` to dial a different host and port without changing the server name TLS and CredSSP authenticate.
+A token-only redirect keeps the current route and identity.
+A redirect with replacement hosts changes the route and uses the target name for authentication when supplied.
+Automatic reconnect keeps that route unless a one-use RDSTLS password requires returning to the original broker.
+
 The optional `udp` feature enables reliable RDP-UDP2 multitransport for direct enhanced-security connections.
 Opt in with `ConfigBuilder::with_udp_transport(true)`.
+
+The optional `nano` feature runs a direct connection over the UDP side of a Nano TCP/UDP channel bridge named by the `ironrdp_nano_bridge:s:<host>:<port>` property, falling back to TCP when the bridge does not open.
+With the `avd-nano` feature, `ironrdp_nano_transport:i:1` advertises the Nano transport capability during Azure Virtual Desktop orchestration and repeats the orchestration without it if the service selects it.
+The `nano-side` feature, opted into with `ironrdp_nano_side_transport:i:1`, opens an MS-RDPEMT tunnel over the AVD Nano side transport beside a gateway connection when the session host's multitransport request carries an ICE description.
+Both properties are experimental: they follow a reading of the Windows App and session host binaries, and no Azure Virtual Desktop session host or service was reached with them.
+The side transport may spend up to 30 seconds per step in the background before the session stays on the gateway.
+None of these paths are tested against a Microsoft session host or bridge.
 The client negotiates Soft-Sync and routes only selected dynamic channels over reliable UDP.
 Bootstrap failures and sideband loss before channel migration disable UDP and continue over TCP.
 After Soft-Sync migrates a channel, sideband loss ends the connection so automatic reconnect can create fresh security, cookie, correlation, and socket state.
@@ -29,14 +47,24 @@ Entra authentication also rejects certificate-validation override callbacks.
 Certificate validation uses platform trust and the server's DNS name; Entra P2P certificate validation using tenant roots and a device ID is not implemented.
 The embedder owns browser UI and must choose the target host name or device ID that matches the RDP server.
 
-With `entra-auth`, `ConfigBuilder::with_interactive_entra_auth` also enables the undocumented `Microsoft::Windows::RDS::InteractiveEntraAuth` dynamic channel, which Windows App leaves off by default.
+With `entra-auth`, `ConfigBuilder::with_interactive_entra_auth` or the `.rdp` property `redirectwebsignin` also enables web sign-in redirection, the undocumented `Microsoft::Windows::RDS::WebSignInRedirection` dynamic channel that Windows App 2.0.1485.0 named `Microsoft::Windows::RDS::InteractiveEntraAuth`, which Windows App leaves off by default.
+Like the other channel setters, `with_interactive_entra_auth` writes the property it stands for, so `Config::properties` reports `redirectwebsignin` as set.
 Through it, the session host asks for a fresh Entra sign-in during the session: the client runs TLS inside the channel, reads the host's Entra device ID from its certificate's common name, and raises `RdpOutputEvent::InteractiveEntraAuthRequested`.
 The embedder answers with an `EntraAuthSession` for that device and the tenant's DER-encoded Entra P2P root certificates; the host certificate must be issued by one of those roots before the RDS AAD exchange runs inside the channel.
 The interactive Entra authentication section of `crates/ironrdp-w365/PROTOCOL.md` describes the exchange.
-The channel follows the Windows App 2.0.1485.0 client and has not been verified against a live session host.
+The channel follows the Windows App 2.0.1485.0 and 2.0.1747.0 clients and has not been verified against a live session host.
 This flow uses Microsoft's documented public-cloud authority and requires a new authorization flow after the access token expires.
 When combined with `gateway`, `gatewaybrokeringtype:i:1` enables Azure Virtual Desktop orchestration over WebSocket, acquiring gateway and session-host PoP tokens through Windows Web Account Manager on Windows, `OAuthAvdTokenProvider` (loopback PKCE, device code, and refresh-token cache) across platforms, or a custom `AvdTokenProvider` set with `ConfigBuilder::with_avd_token_provider`.
 Live Entra host interoperability has not been verified.
+
+With the `avd-directstream` feature, `ironrdp_avd_directstream:i:1` advertises DirectStream during Azure Virtual Desktop orchestration, with a fresh DTLS certificate the service pins.
+When the service selects it, the client signals the session through the Microsoft calling service, opens a data channel over ICE and pinned DTLS, and runs RDP over it.
+By default any DirectStream failure falls back to the gateway, which Windows App does not do.
+`ConfigBuilder::with_direct_stream_gateway_fallback(false)` ends the connection instead, as Windows App does, with an error whose source is the `ironrdp_directstream_tokio::ConnectFailure` carrying the Windows App disconnect reason: 516 when the 180-second connection timeout runs out, 527 when the connect budget does, and the mapping of the call end's result when the calling service ends the call.
+When the calling service ends the call or its conversation after the data channel opened, including after a reconnection of the Trouter WebSocket, the session ends without reconnecting, with an error whose source is the `ironrdp_directstream_tokio::SessionTerminated` carrying the disconnect reason, as Windows App ends it.
+The optional `dsgfx` feature receives the video of such a session, selected with `ConfigBuilder::with_direct_stream_graphics` or the `.rdp` property `ironrdp_avd_directstream_media:i:1`.
+It registers the `Microsoft::Windows::RDS::DsGfx` channel, decodes the H.264 video with the configured H.264 decoder, and paints each stream's latest picture into the session image at the rectangle the server gives it.
+Both follow a reading of the Windows App client, described in `crates/ironrdp-directstream/PROTOCOL.md`, and have not been verified against the calling service or a live session host.
 
 TLS peer-certificate validation remains disabled by default for compatibility with
 existing deployments. `ConfigBuilder` exposes an explicit
@@ -53,6 +81,14 @@ Without an explicit Kerberos configuration, RCG enables DNS KDC discovery using 
 The account realm must be DNS-resolvable; SAM/NetBIOS identities require an explicit KDC URL.
 Unsupported builds, invalid policies, insecure transports, RDCleanPath, VMConnect, and automatic reconnect fail rather than downgrading authentication.
 The feature is off by default and is not included in `all`.
+
+On Windows, enable `native-sspi` to make Windows SSPI the default for CredSSP and RD Gateway authentication.
+Otherwise the client uses the `sspi` crate.
+The feature is off by default and is not included in `all`.
+To override the default per connection, pass `SspiBackend::Sspi` or `SspiBackend::Windows` to `ConfigBuilder::with_sspi_backend`.
+Windows uses its own NTLM and Kerberos implementations and locates the KDC itself, ignoring KDC URLs, KDC proxy settings and IAKerb.
+Smart cards require a Windows minidriver.
+Use `SspiBackend::Sspi` for emulated smart cards or Remote Credential Guard.
 
 The optional `camera` feature enables MS-RDPECAM camera redirection, selected with `ConfigBuilder::with_cameras` or the `camerastoredirect` `.rdp` property.
 Capture uses Media Foundation and is only available on Windows; cameras attached or removed during the session are advertised or withdrawn as they come and go.
@@ -91,6 +127,30 @@ Through an RD Gateway, USB redirection follows the gateway's Plug and Play devic
 
 The optional `pnp` feature redirects Plug and Play devices over MS-RDPEPNP with [`ironrdp-rdpepnp`](../ironrdp-rdpepnp).
 No native backend exists: the embedder passes the device descriptions and a `PnpBackend` factory to `ConfigBuilder::with_pnp_redirection`.
+
+The optional `audio-endpoints` feature registers the audio endpoint redirection channels (`RDPAUDIO_DEVICE_ENUMERATOR`, `RDPAUDIO_OUTPUT_DATA` and `RDPAUDIO_INPUT_DATA`) from [`ironrdp-rdpaudio`](../ironrdp-rdpaudio), through which the server plays and records on several local devices at once.
+It is off by default; `ConfigBuilder::with_audio_endpoint_redirection` or the `ironrdp_redirectmultipleaudiodevices:i:1` `.rdp` property enables it, and `with_sync_server_default_audio_device` or `ironrdp_syncserverdefaultaudiodevice:i:1` remembers the default device the server picks.
+Each data channel gets its own playback or capture backend from [`ironrdp-rdpsnd-native`](../ironrdp-rdpsnd-native), which switches to the device the server selects.
+The optional `twain` feature redirects a TWAIN scanner over `Microsoft::Windows::RDS::TWAINRedirection` with [`ironrdp-rdptwain-native`](../ironrdp-rdptwain-native), turned on with `ConfigBuilder::with_twain_redirection`.
+Windows App has no `.rdp` property for it, only a group policy, so neither does this client.
+
+The optional `tsmf` and `mmr` features decode redirected media on this computer with [`ironrdp-rdpev-native`](../ironrdp-rdpev-native): `tsmf` the MS-RDPEV TSMF video redirection channel, and `mmr` Azure Virtual Desktop multimedia redirection (`com.microsoft.rdc.dvc.mmr.1`).
+Both are off by default; `ConfigBuilder::with_tsmf` and `with_multimedia_redirection`, or the `ironrdp_tsmf:i:1` and `ironrdp_multimediaredirection:i:1` `.rdp` properties, enable them.
+Media Foundation decodes on Windows, and the pictures are composited into the framebuffer like video optimized remoting's. Elsewhere the channels are not offered, so the server renders the media itself.
+WebRTC redirection, which shares the multimedia redirection channel, is answered as unsupported.
+
+The optional `easy-print` feature prints on the redirected printers with Easy Print (MS-RDPEXPS), turned on with `ConfigBuilder::with_easy_print`.
+The printers are announced in XPS mode, and each one gets a `TSVCTKT` and an `XPSRD` channel answered by the local driver through the handlers of [`ironrdp-rdpdr-native`](../ironrdp-rdpdr-native).
+It works only on Windows, with the printers and RDPDR backend of `WindowsRdpdrBackendFactory`, which prints the XPS jobs.
+
+The optional `rdsext` and `rdsredir` features register Windows App's own RDS channels from [`ironrdp-rdsext`](../ironrdp-rdsext), each off until the configuration turns it on.
+With `rdsext`, `ConfigBuilder::with_uia_notify` lets the client tell the session when the user moves to its own controls, `with_named_pipes` shares local pipes with the session, and `with_monitor_configuration` describes the local monitors next to display control; the `.rdp` properties `enablemonitorincrementalupdates`, `enablemonitoredid` and `enablemonitorhdr` set its options.
+With `rdsredir`, `with_uri_redirection` or the `.rdp` properties `uriredirection`, `uriallowliststate` and `uriallowlist` let the session host open URIs on this computer within an allow-list, raising `RdpOutputEvent::UriRedirectionRequested`, and `with_remoteapp_aux_redirection` lets a RemoteApp session raise the priority of desktop composition, raising `RdpOutputEvent::PresentationPriorityChanged`.
+The optional `teams-webrtc`, `teams-webview` and `teams-slimcore` features offer the Microsoft Teams media optimization channels with [`ironrdp-teamsredir-native`](../ironrdp-teamsredir-native), each enabled with `ConfigBuilder::with_teams`; Windows App has no `.rdp` property for them.
+`teams-webrtc` runs the session's Teams calls on this computer with the webrtc-rs stack: media and ICE traffic leave the endpoint directly, and remote video is decoded with the configured H.264 decoder and raised as `RdpOutputEvent::TeamsVideo` events, placed by the MS-RDPEGT geometry tracking channel.
+It offers calls no audio devices; the `teams-webrtc-audio` feature adds the local microphones and speakers, through the sound devices.
+`teams-webview` hosts the call remoting page in a hidden WebView2 (Windows only), and `teams-slimcore` answers the SlimCore handshake by declining to load SlimCore.
+None of the channels has been verified against a live session host.
 
 For the end-user RDP client binary, see [`ironrdp-viewer`](../ironrdp-viewer).
 

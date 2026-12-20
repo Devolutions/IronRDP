@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use ironrdp_core::{encode_vec, impl_as_any};
 use ironrdp_dvc::ironrdp_pdu::PduResult;
 use ironrdp_dvc::ironrdp_pdu::rdp::vc::ChannelControlFlags;
-use ironrdp_dvc::{DrdynvcServer, DvcMessage, DvcProcessor, DvcServerProcessor};
+use ironrdp_dvc::{DEFAULT_MAX_MESSAGE_SIZE, DrdynvcServer, DvcMessage, DvcProcessor, DvcServerProcessor};
 use ironrdp_svc::{MAX_CHANNEL_CHUNK_LENGTH, StaticChannelSet, SvcProcessor as _};
 use rstest::rstest;
 
@@ -65,6 +65,33 @@ fn open_recorded_server_on(server: DrdynvcServer, maximum: Option<usize>) -> (Dr
         DrdynvcClientPdu::Create(CreateResponsePdu::new(channel_id, CreationStatus::OK)),
     );
     (server, channel_id)
+}
+
+#[test]
+fn server_ignores_a_close_for_a_channel_it_has_not_created() {
+    let mut server = DrdynvcServer::new().with_dynamic_channel(RecordedServerDvc::default());
+    server.start().expect("server should start");
+    let channel_id = server
+        .get_channel_id_by_type::<RecordedServerDvc>()
+        .expect("channel should be registered");
+
+    // After an auto-reconnect a client can still hold channels from the earlier connection and
+    // close them before it answers the capabilities request.
+    process_client_pdu(&mut server, DrdynvcClientPdu::Close(ClosePdu::new(channel_id)));
+    assert_eq!(server.get_channel_id_by_type::<RecordedServerDvc>(), Some(channel_id));
+
+    let capabilities = encode_vec(&DrdynvcClientPdu::Capabilities(CapabilitiesResponsePdu::new(
+        CapsVersion::V3,
+    )))
+    .expect("client PDU should encode");
+    let requests = server.process(&capabilities).expect("capabilities should be processed");
+    assert_eq!(requests.len(), 1, "the channel should still be requested");
+
+    process_client_pdu(
+        &mut server,
+        DrdynvcClientPdu::Create(CreateResponsePdu::new(channel_id, CreationStatus::OK)),
+    );
+    assert!(server.is_channel_opened(channel_id));
 }
 
 #[test]
@@ -274,6 +301,28 @@ fn data_sent_before_the_create_response_is_delivered_once_the_channel_opens() {
     assert_eq!(*log.lock().unwrap(), ["start", "first", "second", "third"]);
 }
 
+// oracle: regression #2092, a declared total kept before the Create Response was reassembled once the channel opened.
+#[test]
+fn data_kept_before_the_create_response_is_bounded_like_any_other() {
+    let (mut server, channel_id, log) = requested_logged_server();
+    let over_the_limit = u32::try_from(DEFAULT_MAX_MESSAGE_SIZE + 1).unwrap();
+    process_client_pdu(
+        &mut server,
+        DrdynvcClientPdu::Data(DrdynvcDataPdu::DataFirst(DataFirstPdu::new(
+            channel_id,
+            over_the_limit,
+            vec![1],
+        ))),
+    );
+    process_client_pdu(
+        &mut server,
+        DrdynvcClientPdu::Create(CreateResponsePdu::new(channel_id, CreationStatus::OK)),
+    );
+
+    assert!(!server.is_channel_opened(channel_id));
+    assert_eq!(*log.lock().unwrap(), ["start"]);
+}
+
 // oracle: mutant delivering early data to a channel the client then declined, or failing on it.
 #[test]
 fn data_sent_before_a_declined_creation_is_dropped() {
@@ -322,6 +371,8 @@ fn data_before_the_create_response_is_bounded_in_bytes() {
 #[case::processor_limit(DrdynvcServer::new(), Some(8))]
 // oracle: mutant ignoring the server-wide message limit for a channel whose processor sets none.
 #[case::server_limit(DrdynvcServer::new().with_max_message_size(8), None)]
+// oracle: regression #2092, a channel without any configured limit kept a declared total until it arrived.
+#[case::default_limit(DrdynvcServer::new(), None)]
 fn server_rejects_oversized_fragmented_messages_before_reassembly(
     #[case] server: DrdynvcServer,
     #[case] maximum: Option<usize>,

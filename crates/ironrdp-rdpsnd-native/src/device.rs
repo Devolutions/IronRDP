@@ -16,7 +16,7 @@ pub(crate) const DEVICE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub(crate) const DEVICE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Direction of an audio device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Direction {
     Output,
     Input,

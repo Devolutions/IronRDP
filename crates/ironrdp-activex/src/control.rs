@@ -130,10 +130,6 @@ use windows::Win32::System::Ole::{
     VIEWSTATUS_OPAQUE, VIEWSTATUS_SOLIDBKGND,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_BINARY, REG_OPTION_NON_VOLATILE, RegCloseKey, RegCreateKeyExW,
-    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-};
 use windows::Win32::System::Variant::{
     VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_BSTR, VT_BYREF, VT_DISPATCH, VT_EMPTY, VT_I4, VT_UI4,
 };
@@ -167,8 +163,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE,
     WM_NCDESTROY, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP,
-    WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE,
-    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CHILD,
+    WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SHOWWINDOW,
+    WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CHILD,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WindowFromPoint,
 };
 use windows::core::{s, w};
@@ -236,12 +232,18 @@ use self::session_events::{NetworkStatusTracker, REMOTE_APP_WINDOW_DISPLAYED, Se
 mod authentication;
 #[path = "extended_properties.rs"]
 mod extended_properties;
+#[path = "msrdpex.rs"]
+mod msrdpex;
 #[path = "rdp_properties.rs"]
 mod rdp_properties;
+#[path = "recording.rs"]
+mod recording;
 #[path = "usb_devices.rs"]
 mod usb_devices;
 #[path = "vmconnect.rs"]
 mod vmconnect;
+#[path = "xmf.rs"]
+mod xmf;
 
 use self::usb_devices::{DeviceCollection, UsbCatalog, advanced_get_redirect_devices, advanced_put_redirect_devices};
 
@@ -271,6 +273,7 @@ const MAX_PENDING_RDPEI_TRANSITIONS: usize = 4 * MAX_PENDING_RDPEI_EVENTS;
 const ACTIVEX_DVC_PLUGIN_PATHS_PROPERTY: &str = "IronRdpDvcPluginPaths";
 const ACTIVEX_ENABLE_TLS_PROPERTY: &str = "IronRdpEnableTls";
 const ACTIVEX_AUTOLOGON_PROPERTY: &str = "IronRdpAutoLogon";
+const ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY: &str = "IronRdpHostReportsFailures";
 const ACTIVEX_DESKTOP_SCALE_FACTOR_PROPERTY: &str = "IronRdpDesktopScaleFactor";
 const ACTIVEX_COMPRESSION_LEVEL_PROPERTY: &str = "IronRdpCompressionLevel";
 const ACTIVEX_CLIENT_BUILD_PROPERTY: &str = "IronRdpClientBuild";
@@ -725,7 +728,28 @@ const INFORMATION_DIALOG_CLOSE_BUTTON: i32 = 102;
 const CONNECTION_BAR_DISCONNECT_BUTTON: i32 = 103;
 const CERTIFICATE_WARNING_TIMEOUT: Duration = Duration::from_secs(120);
 const LOCATION_DELIVERY_TIMEOUT: Duration = Duration::from_secs(2);
-const CERTIFICATE_EXCEPTION_REGISTRY_ROOT: &str = "Software\\Devolutions\\IronRDP\\ActiveX\\TrustedCertificates";
+const DISCONNECT_REASON_BY_SERVER: i32 = 3;
+/// `disconnectReasonConnectionTimedOut` from [`IMsTscAxEvents::OnDisconnected`][on-disconnected].
+///
+/// [on-disconnected]: https://learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected
+const DISCONNECT_REASON_CONNECTION_TIMED_OUT: i32 = 0x108;
+/// `disconnectReasonSocketConnectFailed` from [`IMsTscAxEvents::OnDisconnected`][on-disconnected].
+///
+/// [on-disconnected]: https://learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected
+const DISCONNECT_REASON_CONNECTION_FAILED: i32 = 0x204;
+/// `disconnectReasonHostNotFound` from [`IMsTscAxEvents::OnDisconnected`][on-disconnected].
+///
+/// [on-disconnected]: https://learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected
+const DISCONNECT_REASON_HOST_NOT_FOUND: i32 = 0x208;
+/// `disconnectReasonAtClientWinsockFDCLOSE` from [`IMsTscAxEvents::OnDisconnected`][on-disconnected].
+///
+/// [on-disconnected]: https://learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected
+const DISCONNECT_REASON_SOCKET_CLOSED: i32 = 0x904;
+/// The unknown-error code of [`IMsTscAxEvents::OnFatalError`][on-fatal-error],
+/// whose codes differ from disconnect reasons.
+///
+/// [on-fatal-error]: https://learn.microsoft.com/windows/win32/termserv/imstscaxevents-onfatalerror
+const FATAL_ERROR_UNKNOWN: i32 = 0;
 const EXTENDED_DISCONNECT_REASON_NO_INFO: i32 = 0;
 const EXTENDED_DISCONNECT_REASON_API_INITIATED_DISCONNECT: i32 = 1;
 const ACTIVEX_CODEC_CONFIGURATION: &[&str] = &["remotefx:off"];
@@ -1050,7 +1074,89 @@ impl DisconnectInfo {
         }
     }
 
+    /// Maps a transport failure onto the Windows Sockets reasons the stock control reports in
+    /// [`IMsTscAxEvents::OnDisconnected`][on-disconnected].
+    ///
+    /// The walk passes only through connector, session and gateway `Custom` wrappers.
+    /// An unmapped `io::Error` is followed only into such a wrapper, as when a gateway stream reports a worker failure.
+    /// `Custom` does not identify a transport failure on its own; a recognized I/O error is also required.
+    /// A local failure that carries an `io::Error` behind any other error, or directly inside another `io::Error`,
+    /// keeps the generic report.
+    /// A transport error behind a wrapper not listed here also keeps the generic report, so the list grows with
+    /// the transports that wrap their errors.
+    /// Only fixed local wording is exposed, never the text of the underlying error.
+    ///
+    /// [on-disconnected]: https://learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected
+    fn from_transport_failure(mut cause: &(dyn core::error::Error + 'static)) -> Option<Self> {
+        // INVARIANT: every error before `cause` is a recognized wrapper or an unmapped `io::Error` carrying one.
+        let mut in_io_payload = false;
+        loop {
+            if let Some(io_error) = cause.downcast_ref::<std::io::Error>() {
+                if in_io_payload {
+                    return None;
+                }
+                if let Some(disconnect) = Self::from_io_error(io_error) {
+                    return Some(disconnect);
+                }
+                cause = io_error.get_ref()?;
+                in_io_payload = true;
+                continue;
+            }
+            in_io_payload = false;
+            let is_known_wrapper = cause
+                .downcast_ref::<ConnectorError>()
+                .is_some_and(|error| matches!(error.kind(), ConnectorErrorKind::Custom))
+                || cause
+                    .downcast_ref::<SessionError>()
+                    .is_some_and(|error| matches!(error.kind(), SessionErrorKind::Custom))
+                || cause
+                    .downcast_ref::<ironrdp_error::Error<ironrdp_mstsgu::GwErrorKind>>()
+                    .is_some_and(|error| matches!(error.kind(), ironrdp_mstsgu::GwErrorKind::Custom));
+            if !is_known_wrapper {
+                return None;
+            }
+            cause = cause.source()?;
+        }
+    }
+
+    fn from_io_error(io_error: &std::io::Error) -> Option<Self> {
+        let (event_reason, description) = match io_error.kind() {
+            std::io::ErrorKind::TimedOut => (
+                DISCONNECT_REASON_CONNECTION_TIMED_OUT,
+                "The connection to the server timed out.",
+            ),
+            std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::HostUnreachable
+            | std::io::ErrorKind::NetworkUnreachable
+            | std::io::ErrorKind::NetworkDown
+            | std::io::ErrorKind::AddrNotAvailable => (
+                DISCONNECT_REASON_CONNECTION_FAILED,
+                "The connection to the server could not be established.",
+            ),
+            std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof => {
+                (DISCONNECT_REASON_SOCKET_CLOSED, "The server closed the connection.")
+            }
+            // WSAHOST_NOT_FOUND, WSATRY_AGAIN, WSANO_RECOVERY and WSANO_DATA,
+            // which name resolution reports without a dedicated kind.
+            kind if kind == std::io::ErrorKind::NotFound || matches!(io_error.raw_os_error(), Some(11001..=11004)) => {
+                (DISCONNECT_REASON_HOST_NOT_FOUND, "The server name could not be found.")
+            }
+            _ => return None,
+        };
+        Some(Self {
+            event_reason,
+            description,
+            ..Self::no_info()
+        })
+    }
+
     fn from_connection_failure(error: &ConnectorError) -> Self {
+        if let Some(disconnect) = Self::from_transport_failure(error) {
+            return disconnect;
+        }
         let description = match error.kind() {
             ConnectorErrorKind::Encode(_) => "The RDP client could not encode a protocol message.",
             ConnectorErrorKind::Decode(_) => "The RDP client received an invalid protocol message.",
@@ -1068,6 +1174,9 @@ impl DisconnectInfo {
     }
 
     fn from_session_failure(error: &SessionError) -> Self {
+        if let Some(disconnect) = Self::from_transport_failure(error) {
+            return disconnect;
+        }
         let description = match error.kind() {
             SessionErrorKind::Pdu(_) | SessionErrorKind::Decode(_) => {
                 "The RDP client received an invalid protocol message."
@@ -1086,7 +1195,19 @@ impl DisconnectInfo {
         }
     }
 
-    fn from_graceful_disconnect(reason: &GracefulDisconnectReason) -> Self {
+    fn from_graceful_disconnect(
+        reason: &GracefulDisconnectReason,
+        server_error_info: Option<ironrdp_pdu::rdp::server_error_info::ErrorInfo>,
+    ) -> Self {
+        if let (GracefulDisconnectReason::Other(_), Some(info)) = (reason, server_error_info) {
+            // Report the wire code unchanged, including broker codes that ExtendedDisconnectReasonCode does not name.
+            // INVARIANT: All supported ErrorInfo codes are below 0x8000, so cast_signed preserves the value.
+            return Self {
+                event_reason: DISCONNECT_REASON_BY_SERVER,
+                extended_reason: info.as_u32().cast_signed(),
+                description: "The RDP server ended the session.",
+            };
+        }
         match reason {
             GracefulDisconnectReason::UserInitiated => Self::api_initiated(),
             GracefulDisconnectReason::ServerInitiated => Self {
@@ -1692,6 +1813,8 @@ struct CompatibilitySettings {
     plugin_dlls: Vec<plugins::PluginRegistration>,
     enable_tls: Option<bool>,
     autologon: Option<bool>,
+    /// The host shows connection failures itself, so the control does not show its own failure dialog.
+    host_reports_failures: bool,
     desktop_scale_factor: Option<u32>,
     compression_level: Option<u32>,
     client_build: u32,
@@ -1796,6 +1919,7 @@ impl Default for CompatibilitySettings {
             plugin_dlls: Vec::new(),
             enable_tls: None,
             autologon: None,
+            host_reports_failures: false,
             desktop_scale_factor: None,
             compression_level: None,
             client_build: 10_000,
@@ -3548,8 +3672,48 @@ fn should_forward_windows_key(
     }
 
     // Preserve a release for a key forwarded before the host policy changed.
-    compatibility.enable_windows_key && keyboard_hooks_apply_remotely(compatibility.keyboard_hook_mode, fullscreen)
+    windows_keys_route_remotely(compatibility, fullscreen)
         || matches!(message, WM_KEYUP | WM_SYSKEYUP) && input_database.is_key_pressed(scancode)
+}
+
+fn windows_keys_route_remotely(compatibility: &CompatibilitySettings, fullscreen: bool) -> bool {
+    compatibility.enable_windows_key && keyboard_hooks_apply_remotely(compatibility.keyboard_hook_mode, fullscreen)
+}
+
+fn key_operation(message: u32, scancode: Scancode) -> Operation {
+    if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        Operation::KeyPressed(scancode)
+    } else {
+        Operation::KeyReleased(scancode)
+    }
+}
+
+fn send_input_event(sender: &RdpInputSender, event: RdpInputEvent) {
+    if sender.try_send(event).is_err() {
+        tracing::warn!("Unable to enqueue ActiveX input for the RDP session");
+    }
+}
+
+/// Repeats a held key's make without releasing it, as typematic input does.
+fn send_key_repeats(sender: &RdpInputSender, scancode: Scancode, mut count: usize) {
+    use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags};
+
+    let (extended, code) = scancode.as_u8();
+    let flags = if extended {
+        KeyboardFlags::EXTENDED
+    } else {
+        KeyboardFlags::empty()
+    };
+    while count != 0 {
+        let batch = count.min(FastPathInput::MAX_EVENTS);
+        count -= batch;
+        send_input_event(
+            sender,
+            RdpInputEvent::FastPath(
+                core::iter::repeat_n(FastPathInputEvent::KeyboardEvent(flags, code), batch).collect(),
+            ),
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -5187,89 +5351,6 @@ fn certificate_fingerprint_text(fingerprint: &[u8; 32]) -> String {
         .join(":")
 }
 
-fn certificate_exception_key(endpoint: &str) -> String {
-    let endpoint = endpoint.trim().to_ascii_lowercase();
-    let identifier = Sha256::digest(endpoint.as_bytes());
-    format!(
-        "{CERTIFICATE_EXCEPTION_REGISTRY_ROOT}\\{}",
-        identifier.iter().map(|byte| format!("{byte:02X}")).collect::<String>()
-    )
-}
-
-fn wide_registry_value(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(core::iter::once(0)).collect()
-}
-
-fn certificate_exception_is_trusted(endpoint: &str, fingerprint: &[u8; 32]) -> bool {
-    let key_path = wide_registry_value(&certificate_exception_key(endpoint));
-    let value_name = wide_registry_value("Sha256");
-    let mut key = HKEY::default();
-    let opened = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(key_path.as_ptr()),
-            Some(0),
-            KEY_READ,
-            &mut key,
-        )
-    };
-    if !opened.is_ok() {
-        return false;
-    }
-
-    let mut stored = [0u8; 32];
-    let mut size = stored.len() as u32;
-    let read = unsafe {
-        RegQueryValueExW(
-            key,
-            PCWSTR(value_name.as_ptr()),
-            None,
-            None,
-            Some(stored.as_mut_ptr()),
-            Some(&mut size),
-        )
-    };
-    let _ = unsafe { RegCloseKey(key) };
-    read.is_ok() && size == stored.len() as u32 && stored == *fingerprint
-}
-
-fn persist_certificate_exception(endpoint: &str, fingerprint: &[u8; 32]) -> Result<()> {
-    let key_path = wide_registry_value(&certificate_exception_key(endpoint));
-    let value_name = wide_registry_value("Sha256");
-    let mut key = HKEY::default();
-    let created = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(key_path.as_ptr()),
-            None,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_READ | KEY_WRITE,
-            None,
-            &mut key,
-            None,
-        )
-    };
-    if !created.is_ok() {
-        return Err(Error::from_hresult(HRESULT::from_win32(created.0)));
-    }
-    let written = unsafe {
-        RegSetValueExW(
-            key,
-            PCWSTR(value_name.as_ptr()),
-            None,
-            REG_BINARY,
-            Some(fingerprint.as_slice()),
-        )
-    };
-    let _ = unsafe { RegCloseKey(key) };
-    if written.is_ok() {
-        Ok(())
-    } else {
-        Err(Error::from_hresult(HRESULT::from_win32(written.0)))
-    }
-}
-
 type TaskDialogIndirectProcedure =
     unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut WinBool) -> HRESULT;
 
@@ -6340,12 +6421,7 @@ fn handle_projected_rail_window_message(
             }
             drop(input_database);
             drop(compatibility);
-            let operation = if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
-                Operation::KeyPressed(scancode)
-            } else {
-                Operation::KeyReleased(scancode)
-            };
-            apply_projected_rail_input(context, [operation]);
+            apply_projected_rail_input(context, [key_operation(message, scancode)]);
             true
         }
         WM_MOUSEMOVE => {
@@ -6531,7 +6607,7 @@ unsafe extern "system" fn projected_rail_window_proc(
     match catch_unwind(AssertUnwindSafe(|| unsafe {
         if message == WM_NCCREATE {
             let create = &*(lparam.0 as *const CREATESTRUCTW);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as crate::WindowLongPtr);
         }
         let context = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ProjectedRailWindowContext;
         if !context.is_null() && handle_projected_rail_window_message(hwnd, &*context, message, wparam, lparam) {
@@ -7064,13 +7140,17 @@ impl RailWindowManager {
         }
         if order.owner_window_id.is_some() {
             unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner.map_or(0, |owner| owner.0 as isize));
+                SetWindowLongPtrW(
+                    hwnd,
+                    GWLP_HWNDPARENT,
+                    owner.map_or(0, |owner| owner.0 as crate::WindowLongPtr),
+                );
             }
         }
         if style_changed {
             unsafe {
-                SetWindowLongPtrW(hwnd, GWL_STYLE, server_style.0 as isize);
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, server_extended_style.0 as isize);
+                SetWindowLongPtrW(hwnd, GWL_STYLE, server_style.0 as crate::WindowLongPtr);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, server_extended_style.0 as crate::WindowLongPtr);
             }
         }
         if let Some(show_state) = order.show_state {
@@ -7116,7 +7196,7 @@ impl RailWindowManager {
             .filter(|window| window.owner_window_id == Some(owner_window_id))
         {
             unsafe {
-                SetWindowLongPtrW(window.hwnd, GWLP_HWNDPARENT, owner.0 as isize);
+                SetWindowLongPtrW(window.hwnd, GWLP_HWNDPARENT, owner.0 as crate::WindowLongPtr);
             }
         }
     }
@@ -9022,6 +9102,8 @@ fn validated_unicode_text_snapshot(data: &[u8]) -> Result<Option<Vec<u8>>> {
     IMsRdpClientNonScriptable8,
     IMsRdpPreferredRedirectionInfo,
     IMsRdpExtendedSettings,
+    msrdpex::IMsRdpExInstance,
+    msrdpex::IMsRdpExFrameSource,
     windows::Win32::System::Ole::IProvideClassInfo2,
     windows::Win32::System::Ole::IQuickActivate,
     windows::Win32::System::Ole::IPersistPropertyBag,
@@ -9029,6 +9111,7 @@ fn validated_unicode_text_snapshot(data: &[u8]) -> Result<Option<Vec<u8>>> {
 )]
 pub(crate) struct Control {
     class_id: GUID,
+    capture: msrdpex::Capture,
     settings: RefCell<Settings>,
     compatibility: Rc<RefCell<CompatibilitySettings>>,
     remote_application: RefCell<RemoteApplicationConfiguration>,
@@ -9043,6 +9126,8 @@ pub(crate) struct Control {
     clipboard_backend: RefCell<Option<WinClipboard>>,
     connection_generation: Cell<u64>,
     login_complete_fired: Cell<bool>,
+    /// The registry keys holding the per-server state mstscax.dll shares, which tests point at private keys.
+    stock_state: Cell<crate::stock_state::StateStore>,
     /// The session ID the server reported with the last completed logon, or zero before one.
     remote_session_id: Cell<u32>,
     remote_size: Cell<Option<(i32, i32)>>,
@@ -9055,6 +9140,9 @@ pub(crate) struct Control {
     location_altitude: Cell<i32>,
     static_channels: RefCell<BTreeMap<String, ActiveXStaticChannelSpec>>,
     input_database: Rc<RefCell<InputDatabase>>,
+    /// INVARIANT: set by a reserved Ctrl+Alt+Home press and cleared only by Home's release or next fresh press,
+    /// so Home belongs to the connection-bar shortcut even if Ctrl or Alt is released first.
+    connection_bar_hotkey_down: Cell<bool>,
     touch_tracker: RefCell<TouchContactTracker>,
     pen_tracker: RefCell<PenContactTracker>,
     /// What the server's RDPEI channel accepts; touch and pen fall back to mouse emulation otherwise.
@@ -9488,6 +9576,7 @@ impl Control {
         ));
         Self {
             class_id,
+            capture: msrdpex::Capture::default(),
             settings: RefCell::new(Settings::default()),
             compatibility,
             remote_application: RefCell::new(RemoteApplicationConfiguration::default()),
@@ -9505,6 +9594,7 @@ impl Control {
             clipboard_backend: RefCell::new(None),
             connection_generation: Cell::new(0),
             login_complete_fired: Cell::new(false),
+            stock_state: Cell::new(crate::stock_state::StateStore::USER),
             remote_session_id: Cell::new(0),
             remote_size: Cell::new(None),
             configured_monitor_topology: RefCell::new(None),
@@ -9515,6 +9605,7 @@ impl Control {
             location_altitude: Cell::new(0),
             static_channels: RefCell::new(BTreeMap::new()),
             input_database,
+            connection_bar_hotkey_down: Cell::new(false),
             touch_tracker: RefCell::new(TouchContactTracker::new()),
             pen_tracker: RefCell::new(PenContactTracker::new()),
             rdpei_input_state: Cell::new(RdpeiInputState::default()),
@@ -10471,6 +10562,40 @@ impl Control {
         self.show_connection_bar(window, true);
     }
 
+    fn focus_connection_bar(&self) {
+        if self.state.get() != ConnectionState::Connected || !self.settings.borrow().fullscreen {
+            return;
+        }
+        let native_shell_presentation = self.native_connection_bar_actions_enabled();
+        let (built_in_bar, host_owned_bar) = {
+            let settings = self.settings.borrow();
+            let compatibility = self.compatibility.borrow();
+            (
+                connection_bar_is_eligible(
+                    ConnectionState::Connected,
+                    &settings,
+                    &compatibility,
+                    native_shell_presentation,
+                ),
+                compatibility.display_connection_bar == VARIANT_FALSE.0,
+            )
+        };
+        if !built_in_bar {
+            if host_owned_bar {
+                self.fire_event(DISPID_ON_CONNECTION_BAR_PULL_DOWN, &[]);
+            }
+            return;
+        }
+
+        let window = self.connection_bar.get();
+        if window.0.is_null() || !unsafe { IsWindow(Some(window)) }.as_bool() {
+            return;
+        }
+        // UNTESTED: Keyboard access must reveal and focus the built-in bar; check hidden and visible bars on Windows.
+        self.show_connection_bar(window, false);
+        self.focus_connection_bar_button(window, HWND::default(), false);
+    }
+
     fn reset_connection_bar_auto_hide(&self, window: HWND) {
         if self.compatibility.borrow().pin_connection_bar != VARIANT_FALSE.0 {
             unsafe {
@@ -10526,6 +10651,11 @@ impl Control {
 
     fn hide_connection_bar(&self, window: HWND) {
         if self.connection_bar.get() != window || self.compatibility.borrow().pin_connection_bar != VARIANT_FALSE.0 {
+            return;
+        }
+        // The auto-hide timer keeps running, so the bar hides once keyboard focus leaves it.
+        let focus = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
+        if focus == window || unsafe { windows::Win32::UI::WindowsAndMessaging::IsChild(window, focus) }.as_bool() {
             return;
         }
         unsafe {
@@ -11758,6 +11888,7 @@ impl Control {
         endpoint: &str,
         fingerprint: &[u8; 32],
         validation_reason: &str,
+        can_remember: bool,
     ) -> CertificateDecision {
         self.fire_event(DISPID_ON_AUTHENTICATION_WARNING_DISPLAYED, &[]);
 
@@ -11772,7 +11903,14 @@ impl Control {
         ));
         let expanded_information = HSTRING::from(format!("Validation detail: {validation_reason}"));
         let continue_text = HSTRING::from("Continue");
-        let remember_text = HSTRING::from("Remember this certificate for this server");
+        // UNTESTED: The native dialog must omit the checkbox when `can_remember` is false, and its wording is the en-US mstscax.dll.mui string.
+        // It shares the Windows exception store; check both cases in an isolated Windows profile when changing the dialog.
+        let remember_text = HSTRING::from("Don't ask me again for connections to this computer");
+        let remember_prompt = if can_remember {
+            PCWSTR(remember_text.as_ptr())
+        } else {
+            PCWSTR::null()
+        };
         let buttons = [TASKDIALOG_BUTTON {
             nButtonID: CERTIFICATE_WARNING_CONTINUE_BUTTON,
             pszButtonText: PCWSTR(continue_text.as_ptr()),
@@ -11795,7 +11933,7 @@ impl Control {
             cRadioButtons: 0,
             pRadioButtons: ptr::null(),
             nDefaultRadioButton: 0,
-            pszVerificationText: PCWSTR(remember_text.as_ptr()),
+            pszVerificationText: remember_prompt,
             pszExpandedInformation: PCWSTR(expanded_information.as_ptr()),
             pszExpandedControlText: PCWSTR::null(),
             pszCollapsedControlText: PCWSTR::null(),
@@ -11807,7 +11945,7 @@ impl Control {
         };
         let decision = match task_dialog_indirect(&dialog, &mut button, &mut remember) {
             Some(Ok(())) if button == CERTIFICATE_WARNING_CONTINUE_BUTTON => CertificateDecision::Accept {
-                remember: remember.as_bool(),
+                remember: can_remember && remember.as_bool(),
             },
             Some(Ok(())) => CertificateDecision::Reject,
             Some(Err(error)) => {
@@ -11908,6 +12046,12 @@ impl Control {
     }
 
     fn show_connection_failure_dialog(&self) {
+        // UNTESTED: a host that sets `IronRdpHostReportsFailures` shows the failure from the disconnect events,
+        // so the control must not show a second dialog. The dialog is modal, so no unit test can observe it;
+        // when changing this guard, check that a failed connection with the setting on shows no dialog.
+        if self.compatibility.borrow().host_reports_failures {
+            return;
+        }
         self.show_information_dialog(
             "IronRDP connection error",
             "The remote desktop connection could not be established.",
@@ -12253,12 +12397,20 @@ impl Control {
                     response,
                     ..
                 } => {
-                    let decision = self.prompt_for_certificate_exception(&endpoint, &fingerprint, &validation_reason);
+                    let can_remember = crate::stock_state::can_remember(public_mode, &validation_reason);
+                    let decision = self.prompt_for_certificate_exception(
+                        &endpoint,
+                        &fingerprint,
+                        &validation_reason,
+                        can_remember,
+                    );
+                    // The prompt already clears `remember` when `can_remember` is false; checking it again keeps the persist path safe if the prompt changes.
                     if let CertificateDecision::Accept { remember: true } = decision
-                        && !public_mode
-                        && let Err(error) = persist_certificate_exception(&endpoint, &fingerprint)
+                        && can_remember
+                        && let Err(error) =
+                            crate::stock_state::persist_cert_hash(self.stock_state.get().root, &endpoint, &fingerprint)
                     {
-                        tracing::warn!(?error, "Unable to persist ActiveX certificate exception");
+                        tracing::warn!(%error, "Unable to persist ActiveX certificate exception");
                     }
                     let _ = response.send(decision);
                 }
@@ -12277,6 +12429,7 @@ impl Control {
                     );
                     if self.state.get() == ConnectionState::Connecting {
                         self.state.set(ConnectionState::Connected);
+                        msrdpex::start_jiggler(self);
                         if let Some(rpc) = &self.rpc {
                             rpc.session_connected();
                         }
@@ -12318,6 +12471,8 @@ impl Control {
                 }
                 WorkerEvent::RemoteSessionId { session_id, .. } => self.remote_session_id.set(session_id),
                 WorkerEvent::LoginComplete { .. } => {
+                    // The stored `UsernameHint` stays as it is: `ironrdp-session` reports login completion without the account,
+                    // and the requested credential may not name it, as with a smart card or an account typed at the remote logon screen.
                     if self.state.get() == ConnectionState::Connected && !self.login_complete_fired.replace(true) {
                         self.fire_event(DISPID_ON_LOGIN_COMPLETE, &[]);
                     }
@@ -12462,9 +12617,8 @@ impl Control {
                     self.clipboard_state.connected.set(false);
                     self.remote_size.set(None);
                     self.active_monitor_topology.borrow_mut().take();
-                    self.clear_frame();
-                    self.rail_windows.borrow_mut().stop();
-                    self.fire_event(DISPID_ON_FATAL_ERROR, &[disconnect.event_reason]);
+                    self.clear_session_output();
+                    self.fire_event(DISPID_ON_FATAL_ERROR, &[FATAL_ERROR_UNKNOWN]);
                     self.fire_event(DISPID_ON_DISCONNECTED, &[disconnect.event_reason]);
                     self.show_connection_failure_dialog();
                 }
@@ -12481,8 +12635,7 @@ impl Control {
                     self.clipboard_state.connected.set(false);
                     self.remote_size.set(None);
                     self.active_monitor_topology.borrow_mut().take();
-                    self.clear_frame();
-                    self.rail_windows.borrow_mut().stop();
+                    self.clear_session_output();
                     self.fire_event(DISPID_ON_DISCONNECTED, &[disconnect.event_reason]);
                 }
                 WorkerEvent::StaticChannelData { channel_name, data, .. } => {
@@ -12514,8 +12667,7 @@ impl Control {
                     self.remote_size.set(None);
                     self.active_monitor_topology.borrow_mut().take();
                     self.configured_monitor_topology.borrow_mut().take();
-                    self.clear_frame();
-                    self.rail_windows.borrow_mut().stop();
+                    self.clear_session_output();
                     self.state.set(ConnectionState::Disconnected);
                     self.native_mstsc_preflight.set(NativeMstscPreflight::Idle);
                     self.compatibility.borrow_mut().connection_settings_sealed = false;
@@ -12864,26 +13016,12 @@ impl Control {
                 "no active RDP session",
             );
         }
-        let Some(sender) = self.input_sender.borrow().as_ref().cloned() else {
+        if self.send_input_operations(&mut core::iter::once(operation)).is_err() {
             return ironrdp_agent::ipc::Response::typed_error(
                 ironrdp_agent::ipc::AgentErrorCategory::Unavailable,
                 "session input channel is unavailable",
             );
-        };
-        let permit = match sender.try_reserve() {
-            Ok(permit) => permit,
-            Err(_) => {
-                return ironrdp_agent::ipc::Response::typed_error(
-                    ironrdp_agent::ipc::AgentErrorCategory::Unavailable,
-                    "session input channel is unavailable",
-                );
-            }
-        };
-        let fast_path = self.input_database.borrow_mut().apply([operation]);
-        if fast_path.is_empty() {
-            return ironrdp_agent::ipc::Response::ok();
         }
-        permit.send(RdpInputEvent::FastPath(fast_path));
         ironrdp_agent::ipc::Response::ok()
     }
 
@@ -13109,6 +13247,11 @@ impl Control {
             && !compatibility.extended.remote_guard_mode.is_enabled())
         .then_some(compatibility.max_reconnect_attempts);
         let extended = compatibility.extended.clone();
+        if !extended.server_identity.is_empty()
+            && (!matches!(transport, ActiveXTransport::Direct) || vmconnect.enabled())
+        {
+            return Err(Error::new(E_NOTIMPL, "UserSpecifiedServerName requires direct TCP"));
+        }
         let usb_redirection = compatibility.usb_catalog.borrow().configuration();
         // An explicit device scale factor takes effect only alongside a valid desktop scale factor
         // ([MS-RDPBCGR] 2.2.1.3.2), so it implies the default of 100.
@@ -13193,6 +13336,7 @@ impl Control {
             _ => "RdpWorker::GraphicsProfile:InvalidColorDepth",
         });
         let generation = self.connection_generation.get().wrapping_add(1);
+        let stock_state = self.stock_state.get();
         let certificate_validation_callback = if certificate_prompt_enabled {
             let certificate_events = Arc::clone(&self.events);
             let certificate_event_posted = Arc::clone(&self.event_posted);
@@ -13200,7 +13344,7 @@ impl Control {
             let callback: ironrdp_tls::CertificateValidationCallback =
                 Arc::new(move |certificate_der, endpoint, validation_reason| {
                     let fingerprint = certificate_fingerprint(certificate_der);
-                    if !public_mode && certificate_exception_is_trusted(endpoint, &fingerprint) {
+                    if !public_mode && stock_state.trusts(endpoint, &fingerprint, validation_reason) {
                         trace_host_call("RdpWorker::TlsCertificateValidation:TrustedException");
                         return true;
                     }
@@ -13249,7 +13393,13 @@ impl Control {
                 ironrdp_agent::ipc::Response::Err(error) => Error::new(E_FAIL, error.message),
                 ironrdp_agent::ipc::Response::Ok(_) => Error::from_hresult(E_FAIL),
             })?;
-        let builder = ConfigBuilder::new()
+        let (builder, destination) = if extended.server_identity.is_empty() {
+            (ConfigBuilder::new(), destination)
+        } else {
+            let identity = Destination::from_parts(extended.server_identity.clone(), destination.port());
+            (ConfigBuilder::new().with_initial_tcp_destination(destination), identity)
+        };
+        let builder = builder
             .with_udp_transport(udp_transport)
             .with_destination(destination)
             .with_domain(settings.domain.clone())
@@ -13480,7 +13630,13 @@ impl Control {
         let rpc_destination = config.destination().to_string();
         drop(settings);
         let (output_sender, mut output_receiver) = output_channel(32);
-        let client = RdpClient::new(config, output_sender).with_desktop_updates();
+        let server_error_info = Arc::new(Mutex::new(None));
+        let pending_error_info = Arc::clone(&server_error_info);
+        let client = RdpClient::new(config, output_sender)
+            .with_desktop_updates()
+            .with_server_error_info_handler(Box::new(move |info| {
+                *pending_error_info.lock().expect("server error info lock") = Some(info);
+            }));
         let client = if let Some(maximum_attempts) = auto_reconnect_maximum_attempts {
             client.with_auto_reconnect(maximum_attempts)
         } else {
@@ -13887,13 +14043,15 @@ impl Control {
                                             }
                                             RdpOutputEvent::Terminated(result) => {
                                                 terminal_received = true;
+                                                let server_error_info =
+                                                    server_error_info.lock().expect("server error info lock").take();
                                                 match &result {
                                                     Ok(_) => trace_host_call("RdpWorker::Terminated:Graceful"),
                                                     Err(error) => trace_session_failure(error),
                                                 }
                                                 if !connection_failed {
                                                     let disconnect = match result {
-                                                        Ok(reason) => DisconnectInfo::from_graceful_disconnect(&reason),
+                                                        Ok(reason) => DisconnectInfo::from_graceful_disconnect(&reason, server_error_info),
                                                         Err(error) => DisconnectInfo::from_session_failure(&error),
                                                     };
                                                     queue_worker_event(
@@ -14321,6 +14479,9 @@ impl Control {
                     format!("unable to initialize Windows clipboard redirection: {error}"),
                 )
             })?;
+        // UNTESTED: Active sessions must announce local clipboard changes for hosted controls.
+        // Verify local-to-remote clipboard updates while the host is focused when changing this.
+        backend.set_announce_while_active(true);
         let factory = backend.backend_factory();
         *self.clipboard_backend.borrow_mut() = Some(backend);
         trace_host_call("ActiveXClipboard::Started");
@@ -14740,6 +14901,7 @@ impl Control {
         self.next_frame_sequence.set(sequence);
         let dirty_region = update.region.clone();
         *self.frame.borrow_mut() = Some(frame);
+        msrdpex::capture_frame(self, false);
         self.refresh_pointer();
         let layout_generation = self.presentation_layout_generation.get();
         if layout_generation != 0 && self.traced_frame_layout_generation.replace(layout_generation) != layout_generation
@@ -14760,14 +14922,22 @@ impl Control {
         self.rail_windows.borrow().invalidate_presentation();
     }
 
+    fn clear_session_output(&self) {
+        self.capture.end_session();
+        self.clear_frame();
+        self.rail_windows.borrow_mut().stop();
+    }
+
     fn clear_frame(&self) {
+        msrdpex::stop_jiggler(self);
+        self.presentation_surface.borrow_mut().take();
+        self.capture.clear_frame();
         self.pointer_warp.set(None);
         self.replace_pointer(crate::cursor::Pointer::Default);
         self.screen_updates_suspended.set(false);
         self.suspended_frame.borrow_mut().take();
         let had_frame = self.frame.borrow_mut().take().is_some();
         self.refresh_pointer();
-        self.presentation_surface.borrow_mut().take();
         self.presentation_backbuffer.borrow_mut().take();
         if !had_frame {
             return;
@@ -14941,16 +15111,21 @@ impl Control {
         }))
     }
 
-    fn apply_input(&self, operations: impl IntoIterator<Item = Operation>) {
+    fn apply_input_state(&self, operations: impl IntoIterator<Item = Operation>) -> Option<RdpInputEvent> {
+        let previous = self.input_database.borrow().mouse_position();
         let fast_path = self.input_database.borrow_mut().apply(operations);
-        if fast_path.is_empty() {
-            return;
+        let position = self.input_database.borrow().mouse_position();
+        if previous != position {
+            msrdpex::update_capture_position(self, i32::from(position.x), i32::from(position.y));
         }
+        (!fast_path.is_empty()).then_some(RdpInputEvent::FastPath(fast_path))
+    }
 
-        if let Some(sender) = self.input_sender.borrow().as_ref()
-            && sender.try_send(RdpInputEvent::FastPath(fast_path)).is_err()
+    fn apply_input(&self, operations: impl IntoIterator<Item = Operation>) {
+        if let Some(event) = self.apply_input_state(operations)
+            && let Some(sender) = self.input_sender.borrow().as_ref()
         {
-            tracing::warn!("Unable to enqueue ActiveX input for the RDP session");
+            send_input_event(sender, event);
         }
     }
 
@@ -15092,10 +15267,10 @@ impl Control {
     /// still delivered.
     fn suppress_mouse_for_touch(&self) -> bool {
         // `MI_WP_SIGNATURE` in the message extra info marks mouse input promoted from touch or pen.
-        const MI_WP_SIGNATURE: isize = 0xFF51_5700;
-        const SIGNATURE_MASK: isize = 0xFFFF_FF00;
+        const MI_WP_SIGNATURE: u32 = 0xFF51_5700;
+        const SIGNATURE_MASK: u32 = 0xFFFF_FF00;
 
-        let promoted = unsafe { GetMessageExtraInfo() }.0 & SIGNATURE_MASK == MI_WP_SIGNATURE;
+        let promoted = unsafe { GetMessageExtraInfo() }.0 as u32 & SIGNATURE_MASK == MI_WP_SIGNATURE;
         // A pointer on the mouse route produces promoted messages that have to pass.
         let routes = self.pointer_routes.borrow();
         promoted
@@ -15402,11 +15577,9 @@ impl Control {
             .cloned()
             .ok_or_else(|| Error::from_hresult(E_UNEXPECTED))?;
         let permit = sender.try_reserve().map_err(|_| Error::from_hresult(E_UNEXPECTED))?;
-        let fast_path = self.input_database.borrow_mut().apply(operations);
-        if fast_path.is_empty() {
-            return Ok(());
+        if let Some(event) = self.apply_input_state(operations) {
+            permit.send(event);
         }
-        permit.send(RdpInputEvent::FastPath(fast_path));
         Ok(())
     }
 
@@ -15516,6 +15689,7 @@ impl Control {
     fn replace_pointer(&self, pointer: crate::cursor::Pointer) {
         let previous = self.pointer.replace(pointer);
         self.refresh_pointer();
+        msrdpex::capture_frame(self, true);
         drop(previous);
     }
 
@@ -15549,6 +15723,7 @@ impl Control {
     }
 
     fn move_native_pointer(&self, x: u16, y: u16) -> bool {
+        msrdpex::update_capture_position(self, i32::from(x), i32::from(y));
         let mut current = POINT::default();
         // Server warps must not pull the pointer out of another application or the local chrome.
         if self.state.get() != ConnectionState::Connected
@@ -15817,10 +15992,6 @@ impl Control {
                 input_policy::update_super_pan(self, window);
                 true
             }
-            windows::Win32::UI::WindowsAndMessaging::WM_SETFOCUS => {
-                input_policy::update_super_pan(self, window);
-                false
-            }
             WM_UPDATE_CONNECTION_BAR => {
                 self.update_connection_bar();
                 true
@@ -15884,10 +16055,7 @@ impl Control {
                 if message == WM_KEYDOWN {
                     input_policy::handle_keyboard_hook_toggle(self, wparam);
                 }
-                // A hotkey's key-up needs no handling: its key-down never reached the session.
-                if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN)
-                    && input_policy::handle_hotkey_message(self, window, wparam, lparam)
-                {
+                if input_policy::handle_hotkey_message(self, window, message, wparam, lparam) {
                     return true;
                 }
                 let lparam = lparam.0 as u32;
@@ -15903,13 +16071,25 @@ impl Control {
                 ) {
                     return true;
                 }
+                let key_down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+                let held = key_down && lparam & 0x4000_0000 != 0 && input_database.is_key_pressed(scancode);
                 drop(input_database);
                 drop(compatibility);
-                let operation = match message {
-                    WM_KEYDOWN | WM_SYSKEYDOWN => Operation::KeyPressed(scancode),
-                    _ => Operation::KeyReleased(scancode),
+                // A key-down message coalesces its typematic repeats into the low word's count.
+                let mut repeats = if key_down {
+                    usize::from((lparam & 0xffff) as u16).max(1)
+                } else {
+                    0
                 };
-                self.apply_input([operation]);
+                if !held {
+                    self.apply_input([key_operation(message, scancode)]);
+                    repeats = repeats.saturating_sub(1);
+                }
+                if repeats != 0
+                    && let Some(sender) = self.input_sender.borrow().as_ref()
+                {
+                    send_key_repeats(sender, scancode, repeats);
+                }
                 true
             }
             WM_POINTERENTER
@@ -15999,11 +16179,19 @@ impl Control {
                 self.release_input();
                 false
             }
+            WM_SETFOCUS => {
+                if let Err(error) = input_policy::capture_windows_keys(window) {
+                    tracing::error!(?error, "Unable to capture ActiveX Windows-key shortcuts");
+                }
+                input_policy::update_super_pan(self, window);
+                false
+            }
             WM_ENABLE => {
                 input_policy::update_super_pan(self, window);
                 false
             }
             WM_KILLFOCUS => {
+                input_policy::release_windows_key_hook(window);
                 self.release_input();
                 self.release_mouse_capture_if_idle(window);
                 true
@@ -16031,6 +16219,7 @@ impl Drop for Control {
             rpc.stop();
         }
         let _ = self.stop_connection();
+        self.capture.end_session();
         self.compatibility.borrow_mut().advanced_compat.set_session(None);
         self.stop_clipboard_redirection();
         if let Err(error) = self.destroy_connection_bar() {
@@ -17311,7 +17500,7 @@ impl IMsRdpClientNonScriptable7_Impl for Control_Impl {
 impl IMsRdpClientNonScriptable8_Impl for Control_Impl {
     unsafe fn get_CorrelationId(&self, correlation_id: *mut GUID) -> Result<()> {
         trace_host_call("IMsRdpClientNonScriptable8::get_CorrelationId");
-        write_out(correlation_id, CLSID_IRONRDP_ACTIVEX)
+        write_out(correlation_id, self.capture.id()?)
     }
 
     unsafe fn StartWorkspaceExtension(
@@ -17378,7 +17567,13 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
                 return Ok(());
             }
         }
-        if name.eq_ignore_ascii_case("KerbCertificateLogon") || name.eq_ignore_ascii_case("PasswordContainsSCardPin") {
+        if let Some(result) = msrdpex::put_capture_property(self, &name, value) {
+            return result;
+        }
+        if name.eq_ignore_ascii_case("KerbCertificateLogon")
+            || name.eq_ignore_ascii_case("KerbCertificateLogonEnabled")
+            || name.eq_ignore_ascii_case("PasswordContainsSCardPin")
+        {
             if value.is_null() {
                 return Err(Error::from_hresult(E_POINTER));
             }
@@ -17391,7 +17586,7 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
             };
             let mut compatibility = self.compatibility.borrow_mut();
             active_x_connection_settings_mutable(self.state.get(), &compatibility)?;
-            if name.eq_ignore_ascii_case("KerbCertificateLogon") {
+            if !name.eq_ignore_ascii_case("PasswordContainsSCardPin") {
                 compatibility.kerb_certificate_logon = enabled;
             } else {
                 compatibility.password_contains_scard_pin = enabled;
@@ -17470,6 +17665,14 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
             active_x_connection_settings_mutable(self.state.get(), &compatibility)?;
             compatibility.autologon = Some(autologon);
             trace_host_call("IMsRdpExtendedSettings::put_IronRdpAutoLogon");
+            return Ok(());
+        }
+        if name.eq_ignore_ascii_case(ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY) {
+            if value.is_null() {
+                return Err(Error::from_hresult(E_POINTER));
+            }
+            self.compatibility.borrow_mut().host_reports_failures = variant_bool(unsafe { &*value }, ptr::null_mut())?;
+            trace_host_call("IMsRdpExtendedSettings::put_IronRdpHostReportsFailures");
             return Ok(());
         }
         if name.eq_ignore_ascii_case(ACTIVEX_REMOTE_PROGRAM_MODE_PROPERTY) {
@@ -17660,10 +17863,19 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
 
     unsafe fn get_Property(&self, name: Bstr, value: *mut VARIANT) -> Result<()> {
         trace_host_call("IMsRdpExtendedSettings::get_Property");
+        if value.is_null() {
+            return Err(Error::from_hresult(E_POINTER));
+        }
         let name = string_from_bstr(name)?;
-        if name.eq_ignore_ascii_case("KerbCertificateLogon") || name.eq_ignore_ascii_case("PasswordContainsSCardPin") {
+        if let Some(result) = msrdpex::get_capture_property(self, &name, value) {
+            return result;
+        }
+        if name.eq_ignore_ascii_case("KerbCertificateLogon")
+            || name.eq_ignore_ascii_case("KerbCertificateLogonEnabled")
+            || name.eq_ignore_ascii_case("PasswordContainsSCardPin")
+        {
             let compatibility = self.compatibility.borrow();
-            let enabled = if name.eq_ignore_ascii_case("KerbCertificateLogon") {
+            let enabled = if !name.eq_ignore_ascii_case("PasswordContainsSCardPin") {
                 compatibility.kerb_certificate_logon
             } else {
                 compatibility.password_contains_scard_pin
@@ -17712,6 +17924,13 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
             return write_out(
                 value,
                 variant_bool_value(self.compatibility.borrow().autologon.unwrap_or(false)),
+            );
+        }
+        if name.eq_ignore_ascii_case(ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY) {
+            trace_host_call("IMsRdpExtendedSettings::get_IronRdpHostReportsFailures");
+            return write_out(
+                value,
+                variant_bool_value(self.compatibility.borrow().host_reports_failures),
             );
         }
         if name.eq_ignore_ascii_case(ACTIVEX_REMOTE_PROGRAM_MODE_PROPERTY) {
@@ -20007,7 +20226,7 @@ unsafe extern "system" fn renderer_window_proc(hwnd: HWND, message: u32, wparam:
                 return LRESULT(0);
             }
             unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as crate::WindowLongPtr);
             }
             LRESULT(1)
         }
@@ -20020,6 +20239,7 @@ unsafe extern "system" fn renderer_window_proc(hwnd: HWND, message: u32, wparam:
             LRESULT(0)
         }
         WM_NCDESTROY => {
+            input_policy::release_windows_key_hook(hwnd);
             let context = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ControlWindowContext;
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -20121,7 +20341,7 @@ unsafe extern "system" fn connection_bar_window_proc(
                 return LRESULT(0);
             }
             unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as crate::WindowLongPtr);
             }
             LRESULT(1)
         }
@@ -20225,7 +20445,7 @@ unsafe extern "system" fn connection_health_window_proc(
                 return LRESULT(0);
             }
             unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as crate::WindowLongPtr);
             }
             LRESULT(1)
         }
@@ -20286,6 +20506,13 @@ unsafe extern "system" fn connection_health_window_proc(
 
 unsafe extern "system" fn dispatcher_window_proc(hwnd: HWND, message: u32, _wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match message {
+        WM_TIMER if _wparam.0 == msrdpex::JIGGLER_TIMER => {
+            if let Some(owner) = unsafe { control_from_window(hwnd).as_ref() } {
+                let _keep_alive: IUnknown = owner.to_interface();
+                msrdpex::jiggle(owner);
+            }
+            LRESULT(0)
+        }
         WM_DESTROY_CONTROL_WINDOW => destroy_control_window_on_owner_thread(hwnd),
         WM_NCCREATE => {
             if lparam.0 == 0 || unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } != 0 {
@@ -20296,7 +20523,7 @@ unsafe extern "system" fn dispatcher_window_proc(hwnd: HWND, message: u32, _wpar
                 return LRESULT(0);
             }
             unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as crate::WindowLongPtr);
             }
             LRESULT(1)
         }
@@ -20637,6 +20864,10 @@ mod tests {
     use super::*;
     use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
     use ironrdp_pdu::rdp::capability_sets::{CodecProperty, client_codecs_capabilities};
+    use ironrdp_pdu::rdp::server_error_info::{
+        ErrorInfo, ProtocolIndependentCode, ProtocolIndependentConnectionBrokerCode, ProtocolIndependentLicensingCode,
+        RdpSpecificCode,
+    };
     use windows::Win32::System::Com::{
         IAdviseSink_Impl, IMoniker, IPersist, STREAM_SEEK_SET, StructuredStorage::CreateStreamOnHGlobal,
     };
@@ -21407,6 +21638,43 @@ mod tests {
     }
 
     #[test]
+    // oracle: property round-trip, off by default as the README states.
+    fn host_reports_failures_setting_round_trips() {
+        let control = windows_core::ComObject::new(Control::new());
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+
+        let get = || {
+            let mut value = VARIANT::default();
+            unsafe {
+                extended
+                    .get_Property(BSTR::from(ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY).as_ptr(), &mut value)
+                    .expect("get the host failure reporting setting");
+            }
+            variant_bool(&value, ptr::null_mut()).expect("failure reporting boolean")
+        };
+        assert!(!get());
+
+        let mut hosted = variant_bool_value(true);
+        unsafe {
+            extended
+                .put_Property(BSTR::from(ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY).as_ptr(), &mut hosted)
+                .expect("let the host report failures");
+        }
+        assert!(get());
+
+        let mut default = variant_bool_value(false);
+        unsafe {
+            extended
+                .put_Property(
+                    BSTR::from(ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY).as_ptr(),
+                    &mut default,
+                )
+                .expect("return failure reporting to the control");
+        }
+        assert!(!get());
+    }
+
+    #[test]
     fn extended_settings_redirect_webauthn_round_trip() {
         let control: IMsRdpClient10 = Control::new().into();
         let extended = control
@@ -21694,6 +21962,57 @@ mod tests {
             let params = unsafe { params.as_ref() }.ok_or_else(|| Error::from_hresult(E_POINTER))?;
             assert_eq!(params.cArgs, 0);
             self.seen.lock().expect("lifecycle events are available").push(dispid);
+            Ok(())
+        }
+    }
+
+    #[implement(IDispatch)]
+    struct FailureEventSink {
+        seen: Arc<Mutex<Vec<(i32, i32)>>>,
+    }
+
+    impl IDispatch_Impl for FailureEventSink_Impl {
+        fn GetTypeInfoCount(&self) -> Result<u32> {
+            Ok(0)
+        }
+
+        fn GetTypeInfo(&self, _itinfo: u32, _lcid: u32) -> Result<ITypeInfo> {
+            Err(Error::from_hresult(E_NOTIMPL))
+        }
+
+        fn GetIDsOfNames(
+            &self,
+            _riid: *const GUID,
+            _names: *const PCWSTR,
+            _count: u32,
+            _lcid: u32,
+            _dispids: *mut i32,
+        ) -> Result<()> {
+            Err(Error::from_hresult(DISP_E_UNKNOWNNAME))
+        }
+
+        fn Invoke(
+            &self,
+            dispid: i32,
+            _riid: *const GUID,
+            _lcid: u32,
+            _flags: DISPATCH_FLAGS,
+            params: *const DISPPARAMS,
+            _result: *mut VARIANT,
+            _exception: *mut EXCEPINFO,
+            _argument_error: *mut u32,
+        ) -> Result<()> {
+            if !matches!(dispid, DISPID_ON_FATAL_ERROR | DISPID_ON_DISCONNECTED) {
+                return Ok(());
+            }
+            let params = unsafe { params.as_ref() }.ok_or_else(|| Error::from_hresult(E_POINTER))?;
+            assert_eq!(params.cArgs, 1);
+            let argument = unsafe { params.rgvarg.as_ref() }.ok_or_else(|| Error::from_hresult(E_POINTER))?;
+            let code = unsafe { variant_header(argument).Anonymous.lVal };
+            self.seen
+                .lock()
+                .expect("failure events are available")
+                .push((dispid, code));
             Ok(())
         }
     }
@@ -23437,18 +23756,11 @@ try {
     }
 
     #[test]
-    fn certificate_fingerprint_and_trust_key_are_endpoint_bound() {
+    fn certificate_fingerprints_differ_by_certificate() {
+        // oracle: mutant fingerprints a constant instead of the certificate.
         let first = certificate_fingerprint(b"first certificate");
         let second = certificate_fingerprint(b"second certificate");
         assert_ne!(first, second);
-        assert_eq!(
-            certificate_exception_key("SERVER.EXAMPLE.TEST:3389"),
-            certificate_exception_key("server.example.test:3389")
-        );
-        assert_ne!(
-            certificate_exception_key("server.example.test:3389"),
-            certificate_exception_key("server.example.test:3390")
-        );
     }
 
     #[test]
@@ -24193,11 +24505,11 @@ try {
     #[test]
     fn disconnect_reporting_exposes_only_owned_reason_categories() {
         assert_eq!(
-            DisconnectInfo::from_graceful_disconnect(&GracefulDisconnectReason::UserInitiated),
+            DisconnectInfo::from_graceful_disconnect(&GracefulDisconnectReason::UserInitiated, None),
             DisconnectInfo::api_initiated()
         );
         assert_eq!(
-            DisconnectInfo::from_graceful_disconnect(&GracefulDisconnectReason::ServerInitiated).extended_reason,
+            DisconnectInfo::from_graceful_disconnect(&GracefulDisconnectReason::ServerInitiated, None).extended_reason,
             EXTENDED_DISCONNECT_REASON_NO_INFO
         );
         let server_reason = SessionError::new(
@@ -24234,6 +24546,242 @@ try {
             variant_i32_value(&extended_reason, ptr::null_mut()).expect("integer disconnect reason"),
             EXTENDED_DISCONNECT_REASON_API_INITIATED_DISCONNECT
         );
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.5.1.1
+    // oracle: spec ExtendedDisconnectReasonCode enumeration §Constants
+    #[rstest::rstest]
+    #[case::idle_timeout(ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::IdleTimeout), 3)]
+    #[case::logon_timeout(ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::LogonTimeout), 4)]
+    #[case::logoff_by_user(ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::LogoffByUser), 12)]
+    #[case::no_license_server(
+        ErrorInfo::ProtocolIndependentLicensingCode(ProtocolIndependentLicensingCode::NoLicenseServer),
+        257
+    )]
+    // oracle: spec MS-RDPBCGR §2.2.5.1.1 (ERRINFO_CB_DESTINATION_NOT_FOUND)
+    #[case::broker_destination_not_found(
+        ErrorInfo::ProtocolIndependentConnectionBrokerCode(
+            ProtocolIndependentConnectionBrokerCode::DestinationNotFound
+        ),
+        0x0400
+    )]
+    #[case::invalid_channel_id(ErrorInfo::RdpSpecificCode(RdpSpecificCode::InvalidChannelId), 0x10EF)]
+    fn server_error_info_survives_session_conversion_and_com_reporting(
+        #[case] info: ErrorInfo,
+        #[case] expected_extended_reason: i32,
+    ) {
+        use ironrdp_session::ActiveStageOutput;
+        use ironrdp_session::x224::{DisconnectDescription, ProcessorOutput};
+
+        let output = ActiveStageOutput::try_from(ProcessorOutput::Disconnect(DisconnectDescription::ErrorInfo(info)))
+            .expect("convert server disconnect notification");
+        let ActiveStageOutput::Terminate(reason) = output else {
+            panic!("server error info must terminate the session");
+        };
+        let disconnect = DisconnectInfo::from_graceful_disconnect(&reason, Some(info));
+        assert_eq!(
+            DisconnectInfo::from_graceful_disconnect(&GracefulDisconnectReason::UserInitiated, Some(info)),
+            DisconnectInfo::api_initiated(),
+            "metadata must not override a local close"
+        );
+        // oracle: spec IMsTscAxEvents::OnDisconnected method §Parameters
+        assert_eq!(disconnect.event_reason, DISCONNECT_REASON_BY_SERVER);
+
+        let control = Control::new();
+        control.last_disconnect.set(disconnect);
+        let mut extended = VARIANT::default();
+        control
+            .get_property(DISPID_EXTENDED_DISCONNECT_REASON, &mut extended)
+            .expect("read extended disconnect reason");
+        assert_eq!(
+            variant_i32_value(&extended, ptr::null_mut()).expect("integer reason"),
+            expected_extended_reason
+        );
+
+        let client: IMsRdpClient5 = control.into();
+        let error_description = |disconnect_reason: i32, extended_reason: i32| {
+            let mut message = ptr::null();
+            unsafe {
+                client.GetErrorDescription(
+                    disconnect_reason.cast_unsigned(),
+                    extended_reason.cast_unsigned(),
+                    &mut message,
+                )
+            }
+            .expect("get error description");
+            String::try_from(&unsafe { BSTR::from_raw(message) }).expect("error description BSTR")
+        };
+        // oracle: mutant GetErrorDescription ignoring either reason when matching the recorded pair
+        let server_description = error_description(DISCONNECT_REASON_BY_SERVER, expected_extended_reason);
+        assert_eq!(server_description, disconnect.description);
+        // oracle: mutant returning the selected errorInfo code's description instead of a generic server message
+        assert_ne!(server_description, info.description());
+        // oracle: mutant GetErrorDescription returning the recorded description for a mismatched pair
+        assert_eq!(
+            error_description(DISCONNECT_REASON_BY_SERVER, EXTENDED_DISCONNECT_REASON_NO_INFO),
+            DisconnectInfo::no_info().description
+        );
+        assert_eq!(
+            error_description(0, expected_extended_reason),
+            DisconnectInfo::no_info().description
+        );
+        assert_ne!(disconnect.description, DisconnectInfo::no_info().description);
+    }
+
+    fn connector_transport_failure(source: impl core::error::Error + Send + Sync + 'static) -> DisconnectInfo {
+        let error = ConnectorError::new("TCP connect", ConnectorErrorKind::Custom).with_source(source);
+        DisconnectInfo::from_connection_failure(&error)
+    }
+
+    #[derive(Debug)]
+    struct LocalFailure(std::io::Error);
+
+    impl core::fmt::Display for LocalFailure {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("local failure")
+        }
+    }
+
+    impl core::error::Error for LocalFailure {
+        fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::timed_out(|| std::io::ErrorKind::TimedOut.into(), 0x108)]
+    #[case::refused(|| std::io::ErrorKind::ConnectionRefused.into(), 0x204)]
+    #[case::host_unreachable(|| std::io::ErrorKind::HostUnreachable.into(), 0x204)]
+    #[case::network_unreachable(|| std::io::ErrorKind::NetworkUnreachable.into(), 0x204)]
+    #[case::network_down(|| std::io::ErrorKind::NetworkDown.into(), 0x204)]
+    #[case::address_unavailable(|| std::io::ErrorKind::AddrNotAvailable.into(), 0x204)]
+    #[case::reset(|| std::io::ErrorKind::ConnectionReset.into(), 0x904)]
+    #[case::aborted(|| std::io::ErrorKind::ConnectionAborted.into(), 0x904)]
+    #[case::broken_pipe(|| std::io::ErrorKind::BrokenPipe.into(), 0x904)]
+    #[case::unexpected_eof(|| std::io::ErrorKind::UnexpectedEof.into(), 0x904)]
+    #[case::not_found(|| std::io::ErrorKind::NotFound.into(), 0x208)]
+    // oracle: Windows Sockets error codes WSAHOST_NOT_FOUND through WSANO_DATA denote name-resolution failures
+    // (learn.microsoft.com/windows/win32/winsock/windows-sockets-error-codes-2).
+    #[case::host_not_found(|| std::io::Error::from_raw_os_error(11001), 0x208)]
+    #[case::try_again(|| std::io::Error::from_raw_os_error(11002), 0x208)]
+    #[case::no_recovery(|| std::io::Error::from_raw_os_error(11003), 0x208)]
+    #[case::no_data(|| std::io::Error::from_raw_os_error(11004), 0x208)]
+    // oracle: README, other failures report reason 0.
+    #[case::invalid_data(|| std::io::ErrorKind::InvalidData.into(), 0)]
+    // oracle: README, other failures report reason 0; image copy and color conversion use InvalidInput.
+    #[case::invalid_input(|| std::io::ErrorKind::InvalidInput.into(), 0)]
+    // oracle: spec IMsTscAxEvents::OnDisconnected discReason codes
+    // (learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected).
+    fn transport_failures_report_the_stock_socket_reasons(
+        #[case] make_error: fn() -> std::io::Error,
+        #[case] expected: i32,
+    ) {
+        let connect = connector_transport_failure(make_error());
+        assert_eq!(connect.event_reason, expected);
+
+        let session = SessionError::new("read frame", SessionErrorKind::Custom).with_source(make_error());
+        let session = DisconnectInfo::from_session_failure(&session);
+        assert_eq!(session.event_reason, expected);
+        // oracle: README, these reports carry no extended disconnect reason.
+        assert_eq!((connect.extended_reason, session.extended_reason), (0, 0));
+    }
+
+    #[test]
+    // oracle: README, the description is fixed local text that never carries the error text.
+    fn socket_description_omits_underlying_error_text() {
+        let refused = connector_transport_failure(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "peer detail must not escape",
+        ));
+        assert!(!refused.description.contains("peer detail"));
+    }
+
+    #[test]
+    // oracle: README, failures other than reaching the server report reason 0.
+    fn general_connector_error_does_not_report_socket_reason() {
+        let general = ConnectorError::new("handshake", ConnectorErrorKind::General)
+            .with_source(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        assert_eq!(DisconnectInfo::from_connection_failure(&general).event_reason, 0);
+    }
+
+    #[test]
+    // oracle: README, a local failure reports reason 0 even when it carries an I/O cause.
+    fn local_error_with_io_cause_does_not_report_socket_reason() {
+        let source = LocalFailure(std::io::ErrorKind::NotFound.into());
+        assert_eq!(connector_transport_failure(source).event_reason, 0);
+    }
+
+    #[test]
+    // oracle: README, wrapping a local failure as an I/O error does not make it a transport failure.
+    fn io_wrapper_around_local_error_does_not_report_socket_reason() {
+        let source = std::io::Error::other(LocalFailure(std::io::ErrorKind::TimedOut.into()));
+        assert_eq!(connector_transport_failure(source).event_reason, 0);
+    }
+
+    #[test]
+    // oracle: mutant that treats an arbitrary nested I/O error as a known transport wrapper.
+    fn directly_nested_io_error_does_not_report_socket_reason() {
+        let source = std::io::Error::other(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        assert_eq!(connector_transport_failure(source).event_reason, 0);
+    }
+
+    #[test]
+    // oracle: spec IMsTscAxEvents::OnDisconnected socket-closed code for a gateway transport reset.
+    fn gateway_read_wrapper_preserves_socket_reset_reason() {
+        let gateway = ironrdp_error::Error::new("gateway read", ironrdp_mstsgu::GwErrorKind::Custom)
+            .with_source(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        let session =
+            SessionError::new("read frame", SessionErrorKind::Custom).with_source(std::io::Error::other(gateway));
+        assert_eq!(DisconnectInfo::from_session_failure(&session).event_reason, 0x904);
+    }
+
+    #[test]
+    // oracle: README, gateway decode failures are not socket closures and report reason 0.
+    fn gateway_decode_wrapper_does_not_report_socket_reason() {
+        let decode = ironrdp_error::Error::new("decode gateway packet", ironrdp_mstsgu::GwErrorKind::Decode)
+            .with_source(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        let session =
+            SessionError::new("read frame", SessionErrorKind::Custom).with_source(std::io::Error::other(decode));
+        assert_eq!(DisconnectInfo::from_session_failure(&session).event_reason, 0);
+    }
+
+    #[test]
+    // oracle: spec IMsTscAxEvents::OnDisconnected socket-closed code for a transport reset during activation.
+    fn activation_wrapper_preserves_socket_reset_reason() {
+        let nested = SessionError::new("read activation", SessionErrorKind::Custom).with_source(
+            ConnectorError::new("read frame", ConnectorErrorKind::Custom)
+                .with_source(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        );
+        assert_eq!(DisconnectInfo::from_session_failure(&nested).event_reason, 0x904);
+    }
+
+    #[test]
+    // oracle: spec IMsTscAxEvents::OnFatalError accepts 0 for an unknown error;
+    // OnDisconnected carries the socket reason.
+    fn fatal_transport_failure_keeps_socket_reasons_out_of_on_fatal_error() {
+        let client: IMsRdpClient10 = Control::new().into();
+        let control = unsafe { AsImpl::<Control>::as_impl(&client) };
+        control.compatibility.borrow_mut().host_reports_failures = true;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let dispatch: IDispatch = FailureEventSink {
+            seen: Arc::clone(&seen),
+        }
+        .into();
+        control.sinks.borrow_mut().insert(1, EventSink { cookie: 1, dispatch });
+
+        let generation = control.connection_generation.get();
+        let disconnect = connector_transport_failure(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        control
+            .events
+            .events
+            .lock()
+            .expect("events")
+            .push(WorkerEvent::FatalError { generation, disconnect });
+        control.dispatch_pending_events();
+
+        let mut seen = seen.lock().expect("failure events");
+        seen.sort_unstable();
+        assert_eq!(*seen, [(DISPID_ON_DISCONNECTED, 0x204), (DISPID_ON_FATAL_ERROR, 0)]);
     }
 
     #[test]
@@ -24352,6 +24900,86 @@ try {
         assert_eq!(releases.len(), 2);
         assert!(!database.is_key_pressed(extended_control));
         assert!(!database.is_mouse_button_pressed(MouseButton::Left));
+    }
+
+    #[rstest::rstest]
+    #[case::letter(0x42, false, 0x30, 1)]
+    #[case::extended_right_control(0x11, true, 0x1d, 1)]
+    #[case::extended_arrow(0x25, true, 0x4b, 1)]
+    #[case::coalesced_repeats(0x42, false, 0x30, 3)]
+    fn renderer_key_repeat_preserves_remote_held_state(
+        #[case] virtual_key: usize,
+        #[case] extended: bool,
+        #[case] code: u8,
+        #[case] repeat_count: u32,
+    ) {
+        let control = Control::new();
+        control.compatibility.borrow_mut().allow_background_input = 1;
+        let (sender, mut receiver) = RdpInputSender::channel(4);
+        *control.input_sender.borrow_mut() = Some(sender);
+        control.state.set(ConnectionState::Connected);
+
+        // oracle: spec Microsoft Learn "WM_KEYDOWN message" §parameters (lParam bits 30, 24, and 0-15).
+        // oracle: reference Windows mstscax forwards a held key as make, a make per repeat, then break.
+        let extended_bit = if extended { 0x0100_0000 } else { 0 };
+        let key_data = extended_bit | (u32::from(code) << 16);
+        for (message, key_data) in [
+            (WM_KEYDOWN, key_data | 1),
+            (WM_KEYDOWN, 0x4000_0000 | key_data | repeat_count),
+            (WM_KEYUP, 0xc000_0000 | key_data | 1),
+        ] {
+            assert!(control.handle_activex_window_message(
+                HWND::default(),
+                message,
+                WPARAM(virtual_key),
+                LPARAM(key_data as isize),
+            ));
+        }
+
+        let mut events = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            let RdpInputEvent::FastPath(batch) = event else {
+                panic!("expected keyboard input");
+            };
+            events.extend(batch);
+        }
+        let flags = if extended {
+            KeyboardFlags::EXTENDED
+        } else {
+            KeyboardFlags::empty()
+        };
+        let mut expected = vec![FastPathInputEvent::KeyboardEvent(flags, code); 1 + repeat_count as usize];
+        expected.push(FastPathInputEvent::KeyboardEvent(flags | KeyboardFlags::RELEASE, code));
+        assert_eq!(events, expected);
+    }
+
+    #[test]
+    fn renderer_key_repeat_splits_an_oversized_fast_path_batch() {
+        // oracle: spec MS-RDPBCGR §2.2.8.1.2 (client fast-path numEvents is limited to 255).
+        // oracle: spec Microsoft Learn "WM_KEYDOWN message" §parameters (lParam bits 0-15).
+        let control = Control::new();
+        control.compatibility.borrow_mut().allow_background_input = 1;
+        let (sender, mut receiver) = RdpInputSender::channel(4);
+        *control.input_sender.borrow_mut() = Some(sender);
+
+        assert!(control.handle_activex_window_message(HWND::default(), WM_KEYDOWN, WPARAM(0x42), LPARAM(0x0030_0001)));
+        let _initial_make = receiver.try_recv().expect("initial make");
+        assert!(control.handle_activex_window_message(HWND::default(), WM_KEYDOWN, WPARAM(0x42), LPARAM(0x4030_0100)));
+
+        let mut count = 0;
+        while let Ok(event) = receiver.try_recv() {
+            let RdpInputEvent::FastPath(batch) = event else {
+                panic!("expected fast-path input");
+            };
+            assert!((1..=255).contains(&batch.len()));
+            assert!(
+                batch
+                    .iter()
+                    .all(|event| *event == FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x30))
+            );
+            count += batch.len();
+        }
+        assert_eq!(count, 256);
     }
 
     #[test]
@@ -25636,9 +26264,16 @@ try {
         assert_eq!(size_of::<IMsRdpClientNonScriptable7_Vtbl>(), 70 * pointer_size);
         assert_eq!(size_of::<IMsRdpClientNonScriptable8_Vtbl>(), 73 * pointer_size);
 
+        // oracle: spec IMsRdpClientNonScriptable8::CorrelationId §Property value (session GUID, not the CLSID).
+        // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/RdpInstance.cpp (GetSessionId).
+        // The two interfaces identify the same instance (Devolutions/IronRDP#2872, BREAKING CHANGE).
         let mut correlation_id = GUID::zeroed();
         unsafe { non_scriptable8.get_CorrelationId(&mut correlation_id) }.expect("stable correlation identifier");
-        assert_eq!(correlation_id, CLSID_IRONRDP_ACTIVEX);
+        let instance = control.cast::<msrdpex::IMsRdpExInstance>().unwrap();
+        let mut session_id = GUID::zeroed();
+        unsafe { instance.GetSessionId(&mut session_id) }.unwrap();
+        assert_eq!(correlation_id, session_id);
+        assert_ne!(correlation_id, CLSID_IRONRDP_ACTIVEX);
 
         let mut clipboard = ptr::dangling_mut::<c_void>();
         unsafe { non_scriptable.get_Clipboard(&mut clipboard) }.expect("clipboard capability object");
@@ -27208,10 +27843,616 @@ try {
                 }),
             },
         };
-        let error = unsafe { extended.get_Property(BSTR::from("EnableMouseJiggler").as_ptr(), &mut unsupported) }
+        // oracle: spec Microsoft Learn "Common HRESULT values" §listing-of-common-hresult-values (E_NOTIMPL).
+        let error = unsafe { extended.get_Property(BSTR::from("ConnectToChildSession").as_ptr(), &mut unsupported) }
             .expect_err("unsupported extended setting");
         assert_eq!(error.code(), E_NOTIMPL);
         assert_eq!(variant_header(&unsupported).vt, VT_EMPTY);
+    }
+
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/RdpSettings.cpp (quality and frame rate limits).
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/OutputMirror.c (frame version, BMP and metadata).
+    #[test]
+    fn msrdpex_capture_retains_sparse_updates_and_stops_on_request() {
+        let control = windows_core::ComObject::new(Control::new());
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        let instance = extended.cast::<msrdpex::IMsRdpExInstance>().unwrap();
+        let source = extended.cast::<msrdpex::IMsRdpExFrameSource>().unwrap();
+        let put = |name: &str, mut value: VARIANT| {
+            let result = unsafe { extended.put_Property(BSTR::from(name).as_ptr(), &mut value) };
+            free_owned_bstr_variant(&mut value);
+            result
+        };
+        let get = |name: &str| {
+            let mut value = VARIANT::default();
+            unsafe { extended.get_Property(BSTR::from(name).as_ptr(), &mut value) }?;
+            Ok::<_, Error>(value)
+        };
+        let mut session_id = GUID::zeroed();
+        unsafe { instance.GetSessionId(&mut session_id) }.unwrap();
+        let id = format!("{session_id:?}");
+        let folder = std::env::temp_dir().join(&id);
+        put("RecordingSessionId", variant_bstr("../elsewhere".to_owned())).unwrap_err();
+        put(
+            "RecordingPath",
+            variant_bstr(std::env::temp_dir().to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        put("VideoRecordingQuality", variant_i32(15)).unwrap();
+        put("VideoRecordingFrameRate", variant_i32(60)).unwrap();
+        assert_eq!(
+            variant_i32_value(&get("VideoRecordingQuality").unwrap(), ptr::null_mut()).unwrap(),
+            10
+        );
+        assert_eq!(
+            variant_i32_value(&get("VideoRecordingFrameRate").unwrap(), ptr::null_mut()).unwrap(),
+            30
+        );
+        put("DumpBitmapUpdates", variant_bool_value(true)).unwrap();
+        assert!(variant_bool(&get("OutputMirrorEnabled").unwrap(), ptr::null_mut()).unwrap());
+        control.present_frame(full_frame_update(2, 1, 0x0011_2233));
+        control.present_frame(
+            FrameUpdate::new(
+                vec![0x0044_5566],
+                2,
+                1,
+                InclusiveRectangle {
+                    left: 1,
+                    right: 1,
+                    top: 0,
+                    bottom: 0,
+                },
+            )
+            .unwrap(),
+        );
+        let mut data = ptr::null_mut();
+        let mut stride = 0;
+        let bitmap = |data: &mut *mut u8, stride: &mut u32| unsafe {
+            instance.GetShadowBitmap(
+                ptr::null_mut(),
+                ptr::null_mut(),
+                data,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                stride,
+            )
+        };
+        assert_eq!(unsafe { source.GetFrameVersion() }, 2);
+        assert!(bitmap(&mut data, &mut stride));
+        unsafe { instance.LockShadowBitmap() };
+        assert!(bitmap(&mut data, &mut stride));
+        assert_eq!(stride, 8);
+        let pixels = unsafe { slice::from_raw_parts(data, 8) }.to_vec();
+        unsafe { instance.UnlockShadowBitmap() };
+        unsafe { instance.SetDumpBitmapUpdates(false) }.unwrap();
+        control.present_frame(full_frame_update(1, 1, 0));
+        control.clear_frame();
+        assert!(!bitmap(&mut data, &mut stride));
+        assert_eq!(pixels, &[0x33, 0x22, 0x11, 0, 0x66, 0x55, 0x44, 0]);
+        let bmp = std::fs::read(folder.join("frame_0001.bmp")).unwrap();
+        assert_eq!(&bmp[..2], b"BM");
+        assert_eq!(&bmp[54..], pixels);
+        assert!(!folder.join("frame_0002.bmp").exists());
+        assert_eq!(
+            std::fs::read_to_string(folder.join("frame_meta.psv"))
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2872#discussion_r4980010024
+    #[test]
+    fn msrdpex_disconnect_disarms_capture_before_the_next_session() {
+        let control = windows_core::ComObject::new(Control::new());
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        let instance: msrdpex::IMsRdpExInstance = control.to_interface();
+        let source: msrdpex::IMsRdpExFrameSource = control.to_interface();
+        let mut id = GUID::zeroed();
+        unsafe { instance.GetSessionId(&mut id) }.unwrap();
+        let folder = std::env::temp_dir().join(format!("{id:?}"));
+        let mut path = variant_bstr(std::env::temp_dir().to_string_lossy().into_owned());
+        unsafe { extended.put_Property(BSTR::from("RecordingPath").as_ptr(), &mut path) }.unwrap();
+        free_owned_bstr_variant(&mut path);
+        unsafe { instance.SetDumpBitmapUpdates(true) }.unwrap();
+        control.clear_frame();
+        control.state.set(ConnectionState::Connected);
+        control.present_frame(full_frame_update(2, 2, 0));
+        let version = unsafe { source.GetFrameVersion() };
+        let generation = control.connection_generation.get();
+        control.events.events.lock().unwrap().extend([
+            WorkerEvent::Disconnected {
+                generation,
+                disconnect: DisconnectInfo::api_initiated(),
+            },
+            WorkerEvent::Stopped { generation },
+        ]);
+        control.dispatch_pending_events();
+        let (mut dumping, mut mirroring) = (true, true);
+        unsafe { instance.GetDumpBitmapUpdates(&mut dumping) }.unwrap();
+        unsafe { instance.GetOutputMirrorEnabled(&mut mirroring) }.unwrap();
+        control.state.set(ConnectionState::Connected);
+        control.present_frame(full_frame_update(2, 2, 0x00ff_ffff));
+        control.clear_session_output();
+        let first = folder.join("frame_0000.bmp").exists();
+        let second = folder.join("frame_0001.bmp").exists();
+        std::fs::remove_dir_all(folder).unwrap();
+        assert!(first);
+        assert!(!dumping && !mirroring);
+        assert!(!second);
+        assert_eq!(unsafe { source.GetFrameVersion() }, version);
+        unsafe { instance.SetOutputMirrorEnabled(false) }.unwrap();
+    }
+
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:include/MsRdpEx/RdpInstance.h (capture thread contract).
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/OutputMirrorCapture.cpp (private mirror cast).
+    #[test]
+    fn msrdpex_background_reader_sees_committed_shadow_and_no_private_objects() {
+        let control = windows_core::ComObject::new(Control::new());
+        let instance: msrdpex::IMsRdpExInstance = control.to_interface();
+        let source: msrdpex::IMsRdpExFrameSource = control.to_interface();
+        let mut private = ptr::dangling_mut();
+        assert_eq!(
+            unsafe { instance.GetOutputMirrorObject(&mut private) }
+                .unwrap_err()
+                .code(),
+            E_NOTIMPL
+        );
+        assert!(private.is_null());
+        let mut client = ptr::null_mut();
+        unsafe { instance.GetRdpClient(&mut client) }.unwrap();
+        assert_eq!(
+            unsafe { IUnknown::from_raw(client) },
+            instance.cast::<IUnknown>().unwrap()
+        );
+        unsafe { instance.SetOutputMirrorEnabled(true) }.unwrap();
+        control.present_frame(full_frame_update(4, 2, 0x0012_3456));
+        let raw_instance = instance.as_raw() as usize;
+        let raw_source = source.as_raw() as usize;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                // The apartment owns both references until the scoped reader exits.
+                let instance =
+                    ManuallyDrop::new(unsafe { msrdpex::IMsRdpExInstance::from_raw(raw_instance as *mut c_void) });
+                let source =
+                    ManuallyDrop::new(unsafe { msrdpex::IMsRdpExFrameSource::from_raw(raw_source as *mut c_void) });
+                let mut data = ptr::null_mut();
+                let mut width = 0;
+                let mut height = 0;
+                let mut step = 0;
+                unsafe {
+                    let mut bitmap = || {
+                        instance.GetShadowBitmap(
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            &mut data,
+                            &mut width,
+                            &mut height,
+                            &mut step,
+                        )
+                    };
+                    assert!(bitmap());
+                    instance.LockShadowBitmap();
+                    let ok = bitmap();
+                    let pixel = if ok && !data.is_null() {
+                        u32::from_le_bytes(data.cast::<[u8; 4]>().read())
+                    } else {
+                        0
+                    };
+                    let version = source.GetFrameVersion();
+                    instance.UnlockShadowBitmap();
+                    assert!(ok);
+                    assert_eq!((width, height, step, pixel, version), (4, 2, 16, 0x0012_3456, 1));
+                }
+            });
+        });
+        unsafe { instance.SetOutputMirrorEnabled(false) }.unwrap();
+        control.present_frame(full_frame_update(1, 1, 0));
+        assert_eq!(unsafe { source.GetFrameVersion() }, 1);
+    }
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2872#discussion_r4980010038
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/OutputMirror.c uses a recursive critical section.
+    #[test]
+    fn msrdpex_nested_reader_keeps_its_bitmap_without_blocking_the_apartment() {
+        let control = windows_core::ComObject::new(Control::new());
+        let instance: msrdpex::IMsRdpExInstance = control.to_interface();
+        let source: msrdpex::IMsRdpExFrameSource = control.to_interface();
+        unsafe { instance.SetOutputMirrorEnabled(true) }.unwrap();
+        control.present_frame(full_frame_update(1, 1, 0x0012_3456));
+        let raw = instance.as_raw() as usize;
+        let raw_source = source.as_raw() as usize;
+        let (locked, ready) = std_mpsc::channel();
+        let (finished, updated) = std_mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                // The apartment retains both interfaces until the reader exits.
+                let reader = ManuallyDrop::new(unsafe { msrdpex::IMsRdpExInstance::from_raw(raw as *mut c_void) });
+                let source =
+                    ManuallyDrop::new(unsafe { msrdpex::IMsRdpExFrameSource::from_raw(raw_source as *mut c_void) });
+                let bitmap = || unsafe {
+                    let mut data = ptr::null_mut();
+                    reader
+                        .GetShadowBitmap(
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            &mut data,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                        )
+                        .then_some(data)
+                        .filter(|data| !data.is_null())
+                };
+                assert!(bitmap().is_some());
+                unsafe {
+                    reader.LockShadowBitmap();
+                    reader.LockShadowBitmap();
+                    reader.UnlockShadowBitmap();
+                }
+                let borrowed = bitmap().unwrap();
+                locked.send(()).unwrap();
+                let progress = updated.recv_timeout(Duration::from_secs(3));
+                let held = bitmap();
+                let pixel = held.map(|data| unsafe { data.cast::<[u8; 4]>().read() });
+                let version = unsafe { source.GetFrameVersion() };
+                unsafe { reader.UnlockShadowBitmap() };
+                progress.expect("the apartment must not wait for the last unlock");
+                assert_eq!(held, Some(borrowed));
+                assert_eq!(pixel, Some([0x56, 0x34, 0x12, 0]));
+                assert_eq!(version, 1);
+                assert_eq!(unsafe { source.GetFrameVersion() }, 3);
+                assert!(bitmap().is_none());
+            });
+            ready.recv().unwrap();
+            unsafe { instance.UnlockShadowBitmap() };
+            control.present_frame(full_frame_update(2, 2, 0x00ff_ffff));
+            control.present_frame(full_frame_update(2, 2, 0));
+            assert_eq!(unsafe { source.GetFrameVersion() }, 3);
+            unsafe { instance.SetOutputMirrorEnabled(false) }.unwrap();
+            let _ = finished.send(());
+        });
+    }
+
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/CursorOverlay.c (hotspot and pixel restoration).
+    #[test]
+    fn msrdpex_cursor_overlay_restores_the_underlying_desktop_when_hidden() {
+        let control = windows_core::ComObject::new(Control::new());
+        let instance: msrdpex::IMsRdpExInstance = control.to_interface();
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        unsafe { instance.SetOutputMirrorEnabled(true) }.unwrap();
+        control.present_frame(full_frame_update(4, 2, 0));
+        let cursor = crate::cursor::OwnedCursor::new(&DecodedPointer {
+            width: 2,
+            height: 2,
+            hotspot_x: 1,
+            hotspot_y: 0,
+            bitmap_data: vec![255; 16],
+        })
+        .unwrap();
+        control.replace_pointer(crate::cursor::Pointer::Custom(cursor));
+        unsafe { instance.SetLastMousePosition(2, 0) };
+        let pixels = || unsafe {
+            let mut data = ptr::null_mut();
+            let mut bitmap = || {
+                instance.GetShadowBitmap(
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut data,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            assert!(bitmap());
+            instance.LockShadowBitmap();
+            let ok = bitmap();
+            let row = (ok && !data.is_null()).then(|| data.cast::<[u8; 16]>().read());
+            instance.UnlockShadowBitmap();
+            row.unwrap()
+        };
+        assert_eq!(pixels(), [0; 16]);
+        let mut enabled = variant_bool_value(true);
+        unsafe { extended.put_Property(BSTR::from("VideoRecordingCursor").as_ptr(), &mut enabled) }.unwrap();
+        let row = pixels();
+        assert_eq!(&row[..4], &[0; 4]);
+        assert_eq!(&row[4..7], &[255; 3]);
+        control.replace_pointer(crate::cursor::Pointer::Hidden);
+        assert_eq!(pixels(), [0; 16]);
+    }
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2872#discussion_r4979362310
+    #[test]
+    fn msrdpex_rpc_mouse_moves_update_the_cursor_only_when_queued() {
+        use ironrdp_agent::ipc::Response;
+
+        let control = windows_core::ComObject::new(Control::new());
+        let instance: msrdpex::IMsRdpExInstance = control.to_interface();
+        let source: msrdpex::IMsRdpExFrameSource = control.to_interface();
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        let (sender, _receiver) = RdpInputSender::channel(1);
+        control.input_sender.replace(Some(sender));
+        control.state.set(ConnectionState::Connected);
+        unsafe { instance.SetOutputMirrorEnabled(true) }.unwrap();
+        let mut enabled = variant_bool_value(true);
+        unsafe { extended.put_Property(BSTR::from("VideoRecordingCursor").as_ptr(), &mut enabled) }.unwrap();
+        control.present_frame(full_frame_update(64, 64, 0));
+        let cursor = || {
+            let (mut x, mut y) = (0, 0);
+            unsafe { instance.GetLastMousePosition(&mut x, &mut y) };
+            (x, y, unsafe { source.GetFrameVersion() })
+        };
+        let version = unsafe { source.GetFrameVersion() };
+        let move_to = |x, y| control.rpc_input(Operation::MouseMove(MousePosition { x, y }));
+        assert!(matches!(move_to(12, 20), Response::Ok(_)));
+        assert_eq!(cursor(), (12, 20, version + 1));
+        assert!(matches!(move_to(30, 40), Response::Err(_)));
+        assert_eq!(cursor(), (12, 20, version + 1));
+    }
+
+    // oracle: spec Win32 CreateFileW §Parameters (CREATE_NEW preserves the file and sets ERROR_FILE_EXISTS).
+    #[test]
+    fn msrdpex_output_collision_is_reported_and_keeps_the_mirror() {
+        use windows::Win32::Foundation::ERROR_FILE_EXISTS;
+
+        let control = windows_core::ComObject::new(Control::new());
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        let instance: msrdpex::IMsRdpExInstance = control.to_interface();
+        let mut id = GUID::zeroed();
+        unsafe { instance.GetSessionId(&mut id) }.unwrap();
+        let folder = std::env::temp_dir().join(format!("{id:?}"));
+        std::fs::create_dir(&folder).unwrap();
+        let existing = folder.join("frame_meta.psv");
+        std::fs::write(&existing, "previous recording").unwrap();
+        let mut path = variant_bstr(std::env::temp_dir().to_string_lossy().into_owned());
+        unsafe { extended.put_Property(BSTR::from("RecordingPath").as_ptr(), &mut path) }.unwrap();
+        free_owned_bstr_variant(&mut path);
+        unsafe { instance.SetDumpBitmapUpdates(true) }.unwrap();
+        control.present_frame(full_frame_update(2, 2, 0));
+        let collision = HRESULT::from_win32(ERROR_FILE_EXISTS.0);
+        let error = unsafe { instance.SetDumpBitmapUpdates(false) }.unwrap_err();
+        assert_eq!(error.code(), collision);
+        let mut dumping = true;
+        unsafe { instance.GetDumpBitmapUpdates(&mut dumping) }.unwrap();
+        assert!(!dumping);
+        let mut status = VARIANT::default();
+        unsafe { extended.get_Property(BSTR::from("RecordingError").as_ptr(), &mut status) }.unwrap();
+        assert_eq!(variant_i32_value(&status, ptr::null_mut()).unwrap(), collision.0);
+        assert_eq!(std::fs::read_to_string(existing).unwrap(), "previous recording");
+        let mut mirror = false;
+        unsafe { instance.GetOutputMirrorEnabled(&mut mirror) }.unwrap();
+        assert!(mirror);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/RdpSettings.cpp (extended input and connection options).
+    // oracle: spec IMsTscNonScriptable::ClearTextPassword property (write-only).
+    // oracle: spec IMsRdpClientTransportSettings2::GatewayPassword property (write-only).
+    #[test]
+    fn msrdpex_connection_options_are_typed_and_secrets_never_round_trip() {
+        let control = windows_core::ComObject::new(Control::new());
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        let mut identity = variant_bstr("desktop.example.test".to_owned());
+        let key = BSTR::from("UserSpecifiedServerName");
+        unsafe { extended.put_Property(key.as_ptr(), &mut identity) }.unwrap();
+        free_owned_bstr_variant(&mut identity);
+        let mut invalid = variant_bstr("desktop.example.test:3390".to_owned());
+        assert_eq!(
+            unsafe { extended.put_Property(key.as_ptr(), &mut invalid) }
+                .unwrap_err()
+                .code(),
+            E_INVALIDARG
+        );
+        free_owned_bstr_variant(&mut invalid);
+        unsafe { extended.get_Property(key.as_ptr(), &mut identity) }.unwrap();
+        assert_eq!(variant_bstr_value(&identity).unwrap(), "desktop.example.test");
+        free_owned_bstr_variant(&mut identity);
+        for name in ["ClearTextPassword", "GatewayPassword"] {
+            let mut input = variant_bstr("fixture".to_owned());
+            unsafe { extended.put_Property(BSTR::from(name).as_ptr(), &mut input) }.unwrap();
+            free_owned_bstr_variant(&mut input);
+            let mut result = variant_i32(42);
+            let error = unsafe { extended.get_Property(BSTR::from(name).as_ptr(), &mut result) }.unwrap_err();
+            assert_eq!(error.code(), E_NOTIMPL);
+            assert_eq!(variant_header(&result).vt, VT_EMPTY);
+            assert_eq!(control.modern_rdp_property(name).unwrap_err().code(), E_ACCESSDENIED);
+        }
+        let mut enabled = variant_bool_value(true);
+        for name in ["EnableMouseJiggler", "AllowBackgroundInput", "EnableRelativeMouse"] {
+            unsafe { extended.put_Property(BSTR::from(name).as_ptr(), &mut enabled) }.unwrap();
+        }
+        assert_ne!(control.compatibility.borrow().allow_background_input, 0);
+        assert!(control.compatibility.borrow().input_policy.relative_mouse_allowed);
+        let mut invalid = variant_i32(2);
+        assert_eq!(
+            unsafe { extended.put_Property(BSTR::from("MouseJigglerMethod").as_ptr(), &mut invalid) }
+                .unwrap_err()
+                .code(),
+            E_INVALIDARG
+        );
+        control.state.set(ConnectionState::Connected);
+        assert_eq!(
+            unsafe { extended.put_Property(BSTR::from("EnableMouseJiggler").as_ptr(), &mut enabled) }
+                .unwrap_err()
+                .code(),
+            E_UNEXPECTED
+        );
+    }
+
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/OutputMirror.c (segment names and pipe mode).
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/RecordingManifest.c (session and files).
+    // oracle: spec RFC 8794 §11.2.1 (EBML element ID).
+    // oracle: spec WebM Container Guidelines §demuxer-and-muxer-guidelines (DocType).
+    #[test]
+    #[ignore = "requires MSRDPEX_XMF_DLL pointing to a matching Cadeau xmf.dll"]
+    fn msrdpex_webm_rotates_on_resize_and_streams_without_a_manifest() {
+        use tokio::io::AsyncReadExt as _;
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        let control = windows_core::ComObject::new(Control::new());
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        let instance: msrdpex::IMsRdpExInstance = control.to_interface();
+        let set_string = |key: &str, text: String| {
+            let mut value = variant_bstr(text);
+            unsafe { extended.put_Property(BSTR::from(key).as_ptr(), &mut value) }.unwrap();
+            free_owned_bstr_variant(&mut value);
+        };
+        let mut id = GUID::zeroed();
+        unsafe { instance.GetSessionId(&mut id) }.unwrap();
+        let folder = std::env::temp_dir().join(format!("{id:?}"));
+        set_string("RecordingPath", std::env::temp_dir().to_string_lossy().into_owned());
+        unsafe { instance.SetVideoRecordingEnabled(true) }.unwrap();
+        control.present_frame(full_frame_update(320, 240, 0xff_00_00));
+        control.present_frame(full_frame_update(640, 480, 0x00_ff_00));
+        unsafe { instance.SetVideoRecordingEnabled(false) }.unwrap();
+        let manifest = std::fs::read_to_string(folder.join("recording.json")).unwrap();
+        assert!(manifest.contains(&format!(r#""sessionId":"{id:?}""#)));
+        for name in ["recording-0.webm", "recording-1.webm"] {
+            assert!(manifest.contains(name));
+            let bytes = std::fs::read(folder.join(name)).unwrap();
+            assert!(bytes.starts_with(b"\x1a\x45\xdf\xa3"));
+            assert!(bytes.windows(4).any(|chunk| chunk == b"webm"));
+        }
+        control.clear_frame();
+        let pipe = format!("ironrdpax-test-{id:?}");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut server = {
+            let _guard = runtime.enter();
+            ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(format!(r"\\.\pipe\{pipe}"))
+                .unwrap()
+        };
+        let receive = runtime.spawn(async move {
+            server.connect().await.unwrap();
+            let mut bytes = Vec::new();
+            server.read_to_end(&mut bytes).await.unwrap();
+            bytes
+        });
+        set_string("RecordingPipeName", pipe);
+        unsafe { instance.SetVideoRecordingEnabled(true) }.unwrap();
+        control.present_frame(full_frame_update(320, 240, 0x00_00_ff));
+        unsafe { instance.SetVideoRecordingEnabled(false) }.unwrap();
+        let bytes = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), receive).await })
+            .unwrap()
+            .unwrap();
+        assert!(bytes.starts_with(b"\x1a\x45\xdf\xa3"));
+        assert_eq!(
+            std::fs::read_to_string(folder.join("recording.json")).unwrap(),
+            manifest
+        );
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2872#discussion_r4979362431
+    #[tokio::test]
+    #[ignore = "requires MSRDPEX_XMF_DLL pointing to a matching Cadeau xmf.dll"]
+    async fn msrdpex_webm_streams_the_last_update_while_idle() {
+        use tokio::io::AsyncReadExt as _;
+        use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
+
+        let control = windows_core::ComObject::new(Control::new());
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        let instance: msrdpex::IMsRdpExInstance = control.to_interface();
+        let name = format!("ironrdpax-idle-{:?}", GUID::new().unwrap());
+        // Read the entire first write so a partial read cannot masquerade as the next frame.
+        let mut server = ServerOptions::new()
+            .pipe_mode(PipeMode::Message)
+            .create(format!(r"\\.\pipe\{name}"))
+            .unwrap();
+        let mut pipe = variant_bstr(name);
+        unsafe { extended.put_Property(BSTR::from("RecordingPipeName").as_ptr(), &mut pipe) }.unwrap();
+        free_owned_bstr_variant(&mut pipe);
+        unsafe { instance.SetVideoRecordingEnabled(true) }.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            control.present_frame(full_frame_update(320, 240, 0));
+            server.connect().await.unwrap();
+            let mut bytes = [0; 8192];
+            let first = server.read(&mut bytes).await.unwrap();
+            assert!(bytes[..first].starts_with(b"\x1a\x45\xdf\xa3"));
+            control.present_frame(full_frame_update(320, 240, 0xff_ffff));
+            assert_ne!(server.read(&mut bytes).await.unwrap(), 0);
+        })
+        .await
+        .expect("the live pipe must receive the second frame without another paint");
+        unsafe { instance.SetVideoRecordingEnabled(false) }.unwrap();
+    }
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2872#issuecomment-7844040574
+    #[test]
+    #[ignore = "requires MSRDPEX_XMF_DLL pointing to a matching Cadeau xmf.dll"]
+    fn msrdpex_stalled_webm_pipe_reports_recording_timeout() {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        use windows::Win32::Foundation::ERROR_TIMEOUT;
+
+        let control = windows_core::ComObject::new(Control::new());
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        let instance: msrdpex::IMsRdpExInstance = control.to_interface();
+        let name = format!("ironrdpax-stalled-{:?}", GUID::new().unwrap());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _server = {
+            let _guard = runtime.enter();
+            ServerOptions::new()
+                .in_buffer_size(4096)
+                .create(format!(r"\\.\pipe\{name}"))
+                .unwrap()
+        };
+        let mut pipe = variant_bstr(name);
+        unsafe { extended.put_Property(BSTR::from("RecordingPipeName").as_ptr(), &mut pipe) }.unwrap();
+        free_owned_bstr_variant(&mut pipe);
+        unsafe { instance.SetVideoRecordingEnabled(true) }.unwrap();
+        // Noise keeps the encoded frame larger than the pipe even at low quality.
+        let pixels = (0..640 * 480u32).map(|i| i.wrapping_mul(0x9e37_79b9)).collect();
+        control.present_frame(FrameUpdate::full(pixels, 640, 480).unwrap());
+        let timeout = HRESULT::from_win32(ERROR_TIMEOUT.0);
+        let error = unsafe { instance.SetVideoRecordingEnabled(false) }.unwrap_err();
+        assert_eq!(error.code(), timeout);
+        let mut status = VARIANT::default();
+        unsafe { extended.get_Property(BSTR::from("RecordingError").as_ptr(), &mut status) }.unwrap();
+        assert_eq!(variant_i32_value(&status, ptr::null_mut()).unwrap(), timeout.0);
+    }
+
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/ApiHooks.cpp (one-pixel round trip or F15 down/up).
+    #[test]
+    fn msrdpex_jiggler_sends_balanced_input() {
+        use ironrdp_pdu::input::fast_path::FastPathInputEvent;
+        let control = Control::new();
+        let (sender, mut receiver) = RdpInputSender::channel(2);
+        control.input_sender.replace(Some(sender));
+        control.compatibility.borrow_mut().extended.mouse_jiggler = true;
+        msrdpex::jiggle(&control);
+        assert!(receiver.try_recv().is_err());
+        control.state.set(ConnectionState::Connected);
+        msrdpex::jiggle(&control);
+        let RdpInputEvent::FastPath(events) = receiver.try_recv().unwrap() else {
+            panic!("expected input")
+        };
+        assert!(
+            matches!(events.as_slice(), [FastPathInputEvent::MouseEvent(a), FastPathInputEvent::MouseEvent(b)]
+            if (a.x_position, a.y_position) == (1, 1) && (b.x_position, b.y_position) == (0, 0))
+        );
+        control.compatibility.borrow_mut().extended.jiggler_method = 1;
+        msrdpex::jiggle(&control);
+        let RdpInputEvent::FastPath(events) = receiver.try_recv().unwrap() else {
+            panic!("expected input")
+        };
+        assert_eq!(events.len(), 2);
+        assert!(
+            !control
+                .input_database
+                .borrow()
+                .is_key_pressed(Scancode::from_u8(false, 0x66))
+        );
     }
 
     #[test]
@@ -28120,7 +29361,10 @@ try {
             window_size: None,
         });
         let owner = manager.windows.get(&7).expect("projected owner window").hwnd;
-        assert_eq!(unsafe { GetWindowLongPtrW(child, GWLP_HWNDPARENT) }, owner.0 as isize);
+        assert_eq!(
+            unsafe { GetWindowLongPtrW(child, GWLP_HWNDPARENT) },
+            owner.0 as crate::WindowLongPtr
+        );
         manager.stop();
     }
 
@@ -29609,6 +30853,51 @@ try {
 
         events.close();
         assert!(!producer.join().expect("static channel producer"));
+    }
+
+    fn report_login_complete_with_requested_credential(root: &crate::stock_state::tests::ScratchRoot) {
+        let control = Control::new();
+        *control.settings.borrow_mut() = Settings {
+            server: "rdp.example:3390".to_owned(),
+            domain: "CONTOSO".to_owned(),
+            username: "alice".to_owned(),
+            ..Settings::default()
+        };
+        control.stock_state.set(root.store());
+        control.connection_generation.set(7);
+        control.state.set(ConnectionState::Connected);
+        control
+            .events
+            .events
+            .lock()
+            .expect("event queue is available")
+            .push(WorkerEvent::LoginComplete { generation: 7 });
+        control.dispatch_pending_events();
+
+        assert!(control.login_complete_fired.get());
+    }
+
+    #[test]
+    fn a_completed_sign_in_preserves_an_existing_username_hint() {
+        // oracle: mutant overwrites the stored hint with the requested credential, which login completion cannot confirm.
+        let root = crate::stock_state::tests::ScratchRoot::new();
+        root.persist_text("rdp.example", "UsernameHint", "OTHER\\bob");
+        report_login_complete_with_requested_credential(&root);
+        assert_eq!(
+            crate::stock_state::tests::read_text(root.path, "rdp.example", "UsernameHint").as_deref(),
+            Some("OTHER\\bob")
+        );
+    }
+
+    #[test]
+    fn a_completed_sign_in_does_not_create_a_username_hint() {
+        // oracle: mutant creates a hint from the requested credential when none was stored.
+        let root = crate::stock_state::tests::ScratchRoot::new();
+        report_login_complete_with_requested_credential(&root);
+        assert_eq!(
+            crate::stock_state::tests::read_text(root.path, "rdp.example", "UsernameHint"),
+            None
+        );
     }
 
     #[test]

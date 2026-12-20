@@ -51,9 +51,16 @@ impl Default for AInputHandler {
 
 impl_as_any!(AInputHandler);
 
+/// The largest message reassembled from a client: a mouse event, its only message, is 26 bytes.
+const MAX_MESSAGE_SIZE: usize = 4 * 1024;
+
 impl DvcProcessor for AInputHandler {
     fn channel_name(&self) -> &str {
         ironrdp_ainput::CHANNEL_NAME
+    }
+
+    fn max_message_size(&self) -> Option<usize> {
+        Some(MAX_MESSAGE_SIZE)
     }
 
     fn start(&mut self, _channel_id: u32) -> PduResult<Vec<DvcMessage>> {

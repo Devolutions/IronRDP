@@ -24,7 +24,7 @@ use ironrdp_rdpdr::pdu::efs::{
     ServerDriveIoRequest, ServerDriveLockControlRequest, ServerDriveNotifyChangeDirectoryRequest,
     ServerDriveQueryDirectoryRequest, ServerDriveQueryInformationRequest, ServerDriveQuerySecurityRequest,
     ServerDriveQueryVolumeInformationRequest, ServerDriveSetInformationRequest, ServerDriveSetSecurityRequest,
-    SharedAccess, VERSION_MINOR_RDP51, VersionAndIdPdu, VersionAndIdPduKind,
+    ServerDriveSetVolumeInformationRequest, SharedAccess, VERSION_MINOR_RDP51, VersionAndIdPdu, VersionAndIdPduKind,
 };
 use ironrdp_rdpdr::pdu::esc::{ReturnCode, ScardCall, ScardIoCtlCode};
 use ironrdp_rdpdr::server::{NoopRdpdrServerBackend, RdpdrServer, RdpdrServerBackend, RdpdrServerMessage};
@@ -32,6 +32,7 @@ use ironrdp_rdpdr::{NoopRdpdrBackend, Rdpdr, RdpdrBackend};
 use rstest::rstest;
 
 mod printer;
+mod server_printer;
 
 /// Encodes via a plain `Vec<u8>` buffer for the server-side types in this file, which have
 /// their own inherent `encode`/`size` rather than implementing the crate-wide `Encode` trait
@@ -1277,6 +1278,61 @@ fn drive_directory_control_with_unknown_minor_function_is_completed_as_unsuccess
     assert_eq!(encoded.len(), 16); // Header-only DR_DEVICE_IOCOMPLETION
 }
 
+/// Encodes a Device I/O Request header for the acknowledged drive with any MajorFunction value,
+/// including ones `MajorFunction` cannot represent.
+fn encoded_raw_drive_device_io_request(device_id: u32, major_function: u32) -> Vec<u8> {
+    let mut encoded = vec![0x72, 0x44, 0x52, 0x49]; // RDPDR + DEVICE_IOREQUEST
+    encoded.extend_from_slice(&device_id.to_le_bytes()); // DeviceId
+    encoded.extend_from_slice(&1u32.to_le_bytes()); // FileId
+    encoded.extend_from_slice(&0x100u32.to_le_bytes()); // CompletionId
+    encoded.extend_from_slice(&major_function.to_le_bytes()); // MajorFunction
+    encoded.extend_from_slice(&0u32.to_le_bytes()); // MinorFunction
+    encoded
+}
+
+// oracle: regression #2781
+// oracle: spec MS-RDPEFS §3.1.5.2 - a MajorFunction not described by the protocol SHOULD be completed with
+// STATUS_UNSUCCESSFUL.
+#[rstest]
+#[case::shutdown(0x10)]
+#[case::cleanup(0x12)]
+#[case::outside_the_irp_range(0xdead_beef)]
+fn drive_irp_with_unknown_major_function_is_completed_as_unsuccessful(#[case] major_function: u32) {
+    let mut rdpdr = acknowledged_drive();
+    let mut request = encoded_raw_drive_device_io_request(42, major_function);
+    request.extend_from_slice(&[0xAA; 7]); // A body the protocol does not describe
+
+    let encoded = single_drive_completion(&mut rdpdr, &request, NtStatus::UNSUCCESSFUL);
+    assert_eq!(encoded.len(), 16); // Header-only DR_DEVICE_IOCOMPLETION
+
+    // The channel keeps serving the drive.
+    let mut request = encoded_drive_device_io_request(MajorFunction::Close, MinorFunction::from(0));
+    request.extend_from_slice(&[0; 32]); // Padding
+    let error = rdpdr.process(&request).unwrap_err();
+    assert!(
+        error.to_string().contains("noop RDPDR backend"),
+        "expected the backend to receive the close, got: {error}"
+    );
+}
+
+// oracle: spec MS-RDPEFS §3.1.5.2 - a request for a DeviceId that was not announced SHOULD be ignored.
+#[test]
+fn irp_with_unknown_major_function_for_an_unannounced_device_is_ignored() {
+    let mut rdpdr = acknowledged_drive();
+    let request = encoded_raw_drive_device_io_request(7, 0x10);
+
+    assert!(rdpdr.process(&request).unwrap().is_empty());
+}
+
+#[test]
+fn device_io_request_with_unknown_major_function_cut_short_is_still_a_decode_error() {
+    let mut rdpdr = acknowledged_drive();
+    let mut request = encoded_raw_drive_device_io_request(42, 0x10);
+    request.pop();
+
+    assert!(rdpdr.process(&request).is_err());
+}
+
 #[test]
 fn malformed_unsupported_drive_irps_are_still_decode_errors() {
     let mut rdpdr = acknowledged_drive();
@@ -1708,6 +1764,110 @@ fn client_drive_query_directory_response_round_trips_empty_buffer() {
     )
     .unwrap();
     assert!(decoded.buffer.is_none());
+}
+
+proptest::proptest! {
+    // oracle: property round-trip
+    #[test]
+    fn volume_fields_preserve_units(units in proptest::collection::vec(0..=u16::MAX, 0..100)) {
+        // Counted strings normalize trailing NULs but preserve interior ones.
+        proptest::prop_assume!(units.last() != Some(&0));
+        let bytes: Vec<_> = units.iter().copied().flat_map(u16::to_le_bytes).collect();
+        let mut request = vec![0; 36];
+        request[0] = 2; // FileFsLabelInformation
+        request[4] = u8::try_from(4 + bytes.len()).unwrap();
+        request[32] = u8::try_from(bytes.len()).unwrap();
+        request.extend_from_slice(&bytes);
+        let decoded = ServerDriveSetVolumeInformationRequest::decode(
+            some_device_io_request(MajorFunction::SetVolumeInformation, MinorFunction::from(0)),
+            &mut ReadCursor::new(&request),
+        ).unwrap();
+        proptest::prop_assert_eq!(&decoded.volume_label.into_wire_units(), &units);
+
+        for (class, header, offset, terminator) in [
+            (FileSystemInformationClassLevel::FILE_FS_VOLUME_INFORMATION, 21, 16, 2),
+            (FileSystemInformationClassLevel::FILE_FS_ATTRIBUTE_INFORMATION, 16, 12, 0),
+        ] {
+            // Only the query-volume label ends at the first NUL.
+            if terminator != 0 && units.contains(&0) {
+                continue;
+            }
+            let mut wire = vec![0; header];
+            wire.extend_from_slice(&bytes);
+            wire.resize(wire.len() + terminator, 0);
+            wire[0] = u8::try_from(wire.len() - 4).unwrap();
+            wire[offset] = u8::try_from(bytes.len() + terminator).unwrap();
+            let response = ClientDriveQueryVolumeInformationResponse::decode_for_class(
+                class,
+                some_device_io_response(),
+                &mut ReadCursor::new(&wire),
+            ).unwrap();
+            let encoded = encode_to_vec(response.size(), |dst| response.encode(dst));
+            proptest::prop_assert_eq!(&encoded[12..], wire);
+        }
+    }
+}
+
+#[test]
+fn set_volume_label_preserves_a_lone_surrogate() {
+    let mut wire = [0; 38];
+    wire[0] = 2; // FileFsLabelInformation
+    wire[4] = 6; // Length
+    wire[32] = 2; // VolumeLabelLength
+    wire[36..].copy_from_slice(&0xd800u16.to_le_bytes());
+    let decoded = ServerDriveSetVolumeInformationRequest::decode(
+        some_device_io_request(MajorFunction::SetVolumeInformation, MinorFunction::from(0)),
+        &mut ReadCursor::new(&wire),
+    )
+    .unwrap();
+    // oracle: property round-trip
+    assert_eq!(decoded.volume_label.to_wire_units().as_ref(), &[0xd800]);
+    // oracle: reference std::char::decode_utf16
+    assert!(decoded.volume_label.to_native().is_err());
+}
+
+#[test]
+fn file_system_name_preserves_a_lone_surrogate() {
+    let mut wire = [0; 18];
+    wire[0] = 14; // Length of FileFsAttributeInformation
+    wire[12] = 2; // FileSystemNameLength
+    wire[16..].copy_from_slice(&0xd800u16.to_le_bytes());
+    let decoded = ClientDriveQueryVolumeInformationResponse::decode_for_class(
+        FileSystemInformationClassLevel::FILE_FS_ATTRIBUTE_INFORMATION,
+        some_device_io_response(),
+        &mut ReadCursor::new(&wire),
+    )
+    .unwrap();
+    let Some(FileSystemInformationClass::FileFsAttributeInformation(info)) = &decoded.buffer else {
+        panic!("expected attribute information");
+    };
+    // oracle: reference std::char::decode_utf16
+    assert!(info.file_system_name.to_native().is_err());
+    // oracle: property round-trip
+    let encoded = encode_to_vec(decoded.size(), |dst| decoded.encode(dst));
+    assert_eq!(&encoded[12..], wire);
+}
+
+#[test]
+fn volume_label_preserves_a_lone_surrogate() {
+    let mut wire = [0; 25];
+    wire[0] = 21; // Length of FileFsVolumeInformation
+    wire[16] = 4; // VolumeLabelLength includes the terminator.
+    wire[21..23].copy_from_slice(&0xd800u16.to_le_bytes());
+    let decoded = ClientDriveQueryVolumeInformationResponse::decode_for_class(
+        FileSystemInformationClassLevel::FILE_FS_VOLUME_INFORMATION,
+        some_device_io_response(),
+        &mut ReadCursor::new(&wire),
+    )
+    .unwrap();
+    let Some(FileSystemInformationClass::FileFsVolumeInformation(info)) = &decoded.buffer else {
+        panic!("expected volume information");
+    };
+    // oracle: reference std::char::decode_utf16
+    assert!(info.volume_label.to_native().is_err());
+    // oracle: property round-trip
+    let encoded = encode_to_vec(decoded.size(), |dst| decoded.encode(dst));
+    assert_eq!(&encoded[12..], wire);
 }
 
 #[test]
@@ -2837,6 +2997,44 @@ fn drive_create_completion_round_trips_response_data() {
     );
 }
 
+// oracle: spec MS-SMB2 §2.2.13 - ShareAccess defines only FILE_SHARE_READ, FILE_SHARE_WRITE and FILE_SHARE_DELETE
+// (0x1, 0x2 and 0x4).
+// oracle: spec MS-FSA §2.1.5.1 - an open whose ShareAccess is not a valid value MUST fail with
+// STATUS_INVALID_PARAMETER, which a Windows client returned for every open while every bit was sent; so no bit
+// outside 0x7 is set.
+// oracle: spec MS-RDPEFS §2.2.1.1, §2.2.1.4 and §2.2.1.4.1 - SharedAccess follows the 4-byte RDPDR_HEADER (§2.2.1.1),
+// the 20-byte DR_DEVICE_IOREQUEST (§2.2.1.4), then DesiredAccess, AllocationSize and FileAttributes (§2.2.1.4.1).
+// oracle: mutant one of the three sharing modes left out; enabling all three is a server choice no outside source
+// states.
+#[test]
+fn drive_create_sends_only_the_defined_share_access_bits() {
+    let mut server = RdpdrServer::new(Box::new(TrackingServerBackend::default()));
+    handshake_to_active(&mut server);
+
+    let sent = server
+        .drive_create(
+            1,
+            "\\file.txt",
+            DesiredAccess::FILE_READ_DATA_OR_FILE_LIST_DIRECTORY,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .unwrap();
+    let bytes = sent[0].encode_unframed_pdu().unwrap();
+    const SHARED_ACCESS: usize = 4 /* RDPDR_HEADER */
+        + 20 /* DR_DEVICE_IOREQUEST */
+        + 4 /* DesiredAccess */
+        + 8 /* AllocationSize */
+        + 4 /* FileAttributes */;
+    let shared_access = read_u32(&bytes[SHARED_ACCESS..]);
+    assert_eq!(
+        shared_access & !0x7,
+        0,
+        "undefined ShareAccess bits: {shared_access:#x}"
+    );
+    assert_eq!(shared_access, 0x7);
+}
+
 #[test]
 fn drive_close_completion_round_trips() {
     let mut server = RdpdrServer::new(Box::new(TrackingServerBackend::default()));
@@ -3339,7 +3537,10 @@ fn request_on_the_wire(message: &RdpdrServerMessage, completion_id: u32) -> Serv
             desired_access: desired_access.clone(),
             allocation_size: 0,
             file_attributes: FileAttributes::empty(),
-            shared_access: SharedAccess::all(),
+            // oracle: spec MS-SMB2 §2.2.13 - FILE_SHARE_READ, FILE_SHARE_WRITE and FILE_SHARE_DELETE are 0x1, 0x2
+            // and 0x4.
+            // Enabling all three is a server choice, which drive_create_sends_only_the_defined_share_access_bits pins.
+            shared_access: SharedAccess::from_bits_retain(0x0000_0007),
             create_disposition: *create_disposition,
             create_options: create_options.clone(),
             path: path.clone(),

@@ -160,6 +160,7 @@ pub struct Acceptor {
     early_capability_flags: gcc::ClientEarlyCapabilityFlags,
     client_monitors: Vec<gcc::Monitor>,
     client_desktop_size: DesktopSize,
+    client_monitors_ex: Vec<gcc::ExtendedMonitorInfo>,
     routing_token: Option<String>,
     client_cluster_data: Option<gcc::ClientClusterData>,
     password_cookie: Option<PasswordCookie>,
@@ -178,16 +179,19 @@ pub struct Acceptor {
     /// `None` (nothing configured) leaves ClientInfo credentials unchecked; a list, even an empty one, requires a
     /// match.
     /// CredSSP fails without an entry.
-    /// Taken when CredSSP starts or the ClientInfo credentials are checked, so it is dropped once used.
+    /// Taken when CredSSP starts or the ClientInfo credentials are checked, and dropped when CredSSP is marked done,
+    /// so it does not outlive the logon.
     pub(crate) creds: Option<Vec<AcceptedCredentials>>,
     pub(crate) credssp_backend: crate::CredsspBackend,
     pub(crate) logon_refusal: Option<NStatusCode>,
     received_credentials: Option<ReceivedCredentials>,
     credentials_handled: bool,
     received_auto_reconnect: Option<ClientAutoReconnect>,
+    accept_auto_reconnect: bool,
     allow_unverified_credentials: bool,
     reactivation: bool,
     honor_client_desktop_size: Option<DesktopSize>,
+    honor_client_monitor_layout: bool,
     /// Whether the RDP Negotiation Response advertises the Graphics Pipeline Extension.
     /// See `set_graphics_pipeline_offer()`.
     offer_graphics_pipeline: bool,
@@ -267,6 +271,58 @@ fn validate_desktop_size(width: u16, height: u16) -> Option<DesktopSize> {
     }
 }
 
+/// Validates that `monitors` form a well-formed layout matching `desktop`.
+///
+/// Requires one primary monitor at `(0, 0)` with non-inverted inclusive edges per [MS-RDPBCGR 2.2.1.3.6] "Client Monitor Data (TS_UD_CS_MONITOR)" (and 2.2.1.3.6.1 "Monitor Definition (TS_MONITOR_DEF)").
+/// Applies the non-overlap and point-or-edge adjacency rules from [MS-RDPEDISP 3.1.5.2] "Processing DISPLAYCONTROL_MONITOR_LAYOUT_PDU".
+/// Rejects layouts whose inclusive bounding rectangle differs from `desktop` or falls outside supported desktop bounds.
+///
+/// [MS-RDPBCGR 2.2.1.3.6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a8029f8e-01e1-4f19-af67-bcad5bdef624
+/// [MS-RDPEDISP 3.1.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/32525e02-fc5c-4b82-ae87-88a458444902
+fn validate_monitor_layout(desktop: DesktopSize, monitors: &[gcc::Monitor]) -> ConnectorResult<()> {
+    let mut primaries = monitors.iter().filter(|m| m.flags.contains(gcc::MonitorFlags::PRIMARY));
+    if !matches!(primaries.next(), Some(m) if (m.left, m.top) == (0, 0)) || primaries.next().is_some() {
+        return Err(general_err!("monitor layout requires one primary at the origin"));
+    }
+
+    // MS-RDPBCGR 2.2.1.3.6.1 uses inclusive signed edges, so widen before subtracting even for invalid layouts.
+    let (mut left, mut top, mut right, mut bottom) = (0, 0, 0, 0);
+    for (index, monitor) in monitors.iter().enumerate() {
+        if monitor.right < monitor.left || monitor.bottom < monitor.top {
+            return Err(general_err!("inverted monitor rectangle"));
+        }
+        left = left.min(monitor.left);
+        top = top.min(monitor.top);
+        right = right.max(monitor.right);
+        bottom = bottom.max(monitor.bottom);
+
+        // Apply the same adjacency rule as live Display Control (MS-RDPEDISP 3.1.5.2), including corner contact.
+        let mut adjacent = monitors.len() == 1;
+        for (other_index, other) in monitors.iter().enumerate() {
+            if index == other_index {
+                continue;
+            }
+            let dx = i64::from(monitor.left.max(other.left)) - i64::from(monitor.right.min(other.right));
+            let dy = i64::from(monitor.top.max(other.top)) - i64::from(monitor.bottom.min(other.bottom));
+            if dx <= 0 && dy <= 0 {
+                return Err(general_err!("overlapping monitors"));
+            }
+            adjacent |= dx <= 1 && dy <= 1;
+        }
+        if !adjacent {
+            return Err(general_err!("isolated monitor"));
+        }
+    }
+
+    if validate_desktop_size(desktop.width, desktop.height).is_none()
+        || i64::from(right) - i64::from(left) + 1 != i64::from(desktop.width)
+        || i64::from(bottom) - i64::from(top) + 1 != i64::from(desktop.height)
+    {
+        return Err(general_err!("monitor layout does not match a supported desktop size"));
+    }
+    Ok(())
+}
+
 /// The client's `(desktopScaleFactor, deviceScaleFactor)`, or `(None, None)`
 /// when the specification says to ignore them. Each field MUST be ignored if
 /// it is out of range, if the other field is out of range, or if the other
@@ -279,6 +335,31 @@ fn validate_scale_factors(desktop: Option<u32>, device: Option<u32>) -> (Option<
         (Some(desktop @ 100..=500), Some(device @ (100 | 140 | 180))) => (Some(desktop), Some(device)),
         _ => (None, None),
     }
+}
+
+/// The entries of the client's Client Monitor Extended Data, or none when their
+/// count differs from that of `monitors`, the monitors of its Client Monitor
+/// Data. The two counts MUST be the same ([2.2.1.3.10] Client Monitor Extended
+/// Data (TS_UD_CS_MONITOR_EX)), and an entry can't be matched to its monitor
+/// when they are not.
+///
+/// [2.2.1.3.10]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfaf8842-c20c-4626-bd3b-8b7d0463bc0f
+fn validate_monitors_ex(
+    monitors: &[gcc::Monitor],
+    extended: Option<gcc::ClientMonitorExtendedData>,
+) -> Vec<gcc::ExtendedMonitorInfo> {
+    let Some(extended) = extended.map(|data| data.extended_monitors_info) else {
+        return Vec::new();
+    };
+    if extended.len() == monitors.len() {
+        return extended;
+    }
+    warn!(
+        monitors = monitors.len(),
+        extended_monitors = extended.len(),
+        "Ignoring Client Monitor Extended Data whose monitor count differs from Client Monitor Data"
+    );
+    Vec::new()
 }
 
 /// Writes `size` into every Bitmap capability set in `capabilities`.
@@ -472,11 +553,8 @@ pub struct AcceptorResult {
     /// single monitor commonly does not. Servers that can present a variable
     /// number of outputs use it to present as many as the client has.
     ///
-    /// This is the client's layout, in the client's coordinates. It does not
-    /// change what the acceptor announces back: the Monitor Layout PDU
-    /// (section 2.2.12.1, sent when the client supports it) describes the
-    /// server's session and still lists one monitor spanning the desktop size,
-    /// whatever the server presents.
+    /// The acceptor announces one monitor spanning the desktop unless
+    /// [`Acceptor::set_honor_client_monitor_layout`] is enabled.
     pub client_monitors: Vec<gcc::Monitor>,
     /// The desktop size the client asked for in its GCC Client Core Data ([Client Core Data (TS_UD_CS_CORE),
     /// section 2.2.1.3.2], `desktopWidth` and `desktopHeight`), as sent and neither clamped nor checked against the
@@ -487,6 +565,22 @@ pub struct AcceptorResult {
     ///
     /// [Client Core Data (TS_UD_CS_CORE), section 2.2.1.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/00f1da4a-ee9c-421a-852f-c19f92343d73
     pub client_desktop_size: DesktopSize,
+    /// The extended attributes of the client's monitors from its GCC
+    /// [2.2.1.3.10] Client Monitor Extended Data (TS_UD_CS_MONITOR_EX):
+    /// physical size, orientation and scale factors, one entry for each
+    /// monitor of `client_monitors`, in the same order.
+    /// The entries are as the client sent them: the ranges outside which
+    /// [2.2.1.3.10.1] Monitor Attributes (TS_MONITOR_ATTRIBUTES) says a field
+    /// is ignored are for the consumer to apply.
+    ///
+    /// Empty when the client did not send the block, or sent it with another
+    /// monitor count than its Client Monitor Data.
+    ///
+    /// INVARIANT: `client_monitors_ex.is_empty() || client_monitors_ex.len() == client_monitors.len()`
+    ///
+    /// [2.2.1.3.10]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfaf8842-c20c-4626-bd3b-8b7d0463bc0f
+    /// [2.2.1.3.10.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/8fb3a83c-f3e2-4a81-8824-8173af03b6bc
+    pub client_monitors_ex: Vec<gcc::ExtendedMonitorInfo>,
     /// Multitransport (MS-RDPEMT) capability flags announced by the client in
     /// its GCC `MultiTransportChannelData` block (section 2.2.1.3.8).
     ///
@@ -584,6 +678,7 @@ impl Acceptor {
             early_capability_flags: gcc::ClientEarlyCapabilityFlags::empty(),
             client_monitors: Vec::new(),
             client_desktop_size: DesktopSize { width: 0, height: 0 },
+            client_monitors_ex: Vec::new(),
             routing_token: None,
             client_cluster_data: None,
             password_cookie: None,
@@ -604,9 +699,11 @@ impl Acceptor {
             received_credentials: None,
             credentials_handled: false,
             received_auto_reconnect: None,
+            accept_auto_reconnect: true,
             allow_unverified_credentials: false,
             reactivation: false,
             honor_client_desktop_size: None,
+            honor_client_monitor_layout: false,
             offer_graphics_pipeline: false,
             offer_multitransport: None,
             advertised_multitransport: None,
@@ -668,6 +765,19 @@ impl Acceptor {
         self.honor_client_desktop_size = max;
     }
 
+    /// Announce the client's monitor layout to clients that support the Monitor Layout PDU.
+    /// Enable this before the GCC exchange only if the display implements the requested topology.
+    /// By default, or without [Client Monitor Data], the acceptor announces one primary monitor.
+    /// A layout must have one primary at the origin, no overlaps, and a neighbor for each additional monitor.
+    /// Its bounding rectangle must match the negotiated desktop (200 to 8192 pixels per dimension).
+    /// The acceptor rejects the connection if any check fails.
+    /// Reactivation omits the optional PDU because the display may have changed since the GCC exchange.
+    ///
+    /// [Client Monitor Data]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a8029f8e-01e1-4f19-af67-bcad5bdef624
+    pub fn set_honor_client_monitor_layout(&mut self, enabled: bool) {
+        self.honor_client_monitor_layout = enabled;
+    }
+
     /// Accept any of `creds`, replacing the credentials given to [`Self::new`].
     ///
     /// CredSSP checks the client's password against the entry with its user name.
@@ -680,8 +790,8 @@ impl Acceptor {
     /// With `CredsspBackend::Windows`, the operating system checks CredSSP logons and the list applies to
     /// ClientInfo logons only.
     ///
-    /// The acceptor wipes the passwords from memory when it drops the list: when CredSSP ends, whether it succeeds or
-    /// fails, or once it has checked the ClientInfo credentials.
+    /// The acceptor wipes the passwords from memory when it drops the list: when CredSSP ends, whether it succeeds,
+    /// fails or is marked done, or once it has checked the ClientInfo credentials.
     pub fn set_credential_list(&mut self, creds: Vec<Credentials>) {
         self.creds = Some(creds.into_iter().map(AcceptedCredentials::from).collect());
     }
@@ -690,6 +800,20 @@ impl Acceptor {
     #[doc(hidden)]
     pub fn __test_holds_credential_list(&self) -> bool {
         self.creds.is_some()
+    }
+
+    /// Whether a Client Auto-Reconnect Packet in Client Info (MS-RDPBCGR [2.2.4.3] Client Auto-Reconnect Packet
+    /// (ARC_CS_PRIVATE_PACKET)) is taken as an auto-reconnect attempt, which defers the credential check to the server's
+    /// cookie check.
+    /// A server that holds no cookie turns this off, so such a packet is ignored and the Client Info credentials are
+    /// checked as for any login, which is what MS-RDPBCGR [3.3.5.3.11] Processing Client Info PDU asks for when logon
+    /// with the cookie fails.
+    /// On by default.
+    ///
+    /// [2.2.4.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/2985e8e3-db10-4a92-9fd5-d5e742d2d0f2
+    /// [3.3.5.3.11]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/ef9db6a5-36f4-4613-84b3-97501679d210
+    pub fn set_accept_auto_reconnect(&mut self, accept: bool) {
+        self.accept_auto_reconnect = accept;
     }
 
     /// Selects the CredSSP authentication provider before negotiation begins.
@@ -913,6 +1037,7 @@ impl Acceptor {
             early_capability_flags: consumed.early_capability_flags,
             client_monitors: consumed.client_monitors,
             client_desktop_size: consumed.client_desktop_size,
+            client_monitors_ex: consumed.client_monitors_ex,
             routing_token: consumed.routing_token,
             client_cluster_data: consumed.client_cluster_data,
             password_cookie: consumed.password_cookie,
@@ -933,9 +1058,11 @@ impl Acceptor {
             received_credentials: consumed.received_credentials,
             credentials_handled: consumed.credentials_handled,
             received_auto_reconnect: consumed.received_auto_reconnect,
+            accept_auto_reconnect: consumed.accept_auto_reconnect,
             allow_unverified_credentials: consumed.allow_unverified_credentials,
             reactivation: true,
             honor_client_desktop_size: consumed.honor_client_desktop_size,
+            honor_client_monitor_layout: consumed.honor_client_monitor_layout,
             offer_graphics_pipeline: consumed.offer_graphics_pipeline,
             offer_multitransport: consumed.offer_multitransport,
             advertised_multitransport: consumed.advertised_multitransport,
@@ -1163,27 +1290,59 @@ impl Acceptor {
                 parts.netbios_domain().map(str::to_owned),
             ),
         };
+        self.store_delegated_credentials(Credentials {
+            username,
+            password: identity.password.expose_secret().to_owned(),
+            domain,
+        });
+    }
+
+    /// Stores CredSSP-delegated credentials as not yet handled, so the credentials handler still runs for them.
+    fn store_delegated_credentials(&mut self, credentials: Credentials) {
         self.received_credentials = Some(ReceivedCredentials {
-            credentials: Credentials {
-                username,
-                password: identity.password.expose_secret().to_owned(),
-                domain,
-            },
+            credentials,
             origin: CredentialOrigin::CredSspDelegated,
         });
         self.credentials_handled = false;
     }
 
+    /// Moves past CredSSP and drops the accepted credentials, which a CredSSP exchange run elsewhere did not use.
+    ///
     /// # Panics
     ///
     /// Panics if state is not [AcceptorState::Credssp].
     pub fn mark_credssp_as_done(&mut self) {
         assert!(self.should_perform_credssp());
+        self.creds = None;
         let res = self
             .step(&[], None, &mut WriteBuf::new())
             .expect("transition to next state");
         debug_assert!(!self.should_perform_credssp());
         assert_eq!(res, Written::Nothing);
+    }
+
+    /// Like [`Self::mark_credssp_as_done`], for a CredSSP exchange the embedder ran itself: `credentials` name the
+    /// user it authenticated and become [`Self::received_credentials`], with origin
+    /// [`CredentialOrigin::CredSspDelegated`].
+    ///
+    /// The [2.2.1.11] Client Info PDU of a HYBRID or HYBRID_EX connection leaves them in place, so
+    /// [`ConnectionSetupHandler::handle_credentials`](crate::ConnectionSetupHandler::handle_credentials) receives this
+    /// user after that PDU.
+    /// On an auto-reconnect attempt the acceptor skips the handler, as it does for every origin, and the user stays in
+    /// [`Self::received_credentials`] for the server's cookie check.
+    ///
+    /// [`AcceptorResult::credentials`] holds Client Info credentials only, so it stays `None` for this user. An
+    /// embedder that drives the acceptor without a handler reads [`Self::received_credentials`] before it takes the
+    /// result.
+    ///
+    /// # Panics
+    ///
+    /// Panics if state is not [AcceptorState::Credssp].
+    ///
+    /// [2.2.1.11]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/772d618e-b7d6-4cd0-b735-fa08af558f9d
+    pub fn mark_credssp_as_done_with_credentials(&mut self, credentials: Credentials) {
+        self.mark_credssp_as_done();
+        self.store_delegated_credentials(credentials);
     }
 
     pub fn get_result(&mut self) -> Option<AcceptorResult> {
@@ -1219,6 +1378,7 @@ impl Acceptor {
                 client_early_capability_flags: self.early_capability_flags,
                 client_monitors: self.client_monitors.clone(),
                 client_desktop_size: self.client_desktop_size,
+                client_monitors_ex: self.client_monitors_ex.clone(),
                 reactivation: self.reactivation,
                 credentials: self.credentials_for_result(),
                 auto_reconnect: self.received_auto_reconnect.take(),
@@ -1535,7 +1695,6 @@ impl Sequence for Acceptor {
                 let early_capability = gcc_blocks.core.optional_data.early_capability_flags;
                 self.early_capability_flags = early_capability.unwrap_or(gcc::ClientEarlyCapabilityFlags::empty());
                 let client_wants_message_channel = gcc_blocks.message_channel.is_some();
-                self.client_monitors = gcc_blocks.monitor.map_or_else(Vec::new, |data| data.monitors);
                 self.client_desktop_size = DesktopSize {
                     width: gcc_blocks.core.desktop_width,
                     height: gcc_blocks.core.desktop_height,
@@ -1588,6 +1747,14 @@ impl Sequence for Acceptor {
                         );
                     }
                 }
+
+                if let Some(data) = gcc_blocks.monitor {
+                    if self.honor_client_monitor_layout {
+                        validate_monitor_layout(self.desktop_size, &data.monitors)?;
+                    }
+                    self.client_monitors = data.monitors;
+                }
+                self.client_monitors_ex = validate_monitors_ex(&self.client_monitors, gcc_blocks.monitor_extended);
 
                 let joined: Vec<_> = gcc_blocks
                     .network
@@ -1780,11 +1947,11 @@ impl Sequence for Acceptor {
                     .cloned();
                 debug!(
                     has_auto_reconnect = auto_reconnect.is_some(),
+                    accept_auto_reconnect = self.accept_auto_reconnect,
                     "Received Client Info PDU"
                 );
-                self.received_auto_reconnect = auto_reconnect;
-                self.password_cookie
-                    .clone_from(&client_info.client_info.password_cookie);
+                self.received_auto_reconnect = auto_reconnect.filter(|_| self.accept_auto_reconnect);
+                self.password_cookie = client_info.client_info.password_cookie;
 
                 if !protocol.intersects(SecurityProtocol::HYBRID | SecurityProtocol::HYBRID_EX) {
                     let creds = client_info.client_info.credentials;
@@ -1948,7 +2115,9 @@ impl Sequence for Acceptor {
                 )?;
 
                 let layout_flag = gcc::ClientEarlyCapabilityFlags::SUPPORT_MONITOR_LAYOUT_PDU;
-                let next_state = if early_capability.is_some_and(|c| c.contains(layout_flag)) {
+                // Display Control may have changed the topology without changing the desktop size.
+                let stale_layout = self.reactivation && self.honor_client_monitor_layout;
+                let next_state = if !stale_layout && early_capability.is_some_and(|c| c.contains(layout_flag)) {
                     AcceptorState::MonitorLayoutSend { channels }
                 } else {
                     AcceptorState::CapabilitiesWaitConfirm { channels }
@@ -1958,15 +2127,20 @@ impl Sequence for Acceptor {
             }
 
             AcceptorState::MonitorLayoutSend { channels } => {
+                let monitors = if self.honor_client_monitor_layout && !self.client_monitors.is_empty() {
+                    self.client_monitors.clone()
+                } else {
+                    vec![gcc::Monitor {
+                        left: 0,
+                        top: 0,
+                        right: i32::from(self.desktop_size.width) - 1,
+                        bottom: i32::from(self.desktop_size.height) - 1,
+                        flags: gcc::MonitorFlags::PRIMARY,
+                    }]
+                };
                 let monitor_layout =
                     rdp::headers::ShareDataPdu::MonitorLayout(rdp::finalization_messages::MonitorLayoutPdu {
-                        monitors: vec![gcc::Monitor {
-                            left: 0,
-                            top: 0,
-                            right: i32::from(self.desktop_size.width) - 1,
-                            bottom: i32::from(self.desktop_size.height) - 1,
-                            flags: gcc::MonitorFlags::PRIMARY,
-                        }],
+                        monitors,
                     });
 
                 debug!(message = ?monitor_layout, "Send");

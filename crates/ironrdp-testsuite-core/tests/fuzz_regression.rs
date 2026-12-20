@@ -62,6 +62,20 @@ fn check_channel_process() {
     check!(channel_process);
 }
 
+// `seed-printer-properties-dialog.bin` walks the dialog path: INIT_PRINTER_REQ, an asynchronous printer properties
+// request with callback interface 1, then the server's response on that interface, which the client releases.
+#[test]
+fn check_rdpexps_channel_process() {
+    check!(rdpexps_channel_process);
+}
+
+// `seed-renderer-initialization.bin` walks a video renderer's setup: SINK_INIT, the source's init, RPC_ACQUIRE_RENDERER,
+// RPC_R_INITIALIZE for video only, then the H.264 stream's initialize callback split across two writes.
+#[test]
+fn check_mmr_channel_process() {
+    check!(mmr_channel_process);
+}
+
 #[test]
 fn check_egfx_round_trip() {
     check!(egfx_round_trip);
@@ -105,6 +119,33 @@ fn check_egfx_zgfx_decompress() {
 #[test]
 fn check_egfx_surface_state() {
     check!(egfx_surface_state);
+}
+
+// oracle: regression crates/ironrdp-testsuite-core/test_data/fuzz_regression/directstream_media/srtp-first-sequence-zero, an SRTP packet with sequence number 0 that a fresh receiver failed to authenticate
+#[test]
+fn check_directstream_media() {
+    check!(directstream_media);
+}
+
+// The seed is hand-built: SRTP packets with sequence numbers 0 and 1 and an SRTCP packet for each profile, not a crash
+// reproduction.
+// oracle: property round-trip (a fresh receiver unprotects what a fresh sender protected); spec RFC 3711 §3.3.1 (the
+// first packet received is the reference, so a stream may start at sequence number 0)
+#[test]
+fn check_srtp() {
+    check!(srtp);
+}
+
+// The seeds are hand-built, not crash reproductions.
+// `seed-round-trips-and-handshake.bin` holds a round trip for each profile, the second one with sequence number 0xFFFF,
+// a forged datagram between them, and a connection handshake request sent in the clear then protected.
+// `seed-srtcp-receive.bin` drives the SRTCP receive path.
+// oracle: property round-trip (a receiver restores, in order, every packet its sender protected, and refuses it the
+// second time, on the SRTP and the SRTCP path); reference rdpnanoTransport.dll
+// 3.2611.21002 as recorded in crates/ironrdp-rdpnano/PROTOCOL.md §SRTP packet layout (the 64-packet replay window)
+#[test]
+fn check_rdpnano_srtp() {
+    check!(rdpnano_srtp);
 }
 
 // oracle: spec crates/ironrdp-fuzzing/src/oracles/mod.rs §nscodec_decode (no panic, four bytes per pixel on success; hand-built coverage seeds for a raw 2x2 stream and a subsampled 3x3 stream, not crash reproductions)
@@ -195,4 +236,108 @@ fn rdpear_ndr_oracle_accepts_all_four_surfaces_and_bounded_mutations() {
             }
         }
     }
+}
+
+// oracle: mutant a Nano round-trip oracle that re-decodes the bare encoding, without the bytes the wire carries around it
+#[test]
+fn rdpnano_oracle_accepts_structures_the_wire_frames() {
+    use ironrdp_fuzzing::oracles::rdpnano_pdu_round_trip;
+    use ironrdp_rdpnano::conctrl::PDU_TYPE_CHANNEL_TRANSFER_REQUEST;
+    use ironrdp_rdpnano::fec::{HEADER_SIZE, SYMBOL_SIZE};
+    use ironrdp_rdpnano::signaling::{PDU_TYPE_ICE_INFO, SIGNALING_VERSION};
+
+    // Selector 3: a channel transfer request without lists, padded to the 16 bytes a client requires.
+    let mut transfer = vec![3];
+    transfer.extend_from_slice(&PDU_TYPE_CHANNEL_TRANSFER_REQUEST.to_le_bytes());
+    transfer.extend_from_slice(&[0, 0, 1, 0, 0, 0]);
+    transfer.resize(1 + 16, 0);
+    rdpnano_pdu_round_trip(&transfer);
+
+    // Selector 9: an FEC symbol header (last symbol size 1, one source symbol) and its symbol.
+    let mut symbol = vec![9, 1, 0, 0, 0, 1, 0, 0, 0];
+    symbol.resize(1 + HEADER_SIZE + SYMBOL_SIZE, 0xA5);
+    rdpnano_pdu_round_trip(&symbol);
+
+    // Selector 18: an ICE info PDU without a message, which the decoder refuses.
+    let mut ice_info = vec![18];
+    ice_info.extend_from_slice(&PDU_TYPE_ICE_INFO.to_le_bytes());
+    ice_info.extend_from_slice(&[0, 0, 1, 0, 0, 0]);
+    ice_info.extend_from_slice(&SIGNALING_VERSION.to_le_bytes());
+    ice_info.extend_from_slice(&[0, 0, 0xFF]);
+    rdpnano_pdu_round_trip(&ice_info);
+}
+
+// oracle: mutant an ICE oracle that requires the first reading of a session description or candidate to equal the
+// second, which the writers' normalization breaks
+#[test]
+fn rdpnano_ice_oracle_accepts_what_the_writers_normalize() {
+    use ironrdp_fuzzing::oracles::rdpnano_ice_parse;
+
+    // Selector 0: a host candidate whose tunnel transport repeats its transport and that names a relay standard, both of
+    // which the writer leaves out.
+    let mut description = vec![0];
+    description.extend_from_slice(
+        br#"{"Version": 1, "Username": "u", "Password": "p", "Candidates": {"count": 1, "0": {
+            "transportAddress": "192.0.2.1:3390", "baseAddress": "192.0.2.1:3390", "type": 0, "priority": 7,
+            "foundation": 1, "transport": "udp", "tunnelTransport": "udp", "relayStandard": 2}}}"#,
+    );
+    rdpnano_ice_parse(&description);
+
+    // Selector 1: a host candidate with a related address, which the writer leaves out.
+    let mut candidate = vec![1];
+    candidate.extend_from_slice(b"candidate:1 1 udp 7 192.0.2.1 3390 typ host raddr 192.0.2.2 rport 3391");
+    rdpnano_ice_parse(&candidate);
+
+    // Selector 2: a TURN server without credentials, which the parser drops, and a STUN server.
+    let mut servers = vec![2];
+    servers.extend_from_slice(
+        br#"{"turnServers": [{"url": {"host": "turn.example", "port": 3478}}],
+            "stunServers": [{"url": {"host": "2001:db8::1", "port": 3478}}]}"#,
+    );
+    rdpnano_ice_parse(&servers);
+}
+
+// oracle: mutant no panic, dead keys typing nothing, and only held keys coming up, over the hand-built coverage seeds for French AltGr and dead keys and Swiss German lock keys and keypad
+// oracle: regression crates/ironrdp-testsuite-core/test_data/fuzz_regression/keyboard_layout_events/e1_release_with_both_prefixes.bin (the CI crash of an E1 key released with both prefix flags)
+#[test]
+fn check_keyboard_layout_events() {
+    check!(keyboard_layout_events);
+}
+
+// oracle: property round-trip, over the MS-RDPEWA 2.2.2.2 example response, bare and behind an S_OK HRESULT
+#[test]
+fn check_rdpewa_credentials() {
+    check!(rdpewa_credentials);
+}
+
+// oracle: spec MS-RDPBCGR §5.3.4.1, §5.3.6 and §5.3.8
+#[test]
+fn rdpsec_oracle_handles_frames_certificates_and_mutations() {
+    use ironrdp_fuzzing::oracles::rdpsec;
+
+    let samples: [&[u8]; 6] = [
+        &[],
+        &[0x00, 0x02],
+        &[0x03, 0, 0, 9, 0x02, 0xf0, 0x80, 0x21, 0x80],
+        &[
+            0x80, 0x0d, 0x47, 0x97, 0x3a, 0x18, 0x36, 0x02, 0xec, 0x18, 0x95, 0x4f, 0xb4,
+        ],
+        &[0x04, 0x09, 0x20, 0x00, 0x08, 0x0a, 0x00, 0x14, 0x00],
+        &[0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00],
+    ];
+
+    let mut stream = Vec::new();
+    for (index, sample) in samples.iter().enumerate() {
+        rdpsec(sample);
+        for op in 0u8..6 {
+            let selector = op * 7 + u8::try_from(index % 7).expect("index fits in u8");
+            stream.push(selector);
+            stream.extend_from_slice(&u16::try_from(sample.len()).expect("sample fits in u16").to_be_bytes());
+            stream.extend_from_slice(sample);
+        }
+        for cut in 0..sample.len() {
+            rdpsec(&sample[..cut]);
+        }
+    }
+    rdpsec(&stream);
 }

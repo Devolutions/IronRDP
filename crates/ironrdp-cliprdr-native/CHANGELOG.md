@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.10.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-native-v0.9.1...ironrdp-cliprdr-native-v0.10.0)] - 2026-12-18
+
+### <!-- 1 -->Features
+
+- `MacClipboard` gains `offer_files`, `clear_file_offer` and `publish_files`, so an embedder running its own pasteboard loop can offer files lazily ([#2863](https://github.com/Devolutions/IronRDP/issues/2863)) ([e0252dcb80](https://github.com/Devolutions/IronRDP/commit/e0252dcb806685bacfc641fb314ffc9eddf66d2f))
+
+### <!-- 4 -->Bug Fixes
+
+- The Windows clipboard destroys its hidden monitor window when it is released, instead of leaking a USER object on each reconnect ([#2741](https://github.com/Devolutions/IronRDP/issues/2741)) ([fa1b049acb](https://github.com/Devolutions/IronRDP/commit/fa1b049acb4cdc7192660fcb8fbb5d76830e1410))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-cliprdr` public dependency to 0.10
+
+
+
 ## [[0.9.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-native-v0.9.0...ironrdp-cliprdr-native-v0.9.1)] - 2026-12-11
 
 ### <!-- 1 -->Features

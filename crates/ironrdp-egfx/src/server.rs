@@ -76,9 +76,9 @@ use crate::pdu::{
     CapabilitiesAdvertisePdu, CapabilitiesConfirmPdu, CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags,
     CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, Codec1Type, Codec2Type, Color,
     CreateSurfacePdu, DeleteEncodingContextPdu, DeleteSurfacePdu, Encoding, EndFramePdu, EvictCacheEntryPdu,
-    FrameAcknowledgePdu, GfxPdu, MapSurfaceToOutputPdu, MapSurfaceToWindowPdu, PixelFormat, Point,
-    QoeFrameAcknowledgePdu, ResetGraphicsPdu, SolidFillPdu, StartFramePdu, SurfaceToCachePdu, SurfaceToSurfacePdu,
-    Timestamp, WireToSurface1Pdu, WireToSurface2Pdu, encode_avc420_bitmap_stream,
+    FrameAcknowledgePdu, GfxPdu, MapSurfaceToOutputPdu, MapSurfaceToScaledWindowPdu, MapSurfaceToWindowPdu,
+    PixelFormat, Point, QoeFrameAcknowledgePdu, ResetGraphicsPdu, SolidFillPdu, StartFramePdu, SurfaceToCachePdu,
+    SurfaceToSurfacePdu, Timestamp, WireToSurface1Pdu, WireToSurface2Pdu, encode_avc420_bitmap_stream,
 };
 
 // ============================================================================
@@ -1550,6 +1550,17 @@ pub struct Avc444Tile {
     pub stream2: Option<Avc444SubStream>,
 }
 
+/// A pre-encoded RDP 6.0 Planar bitmap and its destination in a logical frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanarRegion {
+    pub destination: ExclusiveRectangle,
+    pub bitmap_data: Vec<u8>,
+    /// One byte per pixel in row-major order, or `None` to preserve window opacity.
+    ///
+    /// INVARIANT: when `Some`, `alpha.len()` equals the pixel area of `destination`.
+    pub alpha: Option<Vec<u8>>,
+}
+
 impl GraphicsPipelineServer {
     /// Create a new GraphicsPipelineServer
     pub fn new(handler: Box<dyn GraphicsPipelineHandler>) -> Self {
@@ -1806,6 +1817,101 @@ impl GraphicsPipelineServer {
         debug!(
             surface_id,
             window_id, mapped_width, mapped_height, "Mapped surface to window"
+        );
+        true
+    }
+
+    /// Map a full surface to a RemoteApp window with client-side scaling
+    /// ([MS-RDPEGFX 2.2.2.23], "RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU").
+    ///
+    /// Maps the full surface dimensions to `target_width` × `target_height`.
+    /// Call [`Self::map_surface_region_to_scaled_window`] when only a leading sub-region of an aligned
+    /// surface (such as a 16-aligned AVC420 surface) contains active pixels.
+    ///
+    /// [MS-RDPEGFX 2.2.2.23]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/22fc0ec7-38ce-4d9d-ad6d-93a0e9f3c38c
+    pub fn map_surface_to_scaled_window(
+        &mut self,
+        surface_id: u16,
+        window_id: u64,
+        target_width: u32,
+        target_height: u32,
+    ) -> bool {
+        let Some(surface) = self.surfaces.get(surface_id) else {
+            return false;
+        };
+        let mapped_width = u32::from(surface.width);
+        let mapped_height = u32::from(surface.height);
+        self.map_surface_region_to_scaled_window(
+            surface_id,
+            window_id,
+            mapped_width,
+            mapped_height,
+            target_width,
+            target_height,
+        )
+    }
+
+    /// Map a leading surface sub-region to a RAIL window with client-side scaling
+    /// ([MS-RDPEGFX 2.2.2.23], "RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU").
+    ///
+    /// Unlike [`Self::map_surface_to_window`], which queues a bare mapping during initial setup, this wraps
+    /// the mapping in `StartFrame..EndFrame` so clients flush and present the rescaled window before
+    /// replacement pixels arrive and live resizes pace with frame backpressure.
+    /// Sending a 1:1 `mapped_width == target_width` and `mapped_height == target_height` mapping also
+    /// resets any prior scaled-window transform on the replacement surface.
+    /// The synthetic frame uses a zero timestamp (`0`) because a mapping-only update has no capture time.
+    /// Returns `false` when the channel is not ready, for an unknown surface, out-of-bounds mapped region,
+    /// empty target, unsupported capability set, or a full frame queue.
+    ///
+    /// [MS-RDPEGFX 2.2.2.23]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/22fc0ec7-38ce-4d9d-ad6d-93a0e9f3c38c
+    pub fn map_surface_region_to_scaled_window(
+        &mut self,
+        surface_id: u16,
+        window_id: u64,
+        mapped_width: u32,
+        mapped_height: u32,
+        target_width: u32,
+        target_height: u32,
+    ) -> bool {
+        if !self.is_ready() || mapped_width == 0 || mapped_height == 0 || target_width == 0 || target_height == 0 {
+            return false;
+        }
+        // MS-RDPEGFX 1.5.1 requires scaled mappings in 10.5 and 10.6, with an opt-out in 10.7.
+        let supported = match self.negotiated_capabilities() {
+            Some(CapabilitySet::V10_5 { .. } | CapabilitySet::V10_6 { .. } | CapabilitySet::V10_6Err { .. }) => true,
+            Some(CapabilitySet::V10_7 { flags }) => !flags.contains(CapabilitiesV107Flags::SCALEDMAP_DISABLE),
+            _ => false,
+        };
+        if !supported {
+            return false;
+        }
+        let Some(surface) = self.surfaces.get(surface_id) else {
+            return false;
+        };
+        if u32::from(surface.width) < mapped_width || u32::from(surface.height) < mapped_height {
+            return false;
+        }
+        if self.should_backpressure() {
+            self.qoe.record_backpressure();
+            return false;
+        }
+        let timestamp = Self::make_timestamp(0);
+        let frame_id = self.frames.begin_frame(timestamp);
+        self.output_queue
+            .push_back(GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id }));
+        self.output_queue
+            .push_back(GfxPdu::MapSurfaceToScaledWindow(MapSurfaceToScaledWindowPdu {
+                surface_id,
+                window_id,
+                mapped_width,
+                mapped_height,
+                target_width,
+                target_height,
+            }));
+        self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
+        debug!(
+            surface_id,
+            window_id, mapped_width, mapped_height, target_width, target_height, "Mapped surface to scaled window"
         );
         true
     }
@@ -2089,6 +2195,12 @@ impl GraphicsPipelineServer {
     }
 
     /// Queue an H.264 AVC420 frame for transmission with a typed rejection.
+    ///
+    /// Rejects empty, inverted, or out-of-bounds regions before queuing any PDUs.
+    /// Rejects QP or quality values outside [MS-RDPEGFX 2.2.4.4.2] "RDPGFX_AVC420_QUANT_QUALITY".
+    /// An empty `regions` slice falls back to the full surface bounds.
+    ///
+    /// [MS-RDPEGFX 2.2.4.4.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/bc54993f-2e3c-4285-b32b-58a4bf4cb02e
     pub fn try_send_avc420_frame(
         &mut self,
         surface_id: u16,
@@ -2096,25 +2208,89 @@ impl GraphicsPipelineServer {
         regions: &[Avc420Region],
         timestamp_ms: u32,
     ) -> Result<u32, FrameSubmissionError> {
+        if !Self::avc_regions_args_valid(regions) {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
         let surface = self.prepare_submission(surface_id, false)?;
+        if !Self::avc_regions_fit_surface(&surface, regions) {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+        Ok(self.queue_avc420_frame(&surface, h264_data, regions, None, timestamp_ms))
+    }
+
+    /// Queue an H.264 AVC420 frame and an opacity plane in the same logical frame.
+    ///
+    /// Bundling `RDPGFX_CODECID_ALPHA` after `RDPGFX_CODECID_AVC420` inside one `StartFrame..EndFrame`
+    /// initializes a mapped [`PixelFormat::ARgb`] surface's opacity atomically without an extra frame slot;
+    /// later `AVC420` frames preserve that alpha channel ([MS-RDPEGFX] 2.2.4.3 and [MS-RDPEGFX 3.3.5.1]
+    /// "Processing an RDPGFX_WIRE_TO_SURFACE_PDU_1 Message").
+    /// Requires a negotiated capability set that promises AVC420 alongside other codecs in one frame
+    /// ([MS-RDPEGFX 2.2.3.7] "RDPGFX_CAPSET_VERSION104", V10.4 and later without `AVC_DISABLED`).
+    /// Invalid rectangles, out-of-range AVC quantization parameters or quality values, mismatched alpha
+    /// lengths, out-of-bounds regions, and non-`ARgb` surfaces reject the entire frame before queuing any
+    /// PDUs.
+    ///
+    /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
+    /// [MS-RDPEGFX 2.2.3.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/be5ea8da-44db-478d-b55c-d42d82f11d26
+    /// [MS-RDPEGFX 3.3.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/3fdfcd8d-ec4f-4b7a-8e0d-0385a840ec81
+    pub fn try_send_avc420_frame_with_alpha(
+        &mut self,
+        surface_id: u16,
+        h264_data: &[u8],
+        regions: &[Avc420Region],
+        alpha: &[u8],
+        alpha_region: ExclusiveRectangle,
+        timestamp_ms: u32,
+    ) -> Result<u32, FrameSubmissionError> {
+        if !Self::alpha_args_valid(&alpha_region, alpha) || !Self::avc_regions_args_valid(regions) {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+        let surface = self.prepare_with(surface_id, |server| {
+            server.require_avc(false)?;
+            if !server.codec_caps.avc420_in_mixed_frames {
+                return Err(FrameSubmissionError::InvalidFrame);
+            }
+            Ok(())
+        })?;
+        if surface.pixel_format != PixelFormat::ARgb
+            || !Self::rect_fits_surface(&surface, &alpha_region)
+            || !Self::avc_regions_fit_surface(&surface, regions)
+        {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+
+        Ok(self.queue_avc420_frame(&surface, h264_data, regions, Some((alpha, alpha_region)), timestamp_ms))
+    }
+
+    fn queue_avc420_frame(
+        &mut self,
+        surface: &Surface,
+        h264_data: &[u8],
+        regions: &[Avc420Region],
+        alpha: Option<(&[u8], ExclusiveRectangle)>,
+        timestamp_ms: u32,
+    ) -> u32 {
         let timestamp = Self::make_timestamp(timestamp_ms);
         let frame_id = self.frames.begin_frame(timestamp);
         let encoded_stream = encode_avc420_bitmap_stream(regions, h264_data);
         let target_rect = Self::compute_dest_rect(regions, surface.width, surface.height);
 
-        // MS-RDPEGFX requires three-PDU sequence per frame.
+        // MS-RDPEGFX requires StartFrame..EndFrame around WireToSurface1 commands.
         self.output_queue
             .push_back(GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id }));
         self.output_queue.push_back(GfxPdu::WireToSurface1(WireToSurface1Pdu {
-            surface_id,
+            surface_id: surface.id,
             codec_id: Codec1Type::Avc420,
             pixel_format: surface.pixel_format,
             destination_rectangle: target_rect,
             bitmap_data: encoded_stream,
         }));
+        if let Some((alpha, alpha_region)) = alpha {
+            self.queue_alpha(surface, alpha, alpha_region);
+        }
         self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
 
-        Ok(frame_id)
+        frame_id
     }
 
     /// Compatibility wrapper returning `None` for any submission rejection.
@@ -2136,8 +2312,13 @@ impl GraphicsPipelineServer {
 
     /// Queue an H.264 AVC444 frame for transmission with a typed rejection.
     ///
-    /// AVC444 uses two streams: luma (Y) and chroma (UV). Set `chroma_data` to
-    /// `None` for luma-only transmission.
+    /// AVC444 uses two streams: luma (Y) and chroma (UV).
+    /// Pass both `chroma_data` and `chroma_regions` for luma-and-chroma,
+    /// or `None` for both for luma-only transmission.
+    /// Rejects half-specified chroma pairs, empty region lists, and empty, inverted, or out-of-bounds regions.
+    /// Rejects QP or quality values outside [MS-RDPEGFX 2.2.4.4.2] "RDPGFX_AVC420_QUANT_QUALITY".
+    ///
+    /// [MS-RDPEGFX 2.2.4.4.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/bc54993f-2e3c-4285-b32b-58a4bf4cb02e
     pub fn try_send_avc444_frame(
         &mut self,
         surface_id: u16,
@@ -2147,12 +2328,11 @@ impl GraphicsPipelineServer {
         chroma_regions: Option<&[Avc420Region]>,
         timestamp_ms: u32,
     ) -> Result<u32, FrameSubmissionError> {
-        let (encoding, stream2_data, stream2_regions) =
-            if let (Some(chroma_data), Some(chroma_regions)) = (chroma_data, chroma_regions) {
-                (Encoding::LUMA_AND_CHROMA, Some(chroma_data), Some(chroma_regions))
-            } else {
-                (Encoding::LUMA, None, None)
-            };
+        let encoding = if chroma_data.is_some() || chroma_regions.is_some() {
+            Encoding::LUMA_AND_CHROMA
+        } else {
+            Encoding::LUMA
+        };
 
         self.try_send_avc444_frame_with_encoding(
             Codec1Type::Avc444,
@@ -2160,8 +2340,8 @@ impl GraphicsPipelineServer {
             encoding,
             luma_data,
             luma_regions,
-            stream2_data,
-            stream2_regions,
+            chroma_data,
+            chroma_regions,
             timestamp_ms,
         )
     }
@@ -2219,6 +2399,11 @@ impl GraphicsPipelineServer {
     }
 
     /// Queue an AVC444v2 frame with a typed submission rejection.
+    ///
+    /// Rejects empty region lists and empty, inverted, or out-of-bounds regions before queuing any PDUs.
+    /// Rejects QP or quality values outside [MS-RDPEGFX 2.2.4.4.2] "RDPGFX_AVC420_QUANT_QUALITY".
+    ///
+    /// [MS-RDPEGFX 2.2.4.4.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/bc54993f-2e3c-4285-b32b-58a4bf4cb02e
     #[expect(
         clippy::too_many_arguments,
         reason = "the public API mirrors the two AVC444v2 streams"
@@ -2270,7 +2455,18 @@ impl GraphicsPipelineServer {
         if !Self::avc444_stream_shape_is_valid(encoding, stream2.is_some()) {
             return Err(FrameSubmissionError::InvalidFrame);
         }
+        if stream1_regions.is_empty()
+            || !Self::avc_regions_args_valid(stream1_regions)
+            || stream2.is_some_and(|(regions, _)| regions.is_empty() || !Self::avc_regions_args_valid(regions))
+        {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
         let surface = self.prepare_submission(surface_id, true)?;
+        if !Self::avc_regions_fit_surface(&surface, stream1_regions)
+            || stream2.is_some_and(|(regions, _)| !Self::avc_regions_fit_surface(&surface, regions))
+        {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
         let timestamp = Self::make_timestamp(timestamp_ms);
         let frame_id = self.frames.begin_frame(timestamp);
         let wire_pdu = Self::avc444_wire_pdu(codec_id, &surface, encoding, (stream1_regions, stream1_data), stream2);
@@ -2347,6 +2543,32 @@ impl GraphicsPipelineServer {
         )
     }
 
+    /// Surface-independent validation of one AVC region (positive extents and MS-RDPEGFX 2.2.4.4.2
+    /// QP/quality ranges).
+    fn avc_region_args_refusal(region: &Avc420Region) -> Option<&'static str> {
+        if !(region.left < region.right && region.top < region.bottom) {
+            return Some("AVC region is empty or outside the surface");
+        }
+        if MAX_AVC_QP < region.quantization_parameter || MAX_AVC_QUALITY < region.quality {
+            return Some("AVC QP or quality is out of range");
+        }
+        None
+    }
+
+    /// Returns whether every AVC region has positive extents and in-range QP and quality values.
+    fn avc_regions_args_valid(regions: &[Avc420Region]) -> bool {
+        regions
+            .iter()
+            .all(|region| Self::avc_region_args_refusal(region).is_none())
+    }
+
+    /// Returns whether every AVC region is non-empty and fits inside `surface`.
+    fn avc_regions_fit_surface(surface: &Surface, regions: &[Avc420Region]) -> bool {
+        regions
+            .iter()
+            .all(|region| Self::rect_fits_surface(surface, &region.to_rectangle()))
+    }
+
     /// Why the regions of one AVC420 tile or one AVC444 sub-stream can't be sent
     /// in a mixed frame, if they can't: the list is empty, a region is empty or
     /// outside the surface, or a QP or quality is outside the ranges of
@@ -2361,14 +2583,7 @@ impl GraphicsPipelineServer {
         {
             return Some("AVC region is empty or outside the surface");
         }
-        if regions
-            .iter()
-            .any(|region| MAX_AVC_QP < region.quantization_parameter || MAX_AVC_QUALITY < region.quality)
-        {
-            return Some("AVC QP or quality is out of range");
-        }
-
-        None
+        regions.iter().find_map(Self::avc_region_args_refusal)
     }
 
     fn compute_dest_rect_for_streams(
@@ -2470,14 +2685,64 @@ impl GraphicsPipelineServer {
         region: ExclusiveRectangle,
         timestamp_ms: u32,
     ) -> Result<u32, FrameSubmissionError> {
-        // The checks that need only the arguments come first, as in the other region senders, so the rejection doesn't
-        // vary with readiness or backpressure and isn't counted as backpressure.
-        if !(region.left < region.right && region.top < region.bottom) || planar_data.is_empty() {
+        let tile = PlanarRegion {
+            destination: region,
+            bitmap_data: planar_data,
+            alpha: None,
+        };
+        self.try_send_planar_update(surface_id, None, vec![tile], timestamp_ms)
+    }
+
+    /// Copy pixels within a surface, if requested, then apply Planar regions in order in the same frame.
+    ///
+    /// The optional copy moves one rectangle to one destination point on the same surface
+    /// ([MS-RDPEGFX 2.2.2.5] "RDPGFX_SURFACE_TO_SURFACE_PDU"); use [`Self::try_send_surface_to_surface`]
+    /// for cross-surface or multi-point copies.
+    /// A mapped window ignores the bitmap's alpha, so supply a separate alpha plane for opacity changes
+    /// ([MS-RDPEGFX 3.3.5.1] "Processing an RDPGFX_WIRE_TO_SURFACE_PDU_1 Message").
+    /// Invalid rectangles, empty bitmaps, mismatched alpha lengths, out-of-range copy coordinates, and alpha
+    /// on XRGB reject the entire update.
+    ///
+    /// [MS-RDPEGFX 2.2.2.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/0b19d058-fff0-43e5-8671-8c4186d60529
+    /// [MS-RDPEGFX 3.3.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/3fdfcd8d-ec4f-4b7a-8e0d-0385a840ec81
+    pub fn try_send_planar_update(
+        &mut self,
+        surface_id: u16,
+        copy: Option<(ExclusiveRectangle, Point)>,
+        regions: Vec<PlanarRegion>,
+        timestamp_ms: u32,
+    ) -> Result<u32, FrameSubmissionError> {
+        if copy.is_none() && regions.is_empty() {
             return Err(FrameSubmissionError::InvalidFrame);
         }
+        if let Some((src, dst)) = &copy {
+            if !(src.left < src.right && src.top < src.bottom)
+                || i16::try_from(dst.x).is_err()
+                || i16::try_from(dst.y).is_err()
+            {
+                return Err(FrameSubmissionError::InvalidFrame);
+            }
+        }
+        for tile in &regions {
+            let r = &tile.destination;
+            if !(r.left < r.right && r.top < r.bottom)
+                || tile.bitmap_data.is_empty()
+                || tile
+                    .alpha
+                    .as_ref()
+                    .is_some_and(|values| !Self::alpha_args_valid(r, values))
+            {
+                return Err(FrameSubmissionError::InvalidFrame);
+            }
+        }
         let surface = self.prepare_with(surface_id, |_| Ok(()))?;
-        // Whether the region lies inside the surface needs the surface, so it follows the lookup.
-        if !Self::rect_fits_surface(&surface, &region) {
+        if regions.iter().any(|tile| {
+            !Self::rect_fits_surface(&surface, &tile.destination)
+                || (tile.alpha.is_some() && surface.pixel_format != PixelFormat::ARgb)
+        }) || copy
+            .as_ref()
+            .is_some_and(|(src, dst)| !Self::rect_fits_surface(&surface, src) || !Self::copy_fits(&surface, src, dst))
+        {
             return Err(FrameSubmissionError::InvalidFrame);
         }
 
@@ -2485,13 +2750,27 @@ impl GraphicsPipelineServer {
         let frame_id = self.frames.begin_frame(timestamp);
         self.output_queue
             .push_back(GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id }));
-        self.output_queue.push_back(GfxPdu::WireToSurface1(WireToSurface1Pdu {
-            surface_id,
-            codec_id: Codec1Type::Planar,
-            pixel_format: surface.pixel_format,
-            destination_rectangle: region,
-            bitmap_data: planar_data,
-        }));
+        if let Some((source_rectangle, point)) = copy {
+            self.output_queue
+                .push_back(GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
+                    source_surface_id: surface_id,
+                    destination_surface_id: surface_id,
+                    source_rectangle,
+                    destination_points: vec![point],
+                }));
+        }
+        for tile in regions {
+            self.output_queue.push_back(GfxPdu::WireToSurface1(WireToSurface1Pdu {
+                surface_id,
+                codec_id: Codec1Type::Planar,
+                pixel_format: surface.pixel_format,
+                destination_rectangle: tile.destination.clone(),
+                bitmap_data: tile.bitmap_data,
+            }));
+            if let Some(alpha) = tile.alpha {
+                self.queue_alpha(&surface, &alpha, tile.destination);
+            }
+        }
         self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
 
         Ok(frame_id)
@@ -2583,6 +2862,37 @@ impl GraphicsPipelineServer {
         region: ExclusiveRectangle,
         timestamp_ms: u32,
     ) -> Result<u32, FrameSubmissionError> {
+        self.send_bitmap_region(surface_id, bitmap_data, region, timestamp_ms, false)
+    }
+
+    /// Queue packed BGRA pixels for a surface with format [`PixelFormat::ARgb`] in one frame.
+    ///
+    /// A mapped window ignores alpha in uncompressed bitmaps ([MS-RDPEGFX 3.3.5.1]
+    /// "Processing an RDPGFX_WIRE_TO_SURFACE_PDU_1 Message").
+    /// Sending the Alpha command in the same frame keeps opacity and color together even with one frame in
+    /// flight.
+    /// The region and rejection rules match [`Self::try_send_uncompressed_region`], except that an XRGB
+    /// surface returns [`FrameSubmissionError::InvalidFrame`].
+    ///
+    /// [MS-RDPEGFX 3.3.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/3fdfcd8d-ec4f-4b7a-8e0d-0385a840ec81
+    pub fn try_send_bgra_region(
+        &mut self,
+        surface_id: u16,
+        bgra: &[u8],
+        region: ExclusiveRectangle,
+        timestamp_ms: u32,
+    ) -> Result<u32, FrameSubmissionError> {
+        self.send_bitmap_region(surface_id, bgra, region, timestamp_ms, true)
+    }
+
+    fn send_bitmap_region(
+        &mut self,
+        surface_id: u16,
+        bitmap_data: &[u8],
+        region: ExclusiveRectangle,
+        timestamp_ms: u32,
+        send_alpha: bool,
+    ) -> Result<u32, FrameSubmissionError> {
         // The checks that depend only on the arguments come first, as in the AVC444
         // sender, so `InvalidFrame` doesn't vary with readiness or backpressure and a
         // malformed region isn't counted as a backpressure rejection.
@@ -2600,7 +2910,7 @@ impl GraphicsPipelineServer {
         let surface = self.prepare_with(surface_id, |_| Ok(()))?;
         // Whether the region lies inside the surface needs the surface, so it follows
         // the lookup.
-        if !Self::rect_fits_surface(&surface, &region) {
+        if !Self::rect_fits_surface(&surface, &region) || (send_alpha && surface.pixel_format != PixelFormat::ARgb) {
             return Err(FrameSubmissionError::InvalidFrame);
         }
 
@@ -2613,9 +2923,16 @@ impl GraphicsPipelineServer {
             surface_id,
             codec_id: Codec1Type::Uncompressed,
             pixel_format: surface.pixel_format,
-            destination_rectangle: region,
+            destination_rectangle: region.clone(),
             bitmap_data: bitmap_data.to_vec(),
         }));
+        if send_alpha {
+            let alpha: Vec<_> = bitmap_data
+                .chunks_exact(UNCOMPRESSED_BYTES_PER_PIXEL)
+                .map(|p| p[3])
+                .collect();
+            self.queue_alpha(&surface, &alpha, region);
+        }
         self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
 
         Ok(frame_id)
@@ -2679,20 +2996,11 @@ impl GraphicsPipelineServer {
                 surface_id: destination_surface_id,
             })?;
         // Whether the rectangle and the copies lie inside their surfaces needs the surfaces, so it follows the lookups.
-        // INVARIANT: the check above established that both extents of the source rectangle are positive.
-        let width = source_rectangle.right - source_rectangle.left;
-        let height = source_rectangle.bottom - source_rectangle.top;
-        let copy_fits = |point: &Point| {
-            point
-                .x
-                .checked_add(width)
-                .is_some_and(|right| right <= destination.width)
-                && point
-                    .y
-                    .checked_add(height)
-                    .is_some_and(|bottom| bottom <= destination.height)
-        };
-        if !Self::rect_fits_surface(&source, &source_rectangle) || !destination_points.iter().all(copy_fits) {
+        if !Self::rect_fits_surface(&source, &source_rectangle)
+            || !destination_points
+                .iter()
+                .all(|point| Self::copy_fits(destination, &source_rectangle, point))
+        {
             return Err(FrameSubmissionError::InvalidFrame);
         }
 
@@ -2710,6 +3018,18 @@ impl GraphicsPipelineServer {
         self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
 
         Ok(frame_id)
+    }
+
+    // INVARIANT: callers verify positive source extents and i16-representable destination coordinates.
+    fn copy_fits(destination: &Surface, source: &ExclusiveRectangle, point: &Point) -> bool {
+        point
+            .x
+            .checked_add(source.right - source.left)
+            .is_some_and(|x| x <= destination.width)
+            && point
+                .y
+                .checked_add(source.bottom - source.top)
+                .is_some_and(|y| y <= destination.height)
     }
 
     /// Queue the opacity of part of a surface as an Alpha codec bitmap ([MS-RDPEGFX] 2.2.4.3).
@@ -2731,12 +3051,7 @@ impl GraphicsPipelineServer {
         region: ExclusiveRectangle,
         timestamp_ms: u32,
     ) -> Result<u32, FrameSubmissionError> {
-        if region.left >= region.right || region.top >= region.bottom {
-            return Err(FrameSubmissionError::InvalidFrame);
-        }
-        // INVARIANT: the check above established that both extents are positive.
-        let area = usize::from(region.right - region.left) * usize::from(region.bottom - region.top);
-        if area != alpha.len() {
+        if !Self::alpha_args_valid(&region, alpha) {
             return Err(FrameSubmissionError::InvalidFrame);
         }
         let surface = self.prepare_with(surface_id, |_| Ok(()))?;
@@ -2748,16 +3063,29 @@ impl GraphicsPipelineServer {
         let frame_id = self.frames.begin_frame(timestamp);
         self.output_queue
             .push_back(GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id }));
+        self.queue_alpha(&surface, alpha, region);
+        self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
+
+        Ok(frame_id)
+    }
+
+    fn alpha_args_valid(region: &ExclusiveRectangle, alpha: &[u8]) -> bool {
+        if !(region.left < region.right && region.top < region.bottom) {
+            return false;
+        }
+        // INVARIANT: the check above established that both extents are positive.
+        let area = usize::from(region.right - region.left) * usize::from(region.bottom - region.top);
+        area == alpha.len()
+    }
+
+    fn queue_alpha(&mut self, surface: &Surface, alpha: &[u8], region: ExclusiveRectangle) {
         self.output_queue.push_back(GfxPdu::WireToSurface1(WireToSurface1Pdu {
-            surface_id,
+            surface_id: surface.id,
             codec_id: Codec1Type::Alpha,
             pixel_format: surface.pixel_format,
             destination_rectangle: region,
             bitmap_data: ironrdp_graphics::alpha::encode(alpha),
         }));
-        self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
-
-        Ok(frame_id)
     }
 
     /// Queue part of a frame as RemoteFX Codec data, with a typed rejection.
@@ -3773,7 +4101,7 @@ impl DvcProcessor for GraphicsPipelineServer {
         // PROTOCOL COMPLIANCE: client-bound PDU types per MS-RDPEGFX 2.2:
         // CapabilitiesAdvertise (2.2.1.1), FrameAcknowledge (2.2.4.3),
         // QoeFrameAcknowledge (2.2.4.4), CacheImportOffer (2.2.2.16).
-        // Anything else lands in the `_` arm as `warn!("Unhandled")`.
+        // Anything else lands in the `_` arm as `debug!("Unhandled")`.
         let pdu_kind = match &pdu {
             GfxPdu::CapabilitiesAdvertise(_) => "CapabilitiesAdvertise",
             GfxPdu::FrameAcknowledge(_) => "FrameAcknowledge",
@@ -3797,7 +4125,7 @@ impl DvcProcessor for GraphicsPipelineServer {
                 self.handle_cache_import_offer(pdu);
             }
             _ => {
-                warn!(?pdu, "Unhandled client GFX PDU");
+                debug!(?pdu, "Unhandled client GFX PDU");
             }
         }
 

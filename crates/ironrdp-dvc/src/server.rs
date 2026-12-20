@@ -13,11 +13,12 @@ use pdu::PduResult;
 use pdu::gcc::ChannelName;
 use tracing::{debug, trace};
 
+use crate::complete_data::{CompleteData, Reassembly};
 use crate::pdu::{
     CapabilitiesRequestPdu, CapsVersion, ClosePdu, CreateRequestPdu, CreationStatus, DrdynvcClientPdu,
     DrdynvcServerPdu, SoftSyncChannelList, SoftSyncRequestPdu, SoftSyncTunnelType,
 };
-use crate::{CompleteData, DvcProcessor, DynamicChannelMut, DynamicChannelRef, encode_dvc_messages};
+use crate::{DEFAULT_MAX_MESSAGE_SIZE, DvcProcessor, DynamicChannelMut, DynamicChannelRef, encode_dvc_messages};
 
 pub trait DvcServerProcessor: DvcProcessor {
     /// Invoked when the client declines a server-initiated `Create Request` PDU.
@@ -148,8 +149,7 @@ impl DynamicChannel {
         Self {
             state,
             processor,
-            // `DrdynvcServer::process_data` enforces `max_message_size` so oversized data closes only this channel.
-            complete_data: CompleteData::new(None),
+            complete_data: CompleteData::new(),
             early_data: Vec::new(),
             early_data_size: 0,
             channel_id,
@@ -206,10 +206,13 @@ impl DrdynvcServer {
 
     /// Bounds the messages of each dynamic channel whose processor sets no limit of its own.
     ///
+    /// Without this, [`DEFAULT_MAX_MESSAGE_SIZE`] applies; pass a larger value to accept bigger messages.
+    ///
     /// A message larger than `max_message_size` closes its channel, as [`DvcProcessor::max_message_size`] does for one
     /// channel; a declared length over it does so before any fragment is kept.
     /// The DRDYNVC static channel is bounded at the limit plus [`MAX_CHANNEL_CHUNK_LENGTH`] in place of a static
     /// channel set's limit, which admits every PDU a conforming client sends.
+    /// Without this, the static channel is bounded only by a static channel set's limit, if it has one.
     #[must_use]
     pub fn with_max_message_size(mut self, max_message_size: usize) -> Self {
         self.max_message_size = Some(max_message_size);
@@ -505,27 +508,24 @@ impl DrdynvcServer {
             debug!(?channel_id, ?c.state, "Invalid channel state");
             return Err(pdu_other_err!("invalid channel state"));
         }
-        let max_message_size = c.processor.max_message_size().or(server_max_message_size);
-        let declared_length = match &data {
-            crate::pdu::DrdynvcDataPdu::DataFirst(first) => Some(first.length()),
-            crate::pdu::DrdynvcDataPdu::DataFirstCompressed(first) => Some(first.length()),
-            crate::pdu::DrdynvcDataPdu::Data(_) | crate::pdu::DrdynvcDataPdu::DataCompressed(_) => None,
-        };
-        if let (Some(max_message_size), Some(length)) = (max_message_size, declared_length) {
-            let size = usize::try_from(length).unwrap_or(usize::MAX);
-            if max_message_size < size {
-                return Ok(self.close_for_message_limit(channel_id, size));
+        let max_message_size = c
+            .processor
+            .max_message_size()
+            .or(server_max_message_size)
+            .unwrap_or(DEFAULT_MAX_MESSAGE_SIZE);
+        match c
+            .complete_data
+            .process_data(max_message_size, data)
+            .map_err(|e| decode_err!(e))?
+        {
+            Reassembly::Pending => Ok(Vec::new()),
+            Reassembly::Complete(message) => {
+                let msg = c.processor.process(channel_id, &message)?;
+                encode_dvc_messages(channel_id, msg, ChannelFlags::SHOW_PROTOCOL).map_err(|e| encode_err!(e))
             }
+            // An oversized message closes only its channel.
+            Reassembly::TooLarge(size) => Ok(self.close_for_message_limit(channel_id, size)),
         }
-        let mut resp = Vec::new();
-        if let Some(complete) = c.complete_data.process_data(data).map_err(|e| decode_err!(e))? {
-            if max_message_size.is_some_and(|max_message_size| max_message_size < complete.len()) {
-                return Ok(self.close_for_message_limit(channel_id, complete.len()));
-            }
-            let msg = c.processor.process(channel_id, &complete)?;
-            resp.extend(encode_dvc_messages(channel_id, msg, ChannelFlags::SHOW_PROTOCOL).map_err(|e| encode_err!(e))?);
-        }
-        Ok(resp)
     }
 
     fn process_soft_sync_response(&mut self, response: crate::pdu::SoftSyncResponsePdu) -> PduResult<()> {
@@ -594,6 +594,8 @@ impl SvcProcessor for DrdynvcServer {
     /// against the specification, reach [`Self::process`] and close only its channel, as it does for a client that
     /// fragments its messages at that chunk length instead of at 1,600 bytes.
     /// Without a dynamic channel limit, a static channel set's limit applies.
+    /// [`DEFAULT_MAX_MESSAGE_SIZE`] is not fed into this bound, which replaces the set's limit, so the default cannot
+    /// loosen a tighter set limit; the default still bounds each dynamic message.
     ///
     /// [2.2.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/69377767-56a6-4ab8-996b-7758676e9261
     /// [2.2.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/15b59886-db44-47f1-8da3-47c8fcd82803
@@ -665,6 +667,18 @@ impl SvcProcessor for DrdynvcServer {
             DrdynvcClientPdu::Close(close) => {
                 debug!("Got DVC Close PDU: {close:?}");
                 let channel_id = close.channel_id();
+                // A channel that hasn't had its Create Request yet isn't open on this connection, so a Close for its id
+                // is left over from an earlier connection.
+                // FreeRDP sends such Close PDUs after an auto-reconnect, before its Capabilities Response.
+                // Removing the channel would leave it uncreated for the whole connection.
+                if self
+                    .dynamic_channels
+                    .get(channel_id)
+                    .is_some_and(|c| c.state == ChannelState::Pending)
+                {
+                    debug!(channel_id, "Ignoring a DVC Close for a channel that was never created");
+                    return Ok(resp);
+                }
                 self.remove_by_channel_id(channel_id);
             }
             DrdynvcClientPdu::Data(data) => {

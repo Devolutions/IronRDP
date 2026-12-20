@@ -21,4 +21,16 @@ internal partial struct DiplomatResultMacCliprdrIronRdpError
     public DiplomatBool IsOk;
     public unsafe MacCliprdr* Ok => IsOk ? _inner.ok : throw new InvalidOperationException("Result does not contain Ok value");
     public unsafe IronRdpError* Err => !IsOk ? _inner.err : throw new InvalidOperationException("Result does not contain Err value");
+
+    internal static unsafe DiplomatResultMacCliprdrIronRdpError FromOk(MacCliprdr* ok) => new DiplomatResultMacCliprdrIronRdpError
+    {
+        _inner = new InnerUnion { ok = ok },
+        IsOk = true,
+    };
+
+    internal static unsafe DiplomatResultMacCliprdrIronRdpError FromErr(IronRdpError* err) => new DiplomatResultMacCliprdrIronRdpError
+    {
+        _inner = new InnerUnion { err = err },
+        IsOk = false,
+    };
 }

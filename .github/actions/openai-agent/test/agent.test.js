@@ -165,6 +165,220 @@ test("runtime executes only declared tools and returns schema-validated canonica
   ]);
 });
 
+// oracle: intent .github/actions/openai-agent/INTENT.md §Provider price constraints
+// oracle: intent .github/actions/openai-agent/INTENT.md §Streaming and stage limits
+test("SDK requests preserve trusted controls through tools, finalization, repair, and retry", async () => {
+  const requests = [];
+  const metrics = new RuntimeMetrics();
+  const provider = {
+    max_price: { prompt: 1.2, completion: 4, request: 0 },
+    require_parameters: true,
+    only: ["example/variant/us", "second"],
+  };
+  const toolStream = (id) => new Response(
+    "data: " + JSON.stringify({
+      choices: [{
+        index: 0,
+        delta: { tool_calls: [{ index: 0, ...call(id, "read_file", { path: "root/a" }) }] },
+        finish_reason: "tool_calls",
+      }],
+    }) + "\n\ndata: [DONE]\n\n",
+    { headers: { "content-type": "text/event-stream" } },
+  );
+  const responses = [
+    toolStream("first"),
+    new Response(null, { status: 503, headers: { "x-generation-id": "gen-rejected" } }),
+    toolStream("second"),
+    sseResponse("invalid JSON"),
+    sseResponse('{"answer":"done"}'),
+  ];
+  const client = createProviderClient(OpenAI, {
+    apiKey: "test-key",
+    baseURL: "https://openrouter.ai/api/v1",
+  }, metrics, async (url, options) => {
+    assert.equal(url, "https://openrouter.ai/api/v1/chat/completions");
+    requests.push({ body: JSON.parse(options.body), redirect: options.redirect });
+    return responses.shift();
+  });
+
+  const result = await runAgent({
+    client, config: {
+      ...baseConfig, provider, reasoning_effort: "low", max_turns: 6, max_tool_calls: 2,
+      max_request_retries: 1, max_output_repair_attempts: 1,
+    },
+    methodologies: [], prompt: "prompt", sandbox, schema, metrics, retrySleep: async () => {},
+  });
+
+  assert.equal(result.output, '{"answer":"done"}');
+  assert.equal(result.toolCallCount, 2);
+  assert.equal(result.outputRepairCount, 1);
+  assert.deepEqual(metrics.snapshot().providerAttempts.map(({ activity }) => activity), [
+    "investigating", "investigating", "investigating", "finalizing", "repairing",
+  ]);
+  // oracle: spec OpenRouter Learn §When a request fails
+  assert.equal(metrics.snapshot().providerAttempts[1].generationId, "gen-rejected");
+  assert.equal(requests[1].body.messages.at(-1).tool_call_id, "first");
+  assert.deepEqual(requests[1].body, requests[2].body);
+  for (const { body, redirect } of requests) {
+    assert.deepEqual(body.provider, provider);
+    assert.equal(body.reasoning_effort, "low");
+    assert.equal(redirect, "error");
+    assert.equal(Object.hasOwn(body, "max_tokens"), false);
+    assert.equal(Object.hasOwn(body, "max_completion_tokens"), false);
+    // oracle: reference .github/pr-automation/benchmarks/profiles/z-ai--glm-5.3.json
+    // oracle: spec OpenRouter Provider Routing §Requiring Providers to Support All Parameters
+    assert.equal(Object.hasOwn(body, "parallel_tool_calls"), false);
+  }
+});
+
+// oracle: intent .github/actions/openai-agent/INTENT.md §Provider price constraints
+// oracle: intent .github/actions/openai-agent/INTENT.md §Streaming and stage limits
+test("direct callers cannot send malformed controls or route a capped request to an unsupported provider", async () => {
+  const provider = {
+    max_price: { prompt: 1.2, completion: 4, request: 0 },
+    require_parameters: true,
+  };
+  for (const [settings, baseURL, reason] of [
+    [{ provider, reasoning_effort: false }, "https://openrouter.ai/api/v1", /invalid reasoning effort/],
+    [{ reasoning_effort: null }, "https://openrouter.ai/api/v1", /invalid reasoning effort/],
+    [{ reasoning_effort: "medium" }, "https://openrouter.ai/api/v1", /invalid reasoning effort/],
+    ...[[], ["bad slug"], ["ok", "ok"], ["/region"], ["a".repeat(129)], Array.from({ length: 129 }, (_, i) => "p" + i)]
+      .map((only) => [{ provider: { ...provider, only } }, "https://openrouter.ai/api/v1", /invalid provider price constraints/]),
+    [{ provider: null }, "https://openrouter.ai/api/v1", /invalid provider price constraints/],
+    [{ provider: { ...provider, order: ["unapproved"] } }, "https://openrouter.ai/api/v1",
+      /invalid provider price constraints/],
+    [{ provider }, "https://openrouter.ai.example/api/v1", /cannot enforce price constraints/],
+  ]) {
+    const requests = [];
+    const client = Object.assign(clientFrom([], requests), { baseURL });
+    await assert.rejects(runAgent({
+      client, config: { ...baseConfig, ...settings }, methodologies: [], prompt: "prompt", sandbox, schema,
+    }), reason);
+    assert.equal(requests.length, 0);
+  }
+});
+
+// oracle: intent .github/actions/openai-agent/INTENT.md §Diagnostics
+// oracle: spec OpenRouter Usage Accounting §Chat Completions
+test("SDK accounting retains failed stream identities, prices and usage separately from a retry", async () => {
+  const metrics = new RuntimeMetrics();
+  const failed = {
+    id: "gen-interrupted",
+    model: "vendor/resolved-v1",
+    provider: "Cloud Provider",
+    choices: [{
+      index: 0,
+      delta: { reasoning_content: "private-reasoning", content: "private-model-content" },
+      finish_reason: null,
+    }],
+    usage: { prompt_tokens: 12 },
+  };
+  const returned = {
+    id: "gen-completed",
+    model: "vendor/resolved-v2",
+    provider: "Other Provider",
+    choices: [{
+      index: 0,
+      delta: { content: '{"answer":"done"}' },
+      finish_reason: "stop",
+    }],
+  };
+  const usage = {
+    choices: [],
+    usage: {
+      prompt_tokens: 15, completion_tokens: 9, total_tokens: 24, cost: 0.001,
+      prompt_tokens_details: { cached_tokens: 4, cache_write_tokens: 2 },
+      completion_tokens_details: { reasoning_tokens: 5 },
+      cost_details: { upstream_inference_cost: 0.0003 },
+    },
+  };
+  const sse = (...events) => new Response(events.map((event) =>
+    "data: " + JSON.stringify(event) + "\n\n").join("") + "data: [DONE]\n\n",
+  { headers: { "content-type": "text/event-stream" } });
+  const charge = { choices: [], usage: { cost: 0.001 } };
+  const responses = [sse(failed), sse(returned, usage, usage, charge)];
+  const provider = {
+    max_price: { prompt: 1.2, completion: 4, request: 0 },
+    require_parameters: true,
+  };
+  const client = createProviderClient(OpenAI, {
+    apiKey: "test-key",
+    baseURL: "https://openrouter.ai/api/v1",
+  }, metrics, async () => responses.shift());
+
+  const result = await runAgent({
+    client, config: { ...baseConfig, reasoning_effort: "max", provider, max_request_retries: 1 },
+    methodologies: [], prompt: "prompt", sandbox, schema, metrics, retrySleep: async () => {},
+  });
+
+  assert.equal(result.output, '{"answer":"done"}');
+  const diagnostics = metrics.snapshot();
+  assert.equal(diagnostics.requestRetryCount, 1);
+  assert.deepEqual(diagnostics.providerAttempts.map(({
+    requestedModel, resolvedModel, reasoningEffort, priceCap, provider, generationId, usage, usageComplete,
+  }) => ({
+    requestedModel, resolvedModel, reasoningEffort, priceCap, provider, generationId, usage, usageComplete,
+  })), [
+    {
+      requestedModel: "primary", resolvedModel: "vendor/resolved-v1", reasoningEffort: "max",
+      priceCap: provider.max_price, provider: "Cloud Provider", generationId: "gen-interrupted",
+      usage: { inputTokens: 12 }, usageComplete: false,
+    },
+    {
+      requestedModel: "primary", resolvedModel: "vendor/resolved-v2", reasoningEffort: "max",
+      priceCap: provider.max_price, provider: "Other Provider", generationId: "gen-completed",
+      usage: {
+        inputTokens: 15, outputTokens: 9, totalTokens: 24, cost: 0.001,
+        cachedInputTokens: 4, cacheWriteInputTokens: 2, reasoningTokens: 5,
+      },
+      usageComplete: true,
+    },
+  ]);
+  assert.equal(diagnostics.tokenUsage.inputTokens, 27);
+  assert.equal(diagnostics.tokenUsage.complete, false);
+  assert.doesNotMatch(JSON.stringify(diagnostics), /private-reasoning|private-model-content/);
+});
+
+// oracle: intent .github/actions/openai-agent/INTENT.md §Diagnostics
+test("malformed accounting fields neither leak into diagnostics nor reject valid output", async () => {
+  const metrics = new RuntimeMetrics();
+  const body = 'data: ' + JSON.stringify({
+    id: "x".repeat(129),
+    model: "line\nbreak",
+    provider: { description: "private-provider-content" },
+    choices: [{
+      index: 0,
+      delta: { content: '{"answer":"done"}' },
+      finish_reason: "stop",
+    }],
+    usage: {
+      cost: -0.25,
+      prompt_tokens: "200",
+      completion_tokens: 1.5,
+      total_tokens: Number.MAX_SAFE_INTEGER + 1,
+      prompt_tokens_details: { cached_tokens: -1, cache_write_tokens: null },
+      completion_tokens_details: { reasoning_tokens: [16] },
+    },
+  }) + "\n\ndata: [DONE]\n\n";
+  const client = createProviderClient(OpenAI, {
+    apiKey: "test-key",
+    baseURL: "https://provider.example/v1",
+  }, metrics, async () => new Response(body, {
+    headers: { "content-type": "text/event-stream" },
+  }));
+
+  const result = await runAgent({
+    client, config: baseConfig, methodologies: [], prompt: "prompt", sandbox, schema, metrics,
+  });
+  assert.equal(result.output, '{"answer":"done"}');
+  const [attempt] = metrics.snapshot().providerAttempts;
+  for (const field of ["generationId", "resolvedModel", "provider", "usage"]) {
+    assert.equal(Object.hasOwn(attempt, field), false, field);
+  }
+  assert.equal(attempt.usageComplete, false);
+  assert.equal(attempt.reasoningEffort, "high");
+});
+
 test("runtime assembles streamed reasoning, content, usage, and request controls", async () => {
   const requests = [];
   const metrics = new RuntimeMetrics();
@@ -399,6 +613,27 @@ test("runtime preserves a usage-only post-finish tail before executing a complet
   });
 });
 
+test("OpenRouter repeats the terminal choice on the usage chunk", async () => {
+  const metrics = new RuntimeMetrics();
+  const terminal = { index: 0, delta: { content: "", role: "assistant" }, finish_reason: "stop" };
+  const result = await runAgent({
+    client: clientFrom([() => {
+      metrics.beginAttempt();
+      return completionStream(null, {
+        fragments: [
+          { choices: [{ index: 0, delta: { content: '{"answer":"done"}' } }] },
+          { choices: [terminal] },
+          { choices: [terminal], usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 } },
+        ],
+      });
+    }]),
+    config: { ...baseConfig, max_tool_calls: 0 },
+    methodologies: [], prompt: "p", sandbox, schema, metrics,
+  });
+  assert.equal(result.output, '{"answer":"done"}');
+  assert.equal(metrics.snapshot().tokenUsage.totalTokens, 8);
+});
+
 test("runtime ignores and counts a repeated terminal with an empty delta", async () => {
   const metrics = new RuntimeMetrics();
   const result = await runAgent({
@@ -479,6 +714,8 @@ test("runtime continues to assemble indexed interleaved tool fragments before ex
           index: 0,
           delta: {
             reasoning_content: "inspect",
+            reasoning: "check ",
+            reasoning_details: [{ type: "reasoning.text", text: "check " }],
             tool_calls: [{
               index: 1,
               id: "second",
@@ -494,6 +731,17 @@ test("runtime continues to assemble indexed interleaved tool fragments before ex
         choices: [{
           index: 0,
           delta: {
+            reasoning: "files",
+            reasoning_details: [
+              { type: "reasoning.text", text: "files" },
+              { type: "reasoning.text", signature: "signed" },
+              { type: "reasoning.text", text: "next" },
+              { type: "reasoning.summary", index: 0, summary: "a" },
+              { type: "reasoning.summary", index: 0, summary: "b" },
+              { type: "reasoning.summary", index: 1, summary: "c" },
+              { type: "reasoning.encrypted", data: "one" },
+              { type: "reasoning.encrypted", data: "two" },
+            ],
             tool_calls: [
               {
                 index: 0,
@@ -539,6 +787,15 @@ test("runtime continues to assemble indexed interleaved tool fragments before ex
   assert.equal(requests[1].messages.at(-2).tool_call_id, "first");
   assert.equal(requests[1].messages.at(-1).tool_call_id, "second");
   assert.equal(requests[1].messages.at(-3).reasoning_content, "inspect");
+  assert.equal(requests[1].messages.at(-3).reasoning, "check files");
+  assert.deepEqual(requests[1].messages.at(-3).reasoning_details, [
+    { type: "reasoning.text", text: "check files", signature: "signed" },
+    { type: "reasoning.text", text: "next" },
+    { type: "reasoning.summary", index: 0, summary: "ab" },
+    { type: "reasoning.summary", index: 1, summary: "c" },
+    { type: "reasoning.encrypted", data: "one" },
+    { type: "reasoning.encrypted", data: "two" },
+  ]);
 });
 
 test("runtime replaces repeated indexed tool identity snapshots and appends arguments", async () => {
@@ -767,8 +1024,19 @@ test("runtime rejects final indexed tool calls with an absent or empty ID or non
   }
 });
 
-test("runtime rejects non-string indexed tool identity snapshots as malformed streams", async () => {
+test("runtime rejects invalid tool identities and reasoning deltas as malformed streams", async () => {
+  const validCall = {
+    index: 0, id: "call-1", type: "function",
+    function: { name: "read_file", arguments: '{"path":"a"}' },
+  };
   const cases = [
+    { name: "reasoning", delta: { reasoning: 1 } },
+    { name: "details", delta: { reasoning_details: "x" } },
+    { name: "null block", delta: { reasoning_details: [null] } },
+    { name: "string block", delta: { reasoning_details: ["x"] } },
+    { name: "array block", delta: { reasoning_details: [[]] } },
+    { name: "text", delta: { reasoning_details: [{ type: "reasoning.text", text: 1 }] } },
+    { name: "summary", delta: { reasoning_details: [{ type: "reasoning.summary", summary: 1 }] } },
     {
       name: "ID",
       toolCall: { index: 0, id: 1, type: "function", function: { name: "read_file", arguments: "{}" } },
@@ -792,7 +1060,7 @@ test("runtime rejects non-string indexed tool identity snapshots as malformed st
           fragments: [{
             choices: [{
               index: 0,
-              delta: { tool_calls: [streamCase.toolCall] },
+              delta: { ...streamCase.delta, tool_calls: [streamCase.toolCall ?? validCall] },
               finish_reason: "tool_calls",
             }],
           }],
@@ -816,6 +1084,25 @@ test("runtime rejects non-string indexed tool identity snapshots as malformed st
     assert.equal(executions, 0, streamCase.name);
     assert.equal(metrics.snapshot().streamStructuralViolation, "delta-value-invalid", streamCase.name);
   }
+});
+
+test("reasoning text and structured blocks share the streamed model data budget", async () => {
+  const text = "x".repeat(MAX_STREAMED_MODEL_DATA_BYTES / 2);
+  const delta = { reasoning: text, reasoning_details: [{ type: "reasoning.text", text }] };
+  await assert.rejects(
+    runAgent({
+      client: clientFrom([completionStream(null, {
+        fragments: [{ choices: [{ index: 0, delta, finish_reason: "stop" }] }],
+      })]),
+      config: baseConfig,
+      methodologies: [],
+      prompt: "p",
+      sandbox,
+      schema,
+    }),
+    (error) => error.reason === "streamed model data exceeded the byte limit" &&
+      error.category === "limit",
+  );
 });
 
 test("runtime counts repeated indexed tool identity snapshots against streamed model data", async () => {
@@ -1036,6 +1323,21 @@ test("runtime rejects every non-no-op post-finish tail without executing tools",
   };
   const cases = [
     {
+      name: "assistant marker without usage",
+      shape: "delta-extension",
+      choices: [{ delta: { role: "assistant", content: "" }, finish_reason: "tool_calls" }],
+    },
+    ...[
+      ["missing finish", null, { role: "assistant", content: "" }, "delta-extension"],
+      ["wrong finish", "stop", { role: "assistant", content: "" }, "finish-mismatch"],
+      ["wrong role", "tool_calls", { role: "user", content: "" }, "delta-extension"],
+      ["null text", "tool_calls", { role: "assistant", content: null }, "delta-extension"],
+      ["late text", "tool_calls", { role: "assistant", content: sentinel }, "delta-content"],
+      ["extra key", "tool_calls", { role: "assistant", content: "", extra: "" }, "delta-extension"],
+    ].map(([name, finish_reason, delta, shape]) => ({
+      name, shape, choices: [{ index: 0, delta, finish_reason }], usage: { total_tokens: 8 },
+    })),
+    {
       name: "multiple choices",
       shape: "choice-count",
       choices: [{ index: 0, delta: {} }, { index: 0, delta: {} }],
@@ -1186,7 +1488,7 @@ test("runtime rejects every non-no-op post-finish tail without executing tools",
                 finish_reason: "tool_calls",
               }],
             },
-            { choices: streamCase.choices },
+            { choices: streamCase.choices, usage: streamCase.usage },
           ],
         })]),
         config: baseConfig,
@@ -2494,7 +2796,7 @@ test("real SDK does not treat ordinary EOF as streamed completion", async () => 
     baseURL: "https://provider.example/v1",
   }, metrics, async () => new Response(
     `data: ${JSON.stringify({
-      id: "completion",
+      id: "gen-terminal-interrupted",
       object: "chat.completion.chunk",
       created: 0,
       model: "test",
@@ -2520,6 +2822,11 @@ test("real SDK does not treat ordinary EOF as streamed completion", async () => 
     (error) => error.reason === "provider stream ended without completion metadata" &&
       error.category === "provider-connection" && error.retryable,
   );
+  // oracle: intent .github/actions/openai-agent/INTENT.md §Diagnostics
+  const [attempt] = metrics.snapshot().providerAttempts;
+  assert.equal(attempt.generationId, "gen-terminal-interrupted");
+  assert.equal(Object.hasOwn(attempt, "usage"), false);
+  assert.equal(attempt.usageComplete, false);
 });
 
 test("real SDK retries interrupted response bodies within one retry budget", async () => {
@@ -2632,6 +2939,9 @@ test("real SDK shares retries between status and body failures", async () => {
 test("real SDK does not retry policy-terminal responses", async () => {
   for (const [status, body, category] of [
     [401, {}, "provider-credential"],
+    [402, {}, "provider-quota"],
+    [402, { error: { metadata: { limit_source: "openrouter_credits" } } }, "provider-quota"],
+    [402, { error: { metadata: { limit_source: "openrouter_key_limit" } } }, "provider-quota"],
     [403, {}, "provider-access"],
     [400, {}, "provider-request"],
     [429, { error: { code: "insufficient_quota" } }, "provider-quota"],
@@ -2666,7 +2976,14 @@ test("real SDK does not retry policy-terminal responses", async () => {
 });
 
 test("real SDK retries transient responses despite negative provider hints", async () => {
-  for (const status of [408, 409, 429, 503]) {
+  const temporary = { code: "temporarily_limited" };
+  const inFlight = {
+    code: 402,
+    metadata: { reason: "in_flight_budget_exhausted", limit_source: "openrouter_in_flight_budget" },
+  };
+  for (const [status, error] of [
+    [402, inFlight], [408, temporary], [409, temporary], [429, temporary], [503, temporary],
+  ]) {
     const metrics = new RuntimeMetrics();
     const delays = [];
     let calls = 0;
@@ -2676,11 +2993,11 @@ test("real SDK retries transient responses despite negative provider hints", asy
     }, metrics, async () => {
       calls++;
       if (calls === 1) {
-        return new Response(JSON.stringify({ error: { code: "temporarily_limited" } }), {
+        return new Response(JSON.stringify({ error }), {
           status,
           headers: {
             "content-type": "application/json",
-            "retry-after-ms": "0",
+            "retry-after": "2",
             "x-should-retry": "false",
           },
         });
@@ -2700,7 +3017,7 @@ test("real SDK retries transient responses despite negative provider hints", asy
     });
     assert.equal(result.turnCount, 1);
     assert.equal(calls, 2);
-    assert.deepEqual(delays, [0]);
+    assert.deepEqual(delays, [2000]);
     assert.equal(metrics.snapshot().requestRetryCount, 1);
   }
 });

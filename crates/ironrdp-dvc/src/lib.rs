@@ -20,7 +20,7 @@ use ironrdp_pdu::{PduResult, decode_err, encode_err, pdu_other_err};
 use ironrdp_svc::SvcMessage;
 
 mod complete_data;
-use complete_data::CompleteData;
+pub use complete_data::DEFAULT_MAX_MESSAGE_SIZE;
 
 mod client;
 pub use client::*;
@@ -105,7 +105,12 @@ pub trait DvcProcessor: AsAny + Send {
     /// Returns the maximum complete, reassembled message size accepted by this channel.
     ///
     /// This limit is checked before DVC fragments are retained for reassembly.
-    /// `None` preserves the historical behavior without a message-size limit.
+    /// `None` applies [`DrdynvcClient::with_max_message_size`] or [`DrdynvcServer::with_max_message_size`].
+    /// Without either, it applies [`DEFAULT_MAX_MESSAGE_SIZE`]; return a larger value to accept bigger messages.
+    ///
+    /// A message over the limit, declared or received, is never reassembled.
+    /// [`DrdynvcClient`] and [`DrdynvcServer`] both close its channel, and the session goes on without it.
+    /// The rest of the message is dropped as data for a closed channel.
     fn max_message_size(&self) -> Option<usize> {
         None
     }

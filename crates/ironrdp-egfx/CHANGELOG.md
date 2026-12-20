@@ -5,6 +5,42 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [[0.6.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-egfx-v0.5.1...ironrdp-egfx-v0.6.0)] - 2026-12-18
+
+### <!-- 1 -->Features
+
+- [**breaking**] Add the version 12 extended capability sets that Windows App appends after the counted ones: `CapabilitiesAdvertisePdu` gains a second field for them, and the client sends them with `with_extended_capabilities` ([#2730](https://github.com/Devolutions/IronRDP/issues/2730)) ([7f1b3fb298](https://github.com/Devolutions/IronRDP/commit/7f1b3fb29814f1473b33015467afd9a297911e8a))
+
+- Add `with_progressive_tile_executor`, which decodes Progressive tiles on threads the caller provides ([#2648](https://github.com/Devolutions/IronRDP/issues/2648)) ([ebde3bf3e7](https://github.com/Devolutions/IronRDP/commit/ebde3bf3e7cbc1668a82fd08c40a2ec3b74f620f))
+
+- Add server helpers for scaled RemoteApp window mapping and for frames that update color and alpha together ([#2866](https://github.com/Devolutions/IronRDP/issues/2866)) ([ba4a351bea](https://github.com/Devolutions/IronRDP/commit/ba4a351bea74343f4ef0fba0334d4b68d2d9d68a))
+
+### <!-- 4 -->Bug Fixes
+
+- `try_send_avc420_frame`, `try_send_avc444_frame` and `try_send_avc444v2_frame` reject regions out of bounds and invalid quantization or quality values instead of sending them or panicking ([#2877](https://github.com/Devolutions/IronRDP/issues/2877)) ([899f1a2f28](https://github.com/Devolutions/IronRDP/commit/899f1a2f28821060eb2f9db065b60e2750b839c3))
+
+- A Capabilities Confirm for the version the client picked keeps the client's constraints, such as `SMALL_CACHE`, `AVC_THINCLIENT` and `SCALEDMAP_DISABLE` ([#2677](https://github.com/Devolutions/IronRDP/issues/2677)) ([982aa03987](https://github.com/Devolutions/IronRDP/commit/982aa039875e3fa83256f438c603805454aa4f99))
+
+- Keep window surfaces and their alpha across resets and reconnects ([#2639](https://github.com/Devolutions/IronRDP/issues/2639)) ([ba5e1dd554](https://github.com/Devolutions/IronRDP/commit/ba5e1dd55423d023f6a72382333ea9f097174d50))
+
+- Encode AVC420 with full-range BT.709 ([#1976](https://github.com/Devolutions/IronRDP/issues/1976)) ([defaad6df3](https://github.com/Devolutions/IronRDP/commit/defaad6df378b25bd54665c022292b8ddd1dfa32))
+
+- Log unhandled client GFX PDUs at debug instead of warn ([#2721](https://github.com/Devolutions/IronRDP/issues/2721)) ([92fc4d4688](https://github.com/Devolutions/IronRDP/commit/92fc4d4688ca02b275d7b15fb3f478957f19d019))
+
+### <!-- 5 -->Performance
+
+- Decode Planar directly to RGBA ([#2761](https://github.com/Devolutions/IronRDP/issues/2761)) ([2128e276cf](https://github.com/Devolutions/IronRDP/commit/2128e276cfb52344587f1229fe5233ef6bf8dd1d))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-dvc` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-graphics` public dependency to 0.12
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.12
+
+
+
 ## [[0.5.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-egfx-v0.5.0...ironrdp-egfx-v0.5.1)] - 2026-12-11
 
 ### <!-- 0 -->Security

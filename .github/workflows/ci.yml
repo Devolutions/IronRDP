@@ -42,18 +42,35 @@ jobs:
         run: cargo xtask check fmt -v
 
   test-settings:
-    name: Check test settings
-    runs-on: ubuntu-latest
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: Check test settings
+          - os: windows-latest
+            name: Test xtask [windows]
+          - os: macos-latest
+            name: Test xtask [macos]
 
     steps:
       - uses: actions/checkout@v6
+        id: checkout
         with:
           # PR checkout uses a merge commit; depth 2 includes its base parent as HEAD^1.
           fetch-depth: 2
 
       - name: Check protected settings
-        if: github.event_name == 'pull_request'
+        if: matrix.os == 'ubuntu-latest' && github.event_name == 'pull_request'
         run: cargo xtask check test-settings --base 'HEAD^1' --head 'HEAD' -v
+
+      # UNTESTED: The workspace skips the xtask harness.
+      # When changing test groups, verify one explicit run per OS on both PRs and master.
+      - name: Test xtask
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: cargo test --locked -p xtask --bin xtask
 
   typos:
     name: Check typos
@@ -100,7 +117,7 @@ jobs:
         run: npm ci
 
       - name: Test PR automation
-        run: node --test .github/pr-automation/automation.test.js
+        run: node --test .github/pr-automation/*.test.js
 
       - name: Run tests
         working-directory: .github/actions/openai-agent
@@ -134,7 +151,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Set up .NET
-        if: matrix.os == 'windows'
+        if: matrix.os == 'windows' && github.ref == 'refs/heads/master'
         uses: actions/setup-dotnet@v5
         with:
           global-json-file: global.json
@@ -148,6 +165,9 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2.9.1
         with:
+          # UNTESTED: Master must warm one cache per OS with both base and variant dependencies.
+          # Check that PR jobs restore the same key and do not rebuild those dependencies.
+          shared-key: ${{ matrix.os == 'windows' && 'checks-with-variants' || 'checks' }}
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Binary cache
@@ -156,16 +176,16 @@ jobs:
           path: ./.cargo/local_root/bin
           key: ${{ runner.os }}-bin-${{ github.job }}-${{ hashFiles('xtask/src/bin_version.rs') }}
 
-      - name: Tests (run)
-        if: matrix.os != 'windows'
-        run: cargo xtask check tests -v
-
-      - name: Windows base tests
-        if: matrix.os == 'windows'
+      - name: Base tests
+        if: matrix.os != 'windows' || github.ref == 'refs/heads/master'
         run: cargo xtask check tests --group base -v
 
+      - name: Feature variants
+        if: github.ref == 'refs/heads/master'
+        run: cargo xtask check tests --group feature-variants -v
+
       - name: Build ActiveX host harness
-        if: matrix.os == 'windows'
+        if: matrix.os == 'windows' && github.ref == 'refs/heads/master'
         run: dotnet build .\crates\ironrdp-activex\tests\ironrdp-axhost\IronRdpAxHost.csproj --configuration Release
 
       - name: Lints
@@ -190,13 +210,42 @@ jobs:
       - name: Lock files
         run: cargo xtask check locks -v
 
-  windows-test-variants:
-    name: Windows feature-variant tests
-    runs-on: windows-latest
+  test-groups:
+    name: Tests [${{ matrix.os }}, ${{ matrix.group }}]
+    if: github.ref != 'refs/heads/master'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows
+            runner: windows-latest
+            group: workspace
+          - os: windows
+            runner: windows-latest
+            group: activex
+          - os: windows
+            runner: windows-latest
+            group: package-variants
+          - os: windows
+            runner: windows-latest
+            group: testsuite-variants
+          - os: linux
+            runner: ubuntu-latest
+            group: feature-variants
+          - os: macos
+            runner: macos-latest
+            group: feature-variants
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Set up .NET
+        if: matrix.group == 'activex'
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
 
       - name: Install build dependencies
         uses: ./.github/actions/install-build-deps
@@ -207,15 +256,51 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2.9.1
         with:
-          shared-key: checks
+          shared-key: ${{ matrix.os == 'windows' && 'checks-with-variants' || 'checks' }}
           save-if: false
 
-      - name: Run feature-variant tests
-        run: cargo xtask check tests --group feature-variants -v
+      - name: Run test group
+        run: cargo xtask check tests --group ${{ matrix.group }} -v
+
+      - name: Build ActiveX host harness
+        if: matrix.group == 'activex'
+        run: dotnet build .\crates\ironrdp-activex\tests\ironrdp-axhost\IronRdpAxHost.csproj --configuration Release
+
+      - name: Lock files
+        run: cargo xtask check locks -v
+
+  minimal-inputs:
+    name: Check minimal version inputs
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - id: diff
+        shell: pwsh
+        env:
+          BEFORE: ${{ github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Compare the whole PR from its merge base, or all commits in a push.
+          $range = if ($env:BASE) { "$env:BASE...$env:HEAD_SHA" } elseif ($env:BEFORE) { "$env:BEFORE..HEAD" }
+          $changed = 'true'
+          if ($range) {
+            git diff --quiet $range -- 'Cargo.toml' '*/Cargo.toml' '*.rs' '.cargo/config' '.cargo/config.toml' '*/.cargo/config' '*/.cargo/config.toml' '.github/workflows/ci.yml'
+            if ($LASTEXITCODE -eq 0) { $changed = 'false' }
+            # Missing history (such as a force push) also warrants a full check.
+          }
+          "changed=$changed" >> $env:GITHUB_OUTPUT
+          exit 0
 
   # Checking published crates against the lowest versions their requirements accept shows that each declared floor is real.
   # The Linux and Windows runs cover the `cfg(windows)` and `cfg(unix)` dependencies.
   minimal-versions:
+    needs: minimal-inputs
+    if: needs.minimal-inputs.outputs.changed != 'false'
     name: Minimal versions [${{ matrix.os }}]
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -240,6 +325,8 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2.9.1
         with:
+          # Reserve cache space for the shared checks builds rather than older dependency versions.
+          cache-targets: false
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Binary cache
@@ -441,11 +528,6 @@ jobs:
       - name: Prune Rust toolchains
         uses: ./.github/actions/prune-rust-toolchains
 
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2.9.1
-        with:
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-
       - name: Setup matrix
         id: setup-matrix
         run: |
@@ -493,13 +575,21 @@ jobs:
   success:
     name: Success
     if: ${{ always() }}
-    needs: [formatting, test-settings, typos, openai-agent, checks, windows-test-variants, minimal-versions, fuzz, web, ffi, ffi-bindings-check, ffi-windows-production, feature-matrix-setup, feature-matrix]
+    needs: [formatting, test-settings, typos, openai-agent, checks, test-groups, minimal-inputs, minimal-versions, fuzz, web, ffi, ffi-bindings-check, ffi-windows-production, feature-matrix-setup, feature-matrix]
     runs-on: ubuntu-latest
 
     steps:
       - name: Check success
+        env:
+          JOBS: ${{ toJSON(needs) }}
         run: |
-          $results = '${{ toJSON(needs.*.result) }}' | ConvertFrom-Json
-          $succeeded = $($results | Where { $_ -Ne "success" }).Count -Eq 0
-          exit $(if ($succeeded) { 0 } else { 1 })
+          $jobs = $env:JOBS | ConvertFrom-Json -AsHashtable
+          foreach ($job in $jobs.Keys) {
+            $skipTests = $env:GITHUB_REF -eq 'refs/heads/master' -and $job -eq 'test-groups'
+            $skipMinimal = $job -eq 'minimal-versions' -and $jobs['minimal-inputs'].outputs.changed -eq 'false'
+            $expected = if ($skipTests -or $skipMinimal) { 'skipped' } else { 'success' }
+            if ($jobs[$job].result -ne $expected) {
+              throw "$job ended with $($jobs[$job].result), expected $expected"
+            }
+          }
         shell: pwsh

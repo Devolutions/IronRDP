@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.14.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-async-v0.13.0...ironrdp-async-v0.14.0)] - 2026-12-18
+
+### <!-- 1 -->Features
+
+- Add `connect_finalize_with_multitransport_data`, which finalizes a connection while keeping the multitransport request for the AVD Nano transport ([#2786](https://github.com/Devolutions/IronRDP/issues/2786)) ([87e3b738c4](https://github.com/Devolutions/IronRDP/commit/87e3b738c48ab6e37fbe1a773ca045cd50b66470))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-connector` public dependency to 0.14
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.12
+
+
+
 ## [[0.13.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-async-v0.12.0...ironrdp-async-v0.13.0)] - 2026-12-11
 
 ### <!-- 1 -->Features

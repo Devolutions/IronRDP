@@ -16,11 +16,12 @@ encode_decode_test! {
             0xeb, 0x99, 0xc6, 0xee, // -> RDP_PRECONNECTION_PDU_V1::Id = 0xEEC699EB = 4005992939
         ];
 
+    // oracle: spec MS-RDPEPS §2.2.1.2, cchPCB counts the UTF-16 units in wszPCB.
     v2:
         PreconnectionBlob {
             version: PcbVersion::V2,
             id: 0,
-            v2_payload: Some(String::from("TestVM")),
+            v2_payload: Some("TestVM".into()),
         },
         [
             0x20, 0x00, 0x00, 0x00, // -> RDP_PRECONNECTION_PDU_V1::cbSize = 0x20 = 32 bytes
@@ -32,6 +33,7 @@ encode_decode_test! {
             0x00, // -> RDP_PRECONNECTION_PDU_V2::wszPCB -> "TestVM\0"
         ];
 
+    // oracle: spec MS-RDPEPS §2.2.1.2, cchPCB counts the UTF-16 units in wszPCB.
     v2_jwt:
         PreconnectionBlob {
             version: PcbVersion::V2,
@@ -47,7 +49,7 @@ encode_decode_test! {
                 "p2dMBcElUOWU9Gh0YWlbIcRS6zkp6vAARdWGn0L98HgyxOFqnihsdmAESsm9ma7EVeTLoXJMYVCUwPj6tW",
                 "QOs9SGNnNoGShJLQbPeHUB6lGJs_g1V7ojSK-0K0rVtBRI6iG0a8Q6sMLomRoM7IKwVMHCfYte6I3fLaY1",
                 "_b3SrwXIWjn5A"
-            ).to_owned()),
+            ).into()),
         },
         hex::decode(concat!(
             "f2050000000000000200000000000000f002650079004a00680062004700630069004f0069004a00530055007a0049",
@@ -174,4 +176,77 @@ fn pcb_v2_string_too_big() {
         }
     "#]]
     .assert_debug_eq(&e);
+}
+
+// oracle: property round-trip
+#[test]
+fn opaque_payload_preserves_unpaired_surrogate() {
+    let wire = b"\x16\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\x02\0\0\xd8\0\0";
+    let pcb = ironrdp_core::decode::<PreconnectionBlob>(wire).unwrap();
+    assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), wire);
+}
+
+// oracle: spec MS-RDPEPS §3.1.5.2 requires cbSize 18 and no wszPCB for cchPCB zero.
+#[test]
+fn zero_count_omits_the_payload() {
+    let wire = b"\x12\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\0\0";
+    let pcb = ironrdp_core::decode::<PreconnectionBlob>(wire).unwrap();
+    assert!(pcb.v2_payload.is_none());
+    assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), wire);
+}
+
+// oracle: mutant. Dropping the last nonzero unit or emitting an uncounted terminator changes these bytes.
+#[test]
+fn unterminated_payload_gains_a_counted_terminator() {
+    let wire = b"\x14\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\x01\0A\0";
+    let pcb = ironrdp_core::decode::<PreconnectionBlob>(wire).unwrap();
+    let expected = b"\x16\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\x02\0A\0\0\0";
+    assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), expected);
+}
+
+// oracle: spec MS-RDPEPS §2.2.1.2 defines cchPCB as a 16-bit count.
+// Adding a terminator to u16::MAX content units exceeds the count field.
+#[test]
+fn maximum_unterminated_payload_is_decode_only() {
+    let mut wire = (18 + 2 * u32::from(u16::MAX)).to_le_bytes().to_vec();
+    wire.extend_from_slice(b"\0\0\0\0\x02\0\0\0\0\0\0\0\xff\xff");
+    wire.resize(18 + 2 * usize::from(u16::MAX), 1);
+    let pcb = ironrdp_core::decode::<PreconnectionBlob>(&wire).unwrap();
+    assert_eq!(
+        pcb.v2_payload.as_ref().unwrap().to_wire_units().len(),
+        usize::from(u16::MAX)
+    );
+    assert!(ironrdp_core::encode_vec(&pcb).is_err());
+}
+
+// oracle: property round-trip
+// oracle: spec MS-RDPEPS §2.2.1.2 counts the UTF-16 array in cchPCB.
+proptest::proptest! {
+    #[test]
+    fn counted_payload_preserves_all_units(units in proptest::collection::vec(proptest::num::u16::ANY, 0..128)) {
+        let count = u16::try_from(units.len() + 1).unwrap();
+        let mut wire = (18 + 2 * u32::from(count)).to_le_bytes().to_vec();
+        wire.extend_from_slice(b"\0\0\0\0\x02\0\0\0\0\0\0\0");
+        wire.extend_from_slice(&count.to_le_bytes());
+        wire.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
+        wire.extend_from_slice(&[0, 0]);
+        let pcb = ironrdp_core::decode::<PreconnectionBlob>(&wire).unwrap();
+        proptest::prop_assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), wire);
+    }
+
+    // oracle: property idempotence. A bare array normalizes to its counted, terminated form.
+    #[test]
+    fn bare_payload_gains_one_terminator(mut units in proptest::collection::vec(proptest::num::u16::ANY, 0..128), last in 1..=u16::MAX) {
+        units.push(last);
+        let count = u16::try_from(units.len()).unwrap();
+        let mut bare = (18 + 2 * u32::from(count)).to_le_bytes().to_vec();
+        bare.extend_from_slice(&[0,0,0,0,2,0,0,0,0,0,0,0]);
+        bare.extend_from_slice(&count.to_le_bytes());
+        bare.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
+        let pcb = ironrdp_core::decode::<PreconnectionBlob>(&bare).unwrap();
+        bare[..4].copy_from_slice(&(20 + 2 * u32::from(count)).to_le_bytes());
+        bare[16..18].copy_from_slice(&(count+1).to_le_bytes());
+        bare.extend_from_slice(&[0,0]);
+        proptest::prop_assert_eq!(ironrdp_core::encode_vec(&pcb).unwrap(), bare);
+    }
 }

@@ -22,11 +22,14 @@ TASKS:
   check dependencies      Check dependency-graph invariants between crates
   check captures          Reject tracked packet capture files
   check minimal-versions  Check published crates with dependencies at their minimal versions
+  check test-inventory    List workspace test and doctest candidates without running tests
   check test-settings --base <REV> --head <REV>
                           Prevent removal of protected Cargo test settings
   check tests [--no-run] [--group <GROUP>]
                           Compile tests without running them, or run all tests / one group
-                          (GROUP: base | feature-variants)
+                          (GROUP: base | workspace | activex | feature-variants | package-variants | testsuite-variants)
+                          base runs the workspace without ActiveX, then ActiveX separately
+                          feature-variants runs both package-variants and testsuite-variants
   check typos             Check for typos in the codebase
   check features          Run every feature-matrix case sequentially
   check features --case <NAME>
@@ -95,7 +98,11 @@ pub enum ListFormat {
 
 pub enum TestGroup {
     Base,
+    Workspace,
+    ActiveX,
     FeatureVariants,
+    PackageVariants,
+    TestsuiteVariants,
 }
 
 impl core::str::FromStr for TestGroup {
@@ -104,7 +111,11 @@ impl core::str::FromStr for TestGroup {
     fn from_str(value: &str) -> anyhow::Result<Self> {
         match value {
             "base" => Ok(Self::Base),
+            "workspace" => Ok(Self::Workspace),
+            "activex" => Ok(Self::ActiveX),
             "feature-variants" => Ok(Self::FeatureVariants),
+            "package-variants" => Ok(Self::PackageVariants),
+            "testsuite-variants" => Ok(Self::TestsuiteVariants),
             other => anyhow::bail!("unknown test group: {other}"),
         }
     }
@@ -137,6 +148,7 @@ pub enum Action {
     CheckDependencies,
     CheckCaptures,
     CheckMinimalVersions,
+    CheckTestInventory,
     CheckTestSettings {
         base: String,
         head: String,
@@ -245,6 +257,7 @@ pub fn parse_args() -> anyhow::Result<Args> {
                 Some("dependencies") => Action::CheckDependencies,
                 Some("captures") => Action::CheckCaptures,
                 Some("minimal-versions") => Action::CheckMinimalVersions,
+                Some("test-inventory") => Action::CheckTestInventory,
                 Some("test-settings") => Action::CheckTestSettings {
                     base: args.value_from_str("--base")?,
                     head: args.value_from_str("--head")?,

@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "checks": [
+    {
+      "id": "agent-desktop",
+      "recommendWhen": "Changes affect Agent connections, daemon IPC, remote keyboard or mouse input, frame delivery or screenshots.",
+      "platform": "Windows or Unix client",
+      "prerequisites": "Isolated client and authorized disposable Windows desktop with trusted TLS and Edge. Set IRONRDP_AGENT_E2E=1 and supply IRONRDP_AGENT_E2E_HOST, IRONRDP_AGENT_E2E_USERNAME and IRONRDP_AGENT_E2E_PASSWORD locally.",
+      "selector": {
+        "package": "ironrdp-agent",
+        "target": "live_e2e",
+        "case": "connect_launch_browser_and_capture_screenshot"
+      }
+    },
+    {
+      "id": "agent-remoteapp",
+      "recommendWhen": "Changes affect RemoteApp connection settings, RAIL handshake, execution events or Agent status reporting.",
+      "platform": "Windows or Unix client",
+      "prerequisites": "Isolated client and authorized disposable RAIL endpoint allowing notepad.exe. This test skips certificate verification. Set IRONRDP_AGENT_RAIL_E2E=1 and supply IRONRDP_AGENT_RAIL_E2E_HOST, IRONRDP_AGENT_RAIL_E2E_USERNAME and IRONRDP_AGENT_RAIL_E2E_PASSWORD locally.",
+      "selector": {
+        "package": "ironrdp-agent",
+        "target": "live_e2e",
+        "case": "remoteapp_records_validated_rail_evidence"
+      }
+    },
+    {
+      "id": "clipboard-x11",
+      "recommendWhen": "Changes affect X11 selection notifications, delayed paste or incremental transfers of large clipboard payloads.",
+      "platform": "Linux",
+      "prerequisites": "Point DISPLAY at a private X server with exclusive clipboard access.",
+      "selector": {
+        "package": "ironrdp-testsuite-extra",
+        "target": "integration_tests_extra",
+        "case": "cliprdr_native::linux::x11_delayed_pastes_use_notifications_and_incremental_transfers"
+      }
+    },
+    {
+      "id": "clipboard-wayland",
+      "recommendWhen": "Changes affect Wayland clipboard offers, MIME negotiation or rendering on demand.",
+      "platform": "Linux",
+      "prerequisites": "Point WAYLAND_DISPLAY at an isolated compositor with data-control support and exclusive clipboard access. Set IRONRDP_DATA_CONTROL_LIVE=1.",
+      "selector": {
+        "package": "ironrdp-testsuite-extra",
+        "target": "integration_tests_extra",
+        "case": "cliprdr_native::live::delayed_rendering_produces_data_on_paste"
+      }
+    },
+    {
+      "id": "clipboard-windows",
+      "recommendWhen": "Changes affect remote file descriptors, file contents streaming or OLE paste into Explorer.",
+      "platform": "Windows",
+      "prerequisites": "Disposable interactive desktop with Explorer, Windows PowerShell and exclusive clipboard access. Set IRONRDP_WIN_CLIPBOARD_LIVE=1.",
+      "selector": {
+        "package": "ironrdp-testsuite-extra",
+        "target": "integration_tests_extra",
+        "case": "cliprdr_native::windows_live::remote_files_paste_into_explorer"
+      }
+    },
+    {
+      "id": "external-corpus-correctness",
+      "recommendWhen": "Changes affect capture replay, packet decoding, authentication negotiation, clipboard redirection or other behavior represented in the external captures.",
+      "platform": "Unprovisioned",
+      "prerequisites": "Verified captures from crates/ironrdp-bench/corpus.toml and a correctness runner with expected results. Record acquisition failures separately from correctness failures.",
+      "selector": null
+    }
+  ]
+}

@@ -9,6 +9,8 @@
 #![warn(clippy::fn_to_numeric_cast_any)]
 #![warn(clippy::ptr_cast_constness)]
 
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+mod download_policy;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod nix;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -21,9 +23,12 @@ pub use printer_cache::FileRdpdrPrinterCacheStore;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+pub use windows::easy_print;
+#[cfg(windows)]
 pub use windows::{
     FIRST_NAMED_DRIVE_DEVICE_ID, LogicalDrive, LogicalDriveChange, LogicalDriveSelection, LogicalDriveSet,
     LogicalDriveWatcher, PortSelection, RdpdrWorkerThreadGuard, RdpdrWorkerThreadGuardResult, RdpdrWorkerThreadHooks,
-    RedirectedDrive, RedirectedDriveError, RedirectedDriveFactoryError, WindowsPortRedirection,
-    WindowsPrinterRedirection, WindowsPrinterSelection, WindowsRdpdrBackend, WindowsRdpdrBackendFactory,
+    RedirectedDrive, RedirectedDriveError, RedirectedDriveFactoryError, WindowsDownloadSink,
+    WindowsDownloadSinkFactory, WindowsPortRedirection, WindowsPrinterRedirection, WindowsPrinterSelection,
+    WindowsRdpdrBackend, WindowsRdpdrBackendFactory,
 };

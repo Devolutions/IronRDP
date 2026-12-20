@@ -1,6 +1,6 @@
 [package]
 name = "ironrdp-rdpeusb-native"
-version = "0.1.0"
+version = "0.2.0"
 readme = "README.md"
 description = "Native MS-RDPEUSB (URBDRC) USB device backend for IronRDP clients"
 edition.workspace = true
@@ -17,10 +17,10 @@ doctest = false
 
 [dependencies]
 futures-core = "0.3"
-ironrdp-dvc = { path = "../ironrdp-dvc", version = "0.10" }
-ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11" }
-ironrdp-rdpeusb = { path = "../ironrdp-rdpeusb", version = "0.2" } # public
-ironrdp-usb = { path = "../ironrdp-usb", version = "0.1" }
+ironrdp-dvc = { path = "../ironrdp-dvc", version = "0.11.0" }
+ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.12.0" }
+ironrdp-rdpeusb = { path = "../ironrdp-rdpeusb", version = "0.3.0" } # public
+ironrdp-usb = { path = "../ironrdp-usb", version = "0.1.1" }
 nusb = { version = "0.2", features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 tracing = { version = "0.1", features = ["log"] }

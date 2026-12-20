@@ -901,9 +901,22 @@ impl RdpsndServer {
 
 impl_as_any!(RdpsndServer);
 
+/// The largest message reassembled from a client.
+///
+/// Its formats, confirmations and training replies are a few kilobytes in practice.
+/// The 16-bit `BodySize` of the MS-RDPEA [2.2.1] RDPSND PDU Header (SNDPROLOG) keeps each to 65,539 bytes, about a
+/// quarter of the limit.
+///
+/// [2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/863d154b-dbe0-4781-979d-fa48daed721e
+const MAX_MESSAGE_SIZE: usize = 256 * 1024;
+
 impl SvcProcessor for RdpsndServer {
     fn channel_name(&self) -> ChannelName {
         Self::NAME
+    }
+
+    fn max_message_size(&self) -> Option<usize> {
+        Some(MAX_MESSAGE_SIZE)
     }
 
     fn compression_condition(&self) -> CompressionCondition {
@@ -990,6 +1003,10 @@ impl_as_any!(RdpsndDvcServer);
 impl DvcProcessor for RdpsndDvcServer {
     fn channel_name(&self) -> &str {
         Self::NAME
+    }
+
+    fn max_message_size(&self) -> Option<usize> {
+        Some(MAX_MESSAGE_SIZE)
     }
 
     fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {

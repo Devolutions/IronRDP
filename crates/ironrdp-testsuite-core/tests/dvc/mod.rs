@@ -21,7 +21,7 @@ fn test_decodes<'a, T: Decode<'a> + PartialEq + core::fmt::Debug>(encoded: &'a [
     assert_eq!(*expected, T::decode(&mut src).unwrap());
 }
 
-struct TestPayload(Vec<u8>);
+pub(crate) struct TestPayload(pub(crate) Vec<u8>);
 
 impl ironrdp_dvc::DvcEncode for TestPayload {}
 

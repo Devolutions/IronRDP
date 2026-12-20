@@ -185,6 +185,26 @@ fn rdpdr_dvc_option_selects_the_transport(#[case] dvc: bool, #[case] expected: (
     assert_eq!(actual, expected);
 }
 
+// oracle: reference Windows App 2.0.1485.0 and 2.0.1747.0 as recorded in crates/ironrdp-w365/PROTOCOL.md §Interactive Entra authentication, which run the exchange on InteractiveEntraAuth and WebSignInRedirection respectively, only when it is enabled
+// oracle: mutant the connector build no longer registering the processor
+#[rstest]
+#[case::off(false)]
+#[case::on(true)]
+fn interactive_entra_auth_option_selects_both_listeners(#[case] enabled: bool) {
+    let config = config(|builder| builder.with_interactive_entra_auth(enabled));
+    let mut connector = ironrdp_client::__test_build_connector(&config, None).expect("build connector");
+
+    let actual = (
+        listens_for(&mut connector, ironrdp_client::interactive_entra::CHANNEL_NAME),
+        listens_for(
+            &mut connector,
+            ironrdp_client::interactive_entra::WEB_SIGN_IN_REDIRECTION_CHANNEL_NAME,
+        ),
+    );
+
+    assert_eq!(actual, (enabled, enabled));
+}
+
 /// A copy on the local clipboard reaches the server on `CLIPRDR_DVC`, one clipboard PDU per DVC message.
 // oracle: reference crates/ironrdp-cliprdr/PROTOCOL.md § Framing
 // oracle: spec MS-RDPECLIP §1.3.2.1
@@ -357,6 +377,40 @@ fn rail_capability_confirmation_reports_the_handshake_event() {
             }]
         ),
         "{events:?}"
+    );
+}
+
+// oracle: reference crates/ironrdp-rail/PROTOCOL.md §RAIL PDUs
+// oracle: spec MS-RDPERP §3.3.5.1.8 Constructing Desktop Information Orders
+#[test]
+fn split_desktop_snapshot_releases_queued_input_on_the_confirmed_dynamic_channel() {
+    use ironrdp_pdu::window::{DesktopOrder, MonitoredDesktop, WindowingOrder};
+
+    let mut stage = rail_stage();
+    establish_rail(&mut stage);
+    let marker = |arc_began| {
+        vec![WindowingOrder::Desktop(DesktopOrder::ActivelyMonitored(
+            MonitoredDesktop {
+                hooked: arc_began,
+                arc_began,
+                arc_completed: !arc_began,
+                ..MonitoredDesktop::default()
+            },
+        ))]
+    };
+    ironrdp_client::__test_rail_desktop_orders(&mut stage, marker(true)).unwrap();
+    let activate = ActivatePdu {
+        window_id: 0x20,
+        enabled: true,
+    };
+    let (batch, outputs) = ironrdp_client::__test_process_rail_input(&mut stage, RailInputEvent::Activate(activate));
+    assert!(batch.is_none() && outputs.is_empty());
+
+    let (batch, outputs) = ironrdp_client::__test_rail_desktop_orders(&mut stage, marker(false)).unwrap();
+    assert!(batch.is_none());
+    assert_eq!(
+        sent_dvc_messages(&outputs),
+        [(DVC_ID, encode_vec(&RailPdu::Activate(activate)).unwrap())]
     );
 }
 

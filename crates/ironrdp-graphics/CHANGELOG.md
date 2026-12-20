@@ -6,6 +6,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.12.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-graphics-v0.11.2...ironrdp-graphics-v0.12.0)] - 2026-12-18
+
+### <!-- 1 -->Features
+
+- Add `ProgressiveDecoder::with_executor`, the `TileExecutor` trait and `TileJob`, which decode the tiles of a Progressive REGION on threads the caller provides ([#2648](https://github.com/Devolutions/IronRDP/issues/2648)) ([ebde3bf3e7](https://github.com/Devolutions/IronRDP/commit/ebde3bf3e7cbc1668a82fd08c40a2ec3b74f620f))
+
+### <!-- 4 -->Bug Fixes
+
+- The Progressive inverse DWT runs on 12.4 fixed-point values, as RDP 8.1 does, instead of whole numbers that lose detail ([#2705](https://github.com/Devolutions/IronRDP/issues/2705)) ([da1b96a0df](https://github.com/Devolutions/IronRDP/commit/da1b96a0dfb557d66db8fb4f129c43054c933ec8))
+
+- The Progressive upgrade pass encoder rounds negative coefficients toward zero, as the decoder does, instead of failing with `SrlError::MagnitudeOutOfRange` or refining a coefficient one step too low ([#2817](https://github.com/Devolutions/IronRDP/issues/2817)) ([077d4f24b1](https://github.com/Devolutions/IronRDP/commit/077d4f24b10564745980740b3b1dea3cd67942df))
+
+- ClearCodec resolves every V-bar in wire order, so a clipped band no longer leaves the column cache out of sync, and a full cache hit from a taller band no longer overwrites the pixels below the band ([#2760](https://github.com/Devolutions/IronRDP/issues/2760)) ([41c3dd0051](https://github.com/Devolutions/IronRDP/commit/41c3dd00514694fc8ba087753b65779b0d5dcf99))
+
+- The Planar RLE encoder rejects a scanline shorter than `width` with `NotEnoughBytes` ([#2861](https://github.com/Devolutions/IronRDP/issues/2861)) ([d9213f5569](https://github.com/Devolutions/IronRDP/commit/d9213f5569abc4a14f33b9a595c66747d6332251))
+
+### <!-- 5 -->Performance
+
+- Add `decode_bitmap_stream_to_rgba32` to the RDP 6.0 Planar decoder, which writes opaque RGBA without an intermediate RGB24 bitmap ([#2761](https://github.com/Devolutions/IronRDP/issues/2761)) ([2128e276cf](https://github.com/Devolutions/IronRDP/commit/2128e276cfb52344587f1229fe5233ef6bf8dd1d))
+
+- The ZGFX decoder finds tokens through a nine-bit prefix lookup and reads unencoded runs directly from the segment ([#2758](https://github.com/Devolutions/IronRDP/issues/2758)) ([786a333894](https://github.com/Devolutions/IronRDP/commit/786a3338941bc5513f34f043d0f3c3f528dbb19a))
+
+- The Planar RLE encoder reuses its row buffers across scanlines ([#2861](https://github.com/Devolutions/IronRDP/issues/2861)) ([d9213f5569](https://github.com/Devolutions/IronRDP/commit/d9213f5569abc4a14f33b9a595c66747d6332251))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.12
+
+
+
 ## [[0.11.2](https://github.com/Devolutions/IronRDP/compare/ironrdp-graphics-v0.11.1...ironrdp-graphics-v0.11.2)] - 2026-12-11
 
 ### <!-- 5 -->Performance

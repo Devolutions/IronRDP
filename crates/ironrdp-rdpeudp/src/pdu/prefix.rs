@@ -209,6 +209,9 @@ pub fn decode_with_prefix(wire: &mut [u8]) -> Result<(PacketPrefixByte, &[u8]), 
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "std"))]
+    use alloc::vec;
+
     use super::*;
 
     #[test]

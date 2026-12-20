@@ -9,6 +9,7 @@ enum GwErrorKind {
     Connect,
     Custom,
     Decode,
+    UnsupportedFeature,
 }
 
 trait GwErrorExt {
@@ -32,11 +33,16 @@ impl fmt::Display for GwErrorKind {
             Self::Connect => "connection error",
             Self::Custom => "custom",
             Self::Decode => "decode",
+            Self::UnsupportedFeature => "unsupported feature",
         })
     }
 }
 
 impl core::error::Error for GwErrorKind {}
 
+use ironrdp_mstsgu::GwSspiBackend;
+
+#[path = "../src/native_sspi.rs"]
+mod native_sspi;
 #[path = "../src/rpc.rs"]
 mod rpc;

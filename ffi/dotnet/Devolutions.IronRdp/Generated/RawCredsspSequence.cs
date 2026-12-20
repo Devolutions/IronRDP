@@ -9,6 +9,9 @@ namespace Devolutions.IronRdp.Raw;
 internal partial struct CredsspSequence
 {
 
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "CredsspSequence_dispose", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern void Dispose(CredsspSequence* handle);
+
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "CredsspSequence_next_pdu_hint", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern PduHint* NextPduHint(CredsspSequence* handle);
 

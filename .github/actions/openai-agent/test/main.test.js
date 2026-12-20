@@ -146,6 +146,7 @@ test("main masks the key immediately, rejects redirects, and emits only bounded 
     assert.equal(options.maxRetries, 0);
     assert.equal(options.timeout, undefined);
     assert.deepEqual(options.fetchOptions, { redirect: "error" });
+    assert.equal(request.provider, undefined);
     assert.equal(request.model, "safe-model");
     assert.equal(request.stream, true);
     assert.equal(request.reasoning_effort, "high");
@@ -164,10 +165,40 @@ test("main masks the key immediately, rejects redirects, and emits only bounded 
     ]) {
       assert.doesNotMatch(logs, new RegExp(forbidden));
     }
-    const completion = core.events.filter((event) => event[0] === "info").map((event) => JSON.parse(event[1]))
-      .find((event) => event.event === "openai-agent.complete");
+    const diagnostics = core.events.filter((event) => event[0] === "info").map((event) => JSON.parse(event[1]));
+    const start = diagnostics.find((event) => event.event === "openai-agent.start");
+    assert.equal(start.reasoningEffort, "high");
+    const completion = diagnostics.find((event) => event.event === "openai-agent.complete");
     assert.equal(completion.ignoredPostFinishEmptyDeltaChoices, 1);
     assert.equal(completion.ignoredRepeatedTerminalChoices, 0);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("OpenRouter requests defer provider routing to account policy", async () => {
+  const workspace = actionFixture();
+  const core = mockCore({
+    "api-key": "key",
+    "base-url": "https://openrouter.ai/api/v1",
+    "config-file": "config.json",
+  });
+  const requests = [];
+  class MockOpenAI {
+    constructor() {
+      this.chat = { completions: { create: async (request) => {
+        requests.push(request);
+        return completionStream({ choices: [{ message: { content: '{"answer":"done"}' } }] });
+      } } };
+    }
+  }
+  try {
+    await main(core, { GITHUB_WORKSPACE: workspace.directory }, MockOpenAI);
+    assert.equal(core.outputs.get("failure-reason"), "");
+    assert.ok(requests.length > 0);
+    for (const request of requests) {
+      assert.equal(request.provider, undefined);
+    }
   } finally {
     workspace.cleanup();
   }

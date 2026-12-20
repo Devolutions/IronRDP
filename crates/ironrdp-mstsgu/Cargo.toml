@@ -1,6 +1,6 @@
 [package]
 name = "ironrdp-mstsgu"
-version = "0.1.1"
+version = "0.1.2"
 readme = "README.md"
 description = "Terminal Services Gateway Server Protocol"
 edition.workspace = true
@@ -87,6 +87,8 @@ default = []
 rustls = ["ironrdp-tls/rustls", "tokio-tungstenite/rustls-tls-native-roots"]
 native-tls = ["ironrdp-tls/native-tls", "tokio-tungstenite/native-tls"]
 test-support = ["tokio/io-util"]
+# Authenticates with the Windows SSPI by default on Windows; see `GwSspiBackend`.
+native-sspi = ["dep:ironrdp-sspi-native"]
 smartcard = [
     "sspi/scard",
     "sspi/dns_resolver",
@@ -103,9 +105,9 @@ futures-util = "0.3"
 http-body-util = { version = "0.1.4", features = ["channel"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 hyper = { version = "1.9", features = ["client", "http1"] }
-ironrdp-core = { path = "../ironrdp-core", version = "0.3", features = ["std"] } # public
-ironrdp-error = { path = "../ironrdp-error", version = "0.2" } # public
-ironrdp-tls = { path = "../ironrdp-tls", version = "0.3.1" } # public
+ironrdp-core = { path = "../ironrdp-core", version = "0.3.1", features = ["std"] } # public
+ironrdp-error = { path = "../ironrdp-error", version = "0.2.1" } # public
+ironrdp-tls = { path = "../ironrdp-tls", version = "0.3.2" } # public
 log = "0.4"
 sspi = { version = "0.24", features = ["network_client"] }
 tokio-tungstenite = { version = "0.29" }
@@ -123,6 +125,9 @@ portpicker = "0.1.1"
 hickory-resolver = { version = "0.25.2", optional = true }
 # `Duration::nanoseconds_i128` is private before `time` 0.3.46.
 time = "0.3.46"
+
+[target.'cfg(windows)'.dependencies]
+ironrdp-sspi-native = { path = "../ironrdp-sspi-native", version = "0.1.0", optional = true }
 
 [dev-dependencies]
 hyper = { version = "1.9", features = ["server", "http1"] }

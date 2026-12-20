@@ -75,6 +75,7 @@ impl RpchClient {
                 username: target.gw_user.clone(),
                 password: target.gw_pass.clone(),
                 smart_card: target.smart_card.as_deref().cloned(),
+                sspi_backend: target.sspi_backend,
             },
         )
         .await?;

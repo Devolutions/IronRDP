@@ -11,12 +11,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use ironrdp_dvc::{DrdynvcClient, DvcMessageBatch};
-use ironrdp_rdpegt::{GeometryClient, GeometryEvent};
+use ironrdp_rdpegt::GeometryEvent;
 use ironrdp_rdpevor::{SharedPresenter, VideoControlClient, VideoDataClient, VideoPresenter};
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageOutput, SessionResult};
 use tracing::{debug, warn};
 
+use crate::geometry::GeometryHub;
 use crate::h264::H264DecoderFactory;
 
 /// Video optimized remoting configuration.
@@ -35,8 +36,9 @@ impl Default for VideoConfig {
     }
 }
 
-/// Registers the video control, video data, and geometry channels.
+/// Registers the video control and video data channels, and subscribes the presenter to geometry tracking.
 pub(crate) fn attach(
+    geometry: &GeometryHub,
     drdynvc: DrdynvcClient,
     config: &VideoConfig,
     decoder: Option<&H264DecoderFactory>,
@@ -60,23 +62,20 @@ pub(crate) fn attach(
         Box::new(move || decoder.create()),
         Box::new(move || u64::try_from(epoch.elapsed().as_nanos() / 100).unwrap_or(u64::MAX)),
     )));
+    let geometry_presenter = Arc::clone(&presenter);
+    geometry.subscribe(Box::new(move |event| {
+        let mut presenter = geometry_presenter.lock().unwrap_or_else(PoisonError::into_inner);
+        match event {
+            GeometryEvent::Updated { mapping_id, geometry } => {
+                presenter.set_geometry(mapping_id, Some(geometry.clone()))
+            }
+            GeometryEvent::Cleared { mapping_id } => presenter.set_geometry(mapping_id, None),
+        }
+    }));
     // The server may close and reopen these channels during a session, so each opening gets a
     // new processor sharing the presenter.
-    let geometry_presenter = Arc::clone(&presenter);
     let control_presenter = Arc::clone(&presenter);
     drdynvc
-        .with_dynamic_channel_factory(ironrdp_rdpegt::CHANNEL_NAME, move || {
-            let presenter = Arc::clone(&geometry_presenter);
-            GeometryClient::new().with_observer(Box::new(move |event| {
-                let mut presenter = presenter.lock().unwrap_or_else(PoisonError::into_inner);
-                match event {
-                    GeometryEvent::Updated { mapping_id, geometry } => {
-                        presenter.set_geometry(mapping_id, Some(geometry.clone()))
-                    }
-                    GeometryEvent::Cleared { mapping_id } => presenter.set_geometry(mapping_id, None),
-                }
-            }))
-        })
         .with_dynamic_channel_factory(ironrdp_rdpevor::CONTROL_CHANNEL_NAME, move || {
             VideoControlClient::new(Arc::clone(&control_presenter))
         })

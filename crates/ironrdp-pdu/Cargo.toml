@@ -1,6 +1,6 @@
 [package]
 name = "ironrdp-pdu"
-version = "0.11.1"
+version = "0.12.0"
 readme = "README.md"
 description = "RDP PDU encoding and decoding"
 edition.workspace = true
@@ -22,14 +22,17 @@ std = ["alloc", "ironrdp-error/std", "ironrdp-core/std"]
 alloc = ["ironrdp-core/alloc", "ironrdp-error/alloc"]
 qoi = []
 qoiz = ["qoi"]
-arbitrary = ["alloc", "dep:arbitrary", "bitflags/arbitrary"]
+# Fuzzing requires a std host through arbitrary and ironrdp-str/arbitrary.
+arbitrary = ["alloc", "dep:arbitrary", "bitflags/arbitrary", "ironrdp-str/arbitrary"]
 
 [dependencies]
 bitflags = "2.11"
-ironrdp-core = { path = "../ironrdp-core", version = "0.3", features = ["std"] } # public
-ironrdp-error = { path = "../ironrdp-error", version = "0.2" } # public
+ironrdp-core = { path = "../ironrdp-core", version = "0.3.1", features = ["std"] } # public
+ironrdp-error = { path = "../ironrdp-error", version = "0.2.1" } # public
 arbitrary = { version = "1", features = ["derive"], optional = true }
+ironrdp-str = { path = "../ironrdp-str", version = "0.2.2", default-features = false, features = ["alloc"] } # public
 tap = "1.0.1"
+zeroize = { version = "1.8", features = ["derive"] } # public
 
 # TODO: get rid of these dependencies (related code should probably go into another crate)
 bit_field = "0.10"
@@ -43,7 +46,7 @@ num-integer = "0.1"
 num-traits.workspace = true # TODO: remove
 sha1 = "0.11"
 x509-cert = { version = "0.3", default-features = false, features = ["std"] }
-pkcs1 = { version = "0.7", features = ["std"] }
+pkcs1 = { version = "0.8", features = ["std"] }
 
 [dev-dependencies]
 expect-test.workspace = true

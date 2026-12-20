@@ -8,7 +8,7 @@ use clap::Parser;
 use clap::clap_derive::ValueEnum;
 use ironrdp::client::config::{
     ClipboardType as ResolvedClipboardType, Config, ConfigBuilder, Destination, DriveRedirection, DvcProxyInfo,
-    MissingField, TransportKind, VmConnectMode,
+    MissingField, SspiBackend as ResolvedSspiBackend, TransportKind, TwainRedirectionConfig, VmConnectMode,
 };
 use ironrdp::client::usb::UsbRedirectionConfig;
 use ironrdp::pdu::rdp::capability_sets::{MajorPlatformType, client_codecs_capabilities};
@@ -28,6 +28,27 @@ pub enum ClipboardType {
     Disable,
     /// Use a stub clipboard backend (for testing or headless usage).
     Stub,
+}
+
+/// CLI selection for the implementation of the security packages (`--sspi`).
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
+pub enum SspiBackend {
+    /// The sspi crate.
+    Sspi,
+    /// The Windows SSPI, in Windows builds with the `native-sspi` feature.
+    Windows,
+}
+
+/// A Microsoft Teams media optimization channel the viewer can offer (`--teams`).
+#[cfg(feature = "teams")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
+pub enum TeamsChannel {
+    /// WebRTC redirection: calls run on this endpoint and remote video is drawn over the session.
+    Webrtc,
+    /// The call remoting page in a hidden WebView2 (Windows only).
+    Webview,
+    /// The SlimCore handshake, answered by declining to load SlimCore.
+    Slimcore,
 }
 
 /// A single `--prop KEY:TYPE:VALUE` override, parsed with the same grammar as one `.rdp` file line
@@ -110,6 +131,11 @@ struct Args {
     /// Override the agent-compatible RPC endpoint (defaults to the per-user agent endpoint).
     #[clap(long, requires = "rpc")]
     rpc_endpoint: Option<String>,
+
+    /// Existing absolute directory exposed as the download-only RDPDR device DL.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[clap(long, requires = "rpc", value_name = "DIRECTORY")]
+    rdpdr_download_dir: Option<PathBuf>,
 
     #[clap(long, value_parser)]
     gw_endpoint: Option<String>,
@@ -265,6 +291,12 @@ struct Args {
     #[clap(long, alias = "no-nla")]
     no_credssp: bool,
 
+    /// The implementation of the security packages that authenticates CredSSP and the gateway
+    ///
+    /// Defaults to `windows` in Windows builds with the `native-sspi` feature, and to `sspi` otherwise.
+    #[clap(long, value_enum)]
+    sspi: Option<SspiBackend>,
+
     /// The clipboard type
     #[clap(long, value_enum, default_value_t = ClipboardType::Enable)]
     clipboard_type: ClipboardType,
@@ -345,6 +377,14 @@ struct Args {
     /// by `;`. Capture is only available on Windows.
     #[clap(long = "camera", value_name = "CAMERA", allow_hyphen_values = true)]
     cameras: Vec<String>,
+
+    /// Offer Microsoft Teams media optimization channels (comma-separated: webrtc, webview, slimcore)
+    ///
+    /// Off by default; Windows App has no `.rdp` property for these channels. With `webrtc`, call
+    /// video is decoded locally and drawn where the session places each video element.
+    #[cfg(feature = "teams")]
+    #[clap(long, value_name = "CHANNELS", value_delimiter = ',')]
+    teams: Vec<TeamsChannel>,
 
     /// Send raw camera frames instead of encoding them to H.264
     ///
@@ -436,6 +476,23 @@ struct Args {
     /// Defaults to the local default queue when it is redirected.
     #[clap(long, value_name = "QUEUE")]
     printer_default: Option<String>,
+
+    /// Redirect a local TWAIN scanner through the 64-bit TWAIN data source manager (`TWAINDSM.dll`).
+    ///
+    /// Windows only; elsewhere, every scanner request fails.
+    #[clap(long)]
+    twain: bool,
+
+    /// Product name of the TWAIN scanner to redirect; defaults to the data source manager's default.
+    #[clap(long, value_name = "PRODUCT", requires = "twain")]
+    twain_scanner: Option<String>,
+
+    /// Print on the redirected printers with Easy Print (MS-RDPEXPS) instead of `RAW` jobs.
+    ///
+    /// The server needs no driver matching the local one: it prints XPS, and the local driver
+    /// supplies print tickets, capabilities and properties dialogs. Windows only.
+    #[clap(long)]
+    easy_print: bool,
 
     /// Redirect a local directory as a drive named NAME (repeatable).
     ///
@@ -668,6 +725,8 @@ pub struct ViewerConfig {
     dump_rdp: Option<PathBuf>,
     rpc: bool,
     rpc_endpoint: Option<String>,
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    rdpdr_download_dir: Option<PathBuf>,
     printers: Option<PrinterOptions>,
     named_drives: Vec<NamedDrive>,
     ports: PortOptions,
@@ -697,6 +756,8 @@ impl ViewerConfig {
                 dump_rdp: None,
                 rpc: false,
                 rpc_endpoint: None,
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                rdpdr_download_dir: None,
                 printers: None,
                 named_drives: Vec::new(),
                 ports: PortOptions::default(),
@@ -744,6 +805,13 @@ impl ViewerConfig {
                     "--rpc cannot be combined with printer options; pass redirectprinters in the connect properties"
                 );
             }
+            if args.twain {
+                anyhow::bail!("--rpc cannot be combined with --twain");
+            }
+            #[cfg(feature = "teams")]
+            if !args.teams.is_empty() {
+                anyhow::bail!("--rpc cannot be combined with --teams; pass ironrdp_teams in the connect properties");
+            }
             if !args.serial.is_empty() || !args.parallel.is_empty() {
                 anyhow::bail!(
                     "--rpc cannot be combined with port options; pass redirectcomports in the connect properties"
@@ -761,6 +829,8 @@ impl ViewerConfig {
                 dump_rdp: None,
                 rpc: true,
                 rpc_endpoint: args.rpc_endpoint,
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                rdpdr_download_dir: args.rdpdr_download_dir,
                 printers: None,
                 named_drives: Vec::new(),
                 ports: PortOptions::default(),
@@ -885,6 +955,8 @@ impl ViewerConfig {
         if properties.remote_application_mode() == Some(true) && properties.local_ime() == Some(true) {
             builder = builder.with_text_input(true);
         }
+        // The viewer sends the UI Automation notification on Ctrl+Alt+Home, as Windows App does.
+        builder = builder.with_uia_notify(true);
         #[cfg(windows)]
         if mirror_local_desktop {
             match crate::desktop::LocalDesktop::query() {
@@ -926,6 +998,8 @@ impl ViewerConfig {
             dump_rdp,
             rpc: false,
             rpc_endpoint: None,
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+            rdpdr_download_dir: None,
             printers,
             named_drives,
             ports,
@@ -990,6 +1064,12 @@ impl ViewerConfig {
     /// Endpoint explicitly selected for the RPC host.
     pub fn rpc_endpoint(&self) -> Option<&str> {
         self.rpc_endpoint.as_deref()
+    }
+
+    /// Client directory exposed as a download-only RDPDR device by the RPC host.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    pub fn rdpdr_download_dir(&self) -> Option<&std::path::Path> {
+        self.rdpdr_download_dir.as_deref()
     }
 }
 
@@ -1065,6 +1145,12 @@ fn apply_cli_to_builder(
     }
     if let Some(domain) = args.domain {
         builder = builder.with_domain(domain);
+    }
+    if let Some(backend) = args.sspi {
+        builder = builder.with_sspi_backend(match backend {
+            SspiBackend::Sspi => ResolvedSspiBackend::Sspi,
+            SspiBackend::Windows => ResolvedSspiBackend::Windows,
+        });
     }
     if let Some(scale) = args.scale_desktop {
         builder = builder.with_desktop_scale_factor(scale);
@@ -1171,6 +1257,16 @@ fn apply_cli_to_builder(
         builder = builder.with_drawing_orders(true);
     }
 
+    if args.twain {
+        builder = builder.with_twain_redirection(Some(TwainRedirectionConfig {
+            scanner: args.twain_scanner,
+        }));
+    }
+
+    if args.easy_print {
+        builder = builder.with_easy_print(true);
+    }
+
     if args.microphone {
         builder = builder.with_audio_capture(true);
     }
@@ -1182,6 +1278,16 @@ fn apply_cli_to_builder(
     }
     if let Some(latency) = args.audio_latency {
         builder = builder.with_audio_latency(Duration::from_millis(latency));
+    }
+
+    #[cfg(feature = "teams")]
+    if !args.teams.is_empty() {
+        // The `teams` feature enables every Teams channel feature of the client through the daemon's.
+        builder = builder.with_teams(ironrdp::client::teams::TeamsConfig {
+            webrtc: args.teams.contains(&TeamsChannel::Webrtc),
+            webview: args.teams.contains(&TeamsChannel::Webview),
+            slimcore: args.teams.contains(&TeamsChannel::Slimcore),
+        });
     }
 
     if !args.cameras.is_empty() || args.camera_raw {

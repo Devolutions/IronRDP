@@ -126,6 +126,18 @@ fn no_credssp_cli_flag_overrides_rdp_enable_credssp_property() {
 }
 
 #[test]
+fn windows_sspi_cli_flag_fails_in_a_build_without_it() {
+    // oracle: mutant silently falling back to sspi when the requested Windows backend is unavailable.
+    let error = parse_config_from_rdp_result(
+        "full address:s:rdp.example.com\nusername:s:test-user\nClearTextPassword:s:test-pass\n",
+        &["--sspi", "windows"],
+    )
+    .expect_err("the Windows SSPI is not in this build");
+
+    assert!(format!("{error:#}").contains("native-sspi"));
+}
+
+#[test]
 fn bare_destination_keeps_the_ordinary_rdp_default() {
     let bare = Destination::new("rdp.example.com").expect("valid bare destination");
     let explicit = Destination::new("rdp.example.com:3389").expect("valid explicit destination");
@@ -256,7 +268,7 @@ fn vmconnect_framebuffer_redirection_is_disabled_after_redirect_to_remote_host()
     assert!(config.vmconnect_framebuffer_redirection());
     let redirection = ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu {
         session_id: 1,
-        target_net_address: Some("192.0.2.1".to_owned()),
+        target_net_address: Some("192.0.2.1".into()),
         ..Default::default()
     };
 
@@ -737,6 +749,36 @@ ClearTextPassword:s:test-pass
 
 const DRIVE_TEST_RDP: &str = "full address:s:rdp.example.com\nusername:s:test-user\nClearTextPassword:s:test-pass\n";
 
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[test]
+fn rpc_viewer_accepts_download_only_directory() {
+    let directory = std::env::current_dir().expect("current directory exists");
+    let input = directory.to_str().expect("current directory is UTF-8");
+
+    // oracle: mutant RPC viewer cannot select the download-only client directory.
+    let config = ViewerConfig::parse_from(["ironrdp-viewer", "--rpc", "--rdpdr-download-dir", input])
+        .expect("parse RPC download directory");
+    assert_eq!(config.rdpdr_download_dir(), Some(directory.as_path()));
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[test]
+fn download_only_directory_requires_rpc_viewer() {
+    let directory = std::env::current_dir().expect("current directory exists");
+    let input = directory.to_str().expect("current directory is UTF-8");
+
+    // oracle: mutant silently ignoring a download directory outside the supported RPC host.
+    assert!(ViewerConfig::parse_from(["ironrdp-viewer", "--rdpdr-download-dir", input]).is_err());
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[test]
+fn rpc_viewer_does_not_redirect_downloads_without_opt_in() {
+    // oracle: mutant exposing a client directory without explicit selection.
+    let config = ViewerConfig::parse_from(["ironrdp-viewer", "--rpc"]).expect("parse RPC viewer");
+    assert_eq!(config.rdpdr_download_dir(), None);
+}
+
 #[test]
 fn rdp_file_selects_drives_to_redirect() {
     let config = parse_config_from_rdp(
@@ -1182,6 +1224,62 @@ fn complete_builder() -> ConfigBuilder {
         .with_client_dir("C:\\")
         .with_platform(MajorPlatformType::WINDOWS)
         .with_client_name("client")
+}
+
+/// A builder for a local transport, with the destination that transport takes.
+#[cfg(windows)]
+fn local_transport_builder(hvsocket: bool) -> ConfigBuilder {
+    if hvsocket {
+        complete_builder()
+            .with_destination(Destination::new(WSL_VM_ID).unwrap())
+            .with_transport(TransportKind::HvSocket {
+                service_id: WSLG_SERVICE_ID.to_owned(),
+            })
+    } else {
+        complete_builder().with_transport(TransportKind::NamedPipe {
+            path: r"\\.\pipe\rdp".to_owned(),
+        })
+    }
+}
+
+// oracle: regression #1580 - Windows Sandbox's named pipe takes standard RDP security
+// oracle: reference microsoft/weston-mirror@7fbf69314f8a:libweston/backend-rdp/rdp.c - over AF_VSOCK the WSLg server
+// has no TLS certificate and turns NLA off
+// oracle: contract with_local_transport_enhanced_security - TLS and CredSSP over a local transport on request
+// oracle: mutant the opt-in ignored, or applied to only one of the two local transports
+#[cfg(windows)]
+#[rstest::rstest]
+#[case::named_pipe(false)]
+#[case::hvsocket(true)]
+fn local_transports_negotiate_enhanced_security_on_request(#[case] hvsocket: bool) {
+    let default = local_transport_builder(hvsocket).build().expect("valid");
+    assert!(default.connector().enable_standard_rdp_security);
+    assert!(!default.connector().enable_credssp);
+
+    let nla = local_transport_builder(hvsocket)
+        .with_local_transport_enhanced_security(true)
+        .with_credssp(true)
+        .build()
+        .expect("valid");
+    assert!(!nla.connector().enable_standard_rdp_security);
+    assert!(nla.connector().enable_credssp);
+    assert!(nla.connector().enable_tls);
+}
+
+// oracle: contract with_local_transport_enhanced_security - build rejects the option with a transport it cannot
+// apply to
+// oracle: mutant the option accepted and ignored over TCP
+#[cfg(windows)]
+#[test]
+fn local_transport_enhanced_security_is_rejected_over_tcp() {
+    let error = complete_builder()
+        .with_local_transport_enhanced_security(true)
+        .build()
+        .expect_err("TCP always negotiates enhanced security");
+    assert!(
+        format!("{error:#}").contains("named pipe or Hyper-V socket"),
+        "{error:#}"
+    );
 }
 
 // oracle: regression explicit credentials override username and password inputs regardless of setter order.
@@ -1685,6 +1783,30 @@ fn video_playback_mode_zero_declines_video() {
     // The graphics pipeline keeps the decoder.
     assert!(config.channels().h264_decoder.is_some());
     assert!(config.connector().support_dyn_vc_gfx_protocol);
+}
+
+#[test]
+fn audio_endpoint_redirection_follows_its_properties() {
+    // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdpaudio/PROTOCOL.md §Overview (the channels only when the setting is on)
+    let config = complete_builder().build().expect("default config");
+    assert!(!config.channels().audio_endpoints.enabled);
+    assert!(!config.channels().audio_endpoints.sync_server_default_device);
+    // oracle: mutant the audio endpoint redirection properties ignored
+
+    let mut properties = ironrdp_propertyset::PropertySet::new();
+    for name in [
+        "ironrdp_redirectmultipleaudiodevices",
+        "ironrdp_syncserverdefaultaudiodevice",
+    ] {
+        properties.insert(name, 1i64);
+    }
+    let config = complete_builder()
+        .with_property_set(&properties)
+        .expect("valid audio endpoint properties")
+        .build()
+        .expect("audio endpoint property config");
+    assert!(config.channels().audio_endpoints.enabled);
+    assert!(config.channels().audio_endpoints.sync_server_default_device);
 }
 
 #[test]
@@ -2490,11 +2612,67 @@ fn server_redirection_is_rejected_over_hvsocket() {
     let mut config = parse_config_from_rdp(&wslg_launch_rdp(), &[]);
     let redirection = ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu {
         session_id: 1,
-        target_net_address: Some("192.0.2.1".to_owned()),
+        target_net_address: Some("192.0.2.1".into()),
         ..Default::default()
     };
 
     let error = ironrdp_client::__test_apply_server_redirection(&mut config, &redirection)
         .expect_err("redirection must fail over a Hyper-V socket");
     assert!(error.to_string().contains("Hyper-V socket"), "{error}");
+}
+
+// oracle: reference Windows App 2.0.1747.0 msrdc.exe as recorded in crates/ironrdp-w365/PROTOCOL.md §Interactive Entra authentication, Acceptance, where the `.rdp` property `redirectwebsignin` enables web sign-in redirection
+// oracle: mutant a `redirectwebsignin` value that can only turn the channel on
+#[rstest::rstest]
+#[case::enabled(true)]
+#[case::disabled(false)]
+fn redirectwebsignin_sets_web_sign_in_redirection(#[case] enabled: bool) {
+    let mut properties = ironrdp_propertyset::PropertySet::new();
+    properties.set_redirect_web_sign_in(enabled);
+
+    // The property set is applied after the explicit setter, so it overrides the opposite choice.
+    let config = complete_builder()
+        .with_interactive_entra_auth(!enabled)
+        .with_property_set(&properties)
+        .expect("valid web sign-in property")
+        .build()
+        .expect("complete config");
+
+    assert_eq!(config.channels().interactive_entra_auth, enabled);
+}
+
+// oracle: contract crates/ironrdp-client/README.md, where `with_interactive_entra_auth` writes `redirectwebsignin` like the other channel setters
+// oracle: mutant `with_interactive_entra_auth` no longer writing the property
+#[rstest::rstest]
+#[case::enabled(true)]
+#[case::disabled(false)]
+fn web_sign_in_redirection_writes_redirectwebsignin(#[case] enabled: bool) {
+    let config = complete_builder()
+        .with_interactive_entra_auth(!enabled)
+        .with_interactive_entra_auth(enabled)
+        .build()
+        .expect("complete config");
+
+    assert_eq!(config.properties().redirect_web_sign_in(), Some(enabled));
+}
+
+// oracle: mutant validating an unused username with smart card credentials
+#[test]
+fn smart_card_redirection_ignores_the_username() {
+    use ironrdp_pdu::rdp::server_redirection::{CbU32StringNullIncluded, ServerRedirectionPdu};
+
+    let mut config = complete_builder()
+        .with_credentials(smart_card_credentials())
+        .build()
+        .unwrap();
+    let redirect = ServerRedirectionPdu {
+        username: Some(CbU32StringNullIncluded::from_wire_units(vec![0xd800])),
+        target_fqdn: Some("target.invalid".into()),
+        ..ServerRedirectionPdu::default()
+    };
+    ironrdp_client::__test_apply_server_redirection(&mut config, &redirect).unwrap();
+    assert!(matches!(
+        &config.connector().credentials,
+        ironrdp_connector::Credentials::SmartCard { .. }
+    ));
 }

@@ -30,10 +30,22 @@ A prompt context reaches the model as instructions rather than as a tool result,
 Evidence and model-produced tool arguments never grant capabilities.
 The model can call only the declared `read_file`, `list_files`, and `search_text` tools within the configured paths and resource limits.
 
+## Provider price constraints
+
+Trusted configuration may supply bounded provider-routing settings that constrain input-token, output-token and per-request prices.
+Validate those settings before provider work and preserve them on every HTTP attempt, including finalization, output repair and request retries.
+Repository evidence and model output cannot alter the settings.
+Do not remove a configured ceiling or select an unconstrained fallback when no eligible endpoint is available.
+Return an explicit failure when the configured provider connection cannot enforce the required constraints.
+Provider-specific routing support does not widen filesystem capabilities or local output acceptance.
+
 ## Streaming and stage limits
 
 Every model call uses streaming so active reasoning and generation are not bounded by a short whole-request timeout.
-The action requests high reasoning effort and leaves the provider token cap unset.
+Trusted configuration may select a validated reasoning effort, defaulting to high when omitted.
+The action sends that effort on every model call, including finalization, output repair and request retries.
+It never silently removes or substitutes the configured effort after a provider rejection.
+The provider token cap remains unset.
 
 The stage has one monotonic deadline covering provider attempts, retry waits, tool execution, validation, and output repair.
 Every HTTP attempt has independent raw-response-byte and idle-progress limits.
@@ -46,7 +58,8 @@ Reasoning remains separate from tool-call accumulation.
 An omitted choice index is accepted only for a single-choice chunk, and one complete index-less tool-call envelope is accepted only when the response contains no indexed fragments.
 Every accepted stream carries a terminal finish reason so cleanly truncated responses are retried rather than accepted.
 After that terminal reason, the conventional `choices: []` usage-only tail is preserved unchanged.
-The only accepted nonempty tail is one choice with an empty delta and an omitted, null, or matching finish reason, which maintains compatibility with providers that include usage metadata there.
+A single choice with an empty delta and an omitted, null, or matching finish reason is accepted after completion.
+A usage chunk may also contain one choice that repeats the terminal finish reason with exactly `{"content":"","role":"assistant"}` as its delta.
 Every other nonempty post-finish tail remains a structural violation, even when its only keys carry empty or null text.
 Missing optional reasoning or usage metadata makes diagnostics incomplete but does not invalidate otherwise acceptable text.
 
@@ -119,6 +132,7 @@ Expose these bounded diagnostics:
 - Request-retry and output-repair counts.
 - Provider finish reason and bounded error code when available.
 - Token usage and whether it is complete.
+- Optional bounded provider-reported cost, cache and reasoning token counts, model and provider identity, and generation identifiers for accounting. Missing accounting metadata remains unknown and does not change output acceptance.
 - Accumulated turn and tool-call counts, including on failure.
 - Every rejected output attempt with its validation layer, sanitized reason, and sanitized validator detail.
 - The first stream structural violation as a closed static value with no provider data, and the violation of each HTTP attempt so recovered malformed streams stay visible.

@@ -1770,7 +1770,8 @@ fn authenticated_bind_ack_extracts_the_type2_token_and_validates_its_trailer() {
 
 #[test]
 fn rpc_ntlm_auth_requires_a_type1_type2_type3_sequence() {
-    let mut auth = RpcNtlmAuth::new(r"CONTOSO\alice", "secret").expect("valid credentials");
+    let mut auth =
+        RpcNtlmAuth::new(ironrdp_mstsgu::GwSspiBackend::Sspi, r"CONTOSO\alice", "secret").expect("valid credentials");
     assert!(auth.continue_token(&[]).is_err());
 
     let type1_token = auth.initial_token().expect("offline Type-1 token");

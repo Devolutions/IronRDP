@@ -21,4 +21,16 @@ internal partial struct DiplomatResultCliprdrBackendFactoryIronRdpError
     public DiplomatBool IsOk;
     public unsafe CliprdrBackendFactory* Ok => IsOk ? _inner.ok : throw new InvalidOperationException("Result does not contain Ok value");
     public unsafe IronRdpError* Err => !IsOk ? _inner.err : throw new InvalidOperationException("Result does not contain Err value");
+
+    internal static unsafe DiplomatResultCliprdrBackendFactoryIronRdpError FromOk(CliprdrBackendFactory* ok) => new DiplomatResultCliprdrBackendFactoryIronRdpError
+    {
+        _inner = new InnerUnion { ok = ok },
+        IsOk = true,
+    };
+
+    internal static unsafe DiplomatResultCliprdrBackendFactoryIronRdpError FromErr(IronRdpError* err) => new DiplomatResultCliprdrBackendFactoryIronRdpError
+    {
+        _inner = new InnerUnion { err = err },
+        IsOk = false,
+    };
 }

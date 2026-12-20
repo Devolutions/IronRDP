@@ -18,7 +18,8 @@ use sspi::{
 };
 use uuid::Uuid;
 
-use crate::{Error, GwErrorExt as _, GwErrorKind};
+use crate::native_sspi::{NativeContext, NativeIdentity, NativePackage};
+use crate::{Error, GwErrorExt as _, GwErrorKind, GwSspiBackend};
 
 /// DCE/RPC common-header size.
 ///
@@ -671,9 +672,16 @@ impl RpcAuthenticatedBindAck<'_> {
 /// [MS-NLMP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/a82d61d7-0851-48aa-93ed-5c534c075a40
 /// [MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/290c38b1-92fe-4229-91e6-4fc376610c8d
 pub struct RpcNtlmAuth {
-    ntlm: Ntlm,
-    credentials_handle: Option<AuthIdentityBuffers>,
+    backend: RpcNtlmBackend,
     state: RpcNtlmAuthState,
+}
+
+enum RpcNtlmBackend {
+    Sspi {
+        ntlm: Box<Ntlm>,
+        credentials_handle: Option<AuthIdentityBuffers>,
+    },
+    Native(NativeContext),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -686,26 +694,39 @@ enum RpcNtlmAuthState {
 
 impl RpcNtlmAuth {
     /// Creates a client-side NTLM security context for one DCE/RPC connection.
-    pub fn new(username: &str, password: &str) -> Result<Self, Error> {
-        let username = Username::parse(username)
-            .or_else(|_| Username::new(username, None))
-            .map_err(|error| Error::custom("parse rpc username", error))?;
-        let identity = AuthIdentity {
-            username,
-            password: password.to_owned().into(),
+    pub fn new(backend: GwSspiBackend, username: &str, password: &str) -> Result<Self, Error> {
+        let backend = match backend {
+            GwSspiBackend::Sspi => {
+                let username = Username::parse(username)
+                    .or_else(|_| Username::new(username, None))
+                    .map_err(|error| Error::custom("parse rpc username", error))?;
+                let identity = AuthIdentity {
+                    username,
+                    password: password.to_owned().into(),
+                };
+                let mut ntlm = Ntlm::new();
+                let credentials_handle = ntlm
+                    .acquire_credentials_handle()
+                    .with_credential_use(CredentialUse::Outbound)
+                    .with_auth_data(&identity)
+                    .execute(&mut ntlm)
+                    .map_err(|error| Error::custom("acquire rpc ntlm credentials", error))?
+                    .credentials_handle;
+                RpcNtlmBackend::Sspi {
+                    ntlm: Box::new(ntlm),
+                    credentials_handle,
+                }
+            }
+            GwSspiBackend::Windows => RpcNtlmBackend::Native(NativeContext::new(
+                NativePackage::Ntlm,
+                NativeIdentity::Password { username, password },
+                None,
+                rpc_context_flags(),
+            )?),
         };
-        let mut ntlm = Ntlm::new();
-        let credentials_handle = ntlm
-            .acquire_credentials_handle()
-            .with_credential_use(CredentialUse::Outbound)
-            .with_auth_data(&identity)
-            .execute(&mut ntlm)
-            .map_err(|error| Error::custom("acquire rpc ntlm credentials", error))?
-            .credentials_handle;
 
         Ok(Self {
-            ntlm,
-            credentials_handle,
+            backend,
             state: RpcNtlmAuthState::Initial,
         })
     }
@@ -761,9 +782,25 @@ impl RpcNtlmAuth {
             return Err(Error::new("rpc ntlm context is not established", GwErrorKind::Connect));
         }
         self.state = RpcNtlmAuthState::Failed;
-        let mut buffers = Self::signature_buffers(fragment, authentication, supports_header_signing)?;
-        if let Err(error) = self.ntlm.make_signature(0, &mut buffers, sequence_number) {
-            return Err(Error::custom("sign rpc ntlm fragment", error));
+        let (data, verifier_offset) = Self::signature_ranges(fragment, authentication, supports_header_signing)?;
+        match &mut self.backend {
+            RpcNtlmBackend::Sspi { ntlm, .. } => {
+                let (signed, verifier) = fragment.split_at_mut(verifier_offset);
+                let mut buffers = [
+                    SecurityBufferRef::token_buf(verifier),
+                    SecurityBufferRef::data_buf(&mut signed[data]),
+                ];
+                ntlm.make_signature(0, &mut buffers, sequence_number)
+                    .map_err(|error| Error::custom("sign rpc ntlm fragment", error))?;
+            }
+            RpcNtlmBackend::Native(context) => {
+                let signature = context.make_signature(&fragment[data], sequence_number)?;
+                let verifier = &mut fragment[verifier_offset..];
+                if signature.len() != verifier.len() {
+                    return Err(Error::new("rpc ntlm signature length mismatch", GwErrorKind::Connect));
+                }
+                verifier.copy_from_slice(&signature);
+            }
         }
         self.state = RpcNtlmAuthState::Established;
         Ok(())
@@ -787,19 +824,32 @@ impl RpcNtlmAuth {
             return Err(Error::new("rpc ntlm context is not established", GwErrorKind::Connect));
         }
         self.state = RpcNtlmAuthState::Failed;
-        let mut buffers = Self::signature_buffers(fragment, authentication, supports_header_signing)?;
-        if let Err(error) = self.ntlm.verify_signature(&mut buffers, sequence_number) {
-            return Err(Error::custom("verify rpc ntlm fragment", error));
+        let (data, verifier_offset) = Self::signature_ranges(fragment, authentication, supports_header_signing)?;
+        match &mut self.backend {
+            RpcNtlmBackend::Sspi { ntlm, .. } => {
+                let (signed, verifier) = fragment.split_at_mut(verifier_offset);
+                let mut buffers = [
+                    SecurityBufferRef::token_buf(verifier),
+                    SecurityBufferRef::data_buf(&mut signed[data]),
+                ];
+                ntlm.verify_signature(&mut buffers, sequence_number)
+                    .map_err(|error| Error::custom("verify rpc ntlm fragment", error))?;
+            }
+            RpcNtlmBackend::Native(context) => {
+                let (signed, verifier) = fragment.split_at(verifier_offset);
+                context.verify_signature(&signed[data], verifier, sequence_number)?;
+            }
         }
         self.state = RpcNtlmAuthState::Established;
         Ok(())
     }
 
-    fn signature_buffers(
-        fragment: &mut [u8],
+    /// Returns the signed range of `fragment` and the offset of its verifier, which ends the fragment.
+    fn signature_ranges(
+        fragment: &[u8],
         authentication: RpcAuthenticationInfo,
         supports_header_signing: bool,
-    ) -> Result<[SecurityBufferRef<'_>; 2], Error> {
+    ) -> Result<(core::ops::Range<usize>, usize), Error> {
         if authentication.auth_type != RPC_AUTH_TYPE_WINNT
             || authentication.auth_level != RPC_AUTH_LEVEL_PACKET_INTEGRITY
             || authentication.verifier_length != RPC_NTLM_VERIFIER_LENGTH
@@ -854,42 +904,44 @@ impl RpcNtlmAuth {
         };
 
         let verifier_offset = security_trailer_offset + RPC_SECURITY_TRAILER_SIZE;
-        let data_start = if supports_header_signing { 0 } else { body_start };
-        let (signed_data, verifier) = fragment.split_at_mut(verifier_offset);
-        let data_end = if supports_header_signing {
-            verifier_offset
+        let data = if supports_header_signing {
+            0..verifier_offset
         } else {
-            security_trailer_offset
+            body_start..security_trailer_offset
         };
-        Ok([
-            SecurityBufferRef::token_buf(verifier),
-            SecurityBufferRef::data_buf(&mut signed_data[data_start..data_end]),
-        ])
+        Ok((data, verifier_offset))
     }
 
     fn next_token(&mut self, input: Option<&[u8]>) -> Result<Vec<u8>, Error> {
+        let (ntlm, credentials_handle) = match &mut self.backend {
+            RpcNtlmBackend::Sspi {
+                ntlm,
+                credentials_handle,
+            } => (ntlm, credentials_handle),
+            RpcNtlmBackend::Native(context) => {
+                let (token, complete) = context.initialize(input)?;
+                self.state = if complete {
+                    RpcNtlmAuthState::Established
+                } else {
+                    RpcNtlmAuthState::AwaitingChallenge
+                };
+                return Ok(token);
+            }
+        };
         let mut input_token = [SecurityBuffer::new(
             input.map(<[u8]>::to_vec).unwrap_or_default(),
             BufferType::Token,
         )];
         let mut output_token = [SecurityBuffer::new(Vec::with_capacity(1024), BufferType::Token)];
-        let mut builder = self
-            .ntlm
+        let mut builder = ntlm
             .initialize_security_context()
-            .with_credentials_handle(&mut self.credentials_handle)
-            .with_context_requirements(
-                ClientRequestFlags::USE_DCE_STYLE
-                    | ClientRequestFlags::INTEGRITY
-                    | ClientRequestFlags::REPLAY_DETECT
-                    | ClientRequestFlags::SEQUENCE_DETECT
-                    | ClientRequestFlags::ALLOCATE_MEMORY,
-            )
+            .with_credentials_handle(credentials_handle)
+            .with_context_requirements(rpc_context_flags())
             .with_target_data_representation(DataRepresentation::Native)
             .with_input(&mut input_token)
             .with_output(&mut output_token);
 
-        let InitializeSecurityContextResult { status, .. } = self
-            .ntlm
+        let InitializeSecurityContextResult { status, .. } = ntlm
             .initialize_security_context_impl(&mut builder)
             .map_err(|error| Error::custom("initialize rpc ntlm security context", error))?
             .resolve_to_result()
@@ -906,6 +958,14 @@ impl RpcNtlmAuth {
 
         Ok(core::mem::take(&mut output_token[0].buffer))
     }
+}
+
+fn rpc_context_flags() -> ClientRequestFlags {
+    ClientRequestFlags::USE_DCE_STYLE
+        | ClientRequestFlags::INTEGRITY
+        | ClientRequestFlags::REPLAY_DETECT
+        | ClientRequestFlags::SEQUENCE_DETECT
+        | ClientRequestFlags::ALLOCATE_MEMORY
 }
 
 /// An RPC runtime version advertised in a bind rejection.

@@ -6,6 +6,44 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.14.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-acceptor-v0.13.0...ironrdp-acceptor-v0.14.0)] - 2026-12-18
+
+### <!-- 0 -->Security
+
+- The acceptor wipes the credentials given to `Acceptor::new` or `set_credential_list` once it has checked the logon, instead of keeping them for its whole life ([#2746](https://github.com/Devolutions/IronRDP/issues/2746)) ([b974666ad5](https://github.com/Devolutions/IronRDP/commit/b974666ad520b2ec42682960bcf820106c7bba84))
+
+- Move the password cookie out of the decoded Client Info instead of cloning it, so it is wiped on drop ([#2722](https://github.com/Devolutions/IronRDP/issues/2722)) ([482bf8dfc0](https://github.com/Devolutions/IronRDP/commit/482bf8dfc07f221c7be992b8dd860316bb865623))
+
+### <!-- 1 -->Features
+
+- [**breaking**] `AcceptorResult` gains `dynamic_time_zone`, the key name a client supporting Dynamic DST sends, and the acceptor announces `RNS_UD_SC_DYNAMIC_DST_SUPPORTED` to it ([#2716](https://github.com/Devolutions/IronRDP/issues/2716)) ([088d9747aa](https://github.com/Devolutions/IronRDP/commit/088d9747aa074eed9cd0c73d9c9e6c65ab4ee473))
+
+- [**breaking**] `AcceptorResult` gains `client_desktop_size`, the size the client asked for ([#2737](https://github.com/Devolutions/IronRDP/issues/2737)) ([1b70ae7267](https://github.com/Devolutions/IronRDP/commit/1b70ae72678ef913d451441e009a53c108b88839))
+
+- [**breaking**] `AcceptorResult` gains `client_monitors_ex`, the client's Monitor Extended Data ([#2724](https://github.com/Devolutions/IronRDP/issues/2724)) ([0ce5703598](https://github.com/Devolutions/IronRDP/commit/0ce5703598011527e18bd05e77e2c72846208493))
+
+- Add `mark_credssp_as_done_with_credentials`, so an embedder that runs CredSSP itself can report who logged on ([#2727](https://github.com/Devolutions/IronRDP/issues/2727)) ([f8bdbfcbd3](https://github.com/Devolutions/IronRDP/commit/f8bdbfcbd3f4f3584d2fd73c0f8ebcc6d723debf))
+
+- Add `set_honor_client_monitor_layout`, which announces the client's monitor layout after validating its geometry ([#2865](https://github.com/Devolutions/IronRDP/issues/2865)) ([919a2384a5](https://github.com/Devolutions/IronRDP/commit/919a2384a5b69ca43e32a59084328b1a7bfa5d45))
+
+### <!-- 4 -->Bug Fixes
+
+- Answer every failed NLA logon the same way, whatever check refused it ([#2745](https://github.com/Devolutions/IronRDP/issues/2745)) ([a597b880c6](https://github.com/Devolutions/IronRDP/commit/a597b880c6431e0ce2cd8fe44fcf64e9cf194587))
+
+- Add `set_accept_auto_reconnect`; a server that holds no auto-reconnect cookie checks the Client Info credentials instead of leaving the decision to activation ([#2726](https://github.com/Devolutions/IronRDP/issues/2726)) ([d0c86be59f](https://github.com/Devolutions/IronRDP/commit/d0c86be59ff7e3fb39731d7412316d928c935491))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-async` public dependency to 0.14
+
+- [**breaking**] Update `ironrdp-connector` public dependency to 0.14
+
+- [**breaking**] Update `ironrdp-svc` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.12
+
+
+
 ## [[0.13.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-acceptor-v0.12.0...ironrdp-acceptor-v0.13.0)] - 2026-12-11
 
 ### <!-- 1 -->Features

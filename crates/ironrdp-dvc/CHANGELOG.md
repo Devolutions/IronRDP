@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.11.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-dvc-v0.10.1...ironrdp-dvc-v0.11.0)] - 2026-12-18
+
+### <!-- 1 -->Features
+
+- Add `SvcOverDvc` and `svc_messages_to_dvc`, which run a static channel processor over a dynamic channel ([#2731](https://github.com/Devolutions/IronRDP/issues/2731)) ([8eb753d4aa](https://github.com/Devolutions/IronRDP/commit/8eb753d4aa5e9fa9a8dbcca35707e92777788373))
+
+- Add `expect_soft_sync_tunnel` and `settle_soft_sync_tunnel`, which move the dynamic channels onto a UDP tunnel through Soft-Sync ([#2786](https://github.com/Devolutions/IronRDP/issues/2786)) ([87e3b738c4](https://github.com/Devolutions/IronRDP/commit/87e3b738c48ab6e37fbe1a773ca045cd50b66470))
+
+### <!-- 4 -->Bug Fixes
+
+- `DrdynvcServer` ignores a Close for a channel it has not created yet, so a client that closes its previous channels after an auto-reconnect, as FreeRDP does, still gets every channel created ([#2804](https://github.com/Devolutions/IronRDP/issues/2804)) ([cf34eda9af](https://github.com/Devolutions/IronRDP/commit/cf34eda9afff75bfec1261f6f1b2285e12c946df))
+
+- Reassembly of a fragmented message is bounded by default, so a peer can no longer hold a large buffer by declaring a huge total it never sends ([#2593](https://github.com/Devolutions/IronRDP/issues/2593)) ([eba13770dd](https://github.com/Devolutions/IronRDP/commit/eba13770dd5b9a33926d0c4dc18d00435cbc0ed6))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-svc` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.12
+
+
+
 ## [[0.10.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-dvc-v0.10.0...ironrdp-dvc-v0.10.1)] - 2026-12-11
 
 ### <!-- 1 -->Features

@@ -1,0 +1,64 @@
+[package]
+name = "ironrdp-teamsredir-native"
+version = "0.1.0"
+readme = "README.md"
+description = "Native backends for the IronRDP Microsoft Teams media optimization channels"
+edition.workspace = true
+rust-version = "1.94"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+doctest = false
+test = false
+
+[features]
+default = []
+# WebRTC redirection backed by the webrtc-rs stack.
+webrtc = ["dep:webrtc", "dep:rtc", "dep:crc", "dep:tokio", "dep:bytes", "dep:base64", "dep:async-trait"]
+# Microphone capture and remote audio playback in `NativeMedia` through ironrdp-rdpsnd-native, with Opus encoding;
+# without it, `NativeMedia` offers no audio devices.
+audio = ["webrtc", "dep:ironrdp-rdpsnd-native", "dep:ironrdp-rdpsnd", "dep:ironrdp-rdpeai", "dep:opus2"]
+# The WebView call remoting page hosted in WebView2; Windows only.
+webview = ["dep:webview2-com", "dep:windows", "dep:windows-core"]
+
+[dependencies]
+ironrdp-dvc = { version = "0.11", path = "../ironrdp-dvc" } # public
+ironrdp-pdu = { version = "0.12", path = "../ironrdp-pdu" } # public
+ironrdp-svc = { version = "0.11", path = "../ironrdp-svc" } # public
+ironrdp-teamsredir = { version = "0.1.0", path = "../ironrdp-teamsredir" } # public
+tracing = { version = "0.1", features = ["log"] }
+
+async-trait = { version = "0.1", optional = true }
+base64 = { version = "0.22", optional = true }
+bytes = { version = "1", optional = true }
+# Not used directly: a floor for rtc-stun, which uses `crc::Table` but asks only for crc 3.0.1.
+# TODO: drop this dependency once rtc-stun declares crc 3.4 or later itself.
+crc = { version = "3.4", optional = true }
+rtc = { version = "=0.21.4", default-features = false, features = ["crypto-aws-lc-rs"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"], optional = true }
+webrtc = { version = "=0.21.4", default-features = false, features = ["runtime-tokio", "crypto-aws-lc-rs"], optional = true }
+
+ironrdp-rdpeai = { version = "0.4", path = "../ironrdp-rdpeai", optional = true }
+ironrdp-rdpsnd = { version = "0.12", path = "../ironrdp-rdpsnd", optional = true }
+ironrdp-rdpsnd-native = { version = "0.10", path = "../ironrdp-rdpsnd-native", features = ["capture"], optional = true }
+opus2 = { version = "0.4", features = ["bundled"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = { version = "0.39", optional = true }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+], optional = true }
+windows-core = { version = "0.62", optional = true }
+
+[lints]
+workspace = true

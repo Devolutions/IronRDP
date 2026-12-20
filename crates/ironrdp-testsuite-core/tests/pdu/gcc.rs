@@ -1145,6 +1145,14 @@ fn from_buffer_correctly_parses_conference_create_response() {
     assert_eq!(*CONFERENCE_CREATE_RESPONSE, decode(buffer.as_slice()).unwrap());
 }
 
+// oracle: spec MS-RDPBCGR §4.1.4 (ConferenceCreateResponse::nodeID = 0x760a + 1001 = 30218 + 1001 = 31219)
+#[test]
+fn decoded_conference_create_response_reports_its_node_id() {
+    let response: ConferenceCreateResponse = decode(CONFERENCE_CREATE_RESPONSE_BUFFER.as_slice()).unwrap();
+
+    assert_eq!(response.user_id(), 31219);
+}
+
 #[test]
 fn to_buffer_correctly_serializes_conference_create_response() {
     let data = CONFERENCE_CREATE_RESPONSE.clone();
@@ -1197,4 +1205,146 @@ fn client_core_data_with_unpaired_optional_fields_is_rejected() {
             );
         }
     }
+}
+
+fn read_per_length(buf: &[u8]) -> (usize, usize) {
+    if buf[0] & 0x80 != 0 {
+        let len = (usize::from(buf[0] & !0x80) << 8) | usize::from(buf[1]);
+        (len, 2)
+    } else {
+        (usize::from(buf[0]), 1)
+    }
+}
+
+fn minimal_client_gcc_blocks() -> ClientGccBlocks {
+    let mut blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
+    blocks.network = None;
+    blocks
+}
+
+// oracle: spec MS-RDPBCGR §2.2.1.3, §3.3.5.3.3; ITU-T T.124 §8.7, §9.5, §9.6
+// oracle: property round-trip
+#[rstest::rstest]
+#[case::minimal(minimal_client_gcc_blocks())]
+#[case::without_optional_fields(CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone())]
+#[case::with_cluster(CLIENT_GCC_WITH_CLUSTER_OPTIONAL_FIELD.clone())]
+#[case::with_all_optional_fields(CLIENT_GCC_WITH_ALL_OPTIONAL_FIELDS.clone())]
+fn conference_create_request_connect_pdu_length_matches_encoded_payload(#[case] blocks: ClientGccBlocks) {
+    let user_data_expected_len = blocks.size();
+    let request = ConferenceCreateRequest::new(blocks).unwrap();
+    let encoded = encode_vec(&request).unwrap();
+
+    assert_eq!(encoded.len(), request.size());
+    // Offset 0..7 holds ConnectData::Key choice (1 byte) and T.124 OID (6 bytes).
+    assert_eq!(&encoded[..7], &[0x00, 0x05, 0x00, 0x14, 0x7c, 0x00, 0x01]);
+
+    let (connect_pdu_len, connect_pdu_len_size) = read_per_length(&encoded[7..]);
+    let connect_pdu_payload = &encoded[7 + connect_pdu_len_size..];
+    assert_eq!(connect_pdu_len, connect_pdu_payload.len());
+
+    // First 12 bytes of connectPDU payload are fixed GCC headers ending with "Duca".
+    assert_eq!(
+        &connect_pdu_payload[..12],
+        &[0x00, 0x08, 0x00, 0x10, 0x00, 0x01, 0xc0, 0x00, 0x44, 0x75, 0x63, 0x61]
+    );
+
+    let (user_data_len, user_data_len_size) = read_per_length(&connect_pdu_payload[12..]);
+    assert_eq!(user_data_len, user_data_expected_len);
+    assert_eq!(connect_pdu_len, 12 + user_data_len_size + user_data_len);
+
+    let decoded: ConferenceCreateRequest = decode(&encoded).unwrap();
+    assert_eq!(decoded, request);
+}
+
+// oracle: regression #2684 (WALLIX Bastion / Redemption rejects 286-byte userData when connectPDU announces 298 instead of 300)
+// oracle: spec MS-RDPBCGR §2.2.1.3, §3.3.5.3.3
+#[test]
+fn conference_create_request_wallix_286_byte_user_data_announces_300_byte_connect_pdu() {
+    // Core (4 + 128 + 2 = 134) + security (4 + 8 = 12) + network (4 + 4 + 11 * 12 = 140) = 286.
+    let mut blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
+    blocks.core.optional_data = ClientCoreOptionalData {
+        post_beta2_color_depth: Some(ColorDepth::Bpp8),
+        ..ClientCoreOptionalData::default()
+    };
+    blocks.network = Some(ClientNetworkData {
+        channels: vec![
+            ChannelDef {
+                name: ChannelName::from_static(b"rdpdr\0\0\0"),
+                options: ChannelOptions::INITIALIZED,
+            };
+            11
+        ],
+    });
+    assert_eq!(blocks.size(), 286);
+
+    let request = ConferenceCreateRequest::new(blocks).unwrap();
+    let encoded = encode_vec(&request).unwrap();
+
+    assert_eq!(encoded.len(), request.size());
+    // ConnectData::connectPDU PER length encodes 300 (12 + 2 + 286) as 0x81 0x2c.
+    assert_eq!(&encoded[7..9], &[0x81, 0x2c]);
+    assert_eq!(read_per_length(&encoded[7..]), (300, 2));
+    assert_eq!(encoded.len() - 9, 300);
+    assert_eq!(read_per_length(&encoded[21..]), (286, 2));
+}
+
+// oracle: regression #2684 (older IronRDP clients wrote 0x81 0x28 = 296 instead of 0x81 0x2a = 298; decoding must remain tolerant)
+#[test]
+fn conference_create_request_decodes_legacy_short_connect_pdu_length() {
+    let mut legacy = CONFERENCE_CREATE_REQUEST_BUFFER;
+    legacy[7] = 0x81;
+    legacy[8] = 0x28;
+
+    let decoded: ConferenceCreateRequest = decode(legacy.as_slice()).unwrap();
+    assert_eq!(decoded, *CONFERENCE_CREATE_REQUEST);
+}
+
+// oracle: mutant leaving the old `gcc_blocks.size() <= u16::MAX - 12` invariant
+// in `ConferenceCreateRequest::new` accepts 65522-byte blocks whose encoded connectPDU
+// length is 65536 (> u16::MAX), causing `ConferenceCreateRequest::size()` to panic.
+#[test]
+fn conference_create_request_rejects_gcc_blocks_exceeding_u16_connect_pdu_length() {
+    let mut blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
+    blocks.core.optional_data = ClientCoreOptionalData {
+        post_beta2_color_depth: Some(ColorDepth::Bpp8),
+        client_product_id: Some(1),
+        serial_number: Some(0),
+        ..ClientCoreOptionalData::default()
+    };
+    blocks.network = Some(ClientNetworkData {
+        channels: vec![
+            ChannelDef {
+                name: ChannelName::from_static(b"rdpdr\0\0\0"),
+                options: ChannelOptions::INITIALIZED,
+            };
+            5444
+        ],
+    });
+    blocks.monitor = Some(ClientMonitorData {
+        monitors: vec![Monitor {
+            left: 0,
+            top: 0,
+            right: 1919,
+            bottom: 1079,
+            flags: MonitorFlags::PRIMARY,
+        }],
+    });
+    // Core (140) + security (12) + network (65336) + monitor (32) = 65520 -> connectPDU = 65534 <= u16::MAX.
+    assert_eq!(blocks.size(), 65520);
+    let ok_request = ConferenceCreateRequest::new(blocks.clone()).unwrap();
+    let expected_size = 1 /* ConnectData::Key choice */
+        + 6 /* T.124 OID */
+        + 2 /* ConnectData::connectPDU PER length */
+        + 12 /* ConnectGCCPDU header through H.221 key */
+        + 2 /* UserData PER length */
+        + 65520; /* UserData blocks */
+    assert_eq!(ok_request.size(), expected_size);
+
+    // Adding high_color_depth (+2 bytes) yields 65522 -> connectPDU = 65536 > u16::MAX.
+    blocks.core.optional_data.high_color_depth = Some(HighColorDepth::Bpp24);
+    assert_eq!(blocks.size(), 65522);
+    let Err(err) = ConferenceCreateRequest::new(blocks) else {
+        panic!("expected InvalidField error when connectPDU length exceeds u16::MAX");
+    };
+    assert!(matches!(err.kind(), DecodeErrorKind::InvalidField { .. }));
 }

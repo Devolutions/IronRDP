@@ -18,7 +18,7 @@ pub use client::{
 };
 pub use pdu::{
     Attachment, Attestation, CTAPCLT_UV_NOT_REQUIRED_FLAG, CTAPCLT_UV_PREFERRED_FLAG, CTAPCLT_UV_REQUIRED_FLAG,
-    DeviceInfo, E_ABORT, E_BUSY, E_FAIL, E_INVALIDARG, E_NOTIMPL, RdpewaRequest, RdpewaResponse, RpcCommand, S_OK,
-    UserVerification, WebAuthnPara, WebAuthnRequestBody, WebAuthnResponsePayload, WebAuthnSubcommand,
+    CredentialMetadata, DeviceInfo, E_ABORT, E_BUSY, E_FAIL, E_INVALIDARG, E_NOTIMPL, RdpewaRequest, RdpewaResponse,
+    RpcCommand, S_OK, UserVerification, WebAuthnPara, WebAuthnRequestBody, WebAuthnResponsePayload, WebAuthnSubcommand,
 };
 pub use server::{RdpewaServer, RdpewaServerRpc, RdpewaWebAuthnRequest};

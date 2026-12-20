@@ -7,7 +7,7 @@
 //! `ironrdp-fuzzing`, which does not depend on `ironrdp-connector`.
 //!
 //! The framing, parsing, and assertion helpers are public so that the same exchange can run over other
-//! TLS transports, such as the TLS tunnel of the `Microsoft::Windows::RDS::InteractiveEntraAuth` dynamic channel.
+//! TLS transports, such as the TLS tunnel of the `Microsoft::Windows::RDS::WebSignInRedirection` dynamic channel.
 //!
 //! [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
 

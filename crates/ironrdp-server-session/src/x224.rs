@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::vec;
@@ -21,7 +22,7 @@ use ironrdp_pdu::x224::X224;
 use ironrdp_svc::{
     StaticChannelId, StaticChannelSet, SvcMessage, SvcProcessor, SvcProcessorMessages, server_encode_svc_messages,
 };
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::ainput::AInputHandler;
 use crate::autodetect::{self, AutoDetectManager, AutoDetectOutcome, RTT_PROBE_MAX_AGE_MS};
@@ -388,7 +389,10 @@ impl Processor {
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
     pub(crate) fn encode_server_redirection(&self, redirection: ServerRedirectionPdu) -> ServerSessionResult<Vec<u8>> {
-        self.encode_share_control(ShareControlPdu::ServerRedirect(redirection), self.user_channel_id)
+        self.encode_share_control(
+            ShareControlPdu::ServerRedirect(Box::new(redirection)),
+            self.user_channel_id,
+        )
     }
 
     /// Encodes a Server Deactivate All PDU ([MS-RDPBCGR] 2.2.3.1), which starts a
@@ -424,6 +428,12 @@ impl Processor {
         };
         let user_data = encode_vec(&pdu).map_err(ServerSessionError::encode)?.into();
         encode_send_data_indication(self.user_channel_id, message_channel_id, user_data).map(Some)
+    }
+
+    /// Whether [`drive_autodetect`](Self::drive_autodetect) has requests to send: Auto-detect is on and the client
+    /// joined the MCS message channel they ride.
+    pub(crate) fn can_drive_autodetect(&self) -> bool {
+        self.autodetect.is_some() && self.message_channel_id.is_some()
     }
 
     /// Encodes the auto-detect requests due at an RTT probe tick, in the order they are sent: the
@@ -498,6 +508,18 @@ impl Processor {
         messages: Vec<SvcMessage>,
         now: MonotonicInstant,
     ) -> ServerSessionResult<Vec<ServerActiveStageOutput>> {
+        self.encode_egfx_messages_with_udp_channels(egfx_channel_id, &[], messages, now)
+    }
+
+    /// Like [`Self::encode_egfx_messages`], and the one Soft-Sync request also moves `udp_channels`.
+    /// The method of the same name on [`crate::ServerActiveStage`] documents that request and what a caller has to do.
+    pub(crate) fn encode_egfx_messages_with_udp_channels(
+        &mut self,
+        egfx_channel_id: Option<u32>,
+        udp_channels: &[u32],
+        messages: Vec<SvcMessage>,
+        now: MonotonicInstant,
+    ) -> ServerSessionResult<Vec<ServerActiveStageOutput>> {
         let drdynvc_channel_id = self
             .get_channel_id_by_type::<DrdynvcServer>()
             .ok_or_else(|| ServerSessionError::general("DRDYNVC channel not found"))?;
@@ -526,15 +548,35 @@ impl Processor {
             // to migrate it. "Already requested" (a previous batch already
             // asked) and "channel not open" (raced with the client closing
             // it) are both expected steady-state outcomes here, not errors.
-            match drdynvc.request_reliable_udp(vec![egfx_dvc_id]) {
+            // The request has one list.
+            // `request_reliable_udp` refuses a duplicate ID in it and a channel that is not open.
+            // Either would fail the whole request and keep EGFX on TCP.
+            let mut channel_ids = vec![egfx_dvc_id];
+            for id in udp_channels.iter().copied() {
+                if !channel_ids.contains(&id) && drdynvc.is_channel_opened(id) {
+                    channel_ids.push(id);
+                }
+            }
+            match drdynvc.request_reliable_udp(channel_ids.clone()) {
                 Ok(request) => {
                     let data = server_encode_svc_messages(vec![request], drdynvc_channel_id, user_channel_id)
                         .map_err(ServerSessionError::encode)?;
                     outputs.push(ServerActiveStageOutput::ResponseFrame(data));
                     debug!(
-                        egfx_dvc_id,
-                        "Soft-Sync request issued, asking to move EGFX to reliable UDP"
+                        ?channel_ids,
+                        "Soft-Sync request issued, asking to move EGFX and the other listed channels to reliable UDP"
                     );
+                    let left_out: Vec<u32> = udp_channels
+                        .iter()
+                        .copied()
+                        .filter(|id| !channel_ids.contains(id))
+                        .collect();
+                    if !left_out.is_empty() {
+                        info!(
+                            ?left_out,
+                            "Channels that were not open when the Soft-Sync request was made stay on TCP for this connection"
+                        );
+                    }
                 }
                 Err(error) => trace!(%error, "No Soft-Sync request sent"),
             }
@@ -683,6 +725,20 @@ impl Processor {
         };
         let user_data = encode_vec(&pdu).map_err(ServerSessionError::encode)?.into();
         encode_send_data_indication(self.user_channel_id, self.io_channel_id, user_data)
+    }
+
+    /// Encodes DRDYNVC messages a dynamic channel produced on its own, an audio wave for one.
+    /// Each Data PDU of a channel moved onto the UDP tunnel is routed there, and the rest go over TCP.
+    ///
+    /// INVARIANT: The TCP messages of one call come back in one `ResponseFrame`, after the `TunnelData` outputs.
+    pub(crate) fn encode_dvc_messages(
+        &mut self,
+        messages: Vec<SvcMessage>,
+    ) -> ServerSessionResult<Vec<ServerActiveStageOutput>> {
+        let channel_id = self
+            .get_channel_id_by_type::<DrdynvcServer>()
+            .ok_or_else(|| ServerSessionError::general("DRDYNVC channel not found"))?;
+        self.encode_drdynvc_output(channel_id, messages)
     }
 
     /// Encodes the DRDYNVC messages that answer a DRDYNVC PDU, routing each Data PDU of a

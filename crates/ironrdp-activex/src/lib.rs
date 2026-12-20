@@ -50,9 +50,17 @@ mod registration;
 #[cfg(windows)]
 mod rpc;
 #[cfg(windows)]
+mod stock_state;
+#[cfg(windows)]
 mod touch;
 #[cfg(windows)]
 mod trust;
+
+// On 32-bit Windows, windows-rs aliases SetWindowLongPtrW to SetWindowLongW, which takes i32.
+#[cfg(all(windows, target_pointer_width = "32"))]
+type WindowLongPtr = i32;
+#[cfg(all(windows, target_pointer_width = "64"))]
+type WindowLongPtr = isize;
 
 #[cfg(windows)]
 pub use com::{

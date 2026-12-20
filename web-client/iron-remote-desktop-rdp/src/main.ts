@@ -164,6 +164,19 @@ export function enableServerPointer(enable: boolean): Extension {
     return new Extension('enable_server_pointer', enable);
 }
 
+/**
+ * Negotiate RDP bulk compression (MPPC 64K): the server compresses what it sends and the client decompresses it.
+ * Fewer bytes cross the WebSocket and any proxy, for some CPU in the browser.
+ *
+ * Only display updates are decompressed.
+ * A server may also compress static virtual channel data (clipboard, dynamic channels, device redirection), which then
+ * reaches the channels undecoded.
+ * A Windows 11 server compressed none of it in testing.
+ */
+export function enableCompression(enable: boolean): Extension {
+    return new Extension('enable_compression', enable);
+}
+
 export function legacyGraphics(enable: boolean): Extension {
     return new Extension('legacy_graphics', enable);
 }
@@ -340,6 +353,13 @@ export function railExecute(app: RemoteApp): Extension {
     return new Extension('rail_execute', { ...app });
 }
 
+// --- Session statistics ---
+
+/** Asks the session for its figures so far, through `invokeExtension`: see README.md, Session statistics. */
+export function stats(): Extension {
+    return new Extension('stats', null);
+}
+
 // --- RDCleanPath ---
 
 export { RDCleanPathErrorCode } from './RDCleanPathErrorCode';
@@ -388,6 +408,8 @@ export {
     drives,
     driveRequestCallback,
     driveReply,
+    addDrive,
+    removeDrive,
 } from './extensions';
 export type { RedirectedDrive, DriveRequest, DriveReply, DriveFileInfo } from './extensions';
 export type { PrintJobStreamCallbacks, RedirectedPrinter } from './extensions';

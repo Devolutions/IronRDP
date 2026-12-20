@@ -13,23 +13,51 @@ pub mod addins;
 pub mod assistance;
 #[cfg(feature = "sound")]
 pub mod audio;
+#[cfg(feature = "audio-endpoints")]
+pub mod audio_endpoints;
 #[cfg(all(feature = "gateway", feature = "entra-auth"))]
 pub mod avd;
+// Its helpers are public only for the shared integration tests.
+#[cfg(all(feature = "avd-directstream", feature = "__test"))]
+#[doc(hidden)]
+pub mod avd_directstream;
+#[cfg(all(feature = "avd-directstream", not(feature = "__test")))]
+mod avd_directstream;
+// Its helpers are public only for the shared integration tests.
+#[cfg(all(feature = "avd-nano", feature = "__test"))]
+#[doc(hidden)]
+pub mod avd_nano;
+#[cfg(all(feature = "avd-nano", not(feature = "__test")))]
+mod avd_nano;
+#[cfg(feature = "nano-side")]
+pub mod avd_nano_side;
 #[cfg(feature = "camera")]
 pub mod camera;
 #[cfg(feature = "cloud")]
 pub mod cloud;
+#[cfg(feature = "w365")]
+pub mod cloud_pc_policy;
 pub mod config;
+#[cfg(feature = "dsgfx")]
+pub mod dsgfx;
+#[cfg(all(windows, feature = "easy-print"))]
+mod easy_print;
 pub mod egfx_cache;
 #[cfg(feature = "entra-auth")]
 pub mod entra;
+#[cfg(any(feature = "video", feature = "teams-webrtc"))]
+mod geometry;
 pub mod h264;
 #[cfg(windows)]
 mod hvsocket;
 #[cfg(feature = "entra-auth")]
 pub mod interactive_entra;
+#[cfg(any(feature = "tsmf", feature = "mmr"))]
+pub mod media_redirection;
 #[cfg(feature = "multipoint")]
 pub mod multipoint;
+#[cfg(feature = "nano")]
+pub mod nano_bridge;
 
 // Only the interactive Entra tests use rstest.
 #[cfg(all(test, not(feature = "entra-auth")))]
@@ -41,14 +69,51 @@ pub use ironrdp_rail::client as rail;
 #[cfg(feature = "rail-dvc")]
 mod rail_dvc;
 pub mod rdp;
+#[cfg(feature = "rdsext")]
+pub mod rdsext;
+#[cfg(feature = "rdsredir")]
+pub mod rdsredir;
+#[cfg(any(feature = "teams-webrtc", feature = "teams-webview", feature = "teams-slimcore"))]
+pub mod teams;
 #[cfg(feature = "telemetry")]
 pub mod telemetry;
 #[cfg(feature = "text-input")]
 mod text_input;
+#[cfg(feature = "twain")]
+mod twain;
 #[cfg(feature = "video")]
 pub mod video;
 #[cfg(all(windows, feature = "wslg"))]
 mod wslg;
+
+/// The error the session ends with after reading a frame failed with `error`: `Ok` when it reconnects, if it can.
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_read_frame_failure(
+    error: std::io::Error,
+) -> Result<ironrdp_session::SessionError, ironrdp_session::SessionError> {
+    rdp::ReadFailure::of(&error).end("read frame", error)
+}
+
+/// The error the session ends with after a step of the deactivation-reactivation sequence failed with `error`: `Ok`
+/// when it reconnects, if it can.
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_reactivation_step_failure(
+    error: ironrdp_connector::ConnectorError,
+) -> Result<ironrdp_session::SessionError, ironrdp_session::SessionError> {
+    rdp::ReadFailure::in_chain(&error).end("read deactivation-reactivation sequence step", error)
+}
+
+/// The error the session ends with after a transport failure `error`, such as a failed write: `Ok` when it
+/// reconnects, if it can.
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_transport_failure(
+    error: ironrdp_session::SessionError,
+) -> Result<ironrdp_session::SessionError, ironrdp_session::SessionError> {
+    rdp::transport_failure_end(error)
+}
 
 #[cfg(feature = "__test")]
 #[doc(hidden)]
@@ -79,6 +144,98 @@ pub fn __test_wslg_presenter(
     Box::new(wslg::SharedMemoryPresenter::new(directory.to_owned(), output))
 }
 
+/// Reads the ShellExecute redirection rules of a broker's `shellExecuteRedirectionClientSettings` object.
+#[cfg(all(
+    feature = "__test",
+    feature = "rdsredir",
+    feature = "gateway",
+    feature = "entra-auth"
+))]
+#[doc(hidden)]
+pub fn __test_broker_allow_list(settings: &serde_json::Value) -> Vec<String> {
+    rdsredir::broker_allow_list(settings)
+}
+
+/// Registers the geometry tracking channel on `drdynvc` as a session with Teams WebRTC redirection does: `tracked`
+/// receives the mappings as they place Teams video elements, and each of `observers` sees every mapping change.
+#[cfg(all(feature = "__test", feature = "teams-webrtc"))]
+#[doc(hidden)]
+pub fn __test_attach_geometry(
+    drdynvc: ironrdp_dvc::DrdynvcClient,
+    tracked: Option<teams::VideoGeometry>,
+    observers: Vec<ironrdp_rdpegt::GeometryObserver>,
+) -> ironrdp_dvc::DrdynvcClient {
+    let hub = geometry::GeometryHub::default();
+    if let Some(tracked) = tracked {
+        hub.subscribe(teams::geometry_subscriber(tracked));
+    }
+    for observer in observers {
+        hub.subscribe(observer);
+    }
+    hub.attach(drdynvc)
+}
+
+/// The renderer a session with Teams WebRTC redirection hands the video of its elements to, which forwards it to
+/// `output` as [`rdp::RdpOutputEvent::TeamsVideo`] events.
+#[cfg(all(feature = "__test", feature = "teams-webrtc"))]
+#[doc(hidden)]
+pub fn __test_teams_video_renderer(
+    output: output_channel::OutputEventSender,
+) -> std::sync::Arc<dyn teams::VideoRenderer> {
+    teams::video_renderer(&output)
+}
+
+/// Queues the messages for the engine events of a TSMF poll as the session loop does, and returns the queue.
+#[cfg(all(feature = "__test", feature = "tsmf"))]
+#[doc(hidden)]
+pub fn __test_queue_tsmf_events(
+    session: ironrdp_rdpev::TsmfSession,
+    player: ironrdp_rdpev_native::tsmf::TsmfPlayer,
+    events: Vec<ironrdp_rdpev_native::engine::EngineEvent<ironrdp_rdpev::pdu::Guid>>,
+) -> ironrdp_rdpev::PendingMessages {
+    media_redirection::__test_queue_tsmf_events(session, player, events)
+}
+
+/// Creates the processor of each opening of the multimedia redirection channel as the session does, on `backend`
+/// without audio, with the player of its renderers.
+#[cfg(all(feature = "__test", feature = "mmr"))]
+#[doc(hidden)]
+pub fn __test_mmr_channels(
+    backend: std::sync::Arc<dyn ironrdp_rdpev_native::engine::DecoderBackend>,
+) -> impl FnMut() -> (Box<dyn ironrdp_dvc::DvcProcessor>, ironrdp_rdpev_native::mmr::MmrPlayer) {
+    let mut channels = media_redirection::mmr::channels(backend, None);
+    move || {
+        let channel = channels();
+        let player = channel.player.clone();
+        (Box::new(channel), player)
+    }
+}
+
+/// Returns the IDs in the set of open multimedia redirection channels that the session loop polls, as the processor
+/// of one opening of the channel keeps it with the others, or `None` when `channel` is not such a processor.
+#[cfg(all(feature = "__test", feature = "mmr"))]
+#[doc(hidden)]
+pub fn __test_mmr_open_channels(channel: &dyn ironrdp_dvc::DvcProcessor) -> Option<Vec<u32>> {
+    let channel = ironrdp_core::AsAny::as_any(channel).downcast_ref::<media_redirection::mmr::MmrChannel>()?;
+    let open = channel.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(open.iter().copied().collect())
+}
+
+/// Runs the session loop's media step for one multimedia redirection channel on a 10 by 10 desktop: shows what is due
+/// at `now` and moves the requests that wait into `dvc_batch` when it holds no messages.
+///
+/// Returns whether `dvc_batch` now holds them, or `None` when `channel` is not a multimedia redirection channel.
+#[cfg(all(feature = "__test", feature = "mmr"))]
+#[doc(hidden)]
+pub fn __test_mmr_present(
+    channel: &mut dyn ironrdp_dvc::DvcProcessor,
+    now: std::time::Instant,
+    dvc_batch: &mut Option<ironrdp_dvc::DvcMessageBatch>,
+) -> Option<bool> {
+    let channel = ironrdp_core::AsAny::as_any_mut(channel).downcast_mut::<media_redirection::mmr::MmrChannel>()?;
+    Some(media_redirection::mmr::present(channel, now, 10, 10, dvc_batch).1)
+}
+
 #[cfg(feature = "__test")]
 #[doc(hidden)]
 pub fn __test_reconnect_through_broker(config: &mut config::Config) -> bool {
@@ -92,6 +249,16 @@ pub fn __test_build_connector(
     auto_reconnect_cookie: Option<&ironrdp_pdu::rdp::session_info::ServerAutoReconnect>,
 ) -> ironrdp_connector::ConnectorResult<ironrdp_connector::ClientConnector> {
     rdp::__test_build_connector(config, auto_reconnect_cookie)
+}
+
+/// Builds the connector as [`__test_build_connector`] does, with `rdpdr_factory` building the RDPDR backends.
+#[cfg(all(feature = "__test", feature = "rdpdr"))]
+#[doc(hidden)]
+pub fn __test_build_connector_with_rdpdr(
+    config: &config::Config,
+    rdpdr_factory: Box<dyn ironrdp_rdpdr::RdpdrBackendFactory + Send>,
+) -> ironrdp_connector::ConnectorResult<ironrdp_connector::ClientConnector> {
+    rdp::__test_build_connector_with_rdpdr(config, rdpdr_factory)
 }
 
 /// Builds the connector as [`__test_build_connector`] does, with `cliprdr_factory` building the clipboard backends.
@@ -152,6 +319,20 @@ pub fn __test_pump_rail_dvc(
     Ok((dvc_batch, outputs))
 }
 
+/// Processes RAIL desktop synchronization orders as the active session does and returns the dynamic channel batch,
+/// if any, and the stage outputs.
+#[cfg(all(feature = "__test", feature = "rail-dvc"))]
+#[doc(hidden)]
+pub fn __test_rail_desktop_orders(
+    active_stage: &mut ironrdp_session::ActiveStage,
+    orders: Vec<ironrdp_pdu::window::WindowingOrder>,
+) -> ironrdp_session::SessionResult<(
+    Option<ironrdp_dvc::DvcMessageBatch>,
+    Vec<ironrdp_session::ActiveStageOutput>,
+)> {
+    rdp::__test_rail_desktop_orders(active_stage, orders)
+}
+
 /// An input channel whose queue of ordered protocol events, which Remote Assistance control requests use, stays open.
 #[cfg(feature = "__test")]
 #[doc(hidden)]
@@ -160,6 +341,19 @@ pub fn __test_ordered_input_channel() -> (
     tokio::sync::mpsc::UnboundedReceiver<rdp::RdpInputEvent>,
 ) {
     rdp::__test_ordered_input_channel()
+}
+
+/// Creates the processor of one TWAIN channel instance with the handler `make_handler` builds around its responder,
+/// and returns it with the receiver of the input events the responder queues for the session.
+#[cfg(all(feature = "__test", feature = "twain"))]
+#[doc(hidden)]
+pub fn __test_twain_channel(
+    make_handler: impl FnOnce(ironrdp_rdptwain_native::TwainResponder) -> Box<dyn ironrdp_rdptwain::TwainHandler>,
+) -> (
+    Box<dyn ironrdp_dvc::DvcProcessor>,
+    tokio::sync::mpsc::Receiver<rdp::RdpInputEvent>,
+) {
+    rdp::__test_twain_channel(make_handler)
 }
 
 /// Opens the TCP connection to a Remote Assistance novice as the client does, racing `addresses`.

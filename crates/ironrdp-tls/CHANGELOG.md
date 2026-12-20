@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.3.2](https://github.com/Devolutions/IronRDP/compare/ironrdp-tls-v0.3.1...ironrdp-tls-v0.3.2)] - 2026-12-18
+
+### <!-- 4 -->Bug Fixes
+
+- `rustls_client_config` passes the provider of the `rustls-aws-lc-rs` or `rustls-ring` feature to rustls instead of installing it as the process default, so it no longer panics when another dependency compiles a second provider into rustls, and it builds without deprecation warnings against rustls 0.23.49 ([#2729](https://github.com/Devolutions/IronRDP/issues/2729)) ([e316fc03b7](https://github.com/Devolutions/IronRDP/commit/e316fc03b71f513472937360e9bd21d26c3edcac))
+
+
+
 ## [[0.3.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-tls-v0.3.0...ironrdp-tls-v0.3.1)] - 2026-12-11
 
 ### <!-- 6 -->Documentation

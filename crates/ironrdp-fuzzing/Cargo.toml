@@ -14,6 +14,7 @@ arbitrary = { version = "1", features = ["derive"] }
 ironrdp-bulk.path = "../ironrdp-bulk"
 ironrdp-core.path = "../ironrdp-core"
 ironrdp-graphics.path = "../ironrdp-graphics"
+ironrdp-keyboard-layout.path = "../ironrdp-keyboard-layout"
 ironrdp-pdu.path = "../ironrdp-pdu"
 ironrdp-cliprdr.path = "../ironrdp-cliprdr"
 ironrdp-rdpdr.path = "../ironrdp-rdpdr"
@@ -28,6 +29,7 @@ ironrdp-assistance.path = "../ironrdp-assistance"
 ironrdp-egfx = { path = "../ironrdp-egfx", features = ["arbitrary"] }
 ironrdp-svc.path = "../ironrdp-svc"
 ironrdp-rdpel.path = "../ironrdp-rdpel"
+ironrdp-rdpewa.path = "../ironrdp-rdpewa"
 ironrdp-rdpet.path = "../ironrdp-rdpet"
 ironrdp-rdpemsc.path = "../ironrdp-rdpemsc"
 ironrdp-gfxredir.path = "../ironrdp-gfxredir"
@@ -35,9 +37,27 @@ ironrdp-rdpetxt = { path = "../ironrdp-rdpetxt", default-features = false }
 ironrdp-rdpadrv.path = "../ironrdp-rdpadrv"
 ironrdp-rdpeci.path = "../ironrdp-rdpeci"
 ironrdp-rdpepnp.path = "../ironrdp-rdpepnp"
-ironrdp-rdpear = { version = "0.1.0", path = "../ironrdp-rdpear" }
+ironrdp-rdpear = { version = "0.2.0", path = "../ironrdp-rdpear" }
 ironrdp-w365.path = "../ironrdp-w365"
+ironrdp-rdpaudio.path = "../ironrdp-rdpaudio"
+ironrdp-rdptwain.path = "../ironrdp-rdptwain"
 ironrdp-rail.path = "../ironrdp-rail"
+ironrdp-teamsredir.path = "../ironrdp-teamsredir"
+ironrdp-rdpexps.path = "../ironrdp-rdpexps"
+ironrdp-rdsext.path = "../ironrdp-rdsext"
+ironrdp-rdpev.path = "../ironrdp-rdpev"
+ironrdp-rdpev-native = { path = "../ironrdp-rdpev-native", features = ["mmr", "__test"], optional = true }
+ironrdp-rdpnano = { path = "../ironrdp-rdpnano", features = ["srtp"] }
+ironrdp-rdpnano-tokio.path = "../ironrdp-rdpnano-tokio"
+ironrdp-directstream.path = "../ironrdp-directstream"
+ironrdp-rdpsec.path = "../ironrdp-rdpsec"
+ironrdp-srtp.path = "../ironrdp-srtp"
+serde_json = "1"
+ironrdp-mmr.path = "../ironrdp-mmr"
+
+[features]
+# The oracles of the media handlers of ironrdp-rdpev-native, whose engine runs on the system clock.
+rdpev-native = ["dep:ironrdp-rdpev-native"]
 
 [lints]
 workspace = true

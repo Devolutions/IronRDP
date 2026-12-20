@@ -11,6 +11,7 @@ use ironrdp_connector::{
 };
 use ironrdp_core::{WriteBuf, other_err};
 use ironrdp_pdu::PduHint;
+use picky_krb::gss_api::NegTokenTarg1;
 use tracing::debug;
 
 /// Selects the authentication provider used inside CredSSP.
@@ -51,7 +52,8 @@ impl PduHint for CredsspTsRequestHint {
 /// Start of an NTLM message that is not wrapped in SPNEGO ([MS-NLMP] 2.2.1.1).
 const NTLM_SIGNATURE: &[u8] = b"NTLMSSP\0";
 
-/// NTSTATUS code sent to the client in `TsRequest.errorCode` when CredSSP fails ([MS-CSSP] 2.2.1).
+/// NTSTATUS code sent to the client in `TsRequest.errorCode` when CredSSP fails before the client's NTLM
+/// AUTHENTICATE ([MS-CSSP] 2.2.1); from the AUTHENTICATE on, see [`logon_failure`].
 ///
 /// The sspi crate derives the code from the SSPI error, which is not an NTSTATUS value.
 /// A wrong password or an unknown user is reported as STATUS_LOGON_FAILURE, as Windows does,
@@ -66,6 +68,40 @@ fn client_error_code(error: &sspi::Error) -> Option<NStatusCode> {
     }
 }
 
+/// The answer to every failure once the client has sent its NTLM AUTHENTICATE: STATUS_LOGON_FAILURE and nothing
+/// else, so that it tells neither whether the account exists nor which check refused the logon.
+fn logon_failure() -> TsRequest {
+    TsRequest {
+        error_code: Some(NStatusCode::LOGON_FAILURE),
+        ..TsRequest::default()
+    }
+}
+
+/// Whether a client's negoToken is the NTLM AUTHENTICATE message ([\[MS-NLMP\] 2.2.1.3] AUTHENTICATE_MESSAGE), bare
+/// or as the responseToken of an SPNEGO NegTokenResp ([RFC 4178] section 4.2.2, "negTokenResp").
+///
+/// [\[MS-NLMP\] 2.2.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/033d32cc-88f9-4483-9bf2-b273055038ce
+/// [RFC 4178]: https://datatracker.ietf.org/doc/html/rfc4178#section-4.2.2
+fn is_ntlm_authenticate(nego_token: &[u8]) -> bool {
+    let has_authenticate_type = |message: &[u8]| message.get(8..12) == Some(&[3, 0, 0, 0]);
+    if nego_token.starts_with(NTLM_SIGNATURE) {
+        return has_authenticate_type(nego_token);
+    }
+    picky_asn1_der::from_bytes::<NegTokenTarg1>(nego_token)
+        .ok()
+        .and_then(|response| response.0.response_token.0)
+        .is_some_and(|token| token.0.0.starts_with(NTLM_SIGNATURE) && has_authenticate_type(&token.0.0))
+}
+
+/// Whether `nego_token` counts as the NTLM AUTHENTICATE, as `is_authenticate` recognises it.
+///
+/// Like sspi's own parsing, which runs inside the generator, a panic here must not end the process.
+/// A token that panics the parser counts as the AUTHENTICATE: the failure it leads to then gets the answer that
+/// tells the client the least.
+fn counts_as_authenticate(nego_token: Option<&[u8]>, is_authenticate: fn(&[u8]) -> bool) -> bool {
+    std::panic::catch_unwind(|| nego_token.is_some_and(is_authenticate)).unwrap_or(true)
+}
+
 pub type CredsspProcessGenerator<'a> =
     Generator<'a, NetworkRequest, sspi::Result<Vec<u8>>, Result<ServerState, ServerError>>;
 
@@ -76,6 +112,8 @@ pub struct CredsspSequence<'a> {
     /// Boxed so that the futures holding a `CredsspSequence` stay small.
     bare_ntlm_server: Option<Box<CredSspServer<CredentialsProxyImpl<'a>>>>,
     state: CredsspState,
+    /// Whether the client has sent its NTLM AUTHENTICATE, after which every failure gets [`logon_failure`].
+    authenticate_received: bool,
 }
 
 #[derive(Debug)]
@@ -272,6 +310,7 @@ impl<'a> CredsspSequence<'a> {
             server,
             bare_ntlm_server,
             state: CredsspState::Ongoing,
+            authenticate_received: false,
         };
 
         Ok(sequence)
@@ -320,6 +359,27 @@ impl<'a> CredsspSequence<'a> {
             self.server = *bare_ntlm_server;
         }
 
+        if counts_as_authenticate(request.nego_tokens.as_deref(), is_ntlm_authenticate) {
+            self.authenticate_received = true;
+        }
+
+        // sspi 0.24 splits pubKeyAuth at the signature size without checking its length, and panics on a shorter one.
+        if request
+            .pub_key_auth
+            .as_ref()
+            .is_some_and(|proof| proof.len() < sspi::ntlm::SIGNATURE_SIZE)
+        {
+            return Generator::new(move |_| async move {
+                Err(ServerError {
+                    ts_request: None,
+                    error: sspi::Error::new(
+                        sspi::ErrorKind::InvalidToken,
+                        "pubKeyAuth is shorter than a message signature",
+                    ),
+                })
+            });
+        }
+
         self.server.process(request)
     }
 
@@ -332,13 +392,17 @@ impl<'a> CredsspSequence<'a> {
             Ok(ServerState::ReplyNeeded(ts_request)) => (Some(ts_request), CredsspState::Ongoing, None),
             Ok(ServerState::Finished(identity)) => (None, CredsspState::Finished(identity.clone()), Some(identity)),
             Err(err) => {
-                let ts_request = err.ts_request.map(|ts_request| {
-                    let mut ts_request = *ts_request;
-                    if let Some(code) = client_error_code(&err.error) {
-                        ts_request.error_code = Some(code);
-                    }
-                    ts_request
-                });
+                let ts_request = if self.authenticate_received {
+                    Some(logon_failure())
+                } else {
+                    err.ts_request.map(|ts_request| {
+                        let mut ts_request = *ts_request;
+                        if let Some(code) = client_error_code(&err.error) {
+                            ts_request.error_code = Some(code);
+                        }
+                        ts_request
+                    })
+                };
                 (ts_request, CredsspState::ServerError(err.error), None)
             }
         };
@@ -361,4 +425,10 @@ impl<'a> CredsspSequence<'a> {
         };
         Ok((written, credentials))
     }
+}
+
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_counts_as_authenticate(nego_token: Option<&[u8]>, is_authenticate: fn(&[u8]) -> bool) -> bool {
+    counts_as_authenticate(nego_token, is_authenticate)
 }

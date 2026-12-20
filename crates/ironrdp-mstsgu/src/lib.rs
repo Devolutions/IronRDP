@@ -16,6 +16,7 @@ mod macros;
 pub mod http_auth;
 #[cfg(test)]
 mod mock_rpch;
+mod native_sspi;
 mod packet_io;
 mod proto;
 #[doc(hidden)]
@@ -109,8 +110,35 @@ pub struct GwConnectTarget {
     pub gw_pass: String,
     /// Optional smart-card credentials for HTTP Negotiate Kerberos PKINIT authentication.
     pub smart_card: Option<Box<GwSmartCardCredentials>>,
+    /// The implementation of the NTLM and Negotiate security packages that authenticate to the gateway.
+    pub sspi_backend: GwSspiBackend,
 
     pub server: String,
+}
+
+/// The implementation of the security packages that authenticate to the gateway.
+///
+/// It covers the HTTP authentication, the `HTTP_EXTENDED_AUTH_PACKET` NTLM exchange, and the RPC over HTTP binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GwSspiBackend {
+    /// The sspi crate.
+    Sspi,
+    /// The Windows SSPI, which requires the `native-sspi` feature on Windows.
+    ///
+    /// A smart card must be a device whose minidriver publishes its certificate in the user's personal certificate
+    /// store, since Windows cannot use a private key from [`GwSmartCardCredentials::private_key`].
+    Windows,
+}
+
+impl Default for GwSspiBackend {
+    /// [`Windows`](Self::Windows) when the `native-sspi` feature is enabled on Windows, [`Sspi`](Self::Sspi) otherwise.
+    fn default() -> Self {
+        if cfg!(all(windows, feature = "native-sspi")) {
+            Self::Windows
+        } else {
+            Self::Sspi
+        }
+    }
 }
 
 /// Policy parameters reported by the gateway during [tunnel authorization][MS-TSGU 2.2.10.17].
@@ -491,6 +519,9 @@ impl GwClient {
             let iv = Duration::from_secs(15 * 60);
             let mut keepalive_interval = tokio::time::interval_at(tokio::time::Instant::now() + iv, iv);
             let mut inbound_open = true;
+            // Holds an inbound packet the reader has no room for yet.
+            // While one waits, the loop stops reading from the gateway but keeps forwarding outbound data, since the reader may wait for its own writes before it reads again.
+            let mut pending_inbound: Option<Bytes> = None;
             let mut reauthentication: Option<ReauthenticationFuture> = None;
 
             loop {
@@ -518,7 +549,18 @@ impl GwClient {
 
                         gw.io.send_bytes(&wsbuf[..pos]).await?;
                     },
-                    next = gw.io.read_packet_buf() => {
+                    permit = in_tx.reserve(), if pending_inbound.is_some() => match permit {
+                        Ok(permit) => permit.send(pending_inbound.take().expect("guarded by the select precondition")),
+                        // Reader gone or shutdown closed the inbound channel.
+                        // UNTESTED: a pending packet is dropped and outbound data keeps flowing.
+                        // A reader that shut down must not keep the task holding data it will never read.
+                        // When changing this arm, check that the task still drains outbound data and closes the WebSocket.
+                        Err(_) => {
+                            pending_inbound = None;
+                            inbound_open = false;
+                        }
+                    },
+                    next = gw.io.read_packet_buf(), if pending_inbound.is_none() => {
                         // A clean close or an exhausted stream ends the work task with
                         // `Ok`, so readers observe end-of-stream rather than an error.
                         let Some(msg) = next? else {
@@ -535,10 +577,16 @@ impl GwClient {
                             },
                             PktTy::Data => {
                                 let p = HttpDataPkt::decode(&mut cur).map_err(|e| custom_err!("PktDecode", e))?;
-                                if inbound_open && in_tx.send(Bytes::from(p.data.to_vec())).await.is_err() {
-                                    // Reader gone or shutdown closed the inbound channel.
-                                    // Keep draining outbound bytes before closing the WebSocket.
-                                    inbound_open = false;
+                                if inbound_open {
+                                    match in_tx.try_send(Bytes::from(p.data.to_vec())) {
+                                        Ok(()) => {}
+                                        Err(tokio::sync::mpsc::error::TrySendError::Full(data)) => {
+                                            pending_inbound = Some(data);
+                                        }
+                                        // Reader gone or shutdown closed the inbound channel.
+                                        // Keep draining outbound bytes before closing the WebSocket.
+                                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => inbound_open = false,
+                                    }
                                 }
                             },
                             PktTy::ServiceMessage => {
@@ -727,8 +775,19 @@ impl GwConn {
     }
 
     async fn extended_auth_sspi_ntlm(&mut self) -> Result<(), Error> {
-        let mut auth = http_auth::GatewayHttpAuth::new_extended_auth_ntlm(&self.target.gw_user, &self.target.gw_pass)?;
-        let (token, mut complete) = auth.step_extended_auth(None)?;
+        let mut auth = http_auth::GatewayHttpAuth::new_extended_auth_ntlm(
+            self.target.sspi_backend,
+            &self.target.gw_user,
+            &self.target.gw_pass,
+        )?;
+        // UNTESTED: each step runs on a blocking thread, because the Windows SSPI may wait for another handshake of the
+        // same identity; calling a step directly would stall the executor meanwhile.
+        let (next, (token, mut complete)) = http_auth::run_http_auth(move || {
+            let step = auth.step_extended_auth(None)?;
+            Ok((auth, step))
+        })
+        .await?;
+        auth = next;
         self.send_packet(&ExtendedAuthPkt {
             error_code: 0,
             auth_blob: token,
@@ -763,7 +822,13 @@ impl GwConn {
                 return Err(Error::new("extended authentication", GwErrorKind::Connect));
             }
 
-            let (token, is_complete) = auth.step_extended_auth(Some(&response.auth_blob))?;
+            let challenge = response.auth_blob;
+            let (next, (token, is_complete)) = http_auth::run_http_auth(move || {
+                let step = auth.step_extended_auth(Some(&challenge))?;
+                Ok((auth, step))
+            })
+            .await?;
+            auth = next;
             if token.is_empty() {
                 return Err(Error::new("extended authentication", GwErrorKind::Connect));
             }
@@ -987,9 +1052,8 @@ impl AsyncWrite for GwClient {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut core::task::Context<'_>) -> Poll<Result<(), io::Error>> {
-        // Closing the outbound sender ends the write queue. Closing the inbound
-        // receiver unblocks a worker parked on `in_tx.send` when the caller is not
-        // reading, so the work task can close the WebSocket and finish.
+        // Closing the outbound sender ends the write queue, so the work task can close the WebSocket and finish.
+        // Closing the inbound receiver makes a pending delivery fail, so the task stops holding it.
         self.tx.close();
         self.rx.close();
         if self.work_done {

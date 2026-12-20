@@ -135,8 +135,11 @@ pub(crate) enum BackendEvent {
     SessionStarted,
     DowngradedCapabilities(ClipboardGeneralCapabilityFlags),
     Ready,
-    /// The remote format list, with the generation it starts.
-    RemoteFormatList(Vec<ClipboardFormat>, u64),
+    RemoteFormatList {
+        formats: Vec<ClipboardFormat>,
+        generation: u64,
+        explicitly_empty: bool,
+    },
     FormatDataRequest(FormatDataRequest),
     FormatDataResponse(FormatDataResponse<'static>),
     RemoteRequestsFormatList,
@@ -329,9 +332,12 @@ impl WinClipboard {
 
     /// Announces local clipboard changes to the remote even while this process is active.
     ///
-    /// By default, changes made while a window of this process is active are taken to come from
-    /// the remote session and are not announced. A RemoteApp client, whose windows sit among local
-    /// ones, turns this on so that copies made outside the remote apps always reach them.
+    /// By default, changes while a window of this process is active are treated as coming from the remote session.
+    /// Set this to `true` for hosts such as RemoteApp that need to forward local changes without a focus switch.
+    ///
+    /// MS-RDPECLIP [3.1.4.1] Local Clipboard Update describes sending a format list on a local update.
+    ///
+    /// [3.1.4.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeclip/5025ebbb-b4dd-4524-a6c1-2d01967382ae
     pub fn set_announce_while_active(&self, announce: bool) {
         if let Some(state) = &self.state {
             state.set_announce_while_active(announce);

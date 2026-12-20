@@ -12,9 +12,11 @@ use ironrdp::client::rail::{RailControlEvent, RailInputEvent};
 use ironrdp::client::rdp::{
     AutoReconnectDecision, RDPEI_MAX_TOUCH_CONTACTS, RdpInputEvent, RdpInputSender, RdpOutputEvent, TextInputArea,
 };
+#[cfg(feature = "teams")]
+use ironrdp::client::teams::overlay::TeamsVideoOverlay;
 use ironrdp::rdpei::RdpeiInputState;
 use ironrdp::rdpei::contact::{TouchFrameBuilder, TouchPhase};
-use ironrdp_daemon::daemon::{Daemon, ResizeError};
+use ironrdp_daemon::daemon::{Daemon, FrameOrigin, ResizeError};
 use ironrdp_rail::pdu::{ActivatePdu, LocalMoveSizePdu, SystemCommand, SystemCommandPdu};
 #[cfg(windows)]
 use ironrdp_rail::pdu::{LanguageImeInfoPdu, LanguageProfileType, RailGuid};
@@ -70,6 +72,11 @@ pub struct RpcApp {
     input_database: ironrdp::input::Database,
     last_size: Option<PhysicalSize<u32>>,
     resize_timeout: Option<Instant>,
+    /// Where the last frame compared with the window came from; a new origin may bring another desktop size.
+    rpc_frame_origin: Option<FrameOrigin>,
+    /// Whether the user gave the window a size of its own. Until then, a session keeps the desktop size its client
+    /// configured: a resize without a session is dropped and a new desktop is not compared with the window.
+    size_chosen: bool,
     /// What the server's RDPEI channel accepts; touch is emulated as mouse input otherwise.
     rdpei_input_state: RdpeiInputState,
     touch_frames: TouchFrameBuilder,
@@ -105,6 +112,17 @@ pub struct RpcApp {
     /// when it changes.
     #[cfg(windows)]
     keyboard_layout: Option<u32>,
+    /// The event loop thread's MMCSS registration while the session host raises the composition priority over
+    /// RemoteApp auxiliary redirection; the thread presents the session frames.
+    #[cfg(windows)]
+    presentation_mmcss: Option<ironrdp::client::rdsredir::MmcssThread>,
+    /// Teams call video drawn over the session image.
+    ///
+    /// UNTESTED: `draw` and the RemoteApp windows' `draw` composite the overlay after copying the session image, and
+    /// `TeamsVideo` events and the events ending a connection request a redraw of the desktop and RemoteApp windows.
+    /// Keep them wired together, or video freezes or stays on screen after its element is gone.
+    #[cfg(feature = "teams")]
+    teams_video: TeamsVideoOverlay,
 }
 
 impl App {
@@ -151,10 +169,13 @@ impl App {
     }
 
     /// Sets the top-left corner of the client desktop from the primary monitor's: pointer
-    /// positions are relative to it, and RemoteApp window positions to the primary monitor.
+    /// positions are relative to it, and RemoteApp window positions and Teams video placements
+    /// to the primary monitor.
     #[must_use]
     pub fn with_desktop_origin(mut self, origin: (i32, i32)) -> Self {
         self.inner.rail_windows.set_desktop_origin(origin);
+        #[cfg(feature = "teams")]
+        self.inner.teams_video.set_desktop_origin(origin);
         self
     }
 
@@ -213,6 +234,8 @@ impl RpcApp {
             input_database,
             last_size: None,
             resize_timeout: None,
+            rpc_frame_origin: None,
+            size_chosen: false,
             rdpei_input_state: RdpeiInputState::default(),
             touch_frames: TouchFrameBuilder::new(RDPEI_MAX_TOUCH_CONTACTS),
             mouse_touch: None,
@@ -229,6 +252,10 @@ impl RpcApp {
             // The connection advertised the layout active at startup in Client Core Data.
             #[cfg(windows)]
             keyboard_layout: crate::desktop::keyboard_layout(),
+            #[cfg(windows)]
+            presentation_mmcss: None,
+            #[cfg(feature = "teams")]
+            teams_video: TeamsVideoOverlay::default(),
         })
     }
 
@@ -428,6 +455,9 @@ impl RpcApp {
             InputTarget::Rpc(daemon) => match daemon.try_resize(width, height, scale_factor) {
                 Ok(()) => self.last_size = None,
                 Err(ResizeError::Full) => self.resize_timeout = Some(Instant::now() + Duration::from_millis(10)),
+                Err(ResizeError::NoSession) if self.size_chosen => {
+                    trace!(width, height, "Deferring resize until a session is available");
+                }
                 Err(error) => {
                     self.last_size = None;
                     warn!(?error, "Unable to resize the RPC-backed RDP session");
@@ -440,7 +470,7 @@ impl RpcApp {
         let InputTarget::Rpc(daemon) = &self.input_target else {
             return;
         };
-        let Some(frame) = daemon.current_frame() else {
+        let Some((frame, origin)) = daemon.current_frame_with_origin() else {
             return;
         };
         let (Some(width), Some(height)) = (
@@ -449,7 +479,28 @@ impl RpcApp {
         ) else {
             return;
         };
+        // A new session, or a fresh logon in one, is compared with the window once a window exists, so a frame that
+        // arrives before the window does not use up the comparison. A resize that then fails needs no new comparison:
+        // `Full` retries, and `Closed` or `NoSession` end this origin, so the next one is compared.
+        //
+        // UNTESTED: this wiring needs a winit window; `resize_for_new_session` holds the decision and is tested.
+        if self.rpc_frame_origin != Some(origin)
+            && let Some((window, _)) = &self.window
+        {
+            self.rpc_frame_origin = Some(origin);
+            if let Some(size) = resize_for_new_session(
+                self.size_chosen,
+                self.last_size,
+                window.inner_size(),
+                PhysicalSize::new(width.get(), height.get()),
+            ) {
+                self.last_size = Some(size);
+            }
+        }
         self.update_frame(frame.pixels, width, height);
+        if self.resize_timeout.is_none() {
+            self.send_resize_event();
+        }
     }
 
     fn update_frame(&mut self, buffer: Vec<u32>, width: NonZeroU32, height: NonZeroU32) {
@@ -475,6 +526,8 @@ impl RpcApp {
         };
         let mut sb_buffer = surface.buffer_mut().expect("surface buffer");
         sb_buffer.copy_from_slice(self.buffer.as_slice());
+        #[cfg(feature = "teams")]
+        self.teams_video.composite(&mut sb_buffer, self.buffer_size, None);
         sb_buffer.present().expect("buffer present");
     }
     fn on_about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -544,6 +597,14 @@ impl RpcApp {
 
         match event {
             WindowEvent::Resized(size) => {
+                // The window opens at `initial_window_size`, and a minimized one has no client area, so neither is a
+                // size the user chose.
+                //
+                // UNTESTED: winit reports `Resized` only for a live window; keep `size_chosen` set here and read by
+                // `send_resize_event` and `update_rpc_frame`, so a desktop follows only a window the user sized.
+                if size.width != 0 && size.height != 0 && size != self.initial_window_size {
+                    self.size_chosen = true;
+                }
                 self.last_size = Some(size);
                 self.resize_timeout = Some(Instant::now() + Duration::from_secs(1));
             }
@@ -641,10 +702,37 @@ impl RpcApp {
         }
     }
 
+    /// Registers the event loop thread, which presents the session frames, with MMCSS while the session host raises
+    /// the composition priority.
+    #[cfg_attr(
+        not(windows),
+        expect(clippy::unused_self, reason = "the priority is only adjusted on Windows")
+    )]
+    fn set_presentation_priority(&mut self, raised: bool) {
+        #[cfg(windows)]
+        {
+            if !raised {
+                self.presentation_mmcss = None;
+            } else if self.presentation_mmcss.is_none() {
+                use ironrdp::client::rdsredir::{MmcssThread, PRESENTATION_TASK};
+                match MmcssThread::join(PRESENTATION_TASK) {
+                    Ok(registration) => self.presentation_mmcss = Some(registration),
+                    Err(error) => debug!(%error, "Unable to raise the presentation thread's priority"),
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        debug!(raised, "Not adjusting the presentation thread's priority off Windows");
+    }
+
     /// Handles input and painting for a local RemoteApp window.
     fn on_rail_window_event(&mut self, rail_window_id: u32, event: WindowEvent) {
         match event {
             WindowEvent::RedrawRequested | WindowEvent::Resized(_) => {
+                #[cfg(feature = "teams")]
+                self.rail_windows
+                    .draw(&self.teams_video, rail_window_id, &self.buffer, self.buffer_size);
+                #[cfg(not(feature = "teams"))]
                 self.rail_windows.draw(rail_window_id, &self.buffer, self.buffer_size);
             }
             WindowEvent::ScaleFactorChanged {
@@ -842,6 +930,15 @@ impl RpcApp {
         }
     }
 
+    /// Redraws the Teams call video: the desktop window, or the RemoteApp windows, which show the session image.
+    #[cfg(feature = "teams")]
+    fn request_teams_video_redraw(&self) {
+        if let Some((window, _)) = &self.window {
+            window.request_redraw();
+        }
+        self.rail_windows.request_redraw_all();
+    }
+
     /// Applies a server pointer shape to every local window and shows the pointer.
     fn set_cursor(&mut self, cursor: Cursor) {
         if let Some((window, _)) = &self.window {
@@ -852,6 +949,10 @@ impl RpcApp {
     }
 
     fn handle_output_event(&mut self, event_loop: &ActiveEventLoop, event: RdpOutputEvent) {
+        #[cfg(feature = "teams")]
+        if ironrdp::client::teams::overlay::ends_elements(&event) && self.teams_video.clear() {
+            self.request_teams_video_redraw();
+        }
         match event {
             RdpOutputEvent::Authentication { .. } => {}
             RdpOutputEvent::Connected => {
@@ -1084,6 +1185,16 @@ impl RpcApp {
             // Only produced when the client is built with `.with_desktop_updates()`, which the
             // viewer does not opt into: it always presents full-frame `Image` snapshots instead.
             RdpOutputEvent::DesktopUpdate(_) => {}
+            #[cfg(feature = "teams")]
+            RdpOutputEvent::TeamsVideo(event) => {
+                trace!(?event, "Teams call video");
+                if self.teams_video.apply(event) {
+                    self.request_teams_video_redraw();
+                }
+            }
+            // Only produced when Teams WebRTC redirection is offered, which needs the `teams` feature.
+            #[cfg(not(feature = "teams"))]
+            RdpOutputEvent::TeamsVideo(_) => {}
             // Only produced when the virtual desktop control channel is configured, which the viewer does not do.
             RdpOutputEvent::SwitchToLocalRequested => debug!("Cloud PC requested a switch to the local desktop"),
             RdpOutputEvent::LocalActionRequested(action) => debug!(?action, "Cloud PC requested a local action"),
@@ -1118,6 +1229,12 @@ impl RpcApp {
                 self.text_input_area = area;
                 self.place_ime_area();
             }
+            // The viewer leaves `UriRedirectionConfig::confirm` off: like Windows App, it opens a URI the `.rdp` file's
+            // allow-list covers without asking, so the request only reports the launch.
+            RdpOutputEvent::UriRedirectionRequested(request) => {
+                debug!(request_id = request.request_id(), state = ?request.state(), "Session host asked to open a URI");
+            }
+            RdpOutputEvent::PresentationPriorityChanged { raised } => self.set_presentation_priority(raised),
         }
     }
 }
@@ -1289,6 +1406,16 @@ fn forward_input_event(
     to_session: &dyn Fn(f64, f64) -> Option<ironrdp::input::MousePosition>,
 ) {
     match event {
+        WindowEvent::KeyboardInput { event, .. }
+            if matches!(input_target, InputTarget::Direct(_)) && is_connection_bar_shortcut(input_database, event) =>
+        {
+            // Without the notify channel, the session drops the notification.
+            if let InputTarget::Direct(input_event_sender) = input_target
+                && let Err(error) = input_event_sender.try_send(RdpInputEvent::UiAutomationNotify)
+            {
+                debug!(%error, "Dropping the UI Automation notification");
+            }
+        }
         WindowEvent::KeyboardInput { event, .. } => {
             if let Some(operations) = keyboard_operations(event) {
                 apply_and_send_fast_path_events(input_target, input_database, operations);
@@ -1364,6 +1491,25 @@ fn forward_input_event(
         }
         _ => {}
     }
+}
+
+/// Whether `event` presses Home while Ctrl and Alt are held: the shortcut with which Windows App activates its
+/// connection bar and notifies the session over the UI Automation notify channel.
+///
+/// For a session the viewer drives itself, the key stays local, as Ctrl+Alt+Home does in the Remote Desktop clients,
+/// so the session never sees Home pressed and ignores its release. The RPC daemon cannot forward the notification, so
+/// its sessions get the key.
+///
+/// UNTESTED: winit key events cannot be built outside winit, so no test presses the shortcut.
+fn is_connection_bar_shortcut(input_database: &ironrdp::input::Database, event: &event::KeyEvent) -> bool {
+    const CONTROL_LEFT: ironrdp::input::Scancode = ironrdp::input::Scancode::from_u8(false, 0x1D);
+    const ALT_LEFT: ironrdp::input::Scancode = ironrdp::input::Scancode::from_u8(false, 0x38);
+
+    event.physical_key == PhysicalKey::Code(winit::keyboard::KeyCode::Home)
+        && event.state == event::ElementState::Pressed
+        // `ModifiersChanged` reports both modifiers as their left keys.
+        && input_database.is_key_pressed(CONTROL_LEFT)
+        && input_database.is_key_pressed(ALT_LEFT)
 }
 
 /// Releases every key and mouse button the session still holds pressed.
@@ -1518,4 +1664,32 @@ mod win32 {
             bottom: clamp(rect.bottom),
         })
     }
+}
+
+/// The size to send when a new desktop's first frame arrives: the window's, when the user chose it, it differs from the
+/// frame and no resize is already pending.
+///
+/// Until the user sizes the window, a desktop keeps the size its client configured. A minimized window has no client
+/// area and gets none; the restored window's `Resized` event sends its size.
+fn resize_for_new_session(
+    size_chosen: bool,
+    pending: Option<PhysicalSize<u32>>,
+    window: PhysicalSize<u32>,
+    frame: PhysicalSize<u32>,
+) -> Option<PhysicalSize<u32>> {
+    let has_area = window.width != 0 && window.height != 0;
+    (size_chosen && pending.is_none() && has_area && window != frame).then_some(window)
+}
+
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn test_resize_for_new_session(
+    size_chosen: bool,
+    pending: Option<(u32, u32)>,
+    window: (u32, u32),
+    frame: (u32, u32),
+) -> Option<(u32, u32)> {
+    let size = |(width, height)| PhysicalSize::new(width, height);
+    resize_for_new_session(size_chosen, pending.map(size), size(window), size(frame))
+        .map(|size| (size.width, size.height))
 }

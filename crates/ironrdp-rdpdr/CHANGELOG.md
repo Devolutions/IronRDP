@@ -6,6 +6,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.10.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpdr-v0.9.1...ironrdp-rdpdr-v0.10.0)] - 2026-12-18
+
+### <!-- 1 -->Features
+
+- Support redirected printers on the server: `RdpdrServer` decodes printer announces and creates print jobs as MS-RDPEPC describes ([#2848](https://github.com/Devolutions/IronRDP/issues/2848)) ([1977ca1a78](https://github.com/Devolutions/IronRDP/commit/1977ca1a78c7d482808649257e5ca619df4012fd))
+
+- Add `with_xps`, `set_xps` and `xps`, which announce Easy Print (MS-RDPEXPS) printers ([#2754](https://github.com/Devolutions/IronRDP/issues/2754)) ([5505178ba6](https://github.com/Devolutions/IronRDP/commit/5505178ba62f46bd930b844191d2e4cfd70e8bbc))
+
+- Add `DVC_CHANNEL_NAME`, the `RDPDR` dynamic channel Windows App can carry device redirection over ([#2731](https://github.com/Devolutions/IronRDP/issues/2731)) ([8eb753d4aa](https://github.com/Devolutions/IronRDP/commit/8eb753d4aa5e9fa9a8dbcca35707e92777788373))
+
+- `RdpdrBackend::max_filesystem_message_size` lets a backend bound the file system messages it accepts ([#2843](https://github.com/Devolutions/IronRDP/issues/2843)) ([cbc74d3a1f](https://github.com/Devolutions/IronRDP/commit/cbc74d3a1fedef8c2497a7342d2a1b9a05df9f9b))
+
+- Hand each drive request's CompletionId back to the server, so a response can be matched to its request ([#2656](https://github.com/Devolutions/IronRDP/issues/2656)) ([185dcd110f](https://github.com/Devolutions/IronRDP/commit/185dcd110f6fc33c8d8b2affc2dc07c36e81e9e3))
+
+### <!-- 4 -->Bug Fixes
+
+- [**breaking**] Printer cache names keep their UTF-16 units, and events whose names cannot be used safely are skipped ([#2831](https://github.com/Devolutions/IronRDP/issues/2831)) ([7848eba33e](https://github.com/Devolutions/IronRDP/commit/7848eba33e6d996231869df7fe058928e5dab194))
+
+- [**breaking**] Volume labels and file system names keep their UTF-16 units, and a label is limited to 32 characters counting a surrogate pair once ([#2834](https://github.com/Devolutions/IronRDP/issues/2834)) ([3af767d094](https://github.com/Devolutions/IronRDP/commit/3af767d094332af41c3670140c91c71045cdbe87))
+
+- `RdpdrServer` reports drive requests that will never complete to its backend ([#2657](https://github.com/Devolutions/IronRDP/issues/2657)) ([d6a2647651](https://github.com/Devolutions/IronRDP/commit/d6a2647651888b9e8364134ecd0b1f52427f2b2e))
+
+- Complete a Device I/O Request with an unknown MajorFunction with `STATUS_UNSUCCESSFUL` instead of ending the session ([#2783](https://github.com/Devolutions/IronRDP/issues/2783)) ([0d0edb08c1](https://github.com/Devolutions/IronRDP/commit/0d0edb08c171a45eeac06588eae8fd8ae7785423))
+
+- `RdpdrServer::drive_create` requests only the three defined share access bits, so Windows clients open the files and folders the server asks for ([#2841](https://github.com/Devolutions/IronRDP/issues/2841)) ([832d20a1ab](https://github.com/Devolutions/IronRDP/commit/832d20a1ab2adf72c4cb7b5f84e26844399ebb72))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-svc` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.12
+
+
+
 ## [[0.9.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpdr-v0.9.0...ironrdp-rdpdr-v0.9.1)] - 2026-12-11
 
 ### <!-- 1 -->Features

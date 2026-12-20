@@ -315,7 +315,7 @@ enum Precision {
     /// As many as the requirement had, as in `"0.9"` becoming `"0.10"`.
     Kept,
     /// The whole new version, as in `"0.10"` becoming `"0.10.1"`,
-    /// for a crate released alongside its dependency, which may use what only the new version has.
+    /// for a released crate, which may use what only that version of its dependency has.
     Full,
 }
 

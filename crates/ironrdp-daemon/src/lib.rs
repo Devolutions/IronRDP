@@ -11,6 +11,8 @@ pub mod now;
 pub mod operations;
 pub mod printer_cache;
 mod rail_desktop;
+#[cfg(feature = "teams")]
+pub mod teams_video;
 
 /// Applies companion metadata from a sibling `<rdp_file>.json` file onto `properties` when not
 /// already set in the `.rdp` file.

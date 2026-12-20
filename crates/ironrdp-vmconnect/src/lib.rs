@@ -127,7 +127,7 @@ pub fn encode_preconnection_blob_payload(payload: String) -> ConnectorResult<Vec
     encode_vec(&PreconnectionBlob {
         id: 0,
         version: PcbVersion::V2,
-        v2_payload: Some(payload),
+        v2_payload: Some(payload.into()),
     })
     .map_err(ConnectorError::encode)
 }
@@ -181,14 +181,29 @@ where
     debug!("Begin CredSSP (before X.224)");
 
     let mut buf = WriteBuf::new();
-    let (sequence, ts_request) = CredsspSequence::init(
-        connector.config.credentials.clone(),
-        connector.config.domain.as_deref(),
-        PRE_X224_CREDSSP_PROTOCOL,
-        server_name,
-        server_public_key.to_owned(),
-        kerberos_config.map_or(CredsspAuth::Ntlm, |config| CredsspAuth::Negotiate(Some(config))),
-    )?;
+    let credentials = connector.config.credentials.clone();
+    let domain = connector.config.domain.as_deref();
+    let auth = kerberos_config.map_or(CredsspAuth::Ntlm, |config| CredsspAuth::Negotiate(Some(config)));
+    let server_public_key = server_public_key.to_owned();
+    let (sequence, ts_request) = match connector.credssp_security_provider() {
+        Some(provider) => CredsspSequence::init_with_provider(
+            credentials,
+            domain,
+            PRE_X224_CREDSSP_PROTOCOL,
+            server_name,
+            server_public_key,
+            auth,
+            provider,
+        )?,
+        None => CredsspSequence::init(
+            credentials,
+            domain,
+            PRE_X224_CREDSSP_PROTOCOL,
+            server_name,
+            server_public_key,
+            auth,
+        )?,
+    };
     let sequence = perform_credssp_with_context(framed, network_client, &mut buf, sequence, ts_request).await?;
 
     finish_front(framed, connector, &mut buf, sequence.kerberos_authenticated()).await

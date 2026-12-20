@@ -164,6 +164,7 @@ pub mod ffi {
     use crate::audio::ffi::NativeAudio;
     use crate::audio::{AudioChannelKind, audio_channel_kind};
     use crate::clipboard::ffi::Cliprdr;
+    use crate::credssp::ffi::SspiBackend;
     use crate::dvc::direct_channel::DirectDvcChannelProcessor;
     use crate::dvc::direct_channel::ffi::DirectDvcConfig;
     use crate::dvc::dvc_pipe_proxy_message_queue::DvcPipeProxyMessageInner;
@@ -178,6 +179,7 @@ pub mod ffi {
         pub(crate) Option<ironrdp::connector::ClientConnector>,
         pub(crate) Option<std::sync::Arc<crate::audio::AudioShared>>,
         pub(crate) super::RdpdrConfiguration,
+        pub(crate) SspiBackend,
     );
 
     // Basic Impl for ClientConnector
@@ -206,7 +208,24 @@ pub mod ffi {
                 rdpdr_configuration.compatibility_rdpsnd = true;
             }
 
-            Ok(Box::new(ClientConnector(Some(connector), None, rdpdr_configuration)))
+            Ok(Box::new(ClientConnector(
+                Some(connector),
+                None,
+                rdpdr_configuration,
+                crate::credssp::default_sspi_backend(),
+            )))
+        }
+
+        /// Selects the implementation of the security packages that CredSSP authenticates with.
+        ///
+        /// Defaults to [`SspiBackend::Windows`] in Windows builds with the `native-sspi` feature, and to
+        /// [`SspiBackend::Sspi`] otherwise.
+        pub fn set_sspi_backend(&mut self, backend: SspiBackend) -> Result<(), Box<IronRdpError>> {
+            if backend == SspiBackend::Windows && !cfg!(all(windows, feature = "native-sspi")) {
+                return Err(crate::credssp::windows_sspi_unavailable().into());
+            }
+            self.3 = backend;
+            Ok(())
         }
 
         // FIXME: Naming: since this is not a builder pattern, use "attach"?
@@ -828,7 +847,7 @@ mod tests {
             .with_static_channel_rdpdr("client", 42)
             .map_err(|_| "smartcard")?;
         // Stands in for a first step that decided the request and then failed before sending.
-        let ClientConnector(Some(inner), _, rdpdr) = &mut *connector else {
+        let ClientConnector(Some(inner), _, rdpdr, _) = &mut *connector else {
             return Err("connector");
         };
         super::decide_audio_playback(inner, rdpdr);

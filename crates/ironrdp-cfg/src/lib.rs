@@ -732,6 +732,15 @@ pub trait PropertySetExt {
     /// Removes the `redirectwebauthn` property.
     fn clear_redirect_webauthn(&mut self);
 
+    /// Whether web sign-in redirection is requested (`redirectwebsignin`).
+    ///
+    /// Web sign-in redirection lets the session host ask for an interactive Microsoft Entra sign-in during the session.
+    fn redirect_web_sign_in(&self) -> Option<bool>;
+    /// Sets the `redirectwebsignin` property.
+    fn set_redirect_web_sign_in(&mut self, value: bool);
+    /// Removes the `redirectwebsignin` property.
+    fn clear_redirect_web_sign_in(&mut self);
+
     /// Whether printer redirection is requested (`redirectprinters`).
     fn redirect_printers(&self) -> Option<bool>;
     /// Sets the `redirectprinters` property.
@@ -1357,6 +1366,18 @@ impl PropertySetExt for PropertySet {
 
     fn clear_redirect_webauthn(&mut self) {
         self.remove("redirectwebauthn");
+    }
+
+    fn redirect_web_sign_in(&self) -> Option<bool> {
+        self.get::<bool>("redirectwebsignin")
+    }
+
+    fn set_redirect_web_sign_in(&mut self, value: bool) {
+        self.insert("redirectwebsignin", value);
+    }
+
+    fn clear_redirect_web_sign_in(&mut self) {
+        self.remove("redirectwebsignin");
     }
 
     fn redirect_printers(&self) -> Option<bool> {

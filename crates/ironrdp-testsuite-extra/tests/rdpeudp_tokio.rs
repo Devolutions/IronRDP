@@ -184,13 +184,26 @@ async fn delayed_certificate_callback_does_not_starve_udp_driver() {
         connect_udp(config).await
     });
 
-    let (server, client) = tokio::join!(server_handle, client_handle);
+    // Each step waits on datagrams, so each has a limit: a lost one fails the test instead of holding it. The server's
+    // accept has its own, ten seconds.
+    let (server, client) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(server_handle, client_handle)
+    })
+    .await
+    .expect("the client and server finished the handshake");
     let mut server = server.expect("server join").expect("server transport");
     let client = client.expect("client join").expect("client transport");
     client.send(vec![0x01]).await.expect("send after delayed callback");
-    assert_eq!(server.recv().await.expect("receive after delayed callback"), vec![0x01]);
-    client.shutdown().await.expect("client shutdown");
-    server.shutdown().await.expect("server shutdown");
+    let received = tokio::time::timeout(Duration::from_secs(5), server.recv())
+        .await
+        .expect("the data reached the server");
+    assert_eq!(received.expect("receive after delayed callback"), vec![0x01]);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        client.shutdown().await.expect("client shutdown");
+        server.shutdown().await.expect("server shutdown");
+    })
+    .await
+    .expect("both transports shut down");
 }
 
 /// Verify the full connection sequence completes on IPv6 loopback.

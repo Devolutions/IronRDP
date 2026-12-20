@@ -132,6 +132,10 @@ pub(super) struct ExtendedSettings {
     pub(super) rdg_is_kdc_proxy: bool,
     pub(super) kdc_proxy_name: String,
     pub(super) kdc_proxy_url: String,
+    pub(super) server_identity: String,
+    pub(super) mouse_jiggler: bool,
+    pub(super) jiggler_seconds: u32,
+    pub(super) jiggler_method: u32,
 }
 
 impl Default for ExtendedSettings {
@@ -154,6 +158,10 @@ impl Default for ExtendedSettings {
             rdg_is_kdc_proxy: false,
             kdc_proxy_name: String::new(),
             kdc_proxy_url: String::new(),
+            server_identity: String::new(),
+            mouse_jiggler: false,
+            jiggler_seconds: 60,
+            jiggler_method: 0,
         }
     }
 }
@@ -366,12 +374,42 @@ fn variant_u32_out(value: u32) -> VARIANT {
     variant
 }
 
+const MSRDPEX_NAMES: &[&str] = &[
+    "KDCProxyURL",
+    "UserSpecifiedServerName",
+    "EnableMouseJiggler",
+    "MouseJigglerInterval",
+    "MouseJigglerMethod",
+    "AllowBackgroundInput",
+    "NegotiateSecurityLayer",
+    "ClearTextPassword",
+    "GatewayPassword",
+];
+
+fn validate_server_identity(name: &str) -> Result<()> {
+    if name.is_empty() || name.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
+    if name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    {
+        Ok(())
+    } else {
+        Err(Error::from_hresult(E_INVALIDARG))
+    }
+}
+
 /// Handles the mstscax extended property `name` when IronRDP supports it, or returns `None`.
 pub(super) fn put_property(control: &Control, name: &str, value: *mut VARIANT) -> Option<Result<()>> {
     let name = MSTSCAX_PUT_PROPERTY_NAMES
         .iter()
         .copied()
-        .chain(["KDCProxyURL"])
+        .chain(MSRDPEX_NAMES.iter().copied())
         .find(|candidate| candidate.eq_ignore_ascii_case(name))?;
     // An unsupported name returns `None` before the value is examined, so the caller reports `E_NOTIMPL` even for a
     // null value.
@@ -389,6 +427,65 @@ type PropertyPut = fn(&Control, &VARIANT) -> Result<()>;
 /// Returns how to apply the extended property `name`, or `None` when IronRDP does not support it.
 fn supported_property_put(name: &str) -> Option<PropertyPut> {
     let apply: PropertyPut = match name {
+        "UserSpecifiedServerName" => |control, value| {
+            before_connecting(control, |settings| {
+                let name = variant_string(value, ptr::null_mut())?;
+                validate_server_identity(&name)?;
+                settings.extended.server_identity = name;
+                Ok(())
+            })
+        },
+        "ClearTextPassword" => |control, value| {
+            before_connecting(control, |_| {
+                control.settings.borrow_mut().password = Some(variant_string(value, ptr::null_mut())?);
+                Ok(())
+            })
+        },
+        "GatewayPassword" => |control, value| {
+            before_connecting(control, |settings| {
+                settings.gateway_password = variant_string(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "AllowBackgroundInput" => |control, value| {
+            control.compatibility.borrow_mut().allow_background_input =
+                i32::from(variant_bool(value, ptr::null_mut())?);
+            Ok(())
+        },
+        "NegotiateSecurityLayer" => |control, value| {
+            before_connecting(control, |settings| {
+                settings
+                    .vmconnect
+                    .set_negotiate_security_layer(variant_bool(value, ptr::null_mut())?);
+                Ok(())
+            })
+        },
+        "EnableMouseJiggler" => |control, value| {
+            before_connecting(control, |settings| {
+                settings.extended.mouse_jiggler = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "MouseJigglerInterval" => |control, value| {
+            before_connecting(control, |settings| {
+                let seconds = variant_u32(value)?;
+                if !(1..=i32::MAX as u32 / 1000).contains(&seconds) {
+                    return Err(Error::from_hresult(E_INVALIDARG));
+                }
+                settings.extended.jiggler_seconds = seconds;
+                Ok(())
+            })
+        },
+        "MouseJigglerMethod" => |control, value| {
+            before_connecting(control, |settings| {
+                let method = variant_u32(value)?;
+                if !matches!(method, 0 | 1) {
+                    return Err(Error::from_hresult(E_INVALIDARG));
+                }
+                settings.extended.jiggler_method = method;
+                Ok(())
+            })
+        },
         "EnableFrameBufferRedirection" => |control, value| {
             before_connecting(control, |compatibility| {
                 compatibility.vmconnect.framebuffer_redirection = variant_bool(value, ptr::null_mut())?;
@@ -404,10 +501,13 @@ fn supported_property_put(name: &str) -> Option<PropertyPut> {
             control.compatibility.borrow_mut().extended.disable_auto_reconnect = variant_bool(value, ptr::null_mut())?;
             Ok(())
         },
-        // mstscax stores the value without exposing it, and IronRDP always presents and decodes graphics in software.
+        // A host must not infer that hardware capture is available on the software renderer.
         "EnableHardwareMode" => |_, value| {
-            variant_bool(value, ptr::null_mut()).map_err(|_| Error::from_hresult(E_FAIL))?;
-            Ok(())
+            if variant_bool(value, ptr::null_mut()).map_err(|_| Error::from_hresult(E_FAIL))? {
+                Err(Error::from_hresult(E_NOTIMPL))
+            } else {
+                Ok(())
+            }
         },
         // IronRDP always sets INFO_LOGONNOTIFY, so the server always reports the session ID.
         "RequestSessionId" => |_, value| {
@@ -576,11 +676,17 @@ pub(super) fn get_property(control: &Control, name: &str, value: *mut VARIANT) -
         .iter()
         .chain(MSTSCAX_GET_ONLY_PROPERTY_NAMES)
         .copied()
-        .chain(["KDCProxyURL"])
+        .chain(MSRDPEX_NAMES.iter().copied())
         .find(|candidate| candidate.eq_ignore_ascii_case(name))?;
     let compatibility = control.compatibility.borrow();
     let extended = &compatibility.extended;
     let variant = match name {
+        "UserSpecifiedServerName" => variant_bstr(extended.server_identity.clone()),
+        "EnableMouseJiggler" => variant_bool_value(extended.mouse_jiggler),
+        "MouseJigglerInterval" => variant_i32(extended.jiggler_seconds as i32),
+        "MouseJigglerMethod" => variant_i32(extended.jiggler_method as i32),
+        "AllowBackgroundInput" => variant_bool_value(compatibility.allow_background_input != 0),
+        "NegotiateSecurityLayer" => variant_bool_value(compatibility.vmconnect.negotiate_security_layer()),
         "AudioPlaybackDevice" => variant_bstr(extended.audio_playback_device.clone()),
         "AudioCaptureDevice" => variant_bstr(extended.audio_capture_device.clone()),
         "RestrictedLogon" => variant_bool_value(extended.restricted_logon),
@@ -1149,12 +1255,14 @@ mod tests {
         assert!(get_property(&control, "ServerSupportsEdgeActions", &mut value).is_none());
     }
 
-    /// Oracle: mstscax 10.0.26100 accepts a `VT_BOOL` `EnableHardwareMode` even while connected.
-    /// It rejects any other type with `E_FAIL` and fails every read with `E_UNEXPECTED`.
     #[test]
-    fn hardware_mode_is_write_only_like_mstscax() {
+    fn hardware_mode_does_not_claim_acceleration() {
         let control = Control::new();
-        put(&control, "EnableHardwareMode", variant_bool_value(true)).expect("accepted");
+        // oracle: spec Microsoft Learn "Common HRESULT values" §listing-of-common-hresult-values (E_NOTIMPL).
+        // The software renderer cannot enable acceleration (Devolutions/IronRDP#2872, BREAKING CHANGE).
+        let error = put(&control, "EnableHardwareMode", variant_bool_value(true)).unwrap_err();
+        assert_eq!(error.code(), E_NOTIMPL);
+        // oracle: reference mstscax.dll 10.0.26100 write-only Boolean behavior (Devolutions/IronRDP#2614).
         control.state.set(ConnectionState::Connected);
         put(&control, "EnableHardwareMode", variant_bool_value(false)).expect("accepted while connected");
         let error = put(&control, "EnableHardwareMode", variant_i32(1)).expect_err("not a Boolean");

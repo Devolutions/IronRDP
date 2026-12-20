@@ -7,7 +7,7 @@ use ironrdp_pdu::fast_path::{EncryptionFlags, FastPathHeader, FastPathUpdatePdu,
 use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent};
 use ironrdp_pdu::rdp::capability_sets::{Rail, RailSupportLevel, WindowList, WindowSupportLevel};
 use ironrdp_pdu::window::{WindowOrderBody, WindowingOrder};
-use tracing::warn;
+use tracing::trace;
 
 use crate::{MouseEvent, ServerActiveStageOutput, ServerSessionError, ServerSessionErrorExt as _, ServerSessionResult};
 
@@ -56,7 +56,7 @@ pub(crate) fn process(frame: &[u8], core_mouse: bool) -> ServerSessionResult<Vec
             FastPathInputEvent::MouseEventEx(mouse) => mouse_output(mouse.into()),
             FastPathInputEvent::MouseEventRel(mouse) => mouse_output(mouse.into()),
             FastPathInputEvent::QoeEvent(quality) => {
-                warn!(quality, "Received QoE");
+                trace!(quality, "Received QoE");
                 None
             }
         })

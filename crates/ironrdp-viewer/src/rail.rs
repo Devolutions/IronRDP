@@ -14,6 +14,8 @@ use std::sync::Arc;
 #[cfg(windows)]
 use ironrdp::client::rail::RailInputEvent;
 use ironrdp::client::rdp::TextInputArea;
+#[cfg(feature = "teams")]
+use ironrdp::client::teams::overlay::{Rect as TeamsVideoRect, TeamsVideoOverlay};
 use ironrdp::input::MousePosition;
 use ironrdp::pdu::geometry::ExclusiveRectangle;
 use ironrdp::pdu::window::{
@@ -897,6 +899,9 @@ pub(crate) struct RailWindows {
     windows: BTreeMap<u32, RailWindow>,
     /// Icons that arrived before their window's first state order.
     pending_icons: BTreeMap<u32, Icon>,
+    /// The window stacking order the server last reported, topmost first.
+    #[cfg(feature = "teams")]
+    z_order: Vec<u32>,
     /// Icons for Cached Icon orders, with their decoded size in bytes.
     icon_cache: BTreeMap<(u8, u16), (Icon, usize)>,
     icon_cache_bytes: usize,
@@ -985,14 +990,21 @@ impl RailWindows {
                         debug!("RAIL desktop reset; closing every RemoteApp window");
                         self.windows.clear();
                         self.pending_icons.clear();
+                        #[cfg(feature = "teams")]
+                        self.z_order.clear();
                     }
                     if let DesktopOrder::ActivelyMonitored(desktop) = desktop {
                         if let Some(active_window_id) = desktop.active_window_id {
                             self.activate(active_window_id);
                         }
-                        if desktop.z_order.is_some() {
-                            // winit has no way to restack windows relative to each other.
-                            debug!("RAIL z-order is not applied by the viewer");
+                        if let Some(z_order) = &desktop.z_order {
+                            // winit has no way to restack windows relative to each other; the order only places the
+                            // Teams call video.
+                            debug!("RAIL z-order is not applied to the local windows");
+                            #[cfg(feature = "teams")]
+                            self.z_order.clone_from(z_order);
+                            #[cfg(not(feature = "teams"))]
+                            let _ = z_order;
                         }
                     }
                 }
@@ -1426,8 +1438,53 @@ impl RailWindows {
         self.cursor_hidden = !visible;
     }
 
-    /// Paints a RAIL window from its graphics pipeline content, or from the session frame.
-    pub(crate) fn draw(&mut self, window_id: u32, frame: &[u32], frame_size: (u16, u16)) {
+    /// The shown windows, topmost first, with their rectangle in session image pixels, as the Teams call video overlay
+    /// places elements in them.
+    ///
+    /// The windows the server's z-order lists come first, in its order, then the others by ID.
+    ///
+    /// UNTESTED: the order, and each rectangle is the local window's size at the window's server screen position less the desktop
+    /// origin, the same translation the overlay applies to the elements' geometry, so an element lands at the place in
+    /// the window where the server laid it out; another origin or size would put the video beside its window content.
+    #[cfg(feature = "teams")]
+    fn teams_video_windows(&self) -> Vec<(u32, TeamsVideoRect)> {
+        let unlisted = self.windows.keys().filter(|id| !self.z_order.contains(id));
+        self.z_order
+            .iter()
+            .chain(unlisted)
+            .filter_map(|window_id| self.windows.get_key_value(window_id))
+            .filter(|(_, window)| window.model.is_visible())
+            .filter_map(|(&window_id, window)| {
+                let size = window.local.as_ref()?.window.inner_size();
+                let (x, y) = (window.model.x, window.model.y);
+                Some((
+                    window_id,
+                    TeamsVideoRect {
+                        x: i64::from(x) - i64::from(self.desktop_origin.0),
+                        y: i64::from(y) - i64::from(self.desktop_origin.1),
+                        width: size.width,
+                        height: size.height,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// Paints a RAIL window from its graphics pipeline content, or from the session frame, with the Teams call video
+    /// it holds over it.
+    pub(crate) fn draw(
+        &mut self,
+        #[cfg(feature = "teams")] teams_video: &TeamsVideoOverlay,
+        window_id: u32,
+        frame: &[u32],
+        frame_size: (u16, u16),
+    ) {
+        #[cfg(feature = "teams")]
+        let teams_windows = if teams_video.is_empty() {
+            Vec::new()
+        } else {
+            self.teams_video_windows()
+        };
         let Some(window) = self.windows.get_mut(&window_id) else {
             return;
         };
@@ -1459,6 +1516,14 @@ impl RailWindows {
             None => window
                 .model
                 .session_pixels(self.desktop_origin, frame, frame_size, (size.width, size.height)),
+        };
+        #[cfg(feature = "teams")]
+        let pixels = {
+            let mut pixels = pixels;
+            // Graphics pipeline content carries alpha, which the video covers opaquely.
+            let alpha = if window.pixels.is_some() { 0xFF } else { 0 };
+            teams_video.composite_window(&mut pixels, &teams_windows, window_id, alpha);
+            pixels
         };
         // Content with transparency, such as client-side shadows, shows through to the windows
         // below instead of as black; the session frame has no alpha.

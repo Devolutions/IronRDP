@@ -1,0 +1,27 @@
+[package]
+name = "ironrdp-rdsext"
+version = "0.1.0"
+readme = "README.md"
+description = "Named pipe, UI Automation notify, monitor configuration, ShellExecute redirection, and RemoteApp auxiliary redirection dynamic channel clients"
+edition.workspace = true
+rust-version = "1.94"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+doctest = false
+test = false
+
+[dependencies]
+ironrdp-core = { path = "../ironrdp-core", version = "0.3", features = ["alloc"] } # public
+ironrdp-dvc = { path = "../ironrdp-dvc", version = "0.11" } # public
+ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.12", features = ["alloc"] } # public
+ironrdp-svc = { path = "../ironrdp-svc", version = "0.11" } # public
+tracing = { version = "0.1", default-features = false, features = ["log"] }
+
+[lints]
+workspace = true

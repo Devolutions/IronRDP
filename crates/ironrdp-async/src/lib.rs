@@ -16,4 +16,19 @@ pub use self::framed::*;
 
 pub trait NetworkClient {
     fn send(&mut self, network_request: &NetworkRequest) -> impl Future<Output = ConnectorResult<Vec<u8>>>;
+
+    /// Runs `f`, which may block the calling thread, where blocking does not stall the caller's executor.
+    ///
+    /// The connection sequence runs a [`CredsspSecurityProvider`] through it, because the provider may wait for a KDC
+    /// or a smart card while it authenticates.
+    /// The default runs `f` on the polling thread, which suits a single-threaded environment without worker threads.
+    ///
+    /// [`CredsspSecurityProvider`]: ironrdp_connector::credssp::CredsspSecurityProvider
+    fn run_blocking<F, T>(&mut self, f: F) -> impl Future<Output = ConnectorResult<T>>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        async move { Ok(f()) }
+    }
 }

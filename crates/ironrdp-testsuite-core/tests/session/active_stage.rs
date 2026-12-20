@@ -13,6 +13,82 @@ use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_session::composite_graphics_updates;
 use ironrdp_session::image::DecodedImage;
 
+// oracle: property round-trip
+// oracle: regression Devolutions/IronRDP#2744 (retain the legacy termination variant)
+#[test]
+fn server_error_info_is_consumed_separately_from_legacy_termination() {
+    use std::borrow::Cow;
+
+    use ironrdp_core::encode_vec;
+    use ironrdp_pdu::Action;
+    use ironrdp_pdu::mcs::{DisconnectProviderUltimatum, DisconnectReason, SendDataIndication};
+    use ironrdp_pdu::rdp::client_info::CompressionType;
+    use ironrdp_pdu::rdp::headers::{
+        CompressionFlags, ShareControlHeader, ShareControlPdu, ShareDataHeader, ShareDataPdu, StreamPriority,
+    };
+    use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode, ServerSetErrorInfoPdu};
+    use ironrdp_pdu::x224::X224;
+    use ironrdp_session::{ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason};
+    use ironrdp_svc::StaticChannelSet;
+
+    let builder = || ActiveStageBuilder {
+        static_channels: StaticChannelSet::new(),
+        user_channel_id: 1002,
+        io_channel_id: 1003,
+        message_channel_id: None,
+        share_id: 1,
+        compression_type: None,
+        enable_server_pointer: false,
+        pointer_software_rendering: false,
+    };
+    let mut stage = builder().build();
+    assert_eq!(stage.take_server_error_info(), None);
+    let info = ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::LogoffByUser);
+    let data = encode_vec(&ShareControlHeader {
+        pdu_source: 1002,
+        share_id: 1,
+        share_control_pdu: ShareControlPdu::Data(ShareDataHeader {
+            share_data_pdu: ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(info)),
+            stream_priority: StreamPriority::Medium,
+            compression_flags: CompressionFlags::empty(),
+            compression_type: CompressionType::K8,
+        }),
+    })
+    .expect("encode error info");
+    let frame = encode_vec(&X224(SendDataIndication {
+        initiator_id: 1002,
+        channel_id: 1003,
+        user_data: Cow::Owned(data),
+    }))
+    .expect("encode server frame");
+    let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
+    let outputs = stage
+        .process(&mut image, Action::X224, &frame, None)
+        .expect("process error info");
+    assert!(matches!(
+        outputs.as_slice(),
+        [ActiveStageOutput::Terminate(GracefulDisconnectReason::Other(description))]
+            if *description == info.description()
+    ));
+    assert_eq!(stage.take_server_error_info(), Some(info));
+    assert_eq!(stage.take_server_error_info(), None);
+
+    let frame = encode_vec(&X224(DisconnectProviderUltimatum {
+        reason: DisconnectReason::ProviderInitiated,
+    }))
+    .expect("encode server ultimatum");
+    let outputs = stage
+        .process(&mut image, Action::X224, &frame, None)
+        .expect("process ultimatum");
+    assert!(matches!(
+        outputs.as_slice(),
+        [ActiveStageOutput::Terminate(GracefulDisconnectReason::ServerInitiated)]
+    ));
+    assert_eq!(stage.take_server_error_info(), None);
+    let mut next_stage = builder().build();
+    assert_eq!(next_stage.take_server_error_info(), None);
+}
+
 fn update(left: u16, top: u16, right: u16, bottom: u16) -> (ExclusiveRectangle, Vec<u8>) {
     let w = usize::from(right - left);
     let h = usize::from(bottom - top);

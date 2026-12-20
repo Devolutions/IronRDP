@@ -10,17 +10,17 @@ use ironrdp_pdu::{self as pdu, decode_err, encode_err, pdu_other_err};
 use ironrdp_svc::{ChannelFlags, CompressionCondition, SvcClientProcessor, SvcMessage, SvcProcessor};
 use pdu::PduResult;
 use pdu::gcc::ChannelName;
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 use crate::alloc::borrow::ToOwned as _;
-use crate::complete_data::CompleteData;
+use crate::complete_data::{CompleteData, Reassembly};
 use crate::pdu::{
     CapabilitiesResponsePdu, CapsVersion, ClosePdu, CreateResponsePdu, CreationStatus, DrdynvcClientPdu,
     DrdynvcDataPdu, DrdynvcServerPdu, SoftSyncResponsePdu, SoftSyncTunnelType,
 };
 use crate::{
-    DvcMessage, DvcMessageBatch, DvcProcessor, DynamicChannelId, DynamicChannelMut, DynamicChannelName,
-    DynamicChannelRef, encode_dvc_messages,
+    DEFAULT_MAX_MESSAGE_SIZE, DvcMessage, DvcMessageBatch, DvcProcessor, DynamicChannelId, DynamicChannelMut,
+    DynamicChannelName, DynamicChannelRef, encode_dvc_messages,
 };
 
 pub trait DvcClientProcessor: DvcProcessor {}
@@ -93,6 +93,8 @@ impl DvcChannelListener for OnceListener {
 struct DynamicVirtualChannel {
     channel_processor: Box<dyn DvcClientProcessor + Send>,
     complete_data: CompleteData,
+    /// The channel's message limit, resolved when the channel is created.
+    max_message_size: usize,
     /// The channel ID assigned by the server.
     ///
     /// `Some` only after [`DynamicVirtualChannel::start`] has succeeded.
@@ -108,11 +110,16 @@ impl Drop for DynamicVirtualChannel {
 }
 
 impl DynamicVirtualChannel {
-    fn from_boxed(processor: Box<dyn DvcClientProcessor + Send>) -> Self {
-        let max_message_size = processor.max_message_size();
+    /// `max_message_size` applies only when the processor sets no limit of its own.
+    fn from_boxed(processor: Box<dyn DvcClientProcessor + Send>, max_message_size: Option<usize>) -> Self {
+        let max_message_size = processor
+            .max_message_size()
+            .or(max_message_size)
+            .unwrap_or(DEFAULT_MAX_MESSAGE_SIZE);
         Self {
             channel_processor: processor,
-            complete_data: CompleteData::new(max_message_size),
+            complete_data: CompleteData::new(),
+            max_message_size,
             channel_id: None,
         }
     }
@@ -127,13 +134,26 @@ impl DynamicVirtualChannel {
         Ok(messages)
     }
 
-    fn process(&mut self, pdu: DrdynvcDataPdu) -> PduResult<Vec<DvcMessage>> {
+    /// Returns `None` for a message over the channel's limit, which the caller answers by closing the channel.
+    fn process(&mut self, pdu: DrdynvcDataPdu) -> PduResult<Option<Vec<DvcMessage>>> {
         let channel_id = pdu.channel_id();
-        let complete_data = self.complete_data.process_data(pdu).map_err(|e| decode_err!(e))?;
-        if let Some(complete_data) = complete_data {
-            self.channel_processor.process(channel_id, &complete_data)
-        } else {
-            Ok(Vec::new())
+        match self
+            .complete_data
+            .process_data(self.max_message_size, pdu)
+            .map_err(|e| decode_err!(e))?
+        {
+            Reassembly::Pending => Ok(Some(Vec::new())),
+            Reassembly::Complete(message) => self.channel_processor.process(channel_id, &message).map(Some),
+            Reassembly::TooLarge(size) => {
+                warn!(
+                    channel_id,
+                    size,
+                    limit = self.max_message_size,
+                    channel_name = self.channel_name(),
+                    "Closing dynamic channel because its message limit was exceeded"
+                );
+                Ok(None)
+            }
         }
     }
 
@@ -155,6 +175,10 @@ pub struct DrdynvcClient {
     /// Indicates whether the capability request/response handshake has been completed.
     cap_handshake_done: bool,
     available_tunnels: BTreeSet<SoftSyncTunnelType>,
+    /// Tunnels the server was told are ready but that the client is still setting up.
+    pending_tunnels: BTreeSet<SoftSyncTunnelType>,
+    /// A Soft-Sync request that selected a pending tunnel, answered once that tunnel is settled.
+    deferred_soft_sync: Option<crate::pdu::SoftSyncRequestPdu>,
     tunnel_channels: BTreeMap<DynamicChannelId, SoftSyncTunnelType>,
     switched_tunnels: BTreeSet<SoftSyncTunnelType>,
     soft_sync_complete: bool,
@@ -186,6 +210,8 @@ impl DrdynvcClient {
             max_transport_message_size: None,
             cap_handshake_done: false,
             available_tunnels: BTreeSet::new(),
+            pending_tunnels: BTreeSet::new(),
+            deferred_soft_sync: None,
             tunnel_channels: BTreeMap::new(),
             switched_tunnels: BTreeSet::new(),
             soft_sync_complete: false,
@@ -201,6 +227,18 @@ impl DrdynvcClient {
     #[must_use]
     pub fn with_max_transport_message_size(mut self, max_message_size: usize) -> Self {
         self.max_transport_message_size = Some(max_message_size);
+        self
+    }
+
+    /// Bounds the messages of each dynamic channel whose processor sets no limit of its own.
+    ///
+    /// Without this, [`DEFAULT_MAX_MESSAGE_SIZE`] applies.
+    /// Pass a larger value to accept bigger messages, including on channels whose processor the caller cannot change.
+    /// A message over the limit, declared or received, closes its channel, and the session goes on without it.
+    /// It applies to channels opened after the call.
+    #[must_use]
+    pub fn with_max_message_size(mut self, max_message_size: usize) -> Self {
+        self.dynamic_channels.max_message_size = Some(max_message_size);
         self
     }
 
@@ -476,6 +514,66 @@ impl DrdynvcClient {
         self.available_tunnels.remove(&tunnel_type);
     }
 
+    /// Marks a multitransport tunnel as being set up after its Initiate Multitransport Response was sent.
+    ///
+    /// The server may send a Soft-Sync request that selects the tunnel before the client has it.
+    /// Such a request is held, and answered by [`Self::settle_soft_sync_tunnel`].
+    pub fn expect_soft_sync_tunnel(&mut self, tunnel_type: SoftSyncTunnelType) {
+        self.pending_tunnels.insert(tunnel_type);
+    }
+
+    /// Ends the setup of a tunnel passed to [`Self::expect_soft_sync_tunnel`]: it is ready when `ready` is true, and
+    /// unavailable otherwise.
+    ///
+    /// Returns the Soft-Sync response of a held request once no tunnel it selects is still being set up.
+    ///
+    /// A held request that selects `tunnel_type` when it is not ready is dropped without a response, which leaves every
+    /// dynamic channel on DRDYNVC (MS-RDPEDYC 3.2.5.3.1); data the server already sent on that tunnel is lost.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the held request selects another tunnel that is not ready, as [`Self::process`] does.
+    pub fn settle_soft_sync_tunnel(
+        &mut self,
+        tunnel_type: SoftSyncTunnelType,
+        ready: bool,
+    ) -> PduResult<Option<SvcMessage>> {
+        self.pending_tunnels.remove(&tunnel_type);
+        if ready {
+            self.available_tunnels.insert(tunnel_type);
+        } else {
+            self.available_tunnels.remove(&tunnel_type);
+        }
+        match self.deferred_soft_sync.take() {
+            Some(request) if self.waits_on_pending_tunnel(&request) => {
+                self.deferred_soft_sync = Some(request);
+                Ok(None)
+            }
+            Some(request)
+                if !ready
+                    && request
+                        .channel_lists()
+                        .iter()
+                        .any(|list| list.tunnel_type() == tunnel_type) =>
+            {
+                warn!(
+                    ?tunnel_type,
+                    "A Soft-Sync request selects a tunnel that failed; leaving every dynamic channel on DRDYNVC"
+                );
+                Ok(None)
+            }
+            Some(request) => self.process_soft_sync_request(request).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether `request` selects a tunnel still being set up and not otherwise ready.
+    fn waits_on_pending_tunnel(&self, request: &crate::pdu::SoftSyncRequestPdu) -> bool {
+        request.channel_lists().iter().any(|list| {
+            self.pending_tunnels.contains(&list.tunnel_type()) && !self.available_tunnels.contains(&list.tunnel_type())
+        })
+    }
+
     /// Returns whether the client has produced its Soft-Sync response and activated
     /// its local routing state.
     pub const fn soft_sync_complete(&self) -> bool {
@@ -642,11 +740,20 @@ impl DrdynvcClient {
 
     fn process_data(&mut self, data: DrdynvcDataPdu) -> PduResult<Vec<SvcMessage>> {
         let channel_id = data.channel_id();
-        let messages = self
+        let processed = self
             .dynamic_channels
             .get_by_channel_id_mut(channel_id)
             .ok_or_else(|| pdu_other_err!("access to non existing DVC channel"))?
             .process(data)?;
+        let Some(messages) = processed else {
+            // An oversized message closes only its channel, as on the server. The peer still sends the rest of the
+            // message, which is then dropped as data for a channel the client closed.
+            return Ok(self
+                .client_close(channel_id)
+                .map(|(close, _)| close)
+                .into_iter()
+                .collect());
+        };
 
         encode_dvc_messages(channel_id, messages, ChannelFlags::empty()).map_err(|e| encode_err!(e))
     }
@@ -778,7 +885,18 @@ impl SvcProcessor for DrdynvcClient {
             }
             DrdynvcServerPdu::SoftSyncRequest(request) => {
                 debug!("Got DVC Soft-Sync Request PDU: {request:?}");
-                responses.push(self.process_soft_sync_request(request)?);
+                if self.deferred_soft_sync.is_some() {
+                    // A retransmission of the held request must not end the session; the held one is answered once
+                    // its tunnel is settled. Without a held request, `process_soft_sync_request` refuses a duplicate.
+                    debug!("Ignoring a Soft-Sync request received while another is held");
+                } else if self.waits_on_pending_tunnel(&request) {
+                    debug!(
+                        "Soft-Sync request selects a tunnel still being set up; answering it once the tunnel is settled"
+                    );
+                    self.deferred_soft_sync = Some(request);
+                } else {
+                    responses.push(self.process_soft_sync_request(request)?);
+                }
             }
         }
 
@@ -803,6 +921,9 @@ struct DynamicChannelSet {
     listeners: BTreeMap<DynamicChannelName, ListenerEntry>,
     active_channels: BTreeMap<DynamicChannelId, DynamicVirtualChannel>,
     type_id_to_channel_id: BTreeMap<TypeId, DynamicChannelId>,
+    /// Message limit for channels whose processor sets none.
+    /// `None` leaves them at [`DEFAULT_MAX_MESSAGE_SIZE`].
+    max_message_size: Option<usize>,
 }
 
 impl DynamicChannelSet {
@@ -812,6 +933,7 @@ impl DynamicChannelSet {
             listeners: BTreeMap::new(),
             active_channels: BTreeMap::new(),
             type_id_to_channel_id: BTreeMap::new(),
+            max_message_size: None,
         }
     }
 
@@ -866,7 +988,7 @@ impl DynamicChannelSet {
             return Err(pdu_other_err!("dynamic channel ID is already attached"));
         }
 
-        let mut channel = DynamicVirtualChannel::from_boxed(channel);
+        let mut channel = DynamicVirtualChannel::from_boxed(channel, self.max_message_size);
         let _messages = channel.start(channel_id)?;
         self.active_channels.insert(channel_id, channel);
         Ok(())
@@ -879,7 +1001,7 @@ impl DynamicChannelSet {
     ) -> Option<&mut DynamicVirtualChannel> {
         let entry = self.listeners.get_mut(name)?;
         let dvc = match entry.listener.create(channel_id) {
-            Some(processor) => DynamicVirtualChannel::from_boxed(processor),
+            Some(processor) => DynamicVirtualChannel::from_boxed(processor, self.max_message_size),
             None => entry.closed.take()?,
         };
 
@@ -945,7 +1067,7 @@ impl DynamicChannelSet {
             if let Some(id) = dvc.channel_id.take() {
                 dvc.channel_processor.close(id);
             }
-            dvc.complete_data = CompleteData::new(dvc.channel_processor.max_message_size());
+            dvc.complete_data = CompleteData::new();
             entry.closed = Some(dvc);
         }
         true
@@ -1019,7 +1141,7 @@ mod tests {
         client
             .dynamic_channels
             .active_channels
-            .insert(channel_id, DynamicVirtualChannel::from_boxed(Box::new(TestDvc)));
+            .insert(channel_id, DynamicVirtualChannel::from_boxed(Box::new(TestDvc), None));
     }
 
     #[test]

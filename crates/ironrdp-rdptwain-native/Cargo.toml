@@ -1,0 +1,38 @@
+[package]
+name = "ironrdp-rdptwain-native"
+version = "0.1.0"
+readme = "README.md"
+description = "Local TWAIN data source manager backends for the IronRDP TWAIN redirection client"
+edition.workspace = true
+rust-version = "1.94"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+doctest = false
+test = false
+
+[features]
+# Exposes the platform-independent internals to the test suite; not a public API.
+__test = []
+
+[dependencies]
+ironrdp-core = { version = "0.3.1", path = "../ironrdp-core", features = ["alloc"] }
+ironrdp-rdptwain = { version = "0.1.0", path = "../ironrdp-rdptwain" } # public
+tracing = { version = "0.1", features = ["log"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

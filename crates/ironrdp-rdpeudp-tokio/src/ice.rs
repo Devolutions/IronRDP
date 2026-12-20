@@ -361,6 +361,60 @@ pub async fn accept_udp_with_ice(
     Ok(transport)
 }
 
+/// A datagram path selected by ICE, for protocols other than RDPEUDP2 that run over it.
+///
+/// The connection keeps the ICE agent alive for consent freshness and TURN allocation refreshes; dropping it closes
+/// the agent.
+pub struct IceConnection {
+    io: IceDatagramIo,
+    _agent: IceAgentGuard,
+}
+
+impl fmt::Debug for IceConnection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IceConnection")
+            .field("local", &self.local_addr())
+            .field("peer", &self.peer_addr())
+            .finish_non_exhaustive()
+    }
+}
+
+impl IceConnection {
+    /// Local address of the selected candidate pair.
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.io.local_addr()
+    }
+
+    /// Remote address of the selected candidate pair.
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        self.io.peer_addr()
+    }
+
+    /// Sends one datagram to the peer.
+    pub async fn send(&self, buf: &[u8]) -> io::Result<usize> {
+        DatagramIo::send(&self.io, buf).await
+    }
+
+    /// Receives one datagram from the peer.
+    pub async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        DatagramIo::recv(&self.io, buf).await
+    }
+}
+
+/// Runs ICE connectivity checks against the remote description and returns the selected datagram path ([RFC 8445] §6
+/// "Performing Connectivity Checks").
+///
+/// [RFC 8445]: https://www.rfc-editor.org/rfc/rfc8445#section-6
+pub async fn connect_ice(
+    local: IceGatheredCandidates,
+    remote: RemoteIceDescription,
+    role: IceRole,
+    timeout: Duration,
+) -> Result<IceConnection, IceTransportError> {
+    let (io, agent) = connect_ice_candidates(local, remote, role, timeout).await?;
+    Ok(IceConnection { io, _agent: agent })
+}
+
 async fn connect_ice_candidates(
     local: IceGatheredCandidates,
     remote: RemoteIceDescription,

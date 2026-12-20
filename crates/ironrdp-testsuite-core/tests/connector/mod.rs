@@ -2,9 +2,11 @@ use ironrdp_connector::{Credentials, DesktopSize};
 use ironrdp_pdu::gcc;
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
 
+mod audio_endpoints;
 mod audio_playback;
 mod autodetect;
 mod credssp_auth;
+mod credssp_provider;
 mod debug_redaction;
 mod display_data;
 mod dynamic_time_zone;
@@ -60,6 +62,7 @@ fn test_config() -> ironrdp_connector::Config {
         autologon: false,
         enable_audio_playback: false,
         enable_audio_capture: false,
+        redirect_multiple_audio_devices: false,
         audio_playback_mode: None,
         license_cache: None,
         compression_type: None,

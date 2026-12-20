@@ -60,6 +60,34 @@ impl LossDetector {
         rto * TIME_THRESHOLD_NUMERATOR / TIME_THRESHOLD_DENOMINATOR
     }
 
+    /// [MS-RDPEUDP 3.1.1.4.1 Lost Datagrams] counts acknowledgments for three distinct
+    /// higher Source numbers. Retransmissions preserve their Source number
+    /// but get a new local DataSeqNum, so the two orders can disagree.
+    ///
+    /// [MS-RDPEUDP 3.1.1.4.1 Lost Datagrams]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeudp/b7c69b86-6ef2-41fd-946e-ab2bf5c05c04
+    pub(crate) fn detect_source_loss(send_window: &SendWindow, rto: Duration, now: MonotonicInstant) -> Vec<u64> {
+        let time_thresh = Self::time_threshold(rto);
+        let mut lost = Vec::new();
+        // Keep the three highest acknowledged Sources among later sends.
+        // A zero cannot be higher than any Source. Scanning backwards also
+        // keeps ACKs from before a retry from declaring it lost again.
+        let mut highest = [0; 3];
+        for entry in send_window.newest_first() {
+            let source = entry.channel_seq;
+            if entry.payload.is_none() {
+                if highest[0] < source && !highest.contains(&source) {
+                    highest[0] = source;
+                    highest.sort_unstable();
+                }
+            } else if source < highest[0] || time_thresh < now.duration_since(entry.sent_at) {
+                lost.push(entry.data_seq);
+            }
+        }
+        // Queue retries in the original transmission order.
+        lost.reverse();
+        lost
+    }
+
     /// Detect newly lost packets in the send window.
     ///
     /// Examines all Pending entries and declares them lost if:
@@ -78,20 +106,20 @@ impl LossDetector {
         rto: Duration,
         now: MonotonicInstant,
     ) -> Vec<u64> {
+        let cutoff = highest_acked.and_then(|seq| seq.checked_sub(self.reorder_threshold));
         let time_thresh = Self::time_threshold(rto);
         let mut lost_seqs = Vec::new();
 
         // Collect pending entries that meet loss criteria.
         for entry in send_window.pending_entries() {
-            let reorder_lost =
-                highest_acked.is_some_and(|ha| ha >= entry.data_seq && (ha - entry.data_seq) >= self.reorder_threshold);
+            let reorder_lost = cutoff.is_some_and(|seq| entry.data_seq <= seq);
 
             let time_lost = now.duration_since(entry.sent_at) > time_thresh;
 
             if reorder_lost || time_lost {
                 trace!(
                     data_seq = entry.data_seq,
-                    reorder_lost, time_lost, highest_acked, "Packet meets loss criteria"
+                    reorder_lost, time_lost, cutoff, "Packet meets loss criteria"
                 );
                 lost_seqs.push(entry.data_seq);
             }
@@ -131,6 +159,9 @@ impl Default for LossDetector {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "std"))]
+    use alloc::vec;
+
     use super::*;
 
     fn now() -> MonotonicInstant {
@@ -164,6 +195,22 @@ mod tests {
         // No ACKs yet, and time hasn't exceeded threshold
         let lost = ld.detect(&w, None, rto, t);
         assert!(lost.is_empty());
+    }
+
+    // oracle: mutant propagating loss to a higher Source number merely
+    // because that Source was transmitted before a lower-numbered retry.
+    #[test]
+    fn a_lost_retry_does_not_retire_an_earlier_send_of_a_higher_source() {
+        let mut w = SendWindow::new(1, 8, 6);
+        let high = w.push(vec![8], now()).unwrap().0;
+        let lost = w.push_retransmit(1, vec![1], now()).unwrap();
+        for source in [4, 2, 3] {
+            let seq = w.push_retransmit(source, vec![0], now()).unwrap();
+            w.mark_received(seq).unwrap();
+        }
+        let result = LossDetector::detect_source_loss(&w, Duration::from_millis(300), now());
+        assert_eq!(result, [lost]);
+        assert!(high < lost);
     }
 
     #[test]

@@ -249,6 +249,7 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<ironrdp_rdpdr::pdu::RdpdrPdu>(data);
     let _ = decode::<ironrdp_rdpdr::pdu::epc::PrinterCacheData>(data);
     let _ = decode::<ironrdp_rdpdr::pdu::epc::PrinterUsingXps>(data);
+    let _ = ironrdp_rdpdr::pdu::epc::PrinterAnnounce::decode_device_data(data);
 
     let _ = decode::<ironrdp_displaycontrol::pdu::DisplayControlPdu>(data);
     let _ = decode::<ironrdp_rdpel::pdu::LocationPdu>(data);
@@ -272,10 +273,45 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<ironrdp_w365::battery::BatteryPdu>(data);
     let _ = decode::<ironrdp_w365::power_request::PowerRequestPdu>(data);
     let _ = decode::<ironrdp_w365::screen_capture::ScreenCapturePdu>(data);
+    let _ = decode::<ironrdp_rdpaudio::enumerator::ServerDeviceEnumeratorPdu>(data);
+    let _ = decode::<ironrdp_rdpaudio::enumerator::ClientDeviceEnumeratorPdu>(data);
+    let _ = decode::<ironrdp_rdpaudio::input::SetCaptureDevicePdu>(data);
+    let _ = decode::<ironrdp_rdpaudio::output::SetPlaybackDevicePdu>(data);
+    let _ = decode::<ironrdp_rdpev::pdu::ServerPdu>(data);
+    let _ = decode::<ironrdp_mmr::msg::MmrMessage>(data);
+    let _ = decode::<ironrdp_mmr::remoting::MediaFrame>(data);
+    let _ = decode::<ironrdp_rdptwain::pdu::TwainChannelPdu>(data);
+    let _ = decode::<ironrdp_rdptwain::twain::TwainRequest>(data);
+    let _ = decode::<ironrdp_rdptwain::twain::TwainResponse>(data);
+    let _ = decode::<ironrdp_rdsext::monitor_config::pdu::MonitorConfigPdu>(data);
+    let _ = decode::<ironrdp_rdsext::named_pipe::pdu::NamedPipePdu>(data);
+    let _ = decode::<ironrdp_rdsext::notify::NotifyPdu>(data);
+    let _ = decode::<ironrdp_rdsext::remoteapp_aux::RemoteAppAuxPdu>(data);
+    let _ = decode::<ironrdp_rdsext::shell_execute::ShellExecutePdu>(data);
     let _ = decode::<ironrdp_rail::dvc::CapsAdvertisePdu>(data);
     let _ = decode::<ironrdp_rail::dvc::CapsConfirmPdu>(data);
     let _ = decode::<ironrdp_rail::dvc::V2CapsAdvertisePdu>(data);
     let _ = decode::<ironrdp_rail::dvc::V2CapsConfirmPdu>(data);
+    let _ = decode::<ironrdp_teamsredir::webrtc::RpcRequest>(data);
+    let _ = decode::<ironrdp_teamsredir::webrtc::RpcResponse>(data);
+    let _ = decode::<ironrdp_teamsredir::webrtc::RpcEvent>(data);
+    let _ = decode::<ironrdp_teamsredir::slimcore::ServerMessage>(data);
+    let _ = decode::<ironrdp_teamsredir::webview::ServerMessage>(data);
+    let _ = decode::<ironrdp_rdpexps::pdu::ticket::TicketRequest>(data);
+    let _ = decode::<ironrdp_rdpexps::pdu::driver::DriverRequest>(data);
+    let _ = decode::<ironrdp_rdpexps::pdu::driver::CallbackResponse>(data);
+    let _ = decode::<ironrdp_rdpexps::pdu::InterfaceRelease>(data);
+    if let Some((&function_id, data)) = data.split_first() {
+        let function_id = 0x100 + u32::from(function_id & 0x0F);
+        let _ = ironrdp_rdpexps::pdu::ticket::TicketResponse::decode_reply(
+            function_id,
+            &mut ironrdp_core::ReadCursor::new(data),
+        );
+        let _ = ironrdp_rdpexps::pdu::driver::DriverResponse::decode_reply(
+            function_id,
+            &mut ironrdp_core::ReadCursor::new(data),
+        );
+    }
     let _ = decode::<ironrdp_rdpear::AuthRedirectionPdu>(data);
     let _ = decode::<ironrdp_rdpear::RemoteGuardInnerPacket<'_>>(data);
     let _ = decode::<ironrdp_rdpear::ndr::KerberosRequest>(data);
@@ -503,12 +539,43 @@ pub fn pdu_round_trip(data: &[u8]) {
     pdu_round_trip_one!(data, ironrdp_w365::battery::BatteryPdu);
     pdu_round_trip_one!(data, ironrdp_w365::power_request::PowerRequestPdu);
     pdu_round_trip_one!(data, ironrdp_w365::screen_capture::ScreenCapturePdu);
+    pdu_round_trip_one!(data, ironrdp_rdpexps::pdu::ticket::TicketRequest);
+    pdu_round_trip_one!(data, ironrdp_rdpexps::pdu::driver::DriverRequest);
+
+    // Audio endpoint redirection
+    pdu_round_trip_one!(data, ironrdp_rdpaudio::enumerator::ServerDeviceEnumeratorPdu);
+    pdu_round_trip_one!(data, ironrdp_rdpaudio::enumerator::ClientDeviceEnumeratorPdu);
+    pdu_round_trip_one!(data, ironrdp_rdpaudio::input::SetCaptureDevicePdu);
+    pdu_round_trip_one!(data, ironrdp_rdpaudio::output::SetPlaybackDevicePdu);
+    // TWAIN scanner redirection
+    pdu_round_trip_one!(data, ironrdp_rdptwain::pdu::TwainChannelPdu);
+    pdu_round_trip_one!(data, ironrdp_rdptwain::twain::TwainRequest);
+    pdu_round_trip_one!(data, ironrdp_rdptwain::twain::TwainResponse);
+
+    // Windows App RDS extension channels
+    pdu_round_trip_one!(data, ironrdp_rdsext::monitor_config::pdu::MonitorConfigPdu);
+    pdu_round_trip_one!(data, ironrdp_rdsext::named_pipe::pdu::NamedPipePdu);
+    pdu_round_trip_one!(data, ironrdp_rdsext::notify::NotifyPdu);
+    pdu_round_trip_one!(data, ironrdp_rdsext::remoteapp_aux::RemoteAppAuxPdu);
+    pdu_round_trip_one!(data, ironrdp_rdsext::shell_execute::ShellExecutePdu);
+    // TSMF video redirection
+    pdu_round_trip_one!(data, ironrdp_rdpev::pdu::ServerPdu);
+    // Azure Virtual Desktop multimedia redirection
+    pdu_round_trip_one!(data, ironrdp_mmr::msg::MmrMessage);
+    pdu_round_trip_one!(data, ironrdp_mmr::remoting::MediaFrame);
 
     // RAIL over dynamic channels
     pdu_round_trip_one!(data, ironrdp_rail::dvc::CapsAdvertisePdu);
     pdu_round_trip_one!(data, ironrdp_rail::dvc::CapsConfirmPdu);
     pdu_round_trip_one!(data, ironrdp_rail::dvc::V2CapsAdvertisePdu);
     pdu_round_trip_one!(data, ironrdp_rail::dvc::V2CapsConfirmPdu);
+
+    // Teams media optimization
+    pdu_round_trip_one!(data, ironrdp_teamsredir::webrtc::RpcRequest);
+    pdu_round_trip_one!(data, ironrdp_teamsredir::webrtc::RpcResponse);
+    pdu_round_trip_one!(data, ironrdp_teamsredir::webrtc::RpcEvent);
+    pdu_round_trip_one!(data, ironrdp_teamsredir::slimcore::ServerMessage);
+    pdu_round_trip_one!(data, ironrdp_teamsredir::webview::ServerMessage);
 
     // RDPSND
     pdu_round_trip_one!(data, ironrdp_rdpsnd::pdu::ServerAudioOutputPdu<'_>);
@@ -631,6 +698,32 @@ pub fn egfx_avc420_decode(data: &[u8]) {
     if let Ok(stream) = ironrdp_core::decode_cursor::<Avc420BitmapStream<'_>>(&mut cursor) {
         if is_avc_format(stream.data) {
             let _ = avc_to_annex_b(stream.data);
+        }
+    }
+}
+
+/// Reads arbitrary bytes as the `avc1` format block of a TSMF media type, as the `avcC` or `hvcC` record of a
+/// multimedia redirection video configuration, and as a length-prefixed sample, as the players do with server data
+/// before decoding it.
+pub fn rdpev_h264(data: &[u8]) {
+    use ironrdp_rdpev::h264::{parse_avcc, parse_hvcc, parse_mpeg2_video_info, to_annex_b};
+
+    if let Some(config) = parse_mpeg2_video_info(data) {
+        assert!(matches!(config.nal_length_size, 1 | 2 | 4));
+    }
+    if let Some(config) = parse_avcc(data) {
+        assert!(matches!(config.nal_length_size, 1 | 2 | 4));
+    }
+    if let Some(config) = parse_hvcc(data) {
+        assert!(matches!(config.nal_length_size, 1 | 2 | 4));
+        // Each unit trades its 2-byte length for a 4-byte start code, so the units take at most twice the record.
+        assert!(config.parameter_sets.len() <= 2 * data.len());
+    }
+    for nal_length_size in [1, 2, 4] {
+        let mut out = Vec::new();
+        if to_annex_b(data, nal_length_size, &mut out) && nal_length_size == 4 {
+            // A 4-byte length becomes a 4-byte start code.
+            assert_eq!(out.len(), data.len());
         }
     }
 }
@@ -867,6 +960,798 @@ fn dvc_server_process(input: &[u8]) {
     }
 
     impl DvcServerProcessor for NoopServerDvc {}
+}
+
+/// Drives the Azure Virtual Desktop multimedia redirection processor, whose framing and message decoding parse what
+/// the server sends, with the writes `input` carries.
+///
+/// The input is a sequence of writes, each a 16-bit little-endian length then that many bytes, so messages split
+/// across writes reach the framing decoder.
+/// The handler accepts every renderer and answers each frame with a request, so the replies are encoded too.
+/// It checks that the processor keeps no more renderers than its limits allow, and releases only renderers it kept.
+pub fn mmr_channel_process(input: &[u8]) {
+    use std::collections::BTreeSet;
+
+    use ironrdp_dvc::DvcProcessor as _;
+    use ironrdp_mmr::client::{
+        ClientRequest, MAX_RENDERERS_PER_SOURCE, MAX_SOURCES, MmrClient, MmrHandler, Outbox, RendererId, StreamKind,
+    };
+    use ironrdp_mmr::msg::{Capabilities, SinkInitParams};
+    use ironrdp_mmr::remoting::{AudioDecoderConfig, MediaFrame, VideoDecoderConfig};
+    use ironrdp_mmr::webrtc::WebRtcControl;
+
+    const CHANNEL_ID: u32 = 1;
+
+    /// Accepts every renderer and asks for more after each frame, keeping the renderers the processor did not release.
+    struct AcceptingHandler(BTreeSet<RendererId>);
+
+    impl MmrHandler for AcceptingHandler {
+        fn sink_init(&mut self, _host_version: Option<i64>, _params: Option<&SinkInitParams>) -> Capabilities {
+            Capabilities::default()
+        }
+
+        fn renderer_created(&mut self, renderer: RendererId) {
+            self.0.insert(renderer);
+            assert!(self.0.len() <= MAX_SOURCES * MAX_RENDERERS_PER_SOURCE);
+        }
+
+        fn renderer_released(&mut self, renderer: RendererId) {
+            assert!(self.0.remove(&renderer));
+        }
+
+        fn channel_closed(&mut self) {
+            self.0.clear();
+        }
+
+        fn initialize_renderer(
+            &mut self,
+            _renderer: RendererId,
+            _audio: Option<&AudioDecoderConfig>,
+            _video: Option<&VideoDecoderConfig>,
+            _out: &mut Outbox,
+        ) -> bool {
+            true
+        }
+
+        fn media_frame(&mut self, renderer: RendererId, stream: StreamKind, _frame: MediaFrame, out: &mut Outbox) {
+            out.push(ClientRequest::ReadUntil {
+                renderer,
+                stream,
+                count: 1,
+            });
+        }
+
+        fn webrtc(&mut self, object_id: Option<u32>, control: WebRtcControl, out: &mut Outbox) {
+            if let Some(object_id) = object_id {
+                out.push(ClientRequest::WebRtc { object_id, control });
+            }
+        }
+    }
+
+    let mut client = MmrClient::new(Box::new(AcceptingHandler(BTreeSet::new())));
+    let _ = client.start(CHANNEL_ID);
+    let mut rest = input;
+    while let [low, high, tail @ ..] = rest {
+        let len = usize::from(u16::from_le_bytes([*low, *high])).min(tail.len());
+        let (write, after) = tail.split_at(len);
+        let _ = client.process(CHANNEL_ID, write);
+        rest = after;
+    }
+    client.close(CHANNEL_ID);
+}
+
+/// Drives the multimedia redirection media handler of `ironrdp-rdpev-native` through the channel processor, with the
+/// server messages and player polls `input` describes, and checks the handler's bookkeeping after each.
+///
+/// The input is a sequence of 13-byte records: an operation, an auxiliary byte, a source id, a 16-bit little-endian
+/// renderer, demuxer or stream handle, and a 64-bit little-endian value.
+/// The operation byte is taken modulo 18: operations 0 to 14 send a server message, 15 polls the player, and 16
+/// closes and reopens the channel.
+/// The operation byte divided by 18 picks, by its parity, one of two openings of the channel, whose handlers come from
+/// one `MmrHandlers` as the client's do.
+/// Operation 17 repeats the next record up to 1021 times, adding the repetition's index to its source, handle and
+/// value, so that one record reaches the processor's and the handler's limits.
+/// A flush (operation 7) leaves out its audio count when the auxiliary byte has bit 0 set, and its video count when it
+/// has bit 1 set.
+/// Each handler plays on an engine that decodes inline, with a backend that takes H.264 video and Opus audio and
+/// decodes each sample to a 2x2 picture or to PCM, and with a silent audio output, so that 16-bit PCM plays too.
+/// After each operation it checks, for both openings, that:
+/// - the handler knows exactly the renderers its processor keeps, and it and its engine play the same renderers among
+///   them;
+/// - the engine plays no stream the handler does not read frames for, and the handler counts each ended stream once;
+/// - a renderer starts each initialization as a new one: with no stream ended, not started, at rate 1, its clock
+///   stopped at 0, at full volume and not muted;
+/// - the layer groups, and the renderer mappings, stay within `MAX_PLACEMENTS`;
+/// - no renderer mapping is left for a renderer the processor released, and a mapping without a source the handler
+///   took stays until the server removes it, or until the processor releases a renderer with its handle and keeps no
+///   other one;
+/// - the processor passes a flush, start, rate, volume or loop request only for a renderer whose latest
+///   initialization succeeded, and the handler asks for nothing about a renderer its processor does not keep or whose
+///   latest initialization did not succeed, nor about one from an `RPC_R_INITIALIZE` until that initialization
+///   succeeds;
+/// - the processor answers a flush only for a renderer whose latest initialization succeeded, and only when the flush
+///   carries a count.
+///
+/// Once a channel closes, its handler keeps nothing.
+#[cfg(feature = "rdpev-native")]
+pub fn mmr_handler_process(input: &[u8]) {
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::time::Instant;
+
+    use ironrdp_core::encode_vec;
+    use ironrdp_dvc::DvcProcessor as _;
+    use ironrdp_mmr::client::{ClientRequest, MmrClient, MmrHandler, Outbox, RendererId, StreamKind};
+    use ironrdp_mmr::frame::FramePrefix;
+    use ironrdp_mmr::msg::{
+        Capabilities, Control, ControlPayload, ControlType, LayerGroupParameters, MessageType, MmrMessage,
+        SinkInitParams,
+    };
+    use ironrdp_mmr::remoting::{
+        AudioCodec as MmrAudioCodec, AudioDecoderConfig, DecoderBuffer, DemuxerStreamInitializeCallback,
+        DemuxerStreamReadUntilCallback, MediaFrame, ReadUntilStatus, Rect, RendererFlushUntil, RendererInitialize,
+        RpcMessage, RpcProc, RpcValue, Size, VideoCodec as MmrVideoCodec, VideoDecoderConfig,
+    };
+    use ironrdp_mmr::webrtc::WebRtcControl;
+    use ironrdp_rdpev_native::engine::{
+        AudioCodec, AudioFormat, AudioOutput, Decoded, Decoder, DecoderBackend, MediaEngine, Packet, PcmBlock,
+        TrackFormat, TrackKind, VideoCodec, VideoFormat,
+    };
+    use ironrdp_rdpev_native::mmr::{__test, MAX_PLACEMENTS, MmrHandlers, MmrMediaHandler, MmrPlayer};
+    use ironrdp_rdpev_native::picture::Picture;
+
+    const RECORD_LEN: usize = 13;
+    const OPERATIONS: u8 = 18;
+    const REPEAT: u8 = 17;
+    const CHANNELS: u8 = 2;
+
+    /// Takes H.264 video and Opus audio.
+    struct SolidBackend;
+
+    impl DecoderBackend for SolidBackend {
+        fn supports(&self, format: &TrackFormat) -> bool {
+            matches!(
+                format,
+                TrackFormat::Video(VideoFormat {
+                    codec: VideoCodec::H264,
+                    ..
+                }) | TrackFormat::Audio(AudioFormat {
+                    codec: AudioCodec::Opus,
+                    ..
+                })
+            )
+        }
+
+        fn create(&self, format: &TrackFormat) -> Option<Box<dyn Decoder>> {
+            let decoder: Box<dyn Decoder> = Box::new(SolidDecoder(format.kind()?));
+            self.supports(format).then_some(decoder)
+        }
+    }
+
+    /// Decodes each sample to a 2x2 picture, or to two PCM samples, of its first byte.
+    struct SolidDecoder(TrackKind);
+
+    impl Decoder for SolidDecoder {
+        fn decode(&mut self, packet: &Packet, out: &mut Vec<Decoded>) {
+            let byte = packet.data.first().copied().unwrap_or(0);
+            out.push(match self.0 {
+                TrackKind::Video => Decoded::Picture(Picture {
+                    time: packet.time.unwrap_or(0),
+                    width: 2,
+                    height: 2,
+                    rgba: vec![byte; 16],
+                }),
+                TrackKind::Audio => Decoded::Audio(PcmBlock {
+                    time: packet.time,
+                    sample_rate: 48_000,
+                    channels: 1,
+                    samples: vec![i16::from(byte); 2],
+                }),
+            });
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    struct SilentOutput;
+
+    impl AudioOutput for SilentOutput {
+        fn play(&mut self, _block: &PcmBlock) {}
+
+        fn set_volume(&mut self, _volume: f32) {}
+
+        fn flush(&mut self) {}
+    }
+
+    /// What the processor told the handler.
+    #[derive(Default)]
+    struct Seen {
+        /// The renderers the processor keeps.
+        kept: BTreeSet<RendererId>,
+        /// The renderers the processor keeps whose latest initialization succeeded.
+        initialized: BTreeSet<RendererId>,
+        /// Renderers the processor released, not mapped again since.
+        released: BTreeSet<RendererId>,
+        /// Renderers with a mapping the handler has to keep.
+        mapped: BTreeSet<RendererId>,
+        /// Handles of the mappings without a source the handler has to keep.
+        unscoped: BTreeSet<i32>,
+    }
+
+    impl Seen {
+        /// Whether the handler is to refuse a new mapping, which it does once it keeps `MAX_PLACEMENTS` of them.
+        fn mappings_full(&self) -> bool {
+            MAX_PLACEMENTS <= self.mapped.len() + self.unscoped.len()
+        }
+
+        fn check_requests(&self, requests: &[ClientRequest]) {
+            for request in requests {
+                let Some(renderer) = request.renderer() else {
+                    continue;
+                };
+                // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (RPC_R_INITIALIZE detaches the previous local renderer from its callbacks, and a renderer without a local renderer has nothing to report)
+                assert!(
+                    self.initialized.contains(&renderer),
+                    "{request:?} names a renderer the processor does not keep, or one not initialized"
+                );
+            }
+        }
+
+        /// Checks that the processor passes a playback request only for a renderer whose latest initialization
+        /// succeeded, as Windows App has no local renderer for the others.
+        fn check_playback(&self, renderer: RendererId) {
+            // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (the renderer's message handler drops the five playback requests while the renderer has no local renderer)
+            assert!(
+                self.initialized.contains(&renderer),
+                "a playback request for {renderer:?}, which is not initialized"
+            );
+        }
+
+        fn check(&self, handler: &MmrMediaHandler) {
+            let kept = __test::kept(handler);
+            // oracle: mutant renderer kept by the handler after the processor released it; engine renderer left open after its release
+            assert!(
+                kept.acquired.iter().eq(self.kept.iter()),
+                "the handler's renderers are not the processor's: {kept:?}"
+            );
+            assert!(kept.renderers.keys().eq(kept.engine.keys()), "{kept:?}");
+            assert!(kept.renderers.len() <= MAX_PLACEMENTS);
+            assert!(
+                kept.renderers.keys().all(|renderer| self.kept.contains(renderer)),
+                "{kept:?}"
+            );
+            for (renderer, streams) in &kept.engine {
+                let playing = &kept.renderers[renderer];
+                // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (each RPC_R_INITIALIZE drops the renderer's demuxer streams and hands the new local renderer only the new ones)
+                assert!(
+                    streams.iter().all(|stream| playing.streams.contains(stream)),
+                    "{renderer:?} plays a stream it reads no frames for: {kept:?}"
+                );
+                // oracle: mutant stream end counted twice
+                assert_eq!(
+                    playing.ended.iter().collect::<BTreeSet<_>>().len(),
+                    playing.ended.len(),
+                    "{renderer:?} counts a stream's end twice: {kept:?}"
+                );
+            }
+            // oracle: mutant renderer mapping limit not enforced; layer group limit not enforced
+            assert!(kept.layer_groups.len() <= MAX_PLACEMENTS);
+            assert!(kept.mappings.len() + kept.unscoped_mappings.len() <= MAX_PLACEMENTS);
+            // oracle: mutant mapping refused within the limit; mapping taken past the limit
+            assert!(
+                kept.mappings.iter().eq(self.mapped.iter()),
+                "the mappings are not those of {:?}: {kept:?}",
+                self.mapped
+            );
+            // oracle: mutant mapping kept after its renderer is released
+            assert!(
+                kept.mappings.iter().all(|renderer| !self.released.contains(renderer)),
+                "a mapping outlived its released renderer: {kept:?}"
+            );
+            // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Overlay (mapping creation does not look at the renderer's initialization)
+            // oracle: mutant mapping without a source dropped while a renderer whose initialization failed has its handle; mapping without a source kept after the last renderer with its handle is released
+            assert!(
+                kept.unscoped_mappings.iter().eq(self.unscoped.iter()),
+                "the mappings without a source are not those of {:?}: {kept:?}",
+                self.unscoped
+            );
+        }
+    }
+
+    /// Hands every call to the media handler, and records what the processor told it.
+    struct Recording {
+        handler: MmrMediaHandler,
+        seen: Arc<Mutex<Seen>>,
+    }
+
+    impl Recording {
+        fn seen(&self) -> MutexGuard<'_, Seen> {
+            self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
+    impl MmrHandler for Recording {
+        fn sink_init(&mut self, host_version: Option<i64>, params: Option<&SinkInitParams>) -> Capabilities {
+            self.handler.sink_init(host_version, params)
+        }
+
+        fn source_created(&mut self, source_id: u32) {
+            self.handler.source_created(source_id);
+        }
+
+        fn renderer_mapping(&mut self, source_id: Option<u32>, renderer_id: u32, mapping_id: Option<i64>) {
+            self.handler.renderer_mapping(source_id, renderer_id, mapping_id);
+            let handle = i32::from_ne_bytes(renderer_id.to_ne_bytes());
+            let mut seen = self.seen();
+            // A new mapping past the limit is refused; one that replaces a kept mapping is not.
+            match (source_id, mapping_id) {
+                (Some(source_id), Some(_)) => {
+                    let renderer = RendererId { source_id, handle };
+                    seen.released.remove(&renderer);
+                    if !seen.mappings_full() || seen.mapped.contains(&renderer) {
+                        seen.mapped.insert(renderer);
+                    }
+                }
+                (Some(source_id), None) => {
+                    seen.mapped.remove(&RendererId { source_id, handle });
+                }
+                (None, Some(_)) => {
+                    if !seen.mappings_full() || seen.unscoped.contains(&handle) {
+                        seen.unscoped.insert(handle);
+                    }
+                }
+                (None, None) => {
+                    seen.unscoped.remove(&handle);
+                }
+            }
+        }
+
+        fn configure_layer_group(
+            &mut self,
+            source_id: Option<u32>,
+            mapping_id: Option<i64>,
+            params: &LayerGroupParameters,
+        ) {
+            self.handler.configure_layer_group(source_id, mapping_id, params);
+        }
+
+        fn destroy_layer_group(&mut self, mapping_id: Option<i64>) {
+            self.handler.destroy_layer_group(mapping_id);
+        }
+
+        fn renderer_created(&mut self, renderer: RendererId) {
+            {
+                let mut seen = self.seen();
+                seen.kept.insert(renderer);
+                seen.initialized.remove(&renderer);
+            }
+            self.handler.renderer_created(renderer);
+        }
+
+        fn renderer_released(&mut self, renderer: RendererId) {
+            {
+                let mut seen = self.seen();
+                assert!(seen.kept.remove(&renderer), "released {renderer:?}, which was not kept");
+                seen.initialized.remove(&renderer);
+                seen.released.insert(renderer);
+                seen.mapped.remove(&renderer);
+                if !seen.kept.iter().any(|kept| kept.handle == renderer.handle) {
+                    seen.unscoped.remove(&renderer.handle);
+                }
+            }
+            self.handler.renderer_released(renderer);
+        }
+
+        fn initialization_started(&mut self, renderer: RendererId) {
+            self.seen().initialized.remove(&renderer);
+            self.handler.initialization_started(renderer);
+        }
+
+        fn initialize_renderer(
+            &mut self,
+            renderer: RendererId,
+            audio: Option<&AudioDecoderConfig>,
+            video: Option<&VideoDecoderConfig>,
+            out: &mut Outbox,
+        ) -> bool {
+            let ready = self.handler.initialize_renderer(renderer, audio, video, out);
+            {
+                let mut seen = self.seen();
+                if ready {
+                    seen.initialized.insert(renderer);
+                } else {
+                    seen.initialized.remove(&renderer);
+                }
+                seen.check_requests(out.requests());
+            }
+            if ready {
+                let kept = __test::kept(&self.handler);
+                #[expect(clippy::float_cmp, reason = "a new renderer's rate is exactly 1")]
+                let new = kept.renderers.get(&renderer).is_some_and(|initialized| {
+                    initialized.ended.is_empty()
+                        && !initialized.started
+                        && initialized.rate == 1.0
+                        && initialized.clock == Some((0, false))
+                        && initialized.volume == Some((1.0, false))
+                });
+                // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (each RPC_R_INITIALIZE plays on a new local renderer, paused at time 0 with the default rate and volume, unmuted, which keeps nothing of the previous one's ended streams)
+                assert!(new, "{renderer:?} is not a new renderer once initialized: {kept:?}");
+            }
+            ready
+        }
+
+        fn flush(&mut self, renderer: RendererId, audio_count: Option<u32>, video_count: Option<u32>) {
+            self.seen().check_playback(renderer);
+            self.handler.flush(renderer, audio_count, video_count);
+        }
+
+        fn start_playing_from(&mut self, renderer: RendererId, time_usec: Option<i64>, out: &mut Outbox) {
+            self.seen().check_playback(renderer);
+            self.handler.start_playing_from(renderer, time_usec, out);
+            self.seen().check_requests(out.requests());
+        }
+
+        fn set_playback_rate(&mut self, renderer: RendererId, rate: f64, out: &mut Outbox) {
+            self.seen().check_playback(renderer);
+            self.handler.set_playback_rate(renderer, rate, out);
+            self.seen().check_requests(out.requests());
+        }
+
+        fn set_volume(&mut self, renderer: RendererId, volume: f64) {
+            self.seen().check_playback(renderer);
+            self.handler.set_volume(renderer, volume);
+        }
+
+        fn set_loop(&mut self, renderer: RendererId, enabled: bool) {
+            self.seen().check_playback(renderer);
+            self.handler.set_loop(renderer, enabled);
+        }
+
+        fn media_frame(&mut self, renderer: RendererId, stream: StreamKind, frame: MediaFrame, out: &mut Outbox) {
+            self.handler.media_frame(renderer, stream, frame, out);
+            self.seen().check_requests(out.requests());
+        }
+
+        fn read_until_callback(
+            &mut self,
+            renderer: RendererId,
+            stream: StreamKind,
+            callback: &DemuxerStreamReadUntilCallback,
+            out: &mut Outbox,
+        ) {
+            self.handler.read_until_callback(renderer, stream, callback, out);
+            self.seen().check_requests(out.requests());
+        }
+
+        fn webrtc(&mut self, object_id: Option<u32>, control: WebRtcControl, out: &mut Outbox) {
+            self.handler.webrtc(object_id, control, out);
+        }
+
+        fn channel_closed(&mut self) {
+            *self.seen() = Seen::default();
+            self.handler.channel_closed();
+        }
+    }
+
+    /// An opening of the channel.
+    struct Opening {
+        client: MmrClient,
+        handler: MmrMediaHandler,
+        player: MmrPlayer,
+        seen: Arc<Mutex<Seen>>,
+    }
+
+    let handlers = MmrHandlers::new(("IronRDP".to_owned(), "1.0".to_owned()), || {
+        MediaEngine::new(Arc::new(SolidBackend))
+            .with_audio(Arc::new(|| -> Box<dyn AudioOutput> { Box::new(SilentOutput) }))
+            .with_inline_decoding()
+    });
+    let mut openings: Vec<_> = (1..=u32::from(CHANNELS))
+        .map(|channel_id| {
+            let (handler, player) = handlers.handler();
+            let seen = Arc::new(Mutex::new(Seen::default()));
+            let mut client = MmrClient::new(Box::new(Recording {
+                handler: handler.clone(),
+                seen: Arc::clone(&seen),
+            }));
+            let _ = client.start(channel_id);
+            Opening {
+                client,
+                handler,
+                player,
+                seen,
+            }
+        })
+        .collect();
+
+    let mut records = input.chunks_exact(RECORD_LEN);
+    while let Some(record) = records.next() {
+        let (repetitions, record) = if record[0] % OPERATIONS == REPEAT {
+            match records.next() {
+                Some(repeated) => (u16::from(record[1]) * 4 + 1, repeated),
+                None => break,
+            }
+        } else {
+            (1, record)
+        };
+        let index = record[0] / OPERATIONS % CHANNELS;
+        let channel_id = u32::from(index) + 1;
+        for step in 0..repetitions {
+            let Opening {
+                client,
+                handler,
+                player,
+                seen,
+            } = &mut openings[usize::from(index)];
+            let aux = record[1];
+            let source = u32::from(record[2]) + u32::from(step);
+            let handle = i32::from(u16::from_le_bytes([record[3], record[4]])) + i32::from(step);
+            let value = i64::from_le_bytes(record[5..].try_into().expect("8 bytes")).wrapping_add(i64::from(step));
+            let bytes = value.to_le_bytes();
+            let renderer_rpc = |proc, value| MmrMessage::cast_rpc(source, RpcMessage::new(handle, proc, Some(value)));
+            let message = match record[0] % OPERATIONS {
+                0 => {
+                    let mut control = Control::new(ControlType::SINK_INIT);
+                    control.sink_init = Some(SinkInitParams {
+                        stream_is_demuxer_handle: Some(aux & 1 != 0),
+                        ..SinkInitParams::default()
+                    });
+                    Some(MmrMessage::control(control))
+                }
+                1 => Some(MmrMessage {
+                    id: Some(source),
+                    ..MmrMessage::control(Control::new(ControlType::SOURCE_INIT))
+                }),
+                2 => Some(renderer_rpc(RpcProc::ACQUIRE_RENDERER, RpcValue::Integer(handle))),
+                3 => Some(renderer_rpc(
+                    RpcProc::R_INITIALIZE,
+                    RpcValue::RendererInitialize(RendererInitialize {
+                        client_handle: Some(handle),
+                        audio_demuxer_handle: (aux & 1 != 0).then_some(i32::from(bytes[0])),
+                        video_demuxer_handle: (aux & 2 != 0).then_some(i32::from(bytes[1])),
+                        callback_handle: Some(handle),
+                    }),
+                )),
+                4 => Some(renderer_rpc(
+                    RpcProc::DS_INITIALIZE_CALLBACK,
+                    RpcValue::DemuxerStreamInitializeCallback(DemuxerStreamInitializeCallback {
+                        stream_type: None,
+                        audio_decoder_config: (aux & 1 != 0).then(|| audio_config(aux >> 2, bytes)),
+                        video_decoder_config: (aux & 2 != 0).then(|| video_config(aux >> 2, bytes)),
+                    }),
+                )),
+                5 => Some(renderer_rpc(
+                    RpcProc::DS_READUNTIL_CALLBACK,
+                    RpcValue::DemuxerStreamReadUntilCallback(DemuxerStreamReadUntilCallback {
+                        status: Some(ReadUntilStatus(i32::from(aux & 3))),
+                        count: Some(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])),
+                        audio_decoder_config: Some(audio_config(aux >> 2, bytes)),
+                        video_decoder_config: Some(video_config(aux >> 2, bytes)),
+                    }),
+                )),
+                6 => {
+                    let buffer = DecoderBuffer {
+                        timestamp_usec: Some(value),
+                        duration_usec: Some(i64::from(aux >> 2) * 10_000),
+                        is_key_frame: Some(aux & 1 != 0),
+                        is_eos: Some(aux & 2 != 0),
+                        ..DecoderBuffer::default()
+                    };
+                    encode_vec(&MediaFrame::new(buffer, vec![aux; 4]))
+                        .ok()
+                        .map(|frame| MmrMessage {
+                            id: Some(source),
+                            message_type: Some(MessageType::MSRDC_DATA),
+                            stream: Some(u32::from(u16::from_le_bytes([record[3], record[4]])) + u32::from(step)),
+                            data: Some(frame),
+                            ..MmrMessage::default()
+                        })
+                }
+                7 => Some(renderer_rpc(
+                    RpcProc::R_FLUSHUNTIL,
+                    RpcValue::RendererFlushUntil(RendererFlushUntil {
+                        audio_count: (aux & 1 == 0)
+                            .then(|| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+                        video_count: (aux & 2 == 0)
+                            .then(|| u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])),
+                        callback_handle: Some(handle),
+                    }),
+                )),
+                8 => Some(renderer_rpc(RpcProc::R_STARTPLAYINGFROM, RpcValue::Integer64(value))),
+                9 => Some(renderer_rpc(
+                    RpcProc::R_SETPLAYBACKRATE,
+                    RpcValue::Double(f64::from_le_bytes(bytes)),
+                )),
+                10 => Some(renderer_rpc(
+                    RpcProc::R_SETVOLUME,
+                    RpcValue::Double(f64::from_le_bytes(bytes)),
+                )),
+                11 => Some(renderer_rpc(RpcProc::R_SETLOOP, RpcValue::Boolean(aux & 1 != 0))),
+                12 => {
+                    let mut control = Control::new(ControlType::SET_RENDERER_MAPPING);
+                    control.target = Some(i64::from(handle));
+                    control.payload = (aux & 2 != 0).then_some(ControlPayload::Value(value));
+                    Some(MmrMessage {
+                        id: (aux & 1 != 0).then_some(source),
+                        ..MmrMessage::control(control)
+                    })
+                }
+                13 => {
+                    let mut control = Control::new(ControlType::CONFIGURE_LAYER_GROUP);
+                    control.target = (aux & 2 != 0).then_some(value);
+                    control.payload = Some(ControlPayload::LayerGroup(LayerGroupParameters {
+                        rect: Some(Rect {
+                            x: Some(i32::from(i16::from_le_bytes([bytes[0], bytes[1]]))),
+                            y: Some(i32::from(i16::from_le_bytes([bytes[2], bytes[3]]))),
+                            width: Some(i32::from(i16::from_le_bytes([bytes[4], bytes[5]]))),
+                            height: Some(i32::from(i16::from_le_bytes([bytes[6], bytes[7]]))),
+                        }),
+                        ..LayerGroupParameters::default()
+                    }));
+                    Some(MmrMessage {
+                        id: (aux & 1 != 0).then_some(source),
+                        ..MmrMessage::control(control)
+                    })
+                }
+                14 => {
+                    let mut control = Control::new(ControlType::DESTROY_LAYER_GROUP);
+                    control.target = (aux & 1 != 0).then_some(value);
+                    Some(MmrMessage::control(control))
+                }
+                15 => {
+                    let poll = player.poll(Instant::now(), 64, 64);
+                    seen.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .check_requests(&poll.requests);
+                    let _ = client.send(poll.requests);
+                    None
+                }
+                16 => {
+                    client.close(channel_id);
+                    check_closed(handler);
+                    let _ = client.start(channel_id);
+                    None
+                }
+                // A repetition of a repetition repeats nothing.
+                _ => None,
+            };
+            // Windows App answers a flush only with a local renderer, and only when the flush carries a count.
+            // oracle: reference Windows App MsMmrDVCPlugin.dll 1.0.2610.26004 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams and §Playback (no answer without a local renderer; RPC_R_FLUSHUNTIL_CALLBACK only for a flush with a count)
+            let flush_answered = (record[0] % OPERATIONS == 7).then(|| {
+                let renderer = RendererId {
+                    source_id: source,
+                    handle,
+                };
+                let initialized = seen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .initialized
+                    .contains(&renderer);
+                initialized && aux & 3 != 3
+            });
+            if let Some(Ok(encoded)) = message.map(|message| encode_vec(&message)) {
+                let length = u32::try_from(encoded.len()).expect("a message of a few bytes");
+                let mut write = encode_vec(&FramePrefix { length }).expect("a length prefix");
+                write.extend_from_slice(&encoded);
+                let answered = client
+                    .process(channel_id, &write)
+                    .is_ok_and(|written| !written.is_empty());
+                if let Some(expected) = flush_answered {
+                    assert_eq!(answered, expected, "the answer to a flush with auxiliary byte {aux}");
+                }
+            }
+            for opening in &openings {
+                opening
+                    .seen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .check(&opening.handler);
+            }
+        }
+    }
+    for (opening, channel_id) in openings.iter_mut().zip(1..) {
+        opening.client.close(channel_id);
+        check_closed(&opening.handler);
+    }
+    return;
+
+    fn check_closed(handler: &MmrMediaHandler) {
+        let kept = __test::kept(handler);
+        // oracle: mutant handler mappings kept after its channel closes
+        assert!(
+            kept.acquired.is_empty()
+                && kept.renderers.is_empty()
+                && kept.engine.is_empty()
+                && kept.layer_groups.is_empty()
+                && kept.mappings.is_empty()
+                && kept.unscoped_mappings.is_empty(),
+            "{kept:?}"
+        );
+    }
+
+    /// An audio configuration of `codec`, its other fields taken from `bytes`.
+    fn audio_config(codec: u8, bytes: [u8; 8]) -> AudioDecoderConfig {
+        AudioDecoderConfig {
+            codec: Some(MmrAudioCodec(i32::from(codec))),
+            sample_format: Some(i32::from(bytes[0] & 3)),
+            channel_layout: Some(i32::from(bytes[1] & 15)),
+            samples_per_second: Some(i32::from(u16::from_le_bytes([bytes[2], bytes[3]]))),
+            extra_data: Some(bytes[4..].to_vec()),
+            ..AudioDecoderConfig::default()
+        }
+    }
+
+    /// A video configuration of `codec`, its other fields taken from `bytes`.
+    fn video_config(codec: u8, bytes: [u8; 8]) -> VideoDecoderConfig {
+        VideoDecoderConfig {
+            codec: Some(MmrVideoCodec(i32::from(codec))),
+            coded_size: Some(Size {
+                width: Some(i32::from(bytes[0])),
+                height: Some(i32::from(bytes[1])),
+            }),
+            natural_size: (bytes[2] & 1 != 0).then_some(Size {
+                width: Some(i32::from(bytes[3])),
+                height: Some(i32::from(bytes[4])),
+            }),
+            extra_data: Some(bytes[5..].to_vec()),
+            ..VideoDecoderConfig::default()
+        }
+    }
+}
+
+/// Drives the Easy Print ([MS-RDPEXPS]) processors, whose interface and dialog bookkeeping parses what the server
+/// sends, with the messages `input` carries.
+///
+/// The input is a sequence of messages, each a 16-bit little-endian length then that many bytes, so a run reaches
+/// state one message cannot: an initialized printer, an open dialog, and the callback reporting it.
+///
+/// [MS-RDPEXPS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
+pub fn rdpexps_channel_process(input: &[u8]) {
+    use ironrdp_dvc::DvcProcessor as _;
+    use ironrdp_rdpexps::driver::{PrinterDriverClient, PrinterDriverHandler};
+    use ironrdp_rdpexps::pdu::driver::DocumentPropertiesRequest;
+    use ironrdp_rdpexps::ticket::{PrintTicketClient, PrintTicketHandler};
+
+    const CHANNEL_ID: u32 = 1;
+
+    /// Accepts the printer and opens every dialog, so the requests reach the dialog bookkeeping.
+    struct AcceptingDriver;
+
+    impl PrinterDriverHandler for AcceptingDriver {
+        fn initialize_printer(&mut self, _client_printer_id: u32) -> u32 {
+            0
+        }
+
+        fn start_document_properties(&mut self, _channel_id: u32, _request: DocumentPropertiesRequest) -> u32 {
+            0
+        }
+
+        fn start_printer_properties(&mut self, _channel_id: u32, _flags: u32, _server_window: u64) -> u32 {
+            0
+        }
+    }
+
+    struct DefaultTicketHandler;
+
+    impl PrintTicketHandler for DefaultTicketHandler {}
+
+    let mut ticket = PrintTicketClient::new(Box::new(DefaultTicketHandler));
+    let mut driver = PrinterDriverClient::new(Box::new(AcceptingDriver));
+    let _ = ticket.start(CHANNEL_ID);
+    let _ = driver.start(CHANNEL_ID);
+    let mut rest = input;
+    while let [low, high, tail @ ..] = rest {
+        let len = usize::from(u16::from_le_bytes([*low, *high])).min(tail.len());
+        let (message, after) = tail.split_at(len);
+        let _ = ticket.process(CHANNEL_ID, message);
+        let _ = driver.process(CHANNEL_ID, message);
+        // Any dialog the message opened closes, and the server is told.
+        let _ = driver.complete_printer_properties(1, 0);
+        let _ = driver.complete_document_properties(1, 0, message.to_vec());
+        rest = after;
+    }
+    ticket.close(CHANNEL_ID);
+    driver.close(CHANNEL_ID);
 }
 
 pub fn cliprdr_channel_process(input: &[u8]) {
@@ -1723,6 +2608,87 @@ pub fn egfx_rfx_decode(data: &[u8]) {
     }
 }
 
+/// Panic, sanitizer, and differential executor oracle for the RemoteFX Progressive decoder
+/// ([MS-RDPEGFX 2.2.4.2]).
+///
+/// The first four bytes choose the surface width and height, and the rest is fed as a progressive
+/// bitmap stream to the sequential decoder and two distinct [`TileExecutor`] implementations.
+///
+/// # Panics
+///
+/// Panics (reporting the bug to libFuzzer) when an executor decoder disagrees with the sequential
+/// decoder on success, decoded tiles, or error message.
+///
+/// [MS-RDPEGFX 2.2.4.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/fc5e73c6-5321-41f7-ac00-027f7517a7a5
+#[expect(clippy::panic, reason = "panic is the libFuzzer bug-reporting mechanism")]
+pub fn egfx_progressive_decode(data: &[u8]) {
+    use ironrdp_graphics::progressive::{ProgressiveDecoder, TileExecutor, TileJob};
+
+    struct ReverseExecutor;
+    impl TileExecutor for ReverseExecutor {
+        fn run(&self, jobs: &mut [TileJob<'_>]) {
+            for job in jobs.iter_mut().rev() {
+                job.run();
+            }
+        }
+    }
+
+    struct PartialDoubleExecutor;
+    impl TileExecutor for PartialDoubleExecutor {
+        fn run(&self, jobs: &mut [TileJob<'_>]) {
+            for job in jobs.iter_mut().step_by(2) {
+                job.run();
+                job.run();
+            }
+        }
+    }
+
+    let [w0, w1, h0, h1, stream @ ..] = data else {
+        return;
+    };
+    let width = u16::from_le_bytes([*w0, *w1]);
+    let height = u16::from_le_bytes([*h0, *h1]);
+
+    let mut serial = ProgressiveDecoder::new();
+    let mut reverse = ProgressiveDecoder::with_executor(Box::new(ReverseExecutor));
+    let mut partial = ProgressiveDecoder::with_executor(Box::new(PartialDoubleExecutor));
+
+    let expected = serial.decode_bitmap(1, 0, width, height, stream);
+    let results = [
+        ("reverse", reverse.decode_bitmap(1, 0, width, height, stream)),
+        ("partial_double", partial.decode_bitmap(1, 0, width, height, stream)),
+    ];
+
+    // oracle: mutant executor/serial decode divergence or wire-order error mismatch on untrusted input
+    for (name, res) in results {
+        match (&expected, res) {
+            (Ok(expected_tiles), Ok(actual_tiles)) => {
+                assert_eq!(actual_tiles.len(), expected_tiles.len(), "{name}: tile count mismatch");
+                for (a, b) in actual_tiles.iter().zip(expected_tiles.iter()) {
+                    assert_eq!(
+                        (a.x_idx, a.y_idx, &a.update_rectangles, &a.pixels),
+                        (b.x_idx, b.y_idx, &b.update_rectangles, &b.pixels),
+                        "{name}: decoded tile mismatch"
+                    );
+                }
+            }
+            (Err(expected_err), Err(actual_err)) => {
+                assert_eq!(
+                    actual_err.to_string(),
+                    expected_err.to_string(),
+                    "{name}: error mismatch"
+                );
+            }
+            (Ok(_), Err(actual_err)) => {
+                panic!("{name}: executor failed where serial succeeded: {actual_err}");
+            }
+            (Err(expected_err), Ok(_)) => {
+                panic!("{name}: executor succeeded where serial failed: {expected_err}");
+            }
+        }
+    }
+}
+
 /// Surface-lifecycle state-machine oracle for the EGFX graphics pipeline client.
 ///
 /// Sibling of [`egfx_multi_frame`] with two distinct properties:
@@ -1750,7 +2716,7 @@ pub fn egfx_rfx_decode(data: &[u8]) {
 ///
 /// - Client retains a surface after `DeleteSurface` (model removed it, client did not).
 /// - Client clobbers `is_mapped` on a surface that did not receive `MapSurfaceToOutput`.
-/// - Client fails to clear all surfaces on `ResetGraphics`.
+/// - Client drops a surface on `ResetGraphics`.
 /// - Client increments `total_frames_decoded` on a PDU other than `EndFrame`.
 ///
 /// The model encodes the implementation's current documented behavior (e.g.,
@@ -1848,9 +2814,9 @@ pub fn egfx_surface_state(data: &[u8]) {
         fn apply(&mut self, pdu: &GfxPdu) {
             match pdu {
                 GfxPdu::ResetGraphics(_) => {
-                    // Per `handle_reset_graphics`: implicitly destroys all surfaces.
-                    // `total_frames_decoded` is NOT reset (running counter survives).
-                    self.surfaces.clear();
+                    // MS-RDPEGFX 3.3.5.14: a reset resizes only the Graphics Output Buffer, so
+                    // surfaces outlive it with their mappings. `total_frames_decoded` is NOT reset
+                    // (running counter survives).
                 }
                 GfxPdu::CreateSurface(p) => {
                     // Per `handle_create_surface`: zero-dimension surfaces are silently
@@ -2069,6 +3035,50 @@ pub fn encomsp_decode(data: &[u8]) {
     }
 }
 
+/// Keyboard layout oracle.
+///
+/// The first two bytes pick a layout; each following pair is a scancode and flags: bit 0 the `E0`
+/// prefix, bit 1 the `E1` prefix, bit 2 a release, and bit 3 a Synchronize event whose lock keys are
+/// bits 4 to 7. A key that types text is never also a pending dead key, and only held keys come up.
+pub fn keyboard_layout_events(data: &[u8]) {
+    use ironrdp_keyboard_layout::{Keyboard, Layout, LockKeys, Scancode};
+
+    let [high, low, events @ ..] = data else {
+        return;
+    };
+    let count = Layout::all().count();
+    let index = usize::from(u16::from_be_bytes([*high, *low])) % count;
+    let layout = Layout::all().nth(index).expect("the index is below the layout count");
+    let mut keyboard = Keyboard::new(layout);
+    let mut held = std::collections::HashSet::new();
+    for event in events.chunks_exact(2) {
+        let [code, flags] = [event[0], event[1]];
+        if flags & 0x08 != 0 {
+            keyboard.synchronize(LockKeys {
+                caps_lock: flags & 0x10 != 0,
+                num_lock: flags & 0x20 != 0,
+                scroll_lock: flags & 0x40 != 0,
+                kana_lock: flags & 0x80 != 0,
+            });
+            held.clear();
+            continue;
+        }
+        let scancode = Scancode {
+            code,
+            extended: flags & 0x01 != 0,
+            extended1: flags & 0x02 != 0,
+        };
+        // Both prefix flags name the E1 key, as they do for the keyboard.
+        if flags & 0x04 != 0 {
+            let released = keyboard.release(scancode).is_some();
+            assert_eq!(released, held.remove(&scancode.prefixed()));
+        } else if let Some(down) = keyboard.press(scancode) {
+            assert!(down.dead.is_none() || down.text.is_empty());
+            held.insert(scancode.prefixed());
+        }
+    }
+}
+
 /// Drawing order oracle ([MS-RDPEGDI] 2.2.2).
 ///
 /// The first byte picks the framing (slow-path or Fast-Path Orders update). The rest is an orders
@@ -2146,6 +3156,933 @@ pub fn remdesk_decode(data: &[u8]) {
 
         fn verify_password(&mut self, _expert_blob: &str, _encrypted_password: Option<&[u8]>) -> RaErrorCode {
             RaErrorCode::NO_ERROR
+        }
+    }
+}
+
+/// Decodes hostile bytes as each Nano transport wire structure, and re-decodes what the encoder writes back.
+///
+/// A structure the decoder accepts must encode again into bytes it accepts and that read back the same.
+/// The encoder writes the structure alone; where the decoder also checks the bytes around it, they are added back as
+/// the wire carries them before the second decode.
+pub fn rdpnano_pdu_round_trip(data: &[u8]) {
+    use ironrdp_rdpnano::{
+        bridge, conctrl, fec, fin, handshake, keepalive, mux, prober, rate_init, rtp, sequencer, signaling, smiles,
+        stream_header, urcp,
+    };
+
+    /// A channel transfer request shorter than this is refused by the client, so a host pads a short one.
+    const CHANNEL_TRANSFER_REQUEST_MIN_SIZE: usize = 16;
+
+    macro_rules! round_trip {
+        ($payload:expr, $ty:ty) => {
+            round_trip!($payload, $ty, |_: &mut Vec<u8>| {})
+        };
+        ($payload:expr, $ty:ty, $frame:expr) => {{
+            if let Ok(pdu) = ironrdp_core::decode::<$ty>($payload) {
+                let mut encoded = ironrdp_core::encode_vec(&pdu)
+                    .unwrap_or_else(|e| panic!("{}: decoded value failed to encode: {e}", stringify!($ty)));
+                ($frame)(&mut encoded);
+                let again = ironrdp_core::decode::<$ty>(&encoded)
+                    .unwrap_or_else(|e| panic!("{}: encoded bytes failed to decode: {e}", stringify!($ty)));
+                assert_eq!(pdu, again, "{}: round trip changed the value", stringify!($ty));
+            }
+        }};
+    }
+
+    let Some((selector, payload)) = data.split_first() else {
+        return;
+    };
+
+    match selector % 28 {
+        0 => round_trip!(payload, bridge::SharedPortClose),
+        1 => round_trip!(payload, conctrl::CapsAdvertisePdu),
+        2 => round_trip!(payload, conctrl::CapsConfirmPdu),
+        3 => round_trip!(payload, conctrl::ChannelTransferRequestPdu, |encoded: &mut Vec<u8>| {
+            encoded.resize(encoded.len().max(CHANNEL_TRANSFER_REQUEST_MIN_SIZE), 0);
+        }),
+        4 => round_trip!(payload, conctrl::ChannelTransferResponsePdu),
+        5 => round_trip!(payload, conctrl::ConnectionControlCaps),
+        6 => round_trip!(payload, conctrl::MultitransportInitiate),
+        7 => round_trip!(payload, conctrl::MultitransportInitiatePdu),
+        8 => round_trip!(payload, conctrl::MultitransportResponsePdu),
+        // The header is followed by its symbol, which the decoder requires but does not keep.
+        9 => round_trip!(payload, fec::FecSymbolHeader, |encoded: &mut Vec<u8>| {
+            encoded.resize(fec::HEADER_SIZE + fec::SYMBOL_SIZE, 0);
+        }),
+        10 => round_trip!(payload, fin::FinPdu),
+        11 => round_trip!(payload, handshake::ConnectionHandshakePdu),
+        12 => round_trip!(payload, keepalive::KeepAlivePdu),
+        13 => round_trip!(payload, mux::MuxControlPdu),
+        14 => round_trip!(payload, prober::ProberPdu),
+        15 => round_trip!(payload, rate_init::RateControlInitPdu),
+        16 => round_trip!(payload, rtp::RtpPacket<'_>),
+        17 => round_trip!(payload, sequencer::SequencerHeader),
+        18 => round_trip!(payload, signaling::IceInfoPdu),
+        19 => round_trip!(payload, signaling::ListenerOpenRequest),
+        20 => round_trip!(payload, signaling::RendezvousOpen),
+        21 => round_trip!(payload, signaling::SideTransportConfigPdu),
+        22 => round_trip!(payload, smiles::SmilesHeader),
+        23 => round_trip!(payload, stream_header::StreamIntegrityHeader),
+        24 => round_trip!(payload, urcp::FecAck),
+        25 => round_trip!(payload, urcp::UrcpAck),
+        26 => round_trip!(payload, urcp::UrcpPacket),
+        _ => {
+            let mut packet = payload.to_vec();
+            let _ = ironrdp_rdpnano::raw_udp::decode_packet(&mut packet);
+        }
+    }
+}
+
+/// Feeds datagrams a peer supplies to the receive path of the Nano transport's SRTP filter, alone and under a Nano
+/// connection, and runs the same bytes through the filter's sender.
+///
+/// The input is a sequence of records: a selector byte, a big-endian 16-bit length, and that many datagram bytes (fewer
+/// when the input ends first).
+/// The selector modulo 3 picks the profile; the selector divided by 3, modulo 4, feeds the bytes to the receiver,
+/// protects them with the sender of the receiver's direction then unprotects them, feeds them, as they are and
+/// protected by the peer's sender, to a server connection over the filter with `AES128_CM_HMAC_SHA1_80`, or feeds them
+/// to the receiver's SRTCP path, as they are and protected by an SRTCP sender of the receiver's direction.
+///
+/// Nothing may panic, and since only a packet that authenticates moves a receiver, a receiver must restore every
+/// packet its sender protected, in order, after any forged datagrams, and must refuse it the second time.
+/// The SRTCP path must restore every RTCP packet the SRTCP sender protected unless it tracks too many sender SSRCs,
+/// refuse it the second time, and refuse what is not RTCP.
+pub fn rdpnano_srtp(data: &[u8]) {
+    use ironrdp_rdpnano::srtp::{SrtcpSender, SrtpError, SrtpProfile};
+    use ironrdp_rdpnano::srtp_filter::{SrtpFilterError, SrtpFilterReceiver, SrtpFilterSender};
+    use ironrdp_rdpnano::{ConnectionConfig, NanoConnection, Role, rtp};
+
+    const PROFILES: [SrtpProfile; 3] = [
+        SrtpProfile::Aes128CmHmacSha1_80,
+        SrtpProfile::AeadAes128Gcm,
+        SrtpProfile::AeadAes256Gcm,
+    ];
+
+    let material: Vec<u8> = (0..=u8::MAX).collect();
+    // Direction 0 keys `contexts`, direction 1 the connection's sends and direction 2 its receives.
+    let keys = |profile: SrtpProfile, direction: usize| {
+        let key = &material[direction * 64..][..profile.master_key_len()];
+        let salt = &material[direction * 64 + 32..][..profile.master_salt_len()];
+        (key, salt)
+    };
+    let sender = |profile: SrtpProfile, direction: usize| {
+        let (key, salt) = keys(profile, direction);
+        SrtpFilterSender::new(profile, key, salt).expect("SRTP keys")
+    };
+    let receiver = |profile: SrtpProfile, direction: usize| {
+        let (key, salt) = keys(profile, direction);
+        SrtpFilterReceiver::new(profile, key, salt).expect("SRTP keys")
+    };
+    // Arbitrary input may authenticate under these fixed keys, so it goes to a probe receiver of its own: a round
+    // trip's receiver sees only what its sender protected.
+    let mut contexts = PROFILES.map(|profile| {
+        let (key, salt) = keys(profile, 0);
+        let rtcp_sender = SrtcpSender::with_master_key(profile, key, salt).expect("SRTCP keys");
+        (
+            sender(profile, 0),
+            receiver(profile, 0),
+            rtcp_sender,
+            receiver(profile, 0),
+        )
+    });
+    let connection_profile = SrtpProfile::Aes128CmHmacSha1_80;
+    let mut connection = NanoConnection::with_srtp(
+        ConnectionConfig::new(Role::Server, 0),
+        sender(connection_profile, 1),
+        receiver(connection_profile, 2),
+    );
+    let mut peer = sender(connection_profile, 2);
+
+    let mut rest = data;
+    while let [selector, high, low, tail @ ..] = rest {
+        let len = usize::from(u16::from_be_bytes([*high, *low])).min(tail.len());
+        let (datagram, tail) = tail.split_at(len);
+        rest = tail;
+        let (sender, receiver, rtcp_sender, probe) = &mut contexts[usize::from(*selector % 3)];
+
+        match *selector / 3 % 4 {
+            0 => drop(probe.unprotect(datagram)),
+            1 => {
+                if let Ok(protected) = sender.protect(datagram) {
+                    let unprotected = receiver
+                        .unprotect(&protected)
+                        .expect("the receiver unprotects the next packet its sender protected");
+                    assert_eq!(unprotected, datagram, "an SRTP filter round trip changed the datagram");
+                    assert!(
+                        receiver.unprotect(&protected).is_err(),
+                        "the receiver accepted a replay"
+                    );
+                }
+            }
+            2 => {
+                let _ = connection.handle_datagram(0, datagram);
+                if let Ok(protected) = peer.protect(datagram) {
+                    let _ = connection.handle_datagram(0, &protected);
+                }
+                while connection.poll_transmit().is_some() {}
+                while connection.poll_event().is_some() {}
+            }
+            _ => {
+                drop(probe.unprotect_rtcp(datagram));
+                if let Ok(protected) = rtcp_sender.protect(datagram) {
+                    match receiver.unprotect_rtcp(&protected) {
+                        Ok(unprotected) => {
+                            assert_eq!(unprotected, datagram, "an SRTCP round trip changed the datagram");
+                            assert!(
+                                receiver.unprotect_rtcp(&protected).is_err(),
+                                "the receiver accepted an SRTCP replay"
+                            );
+                        }
+                        Err(SrtpFilterError::Srtp(SrtpError::TooManyStreams)) => {}
+                        Err(error) => assert!(
+                            !rtp::is_rtcp(datagram),
+                            "the receiver refused an RTCP packet its SRTCP sender protected: {error}"
+                        ),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Feeds hostile datagrams to the Nano connection, the side transport connection and the side stream reader, which
+/// must neither panic nor stop answering.
+pub fn rdpnano_connection(data: &[u8]) {
+    use arbitrary::{Arbitrary as _, Unstructured};
+    use ironrdp_rdpnano::connection::{ConnectionConfig, NanoConnection, Role};
+    use ironrdp_rdpnano::side_connection::{SideTransportConfig, SideTransportConnection};
+    use ironrdp_rdpnano::side_stream::SideStreamReader;
+
+    #[derive(Debug, arbitrary::Arbitrary)]
+    enum Step {
+        /// A datagram for the Nano connection.
+        Nano(Vec<u8>),
+        /// A link packet for the side transport.
+        Side(Vec<u8>),
+        /// A payload for the side stream reader.
+        Stream(Vec<u8>),
+        /// Move the clock forward and let timers fire.
+        Advance(u16),
+    }
+
+    let mut unstructured = Unstructured::new(data);
+    let Ok(role) = bool::arbitrary(&mut unstructured) else {
+        return;
+    };
+    let role = if role { Role::Client } else { Role::Server };
+    let mut now_ms = 0u64;
+    let mut nano = NanoConnection::new(ConnectionConfig::new(role, 1));
+    if role == Role::Client {
+        let _ = nano.connect(now_ms);
+    }
+    let mut side = SideTransportConnection::new(SideTransportConfig::client([0; 32], [0; 16], 1), now_ms);
+    let _ = side.start(now_ms);
+    let mut stream = SideStreamReader::new(true);
+
+    let Ok(steps) = Vec::<Step>::arbitrary(&mut unstructured) else {
+        return;
+    };
+    for step in steps {
+        match step {
+            Step::Nano(datagram) => drop(nano.handle_datagram(now_ms, &datagram)),
+            Step::Side(packet) => drop(side.handle_link_packet(now_ms, &packet)),
+            Step::Stream(payload) => {
+                let _ = stream.push(&payload);
+                while stream.read().is_some() {}
+            }
+            Step::Advance(ms) => {
+                now_ms += u64::from(ms);
+                let _ = nano.handle_timeout(now_ms);
+                let _ = side.handle_timeout(now_ms);
+            }
+        }
+        while nano.poll_transmit().is_some() {}
+        while nano.poll_event().is_some() {}
+        while let Ok(Some(_)) = side.poll_transmit(now_ms) {}
+        while side.poll_event().is_some() {}
+        while side.read().is_some() {}
+    }
+}
+
+/// Feeds the ICE parsers of `ironrdp-rdpnano-tokio` text a session host or the orchestration service supplies.
+///
+/// The first byte picks the parser: the JSON session description of an ICE info PDU, an SDP candidate attribute, or
+/// the orchestration's `iceServersConfig`.
+/// What the session description and candidate parsers accept must write out again into text they accept, and whose
+/// second reading writes out the same text: the writers normalize, so the first reading may differ from the second.
+pub fn rdpnano_ice_parse(data: &[u8]) {
+    use ironrdp_rdpnano_tokio::ice::{IceCandidate, IceSessionDescription, parse_ice_servers};
+
+    let Some((&selector, rest)) = data.split_first() else {
+        return;
+    };
+    match selector % 3 {
+        0 => {
+            let Ok(description) = IceSessionDescription::from_json(rest) else {
+                return;
+            };
+            let written = description.to_json();
+            let reread =
+                IceSessionDescription::from_json(&written).expect("the written session description reads back");
+            assert_eq!(reread.to_json(), written, "the written session description is stable");
+            let _ = description.to_sdp_candidates();
+        }
+        1 => {
+            let Ok(attribute) = core::str::from_utf8(rest) else {
+                return;
+            };
+            let Some(candidate) = IceCandidate::from_sdp(attribute) else {
+                return;
+            };
+            let written = candidate.to_sdp().expect("a candidate read from SDP writes SDP");
+            let reread = IceCandidate::from_sdp(&written).expect("the written candidate reads back");
+            assert_eq!(
+                reread.to_sdp().as_deref(),
+                Some(written.as_str()),
+                "the written candidate is stable"
+            );
+        }
+        _ => {
+            let Ok(config) = serde_json::from_slice::<serde_json::Value>(rest) else {
+                return;
+            };
+            for server in parse_ice_servers(&config) {
+                assert!(!server.address.is_empty(), "a kept ICE server has an address");
+                let _ = server.url();
+            }
+        }
+    }
+}
+
+/// Feeds DirectStream graphics PDUs to the decoder and to the DsGfx client, which must neither panic nor stop
+/// answering.
+///
+/// Each PDU the decoder accepts must encode, and the encoded bytes must decode into the same PDU.
+pub fn directstream_dsgfx(data: &[u8]) {
+    use arbitrary::{Arbitrary as _, Unstructured};
+    use ironrdp_directstream::dsgfx::client::{DsGfxClient, DsGfxHandler, NegotiatedCapabilities, TargetRect};
+    use ironrdp_directstream::dsgfx::pdu::{DsGfxPdu, Size, StreamCreatePdu, StreamId};
+    use ironrdp_dvc::DvcProcessor as _;
+
+    #[derive(Debug, arbitrary::Arbitrary)]
+    enum Step {
+        /// A payload the server sends on the channel.
+        Pdu(Vec<u8>),
+        /// A media channel DirectStream reports available.
+        MediaChannel(Vec<u8>),
+        /// The channel closes, and opens again.
+        Reopen,
+    }
+
+    struct Ignore;
+
+    impl DsGfxHandler for Ignore {
+        fn capabilities_confirmed(&mut self, _: &NegotiatedCapabilities) {}
+        fn stream_announced(&mut self, _: &StreamCreatePdu) {}
+        fn present_stream(&mut self, _: StreamId, _: &[u8], _: TargetRect) {}
+        fn move_stream(&mut self, _: StreamId, _: TargetRect) {}
+        fn start_stream(&mut self, _: StreamId) {}
+        fn stop_stream(&mut self, _: StreamId) {}
+        fn destroy_stream(&mut self, _: StreamId) {}
+        fn resize_output(&mut self, _: Size) {}
+    }
+
+    let mut client = DsGfxClient::new(Box::new(Ignore));
+    let _ = client.start(1);
+    let Ok(steps) = Vec::<Step>::arbitrary(&mut Unstructured::new(data)) else {
+        return;
+    };
+    for step in steps {
+        match step {
+            Step::Pdu(payload) => {
+                if let Ok(pdu) = ironrdp_core::decode::<DsGfxPdu>(&payload) {
+                    let encoded = ironrdp_core::encode_vec(&pdu).expect("a decoded DsGfx PDU encodes");
+                    let again = ironrdp_core::decode::<DsGfxPdu>(&encoded).expect("an encoded DsGfx PDU decodes");
+                    assert_eq!(pdu, again, "a DsGfx PDU round trip changed the value");
+                }
+                client
+                    .process(1, &payload)
+                    .expect("the DsGfx client ignores malformed PDUs");
+            }
+            Step::MediaChannel(name) => client.media_channel_available(&name),
+            Step::Reopen => {
+                client.close(1);
+                let _ = client.start(1);
+            }
+        }
+    }
+}
+
+/// Feeds the DirectStream signalling parsers text the orchestration service, the calling service, or the session host's
+/// SDP answer supplies.
+///
+/// The first byte picks the parser.
+/// What the Trouter frame and SDP fingerprint parsers accept must write out into text they read back as the same value.
+pub fn directstream_signaling_parse(data: &[u8]) {
+    use ironrdp_directstream::ngc;
+    use ironrdp_directstream::orchestration::{self, ClientSettings, ServerCapabilities};
+    use ironrdp_directstream::pin::{CertificatePin, Fingerprint};
+    use ironrdp_directstream::sdp::{DataAnswer, DataProtocol, DataProtocols, IceCandidate, SessionDescription};
+    use ironrdp_directstream::trouter::{
+        ConnectionInfo, DEFAULT_CONNECT_URL, Frame, Reconnect, ReconnectTarget, TrouterRequest,
+    };
+
+    let Some((&selector, rest)) = data.split_first() else {
+        return;
+    };
+    let Ok(text) = core::str::from_utf8(rest) else {
+        return;
+    };
+    match selector % 6 {
+        0 => {
+            let Ok(Some(server)) = ServerCapabilities::from_protocol_config_response_str(text) else {
+                return;
+            };
+            let _ = server.skip_legacy_protocol_version();
+            for pinning_requested in [false, true] {
+                let _ = orchestration::negotiate(&server, &ClientSettings::default(), pinning_requested);
+            }
+        }
+        1 => {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+                let _ = ClientSettings::from_json(&value);
+                if let Ok(info) = ConnectionInfo::from_json(&value) {
+                    // oracle: reference Windows App 2.0.1750.0 DirectStream.dll as recorded in crates/ironrdp-directstream/PROTOCOL.md §Trouter push channel
+                    // A reconnection goes to the reconnect URL or the connect URL, which keeps its query until
+                    // `QUERY_FAILURES` quick failures in a row and loses it from then on.
+                    let mut reconnect = Reconnect::default();
+                    let full = reconnect.url(DEFAULT_CONNECT_URL, &info, 0);
+                    assert!(full == info.reconnect_url || full == DEFAULT_CONNECT_URL);
+                    // A client with no previous connection, such as one a `trouter.reconnect` event started, applies the
+                    // same query rule to the URL it was given.
+                    let given = info.reconnect_url.as_str();
+                    for failures in 0..=Reconnect::QUERY_FAILURES {
+                        let url = reconnect.url(DEFAULT_CONNECT_URL, &info, 0);
+                        let fresh = reconnect.fresh_url(given);
+                        if failures < Reconnect::QUERY_FAILURES {
+                            assert_eq!(url, full);
+                            assert_eq!(fresh, given);
+                        } else {
+                            assert_eq!(Some(url), full.split('?').next());
+                            assert_eq!(Some(fresh), given.split('?').next());
+                        }
+                        let _ = reconnect.next_delay(core::time::Duration::ZERO, 0);
+                    }
+                }
+                if let Some(answer) = ngc::find_sdp_answer(&value) {
+                    let _ = DataAnswer::from_sdp(answer);
+                }
+                if let serde_json::Value::Array(args) = &value {
+                    let _ = ReconnectTarget::from_event_args(args);
+                }
+                let _ = ReconnectTarget::from_event_args(core::slice::from_ref(&value));
+            }
+            let _ = TrouterRequest::from_json(text);
+            let _ = ngc::callback_name(text, "call");
+            let call_end = ngc::CallEnd::from_body(text);
+            let _ = (call_end.result_code(), call_end.name());
+            let _ = ngc::CallEnd::from_callback(text, "call", text);
+            let conversation_end = ngc::CallEnd::from_conversation_end_body(text);
+            let _ = (conversation_end.result_code(), conversation_end.name());
+            let _ = ngc::CallEnd::from_callback(
+                &ngc::conversation_link_path("call", ngc::CONVERSATION_END_CALLBACK),
+                "call",
+                text,
+            );
+        }
+        2 => {
+            let Ok(frame) = Frame::parse(text) else {
+                return;
+            };
+            let _ = frame.as_event();
+            let reread = Frame::parse(&frame.encode()).expect("a written Trouter frame reads back");
+            assert_eq!(reread, frame, "a Trouter frame round trip changed the value");
+        }
+        3 => {
+            let _ = SessionDescription::parse(text);
+            if let Ok(answer) = DataAnswer::from_sdp(text) {
+                for offered in [DataProtocols::SCTP, DataProtocols::RTP, DataProtocols::BOTH] {
+                    let _ = answer.selected_protocol(offered, DataProtocol::Sctp);
+                }
+            }
+        }
+        4 => {
+            let _ = DataProtocols::parse(text);
+            if let Some(candidate) = IceCandidate::parse(text) {
+                let _ = candidate.to_attribute_value();
+            }
+            if let Some(fingerprint) = Fingerprint::from_sdp_value(text) {
+                let reread = Fingerprint::from_sdp_value(&fingerprint.to_sdp_value())
+                    .expect("a written SDP fingerprint reads back");
+                assert_eq!(
+                    reread.as_bytes(),
+                    fingerprint.as_bytes(),
+                    "an SDP fingerprint round trip changed the value"
+                );
+            }
+        }
+        _ => {
+            if let Ok(pin) = CertificatePin::from_base64(text) {
+                let _ = pin.verify(rest);
+                let _ = pin.fingerprint();
+            }
+        }
+    }
+}
+
+/// Feeds the DirectStream media parsers datagrams a peer supplies: SRTP and SRTCP, the video's RTP and H.264
+/// payloads, and the RTP data mode's data packets, NACKs and retransmissions.
+///
+/// They must not panic, what an SRTP sender protects its receiver must unprotect into the same packet, and the H.264
+/// depacketizer must hold at most one access unit's budget.
+pub fn directstream_media(data: &[u8]) {
+    use arbitrary::{Arbitrary as _, Unstructured};
+    use core::time::Duration;
+    use ironrdp_directstream::rtp::{H264Depacketizer, MAX_ACCESS_UNIT, RtpPacket};
+    use ironrdp_directstream::srtp::{DtlsSide, SrtcpReceiver, SrtpProfile, SrtpReceiver, SrtpSender};
+    use ironrdp_directstream::xdata::{
+        DataDepacketizer, DataPacketHeader, GenericNack, ReceiverConfig, RtpDataReceiver, RtpDataSender, SenderConfig,
+        rtcp_packets,
+    };
+    use std::time::Instant;
+
+    #[derive(Debug, arbitrary::Arbitrary)]
+    enum Step {
+        /// An SRTP packet, and the same bytes as an RTP packet to protect and unprotect again.
+        Srtp(bool, Vec<u8>),
+        /// An SRTCP packet.
+        Srtcp(bool, Vec<u8>),
+        /// An RTP packet of the video media channel.
+        Video(Vec<u8>),
+        /// An RTP packet of the data channel in RTP mode.
+        Data(Vec<u8>),
+        /// An RTCP compound packet for the data channel's sender.
+        Rtcp(Vec<u8>),
+        /// A data packet for the depacketizer alone.
+        DataPacket(Vec<u8>),
+        /// Move the clock forward and let timers fire.
+        Advance(u16),
+    }
+
+    let material: Vec<u8> = (0..=u8::MAX).collect();
+    let profile = |gcm: bool| {
+        if gcm {
+            SrtpProfile::AeadAes256Gcm
+        } else {
+            SrtpProfile::Aes128CmHmacSha1_80
+        }
+    };
+    let mut now = Instant::now();
+    // Receivers that keep their sources across steps, up to their bound.
+    let mut srtp_receivers = [false, true].map(|gcm| {
+        SrtpReceiver::with_profile(
+            profile(gcm),
+            &material[..profile(gcm).keying_material_len()],
+            DtlsSide::Client,
+        )
+        .expect("SRTP keys")
+    });
+    let mut depacketizer = H264Depacketizer::new();
+    let mut data_depacketizer = DataDepacketizer::new();
+    let mut receiver = RtpDataReceiver::new(ReceiverConfig::new(1));
+    let Ok(mut sender) = RtpDataSender::new(SenderConfig {
+        ssrc: 2,
+        rtx_ssrc: 3,
+        data_id: 1,
+        initial_sequence: 0,
+        initial_rtx_sequence: 0,
+        history: 64,
+    }) else {
+        return;
+    };
+    let _ = sender.send(&[0; 4096], 0);
+
+    let Ok(steps) = Vec::<Step>::arbitrary(&mut Unstructured::new(data)) else {
+        return;
+    };
+    for step in steps {
+        match step {
+            Step::Srtp(gcm, packet) => {
+                let profile = profile(gcm);
+                let material = &material[..profile.keying_material_len()];
+                let receiver = || SrtpReceiver::with_profile(profile, material, DtlsSide::Client).expect("SRTP keys");
+                let persistent = &mut srtp_receivers[usize::from(gcm)];
+                let _ = receiver().unprotect(&packet);
+                let _ = persistent.unprotect(&packet);
+                let mut sender = SrtpSender::with_profile(profile, material, DtlsSide::Server).expect("SRTP keys");
+                if let Ok(protected) = sender.protect(&packet) {
+                    let _ = persistent.unprotect(&protected);
+                    let unprotected = receiver()
+                        .unprotect(&protected)
+                        .expect("an SRTP packet the peer protected unprotects");
+                    assert_eq!(unprotected, packet, "an SRTP round trip changed the packet");
+                }
+            }
+            Step::Srtcp(gcm, packet) => {
+                let profile = profile(gcm);
+                let material = &material[..profile.keying_material_len()];
+                let mut receiver =
+                    SrtcpReceiver::with_profile(profile, material, DtlsSide::Client).expect("SRTCP keys");
+                let _ = receiver.unprotect(&packet);
+            }
+            Step::Video(packet) => {
+                if let Some(packet) = RtpPacket::parse(&packet) {
+                    let _ = depacketizer.push(&packet);
+                    assert!(
+                        depacketizer.buffered_len() <= MAX_ACCESS_UNIT,
+                        "the H.264 depacketizer exceeded its budget"
+                    );
+                }
+            }
+            Step::Data(packet) => {
+                if let Ok((header, _)) = DataPacketHeader::decode(&packet) {
+                    let _ = header.len();
+                }
+                if receiver.receive(&packet, now).is_err() {
+                    receiver = RtpDataReceiver::new(ReceiverConfig::new(1));
+                }
+            }
+            Step::Rtcp(compound) => {
+                for packet in rtcp_packets(&compound) {
+                    let _ = GenericNack::decode(packet);
+                }
+                let _ = sender.handle_rtcp(&compound);
+                let _ = sender.probe_tail();
+            }
+            Step::DataPacket(packet) => {
+                if data_depacketizer.push(&packet).is_err() {
+                    data_depacketizer = DataDepacketizer::new();
+                }
+            }
+            Step::Advance(ms) => {
+                now += Duration::from_millis(u64::from(ms));
+                if receiver.handle_timeout(now).is_err() {
+                    receiver = RtpDataReceiver::new(ReceiverConfig::new(1));
+                }
+            }
+        }
+    }
+}
+
+/// Feeds the SRTP and SRTCP receivers of every profile packets a peer supplies, and protects the same bytes as an RTP
+/// or RTCP packet to unprotect them again.
+///
+/// The input is a sequence of records: a selector byte, a big-endian 16-bit length, and that many packet bytes (fewer
+/// when the input ends first).
+/// The selector modulo 6 picks the profile (modulo 3) and SRTP or SRTCP.
+/// An SRTP record also goes through the packet transform of the profile, with the encrypted part starting at the
+/// selector's high nibble and the packet index, IV SSRC and authenticated rollover counter read from the packet's first
+/// 12 bytes.
+///
+/// Nothing may panic, a fresh receiver must unprotect what a fresh sender protected into the same packet, and what a
+/// receiver keyed for the peer accepts must be what the peer's sender protected.
+/// The packet transform must unprotect what it protected with the same parameters, and AES-CM must refuse it under
+/// another authenticated rollover counter.
+pub fn srtp(data: &[u8]) {
+    use ironrdp_srtp::{
+        DtlsSide, SrtcpReceiver, SrtcpSender, SrtpError, SrtpPacketCipher, SrtpProfile, SrtpReceiver, SrtpSender,
+    };
+
+    const PROFILES: [SrtpProfile; 3] = [
+        SrtpProfile::Aes128CmHmacSha1_80,
+        SrtpProfile::AeadAes128Gcm,
+        SrtpProfile::AeadAes256Gcm,
+    ];
+
+    let material: Vec<u8> = (0..=u8::MAX).collect();
+    let material = |profile: SrtpProfile| &material[..profile.keying_material_len()];
+    let media_pair = |profile: SrtpProfile| {
+        (
+            SrtpSender::with_profile(profile, material(profile), DtlsSide::Server).expect("SRTP keys"),
+            SrtpReceiver::with_profile(profile, material(profile), DtlsSide::Client).expect("SRTP keys"),
+        )
+    };
+    let control_pair = |profile: SrtpProfile| {
+        (
+            SrtcpSender::with_profile(profile, material(profile), DtlsSide::Server).expect("SRTCP keys"),
+            SrtcpReceiver::with_profile(profile, material(profile), DtlsSide::Client).expect("SRTCP keys"),
+        )
+    };
+    // Contexts that keep their sources, rollover counters and replay windows across records.
+    let mut media_contexts = PROFILES.map(media_pair);
+    let mut control_contexts = PROFILES.map(control_pair);
+    let ciphers = PROFILES.map(|profile| {
+        let material = material(profile);
+        let salt = &material[2 * profile.master_key_len()..][..profile.master_salt_len()];
+        SrtpPacketCipher::with_master_key(profile, &material[..profile.master_key_len()], salt).expect("SRTP keys")
+    });
+
+    let mut rest = data;
+    while let [selector, high, low, tail @ ..] = rest {
+        let len = usize::from(u16::from_be_bytes([*high, *low])).min(tail.len());
+        let (packet, tail) = tail.split_at(len);
+        rest = tail;
+        let index = usize::from(*selector % 3);
+        let profile = PROFILES[index];
+
+        if *selector % 6 < 3 {
+            let (sender, receiver) = &mut media_contexts[index];
+            let _ = receiver.unprotect(packet);
+            if let Ok(protected) = sender.protect(packet) {
+                if let Ok(unprotected) = receiver.unprotect(&protected) {
+                    assert_eq!(
+                        unprotected, packet,
+                        "an SRTP receiver accepted another packet than was sent"
+                    );
+                }
+            }
+            let (mut sender, mut receiver) = media_pair(profile);
+            if let Ok(protected) = sender.protect(packet) {
+                let unprotected = receiver
+                    .unprotect(&protected)
+                    .expect("an SRTP packet the peer protected unprotects");
+                assert_eq!(unprotected, packet, "an SRTP round trip changed the packet");
+            }
+
+            let cipher = &ciphers[index];
+            let word = |at: usize| {
+                packet
+                    .get(at..at + 4)
+                    .map_or(0, |bytes| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            };
+            let encrypt_from = usize::from(*selector >> 4).min(packet.len());
+            let packet_index = ((u64::from(word(0)) << 16) | u64::from(word(4) >> 16)) & ((1 << 48) - 1);
+            let (ssrc, auth_roc) = (word(8), word(4));
+            let _ = cipher.unprotect(packet, encrypt_from, ssrc, packet_index, auth_roc);
+            let protected = cipher
+                .protect(packet, encrypt_from, ssrc, packet_index, auth_roc)
+                .expect("an index below 2^48 and a packet as long as its clear part protect");
+            assert_eq!(protected.len(), packet.len() + cipher.tag_len());
+            assert_eq!(
+                cipher.unprotect(&protected, encrypt_from, ssrc, packet_index, auth_roc),
+                Ok(packet.to_vec()),
+                "an SRTP packet transform round trip changed the packet"
+            );
+            if profile == SrtpProfile::Aes128CmHmacSha1_80 {
+                assert_eq!(
+                    cipher.unprotect(&protected, encrypt_from, ssrc, packet_index, !auth_roc),
+                    Err(SrtpError::Authentication),
+                    "the HMAC-SHA1 tag ignored the authenticated rollover counter"
+                );
+            }
+        } else {
+            let (sender, receiver) = &mut control_contexts[index];
+            let _ = receiver.unprotect(packet);
+            if let Ok(protected) = sender.protect(packet) {
+                if let Ok(unprotected) = receiver.unprotect(&protected) {
+                    assert_eq!(
+                        unprotected, packet,
+                        "an SRTCP receiver accepted another packet than was sent"
+                    );
+                }
+            }
+            let (mut sender, mut receiver) = control_pair(profile);
+            if let Ok(protected) = sender.protect(packet) {
+                let unprotected = receiver
+                    .unprotect(&protected)
+                    .expect("an SRTCP packet the peer protected unprotects");
+                assert_eq!(unprotected, packet, "an SRTCP round trip changed the packet");
+            }
+        }
+    }
+}
+
+/// Decodes MS-RDPEWA messages from untrusted bytes: a request as the client does, and a `GET_CREDENTIALS` response as
+/// the server does, checking that a credential list that decodes survives an encode and decode unchanged.
+pub fn rdpewa_credentials(data: &[u8]) {
+    use ironrdp_rdpewa::{CredentialMetadata, RdpewaRequest, RdpewaResponse};
+
+    let _ = RdpewaRequest::decode(data);
+    if let Ok(response) = RdpewaResponse::decode(data) {
+        let _ = CredentialMetadata::decode_list(&response.payload);
+    }
+    if let Ok(credentials) = CredentialMetadata::decode_list(data) {
+        let payload = CredentialMetadata::encode_list(&credentials).expect("a decoded credential list encodes");
+        assert_eq!(
+            CredentialMetadata::decode_list(&payload).expect("an encoded credential list decodes"),
+            credentials
+        );
+    }
+}
+
+/// Feeds arbitrary server certificates and frames to the Standard RDP Security entry points.
+///
+/// The input first exercises certificate encryption and every framing entry point directly from offset 0.
+/// It then runs `[selector, len_hi, len_lo, bytes..]` records against fresh and persistent contexts across all valid encryption methods and levels.
+/// Nothing may panic, accepted frames must remain decodable with bounded bandwidth counts, and a MAC mismatch must invalidate every clone.
+pub fn rdpsec(data: &[u8]) {
+    use ironrdp_core::{ReadCursor, decode_cursor};
+    use ironrdp_pdu::Action;
+    use ironrdp_pdu::fast_path::FastPathHeader;
+    use ironrdp_pdu::gcc::{EncryptionLevel, EncryptionMethod};
+    use ironrdp_pdu::mcs::McsMessage;
+    use ironrdp_pdu::x224::X224;
+    use ironrdp_rdpsec::{SecurityError, SharedSecurity, encrypt_client_random};
+
+    const CLIENT_RANDOM: [u8; 32] = [0x11; 32];
+    const SERVER_RANDOM: [u8; 32] = [0x22; 32];
+    const IO_CHANNEL: u16 = 1003;
+    const MSG_CHANNEL: u16 = 1005;
+    const CONFIGS: [(EncryptionMethod, EncryptionLevel); 7] = [
+        (EncryptionMethod::BIT_40, EncryptionLevel::Low),
+        (EncryptionMethod::BIT_40, EncryptionLevel::ClientCompatible),
+        (EncryptionMethod::BIT_56, EncryptionLevel::Low),
+        (EncryptionMethod::BIT_56, EncryptionLevel::ClientCompatible),
+        (EncryptionMethod::BIT_128, EncryptionLevel::Low),
+        (EncryptionMethod::BIT_128, EncryptionLevel::ClientCompatible),
+        (EncryptionMethod::BIT_128, EncryptionLevel::High),
+    ];
+
+    let new_security = |(method, level): (EncryptionMethod, EncryptionLevel)| {
+        SharedSecurity::new(&CLIENT_RANDOM, &SERVER_RANDOM, method, level).expect("valid RDP security config")
+    };
+
+    let check_decrypt = |security: &SharedSecurity,
+                         action: Action,
+                         packet: &[u8],
+                         msg_channel: Option<u16>,
+                         license_channel: Option<u16>|
+     -> bool {
+        let clone = security.clone();
+        match security.decrypt_frame(action, packet, msg_channel, license_channel) {
+            Ok((plain, byte_count)) => {
+                assert!(
+                    byte_count <= plain.len(),
+                    "bandwidth byte count {byte_count} exceeded reconstructed frame length {}",
+                    plain.len()
+                );
+                let mut src = ReadCursor::new(&plain);
+                match action {
+                    Action::FastPath => {
+                        let header = decode_cursor::<FastPathHeader>(&mut src)
+                            .expect("decrypted fast-path frame has a valid header");
+                        assert!(
+                            header.flags.is_empty(),
+                            "decrypted fast-path frame retains encryption flags: {:?}",
+                            header.flags
+                        );
+                        assert_eq!(
+                            header.data_length,
+                            src.remaining().len(),
+                            "decrypted fast-path frame length matches remaining payload"
+                        );
+                    }
+                    Action::X224 => {
+                        let _ = decode_cursor::<X224<McsMessage<'_>>>(&mut src)
+                            .expect("decrypted X.224 frame decodes as an MCS message");
+                    }
+                }
+                true
+            }
+            Err(SecurityError::InvalidMac) => {
+                assert_eq!(
+                    clone.decrypt_frame(action, packet, msg_channel, license_channel),
+                    Err(SecurityError::InvalidState),
+                    "MAC failure must invalidate every handle to the stream"
+                );
+                false
+            }
+            Err(SecurityError::InvalidState) => false,
+            Err(_) => true,
+        }
+    };
+
+    let check_encrypt = |security: &SharedSecurity, packet: &[u8]| -> bool {
+        match security.encrypt_frame(packet, IO_CHANNEL, Some(MSG_CHANNEL)) {
+            Ok(encrypted) => {
+                assert_eq!(
+                    packet.is_empty(),
+                    encrypted.is_empty(),
+                    "encrypt_frame emptiness must match input emptiness"
+                );
+                true
+            }
+            Err(SecurityError::InvalidState) => false,
+            Err(_) => security.encrypt_frame(&[], IO_CHANNEL, Some(MSG_CHANNEL)).is_ok(),
+        }
+    };
+
+    // Exercise raw attacker bytes directly from offset 0 for certificates and single frames.
+    let _ = encrypt_client_random(data, &CLIENT_RANDOM);
+    for config in [
+        (EncryptionMethod::BIT_128, EncryptionLevel::ClientCompatible),
+        (EncryptionMethod::BIT_40, EncryptionLevel::Low),
+    ] {
+        let _ = check_decrypt(&new_security(config), Action::FastPath, data, None, None);
+        let _ = check_decrypt(
+            &new_security(config),
+            Action::X224,
+            data,
+            Some(MSG_CHANNEL),
+            Some(IO_CHANNEL),
+        );
+    }
+    let _ = check_encrypt(
+        &new_security((EncryptionMethod::BIT_128, EncryptionLevel::ClientCompatible)),
+        data,
+    );
+    let _ = new_security((EncryptionMethod::BIT_128, EncryptionLevel::ClientCompatible)).encrypt_with_header(data);
+    let _ = new_security((EncryptionMethod::BIT_128, EncryptionLevel::ClientCompatible)).encrypt_confirm_active(
+        data,
+        IO_CHANNEL,
+        data.first().is_some_and(|byte| byte & 1 != 0),
+    );
+
+    // Exercise stateful sequences across all valid method and level pairs.
+    let mut contexts = CONFIGS.map(new_security);
+    let mut rest = data;
+    while let [selector, high, low, tail @ ..] = rest {
+        let len = usize::from(u16::from_be_bytes([*high, *low])).min(tail.len());
+        let (packet, tail) = tail.split_at(len);
+        rest = tail;
+
+        let index = usize::from(*selector) % CONFIGS.len();
+        let config = CONFIGS[index];
+        let op = (usize::from(*selector) / CONFIGS.len()) % 6;
+
+        match op {
+            0 => {
+                let _ = check_decrypt(&new_security(config), Action::FastPath, packet, None, None);
+                if !check_decrypt(&contexts[index], Action::FastPath, packet, None, None) {
+                    contexts[index] = new_security(config);
+                }
+            }
+            1 => {
+                let _ = check_decrypt(
+                    &new_security(config),
+                    Action::X224,
+                    packet,
+                    Some(MSG_CHANNEL),
+                    Some(IO_CHANNEL),
+                );
+                if !check_decrypt(
+                    &contexts[index],
+                    Action::X224,
+                    packet,
+                    Some(MSG_CHANNEL),
+                    Some(IO_CHANNEL),
+                ) {
+                    contexts[index] = new_security(config);
+                }
+            }
+            2 => {
+                let _ = check_decrypt(&new_security(config), Action::X224, packet, None, None);
+            }
+            3 => {
+                let _ = check_encrypt(&new_security(config), packet);
+                if !check_encrypt(&contexts[index], packet) {
+                    contexts[index] = new_security(config);
+                }
+            }
+            4 => {
+                let _ = new_security(config).encrypt_with_header(packet);
+                let _ = contexts[index].encrypt_with_header(packet);
+            }
+            _ => {
+                let _ = encrypt_client_random(packet, &CLIENT_RANDOM);
+                let _ = contexts[index].encrypt_confirm_active(packet, IO_CHANNEL, *selector & 0x80 != 0);
+            }
         }
     }
 }

@@ -52,7 +52,8 @@ impl Encode for FastPathInputHeader {
 
     fn size(&self) -> usize {
         let num_events_length = if self.num_events < 16 { 0 } else { 1 };
-        Self::FIXED_PART_SIZE + per::sizeof_length(self.data_length + num_events_length + 1) + num_events_length
+        let header = Self::FIXED_PART_SIZE + num_events_length;
+        header + per::sizeof_length(header + 1 /* length1 */ + self.data_length)
     }
 }
 

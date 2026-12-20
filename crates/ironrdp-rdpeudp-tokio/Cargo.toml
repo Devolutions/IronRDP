@@ -1,6 +1,6 @@
 [package]
 name = "ironrdp-rdpeudp-tokio"
-version = "0.3.0"
+version = "0.4.0"
 readme = "README.md"
 description = "Tokio driver wiring RDP-UDP, TLS and the multitransport tunnel into a usable transport"
 edition.workspace = true
@@ -34,16 +34,16 @@ rustls-ring = ["tokio-rustls/ring"]
 # `webrtc-mdns` 0.17, which transitively depend on `nix` 0.26 and `socket2` 0.5
 # alongside the workspace's newer major versions until upstream `webrtc-rs`
 # updates its dependencies.
-ice = ["dep:webrtc-ice", "dep:webrtc-util"]
+ice = ["dep:webrtc-ice", "dep:webrtc-util", "dep:rand"]
 
 [dependencies]
-ironrdp-async = { path = "../ironrdp-async", version = "0.13.0" } # public
-ironrdp-core = { path = "../ironrdp-core", version = "0.3", features = ["std"] } # public
-ironrdp-error = { path = "../ironrdp-error", version = "0.2" } # public
-ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11", features = ["std"] } # public
-ironrdp-rdpemt = { path = "../ironrdp-rdpemt", version = "0.1", features = ["std"] } # public
-ironrdp-rdpeudp = { path = "../ironrdp-rdpeudp", version = "0.1", features = ["std"] } # public
-ironrdp-tls = { path = "../ironrdp-tls", version = "0.3.1", default-features = false, features = ["rustls-verifier"] } # public
+ironrdp-async = { path = "../ironrdp-async", version = "0.14.0" } # public
+ironrdp-core = { path = "../ironrdp-core", version = "0.3.1", features = ["std"] } # public
+ironrdp-error = { path = "../ironrdp-error", version = "0.2.1" } # public
+ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.12.0", features = ["std"] } # public
+ironrdp-rdpemt = { path = "../ironrdp-rdpemt", version = "0.1.1", features = ["std"] } # public
+ironrdp-rdpeudp = { path = "../ironrdp-rdpeudp", version = "0.1.2", features = ["std"] } # public
+ironrdp-tls = { path = "../ironrdp-tls", version = "0.3.2", default-features = false, features = ["rustls-verifier"] } # public
 bytes = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] } # public
 sha2 = "0.10"
@@ -54,6 +54,10 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["loggin
 tracing = { version = "0.1", features = ["log"] }
 webrtc-ice = { version = "0.17.2", optional = true }
 webrtc-util = { version = "0.17.1", default-features = false, features = ["conn"], optional = true }
+# Not used directly: `turn` 0.17, under `webrtc-ice`, needs `rand` 0.9.1 (`distr::Alphabetic`) but asks for 0.9, so
+# `-Z minimal-versions` resolves 0.9.0 and `turn` does not build.
+# TODO: remove once the `turn` that `webrtc-ice` pulls in asks for `rand` 0.9.1 or later.
+rand = { version = "0.9.1", default-features = false, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true

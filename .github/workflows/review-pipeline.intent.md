@@ -1,7 +1,6 @@
 ## Reviewer pipeline
 
 `review-pipeline.yml` is a reusable GitHub Actions workflow with `workflow_call` as its only trigger.
-The caller limits concurrent pipelines to seven using static lanes, each held for the entire pipeline.
 The caller owns publication.
 
 ```text
@@ -30,7 +29,42 @@ Supported specialists include:
 - code compressor
 - Rust style
 
-Run selected specialists in a multi-job matrix, with at most three running at once per pipeline.
+Run selected specialists in a matrix without a parallelism cap.
+
+### Model selection
+
+Choose reviewer models for the task each reviewer performs.
+Use published benchmark scores as references for candidate selection, with the model version, reasoning setting, harness and dataset limitations recorded.
+Do not treat broad reasoning or coding scores as direct evidence of review quality.
+Account and provider-policy eligibility is a prerequisite; a public catalog listing or acceptable price does not establish access.
+Exclude unavailable models from execution without relaxing access, privacy or routing restrictions.
+Candidate comparisons may change models and explicitly configured reasoning efforts for any reviewer whose task evidence supports the hypothesis.
+Missing direct task scores remain an evidence limitation rather than an automatic exclusion.
+
+Use these references where comparable scores are available:
+
+| Reviewer | Benchmark references |
+| --- | --- |
+| protocol | ReviewBench correctness and security, SecPRBench security, and LongBench v2 as a secondary source-comprehension reference |
+| skeptical | ReviewBench, CodeReviewBench and MacroscopeBench; SecPRBench for security |
+| intent-drift | LongBench v2 as a secondary reference; no public benchmark directly measures repository-intent drift |
+| intent-review | IFBench as a secondary reference; no public benchmark directly measures human-owned repository-intent quality |
+| test | ReviewBench testing and TestGenEval as a secondary reference |
+| dependency | SWE-bench Multilingual Rust as a secondary reference; no public benchmark directly measures dependency-review quality |
+| code-compressor | ReviewBench maintainability and AACR-Bench maintainability and readability |
+| rust-style | IFBench and SWE-bench Multilingual Rust as secondary references |
+| general-reviewer | ReviewBench, CodeReviewBench and MacroscopeBench precision and recall; SecPRBench fixed-code controls |
+
+Use local IronRDP comparisons with fixed evidence and production review behavior to decide model assignments and reasoning effort.
+Record each requested effort and any documented provider mapping; do not infer equal compute from equal effort labels.
+Evaluate valid findings, unsupported findings, severe misses, completion reliability, latency and total cost.
+For the general reviewer, evaluate both unsupported candidates accepted and valid candidates rejected.
+Keep unexercised roles and inconclusive results explicit.
+
+Every reviewer request, including repair and retry attempts, must enforce provider-specific input and output unit-price ceilings no greater than the recorded GLM 5.4 reference.
+Use ordinary uncached rates and applicable context tiers; temporary discounts do not establish eligibility.
+Preserve provider access and privacy restrictions, and fail explicitly when no permitted endpoint satisfies the constraints.
+Record the reference prices and effective ceilings with the model-selection evidence.
 
 ### Failure and repair
 

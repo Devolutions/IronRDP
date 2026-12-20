@@ -23,7 +23,8 @@ Nor does a commit that leaves the crate's code and manifest values as they were:
 To release a crate that has no such change, set its new version in its `Cargo.toml` before running `prepare`, which then releases it as a version prepared earlier.
 cargo-semver-checks raises a release that breaks the API, dependants whose requirement no longer accepts a new version follow, and a crate whose `# public` dependency takes a breaking release takes one too.
 It writes the versions, requirements and lockfiles, and each changelog's new section, which git-cliff drafts from the crate's commits by `cliff.toml`, followed by its dependency updates; `target/release-pr.md` explains every release.
-In a released crate's manifest, every requirement on a crate released with it becomes that crate's full new version, such as `"0.10"` becoming `"0.10.1"`, since the crate may use what only the new version has; in a crate left out of the release, a short requirement that still accepts the new version stays as it is.
+In a released crate's manifest, every requirement on a workspace crate names a full version, such as `"0.10"` becoming `"0.10.1"`, since the crate may use what only that version has: the new version of a crate released with it, or the latest release of a crate left out, which is the code it was built against.
+In a crate left out of the release, a short requirement that still accepts the new version stays as it is.
 `cargo xtask release prepare --no-semver-checks` previews the plan in a fraction of the time, but only the full run raises versions for API breaks.
 
 Read the PR description before going on:

@@ -1,6 +1,6 @@
 [package]
 name = "ironrdp-usb"
-version = "0.1.0"
+version = "0.1.1"
 readme = "README.md"
 description = "Protocol-independent USB data structures and semantics"
 edition.workspace = true
@@ -11,6 +11,10 @@ repository.workspace = true
 authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
+
+[lib]
+doctest = false
+test = false
 
 [lints]
 workspace = true

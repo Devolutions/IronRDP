@@ -1,6 +1,6 @@
 [package]
 name = "ironrdp-agent"
-version = "0.1.0"
+version = "0.2.0"
 readme = "README.md"
 description = "CLI-driven, daemon-backed agentic RDP client suitable for LLM consumption"
 edition.workspace = true
@@ -21,16 +21,18 @@ test = false
 
 [features]
 remote-guard = ["ironrdp-daemon/remote-guard"]
+# Authenticate CredSSP and the gateway with the Windows SSPI instead of the sspi crate.
+native-sspi = ["ironrdp-daemon/native-sspi", "ironrdp-mstsgu/native-sspi"]
 
 [dependencies]
 # Configuration model and codecs
-ironrdp-propertyset = { path = "../ironrdp-propertyset", version = "0.1" }
-ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.4" }
-ironrdp-rdpfile = { path = "../ironrdp-rdpfile", version = "0.1" }
-ironrdp-input = { path = "../ironrdp-input", version = "0.9" }
-ironrdp-daemon = { path = "../ironrdp-daemon", version = "0.1" }
-ironrdp-rpc = { path = "../ironrdp-rpc", version = "0.3" }
-ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11" }
+ironrdp-propertyset = { path = "../ironrdp-propertyset", version = "0.1.1" }
+ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.5.0" }
+ironrdp-rdpfile = { path = "../ironrdp-rdpfile", version = "0.1.1" }
+ironrdp-input = { path = "../ironrdp-input", version = "0.10.0" }
+ironrdp-daemon = { path = "../ironrdp-daemon", version = "0.2.0" }
+ironrdp-rpc = { path = "../ironrdp-rpc", version = "0.4.0" }
+ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.12.0" }
 
 # Async runtime
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "rt"] }
@@ -42,7 +44,7 @@ clap = { version = "4.6", features = ["derive", "cargo", "env"] }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ironrdp-mstsgu = { path = "../ironrdp-mstsgu", version = "0.1.1", features = ["rustls"] }
+ironrdp-mstsgu = { path = "../ironrdp-mstsgu", version = "0.1.2", features = ["rustls"] }
 
 # Inline terminal screenshots
 base64 = "0.22"
@@ -54,7 +56,7 @@ png = "0.18"
 bytes = "1"
 h2 = "0.4"
 http = "1"
-md-5 = "0.10"
+md-5 = "0.11"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security",
