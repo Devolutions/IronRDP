@@ -28,7 +28,11 @@ static WORKERS: Mutex<Pool> = Mutex::new(Pool {
 
 fn try_lease(workers: &Mutex<Pool>) -> Option<MutexGuard<'_, Pool>> {
     match workers.try_lock() {
-        Ok(lease) => Some(lease),
+        Ok(lease) => {
+            #[cfg(feature = "__test")]
+            LEASES.set(LEASES.get() + 1);
+            Some(lease)
+        }
         Err(TryLockError::WouldBlock) => None,
         Err(TryLockError::Poisoned(error)) => {
             // Tile state belongs to the decoder and the scope joins every job before unwinding.
@@ -91,25 +95,30 @@ fn run_batches<'a>(
     }
 }
 
-// Count attempts to use the process-wide pool on this session thread.
-// A busy pool or a single available CPU still takes this path.
+// Count successful uncontended locks separately from jobs offered to the shared
+// pool. Those jobs can fall back to the caller when workers are busy.
 #[cfg(feature = "__test")]
 std::thread_local! {
+    pub(super) static LEASES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     pub(crate) static SHARED_JOBS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+pub(super) fn build_pool(cores: usize) -> Result<Option<ThreadPool>, ThreadPoolBuildError> {
+    if cores < 2 {
+        return Ok(None);
+    }
+    ThreadPoolBuilder::new()
+        .num_threads((cores - 1).min(2))
+        .thread_name(|index| format!("rdp-tile-{index}"))
+        .build()
+        .map(Some)
 }
 
 impl TileExecutor for TileWorkers {
     fn run(&self, jobs: &mut [TileJob<'_>]) {
         run_batches(jobs, TileJob::run, &WORKERS, || {
             let cores = std::thread::available_parallelism().map_or(1, usize::from);
-            if cores < 2 {
-                return Ok(None);
-            }
-            ThreadPoolBuilder::new()
-                .num_threads((cores - 1).min(2))
-                .thread_name(|index| format!("rdp-tile-{index}"))
-                .build()
-                .map(Some)
+            build_pool(cores)
         });
     }
 }

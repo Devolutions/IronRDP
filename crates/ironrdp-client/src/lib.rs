@@ -102,6 +102,20 @@ pub fn __test_progressive_jobs() -> usize {
     progressive::SHARED_JOBS.get()
 }
 
+/// Count successful uncontended tile leases on the current thread.
+#[cfg(all(feature = "parallel-graphics", feature = "__test"))]
+#[doc(hidden)]
+pub fn __test_progressive_leases() -> usize {
+    progressive::LEASES.get()
+}
+
+/// Start the production pool for an explicit CPU budget and report its worker count.
+#[cfg(all(feature = "parallel-graphics", feature = "__test"))]
+#[doc(hidden)]
+pub fn __test_progressive_worker_count(cores: usize) -> Result<usize, rayon_core::ThreadPoolBuildError> {
+    Ok(progressive::build_pool(cores)?.map_or(0, |pool| pool.current_num_threads()))
+}
+
 /// Hold the tile workers as a session decoding a batch would.
 #[cfg(all(feature = "parallel-graphics", feature = "__test"))]
 #[doc(hidden)]

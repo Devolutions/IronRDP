@@ -112,6 +112,36 @@ fn large_updates_use_both_the_caller_and_a_worker(#[case] count: usize, #[case] 
     assert_eq!(threads.iter().any(|id| *id != caller), parallel);
 }
 
+// oracle: mutant Keep a single lease for the entire REGION.
+#[rstest]
+#[case::one_batch(192, 1)]
+#[case::just_over_the_limit(193, 2)]
+fn the_caller_releases_and_reacquires_workers_between_batches(#[case] count: usize, #[case] leases: usize) {
+    use ironrdp_client::{__test_progressive_leases, __test_progressive_threads};
+
+    // No other session can take this isolated pool. A second successful
+    // try_lock requires the first guard to have been dropped.
+    let mut decoder = ProgressiveDecoder::with_executor(__test_progressive_threads(|| {}));
+    let stream = frame(count);
+    let before = __test_progressive_leases();
+    let tiles = decoder.decode_bitmap(1, 0, 1024, 832, &stream).unwrap();
+    assert_eq!(tiles.len(), count);
+    assert_eq!(__test_progressive_leases() - before, leases);
+}
+
+// oracle: mutant Spawn a worker on a single CPU or one per spare CPU on large hosts.
+#[rstest]
+#[case::caller_only(1, 0)]
+#[case::one_spare(2, 1)]
+#[case::two_spare(3, 2)]
+#[case::more_spares_than_workers(4, 2)]
+fn the_pool_reserves_the_caller_and_caps_workers_at_two(#[case] cores: usize, #[case] expected: usize) {
+    assert_eq!(
+        ironrdp_client::__test_progressive_worker_count(cores).unwrap(),
+        expected
+    );
+}
+
 // oracle: mutant a blocking worker lease holds the second session until the first finishes.
 #[test]
 fn another_session_can_decode_while_the_workers_are_busy() {
