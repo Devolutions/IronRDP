@@ -6586,9 +6586,82 @@ impl GfxResizeSession {
             })
             .unwrap();
     }
+
+    async fn confirm_resize(&mut self, width: u16, height: u16) {
+        self.resize(width, height);
+        assert_eq!(
+            self.next_layout().await.desktop_size(),
+            (u32::from(width), u32::from(height))
+        );
+        self.reset((width, height)).await;
+    }
+
+    fn assert_connected(event: &ironrdp_client::rdp::RdpOutputEvent) {
+        use ironrdp_client::rdp::RdpOutputEvent;
+
+        assert!(
+            !matches!(
+                event,
+                RdpOutputEvent::DisplayResizeFallback(_) | RdpOutputEvent::Terminated(_)
+            ),
+            "unexpected session event: {event:?}"
+        );
+    }
+
+    async fn next_layout(&mut self) -> DisplayControlMonitorLayout {
+        loop {
+            tokio::select! {
+                layout = self.layouts.recv() => return layout.unwrap(),
+                output = self.output.recv() => Self::assert_connected(&output.expect("client remains connected")),
+            }
+        }
+    }
+
+    async fn reset(&mut self, expected: (u16, u16)) {
+        use ironrdp_client::rdp::RdpOutputEvent;
+
+        let messages = {
+            let handle = Arc::clone(&self.pipelines.lock().unwrap()[0]);
+            let mut gfx = handle.lock().unwrap();
+            gfx.resize(expected.0, expected.1);
+            ironrdp_dvc::encode_dvc_messages(
+                gfx.channel_id().unwrap(),
+                gfx.drain_output(),
+                ironrdp_svc::ChannelFlags::empty(),
+            )
+            .unwrap()
+        };
+        self.events
+            .send(ServerEvent::Egfx(ironrdp_server::EgfxServerMessage::SendMessages {
+                messages,
+            }))
+            .unwrap();
+        loop {
+            match self.output.recv().await.expect("client remains connected") {
+                RdpOutputEvent::DesktopSize(size) if (size.width, size.height) == expected => break,
+                event => Self::assert_connected(&event),
+            }
+        }
+    }
+
+    async fn expect_fallback(&mut self) {
+        use ironrdp_client::rdp::{DisplayResizeFallbackReason, RdpOutputEvent};
+
+        loop {
+            let event = self.output.recv().await.expect("client reports the fallback");
+            if let RdpOutputEvent::DisplayResizeFallback(reason) = event {
+                assert_eq!(reason, DisplayResizeFallbackReason::ReactivationTimedOut);
+                break;
+            }
+            Self::assert_connected(&event);
+            if let RdpOutputEvent::DesktopSize(size) = event {
+                assert_ne!((size.width, size.height), (1200, 800), "unexpected resize completion");
+            }
+        }
+    }
 }
 
-async fn with_gfx_resize_session<F, Fut>(timeout: Duration, body: F)
+async fn with_gfx_resize_session<F, Fut>(monitor_count: u32, body: F)
 where
     F: FnOnce(GfxResizeSession) -> Fut,
     Fut: Future<Output = ()>,
@@ -6609,7 +6682,7 @@ where
                 rx: Arc::new(Mutex::new(display_rx)),
                 offers_display_control: true,
             },
-            monitor_count: 1,
+            monitor_count,
             layouts: layout_tx,
         })
         .with_gfx_factory(Some(Box::new(WindowGfxFactory {
@@ -6647,7 +6720,7 @@ where
             let input = client.input_sender();
             let client_task = tokio::task::spawn_local(client.run());
             let result = tokio::time::timeout(
-                timeout,
+                Duration::from_secs(15),
                 body(GfxResizeSession {
                     pipelines,
                     events,
@@ -6670,7 +6743,7 @@ where
 async fn graphics_reset_completes_resize_and_releases_the_next_layout_without_reconnecting() {
     use ironrdp_client::rdp::RdpOutputEvent;
 
-    with_gfx_resize_session(Duration::from_secs(15), |mut session| async move {
+    with_gfx_resize_session(1, |mut session| async move {
         session.wait_for_graphics().await;
         session.resize(1200, 800);
         assert_eq!(session.layouts.recv().await.unwrap().desktop_size(), (1200, 800));
@@ -6678,45 +6751,9 @@ async fn graphics_reset_completes_resize_and_releases_the_next_layout_without_re
         tokio::time::sleep(Duration::from_millis(50)).await;
         // The final reset is server-initiated, with no request outstanding.
         for expected in [(1200, 800), (1600, 900), (1280, 720)] {
-            let messages = {
-                let handle = Arc::clone(&session.pipelines.lock().unwrap()[0]);
-                let mut gfx = handle.lock().unwrap();
-                gfx.resize(expected.0, expected.1);
-                ironrdp_dvc::encode_dvc_messages(
-                    gfx.channel_id().unwrap(),
-                    gfx.drain_output(),
-                    ironrdp_svc::ChannelFlags::empty(),
-                )
-                .unwrap()
-            };
-            session
-                .events
-                .send(ServerEvent::Egfx(ironrdp_server::EgfxServerMessage::SendMessages {
-                    messages,
-                }))
-                .unwrap();
-            loop {
-                match session.output.recv().await.expect("client remains connected") {
-                    RdpOutputEvent::DesktopSize(size) if (size.width, size.height) == expected => break,
-                    RdpOutputEvent::DisplayResizeFallback(reason) => panic!("unexpected reconnect: {reason:?}"),
-                    RdpOutputEvent::Terminated(result) => panic!("unexpected termination: {result:?}"),
-                    _ => {}
-                }
-            }
+            session.reset(expected).await;
             if expected == (1200, 800) {
-                loop {
-                    tokio::select! {
-                        layout = session.layouts.recv() => {
-                            assert_eq!(layout.unwrap().desktop_size(), (1600, 900));
-                            break;
-                        }
-                        output = session.output.recv() => match output.expect("client remains connected") {
-                            RdpOutputEvent::DisplayResizeFallback(reason) => panic!("unexpected reconnect: {reason:?}"),
-                            RdpOutputEvent::Terminated(result) => panic!("unexpected termination: {result:?}"),
-                            _ => {}
-                        }
-                    }
-                }
+                assert_eq!(session.next_layout().await.desktop_size(), (1600, 900));
             }
         }
         assert!(matches!(
@@ -6742,30 +6779,174 @@ async fn graphics_reset_completes_resize_and_releases_the_next_layout_without_re
     .await;
 }
 
-/// Negative control: a server that accepts the layout but never resets its graphics still gets the
-/// reconnect fallback, so a reset is what completes the resize, not the layout being received.
-// oracle: spec MS-RDPEDISP §1.3
+// oracle: mutant a repeated confirmed layout is sent again, leaving the following resize queued.
 #[tokio::test]
-async fn graphics_resize_without_a_reset_falls_back_to_reconnecting() {
-    use ironrdp_client::rdp::{DisplayResizeFallbackReason, RdpOutputEvent};
+async fn a_confirmed_resize_does_not_require_a_second_reset() {
+    with_gfx_resize_session(1, |mut session| async move {
+        session.wait_for_graphics().await;
+        session.confirm_resize(1200, 800).await;
+        // An unsolicited reset at the current size keeps the last confirmed layout.
+        session.reset((1200, 800)).await;
+        session.resize(1200, 800);
+        session.resize(1440, 900);
+        assert_eq!(session.next_layout().await.desktop_size(), (1440, 900));
+    })
+    .await;
+}
 
-    with_gfx_resize_session(Duration::from_secs(15), |mut session| async move {
+// oracle: mutant holding up the queue until the server reports exactly the requested size.
+#[tokio::test]
+async fn a_server_adjusted_size_releases_the_next_layout() {
+    with_gfx_resize_session(1, |mut session| async move {
         session.wait_for_graphics().await;
         session.resize(1200, 800);
-        assert_eq!(session.layouts.recv().await.unwrap().desktop_size(), (1200, 800));
-        loop {
-            match session.output.recv().await.expect("client reports the fallback") {
-                RdpOutputEvent::DisplayResizeFallback(reason) => {
-                    assert_eq!(reason, DisplayResizeFallbackReason::ReactivationTimedOut);
-                    break;
-                }
-                RdpOutputEvent::DesktopSize(size) if (size.width, size.height) == (1200, 800) => {
-                    panic!("the resize completed without a graphics reset")
-                }
-                RdpOutputEvent::Terminated(result) => panic!("unexpected termination: {result:?}"),
-                _ => {}
-            }
+        assert_eq!(session.next_layout().await.desktop_size(), (1200, 800));
+        session.resize(1440, 900);
+        session.reset((1280, 800)).await;
+        assert_eq!(session.next_layout().await.desktop_size(), (1440, 900));
+    })
+    .await;
+}
+
+// oracle: mutant an ignored scale change forces the next pixel resize to reconnect.
+#[tokio::test]
+async fn an_ignored_scale_change_does_not_block_a_resize() {
+    with_gfx_resize_session(1, |mut session| async move {
+        session.wait_for_graphics().await;
+        session.confirm_resize(1200, 800).await;
+        session
+            .input
+            .try_send(ironrdp_client::rdp::RdpInputEvent::Resize {
+                width: 1200,
+                height: 800,
+                scale_factor: 150,
+                physical_size: None,
+            })
+            .unwrap();
+        let scaled = session.next_layout().await;
+        assert_eq!(scaled.monitors()[0].desktop_scale_factor(), Some(150));
+        // The server sends no reset for the scale change.
+        session.resize(1440, 900);
+        assert_eq!(session.next_layout().await.desktop_size(), (1440, 900));
+        session.reset((1440, 900)).await;
+        assert_eq!(session.pipelines.lock().unwrap().len(), 1);
+    })
+    .await;
+}
+
+// oracle: mutant reconnecting or treating a physical size as confirmed after a silent server.
+#[tokio::test]
+async fn an_ignored_physical_size_can_be_retried_after_the_deadline() {
+    use ironrdp_client::rdp::RdpInputEvent;
+
+    with_gfx_resize_session(1, |mut session| async move {
+        session.wait_for_graphics().await;
+        session.confirm_resize(1200, 800).await;
+        let request = |width_mm| RdpInputEvent::Resize {
+            width: 1200,
+            height: 800,
+            scale_factor: 100,
+            physical_size: Some((width_mm, 200)),
+        };
+        session.input.try_send(request(300)).unwrap();
+        assert_eq!(
+            session.next_layout().await.monitors()[0].physical_dimensions(),
+            Some((300, 200))
+        );
+
+        // Retry just after the deadline, when the timer and input may both be ready.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(9)).await;
+        tokio::time::resume();
+        for width_mm in [300, 320] {
+            session.input.try_send(request(width_mm)).unwrap();
+            assert_eq!(
+                session.next_layout().await.monitors()[0].physical_dimensions(),
+                Some((width_mm, 200))
+            );
+            session.reset((1200, 800)).await;
         }
+    })
+    .await;
+}
+
+// oracle: mutant comparing the original monitor layout before fitting it to the server limit.
+#[tokio::test]
+async fn a_repeated_layout_fitted_to_one_monitor_is_sent_only_once() {
+    use ironrdp::displaycontrol::pdu::MonitorLayoutEntry;
+    use ironrdp_client::rdp::RdpInputEvent;
+
+    with_gfx_resize_session(1, |mut session| async move {
+        session.wait_for_graphics().await;
+        let layout = DisplayControlMonitorLayout::new(&[
+            MonitorLayoutEntry::new_primary(1200, 800).unwrap(),
+            MonitorLayoutEntry::new_secondary(800, 800)
+                .unwrap()
+                .with_position(1200, 0)
+                .unwrap(),
+        ])
+        .unwrap();
+        session
+            .input
+            .try_send(RdpInputEvent::MonitorLayout(layout.clone()))
+            .unwrap();
+        assert_eq!(session.next_layout().await.desktop_size(), (1200, 800));
+        session.reset((1200, 800)).await;
+        session.input.try_send(RdpInputEvent::MonitorLayout(layout)).unwrap();
+        session.resize(1440, 900);
+        assert_eq!(session.next_layout().await.desktop_size(), (1440, 900));
+    })
+    .await;
+}
+
+// oracle: mutant completing a resize as soon as the server receives the layout.
+#[tokio::test]
+async fn graphics_resize_without_a_reset_falls_back_to_reconnecting() {
+    with_gfx_resize_session(1, |mut session| async move {
+        session.wait_for_graphics().await;
+        session.resize(1200, 800);
+        assert_eq!(session.next_layout().await.desktop_size(), (1200, 800));
+        session.expect_fallback().await;
+    })
+    .await;
+}
+
+// oracle: mutant cancelling the fallback on a reset at the original size.
+#[tokio::test]
+async fn an_unrelated_reset_keeps_the_resize_fallback() {
+    with_gfx_resize_session(1, |mut session| async move {
+        session.wait_for_graphics().await;
+        session.resize(1200, 800);
+        assert_eq!(session.next_layout().await.desktop_size(), (1200, 800));
+        session.reset((DESKTOP_WIDTH, DESKTOP_HEIGHT)).await;
+        session.expect_fallback().await;
+    })
+    .await;
+}
+
+// oracle: mutant treating a change in topology within the same bounds as metadata.
+#[tokio::test]
+async fn two_monitors_replacing_one_keep_the_resize_fallback() {
+    use ironrdp::displaycontrol::pdu::MonitorLayoutEntry;
+    use ironrdp_client::rdp::RdpInputEvent;
+
+    with_gfx_resize_session(2, |mut session| async move {
+        session.wait_for_graphics().await;
+        session.confirm_resize(1200, 800).await;
+        let layout = DisplayControlMonitorLayout::new(&[
+            MonitorLayoutEntry::new_primary(600, 800).unwrap(),
+            MonitorLayoutEntry::new_secondary(600, 800)
+                .unwrap()
+                .with_position(600, 0)
+                .unwrap(),
+        ])
+        .unwrap();
+        session
+            .input
+            .try_send(RdpInputEvent::MonitorLayout(layout.clone()))
+            .unwrap();
+        assert_eq!(session.next_layout().await, layout);
+        session.expect_fallback().await;
     })
     .await;
 }

@@ -440,7 +440,10 @@ fn active_stage_widens_after_a_reset_and_records_damage() {
 
     use ironrdp_core::encode_vec;
     use ironrdp_dvc::DrdynvcClient;
-    use ironrdp_dvc::pdu::{CreateRequestPdu, DataPdu, DrdynvcDataPdu, DrdynvcServerPdu};
+    use ironrdp_dvc::pdu::{
+        CreateRequestPdu, DataPdu, DrdynvcDataPdu, DrdynvcServerPdu, SoftSyncChannelList, SoftSyncRequestPdu,
+        SoftSyncTunnelType,
+    };
     use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
     use ironrdp_egfx::pdu::{
         Color, CreateSurfacePdu, EndFramePdu, GfxPdu, MapSurfaceToOutputPdu, PixelFormat as GfxPixelFormat,
@@ -491,16 +494,14 @@ fn active_stage_widens_after_a_reset_and_records_damage() {
         }))
         .expect("encode X224")
     };
-    let gfx = |pdus: &[GfxPdu]| {
+    let data = |pdus: &[GfxPdu]| {
         let mut bytes = Vec::new();
         for pdu in pdus {
             bytes.extend(encode_vec(pdu).expect("encode EGFX PDU"));
         }
-        frame(&DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(
-            EGFX,
-            wrap_uncompressed(&bytes),
-        ))))
+        DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(EGFX, wrap_uncompressed(&bytes))))
     };
+    let gfx = |pdus: &[GfxPdu]| frame(&data(pdus));
     let fill = |frame_id, rect: ExclusiveRectangle| {
         [
             GfxPdu::StartFrame(StartFramePdu {
@@ -556,7 +557,7 @@ fn active_stage_widens_after_a_reset_and_records_damage() {
         monitors: Vec::new(),
     });
     let outputs = active_stage
-        .process(&mut image, Action::X224, &gfx(&[reset]), None)
+        .process(&mut image, Action::X224, &gfx(core::slice::from_ref(&reset)), None)
         .expect("reset without a frame");
     assert!(
         outputs
@@ -626,6 +627,25 @@ fn active_stage_widens_after_a_reset_and_records_damage() {
             .any(|region| (region.left, region.top, region.right, region.bottom) == (40, 20, 47, 27)),
         "the fill is recorded as damage, got {damage:?}"
     );
+
+    // oracle: mutant only processing resets when they change the image dimensions or arrive on TCP.
+    active_stage
+        .enable_reliable_udp_dvc_tunnel()
+        .expect("enable the tunnel");
+    let tunnel = SoftSyncTunnelType::RELIABLE_UDP;
+    let sync = DrdynvcServerPdu::SoftSyncRequest(SoftSyncRequestPdu::new(vec![SoftSyncChannelList::new(
+        tunnel,
+        vec![EGFX],
+    )]));
+    active_stage
+        .process(&mut image, Action::X224, &frame(&sync), None)
+        .expect("move the EGFX channel to reliable UDP");
+    let payload = encode_vec(&data(&[reset])).expect("encode the same-size reset");
+    active_stage
+        .process_dvc_tunnel(&mut image, tunnel, &payload)
+        .expect("deliver the reset");
+    assert_eq!(active_stage.take_graphics_output_reset(), Some((64, 32)));
+    assert_eq!(active_stage.take_graphics_output_reset(), None);
 }
 
 /// A frame whose H.264 picture decodes asynchronously is acknowledged and painted when the
