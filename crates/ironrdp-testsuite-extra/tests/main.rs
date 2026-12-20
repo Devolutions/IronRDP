@@ -4,6 +4,7 @@
 mod agent;
 mod async_framed;
 mod audio_endpoints;
+mod audio_retry;
 mod avd_nano_side;
 mod capture_helpers;
 mod client;

@@ -13,6 +13,7 @@ pub mod device;
 #[cfg(feature = "endpoints")]
 pub mod endpoints;
 pub mod error;
+mod retry;
 #[cfg(windows)]
 mod session_volume;
 
@@ -20,3 +21,6 @@ mod session_volume;
 pub use capture::{CaptureStopSignal, RdpeaiCaptureBackend, is_pcm_capture_format, take_capture_packets};
 pub use device::{AudioDeviceInfo, DeviceSelector, Direction, list_devices};
 pub use error::{RdpsndNativeError, RdpsndNativeErrorKind, RdpsndNativeResult};
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub use retry::{run as run_audio_worker, run_with_timer as run_audio_worker_with_timer, stop as stop_audio_worker};

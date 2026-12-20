@@ -169,9 +169,7 @@ impl RdpeaiCaptureBackend {
     /// Stop the worker thread without clearing an already-installed sink.
     fn stop_worker(&mut self) {
         if let Some(handle) = self.stream_handle.take() {
-            self.stream_ended.store(true, Ordering::Relaxed);
-            handle.thread().unpark();
-            if let Err(err) = handle.join() {
+            if let Err(err) = crate::retry::stop(&self.stream_ended, handle) {
                 error!(?err, "Failed to join capture stream thread");
             }
         }
@@ -495,53 +493,43 @@ fn run_capture(
     stop_requested: &CaptureStopSignal,
     ready: mpsc::SyncSender<Result<(), String>>,
 ) {
-    let mut ready = Some(ready);
     let device_lost = Arc::new(AtomicBool::new(false));
+    crate::retry::run(
+        Some(ready),
+        || ended.load(Ordering::Acquire) || stop_requested.is_requested(),
+        || {
+            // UNTESTED: the flag is cleared only while no stream exists.
+            // A failed stream reports errors until it is dropped, and each sets the flag again, which would reopen the next
+            // stream at once.
+            device_lost.store(false, Ordering::Relaxed);
+            device::open_device(selector, Direction::Input)
+                .ok_or_else(|| format!("audio input device {selector} not found"))
+                .and_then(|device| {
+                    let stream = start_input_stream(ended, stop_requested, || {
+                        build_input_stream(&device, config, sink_state, &device_lost, stop_requested)
+                    })?;
+                    Ok((device::device_id(&device), stream))
+                })
+        },
+        |(device_id, stream)| {
+            info!(device = ?device_id, "AUDIO_INPUT capture stream running");
 
-    while !ended.load(Ordering::Relaxed) && !stop_requested.is_requested() {
-        // UNTESTED: the flag is cleared only while no stream exists.
-        // A failed stream reports errors until it is dropped, and each sets the flag again, which would reopen the next
-        // stream at once.
-        device_lost.store(false, Ordering::Relaxed);
-        let opened = device::open_device(selector, Direction::Input)
-            .ok_or_else(|| format!("audio input device {selector} not found"))
-            .and_then(|device| {
-                let stream = start_input_stream(ended, stop_requested, || {
-                    build_input_stream(&device, config, sink_state, &device_lost, stop_requested)
-                })?;
-                Ok((device::device_id(&device), stream))
-            });
-        let (device_id, stream) = match opened {
-            Ok(opened) => opened,
-            Err(error) => {
-                if let Some(ready) = ready.take() {
-                    let _ = ready.send(Err(error));
-                    return;
-                }
-                warn!(%error, "Failed to reopen the audio input device; retrying");
-                thread::park_timeout(device::DEVICE_RETRY_INTERVAL);
-                continue;
-            }
-        };
-        if let Some(ready) = ready.take() {
-            let _ = ready.send(Ok(()));
-        }
-        info!(device = ?device_id, "AUDIO_INPUT capture stream running");
-
-        device::watch_device(
-            selector,
-            Direction::Input,
-            device_id.as_deref(),
-            ended,
-            &device_lost,
-            || {
-                if stop_requested.is_requested() {
-                    ended.store(true, Ordering::Release);
-                }
-            },
-        );
-        drop(stream);
-    }
+            device::watch_device(
+                selector,
+                Direction::Input,
+                device_id.as_deref(),
+                ended,
+                &device_lost,
+                || {
+                    if stop_requested.is_requested() {
+                        ended.store(true, Ordering::Release);
+                    }
+                },
+            );
+            drop(stream);
+        },
+        |error| warn!(%error, "Failed to reopen the audio input device, retrying"),
+    );
     debug!("AUDIO_INPUT capture stream stopped");
 }
 
