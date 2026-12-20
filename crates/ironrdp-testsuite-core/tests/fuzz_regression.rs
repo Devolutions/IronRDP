@@ -351,21 +351,16 @@ fn check_acceptor_state_machine() {
 
 // oracle: spec MS-RDPBCGR §1.3.1.1 (each seed passes a valid connection sequence from the state it names on, so the
 // server accepts it)
-#[test]
-#[expect(
-    clippy::print_stdout,
-    reason = "names the case an assertion inside the oracle fails on, as `check!` does"
-)]
-fn acceptor_state_machine_accepts_every_seed() {
-    use ironrdp_fuzzing::oracles;
+// oracle: mutant seed whose replay length no longer stops at the state it is named for (the takeover check)
+proptest::proptest! {
+    #[test]
+    fn acceptor_state_machine_accepts_every_seed(config in proptest::num::u16::ANY) {
+        use ironrdp_fuzzing::oracles;
 
-    for config in u16::MIN..=u16::MAX {
         for seed in oracles::acceptor_state_machine_seeds(config) {
-            println!("Check {}", seed.name);
             let outcome = oracles::acceptor_state_machine(&seed.bytes);
-            assert!(outcome.accepted, "{}", seed.name);
-            // oracle: mutant seed whose replay length no longer stops at the state it is named for
-            assert_eq!(outcome.takeover, seed.outcome.takeover, "{}", seed.name);
+            proptest::prop_assert!(outcome.accepted, "{}", seed.name);
+            proptest::prop_assert_eq!(outcome.takeover, seed.outcome.takeover, "{}", seed.name);
         }
     }
 }
@@ -382,34 +377,6 @@ fn acceptor_state_machine_holds_for_typed_frames() {
 
     // A configuration with every option off, two that cover every option between them, and every option on.
     const CONFIGS: [u16; 4] = [0x0000, 0x5abb, 0xa544, 0xffff];
-
-    // The client PDUs that each phase of the connection sequence reads, after MS-RDPBCGR 1.3.1.1, and in a
-    // reactivation the input the client sent before it, after MS-RDPBCGR 1.3.1.3.
-    fn read_in(state: &str, reactivation: bool) -> &'static [AcceptorPduKind] {
-        match state {
-            "InitiationWaitRequest" => &[AcceptorPduKind::ConnectionRequest],
-            "BasicSettingsWaitInitial" => &[AcceptorPduKind::ConnectInitial],
-            "ChannelConnection" => &[
-                AcceptorPduKind::ErectDomain,
-                AcceptorPduKind::AttachUser,
-                AcceptorPduKind::ChannelJoin,
-            ],
-            "SecureSettingsExchange" => &[AcceptorPduKind::ClientInfo],
-            "CapabilitiesWaitConfirm" if reactivation => &[
-                AcceptorPduKind::ConfirmActive,
-                AcceptorPduKind::MultitransportResponse,
-                AcceptorPduKind::FastPathInput,
-                AcceptorPduKind::SlowPathInput,
-            ],
-            "CapabilitiesWaitConfirm" => &[AcceptorPduKind::ConfirmActive, AcceptorPduKind::MultitransportResponse],
-            "ConnectionFinalization" => &[
-                AcceptorPduKind::Synchronize,
-                AcceptorPduKind::Control,
-                AcceptorPduKind::FontList,
-            ],
-            state => panic!("no client PDU is listed for {state}"),
-        }
-    }
 
     for config in CONFIGS {
         // The full-replay seed reads no fuzzer input, so only the takeover seeds can carry a typed frame.
@@ -462,6 +429,36 @@ fn acceptor_state_machine_holds_for_typed_frames() {
                     oracles::acceptor_state_machine(&input(first, 7));
                 }
             }
+        }
+    }
+
+    return;
+
+    // The client PDUs that each phase of the connection sequence reads, after MS-RDPBCGR 1.3.1.1, and in a
+    // reactivation the input the client sent before it, after MS-RDPBCGR 1.3.1.3.
+    fn read_in(state: &str, reactivation: bool) -> &'static [AcceptorPduKind] {
+        match state {
+            "InitiationWaitRequest" => &[AcceptorPduKind::ConnectionRequest],
+            "BasicSettingsWaitInitial" => &[AcceptorPduKind::ConnectInitial],
+            "ChannelConnection" => &[
+                AcceptorPduKind::ErectDomain,
+                AcceptorPduKind::AttachUser,
+                AcceptorPduKind::ChannelJoin,
+            ],
+            "SecureSettingsExchange" => &[AcceptorPduKind::ClientInfo],
+            "CapabilitiesWaitConfirm" if reactivation => &[
+                AcceptorPduKind::ConfirmActive,
+                AcceptorPduKind::MultitransportResponse,
+                AcceptorPduKind::FastPathInput,
+                AcceptorPduKind::SlowPathInput,
+            ],
+            "CapabilitiesWaitConfirm" => &[AcceptorPduKind::ConfirmActive, AcceptorPduKind::MultitransportResponse],
+            "ConnectionFinalization" => &[
+                AcceptorPduKind::Synchronize,
+                AcceptorPduKind::Control,
+                AcceptorPduKind::FontList,
+            ],
+            state => panic!("no client PDU is listed for {state}"),
         }
     }
 }

@@ -13,7 +13,7 @@ test = false
 arbitrary = { version = "1", features = ["derive"] }
 ironrdp-acceptor.path = "../ironrdp-acceptor"
 ironrdp-bulk.path = "../ironrdp-bulk"
-ironrdp-connector.path = "../ironrdp-connector"
+ironrdp-connector.path = "../ironrdp-connector" # public (DesktopSize)
 ironrdp-core.path = "../ironrdp-core"
 ironrdp-graphics.path = "../ironrdp-graphics"
 ironrdp-keyboard-layout.path = "../ironrdp-keyboard-layout"
