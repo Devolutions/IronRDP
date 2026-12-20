@@ -6137,10 +6137,10 @@ async fn active_session(
                     "reliable UDP tunnel closed"
                 )));
             }
-            // UNTESTED: close signals, timers and audio stay eligible on a deferred turn.
-            // Blocking them delays shutdown and protocol work.
-            // Check each against pending input as the test does for clipboard channel loss.
-            // Writes can also be canceled directly.
+            // Only new transport reads yield to the input queue.
+            // A move already waiting for its send interval leaves the readers eligible.
+            // UNTESTED: a timer must still be able to fire with queued input.
+            // Hold a full input queue across the deadline and check for the timed output.
             // An idle select has already checked its guards when new input arrives.
             let defer_read = !graceful_shutdown_sent && input_priority.defer_read(input_event_receiver);
             tokio::select! {
@@ -7951,6 +7951,7 @@ fn process_clipboard_message(
 }
 
 /// Run the active loop on already-connected in-memory transports.
+/// A five-millisecond input interval lets the paused clock distinguish batched moves from forced writes.
 #[cfg(all(feature = "__test", feature = "udp"))]
 #[doc(hidden)]
 pub async fn __test_active_session(

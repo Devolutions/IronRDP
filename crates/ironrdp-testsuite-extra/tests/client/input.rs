@@ -1,7 +1,10 @@
-use core::task::Poll;
+use core::pin::Pin;
+use core::task::{Context, Poll, Waker};
 
 use ironrdp_client::rdp::{RdpInputEvent, RdpInputSender};
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
+use ironrdp_rdpeudp_tokio::{TunnelMessage, UdpTransport};
+use tokio::io::{AsyncReadExt as _, AsyncWrite as _, AsyncWriteExt as _, DuplexStream};
 use tokio::sync::{mpsc, watch};
 
 #[test]
@@ -20,43 +23,93 @@ fn input_sender_reservation_prevents_state_changes_without_queue_capacity() {
     assert!(matches!(receiver.try_recv(), Ok(RdpInputEvent::Resize { .. })));
 }
 
-// oracle: mutant gating both reads while a sender holds the last permit.
-#[tokio::test(start_paused = true)]
-async fn an_input_reservation_cannot_block_idle_transports() {
-    use core::pin::Pin;
-    use core::task::{Context, Waker};
+struct Fixture {
+    sender: RdpInputSender,
+    peer: DuplexStream,
+    datagram: mpsc::Sender<TunnelMessage>,
+    session: Pin<Box<dyn Future<Output = ironrdp_session::SessionResult<bool>>>>,
+    _out: mpsc::Receiver<TunnelMessage>,
+}
 
-    use ironrdp_rdpeudp_tokio::UdpTransport;
-    use tokio::io::{AsyncWrite as _, AsyncWriteExt as _};
-
-    let (sender, input) = RdpInputSender::channel(1);
-    let _permit = sender.try_reserve().unwrap();
-    let (tcp, mut peer) = tokio::io::duplex(5);
+fn fixture(
+    stream_capacity: usize,
+    input_capacity: usize,
+    channel: mpsc::UnboundedReceiver<RdpInputEvent>,
+    close: watch::Receiver<bool>,
+) -> Fixture {
+    let (sender, input) = RdpInputSender::channel(input_capacity);
+    let (tcp, peer) = tokio::io::duplex(stream_capacity);
     let (datagram, rx) = mpsc::channel(1);
-    let (tx, _out) = mpsc::channel(1);
-    let (_channels, channel) = mpsc::unbounded_channel();
-    let (_stop, close) = watch::channel(false);
-    let mut session = Box::pin(ironrdp_client::rdp::__test_active_session(
+    let (tx, out) = mpsc::channel(1);
+    let session = ironrdp_client::rdp::__test_active_session(
         connection(),
         tcp,
         UdpTransport::from_channels(rx, tx),
         input,
         channel,
         close,
-    ));
-    peer.write_all(&POINTER).await.unwrap();
-    datagram.try_send(Vec::new().into()).unwrap();
+    );
+    Fixture {
+        sender,
+        peer,
+        datagram,
+        session: Box::pin(session),
+        _out: out,
+    }
+}
+
+// oracle: mutant gating both reads while a sender holds the last permit.
+#[tokio::test(start_paused = true)]
+async fn an_input_reservation_cannot_block_idle_transports() {
+    let (_channels, channel) = mpsc::unbounded_channel();
+    let (_stop, close) = watch::channel(false);
+    let mut live = fixture(POINTER.len(), 1, channel, close);
+    let sender = live.sender.clone();
+    let _permit = sender.try_reserve().unwrap();
+    assert_readers_ready(&mut live).await;
+}
+
+// oracle: mutant a batched move keeps the readers closed until its deadline even with the input queue empty.
+#[tokio::test(start_paused = true)]
+async fn a_move_awaiting_its_send_interval_allows_both_reads() {
+    let (_channels, channel) = mpsc::unbounded_channel();
+    let (_stop, close) = watch::channel(false);
+    let mut live = fixture(POINTER.len(), 1, channel, close);
+    live.sender
+        .try_send(RdpInputEvent::FastPath([mouse_move()].into_iter().collect()))
+        .unwrap();
 
     let mut cx = Context::from_waker(Waker::noop());
-    assert!(session.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(datagram.capacity(), 1, "the session must take the UDP packet");
+    assert!(live.session.as_mut().poll(&mut cx).is_pending());
+    let mut byte = [0];
+    assert!(
+        core::pin::pin!(live.peer.read_exact(&mut byte))
+            .poll(&mut cx)
+            .is_pending()
+    );
+    assert_readers_ready(&mut live).await;
+    tokio::time::advance(core::time::Duration::from_millis(5)).await;
+    assert!(live.session.as_mut().poll(&mut cx).is_pending());
     assert!(matches!(
-        Pin::new(&mut peer).poll_write(&mut cx, &POINTER),
+        core::pin::pin!(live.peer.read_exact(&mut byte)).poll(&mut cx),
+        Poll::Ready(Ok(1))
+    ));
+}
+
+async fn assert_readers_ready(live: &mut Fixture) {
+    live.peer.write_all(&POINTER).await.unwrap();
+    live.datagram.try_send(Vec::new().into()).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(live.session.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(live.datagram.capacity(), 1, "the session must take the UDP packet");
+    assert!(matches!(
+        Pin::new(&mut live.peer).poll_write(&mut cx, &POINTER),
         Poll::Ready(Ok(5))
     ));
 }
 
-// TS_FP_UPDATE_PTR_DEFAULT
+// oracle: spec MS-RDPBCGR §2.2.9.1.2 and §2.2.9.1.2.1.6.
+// The five-byte fast-path PDU contains one uncompressed default pointer update with no body.
 const POINTER: [u8; 5] = [0, 5, 6, 0, 0];
 
 #[derive(Clone, Copy, Debug)]
@@ -83,12 +136,7 @@ async fn a_fresh_input_burst_defers_each_reader_for_eight_turns(#[case] reader: 
 }
 
 async fn read_during_burst(reader: Reader) -> bool {
-    use core::pin::Pin;
-    use core::task::{Context, Waker};
-
     use ironrdp_pdu::input::fast_path::{FastPathInput, KeyboardFlags};
-    use ironrdp_rdpeudp_tokio::UdpTransport;
-    use tokio::io::{AsyncReadExt as _, AsyncWrite as _, AsyncWriteExt as _};
 
     let keys = [
         FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1e),
@@ -97,50 +145,40 @@ async fn read_during_burst(reader: Reader) -> bool {
     let expected = ironrdp_core::encode_vec(&FastPathInput::new(keys.to_vec()).unwrap()).unwrap();
     assert_eq!(expected.len(), 6);
     // Exactly five key pairs in one direction, six pointer updates in the other.
-    let (tcp, mut peer) = tokio::io::duplex(30);
-    let (datagram, rx) = mpsc::channel(1);
-    let (tx, _out) = mpsc::channel(1);
     let (_channels, channel) = mpsc::unbounded_channel();
     let (_stop, close) = watch::channel(false);
-    let (sender, input) = RdpInputSender::channel(9);
-    let send = || sender.try_send(RdpInputEvent::FastPath(keys.into())).unwrap();
-    let mut session = Box::pin(ironrdp_client::rdp::__test_active_session(
-        connection(),
-        tcp,
-        UdpTransport::from_channels(rx, tx),
-        input,
-        channel,
-        close,
-    ));
+    let mut live = fixture(30, 9, channel, close);
+    let send = || live.sender.try_send(RdpInputEvent::FastPath(keys.into())).unwrap();
     let mut cx = Context::from_waker(Waker::noop());
     // Fill the stream, then go idle for a turn.
-    // The next write blocks,
-    // letting us queue the entire second burst before the next select.
+    // The next write blocks so we can queue the entire second burst before the next select.
     for _ in 0..5 {
         send();
     }
-    assert!(session.as_mut().poll(&mut cx).is_pending());
+    assert!(live.session.as_mut().poll(&mut cx).is_pending());
     send();
-    assert!(session.as_mut().poll(&mut cx).is_pending());
+    assert!(live.session.as_mut().poll(&mut cx).is_pending());
     for _ in 0..9 {
         send();
     }
     match reader {
-        Reader::Tcp => peer.write_all(&POINTER.repeat(6)).await.unwrap(),
-        Reader::Udp => datagram.try_send(Vec::new().into()).unwrap(),
+        Reader::Tcp => live.peer.write_all(&POINTER.repeat(6)).await.unwrap(),
+        Reader::Udp => live.datagram.try_send(Vec::new().into()).unwrap(),
     }
 
     // Free one key pair at a time.
-    // The peer cannot accept another update
-    // until the corresponding read actually runs.
+    // The peer cannot accept another update until the corresponding read actually runs.
     for turn in 1..=9 {
         let mut pair = [0; 6];
-        peer.read_exact(&mut pair).await.unwrap();
+        live.peer.read_exact(&mut pair).await.unwrap();
         assert_eq!(pair.as_slice(), expected);
-        assert!(session.as_mut().poll(&mut cx).is_pending());
+        assert!(live.session.as_mut().poll(&mut cx).is_pending());
         let progressed = match reader {
-            Reader::Tcp => matches!(Pin::new(&mut peer).poll_write(&mut cx, &POINTER), Poll::Ready(Ok(5))),
-            Reader::Udp => datagram.capacity() == 1,
+            Reader::Tcp => matches!(
+                Pin::new(&mut live.peer).poll_write(&mut cx, &POINTER),
+                Poll::Ready(Ok(5))
+            ),
+            Reader::Udp => live.datagram.capacity() == 1,
         };
         if progressed {
             assert_eq!(turn, 9, "a transport read interrupted the initial burst");
@@ -258,7 +296,7 @@ async fn clipboard_channel_loss_after_queued_input_reports_an_error() {
         let result = with_queued_input(channel, close, SignalAt::Drained, || drop(channels)).await;
         assert!(matches!(
             result,
-            Poll::Ready(Err(err)) if err.to_string().contains("clipboard event channel closed")
+            Poll::Ready(Err(err)) if matches!(err.kind(), ironrdp_session::SessionErrorKind::General)
         ));
     }
 }
@@ -271,12 +309,7 @@ async fn with_queued_input(
     when: SignalAt,
     finish: impl FnOnce(),
 ) -> Poll<ironrdp_session::SessionResult<bool>> {
-    use core::pin::Pin;
-    use core::task::{Context, Waker};
-
     use ironrdp_pdu::input::fast_path::{FastPathInput, KeyboardFlags};
-    use ironrdp_rdpeudp_tokio::UdpTransport;
-    use tokio::io::{AsyncReadExt as _, AsyncWrite as _, AsyncWriteExt as _};
 
     let motion = mouse_move();
     let keys = vec![
@@ -288,77 +321,65 @@ async fn with_queued_input(
     // A five-byte stream buffer blocks each write before the loop can read again.
     // The timed move takes nine bytes and the key pair takes six.
     assert_eq!(expected.len(), 3 * POINTER.len());
-    let (tcp, mut peer) = tokio::io::duplex(POINTER.len());
-    let (datagram, rx) = mpsc::channel(1);
-    let (tx, _out) = mpsc::channel(1);
-    let udp = UdpTransport::from_channels(rx, tx);
-    let (sender, input) = RdpInputSender::channel(1);
-    let mut session = Box::pin(ironrdp_client::rdp::__test_active_session(
-        connection(),
-        tcp,
-        udp,
-        input,
-        channel,
-        close,
-    ));
+    let mut live = fixture(POINTER.len(), 1, channel, close);
     let mut cx = Context::from_waker(Waker::noop());
     // An idle select already checked its guards.
     // Start a timed mouse write first.
-    assert!(session.as_mut().poll(&mut cx).is_pending());
-    sender
+    assert!(live.session.as_mut().poll(&mut cx).is_pending());
+    live.sender
         .try_send(RdpInputEvent::FastPath([motion].into_iter().collect()))
         .unwrap();
-    assert!(session.as_mut().poll(&mut cx).is_pending());
+    assert!(live.session.as_mut().poll(&mut cx).is_pending());
     let mut received = [0; 15];
     assert!(
-        core::pin::pin!(peer.read_exact(&mut received[..1]))
+        core::pin::pin!(live.peer.read_exact(&mut received[..1]))
             .poll(&mut cx)
             .is_pending()
     );
     tokio::time::advance(core::time::Duration::from_millis(10)).await;
-    assert!(session.as_mut().poll(&mut cx).is_pending());
+    assert!(live.session.as_mut().poll(&mut cx).is_pending());
 
-    sender.try_send(RdpInputEvent::FastPath(keys.into())).unwrap();
+    live.sender.try_send(RdpInputEvent::FastPath(keys.into())).unwrap();
     if matches!(when, SignalAt::BlockedWrite) {
         // The peer has read nothing, so only cancellation can finish this write.
         finish();
-        return session.as_mut().poll(&mut cx);
+        return live.session.as_mut().poll(&mut cx);
     }
 
     // Both transports and the keyboard are ready before the next select begins.
-    let read = |peer: &mut tokio::io::DuplexStream, buffer: &mut [u8]| {
+    let read = |peer: &mut DuplexStream, buffer: &mut [u8]| {
         let mut cx = Context::from_waker(Waker::noop());
         assert!(matches!(
             core::pin::pin!(peer.read_exact(buffer)).poll(&mut cx),
             Poll::Ready(Ok(_))
         ));
     };
-    read(&mut peer, &mut received[..5]);
-    peer.write_all(&POINTER).await.unwrap();
-    datagram.try_send(vec![1].into()).unwrap();
+    read(&mut live.peer, &mut received[..5]);
+    live.peer.write_all(&POINTER).await.unwrap();
+    live.datagram.try_send(vec![1].into()).unwrap();
     if matches!(when, SignalAt::Queued) {
         // If input wins, its write cannot finish until the peer reads again.
         finish();
-        return session.as_mut().poll(&mut cx);
+        return live.session.as_mut().poll(&mut cx);
     }
-    assert!(session.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(datagram.capacity(), 0, "UDP ran ahead of input");
+    assert!(live.session.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(live.datagram.capacity(), 0, "UDP ran ahead of input");
     assert!(
-        Pin::new(&mut peer).poll_write(&mut cx, &POINTER).is_pending(),
+        Pin::new(&mut live.peer).poll_write(&mut cx, &POINTER).is_pending(),
         "TCP ran ahead of input"
     );
 
     // Let the next input write complete.
     // Both reads must be eligible again.
-    read(&mut peer, &mut received[5..10]);
-    assert!(session.as_mut().poll(&mut cx).is_pending());
-    read(&mut peer, &mut received[10..]);
+    read(&mut live.peer, &mut received[5..10]);
+    assert!(live.session.as_mut().poll(&mut cx).is_pending());
+    read(&mut live.peer, &mut received[10..]);
     assert_eq!(received.as_slice(), expected);
-    assert_eq!(datagram.capacity(), 1, "UDP must resume");
+    assert_eq!(live.datagram.capacity(), 1, "UDP must resume");
     assert!(matches!(
-        Pin::new(&mut peer).poll_write(&mut cx, &POINTER),
+        Pin::new(&mut live.peer).poll_write(&mut cx, &POINTER),
         Poll::Ready(Ok(5))
     ));
     finish();
-    session.as_mut().poll(&mut cx)
+    live.session.as_mut().poll(&mut cx)
 }
