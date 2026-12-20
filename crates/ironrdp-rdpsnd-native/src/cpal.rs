@@ -15,7 +15,6 @@ use core::time::Duration;
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
 
 use cpal::traits::{DeviceTrait as _, StreamTrait as _};
 use cpal::{SampleFormat, StreamConfig};
@@ -690,9 +689,7 @@ impl RdpsndClientHandler for RdpsndBackend {
 
     fn close(&mut self) {
         if let Some(stream) = self.stream.take() {
-            stream.shared.ended.store(true, Ordering::Relaxed);
-            stream.thread.thread().unpark();
-            if let Err(error) = stream.thread.join() {
+            if let Err(error) = crate::retry::stop(&stream.shared.ended, stream.thread) {
                 error!(?error, "Failed to join the playback thread");
             }
             self.target.stream_closed(&stream.shared.target);
@@ -703,97 +700,93 @@ impl RdpsndClientHandler for RdpsndBackend {
 /// Body of the stream thread: keeps a CPAL stream open on the stream's target device until `ended`.
 fn run_stream(config: &StreamConfig, playout: Playout, shared: &Arc<StreamShared>, volume: &Arc<AtomicU32>) {
     let playout = Arc::new(Mutex::new(playout));
-    let mut retry = crate::retry::DeviceRetry::default();
-
-    while !shared.ended.load(Ordering::Relaxed) {
-        // UNTESTED: the flag is cleared only while no stream exists.
-        // A failed stream reports errors until it is dropped, and each sets the flag again, which would reopen the next
-        // stream at once.
-        shared.device_lost.store(false, Ordering::Relaxed);
-        let mut opened = None;
-        let active = match shared.target.open(&mut |target| {
-            let device = device::open_device(target, Direction::Output).ok_or_else(|| {
-                RdpsndNativeError::new("audio output device not found", RdpsndNativeErrorKind::AudioDevice)
+    crate::retry::run(
+        None,
+        || shared.ended.load(Ordering::Acquire),
+        || {
+            // UNTESTED: the flag is cleared only while no stream exists.
+            // A failed stream reports errors until it is dropped, and each sets the flag again, which would reopen the next
+            // stream at once.
+            shared.device_lost.store(false, Ordering::Relaxed);
+            let mut opened = None;
+            let active = shared.target.open(&mut |target| {
+                let device = device::open_device(target, Direction::Output).ok_or_else(|| {
+                    RdpsndNativeError::new("audio output device not found", RdpsndNativeErrorKind::AudioDevice)
+                })?;
+                let stream = build_stream(&device, config, &playout, shared, volume)?;
+                opened = Some((device, stream));
+                Ok(())
             })?;
-            let stream = build_stream(&device, config, &playout, shared, volume)?;
-            opened = Some((device, stream));
-            Ok(())
-        }) {
-            Ok(active) => active,
-            Err(e) => {
-                let delay = retry.failed(Instant::now(), || {
-                    warn!(error = %e.report().with_locations(), "Failed to open the audio output device; retrying");
+            let (device, stream) = opened.expect("a device that opened left its stream");
+            Ok((active, device, stream))
+        },
+        |(active, device, stream)| {
+            let device_id = device::device_id(&device);
+            info!(device = ?device_id, "Playing audio");
+
+            #[cfg(windows)]
+            let session_volume =
+                device::endpoint_id(&device).and_then(|id| match crate::session_volume::SessionVolume::open(&id) {
+                    Ok(session_volume) => Some(session_volume),
+                    Err(error) => {
+                        warn!(%error, "Audio session volume unavailable; scaling samples instead");
+                        None
+                    }
                 });
-                // UNTESTED: shutdown must interrupt a retry even during a long outage.
-                // Close the session with the device still absent and check that the worker exits promptly.
-                thread::park_timeout(delay);
-                continue;
-            }
-        };
-        let (device, stream) = opened.expect("a device that opened left its stream");
-        let device_id = device::device_id(&device);
-        info!(device = ?device_id, "Playing audio");
-
-        #[cfg(windows)]
-        let session_volume =
-            device::endpoint_id(&device).and_then(|id| match crate::session_volume::SessionVolume::open(&id) {
-                Ok(session_volume) => Some(session_volume),
-                Err(error) => {
-                    warn!(%error, "Audio session volume unavailable; scaling samples instead");
-                    None
+            #[cfg(windows)]
+            let apply_session_volume = |session_volume: &Option<crate::session_volume::SessionVolume>| {
+                if let Some(session_volume) = session_volume {
+                    let (left, right) = unpack_volume(volume.load(Ordering::Relaxed));
+                    let (master, _, _) = split_volume(left, right);
+                    if let Err(error) = session_volume.set(master) {
+                        warn!(%error, "Failed to set the audio session volume");
+                    }
                 }
-            });
-        #[cfg(windows)]
-        let apply_session_volume = |session_volume: &Option<crate::session_volume::SessionVolume>| {
-            if let Some(session_volume) = session_volume {
-                let (left, right) = unpack_volume(volume.load(Ordering::Relaxed));
-                let (master, _, _) = split_volume(left, right);
-                if let Err(error) = session_volume.set(master) {
-                    warn!(%error, "Failed to set the audio session volume");
-                }
-            }
-        };
-        #[cfg(windows)]
-        {
-            shared.session_volume.store(session_volume.is_some(), Ordering::Relaxed);
-            // INVARIANT: the session level stays untouched until the server sends a volume, as Windows
-            // keeps the user's per-application level across runs.
-            // UNTESTED: no test checks it; keep `volume_received` gating every `SessionVolume::set` call.
-            if shared.volume_received.load(Ordering::Relaxed) {
-                apply_session_volume(&session_volume);
-            }
-        }
-
-        let (mut skipped_frames, mut underruns) = (0, 0);
-        device::watch_device(
-            active,
-            Direction::Output,
-            device_id.as_deref(),
-            &shared.ended,
-            &shared.device_lost,
-            || {
-                let (skipped_now, underruns_now) = (
-                    shared.skipped_frames.load(Ordering::Relaxed),
-                    shared.underruns.load(Ordering::Relaxed),
-                );
-                if skipped_now != skipped_frames || underruns_now != underruns {
-                    debug!(
-                        skipped_frames = skipped_now - skipped_frames,
-                        underruns = underruns_now - underruns,
-                        "Playback buffer corrections"
-                    );
-                    (skipped_frames, underruns) = (skipped_now, underruns_now);
-                }
-                if shared.volume_changed.swap(false, Ordering::Relaxed) {
-                    #[cfg(windows)]
+            };
+            #[cfg(windows)]
+            {
+                shared.session_volume.store(session_volume.is_some(), Ordering::Relaxed);
+                // INVARIANT: the session level stays untouched until the server sends a volume, as Windows
+                // keeps the user's per-application level across runs.
+                // UNTESTED: no test checks it; keep `volume_received` gating every `SessionVolume::set` call.
+                if shared.volume_received.load(Ordering::Relaxed) {
                     apply_session_volume(&session_volume);
                 }
-            },
-        );
+            }
 
-        drop(stream);
-        retry = crate::retry::DeviceRetry::after_disconnect(Instant::now());
-    }
+            let (mut skipped_frames, mut underruns) = (0, 0);
+            device::watch_device(
+                active,
+                Direction::Output,
+                device_id.as_deref(),
+                &shared.ended,
+                &shared.device_lost,
+                || {
+                    let (skipped_now, underruns_now) = (
+                        shared.skipped_frames.load(Ordering::Relaxed),
+                        shared.underruns.load(Ordering::Relaxed),
+                    );
+                    if skipped_now != skipped_frames || underruns_now != underruns {
+                        debug!(
+                            skipped_frames = skipped_now - skipped_frames,
+                            underruns = underruns_now - underruns,
+                            "Playback buffer corrections"
+                        );
+                        (skipped_frames, underruns) = (skipped_now, underruns_now);
+                    }
+                    if shared.volume_changed.swap(false, Ordering::Relaxed) {
+                        #[cfg(windows)]
+                        apply_session_volume(&session_volume);
+                    }
+                },
+            );
+
+            drop(stream);
+        },
+        |e: RdpsndNativeError| {
+            warn!(error = %e.report().with_locations(), "Failed to open the audio output device, retrying");
+        },
+    );
     debug!("Playback thread exiting");
 }
 

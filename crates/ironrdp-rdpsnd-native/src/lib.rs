@@ -23,4 +23,4 @@ pub use device::{AudioDeviceInfo, DeviceSelector, Direction, list_devices};
 pub use error::{RdpsndNativeError, RdpsndNativeErrorKind, RdpsndNativeResult};
 #[cfg(feature = "__test")]
 #[doc(hidden)]
-pub use retry::DeviceRetry;
+pub use retry::{run as run_audio_worker, run_with_timer as run_audio_worker_with_timer, stop as stop_audio_worker};
