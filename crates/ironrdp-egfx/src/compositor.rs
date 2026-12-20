@@ -3132,6 +3132,35 @@ mod tests {
         assert_eq!(c.allocated_bytes, MAX_COMPOSITOR_BYTES - 80);
     }
 
+    // oracle: mutant releasing space after reclamation lets a second optional snapshot trigger another queue scan.
+    #[test]
+    fn optional_snapshots_can_be_reclaimed_only_once_between_drains() {
+        let mut c = after_tile_eviction(12);
+        let strip = rect(0, 0, 12, 1);
+        c.apply_bitmap(1, &strip, &[3; 48]);
+        assert_eq!(c.optional_bytes, 48);
+
+        // Reserving 16 bytes reclaims the first copy and leaves 44 bytes for the next 48-byte strip.
+        assert!(c.reserve_for_surface(1, 16));
+        c.end_frame();
+        c.release_reservation(16);
+        c.apply_bitmap(1, &strip, &[4; 48]);
+        assert_eq!(c.optional_bytes, 0);
+        let updates = c.drain_output();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].data, [2; 32]);
+
+        // The same 44-byte limit in a fresh queue allows recovery again.
+        assert!(c.reserve_for_surface(1, 48));
+        c.end_frame();
+        c.release_reservation(48);
+        c.apply_bitmap(1, &strip, &[5; 48]);
+        assert_eq!(c.optional_bytes, 48);
+        let updates = c.drain_output();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].data, [4; 48]);
+    }
+
     // oracle: mutant releasing a recovered copy for a cache allocation that cannot fit even after reclamation.
     #[test]
     fn refusing_an_oversized_tile_preserves_recovered_pixels() {
