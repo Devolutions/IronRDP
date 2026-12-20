@@ -65,6 +65,8 @@ use rstest as _;
 pub mod output_channel;
 #[cfg(feature = "pnp")]
 pub mod pnp;
+#[cfg(feature = "parallel-graphics")]
+mod progressive;
 pub use ironrdp_rail::client as rail;
 #[cfg(feature = "rail-dvc")]
 mod rail_dvc;
@@ -85,6 +87,59 @@ mod twain;
 pub mod video;
 #[cfg(all(windows, feature = "wslg"))]
 mod wslg;
+
+/// The tile executor the client installs on the graphics channel.
+#[cfg(all(feature = "parallel-graphics", feature = "__test"))]
+#[doc(hidden)]
+pub fn __test_progressive_executor() -> Box<dyn ironrdp_graphics::progressive::TileExecutor> {
+    Box::new(progressive::TileWorkers)
+}
+
+/// Count tile jobs offered to the shared pool on this thread, including its serial fallback.
+#[cfg(all(feature = "parallel-graphics", feature = "__test"))]
+#[doc(hidden)]
+pub fn __test_progressive_jobs() -> usize {
+    progressive::SHARED_JOBS.get()
+}
+
+/// Count successful uncontended tile leases on the current thread.
+#[cfg(all(feature = "parallel-graphics", feature = "__test"))]
+#[doc(hidden)]
+pub fn __test_progressive_leases() -> usize {
+    progressive::LEASES.get()
+}
+
+/// Start the production pool for an explicit CPU budget and report its worker count.
+#[cfg(all(feature = "parallel-graphics", feature = "__test"))]
+#[doc(hidden)]
+pub fn __test_progressive_worker_count(cores: usize) -> Result<usize, rayon_core::ThreadPoolBuildError> {
+    Ok(progressive::build_pool(cores)?.map_or(0, |pool| pool.current_num_threads()))
+}
+
+/// Hold the tile workers as a session decoding a batch would.
+#[cfg(all(feature = "parallel-graphics", feature = "__test"))]
+#[doc(hidden)]
+pub fn __test_hold_progressive_workers() -> impl Drop {
+    progressive::hold_workers()
+}
+
+/// Observe completed tile jobs on an isolated pool with one worker.
+#[cfg(all(feature = "parallel-graphics", feature = "__test"))]
+#[doc(hidden)]
+pub fn __test_progressive_threads(
+    after_tile: impl Fn() + Send + Sync + 'static,
+) -> Box<dyn ironrdp_graphics::progressive::TileExecutor> {
+    progressive::with_hooks(|| Ok(()), after_tile)
+}
+
+/// Exercise worker startup on a pool isolated from other sessions.
+#[cfg(all(feature = "parallel-graphics", feature = "__test"))]
+#[doc(hidden)]
+pub fn __test_progressive_start(
+    before_start: impl Fn() -> std::io::Result<()> + Send + Sync + 'static,
+) -> Box<dyn ironrdp_graphics::progressive::TileExecutor> {
+    progressive::with_hooks(before_start, || {})
+}
 
 /// The error the session ends with after reading a frame failed with `error`: `Ok` when it reconnects, if it can.
 #[cfg(feature = "__test")]
