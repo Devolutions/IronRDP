@@ -22,6 +22,10 @@ Native audio backends used by IronRDP clients, built on [CPAL].
 
 `list_devices` enumerates the output and input devices; `DeviceSelector` picks one by ID or name.
 
+When an active device disconnects, the backend tries to reopen it immediately.
+It retries at short intervals for the first two seconds and then once a second while the device is unavailable.
+An initial capture failure still reports the failure to the server.
+
 The capture backend lives behind a feature flag so playback-only consumers do not
 depend on the AUDIO_INPUT protocol crate.
 

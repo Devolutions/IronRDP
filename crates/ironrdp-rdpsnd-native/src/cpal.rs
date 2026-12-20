@@ -15,6 +15,7 @@ use core::time::Duration;
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use cpal::traits::{DeviceTrait as _, StreamTrait as _};
 use cpal::{SampleFormat, StreamConfig};
@@ -702,7 +703,7 @@ impl RdpsndClientHandler for RdpsndBackend {
 /// Body of the stream thread: keeps a CPAL stream open on the stream's target device until `ended`.
 fn run_stream(config: &StreamConfig, playout: Playout, shared: &Arc<StreamShared>, volume: &Arc<AtomicU32>) {
     let playout = Arc::new(Mutex::new(playout));
-    let mut reported_failure = false;
+    let mut retry = crate::retry::DeviceRetry::default();
 
     while !shared.ended.load(Ordering::Relaxed) {
         // UNTESTED: the flag is cleared only while no stream exists.
@@ -720,15 +721,15 @@ fn run_stream(config: &StreamConfig, playout: Playout, shared: &Arc<StreamShared
         }) {
             Ok(active) => active,
             Err(e) => {
-                if !reported_failure {
+                let delay = retry.failed(Instant::now(), || {
                     warn!(error = %e.report().with_locations(), "Failed to open the audio output device; retrying");
-                    reported_failure = true;
-                }
-                thread::park_timeout(device::DEVICE_RETRY_INTERVAL);
+                });
+                // UNTESTED: shutdown must interrupt a retry even during a long outage.
+                // Close the session with the device still absent and check that the worker exits promptly.
+                thread::park_timeout(delay);
                 continue;
             }
         };
-        reported_failure = false;
         let (device, stream) = opened.expect("a device that opened left its stream");
         let device_id = device::device_id(&device);
         info!(device = ?device_id, "Playing audio");
@@ -791,6 +792,7 @@ fn run_stream(config: &StreamConfig, playout: Playout, shared: &Arc<StreamShared
         );
 
         drop(stream);
+        retry = crate::retry::DeviceRetry::after_disconnect(Instant::now());
     }
     debug!("Playback thread exiting");
 }

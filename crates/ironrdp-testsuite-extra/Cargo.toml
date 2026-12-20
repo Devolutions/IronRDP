@@ -114,7 +114,7 @@ ironrdp-rdpet.path = "../ironrdp-rdpet"
 ironrdp-teamsredir.path = "../ironrdp-teamsredir"
 ironrdp-teamsredir-native = { path = "../ironrdp-teamsredir-native", features = ["webrtc"] }
 ironrdp-rdpsnd.path = "../ironrdp-rdpsnd"
-ironrdp-rdpsnd-native = { path = "../ironrdp-rdpsnd-native", features = ["capture", "endpoints"] }
+ironrdp-rdpsnd-native = { path = "../ironrdp-rdpsnd-native", features = ["__test", "capture", "endpoints"] }
 ironrdp-rpc = { path = "../ironrdp-rpc", features = ["__test"] }
 # The EGFX-over-UDP migration in ironrdp-server is behind its `egfx` feature,
 # which nothing else in the workspace enables.

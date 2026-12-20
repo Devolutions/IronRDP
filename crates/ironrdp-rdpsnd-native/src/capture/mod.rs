@@ -4,6 +4,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle, Thread};
+use std::time::Instant;
 
 use cpal::traits::{DeviceTrait as _, StreamTrait};
 use cpal::{Stream, StreamConfig};
@@ -496,6 +497,7 @@ fn run_capture(
     ready: mpsc::SyncSender<Result<(), String>>,
 ) {
     let mut ready = Some(ready);
+    let mut retry = crate::retry::DeviceRetry::default();
     let device_lost = Arc::new(AtomicBool::new(false));
 
     while !ended.load(Ordering::Relaxed) && !stop_requested.is_requested() {
@@ -518,8 +520,12 @@ fn run_capture(
                     let _ = ready.send(Err(error));
                     return;
                 }
-                warn!(%error, "Failed to reopen the audio input device; retrying");
-                thread::park_timeout(device::DEVICE_RETRY_INTERVAL);
+                let delay = retry.failed(Instant::now(), || {
+                    warn!(%error, "Failed to reopen the audio input device; retrying");
+                });
+                // UNTESTED: shutdown must interrupt a retry even during a long outage.
+                // Close the session with the device still absent and check that the worker exits promptly.
+                thread::park_timeout(delay);
                 continue;
             }
         };
@@ -541,6 +547,7 @@ fn run_capture(
             },
         );
         drop(stream);
+        retry = crate::retry::DeviceRetry::after_disconnect(Instant::now());
     }
     debug!("AUDIO_INPUT capture stream stopped");
 }

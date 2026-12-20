@@ -16,6 +16,8 @@ doctest = false
 test = false
 
 [features]
+# Private test helpers for the native integration suite.
+__test = []
 default = ["opus", "aac"]
 opus = ["dep:opus2", "dep:cmake"]
 # AAC playback through the Windows Media Foundation decoder; no effect on other platforms.
