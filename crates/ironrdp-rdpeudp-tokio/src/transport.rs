@@ -497,8 +497,9 @@ impl UdpTransport {
     ///
     /// For unit tests that exercise the channel-based API (FramedRead,
     /// FramedWrite) without needing a real UDP socket or TLS stack.
-    #[cfg(test)]
-    pub(crate) fn from_channels(data_rx: mpsc::Receiver<TunnelMessage>, data_tx: mpsc::Sender<TunnelMessage>) -> Self {
+    #[cfg(any(test, feature = "__test"))]
+    #[doc(hidden)]
+    pub fn from_channels(data_rx: mpsc::Receiver<TunnelMessage>, data_tx: mpsc::Sender<TunnelMessage>) -> Self {
         Self {
             data_rx,
             data_tx,

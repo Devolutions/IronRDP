@@ -22,6 +22,8 @@ path = "tests/tls_provider.rs"
 required-features = ["rustls-ring"]
 
 [features]
+# Internal test fixtures for the workspace integration suites.
+__test = []
 # No default: matches `ironrdp-tls`'s own stance. Consumers must select one
 # of these features or install a process-default CryptoProvider before
 # `ClientConfig::builder()` is called.

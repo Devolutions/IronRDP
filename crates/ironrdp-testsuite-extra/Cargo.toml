@@ -105,7 +105,7 @@ ironrdp-directstream.path = "../ironrdp-directstream"
 ironrdp-directstream-tokio.path = "../ironrdp-directstream-tokio"
 ironrdp-rdpemt = { path = "../ironrdp-rdpemt", features = ["std"] }
 ironrdp-rdpeudp = { path = "../ironrdp-rdpeudp", features = ["std"] }
-ironrdp-rdpeudp-tokio.path = "../ironrdp-rdpeudp-tokio"
+ironrdp-rdpeudp-tokio = { path = "../ironrdp-rdpeudp-tokio", features = ["__test"] }
 ironrdp-rdpnano.path = "../ironrdp-rdpnano"
 ironrdp-rdpnano-tokio = { path = "../ironrdp-rdpnano-tokio", features = ["dtls", "srtp"] }
 ironrdp-rdpeusb.path = "../ironrdp-rdpeusb"
