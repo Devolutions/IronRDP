@@ -342,11 +342,27 @@ fn rdpsec_oracle_handles_frames_certificates_and_mutations() {
     rdpsec(&stream);
 }
 
-// oracle: regression crates/ironrdp-testsuite-core/test_data/fuzz_regression/acceptor_state_machine/mouse_wheel_out_of_range.bin
-// (a typed input frame whose mouse event carries a wheel rotation outside the range `MousePdu` can encode)
 #[test]
 fn check_acceptor_state_machine() {
     check!(acceptor_state_machine);
+}
+
+// oracle: regression crates/ironrdp-testsuite-core/test_data/fuzz_regression/acceptor_state_machine/mouse_wheel_out_of_range.bin
+// (a typed input frame whose mouse event carries a wheel rotation outside the range `MousePdu` can encode)
+#[test]
+fn acceptor_state_machine_mouse_wheel_out_of_range() {
+    use ironrdp_fuzzing::oracles::{self, AcceptorPduKind};
+
+    let outcome = oracles::acceptor_state_machine(include_bytes!(
+        "../test_data/fuzz_regression/acceptor_state_machine/mouse_wheel_out_of_range.bin"
+    ));
+
+    // The input still has to reach the typed Slow-Path Input Event PDU it was minimized for, or it no longer guards the
+    // crash.
+    assert!(
+        outcome.typed_frames.contains(&AcceptorPduKind::SlowPathInput),
+        "the regression input no longer builds a typed Slow-Path Input Event PDU: {outcome:?}"
+    );
 }
 
 // oracle: spec MS-RDPBCGR §1.3.1.1 (each seed passes a valid connection sequence from the state it names on, so the
@@ -436,6 +452,8 @@ fn acceptor_state_machine_holds_for_typed_frames() {
 
     // The client PDUs that each phase of the connection sequence reads, after MS-RDPBCGR 1.3.1.1, and in a
     // reactivation the input the client sent before it, after MS-RDPBCGR 1.3.1.3.
+    // The client may send input once it has sent its Confirm Active (MS-RDPBCGR 1.3.1.1), and its Initiate Multitransport
+    // Response may still arrive during finalization (MS-RDPBCGR 3.2.5.15.1).
     fn read_in(state: &str, reactivation: bool) -> &'static [AcceptorPduKind] {
         match state {
             "InitiationWaitRequest" => &[AcceptorPduKind::ConnectionRequest],
@@ -457,6 +475,9 @@ fn acceptor_state_machine_holds_for_typed_frames() {
                 AcceptorPduKind::Synchronize,
                 AcceptorPduKind::Control,
                 AcceptorPduKind::FontList,
+                AcceptorPduKind::MultitransportResponse,
+                AcceptorPduKind::FastPathInput,
+                AcceptorPduKind::SlowPathInput,
             ],
             state => panic!("no client PDU is listed for {state}"),
         }

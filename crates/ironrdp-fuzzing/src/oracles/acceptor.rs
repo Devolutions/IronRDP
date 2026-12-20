@@ -155,7 +155,6 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
         user_channel_id: None,
         pending_join: None,
         joined: Vec::new(),
-        advertised_desktop_size: None,
     };
 
     // Where the fuzzer input took over from the replayed handshake.
@@ -205,59 +204,64 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
                 message_channel_id: result.message_channel_id,
             };
 
+            let settings = checks
+                .client_settings
+                .as_ref()
+                .expect("the acceptor decodes the Connect Initial as this oracle records it");
+            let info = checks
+                .client_info
+                .as_ref()
+                .expect("the acceptor decodes the Client Info PDU as this oracle records it");
+
             // The result reports what the client announced in its Connect Initial and Client Info PDU, as sent.
             // A reactivation repeats neither PDU, so its result still reports what the connection's PDUs announced.
-            if let Some(settings) = &checks.client_settings {
-                // oracle: mutant acceptor reporting the size it negotiated, or another one, as the desktop size the
-                // client requested (desktopWidth and desktopHeight of the MS-RDPBCGR §2.2.1.3.2 Client Core Data)
-                assert_eq!(
-                    result.client_desktop_size, settings.desktop_size,
-                    "the result reports a client desktop size other than the one the Connect Initial requested"
-                );
-                // oracle: mutant acceptor reporting another clientName, version or clientBuild than the MS-RDPBCGR
-                // §2.2.1.3.2 Client Core Data carries
-                assert_eq!(
-                    (result.client_name.as_str(), result.client_version, result.client_build),
-                    (settings.name.as_str(), settings.version, settings.build),
-                    "the result reports another client name, version or build than the Connect Initial"
-                );
-                // Extended monitor data only describes the monitors of the Client Monitor Data when it has one entry
-                // per monitor (MS-RDPBCGR §2.2.1.3.10).
-                let monitors_ex = settings
-                    .monitors_ex
-                    .clone()
-                    .filter(|monitors_ex| monitors_ex.len() == settings.monitors.len())
-                    .unwrap_or_default();
-                // oracle: mutant acceptor reporting extended monitor data whose entry count differs from the Client
-                // Monitor Data's, or dropping data whose count matches
-                assert_eq!(
-                    result.client_monitors_ex, monitors_ex,
-                    "the result reports other extended monitor data than the Connect Initial"
-                );
-            }
-            if let Some(info) = &checks.client_info {
-                // oracle: mutant acceptor reporting another flags, alternateShell or workingDir field than the
-                // MS-RDPBCGR §2.2.1.11.1.1 Info Packet carries
-                assert_eq!(
-                    (
-                        result.client_info_flags,
-                        result.alternate_shell.as_str(),
-                        result.work_dir.as_str()
-                    ),
-                    (info.flags, info.alternate_shell.as_str(), info.work_dir.as_str()),
-                    "the result reports other Info Packet flags, alternate shell or working directory than the Client Info PDU"
-                );
-                // oracle: mutant acceptor reporting another clientTimeZone or dynamicDSTTimeZoneKeyName than the
-                // MS-RDPBCGR §2.2.1.11.1.1.1 Extended Info Packet carries
-                assert_eq!(
-                    (result.timezone_info.as_ref(), result.dynamic_time_zone.as_ref()),
-                    (
-                        info.extra_info.optional_data.timezone(),
-                        info.extra_info.optional_data.dynamic_time_zone()
-                    ),
-                    "the result reports other time zones than the Client Info PDU"
-                );
-            }
+            // oracle: mutant acceptor reporting the size it negotiated, or another one, as the desktop size the
+            // client requested (desktopWidth and desktopHeight of the MS-RDPBCGR §2.2.1.3.2 Client Core Data)
+            assert_eq!(
+                result.client_desktop_size, settings.desktop_size,
+                "the result reports a client desktop size other than the one the Connect Initial requested"
+            );
+            // oracle: mutant acceptor reporting another clientName, version or clientBuild than the MS-RDPBCGR
+            // §2.2.1.3.2 Client Core Data carries
+            assert_eq!(
+                (result.client_name.as_str(), result.client_version, result.client_build),
+                (settings.name.as_str(), settings.version, settings.build),
+                "the result reports another client name, version or build than the Connect Initial"
+            );
+            // Extended monitor data only describes the monitors of the Client Monitor Data when it has one entry
+            // per monitor (MS-RDPBCGR §2.2.1.3.10).
+            let monitors_ex = settings
+                .monitors_ex
+                .as_deref()
+                .filter(|monitors_ex| monitors_ex.len() == settings.monitors.len())
+                .unwrap_or_default();
+            // oracle: mutant acceptor reporting extended monitor data whose entry count differs from the Client
+            // Monitor Data's, or dropping data whose count matches
+            assert_eq!(
+                result.client_monitors_ex, monitors_ex,
+                "the result reports other extended monitor data than the Connect Initial"
+            );
+            // oracle: mutant acceptor reporting another flags, alternateShell or workingDir field than the
+            // MS-RDPBCGR §2.2.1.11.1.1 Info Packet carries
+            assert_eq!(
+                (
+                    result.client_info_flags,
+                    result.alternate_shell.as_str(),
+                    result.work_dir.as_str()
+                ),
+                (info.flags, info.alternate_shell.as_str(), info.work_dir.as_str()),
+                "the result reports other Info Packet flags, alternate shell or working directory than the Client Info PDU"
+            );
+            // oracle: mutant acceptor reporting another clientTimeZone or dynamicDSTTimeZoneKeyName than the
+            // MS-RDPBCGR §2.2.1.11.1.1.1 Extended Info Packet carries
+            assert_eq!(
+                (result.timezone_info.as_ref(), result.dynamic_time_zone.as_ref()),
+                (
+                    info.extra_info.optional_data.timezone(),
+                    info.extra_info.optional_data.dynamic_time_zone()
+                ),
+                "the result reports other time zones than the Client Info PDU"
+            );
 
             if let Some(accepted) = checks.reactivated {
                 // oracle: mutant acceptor rebuilt for a reactivation whose result is not marked as one
@@ -319,35 +323,33 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
                 );
             }
 
-            if let Some(info) = &checks.client_info {
-                // oracle: mutant acceptor whose result carries no credentials, or others than the Client Info PDU's
-                assert_eq!(
-                    result.credentials.as_ref(),
-                    Some(&info.credentials),
-                    "the result carries other credentials than the Client Info PDU"
-                );
+            // oracle: mutant acceptor whose result carries no credentials, or others than the Client Info PDU's
+            assert_eq!(
+                result.credentials.as_ref(),
+                Some(&info.credentials),
+                "the result carries other credentials than the Client Info PDU"
+            );
 
-                let auto_reconnect = info
-                    .extra_info
-                    .optional_data
-                    .auto_reconnect()
-                    .filter(|_| !config.has(AcceptorConfig::REFUSE_AUTO_RECONNECT));
-                // oracle: mutant acceptor dropping the client's auto-reconnect packet, or passing it on after the
-                // server turned auto-reconnect off
+            let auto_reconnect = info
+                .extra_info
+                .optional_data
+                .auto_reconnect()
+                .filter(|_| !config.has(AcceptorConfig::REFUSE_AUTO_RECONNECT));
+            // oracle: mutant acceptor dropping the client's auto-reconnect packet, or passing it on after the
+            // server turned auto-reconnect off
+            assert_eq!(
+                result.auto_reconnect.as_ref(),
+                auto_reconnect,
+                "the result carries another auto-reconnect packet than the Client Info PDU leads to"
+            );
+            if auto_reconnect.is_some() {
+                // oracle: mutant acceptor that drops an auto-reconnecting client's credentials with the result,
+                // when the server still needs them if the cookie fails to verify
                 assert_eq!(
-                    result.auto_reconnect.as_ref(),
-                    auto_reconnect,
-                    "the result carries another auto-reconnect packet than the Client Info PDU leads to"
+                    acceptor.received_credentials().map(|received| &received.credentials),
+                    Some(&info.credentials),
+                    "the acceptor no longer holds an auto-reconnecting client's credentials after the result"
                 );
-                if auto_reconnect.is_some() {
-                    // oracle: mutant acceptor that drops an auto-reconnecting client's credentials with the result,
-                    // when the server still needs them if the cookie fails to verify
-                    assert_eq!(
-                        acceptor.received_credentials().map(|received| &received.credentials),
-                        Some(&info.credentials),
-                        "the acceptor no longer holds an auto-reconnecting client's credentials after the result"
-                    );
-                }
             }
 
             if !config.has(AcceptorConfig::REACTIVATION) {
@@ -607,21 +609,23 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
                         message: gcc_blocks.message_channel.map(|data| data.mcs_message_channel_id),
                     };
 
-                    if let Some(settings) = &checks.client_settings {
-                        // oracle: spec MS-RDPBCGR §2.2.1.4.4 (each channel ID corresponds in position to a requested
-                        // channel)
-                        assert_eq!(
-                            channels.statics.len(),
-                            settings.static_channels,
-                            "{state_before} advertised a static channel count other than the requested one"
-                        );
-                        // oracle: spec MS-RDPBCGR §2.2.1.4 (serverMessageChannelData MUST NOT be included if the client
-                        // did not request it)
-                        assert!(
-                            settings.message_channel || channels.message.is_none(),
-                            "{state_before} advertised a message channel the client did not request"
-                        );
-                    }
+                    let settings = checks
+                        .client_settings
+                        .as_ref()
+                        .expect("the acceptor decodes the Connect Initial as this oracle records it");
+                    // oracle: spec MS-RDPBCGR §2.2.1.4.4 (each channel ID corresponds in position to a requested
+                    // channel)
+                    assert_eq!(
+                        channels.statics.len(),
+                        settings.static_channels,
+                        "{state_before} advertised a static channel count other than the requested one"
+                    );
+                    // oracle: spec MS-RDPBCGR §2.2.1.4 (serverMessageChannelData MUST NOT be included if the client
+                    // did not request it)
+                    assert!(
+                        settings.message_channel || channels.message.is_none(),
+                        "{state_before} advertised a message channel the client did not request"
+                    );
 
                     if let Some(expected) = checks.expected_channels {
                         // oracle: mutant acceptor allocating channel IDs other than the ones the replayed joins assume
@@ -718,7 +722,6 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
                                 size, checks.desktop_size,
                                 "{state_before} advertised a desktop size other than the expected one"
                             );
-                            checks.advertised_desktop_size = Some(size);
                         }
                         ("MonitorLayoutSend", mcs::McsMessage::SendDataIndication(data)) => {
                             let header = decode::<ShareControlHeader>(&data.user_data).unwrap_or_else(|e| {
@@ -754,9 +757,7 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
                             );
 
                             let honor_monitor_layout = checks.config.has(AcceptorConfig::HONOR_MONITOR_LAYOUT);
-                            let advertised = checks
-                                .advertised_desktop_size
-                                .expect("the acceptor wrote a monitor layout before any Demand Active");
+                            let advertised = checks.desktop_size;
                             let left = layout.monitors.iter().map(|monitor| i64::from(monitor.left)).min();
                             let top = layout.monitors.iter().map(|monitor| i64::from(monitor.top)).min();
                             let right = layout.monitors.iter().map(|monitor| i64::from(monitor.right)).max();
@@ -781,27 +782,29 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
                                 !(checks.reactivated.is_some() && honor_monitor_layout),
                                 "{state_before} announced the client's monitor layout again in a reactivation"
                             );
-                            if let Some(settings) = &checks.client_settings {
-                                let expected = if honor_monitor_layout && !settings.monitors.is_empty() {
-                                    settings.monitors.clone()
-                                } else {
-                                    // A single primary monitor, whose right and bottom edges MS-RDPBCGR §2.2.1.3.6.1
-                                    // makes inclusive.
-                                    vec![Monitor {
-                                        left: 0,
-                                        top: 0,
-                                        right: i32::from(advertised.width) - 1,
-                                        bottom: i32::from(advertised.height) - 1,
-                                        flags: MonitorFlags::PRIMARY,
-                                    }]
-                                };
-                                // oracle: mutant acceptor announcing other monitors than the client's when told to
-                                // honor its layout, or than one primary monitor otherwise
-                                assert_eq!(
-                                    layout.monitors, expected,
-                                    "{state_before} announced other monitors than expected"
-                                );
-                            }
+                            let settings = checks
+                                .client_settings
+                                .as_ref()
+                                .expect("the acceptor decodes the Connect Initial as this oracle records it");
+                            let expected = if honor_monitor_layout && !settings.monitors.is_empty() {
+                                settings.monitors.clone()
+                            } else {
+                                // A single primary monitor, whose right and bottom edges MS-RDPBCGR §2.2.1.3.6.1
+                                // makes inclusive.
+                                vec![Monitor {
+                                    left: 0,
+                                    top: 0,
+                                    right: i32::from(advertised.width) - 1,
+                                    bottom: i32::from(advertised.height) - 1,
+                                    flags: MonitorFlags::PRIMARY,
+                                }]
+                            };
+                            // oracle: mutant acceptor announcing other monitors than the client's when told to
+                            // honor its layout, or than one primary monitor otherwise
+                            assert_eq!(
+                                layout.monitors, expected,
+                                "{state_before} announced other monitors than expected"
+                            );
                         }
                         ("MultitransportBootstrapping", mcs::McsMessage::SendDataIndication(data)) => {
                             let request = decode::<MultitransportRequestPdu>(&data.user_data).unwrap_or_else(|e| {
@@ -840,8 +843,8 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
             return false;
         };
 
-        // oracle: reference crates/ironrdp-async/src/framed.rs §single_sequence_step_write (the driver sends exactly
-        // the size a step reports)
+        // oracle: mutant acceptor reporting a size other than the bytes it wrote (the server's driver sends exactly the
+        // size a step reports)
         assert_eq!(
             output.filled_len(),
             written.size().unwrap_or(0),
@@ -1189,8 +1192,6 @@ struct OutputChecks<'a> {
     pending_join: Option<u16>,
     /// Channels the server confirmed joins of.
     joined: Vec<u16>,
-    /// Desktop size the last Demand Active advertised.
-    advertised_desktop_size: Option<DesktopSize>,
 }
 
 /// What a Connect Initial announced that the server reports or acts on.
@@ -1650,7 +1651,16 @@ impl AcceptorPduKind {
                 Self::SlowPathInput,
             ],
             "CapabilitiesWaitConfirm" => &[Self::ConfirmActive, Self::MultitransportResponse],
-            "ConnectionFinalization" => &[Self::Synchronize, Self::Control, Self::FontList],
+            // The client may send input once it has sent its Confirm Active, and its Initiate Multitransport Response may
+            // still arrive during finalization.
+            "ConnectionFinalization" => &[
+                Self::Synchronize,
+                Self::Control,
+                Self::FontList,
+                Self::MultitransportResponse,
+                Self::FastPathInput,
+                Self::SlowPathInput,
+            ],
             _ => &Self::ALL,
         }
     }
