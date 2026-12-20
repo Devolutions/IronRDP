@@ -85,8 +85,18 @@ fn run_batches(
     }
 }
 
+// The decoder hands jobs to the executor synchronously on the session thread.
+// Keep the probe independent of other tests and of the number of available CPUs.
+#[cfg(feature = "__test")]
+std::thread_local! {
+    pub(crate) static SUBMITTED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 impl TileExecutor for TileWorkers {
     fn run(&self, jobs: &mut [TileJob<'_>]) {
+        #[cfg(feature = "__test")]
+        SUBMITTED.set(SUBMITTED.get() + jobs.len());
+
         run_batches(jobs, &WORKERS, || {
             let cores = std::thread::available_parallelism().map_or(1, usize::from);
             if cores < 2 {

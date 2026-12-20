@@ -15,7 +15,7 @@ fn component(sample: i16) -> Vec<u8> {
     bytes
 }
 
-fn frame(count: usize) -> Vec<u8> {
+pub(super) fn frame(count: usize) -> Vec<u8> {
     let levels = (-4..=4).map(|i| component(i * 24)).collect::<Vec<_>>();
     let tiles = (0..u16::try_from(count).unwrap())
         .map(|i| {

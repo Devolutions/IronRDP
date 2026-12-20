@@ -1226,13 +1226,30 @@ fn complete_builder() -> ConfigBuilder {
         .with_client_name("client")
 }
 
-// oracle: mutant applying a single process-wide preference to every connection.
+// oracle: mutant the connector installs its executor for every session or skips it for all sessions.
 #[test]
 fn a_connection_can_opt_out_of_shared_progressive_workers() {
+    use ironrdp_client::{__test_build_connector, __test_progressive_jobs};
+    use ironrdp_egfx::pdu::{Codec2Type, GfxPdu, PixelFormat, WireToSurface2Pdu};
+
     let serial = complete_builder().with_parallel_graphics(false).build().unwrap();
     let default = complete_builder().build().unwrap();
-    assert!(!serial.parallel_graphics_enabled());
-    assert!(default.parallel_graphics_enabled());
+    let mut serial = __test_build_connector(&serial, None).expect("opted-out session");
+    let mut default = __test_build_connector(&default, None).expect("default session");
+    let mut serial_send = open_graphics(&mut serial, 1024, 832);
+    let mut default_send = open_graphics(&mut default, 1024, 832);
+    let frame = GfxPdu::WireToSurface2(WireToSurface2Pdu {
+        surface_id: 1,
+        codec_id: Codec2Type::RemoteFxProgressive,
+        codec_context_id: 1,
+        pixel_format: PixelFormat::XRgb,
+        bitmap_data: super::progressive::frame(32),
+    });
+    let before = __test_progressive_jobs();
+    serial_send(&frame);
+    assert_eq!(__test_progressive_jobs(), before);
+    default_send(&frame);
+    assert_eq!(__test_progressive_jobs() - before, 32);
 }
 
 /// A builder for a local transport, with the destination that transport takes.
@@ -1658,12 +1675,11 @@ fn avc420_update(surface_id: u16) -> ironrdp_egfx::pdu::GfxPdu {
     })
 }
 
-/// This builds a real session's connector, so it fails if the client stops giving its factory to the graphics pipeline.
-/// The decoder is a stand-in, so this checks which decoders are created rather than what they decode.
-// oracle: regression #2033
-#[test]
-fn the_client_creates_a_decoder_for_a_second_h264_surface() {
-    use ironrdp_client::__test_build_connector;
+fn open_graphics(
+    connector: &mut ironrdp_connector::ClientConnector,
+    width: u16,
+    height: u16,
+) -> impl FnMut(&ironrdp_egfx::pdu::GfxPdu) + '_ {
     use ironrdp_core::encode_vec;
     use ironrdp_dvc::pdu::{CapabilitiesRequestPdu, CapsVersion, CreateRequestPdu, DrdynvcServerPdu};
     use ironrdp_dvc::{DrdynvcClient, DvcProcessor as _};
@@ -1675,6 +1691,49 @@ fn the_client_creates_a_decoder_for_a_second_h264_surface() {
     use ironrdp_svc::SvcProcessor as _;
 
     const CHANNEL_ID: u32 = 1;
+
+    let drdynvc = connector
+        .get_static_channel_processor_mut::<DrdynvcClient>()
+        .expect("DRDYNVC processor");
+
+    let open_channel = [
+        DrdynvcServerPdu::Capabilities(CapabilitiesRequestPdu::new(CapsVersion::V1, None)),
+        DrdynvcServerPdu::Create(CreateRequestPdu::new(CHANNEL_ID, ironrdp_egfx::CHANNEL_NAME.to_owned())),
+    ];
+    for pdu in &open_channel {
+        drdynvc.process(&encode_vec(pdu).expect("encode")).expect("process");
+    }
+
+    let mut graphics = drdynvc
+        .get_dvc_mut::<GraphicsPipelineClient>()
+        .expect("the graphics channel is open");
+    let mut send = move |pdu: &GfxPdu| {
+        graphics
+            .processor_mut()
+            .process(CHANNEL_ID, &wrap_uncompressed(&encode_vec(pdu).expect("encode")))
+            .expect("process");
+    };
+    send(&GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(
+        &CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::empty(),
+        },
+    )));
+    send(&GfxPdu::CreateSurface(CreateSurfacePdu {
+        surface_id: 1,
+        width,
+        height,
+        pixel_format: PixelFormat::XRgb,
+    }));
+    send
+}
+
+/// This builds a real session's connector, so it fails if the client stops giving its factory to the graphics pipeline.
+/// The decoder is a stand-in, so this checks which decoders are created rather than what they decode.
+// oracle: regression #2033
+#[test]
+fn the_client_creates_a_decoder_for_a_second_h264_surface() {
+    use ironrdp_client::__test_build_connector;
+    use ironrdp_egfx::pdu::{CreateSurfacePdu, GfxPdu, PixelFormat};
 
     let created = Arc::new(core::sync::atomic::AtomicUsize::new(0));
     let factory = {
@@ -1689,46 +1748,13 @@ fn the_client_creates_a_decoder_for_a_second_h264_surface() {
         .build()
         .expect("config with a decoder");
     let mut connector = __test_build_connector(&config, None).expect("build connector");
-    let drdynvc = connector
-        .get_static_channel_processor_mut::<DrdynvcClient>()
-        .expect("DRDYNVC processor");
-
-    let open_channel = [
-        DrdynvcServerPdu::Capabilities(CapabilitiesRequestPdu::new(CapsVersion::V1, None)),
-        DrdynvcServerPdu::Create(CreateRequestPdu::new(CHANNEL_ID, ironrdp_egfx::CHANNEL_NAME.to_owned())),
-    ];
-    for pdu in &open_channel {
-        drdynvc.process(&encode_vec(pdu).expect("encode")).expect("process");
-    }
-
-    let create_surface = |surface_id| {
-        GfxPdu::CreateSurface(CreateSurfacePdu {
-            surface_id,
-            width: 16,
-            height: 16,
-            pixel_format: PixelFormat::XRgb,
-        })
-    };
-    let setup = [
-        GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&CapabilitySet::V10_7 {
-            flags: CapabilitiesV107Flags::empty(),
-        })),
-        create_surface(1),
-        create_surface(2),
-    ];
-    let mut graphics = drdynvc
-        .get_dvc_mut::<GraphicsPipelineClient>()
-        .expect("the graphics channel is open");
-    let mut send = |pdu: &GfxPdu| {
-        graphics
-            .processor_mut()
-            .process(CHANNEL_ID, &wrap_uncompressed(&encode_vec(pdu).expect("encode")))
-            .expect("process");
-    };
-    for pdu in &setup {
-        send(pdu);
-    }
-
+    let mut send = open_graphics(&mut connector, 16, 16);
+    send(&GfxPdu::CreateSurface(CreateSurfacePdu {
+        surface_id: 2,
+        width: 16,
+        height: 16,
+        pixel_format: PixelFormat::XRgb,
+    }));
     send(&avc420_update(1));
 
     // Other channels ask the same factory while the connector is built, so count only what the second surface adds.
