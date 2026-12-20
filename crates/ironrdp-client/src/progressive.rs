@@ -1,68 +1,138 @@
 //! Decode distinct Progressive tiles concurrently without queueing behind another session.
 
-use std::sync::{Mutex, OnceLock};
+use core::time::Duration;
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use ironrdp_graphics::progressive::{TileExecutor, TileJob};
-use rayon_core::{ThreadPool, ThreadPoolBuilder};
+use rayon_core::{ThreadPool, ThreadPoolBuildError, ThreadPoolBuilder};
+use tokio::time::Instant;
 
-// Keep small updates on the caller. Limit the time one session can hold
-// the workers before others get another chance to use them.
+// Keep small updates on the caller.
+// Limit how long one session can hold the workers between batches.
 const MIN_TILES: usize = 32;
 const MAX_BATCH: usize = 192;
+const START_RETRY: Duration = Duration::from_secs(30);
 
 pub(crate) struct TileWorkers;
 
-pub(super) static WORKERS: Mutex<()> = Mutex::new(());
+#[derive(Default)]
+struct Pool {
+    threads: Option<ThreadPool>,
+    retry_at: Option<Instant>,
+}
 
-fn worker_pool() -> Option<&'static ThreadPool> {
-    static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let cores = std::thread::available_parallelism().ok()?.get();
-        if cores < 2 {
-            return None;
+static WORKERS: Mutex<Pool> = Mutex::new(Pool {
+    threads: None,
+    retry_at: None,
+});
+
+fn try_lease(workers: &Mutex<Pool>) -> Option<MutexGuard<'_, Pool>> {
+    match workers.try_lock() {
+        Ok(lease) => Some(lease),
+        Err(TryLockError::WouldBlock) => None,
+        Err(TryLockError::Poisoned(error)) => {
+            // Tile state belongs to the decoder and the scope joins every job before unwinding.
+            // The lease protects only the pool, so the next batch can use it again.
+            workers.clear_poison();
+            Some(error.into_inner())
         }
-        ThreadPoolBuilder::new()
-            .num_threads((cores - 1).min(2))
-            .thread_name(|index| format!("rdp-tile-{index}"))
-            .build()
-            .ok()
-    })
-    .as_ref()
+    }
+}
+
+impl Pool {
+    fn get(&mut self, start: impl FnOnce() -> Result<Option<ThreadPool>, ThreadPoolBuildError>) -> Option<&ThreadPool> {
+        if self.threads.is_none() && self.retry_at.is_none_or(|deadline| Instant::now() >= deadline) {
+            self.threads = start().unwrap_or_else(|error| {
+                tracing::warn!(%error, "Failed to start Progressive workers, decoding on the session thread");
+                None
+            });
+            self.retry_at = self.threads.is_none().then(|| Instant::now() + START_RETRY);
+        }
+        self.threads.as_ref()
+    }
+}
+
+fn run_batches(
+    jobs: &mut [TileJob<'_>],
+    workers: &Mutex<Pool>,
+    start: impl Fn() -> Result<Option<ThreadPool>, ThreadPoolBuildError>,
+) {
+    if jobs.len() < MIN_TILES {
+        jobs.iter_mut().for_each(TileJob::run);
+        return;
+    }
+
+    // Spread jobs evenly so the last batch also has work for every thread.
+    let batches = jobs.len().div_ceil(MAX_BATCH);
+    let batch_size = jobs.len().div_ceil(batches);
+    for batch in jobs.chunks_mut(batch_size) {
+        // Take the lease before starting threads so a second session can continue locally.
+        let mut lease = try_lease(workers);
+        let Some(pool) = lease.as_mut().and_then(|state| state.get(&start)) else {
+            drop(lease);
+            batch.iter_mut().for_each(TileJob::run);
+            continue;
+        };
+
+        let chunk_size = batch.len().div_ceil(pool.current_num_threads() + 1);
+        let (local, rest) = batch.split_at_mut(chunk_size);
+        pool.in_place_scope(|scope| {
+            for chunk in rest.chunks_mut(chunk_size) {
+                scope.spawn(move |_| chunk.iter_mut().for_each(TileJob::run));
+            }
+            local.iter_mut().for_each(TileJob::run);
+        });
+    }
 }
 
 impl TileExecutor for TileWorkers {
     fn run(&self, jobs: &mut [TileJob<'_>]) {
-        if jobs.len() < MIN_TILES {
-            jobs.iter_mut().for_each(TileJob::run);
-            return;
-        }
+        run_batches(jobs, &WORKERS, || {
+            let cores = std::thread::available_parallelism().map_or(1, usize::from);
+            if cores < 2 {
+                return Ok(None);
+            }
+            ThreadPoolBuilder::new()
+                .num_threads((cores - 1).min(2))
+                .thread_name(|index| format!("rdp-tile-{index}"))
+                .build()
+                .map(Some)
+        });
+    }
+}
 
-        // Spread jobs evenly so the last batch also has work for every thread.
-        let batches = jobs.len().div_ceil(MAX_BATCH);
-        let batch_size = jobs.len().div_ceil(batches);
-        for batch in jobs.chunks_mut(batch_size) {
-            // Take the lease before initializing the pool so a second
-            // session need not wait for worker threads to start.
-            let Ok(_lease) = WORKERS.try_lock() else {
-                batch.iter_mut().for_each(TileJob::run);
-                continue;
-            };
+#[cfg(feature = "__test")]
+pub(super) fn hold_workers() -> impl Drop {
+    WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
-            // UNTESTED: hosts that cannot start worker threads still need a complete frame.
-            // Check this path by forcing ThreadPoolBuilder::build to fail on a large region.
-            let Some(pool) = worker_pool() else {
-                batch.iter_mut().for_each(TileJob::run);
-                continue;
-            };
+#[cfg(feature = "__test")]
+pub(super) fn with_start_hook(
+    before_start: impl Fn() -> std::io::Result<()> + Send + Sync + 'static,
+) -> Box<dyn TileExecutor> {
+    struct Isolated<F> {
+        pool: Mutex<Pool>,
+        before_start: F,
+    }
 
-            let chunk_size = batch.len().div_ceil(pool.current_num_threads() + 1);
-            let (local, rest) = batch.split_at_mut(chunk_size);
-            pool.in_place_scope(|scope| {
-                for chunk in rest.chunks_mut(chunk_size) {
-                    scope.spawn(move |_| chunk.iter_mut().for_each(TileJob::run));
-                }
-                local.iter_mut().for_each(TileJob::run);
+    impl<F: Fn() -> std::io::Result<()> + Send + Sync> TileExecutor for Isolated<F> {
+        fn run(&self, jobs: &mut [TileJob<'_>]) {
+            run_batches(jobs, &self.pool, || {
+                ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .spawn_handler(|worker| {
+                        (self.before_start)()?;
+                        std::thread::Builder::new().spawn(move || worker.run())?;
+                        Ok(())
+                    })
+                    .build()
+                    .map(Some)
             });
         }
     }
+
+    Box::new(Isolated {
+        pool: Mutex::new(Pool::default()),
+        before_start,
+    })
 }

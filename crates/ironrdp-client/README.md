@@ -39,6 +39,8 @@ for consuming them and dispatching them to whatever event loop or runtime it wis
 
 Enable `parallel-graphics` to decode large RemoteFX Progressive updates on the session thread and up to two reusable workers.
 Sessions in the same process share the workers.
+Use `ConfigBuilder::with_parallel_graphics(false)` to keep a particular session on its own thread.
+When startup fails or only one CPU is available, the next large update after 30 seconds can try again.
 Small updates and batches that find the workers busy run on the session thread, as do updates when the pool cannot start.
 The decoder reports the first failing block in wire order, but with an executor the other tiles in that region can advance even when one block fails.
 

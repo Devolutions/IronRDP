@@ -134,6 +134,8 @@ pub struct Config {
     pub(crate) transport: Transport,
     #[cfg(feature = "udp")]
     pub(crate) udp_transport_enabled: bool,
+    #[cfg(feature = "parallel-graphics")]
+    parallel_graphics: bool,
     #[cfg(feature = "udp")]
     pub(crate) udp_offer_version: UdpVersion,
     #[cfg(feature = "avd-directstream")]
@@ -230,6 +232,12 @@ impl Config {
     /// Selected transport (Direct, Gateway, or RDCleanPath).
     pub fn transport(&self) -> &Transport {
         &self.transport
+    }
+
+    /// Whether this connection can use the shared Progressive tile workers.
+    #[cfg(feature = "parallel-graphics")]
+    pub fn parallel_graphics_enabled(&self) -> bool {
+        self.parallel_graphics
     }
 
     /// Whether reliable RDP-UDP2 is enabled for eligible direct connections.
@@ -432,6 +440,8 @@ impl fmt::Debug for Config {
         s.field("transport", &self.transport);
         #[cfg(feature = "udp")]
         s.field("udp_transport_enabled", &self.udp_transport_enabled);
+        #[cfg(feature = "parallel-graphics")]
+        s.field("parallel_graphics", &self.parallel_graphics);
         #[cfg(feature = "udp")]
         s.field("udp_offer_version", &self.udp_offer_version);
         #[cfg(feature = "avd-directstream")]
@@ -1332,6 +1342,8 @@ pub struct ConfigBuilder {
     #[cfg(feature = "avd-directstream")]
     direct_stream_gateway_fallback: Option<bool>,
     graphics_pipeline: Option<bool>,
+    #[cfg(feature = "parallel-graphics")]
+    parallel_graphics: Option<bool>,
     #[cfg(feature = "vmconnect")]
     vm_id: Option<String>,
     #[cfg(feature = "vmconnect")]
@@ -2127,6 +2139,17 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_graphics_pipeline(mut self, enabled: bool) -> Self {
         self.graphics_pipeline = Some(enabled);
+        self
+    }
+
+    /// Allow this connection to use the shared Progressive tile workers.
+    ///
+    /// The `parallel-graphics` feature enables them by default.
+    /// Disable them when the session should decode all tiles on its own thread.
+    #[cfg(feature = "parallel-graphics")]
+    #[must_use]
+    pub fn with_parallel_graphics(mut self, enabled: bool) -> Self {
+        self.parallel_graphics = Some(enabled);
         self
     }
 
@@ -3635,6 +3658,8 @@ impl ConfigBuilder {
             transport,
             #[cfg(feature = "udp")]
             udp_transport_enabled: self.udp_transport_enabled,
+            #[cfg(feature = "parallel-graphics")]
+            parallel_graphics: self.parallel_graphics.unwrap_or(true),
             #[cfg(feature = "udp")]
             udp_offer_version: self.udp_offer_version.unwrap_or(UdpVersion::V3),
             #[cfg(feature = "avd-directstream")]

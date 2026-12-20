@@ -1226,6 +1226,15 @@ fn complete_builder() -> ConfigBuilder {
         .with_client_name("client")
 }
 
+// oracle: mutant applying a single process-wide preference to every connection.
+#[test]
+fn a_connection_can_opt_out_of_shared_progressive_workers() {
+    let serial = complete_builder().with_parallel_graphics(false).build().unwrap();
+    let default = complete_builder().build().unwrap();
+    assert!(!serial.parallel_graphics_enabled());
+    assert!(default.parallel_graphics_enabled());
+}
+
 /// A builder for a local transport, with the destination that transport takes.
 #[cfg(windows)]
 fn local_transport_builder(hvsocket: bool) -> ConfigBuilder {

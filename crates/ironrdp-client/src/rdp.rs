@@ -3116,7 +3116,7 @@ fn build_connector(
         .with_dynamic_channel({
             let mut egfx = GraphicsPipelineClient::new(Box::new(EgfxHandler), h264_decoder);
             #[cfg(feature = "parallel-graphics")]
-            {
+            if config.parallel_graphics_enabled() {
                 egfx = egfx.with_progressive_tile_executor(Box::new(crate::progressive::TileWorkers));
             }
             #[cfg(feature = "dsgfx")]

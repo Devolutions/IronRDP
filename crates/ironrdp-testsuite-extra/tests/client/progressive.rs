@@ -58,25 +58,28 @@ fn frame(count: usize) -> Vec<u8> {
 
 // oracle: reference the serial decoder applies the same tile passes in wire order without workers.
 #[rstest]
-#[case(1)]
-#[case(31)]
-#[case(32)]
-#[case(33)]
-#[case(192)]
-#[case(193)]
+#[case::one_tile(1)]
+#[case::below_threshold(31)]
+#[case::at_threshold(32)]
+#[case::above_threshold(33)]
+#[case::one_full_batch(192)]
+#[case::two_balanced_batches(193)]
 fn worker_tiles_match_serial_decoding(#[case] count: usize) {
     let stream = frame(count);
+    let mut decoder = ProgressiveDecoder::with_executor(ironrdp_client::__test_progressive_executor());
+    assert_matches_serial(&mut decoder, count, &stream);
+}
+
+fn assert_matches_serial(decoder: &mut ProgressiveDecoder, count: usize, stream: &[u8]) {
     let expected = ProgressiveDecoder::new()
-        .decode_bitmap(1, 0, 1024, 832, &stream)
+        .decode_bitmap(1, 0, 1024, 832, stream)
         .unwrap();
-    let actual = ProgressiveDecoder::with_executor(ironrdp_client::__test_progressive_executor())
-        .decode_bitmap(1, 0, 1024, 832, &stream)
-        .unwrap();
+    let actual = decoder.decode_bitmap(1, 0, 1024, 832, stream).unwrap();
 
     assert_eq!(expected.len(), count);
     assert_eq!(actual.len(), count);
-    if 1 < count {
-        assert_ne!(expected[0].pixels, expected[1].pixels);
+    for pair in expected.windows(2) {
+        assert_ne!(pair[0].pixels, pair[1].pixels);
     }
     for (tile, reference) in actual.iter().zip(expected) {
         assert_eq!((tile.x_idx, tile.y_idx), (reference.x_idx, reference.y_idx));
@@ -107,4 +110,59 @@ fn another_session_can_decode_while_the_workers_are_busy() {
     drop(lease);
     other.join().unwrap();
     assert_eq!(completed, Ok(193));
+}
+
+// oracle: mutant caching a failed pool forever or starting another worker for every batch.
+#[tokio::test(start_paused = true)]
+async fn a_temporary_worker_start_failure_falls_back_and_can_recover() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::time::Duration;
+    use std::sync::Arc;
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&attempts);
+    let executor = ironrdp_client::__test_progressive_start(move || {
+        if count.fetch_add(1, Ordering::Relaxed) == 0 {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        Ok(())
+    });
+    let mut decoder = ProgressiveDecoder::with_executor(executor);
+    let stream = frame(193);
+    assert_matches_serial(&mut decoder, 193, &stream);
+    assert_matches_serial(&mut decoder, 193, &stream);
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    assert_matches_serial(&mut decoder, 193, &stream);
+    assert_matches_serial(&mut decoder, 193, &stream);
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+}
+
+// oracle: mutant treating a poisoned lease as permanently busy.
+#[test]
+fn a_panic_during_startup_leaves_the_next_batch_eligible() {
+    use core::panic::AssertUnwindSafe;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&attempts);
+    let executor = ironrdp_client::__test_progressive_start(move || {
+        assert_ne!(
+            count.fetch_add(1, Ordering::Relaxed),
+            0,
+            "simulate a panic while holding the lease"
+        );
+        Ok(())
+    });
+    let mut decoder = ProgressiveDecoder::with_executor(executor);
+    let stream = frame(32);
+    assert!(
+        std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _ = decoder.decode_bitmap(1, 0, 1024, 832, &stream);
+        }))
+        .is_err()
+    );
+    assert_matches_serial(&mut decoder, 32, &stream);
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
 }
