@@ -80,6 +80,9 @@ pub(crate) struct SharedIo {
 
     /// Set when the RDPEUDP2 connection has been cleanly shut down.
     pub(crate) closed: bool,
+
+    /// When the driver finished sending the v2 handshake datagrams.
+    pub(crate) v2_established_at: Option<tokio::time::Instant>,
 }
 
 impl SharedIo {
@@ -94,6 +97,7 @@ impl SharedIo {
             write_room_waker: None,
             error: None,
             closed: false,
+            v2_established_at: None,
         }
     }
 

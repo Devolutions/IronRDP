@@ -1,8 +1,7 @@
 //! Full-stack integration tests: client <-> server over loopback UDP.
 //!
-//! Each test establishes a complete RDPEUDP2 + TLS + RDPEMT tunnel
-//! between a client (`connect_udp`) and server (`accept_udp`) on
-//! localhost, then exercises bidirectional data transfer.
+//! Exercise connection setup and bidirectional traffic over RDP-UDP,
+//! TLS and RDPEMT, including the first packets sent to the server.
 //!
 //! Most tests use a multithreaded runtime.
 //! A dedicated test also covers the current-thread runtime used by ActiveX workers.
@@ -13,6 +12,7 @@ use std::sync::Arc;
 
 use ironrdp_rdpemt::{SubHeaderType, TunnelConfig, TunnelSubHeader};
 use ironrdp_rdpeudp::ConnectionConfig;
+use ironrdp_rdpeudp::pdu::UdpVersion;
 use ironrdp_rdpeudp_tokio::{
     MultitransportBootstrap, TunnelMessage, UdpAcceptConfig, UdpTlsConfig, UdpTransport, UdpTransportConfig,
     accept_udp, connect_udp,
@@ -86,6 +86,79 @@ async fn establish_loopback_pair_on(bind_addr: &str) -> (UdpTransport, UdpTransp
     let client_transport = client_result.expect("client join").expect("client connect_udp");
 
     (client_transport, server_transport)
+}
+
+// oracle: reference On a Windows v2 link the first two ClientHello fragments needed retries
+// when sent 1.3 ms after the ACK. An 8 ms delay avoided both retries.
+// oracle: mutant Pace all versions or choose the delay from the offered version.
+#[rstest::rstest]
+#[case::v1(UdpVersion::V1, UdpVersion::V1)]
+#[case::v2(UdpVersion::V2, UdpVersion::V2)]
+#[case::negotiated_down(UdpVersion::V3, UdpVersion::V2)]
+#[case::v3(UdpVersion::V3, UdpVersion::V3)]
+#[tokio::test]
+async fn only_v2_separates_the_first_data_from_the_handshake_ack(
+    #[case] offer: UdpVersion,
+    #[case] selected: UdpVersion,
+) {
+    use ironrdp_core::decode;
+    use ironrdp_rdpeudp::pdu::{V1Datagram, V1Flags};
+    use ironrdp_rdpeudp::{Event, MonotonicInstant, RdpeudpConnection};
+    use tokio::time::{self, Instant};
+
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut config = UdpTransportConfig::new(socket.local_addr().unwrap(), "localhost".into(), test_tunnel_config());
+    config.connection_config.offer_version = offer;
+    let client = tokio::spawn(connect_udp(config));
+
+    let mut buf = [0u8; 2048];
+    let (n, peer) = time::timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+        .await
+        .expect("client SYN")
+        .unwrap();
+    let syn: V1Datagram = decode(&buf[..n]).unwrap();
+    let now = MonotonicInstant::from_millis(0);
+    // A mismatched cookie on a v3 offer selects v2.
+    let cookie_hash = if selected == UdpVersion::V3 {
+        syn.syn_data_ex.as_ref().unwrap().cookie_hash
+    } else {
+        Some([0; 32])
+    };
+    let server_config = ConnectionConfig {
+        cookie_hash,
+        ..Default::default()
+    };
+    let mut server = RdpeudpConnection::accept(server_config, &syn, now).unwrap();
+    let reply = server.poll_transmit(now).unwrap();
+    let syn_ack: V1Datagram = decode(&reply.contents).unwrap();
+    assert_eq!(syn_ack.syn_data_ex.unwrap().udp_ver, selected);
+
+    // Freeze the runtime so a slow builder cannot create an artificial gap.
+    time::pause();
+    socket.send_to(&reply.contents, peer).await.unwrap();
+    let (n, _) = time::timeout(Duration::from_secs(1), socket.recv_from(&mut buf))
+        .await
+        .expect("client ACK")
+        .unwrap();
+    let ack_at = Instant::now();
+    let ack: V1Datagram = decode(&buf[..n]).unwrap();
+    assert!(ack.header.flags.contains(V1Flags::ACK));
+    assert!(ack.data.is_none());
+    server.handle_datagram(&mut buf[..n], now).unwrap();
+    assert_eq!(server.poll_event(), Some(Event::Connected));
+    let (n, _) = time::timeout(Duration::from_millis(200), socket.recv_from(&mut buf))
+        .await
+        .expect("initial Source packet before the first retransmission timeout")
+        .unwrap();
+    let gap = ack_at.elapsed();
+    client.abort();
+    server.handle_datagram(&mut buf[..n], now).unwrap();
+    assert!(matches!(server.poll_event(), Some(Event::DataReceived(_))));
+    if selected == UdpVersion::V2 {
+        assert!(gap >= Duration::from_millis(8), "first data followed ACK by {gap:?}");
+    } else {
+        assert!(gap.is_zero(), "unexpected delay of {gap:?}");
+    }
 }
 
 /// Verify the full connection sequence completes on loopback.
