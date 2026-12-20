@@ -83,7 +83,7 @@ use crate::cache::{
     CACHE_BYTES, CACHE_SLOTS, MAX_CACHE_IMPORT_ENTRIES, MAX_CACHE_IMPORT_ENTRY_BYTES, PersistentCacheStore,
     SMALL_CACHE_BYTES, SMALL_CACHE_SLOTS,
 };
-use crate::compositor::{Compositor, OutputUpdate};
+use crate::compositor::{Compositor, OutputUpdate, OutputView};
 use crate::decode::{
     DecodeStatus, DecodedFrame, DecodedPicture, DecoderError, DecoderFactory, DecoderResult, H264Decoder, Yuv420Frame,
 };
@@ -761,9 +761,23 @@ impl GraphicsPipelineClient {
     /// persistent RGBA8888 surfaces and maps them onto the graphics output. This
     /// drains the accumulated output-space deltas, committed per `EndFrame` and
     /// ready to blit into a framebuffer. Each call empties the queue.
+    ///
+    /// This drain needs a copy of every region.
+    /// Under memory pressure it can omit unscaled regions that [`Self::drain_output_views`] can still borrow.
     #[must_use]
     pub fn drain_output(&mut self) -> Vec<OutputUpdate> {
         self.compositor.drain_output()
+    }
+
+    /// Drain completed desktop updates in paint order, borrowing unscaled surface pixels when possible.
+    /// Each view describes its own row stride.
+    /// Drain promptly after each batch.
+    /// Only regions that fit in the snapshot budget survive a subsequent write to their surface.
+    /// Scaled regions also require a snapshot reservation at drain time.
+    /// Extra unscaled rows use the remaining per-drain pixel budget so overlapping regions cannot cause unlimited work.
+    /// Dropping the iterator discards all remaining updates.
+    pub fn drain_output_views(&mut self) -> impl Iterator<Item = OutputView<'_>> {
+        self.compositor.drain_output_views()
     }
 
     /// Take the RemoteApp window regions that changed in completed frames.

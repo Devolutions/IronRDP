@@ -16,6 +16,7 @@
 //! [`BitmapUpdate`](crate::client::BitmapUpdate) and the session's decoded image,
 //! so a drained region is ready to blit without conversion.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use ironrdp_graphics::alpha::{self, AlphaDecodeError, AlphaRun};
@@ -48,6 +49,7 @@ const MAX_OUTPUT_DIM: u16 = 32766;
 /// legitimately keep a handful of those plus an offscreen cache, so this leaves
 /// room for roughly eight full-screen 4K canvases while making the 1 GiB
 /// single-surface case (16384*16384*4) impossible to reach.
+#[cfg_attr(feature = "__test", visibility::make(pub))]
 const MAX_COMPOSITOR_BYTES: usize = 256 * 1024 * 1024;
 
 /// A rectangular region of the graphics output whose pixels changed within a frame.
@@ -63,6 +65,23 @@ pub struct OutputUpdate {
     pub region: ExclusiveRectangle,
     /// RGBA8888 pixels for `region`, row-major.
     pub data: Vec<u8>,
+}
+
+/// A completed RGBA8888 output region, borrowing an unscaled surface when possible.
+///
+/// Rows are top-down.
+/// The first pixel is at offset zero and the last row ends after its last pixel.
+/// Rows can have padding.
+/// Copy `(region.right - region.left) * 4` bytes at each multiple of `stride`.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct OutputView<'a> {
+    /// Changed output region, with exclusive right and bottom edges.
+    pub region: ExclusiveRectangle,
+    /// Byte distance between adjacent row starts.
+    pub stride: usize,
+    /// RGBA8888 pixels, borrowed from a surface or owned by a snapshot.
+    pub data: Cow<'a, [u8]>,
 }
 
 /// A rectangular region of a RemoteApp window whose pixels changed within a frame.
@@ -109,11 +128,9 @@ impl WindowUpdate {
 
 /// A surface-space rectangle that changed within the frame being built.
 ///
-/// Regions rather than pixels: one PDU may carry 65,535 rectangles or destination
-/// points, so copying eagerly at each command lets a small wire payload amplify
-/// into an unbounded queue of full-surface buffers. Reading the pixels once at
-/// `EndFrame` also means the consumer receives the frame's final state instead of
-/// intermediate states it would immediately paint over.
+/// One PDU can carry 65,535 rectangles or destination points.
+/// Copying at every command could turn that PDU into thousands of full-surface buffers.
+/// Commit the final surface pixels at `EndFrame` so the consumer paints each change once.
 #[derive(Debug, Clone)]
 struct DirtyRegion {
     surface_id: u16,
@@ -124,6 +141,11 @@ struct DirtyRegion {
 /// A persistent client surface: a pixel canvas and its optional output mapping.
 #[derive(Debug)]
 struct Surface {
+    /// First pending descriptor for this canvas.
+    /// Earlier ones under the same ID refer to a deleted canvas.
+    /// None until the first successful append, then zero after its first frame.
+    /// This keeps deletion independent of the number of pending regions and the descriptors compact.
+    first_dirty: Option<usize>,
     width: u16,
     height: u16,
     /// RGBA8888, `width * height * 4` bytes.
@@ -191,6 +213,44 @@ struct OutputMapping {
 }
 
 impl Surface {
+    /// Project one clipped surface rectangle into the output.
+    /// Both drains and the reservation at EndFrame must agree on the exact pixel count.
+    fn project(
+        &self,
+        rect: &ExclusiveRectangle,
+        width: u16,
+        height: u16,
+    ) -> Option<(OutputMapping, ExclusiveRectangle, usize)> {
+        let mapping = self.mapping?;
+        let edge = |at, source, target, origin: u32, limit: u16| {
+            let mapped = if u32::from(source) == target {
+                u32::from(at)
+            } else {
+                scaled_edge(at, source, target)
+            };
+            u16::try_from(origin.saturating_add(mapped))
+                .unwrap_or(u16::MAX)
+                .min(limit)
+        };
+        let x = |v| edge(v, self.width, mapping.target_width, mapping.origin.0, width);
+        let y = |v| edge(v, self.height, mapping.target_height, mapping.origin.1, height);
+        let region = ExclusiveRectangle {
+            left: x(rect.left),
+            top: y(rect.top),
+            right: x(rect.right),
+            bottom: y(rect.bottom),
+        };
+        if !(region.left < region.right && region.top < region.bottom) {
+            return None;
+        }
+        let len = pixel_data_len(region.right - region.left, region.bottom - region.top)?;
+        Some((mapping, region, len))
+    }
+
+    fn unscaled(&self, mapping: OutputMapping) -> bool {
+        mapping.target_width == u32::from(self.width) && mapping.target_height == u32::from(self.height)
+    }
+
     /// Sets [`Self::has_alpha`], keeping its invariant.
     fn admit_alpha(&mut self) {
         if !self.has_alpha {
@@ -236,6 +296,14 @@ struct CachedTile {
     last_used: u64,
 }
 
+/// A snapshot copied from a completed frame, in paint order.
+#[derive(Debug)]
+struct Snapshot {
+    update: OutputUpdate,
+    /// The copy used space freed after EndFrame and must yield to later commands.
+    optional: bool,
+}
+
 /// Client-side EGFX surface compositor.
 ///
 /// Applies surface commands into persistent RGBA8888 buffers and accumulates the
@@ -243,24 +311,32 @@ struct CachedTile {
 /// [`GraphicsPipelineClient`](crate::client::GraphicsPipelineClient) feeds it each
 /// command and drains completed frames via [`drain_output`](Self::drain_output).
 #[derive(Debug, Default)]
+#[cfg_attr(feature = "__test", doc(hidden), visibility::make(pub))]
 pub(crate) struct Compositor {
     surfaces: BTreeMap<u16, Surface>,
     cache: BTreeMap<u16, CachedTile>,
     /// Advances on every cache store or paste; orders cache tiles by recency.
     use_clock: u64,
-    /// Pixel bytes currently held across `surfaces`, `cache` and `ready`, charged
-    /// against [`MAX_COMPOSITOR_BYTES`]. Kept as a running total rather than
-    /// recomputed so the check before an allocation stays O(1).
+    /// Pixel bytes and dirty descriptors charged against [`MAX_COMPOSITOR_BYTES`].
+    /// The running total keeps the check before each allocation O(1).
     allocated_bytes: usize,
     /// The part of `allocated_bytes` reserved beside surfaces ([`Self::reserve_for_surface`]).
     reserved_bytes: usize,
     output_width: u16,
     output_height: u16,
-    /// Regions dirtied by the frame currently being built (between
-    /// `StartFrame`/`EndFrame`), materialized into `ready` at commit.
+    /// Regions dirtied since the last `EndFrame`, invisible until commit.
     frame: Vec<DirtyRegion>,
     /// Deltas from completed frames, awaiting drain.
-    ready: Vec<OutputUpdate>,
+    ready: Vec<Snapshot>,
+    /// Bytes that can be reclaimed from optional snapshots in `ready`.
+    optional_bytes: usize,
+    /// Bound reclamation to one pass over the queue between drains.
+    reclaimed: bool,
+    /// Desktop regions in paint order, valid until the next write.
+    committed: Vec<DirtyRegion>,
+    /// Bytes admitted for an owned desktop snapshot at EndFrame.
+    /// The charge covers the larger of this sum and the live descriptors.
+    snapshot_bytes: usize,
     /// Whether the confirmed capabilities constrain the bitmap cache to 16 MB.
     small_bitmap_cache: bool,
     /// Window deltas from completed frames, awaiting drain.
@@ -324,10 +400,17 @@ impl Compositor {
     ///
     /// [3.3.1.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/d1c1540f-9bc7-4344-81e0-3cce6b845f86
     /// [3.3.5.14]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/f39e0c2d-004e-400e-8ef2-7f52d1f62d49
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn reset(&mut self, width: u32, height: u32) {
         self.output_width = u16::try_from(width).unwrap_or(u16::MAX);
         self.output_height = u16::try_from(height).unwrap_or(u16::MAX);
-        self.ready.clear();
+        // Retire only committed desktop deltas clipped to the previous output.
+        // Pending draws belong to their surfaces and window updates have independent bounds.
+        self.ready = Vec::new();
+        self.optional_bytes = 0;
+        self.reclaimed = false;
+        self.committed = Vec::new();
+        self.snapshot_bytes = 0;
         // The charge is counted again from what the reset keeps.
         let kept_bytes = self.surfaces.values().map(|surface| surface.data.len()).sum::<usize>()
             + self.reserved_bytes
@@ -358,27 +441,60 @@ impl Compositor {
         self.small_bitmap_cache = small;
     }
 
-    /// Reserve `len` pixel bytes, or refuse if that would exceed the budget.
-    ///
-    /// Refusing rather than erroring keeps the existing contract for allocations
-    /// the compositor declines: the surface or slot simply does not exist, and
-    /// commands targeting it become no-ops.
-    fn charge(&mut self, len: usize) -> bool {
-        match self.allocated_bytes.checked_add(len) {
-            Some(total) if total <= MAX_COMPOSITOR_BYTES => {
-                self.allocated_bytes = total;
-                true
-            }
-            _ => {
-                debug!(
-                    len,
-                    allocated = self.allocated_bytes,
-                    budget = MAX_COMPOSITOR_BYTES,
-                    "compositor allocation refused: budget exhausted"
-                );
-                false
+    /// Reserve only free space, without displacing any queued output.
+    fn charge_free(allocated: &mut usize, len: usize) -> bool {
+        if let Some(total) = allocated.checked_add(len)
+            && total <= MAX_COMPOSITOR_BYTES
+        {
+            *allocated = total;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Allocate without displacing any region admitted for copying at EndFrame.
+    /// Retain optional output if relinquishing it would not save the allocation.
+    fn try_charge(&mut self, len: usize) -> bool {
+        if Self::charge_free(&mut self.allocated_bytes, len) {
+            return true;
+        }
+        let free = MAX_COMPOSITOR_BYTES - self.allocated_bytes;
+        let descriptors = self.committed.len() * size_of::<DirtyRegion>();
+        let reclaimable = descriptors.saturating_sub(self.snapshot_bytes) + self.optional_bytes;
+        if reclaimable < len - free {
+            return false;
+        }
+        if self.optional_bytes != 0 {
+            let bytes = core::mem::take(&mut self.optional_bytes);
+            self.ready.retain(|snapshot| !snapshot.optional);
+            self.release(bytes);
+            self.reclaimed = true;
+            debug!(bytes, "Released optional output copies for a later graphics command");
+            if Self::charge_free(&mut self.allocated_bytes, len) {
+                return true;
             }
         }
+
+        // The excess descriptor charge covers the remaining shortfall.
+        // Pay for this command before attempting any optional copies.
+        let (frame, snapshot) = self.take_committed();
+        let charged = Self::charge_free(&mut self.allocated_bytes, len);
+        self.materialize_desktop(frame, snapshot);
+        charged
+    }
+
+    fn charge(&mut self, len: usize) -> bool {
+        if self.try_charge(len) {
+            return true;
+        }
+        debug!(
+            len,
+            allocated = self.allocated_bytes,
+            budget = MAX_COMPOSITOR_BYTES,
+            "compositor allocation refused: budget exhausted"
+        );
+        false
     }
 
     /// Release a charge taken by [`Self::charge`].
@@ -394,6 +510,7 @@ impl Compositor {
     /// or the reservation would exceed the budget. A `ResetGraphics` keeps the reservation, as it
     /// keeps the surface, and a protocol reset releases every reservation, so the owner drops these
     /// buffers then; otherwise it returns the bytes with [`Self::release_reservation`].
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn reserve_for_surface(&mut self, id: u16, len: usize) -> bool {
         let reserved = self.surfaces.contains_key(&id) && self.charge(len);
         if reserved {
@@ -403,6 +520,7 @@ impl Compositor {
     }
 
     /// Return bytes reserved with [`Self::reserve_for_surface`].
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn release_reservation(&mut self, len: usize) {
         self.reserved_bytes = self.reserved_bytes.saturating_sub(len);
         self.release(len);
@@ -423,7 +541,9 @@ impl Compositor {
     ///
     /// [2.2.1.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/80afb419-0cd5-49f8-8256-f77cc1787ec9
     /// [3.3.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/3fdfcd8d-ec4f-4b7a-8e0d-0385a840ec81
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn create_surface(&mut self, id: u16, width: u16, height: u16, pixel_format: PixelFormat) {
+        self.snapshot_committed();
         // Release first: `BTreeMap::insert` drops any surface already under this id,
         // so re-creating one must not charge twice for the same slot.
         // A refused re-creation also drops the previous canvas, so its commands become no-ops.
@@ -443,6 +563,7 @@ impl Compositor {
         self.surfaces.insert(
             id,
             Surface {
+                first_dirty: None,
                 width,
                 height,
                 data: vec![0; len],
@@ -459,7 +580,9 @@ impl Compositor {
     }
 
     /// Handle `DeleteSurface`.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn delete_surface(&mut self, id: u16) {
+        self.snapshot_committed();
         if let Some(surface) = self.surfaces.remove(&id) {
             self.release(surface.data.len());
         }
@@ -467,6 +590,7 @@ impl Compositor {
 
     /// Handle `MapSurfaceToOutput`: record the mapping and make the surface's
     /// current contents visible at `(origin_x, origin_y)`.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn map_surface(&mut self, id: u16, origin_x: u32, origin_y: u32) {
         let Some((width, height)) = self.surfaces.get(&id).map(|surface| (surface.width, surface.height)) else {
             return;
@@ -477,6 +601,7 @@ impl Compositor {
 
     /// Handle `MapSurfaceToScaledOutput`: record the scaled mapping and make the
     /// surface's current contents visible at `(origin_x, origin_y)`.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn map_surface_scaled(
         &mut self,
         id: u16,
@@ -485,6 +610,7 @@ impl Compositor {
         target_width: u32,
         target_height: u32,
     ) {
+        self.snapshot_committed();
         let mapping = OutputMapping {
             origin: (origin_x, origin_y),
             target_width,
@@ -510,7 +636,9 @@ impl Compositor {
     /// MS-RDPEGFX 3.3.5.20 and 3.3.5.23 define no rejection for such values; keeping
     /// the earlier association, as FreeRDP's client does when it refuses an oversized
     /// mapping, leaves the surface visible until the server maps it again.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn map_surface_to_window(&mut self, id: u16, window_id: u64, mapped: (u32, u32), target: (u32, u32)) {
+        self.snapshot_committed();
         let Some(surface) = self.surfaces.get_mut(&id) else {
             return;
         };
@@ -535,7 +663,9 @@ impl Compositor {
     ///
     /// `rgba` is expected to be `dest.width() * dest.height() * 4` bytes; short or
     /// long buffers are handled defensively by the row-wise blit.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn apply_bitmap(&mut self, surface_id: u16, dest: &ExclusiveRectangle, rgba: &[u8]) {
+        self.snapshot_committed();
         let x = dest.left;
         let y = dest.top;
         let w = dest.right.saturating_sub(dest.left);
@@ -561,12 +691,14 @@ impl Compositor {
     ///
     /// Returns the destination clipped to the surface with its RGBA pixels after the update, or
     /// `None` when the surface does not exist or the destination lies outside it.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn apply_alpha(
         &mut self,
         surface_id: u16,
         dest: &ExclusiveRectangle,
         stream: &[u8],
     ) -> Result<Option<(ExclusiveRectangle, Vec<u8>)>, AlphaDecodeError> {
+        self.snapshot_committed();
         let x = dest.left;
         let y = dest.top;
         let w = dest.right.saturating_sub(dest.left);
@@ -603,7 +735,9 @@ impl Compositor {
     }
 
     /// Fill each rectangle of a surface with a solid, opaque color (`SolidFill`).
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn solid_fill(&mut self, surface_id: u16, color: &Color, rects: &[ExclusiveRectangle]) {
+        self.snapshot_committed();
         let px = [color.r, color.g, color.b, 0xFF];
         for rect in rects {
             let x = rect.left;
@@ -621,6 +755,7 @@ impl Compositor {
     /// a copy or an on-screen scroll when source and destination are the same
     /// surface). The source region is read once; each destination point receives a
     /// copy.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn surface_to_surface(
         &mut self,
         src_id: u16,
@@ -628,6 +763,7 @@ impl Compositor {
         src_rect: &ExclusiveRectangle,
         dst_points: &[Point],
     ) {
+        self.snapshot_committed();
         // Read the source region into an owned tile first, so a scroll within one
         // surface (src_id == dst_id) reads pre-move pixels and never aliases.
         let Some(src) = self.surfaces.get(&src_id) else {
@@ -667,6 +803,7 @@ impl Compositor {
 
     /// Copy a surface rectangle into a cache slot (`SurfaceToCache`). The cache is
     /// off-screen, so this produces no output delta.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn surface_to_cache(
         &mut self,
         surface_id: u16,
@@ -773,6 +910,7 @@ impl Compositor {
     }
 
     /// Every cached tile, most recently used first, for saving to the persistent cache.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn cache_entries(&self) -> Vec<CachedBitmap<'_>> {
         let mut tiles: Vec<&CachedTile> = self.cache.values().collect();
         tiles.sort_by_key(|tile| core::cmp::Reverse(tile.last_used));
@@ -794,7 +932,9 @@ impl Compositor {
 
     /// Render a cached tile onto a surface at each destination point
     /// (`CacheToSurface`).
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn cache_to_surface(&mut self, cache_slot: u16, surface_id: u16, dst_points: &[Point]) {
+        self.snapshot_committed();
         let now = self.tick();
         let Some(tile) = self.cache.get_mut(&cache_slot) else {
             return;
@@ -820,6 +960,7 @@ impl Compositor {
     }
 
     /// Evict a cache slot (`EvictCacheEntry`).
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn evict_cache_entry(&mut self, cache_slot: u16) {
         if let Some(tile) = self.cache.remove(&cache_slot) {
             self.release(tile.data.len());
@@ -828,28 +969,168 @@ impl Compositor {
 
     /// Commit the current frame's deltas (`EndFrame`), making them drainable.
     ///
-    /// The pixels are read here rather than when each command ran, so a surface
-    /// deleted or remapped mid-frame contributes nothing: its output region is
-    /// repainted by whatever maps there next.
+    /// Only the final surface state matters.
+    /// Preserve it until the consumer drains it, or snapshot it before a later command can change it.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn end_frame(&mut self) {
-        let frame = core::mem::take(&mut self.frame);
-        // Released before materializing so the pixel copies can spend the budget the
-        // metadata was holding.
-        self.release(frame.len() * size_of::<DirtyRegion>());
-        for dirty in frame {
-            self.materialize(&dirty);
+        if self.frame.is_empty() {
+            return;
         }
+        self.snapshot_committed();
+        let mut frame = core::mem::take(&mut self.frame);
+        // Retire all descriptors before admitting snapshots, just as the eager drain did.
+        // Desktop and RemoteApp share one budget even though the consumer drains them separately.
+        self.release(frame.len() * size_of::<DirtyRegion>());
+        let mut snapshot = 0;
+        let mut borrow_only = false;
+        let mut next_index = 0;
+        frame.retain(|dirty| {
+            let index = next_index;
+            next_index += 1;
+            let Some(surface) = self.surfaces.get_mut(&dirty.surface_id) else {
+                return false;
+            };
+            // INVARIANT: the rectangle was clipped against this very canvas.
+            // A recycled ID can otherwise pair an old row with a narrower stride.
+            if surface.first_dirty.is_none_or(|first| index < first) {
+                return false;
+            }
+            surface.first_dirty = Some(0);
+            if let Some(window) = surface.window {
+                self.materialize_window(dirty, window);
+                return false;
+            }
+            let Some((mapping, _, len)) = surface.project(&dirty.rect, self.output_width, self.output_height) else {
+                return false;
+            };
+            let unscaled = surface.unscaled(mapping);
+            if self.try_charge(len) {
+                snapshot += len;
+            } else if unscaled {
+                // A direct row view can still present this region without a copy.
+                borrow_only = true;
+            } else {
+                return false;
+            }
+            true
+        });
+
+        // Prefer the cheaper representation for tiny updates.
+        // Borrowing can save a repaint that would be too large to copy.
+        // Keep its descriptors only if they fit alongside the admitted snapshots.
+        let descriptors = frame.len() * size_of::<DirtyRegion>();
+        if descriptors > snapshot && (!borrow_only || !self.charge(descriptors - snapshot)) {
+            self.materialize_desktop(frame, snapshot);
+            return;
+        }
+        // Clipping can remove most or all of a frame without reducing the allocation.
+        // Keep spare slots only when the snapshot reservation already covers them.
+        if frame.is_empty() {
+            return;
+        }
+        let paid_slots = descriptors.max(snapshot) / size_of::<DirtyRegion>();
+        if paid_slots < frame.capacity() {
+            frame.shrink_to_fit();
+        }
+        self.snapshot_bytes = snapshot;
+        self.committed = frame;
+    }
+
+    /// Release any excess descriptor charge.
+    /// The caller owns the reservation for copying pixels and must spend or release it.
+    fn take_committed(&mut self) -> (Vec<DirtyRegion>, usize) {
+        let frame = core::mem::take(&mut self.committed);
+        let snapshot = core::mem::take(&mut self.snapshot_bytes);
+        self.release((frame.len() * size_of::<DirtyRegion>()).saturating_sub(snapshot));
+        (frame, snapshot)
+    }
+
+    /// Two frames can share one DVC message.
+    /// Once another command writes or remaps a surface, earlier output must no longer borrow its pixels.
+    fn snapshot_committed(&mut self) {
+        if self.committed.is_empty() {
+            return;
+        }
+        let (frame, snapshot) = self.take_committed();
+        self.materialize_desktop(frame, snapshot);
+    }
+
+    /// Release the queue charge, including any copies that could still be reclaimed.
+    fn take_snapshots(&mut self) -> (Vec<Snapshot>, usize) {
+        let drained = core::mem::take(&mut self.ready);
+        let bytes = drained.iter().map(|snapshot| snapshot.update.data.len()).sum();
+        self.optional_bytes = 0;
+        self.reclaimed = false;
+        self.release(bytes);
+        (drained, bytes)
     }
 
     /// Take all committed output updates, leaving the pending set empty.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn drain_output(&mut self) -> Vec<OutputUpdate> {
-        let drained = core::mem::take(&mut self.ready);
-        let released = drained.iter().map(|update| update.data.len()).sum();
-        self.release(released);
-        drained
+        self.snapshot_committed();
+        let (snapshots, _) = self.take_snapshots();
+        snapshots.into_iter().map(|s| s.update).collect()
+    }
+
+    /// Borrow unscaled rows from a completed frame without a second full-desktop allocation.
+    /// Older snapshots are yielded in paint order.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
+    pub(crate) fn drain_output_views(&mut self) -> impl Iterator<Item = OutputView<'_>> {
+        let (snapshots, bytes) = self.take_snapshots();
+        let (frame, mut reserved) = self.take_committed();
+        self.release(reserved);
+        // Optional views may only use spare work.
+        // Even overlapping requests must leave room for all the repaints admitted in wire order.
+        let mut spare = MAX_COMPOSITOR_BYTES.saturating_sub(bytes + reserved);
+        let mut reported_drop = false;
+        let owned = snapshots.into_iter().map(|Snapshot { update, .. }| OutputView {
+            stride: usize::from(update.region.right - update.region.left) * BYTES_PER_PIXEL,
+            region: update.region,
+            data: Cow::Owned(update.data),
+        });
+        let surfaces = &self.surfaces;
+        let (width, height) = (self.output_width, self.output_height);
+        owned.chain(frame.into_iter().filter_map(move |dirty| {
+            let surface = surfaces.get(&dirty.surface_id)?;
+            let (mapping, region, len) = surface.project(&dirty.rect, width, height)?;
+            let unscaled = surface.unscaled(mapping);
+            if !Self::spend_snapshot(&mut reserved, len) {
+                if !unscaled || spare < len {
+                    if !reported_drop {
+                        debug!(
+                            len,
+                            spare, unscaled, "Skipped an output view after exhausting the frame budget"
+                        );
+                        reported_drop = true;
+                    }
+                    return None;
+                }
+                spare -= len;
+            }
+            let w = usize::from(region.right - region.left);
+            let h = usize::from(region.bottom - region.top);
+            let (stride, data) = if unscaled {
+                let stride = usize::from(surface.width) * BYTES_PER_PIXEL;
+                let start = usize::from(dirty.rect.top) * stride + usize::from(dirty.rect.left) * BYTES_PER_PIXEL;
+                let end = start + (h - 1) * stride + w * BYTES_PER_PIXEL;
+                (stride, Cow::Borrowed(surface.data.get(start..end)?))
+            } else {
+                let pixels = copy_scaled_region(
+                    &surface.data,
+                    surface.width,
+                    (surface.width, surface.height),
+                    mapping,
+                    &region,
+                );
+                (w * BYTES_PER_PIXEL, Cow::Owned(pixels))
+            };
+            Some(OutputView { region, stride, data })
+        }))
     }
 
     /// Take all committed window updates, leaving the pending set empty.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn drain_window_updates(&mut self) -> Vec<WindowUpdate> {
         let drained = core::mem::take(&mut self.ready_windows);
         let released = drained.iter().map(|update| update.data.len()).sum();
@@ -857,95 +1138,67 @@ impl Compositor {
         drained
     }
 
-    /// Copy the pixels for one dirty region into the drainable queue.
-    ///
-    /// The region arrives clipped to its surface and is mapped against the output
-    /// mapping in force now rather than the one active when it was drawn.
-    fn materialize(&mut self, dirty: &DirtyRegion) {
-        if let Some(window) = self.surfaces.get(&dirty.surface_id).and_then(|surface| surface.window) {
-            self.materialize_window(dirty, window);
-            return;
+    /// INVARIANT: Both drains visit rectangles in `EndFrame` order with the original mapping.
+    /// A skipped region needed more than all the free space when it was considered.
+    /// Its length therefore exceeds the sum reserved for all later regions.
+    /// This recovers the decision without growing each dirty descriptor.
+    fn spend_snapshot(remaining: &mut usize, len: usize) -> bool {
+        if let Some(rest) = remaining.checked_sub(len) {
+            *remaining = rest;
+            true
+        } else {
+            false
         }
-        let Some((mapping, source_width, source_height)) = self
-            .surfaces
-            .get(&dirty.surface_id)
-            .and_then(|surface| surface.mapping.map(|mapping| (mapping, surface.width, surface.height)))
-        else {
-            return;
-        };
-        if mapping.target_width == 0 || mapping.target_height == 0 {
-            return;
-        }
+    }
 
-        let mapped_left = scaled_edge(dirty.rect.left, source_width, mapping.target_width);
-        let mapped_top = scaled_edge(dirty.rect.top, source_height, mapping.target_height);
-        let mapped_right = scaled_edge(dirty.rect.right, source_width, mapping.target_width);
-        let mapped_bottom = scaled_edge(dirty.rect.bottom, source_height, mapping.target_height);
-
-        // Saturating adds and output clipping bound the output rectangle before
-        // allocating its RGBA8888 pixels.
-        let left = mapping
-            .origin
-            .0
-            .saturating_add(mapped_left)
-            .min(u32::from(self.output_width));
-        let top = mapping
-            .origin
-            .1
-            .saturating_add(mapped_top)
-            .min(u32::from(self.output_height));
-        let right = mapping
-            .origin
-            .0
-            .saturating_add(mapped_right)
-            .min(u32::from(self.output_width));
-        let bottom = mapping
-            .origin
-            .1
-            .saturating_add(mapped_bottom)
-            .min(u32::from(self.output_height));
-        if !(left < right && top < bottom) {
-            return;
-        }
-
-        let left = u16::try_from(left).unwrap_or(u16::MAX);
-        let top = u16::try_from(top).unwrap_or(u16::MAX);
-        let right = u16::try_from(right).unwrap_or(u16::MAX);
-        let bottom = u16::try_from(bottom).unwrap_or(u16::MAX);
-        let w = right - left;
-        let h = bottom - top;
-        let Some(len) = pixel_data_len(w, h) else {
-            return;
-        };
-        if !self.charge(len) {
-            return;
-        }
-        let Some(surface) = self.surfaces.get(&dirty.surface_id) else {
-            self.release(len);
-            return;
-        };
-        let output_rect = ExclusiveRectangle {
-            left,
-            top,
-            right,
-            bottom,
-        };
-        let data =
-            if mapping.target_width == u32::from(source_width) && mapping.target_height == u32::from(source_height) {
-                copy_region(&surface.data, source_width, dirty.rect.left, dirty.rect.top, w, h)
+    /// Copy admitted pixels before a write or an owned drain.
+    /// A cache eviction can free room for additional copies.
+    /// Those copies must leave room for all later repaints admitted at `EndFrame`.
+    fn materialize_desktop(&mut self, frame: Vec<DirtyRegion>, mut reserved: usize) {
+        let mut dropped = 0;
+        for dirty in frame {
+            let Some(surface) = self.surfaces.get(&dirty.surface_id) else {
+                continue;
+            };
+            let Some((mapping, region, len)) = surface.project(&dirty.rect, self.output_width, self.output_height)
+            else {
+                continue;
+            };
+            let optional = !Self::spend_snapshot(&mut reserved, len);
+            if optional {
+                if self.reclaimed || !Self::charge_free(&mut self.allocated_bytes, len) {
+                    dropped += 1;
+                    continue;
+                }
+                self.optional_bytes += len;
+            }
+            let data = if surface.unscaled(mapping) {
+                copy_region(
+                    &surface.data,
+                    surface.width,
+                    dirty.rect.left,
+                    dirty.rect.top,
+                    region.right - region.left,
+                    region.bottom - region.top,
+                )
             } else {
                 copy_scaled_region(
                     &surface.data,
-                    source_width,
-                    (source_width, source_height),
+                    surface.width,
+                    (surface.width, surface.height),
                     mapping,
-                    &output_rect,
+                    &region,
                 )
             };
-        self.ready.push(OutputUpdate {
-            region: output_rect,
-            data,
-        });
+            self.ready.push(Snapshot {
+                update: OutputUpdate { region, data },
+                optional,
+            });
+        }
+        self.release(reserved);
+        if dropped != 0 {
+            debug!(dropped, "Skipped borrowed regions without a snapshot reservation");
+        }
     }
 
     /// Copy the pixels for one dirty region of a window-mapped surface into the
@@ -1025,6 +1278,7 @@ impl Compositor {
         let Some(surface) = self.surfaces.get(&surface_id) else {
             return;
         };
+        let first_dirty = surface.first_dirty;
         let left = sx.min(surface.width);
         let top = sy.min(surface.height);
         let right = sx.saturating_add(sw).min(surface.width);
@@ -1044,7 +1298,7 @@ impl Compositor {
         // to a single entry. Comparing against only the previous entry keeps this
         // O(1); it is a repeat filter, not region coalescing.
         if let Some(last) = self.frame.last() {
-            if last.surface_id == surface_id && covers(&last.rect, &rect) {
+            if first_dirty.is_some() && last.surface_id == surface_id && covers(&last.rect, &rect) {
                 return;
             }
         }
@@ -1058,7 +1312,30 @@ impl Compositor {
         if !self.charge(size_of::<DirtyRegion>()) {
             return;
         }
+        if first_dirty.is_none() {
+            let surface = self.surfaces.get_mut(&surface_id).expect("surface still present");
+            surface.first_dirty = Some(self.frame.len());
+        }
         self.frame.push(DirtyRegion { surface_id, rect });
+    }
+
+    // Memory accounting probes for the portable compositor tests.
+    #[cfg(feature = "__test")]
+    pub const DESCRIPTOR_BYTES: usize = size_of::<DirtyRegion>();
+
+    #[cfg(feature = "__test")]
+    pub fn allocated_bytes(&self) -> usize {
+        self.allocated_bytes
+    }
+
+    #[cfg(feature = "__test")]
+    pub fn committed_storage_bytes(&self) -> usize {
+        self.committed.capacity() * Self::DESCRIPTOR_BYTES
+    }
+
+    #[cfg(feature = "__test")]
+    pub fn snapshot_storage_bytes(&self) -> usize {
+        self.ready.capacity() * size_of::<Snapshot>()
     }
 }
 
@@ -2211,9 +2488,7 @@ mod tests {
         assert_eq!(updates.len(), 1, "identical rectangles must collapse to one delta");
     }
 
-    /// Pixels are read at `EndFrame`, so a region painted twice within a frame
-    /// yields one delta carrying the second color rather than two the consumer
-    /// would paint over each other.
+    /// A region painted twice within one frame yields one delta with the final color at `EndFrame`.
     #[test]
     fn deferred_pixels_carry_the_frames_final_state() {
         let mut c = Compositor::default();
@@ -2380,7 +2655,11 @@ mod tests {
         c.create_surface(1, 2048, 2048, PixelFormat::XRgb);
         c.map_surface(1, 2048, 2048);
         c.end_frame();
-        assert!(!c.ready.is_empty(), "the mapped surface must have committed a delta");
+        // oracle: spec MS-RDPEGFX 3.3.5.12 commits updated mapped surfaces on EndFrame.
+        assert!(
+            !c.committed.is_empty(),
+            "the mapped surface must have committed a delta"
+        );
 
         // Shrinking the output is the case that matters: the queued region sits
         // outside the new bounds entirely.
