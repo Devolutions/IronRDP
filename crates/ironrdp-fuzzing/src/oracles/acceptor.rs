@@ -5,33 +5,37 @@ use std::sync::OnceLock;
 
 use arbitrary::Unstructured;
 
-use ironrdp_acceptor::{Acceptor, DesktopSize, MultitransportSecurityRng};
+use ironrdp_acceptor::{Acceptor, AcceptorResult, DesktopSize, MultitransportSecurityRng};
 use ironrdp_connector::Sequence as _;
 use ironrdp_core::{Encode, WriteBuf, decode, impl_as_any};
 use ironrdp_pdu::gcc::{
     ChannelDef, ChannelName, ChannelOptions, ClientCoreData, ClientCoreOptionalData, ClientEarlyCapabilityFlags,
-    ClientGccBlocks, ClientMessageChannelData, ClientNetworkData, ClientSecurityData, ColorDepth, ConnectionType,
-    EncryptionMethod, HighColorDepth, KeyboardType, MonitorFlags, MultiTransportChannelData, MultiTransportFlags,
+    ClientGccBlocks, ClientMessageChannelData, ClientMonitorData, ClientMonitorExtendedData, ClientNetworkData,
+    ClientSecurityData, ColorDepth, ConnectionType, EncryptionMethod, ExtendedMonitorInfo, HighColorDepth,
+    KeyboardType, Monitor, MonitorFlags, MonitorOrientation, MultiTransportChannelData, MultiTransportFlags,
     RdpVersion, SecureAccessSequence, SupportedColorDepths,
 };
+use ironrdp_pdu::input::fast_path::{self, FastPathInput, FastPathInputEvent};
+use ironrdp_pdu::input::{InputEvent, InputEventPdu, MousePdu, ScanCodePdu, scan_code};
 use ironrdp_pdu::mcs::{self, ConnectInitial};
-use ironrdp_pdu::nego::{self, NegoRequestData, RequestFlags, SecurityProtocol};
+use ironrdp_pdu::nego::{self, NegoRequestData, RequestFlags, ResponseFlags, SecurityProtocol};
 use ironrdp_pdu::rdp::ClientInfoPdu;
 use ironrdp_pdu::rdp::capability_sets::{
     self, CapabilitySet, ClientConfirmActive, CodecProperty, DemandActive, General, GeneralExtraFlags, Input,
     InputFlags, MajorPlatformType, MinorPlatformType, Order, OrderFlags, OrderSupportExFlags, PROTOCOL_VER,
     RemoteFxContainer,
 };
+use ironrdp_pdu::rdp::client_info::builder::ExtendedClientOptionalInfoBuilder;
 use ironrdp_pdu::rdp::client_info::{
-    AddressFamily, ClientInfo, ClientInfoFlags, CompressionType, Credentials, ExtendedClientInfo,
-    ExtendedClientOptionalInfo,
+    AddressFamily, ClientAutoReconnect, ClientInfo, ClientInfoFlags, CompressionType, Credentials, DynamicTimeZone,
+    ExtendedClientInfo, ExtendedClientOptionalInfo, OptionalSystemTime, PerformanceFlags, TimezoneInfo,
 };
 use ironrdp_pdu::rdp::finalization_messages::{ControlAction, ControlPdu, FontPdu, SynchronizePdu};
 use ironrdp_pdu::rdp::headers::{
     BasicSecurityHeader, BasicSecurityHeaderFlags, CompressionFlags, ShareControlHeader, ShareControlPdu,
     ShareDataHeader, ShareDataPdu, StreamPriority,
 };
-use ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu;
+use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, MultitransportResponsePdu, RequestedProtocol};
 use ironrdp_pdu::x224::{X224, X224Data};
 use ironrdp_pdu::{PduResult, find_size};
 use ironrdp_svc::{SvcMessage, SvcProcessor, SvcServerProcessor};
@@ -48,8 +52,8 @@ use ironrdp_svc::{SvcMessage, SvcProcessor, SvcServerProcessor};
 ///
 /// - byte 0: how many frames of the valid handshake to replay, modulo the handshake length plus one, so that the whole
 ///   handshake can be replayed.
-///   The handshake depends on the configuration byte.
-/// - byte 1: configuration bits that vary the handshake, see [`AcceptorConfig`].
+///   The handshake depends on the configuration.
+/// - bytes 1 and 2: configuration bits that vary the handshake and the server, little-endian, see [`AcceptorConfig`].
 /// - remaining bytes: the client frames from that point on, each starting with an [`AcceptorFrameMode`] byte:
 ///   - Without [`AcceptorFrameMode::TYPED`], a raw frame follows, framed with [`Sequence::next_pdu_hint`] the way the
 ///     server's I/O driver frames it.
@@ -72,7 +76,8 @@ use ironrdp_svc::{SvcMessage, SvcProcessor, SvcServerProcessor};
 ///
 /// With [`AcceptorConfig::REACTIVATION`], the server runs a Deactivation-Reactivation Sequence after accepting the
 /// connection: it rebuilds the acceptor with [`Acceptor::new_deactivation_reactivation`], as `ironrdp-server` does on a
-/// resize, and the client answers the new Demand Active again.
+/// resize, and the client answers the new Demand Active again, after a Fast-Path and a Slow-Path input frame it still
+/// had in flight.
 /// The replayed handshake then continues with that second round, and the fuzzer input takes over in whichever round the
 /// replay ends.
 ///
@@ -82,22 +87,32 @@ use ironrdp_svc::{SvcMessage, SvcProcessor, SvcServerProcessor};
 ///   size the step reports.
 /// - Each PDU written decodes as what the state that wrote it sends.
 /// - The state never moves backwards in the connection sequence.
+/// - The Connection Confirm advertises the Graphics Pipeline Extension exactly when the server offers it.
 /// - The Connect Response advertises one static channel per channel the client requested, and a message channel only
 ///   when the client requested one.
 /// - Every channel join the server confirms answers the join the client just requested, names a channel the server
 ///   advertised, and is the first confirm of that channel.
-/// - The Monitor Layout PDU carries a zero `pduSource`.
+/// - An Initiate Multitransport Request asks for the UDP transport the server is configured to request, and only when
+///   the client advertised that transport.
 /// - The Demand Active advertises the server's own desktop size, or with [`AcceptorConfig::HONOR_DESKTOP_SIZE`] the
 ///   size the client requested, clamped to the configured maximum, when neither dimension is below the floor the
 ///   acceptor honors.
 ///   A reactivation advertises the size the server switched to.
-/// - A Monitor Layout PDU describes a desktop of the size the Demand Active advertised.
-/// - Reaching the accepted state yields a result, and unless the server was configured to accept any credentials, the
-///   result of the first acceptance carries credentials with the expected password that name the expected account.
-/// - The result reports the desktop size the client's Connect Initial requested, as sent.
-/// - The result of a first acceptance hands back the static channels.
-/// - The result of a reactivation is marked as one, keeps the MCS channel IDs of the connection it reactivates and
-///   hands back no static channels, which stay with the caller.
+/// - The Monitor Layout PDU carries a zero `pduSource` and describes a desktop of the size the Demand Active
+///   advertised: with [`AcceptorConfig::HONOR_MONITOR_LAYOUT`] and Client Monitor Data, the client's monitors,
+///   otherwise one primary monitor.
+///   A reactivation that honors the client's layout sends none.
+/// - Reaching the accepted state yields a result, which reports what the client's Connect Initial and Client Info PDU
+///   announced as sent: desktop size, name, version, build, extended monitor data, Info Packet flags, alternate shell,
+///   working directory and time zones.
+/// - The result of a first acceptance hands back the static channels and the credentials of the Client Info PDU,
+///   which, unless the server accepts any or unverified credentials, name an account the server lists.
+///   It carries the client's auto-reconnect packet unless the server ignores such packets.
+///   With an accepted auto-reconnect packet, the acceptor keeps the client's credentials after the result, so that
+///   the server can still check them if the packet's cookie fails to verify.
+/// - The result of a reactivation is marked as one, keeps the MCS channel IDs of the connection it reactivates,
+///   hands back no static channels, which stay with the caller, and carries, in order, the input the client sent
+///   before its Confirm Active.
 ///
 /// The oracle stops at the first error, as the server's driver does: stepping a consumed or accepted acceptor is a
 /// usage error, not a protocol one.
@@ -109,7 +124,7 @@ use ironrdp_svc::{SvcMessage, SvcProcessor, SvcServerProcessor};
 /// [1.3.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/023f1e69-cfe8-4ee6-9ee0-7e759fb4e4ee
 /// [`Sequence::next_pdu_hint`]: ironrdp_connector::Sequence::next_pdu_hint
 pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
-    let [replay_len, config, stream @ ..] = data else {
+    let [replay_len, config_low, config_high, stream @ ..] = data else {
         return AcceptorOutcome {
             accepted: false,
             takeover: None,
@@ -118,7 +133,7 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
     };
     let mut stream = stream;
 
-    let config = AcceptorConfig(*config);
+    let config = AcceptorConfig(u16::from_le_bytes([*config_low, *config_high]));
     let handshake = cached_client_handshake(config);
     let replay_len = usize::from(*replay_len) % (handshake.len() + 1);
     let connection_replay_len = replay_len.min(handshake.connection.len());
@@ -131,9 +146,15 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
     let mut checks = OutputChecks {
         expected_channels: replayed_connect_initial.then_some(&handshake.channels),
         honor_desktop_size: config.has(AcceptorConfig::HONOR_DESKTOP_SIZE),
+        honor_monitor_layout: config.has(AcceptorConfig::HONOR_MONITOR_LAYOUT),
+        graphics_pipeline: config.has(AcceptorConfig::GRAPHICS_PIPELINE),
+        multitransport_protocol: config.multitransport_protocol(),
+        reactivation: false,
         desktop_size: SERVER_DESKTOP_SIZE,
         requested_channels: None,
-        client_desktop_size: None,
+        client_settings: None,
+        client_info: None,
+        reactivation_input: Vec::new(),
         channels: None,
         user_channel_id: None,
         pending_join: None,
@@ -154,9 +175,17 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
         vec![bitmap_capability_set(SERVER_DESKTOP_SIZE)],
         (!config.has(AcceptorConfig::ANY_CREDENTIALS)).then(client_credentials),
     );
+    if !config.has(AcceptorConfig::ANY_CREDENTIALS) && config.has(AcceptorConfig::CREDENTIAL_LIST) {
+        acceptor.set_credential_list(listed_accounts(config));
+    }
+    acceptor.set_allow_unverified_credentials(config.has(AcceptorConfig::UNVERIFIED_CREDENTIALS));
+    acceptor.set_accept_auto_reconnect(!config.has(AcceptorConfig::REFUSE_AUTO_RECONNECT));
+    acceptor.set_graphics_pipeline_offer(config.has(AcceptorConfig::GRAPHICS_PIPELINE));
+    acceptor.set_honor_client_monitor_layout(config.has(AcceptorConfig::HONOR_MONITOR_LAYOUT));
     acceptor.set_multitransport_security_rng(Box::new(FixedSecurityRng));
+    acceptor.set_multitransport_requested_protocol(config.multitransport_protocol());
     if config.has(AcceptorConfig::MULTITRANSPORT) {
-        acceptor.set_multitransport_offer(Some(MULTITRANSPORT_FLAGS));
+        acceptor.set_multitransport_offer(Some(config.multitransport_flags()));
     }
     if config.has(AcceptorConfig::HONOR_DESKTOP_SIZE) {
         acceptor.set_honor_client_desktop_size(Some(MAX_HONORED_DESKTOP_SIZE));
@@ -183,15 +212,7 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
                 message_channel_id: result.message_channel_id,
             };
 
-            if let Some(requested) = checks.client_desktop_size {
-                // oracle: spec MS-RDPBCGR §2.2.1.3.2 (desktopWidth and desktopHeight of the Client Core Data, which
-                // `AcceptorResult::client_desktop_size` reports as sent; mutant acceptor reporting the size it
-                // negotiated instead)
-                assert_eq!(
-                    result.client_desktop_size, requested,
-                    "the result reports a client desktop size other than the one the Connect Initial requested"
-                );
-            }
+            check_reported_client(&result, &checks);
 
             if let Some(accepted) = reactivated {
                 // oracle: mutant acceptor rebuilt for a reactivation whose result is not marked as one
@@ -211,6 +232,16 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
                     result.static_channels.is_none(),
                     "the reactivated acceptor handed back static channels"
                 );
+                // oracle: mutant acceptor dropping or reordering input the client sent during a reactivation before its
+                // Confirm Active
+                let mut events = result.input_events.iter();
+                assert!(
+                    checks
+                        .reactivation_input
+                        .iter()
+                        .all(|frame| events.any(|event| event == frame)),
+                    "the reactivated acceptor lost input the client sent before its Confirm Active"
+                );
                 break true;
             }
 
@@ -225,14 +256,48 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
                 "the first acceptance handed back no static channels"
             );
 
-            if !config.has(AcceptorConfig::ANY_CREDENTIALS) {
+            if !config.has(AcceptorConfig::ANY_CREDENTIALS) && !config.has(AcceptorConfig::UNVERIFIED_CREDENTIALS) {
                 // oracle: mutant acceptor given credentials that accepts a Client Info PDU with another password or
-                // account
+                // account, or that checks only the first account of its list
                 assert!(
-                    result.credentials.as_ref().is_some_and(is_client_account),
-                    "the acceptor accepted a connection whose credentials differ from the expected ones: {:?}",
+                    result
+                        .credentials
+                        .as_ref()
+                        .is_some_and(|credentials| names_listed_account(credentials, config)),
+                    "the acceptor accepted a connection whose credentials name no account it lists: {:?}",
                     result.credentials
                 );
+            }
+
+            if let Some(info) = &checks.client_info {
+                // oracle: mutant acceptor whose result carries no credentials, or others than the Client Info PDU's
+                assert_eq!(
+                    result.credentials.as_ref(),
+                    Some(&info.credentials),
+                    "the result carries other credentials than the Client Info PDU"
+                );
+
+                let auto_reconnect = info
+                    .extra_info
+                    .optional_data
+                    .auto_reconnect()
+                    .filter(|_| !config.has(AcceptorConfig::REFUSE_AUTO_RECONNECT));
+                // oracle: mutant acceptor dropping the client's auto-reconnect packet, or passing it on after the
+                // server turned auto-reconnect off
+                assert_eq!(
+                    result.auto_reconnect.as_ref(),
+                    auto_reconnect,
+                    "the result carries another auto-reconnect packet than the Client Info PDU leads to"
+                );
+                if auto_reconnect.is_some() {
+                    // oracle: mutant acceptor that drops an auto-reconnecting client's credentials with the result,
+                    // when the server still needs them if the cookie fails to verify
+                    assert_eq!(
+                        acceptor.received_credentials().map(|received| &received.credentials),
+                        Some(&info.credentials),
+                        "the acceptor no longer holds an auto-reconnecting client's credentials after the result"
+                    );
+                }
             }
 
             if !config.has(AcceptorConfig::REACTIVATION) {
@@ -243,6 +308,7 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
                 .unwrap_or_else(|e| panic!("failed to rebuild the accepted acceptor for a reactivation: {e}"));
             replay = reactivation_replay.clone();
             reactivated = Some(channel_state);
+            checks.reactivation = true;
             checks.desktop_size = REACTIVATION_DESKTOP_SIZE;
             continue;
         }
@@ -317,7 +383,7 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
                 rest.split_at(usize::from(u16::from_le_bytes([*length_low, *length_high])).min(rest.len()));
             stream = rest;
             let kinds = if mode & AcceptorFrameMode::ANY_KIND == 0 {
-                AcceptorPduKind::read_in(acceptor.state().name())
+                AcceptorPduKind::read_in(acceptor.state().name(), reactivated.is_some())
             } else {
                 &AcceptorPduKind::ALL
             };
@@ -363,25 +429,37 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
                     .map(|connect_initial| connect_initial.conference_create_request.into_gcc_blocks());
                 if let Some(gcc_blocks) = gcc_blocks {
                     checks.requested_channels = Some(RequestedChannels {
-                        statics: gcc_blocks.network.map_or(0, |network| network.channels.len()),
+                        statics: gcc_blocks.network.as_ref().map_or(0, |network| network.channels.len()),
                         message: gcc_blocks.message_channel.is_some(),
                     });
-                    checks.client_desktop_size = Some(DesktopSize {
-                        width: gcc_blocks.core.desktop_width,
-                        height: gcc_blocks.core.desktop_height,
+                    checks.client_settings = Some(ClientSettings {
+                        desktop_size: DesktopSize {
+                            width: gcc_blocks.core.desktop_width,
+                            height: gcc_blocks.core.desktop_height,
+                        },
+                        name: gcc_blocks.core.client_name.clone(),
+                        version: gcc_blocks.core.version,
+                        build: gcc_blocks.core.client_build,
+                        multitransport: gcc_blocks.multi_transport_channel.as_ref().map(|data| data.flags),
+                        monitors: gcc_blocks
+                            .monitor
+                            .as_ref()
+                            .map(|data| data.monitors.clone())
+                            .unwrap_or_default(),
+                        monitors_ex: gcc_blocks
+                            .monitor_extended
+                            .as_ref()
+                            .map(|data| data.extended_monitors_info.clone()),
                     });
 
                     // The server clamps the request per dimension to the maximum, and keeps its own size when a clamped
                     // dimension falls below the floor it honors.
                     if checks.honor_desktop_size {
-                        let requested = DesktopSize {
-                            width: gcc_blocks.core.desktop_width.min(MAX_HONORED_DESKTOP_SIZE.width),
-                            height: gcc_blocks.core.desktop_height.min(MAX_HONORED_DESKTOP_SIZE.height),
-                        };
-                        if MIN_HONORED_DESKTOP_DIMENSION <= requested.width
-                            && MIN_HONORED_DESKTOP_DIMENSION <= requested.height
-                        {
-                            checks.desktop_size = requested;
+                        if let Some(honored) = honored_desktop_size(DesktopSize {
+                            width: gcc_blocks.core.desktop_width,
+                            height: gcc_blocks.core.desktop_height,
+                        }) {
+                            checks.desktop_size = honored;
                         }
                     }
                 }
@@ -389,6 +467,20 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
             ("ChannelConnection", Some(input)) => {
                 if let Ok(request) = decode::<X224<mcs::ChannelJoinRequest>>(input) {
                     checks.pending_join = Some(request.0.channel_id);
+                }
+            }
+            ("SecureSettingsExchange", Some(input)) => {
+                if let Some(pdu) = decode::<X224<mcs::SendDataRequest<'_>>>(input)
+                    .ok()
+                    .and_then(|request| decode::<ClientInfoPdu>(request.0.user_data.as_ref()).ok())
+                {
+                    checks.client_info = Some(pdu.client_info);
+                }
+            }
+            ("CapabilitiesWaitConfirm", Some(input)) if checks.reactivation => {
+                let io_channel_id = checks.channels.as_ref().map_or(IO_CHANNEL_ID, |channels| channels.io);
+                if is_fast_path(input) || is_slow_path_input(input, io_channel_id) {
+                    checks.reactivation_input.push(input.to_vec());
                 }
             }
             _ => {}
@@ -423,8 +515,17 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
             // oracle: spec MS-RDPBCGR §1.3.1.1 (the PDU each phase of the connection sequence sends)
             match state_before {
                 "InitiationSendConfirm" => {
-                    if let Err(e) = decode::<X224<nego::ConnectionConfirm>>(pdu) {
-                        panic!("{state_before} wrote a PDU that is not a Connection Confirm: {e}");
+                    let confirm = decode::<X224<nego::ConnectionConfirm>>(pdu)
+                        .unwrap_or_else(|e| panic!("{state_before} wrote a PDU that is not a Connection Confirm: {e}"))
+                        .0;
+                    if let nego::ConnectionConfirm::Response { flags, .. } = confirm {
+                        // oracle: mutant acceptor advertising the Graphics Pipeline Extension (MS-RDPBCGR §2.2.1.2.1,
+                        // DYNVC_GFX_PROTOCOL_SUPPORTED) without being told to offer it, or omitting it when told to
+                        assert_eq!(
+                            flags.contains(ResponseFlags::DYNVC_GFX_PROTOCOL_SUPPORTED),
+                            checks.graphics_pipeline,
+                            "{state_before} advertised the Graphics Pipeline Extension other than as configured"
+                        );
                     }
                 }
                 "BasicSettingsSendResponse" => {
@@ -606,6 +707,56 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
                                 Some(i64::from(advertised.height)),
                                 "{state_before} wrote a monitor layout shorter or taller than the advertised desktop"
                             );
+
+                            // oracle: mutant acceptor that announces the client's layout again in a reactivation,
+                            // where the display may have changed since the GCC exchange
+                            assert!(
+                                !(checks.reactivation && checks.honor_monitor_layout),
+                                "{state_before} announced the client's monitor layout again in a reactivation"
+                            );
+                            if let Some(settings) = &checks.client_settings {
+                                let expected = if checks.honor_monitor_layout && !settings.monitors.is_empty() {
+                                    settings.monitors.clone()
+                                } else {
+                                    // A single primary monitor, whose right and bottom edges MS-RDPBCGR §2.2.1.3.6.1
+                                    // makes inclusive.
+                                    vec![Monitor {
+                                        left: 0,
+                                        top: 0,
+                                        right: i32::from(advertised.width) - 1,
+                                        bottom: i32::from(advertised.height) - 1,
+                                        flags: MonitorFlags::PRIMARY,
+                                    }]
+                                };
+                                // oracle: mutant acceptor announcing other monitors than the client's when told to
+                                // honor its layout, or than one primary monitor otherwise
+                                assert_eq!(
+                                    layout.monitors, expected,
+                                    "{state_before} announced other monitors than expected"
+                                );
+                            }
+                        }
+                        ("MultitransportBootstrapping", mcs::McsMessage::SendDataIndication(data)) => {
+                            let request = decode::<MultitransportRequestPdu>(&data.user_data).unwrap_or_else(|e| {
+                                panic!("{state_before} wrote a PDU that is not an Initiate Multitransport Request: {e}")
+                            });
+                            // oracle: mutant acceptor requesting another UDP transport than the one it is told to
+                            // request
+                            assert_eq!(
+                                request.requested_protocol, checks.multitransport_protocol,
+                                "{state_before} requested another UDP transport than the configured one"
+                            );
+                            let transport = transport_flag(checks.multitransport_protocol);
+                            // oracle: mutant acceptor requesting a UDP transport the client's Multitransport Channel
+                            // Data (MS-RDPBCGR §2.2.1.3.8) does not advertise
+                            let settings = checks
+                                .client_settings
+                                .as_ref()
+                                .expect("the acceptor decodes the Connect Initial as this oracle records it");
+                            assert!(
+                                settings.multitransport.is_some_and(|flags| flags.contains(transport)),
+                                "{state_before} requested a UDP transport the client did not advertise"
+                            );
                         }
                         (state, mcs::McsMessage::SendDataIndication(_)) if state != "ChannelConnection" => {}
                         _ => panic!("{state_before} wrote an unexpected MCS message: {message:?}"),
@@ -635,6 +786,64 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
         );
 
         true
+    }
+
+    /// Checks that `result` reports what the client announced in its Connect Initial and Client Info PDU, as sent.
+    ///
+    /// A reactivation repeats neither PDU, so its result still reports what the connection's PDUs announced.
+    fn check_reported_client(result: &AcceptorResult, checks: &OutputChecks<'_>) {
+        if let Some(settings) = &checks.client_settings {
+            // oracle: mutant acceptor reporting the size it negotiated, or another one, as the desktop size the client
+            // requested (desktopWidth and desktopHeight of the MS-RDPBCGR §2.2.1.3.2 Client Core Data)
+            assert_eq!(
+                result.client_desktop_size, settings.desktop_size,
+                "the result reports a client desktop size other than the one the Connect Initial requested"
+            );
+            // oracle: mutant acceptor reporting another clientName, version or clientBuild than the MS-RDPBCGR
+            // §2.2.1.3.2 Client Core Data carries
+            assert_eq!(
+                (result.client_name.as_str(), result.client_version, result.client_build),
+                (settings.name.as_str(), settings.version, settings.build),
+                "the result reports another client name, version or build than the Connect Initial"
+            );
+            // Extended monitor data only describes the monitors of the Client Monitor Data when it has one entry per
+            // monitor (MS-RDPBCGR §2.2.1.3.10).
+            let monitors_ex = settings
+                .monitors_ex
+                .clone()
+                .filter(|monitors_ex| monitors_ex.len() == settings.monitors.len())
+                .unwrap_or_default();
+            // oracle: mutant acceptor reporting extended monitor data whose entry count differs from the Client Monitor
+            // Data's, or dropping data whose count matches
+            assert_eq!(
+                result.client_monitors_ex, monitors_ex,
+                "the result reports other extended monitor data than the Connect Initial"
+            );
+        }
+
+        if let Some(info) = &checks.client_info {
+            // oracle: mutant acceptor reporting another flags, alternateShell or workingDir field than the MS-RDPBCGR
+            // §2.2.1.11.1.1 Info Packet carries
+            assert_eq!(
+                (
+                    result.client_info_flags,
+                    result.alternate_shell.as_str(),
+                    result.work_dir.as_str()
+                ),
+                (info.flags, info.alternate_shell.as_str(), info.work_dir.as_str()),
+                "the result reports other Info Packet flags, alternate shell or working directory than the Client Info PDU"
+            );
+            // oracle: mutant acceptor reporting another clientTimeZone or dynamicDSTTimeZoneKeyName than the MS-RDPBCGR
+            // §2.2.1.11.1.1.1 Extended Info Packet carries
+            assert_eq!(
+                (result.timezone_info.as_ref(), result.dynamic_time_zone.as_ref()),
+                (
+                    info.extra_info.optional_data.timezone(),
+                    info.extra_info.optional_data.dynamic_time_zone()
+                ),
+                "the result reports other time zones than the Client Info PDU"
+            );
+        }
     }
 
     /// Position of the named state in the connection sequence.
@@ -684,12 +893,13 @@ impl AcceptorSeed {
 /// and one replaying the whole handshake.
 ///
 /// Each seed passes the rest of the valid handshake as raw fuzzer frames, so the acceptor accepts every seed.
-pub fn acceptor_state_machine_seeds(config: u8) -> Vec<AcceptorSeed> {
+pub fn acceptor_state_machine_seeds(config: u16) -> Vec<AcceptorSeed> {
     let handshake = cached_client_handshake(AcceptorConfig(config));
     let frames: Vec<&ClientFrame> = handshake.connection.iter().chain(&handshake.reactivation).collect();
     let config_byte = |replay_len: usize| {
         let replay_len = u8::try_from(replay_len).expect("the handshake has more frames than a seed can replay");
-        [replay_len, config]
+        let [low, high] = config.to_le_bytes();
+        [replay_len, low, high]
     };
 
     let takeover_seeds = (0..frames.len())
@@ -706,7 +916,7 @@ pub fn acceptor_state_machine_seeds(config: u8) -> Vec<AcceptorSeed> {
             }
             AcceptorSeed {
                 name: format!(
-                    "seed-config{config:02x}-{}{state}",
+                    "seed-config{config:04x}-{}{state}",
                     if reactivation { "Reactivation" } else { "" }
                 ),
                 outcome: AcceptorOutcome {
@@ -718,7 +928,7 @@ pub fn acceptor_state_machine_seeds(config: u8) -> Vec<AcceptorSeed> {
             }
         });
     let full_replay = AcceptorSeed {
-        name: format!("seed-config{config:02x}-Accepted"),
+        name: format!("seed-config{config:04x}-Accepted"),
         outcome: AcceptorOutcome {
             accepted: true,
             takeover: None,
@@ -732,7 +942,7 @@ pub fn acceptor_state_machine_seeds(config: u8) -> Vec<AcceptorSeed> {
 
 /// Valid client handshake for `config`, built once per configuration because building it encodes every frame.
 fn cached_client_handshake(config: AcceptorConfig) -> &'static ClientHandshake {
-    static HANDSHAKES: [OnceLock<ClientHandshake>; 256] = [const { OnceLock::new() }; 256];
+    static HANDSHAKES: [OnceLock<ClientHandshake>; 1 << 16] = [const { OnceLock::new() }; 1 << 16];
 
     HANDSHAKES[usize::from(config.0)].get_or_init(|| client_handshake(config))
 }
@@ -810,6 +1020,19 @@ const IO_CHANNEL_ID: u16 = 1003;
 const MULTITRANSPORT_FLAGS: MultiTransportFlags =
     MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR.union(MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP);
 
+/// Program and working directory the client's Info Packet asks for.
+const CLIENT_ALTERNATE_SHELL: &str = "notepad.exe";
+const CLIENT_WORK_DIR: &str = "C:\\Users\\user";
+
+/// Auto-reconnect packet the client sends with [`AcceptorConfig::AUTO_RECONNECT`].
+const CLIENT_AUTO_RECONNECT: ClientAutoReconnect = ClientAutoReconnect {
+    logon_id: 7,
+    security_verifier: [0xA5; 16],
+};
+
+/// Scan code of the in-flight input the client sends when a reactivation starts.
+const IN_FLIGHT_SCAN_CODE: u8 = 0x1e;
+
 const MULTITRANSPORT_REQUEST_ID: u32 = 0x1234_5678;
 
 /// Static channels the client asks for when [`AcceptorConfig::STATIC_CHANNELS`] is set.
@@ -817,32 +1040,80 @@ const MULTITRANSPORT_REQUEST_ID: u32 = 0x1234_5678;
 /// The server only has a processor for the first one, so the acceptor assigns an ID to both but only binds the first.
 const CLIENT_STATIC_CHANNELS: [&[u8; 8]; 2] = [b"fuzzsvc\0", b"unknown\0"];
 
-/// Variations of the handshake, selected by the second input byte of [`acceptor_state_machine`] input.
+/// Variations of the handshake and the server, selected by the second and third input bytes of
+/// [`acceptor_state_machine`] input.
 #[derive(Clone, Copy)]
-pub struct AcceptorConfig(u8);
+pub struct AcceptorConfig(u16);
 
 impl AcceptorConfig {
     /// The client requests an MCS message channel.
-    pub const MESSAGE_CHANNEL: u8 = 1 << 0;
+    pub const MESSAGE_CHANNEL: u16 = 1 << 0;
     /// Both sides advertise UDP multitransport.
     /// With a message channel, the server sends an Initiate Multitransport Request and the client answers.
-    pub const MULTITRANSPORT: u8 = 1 << 1;
+    pub const MULTITRANSPORT: u16 = 1 << 1;
     /// The client supports skipping the MCS channel joins.
-    pub const SKIP_CHANNEL_JOIN: u8 = 1 << 2;
+    pub const SKIP_CHANNEL_JOIN: u16 = 1 << 2;
     /// The client supports the Monitor Layout PDU.
-    pub const MONITOR_LAYOUT: u8 = 1 << 3;
+    pub const MONITOR_LAYOUT: u16 = 1 << 3;
     /// The client asks for two static virtual channels, of which the server only has a processor for the first.
-    pub const STATIC_CHANNELS: u8 = 1 << 4;
+    pub const STATIC_CHANNELS: u16 = 1 << 4;
     /// The server adopts the desktop size the client asks for.
-    pub const HONOR_DESKTOP_SIZE: u8 = 1 << 5;
+    pub const HONOR_DESKTOP_SIZE: u16 = 1 << 5;
     /// The server accepts any credentials.
-    /// Otherwise it expects the ones the valid handshake sends, so the oracle can check it never accepts others.
-    pub const ANY_CREDENTIALS: u8 = 1 << 6;
+    /// Otherwise it accepts only the accounts it lists, so the oracle can check it never accepts others, unless
+    /// [`AcceptorConfig::UNVERIFIED_CREDENTIALS`] leaves unlisted ones to an external validator.
+    pub const ANY_CREDENTIALS: u16 = 1 << 6;
     /// After accepting the connection, the server runs a Deactivation-Reactivation Sequence, and the client answers it.
-    pub const REACTIVATION: u8 = 1 << 7;
+    pub const REACTIVATION: u16 = 1 << 7;
+    /// The client sends Client Monitor Data describing two side-by-side monitors that span the desktop the server
+    /// negotiates, and Client Monitor Extended Data for both.
+    pub const CLIENT_MONITORS: u16 = 1 << 8;
+    /// The server announces the client's monitor layout, see `Acceptor::set_honor_client_monitor_layout`.
+    pub const HONOR_MONITOR_LAYOUT: u16 = 1 << 9;
+    /// The server offers the Graphics Pipeline Extension in its RDP Negotiation Response.
+    pub const GRAPHICS_PIPELINE: u16 = 1 << 10;
+    /// Both sides also advertise lossy UDP multitransport, and the server requests it instead of reliable UDP.
+    pub const LOSSY_MULTITRANSPORT: u16 = 1 << 11;
+    /// Without [`AcceptorConfig::ANY_CREDENTIALS`], the server lists a second account ahead of the one the valid
+    /// handshake logs on with outside [`AcceptorConfig::UNVERIFIED_CREDENTIALS`].
+    pub const CREDENTIAL_LIST: u16 = 1 << 12;
+    /// The server leaves Client Info credentials it does not list to an external validator, and the client logs on
+    /// with an account the server does not list.
+    pub const UNVERIFIED_CREDENTIALS: u16 = 1 << 13;
+    /// The client sends a Client Auto-Reconnect Packet in its Client Info PDU.
+    pub const AUTO_RECONNECT: u16 = 1 << 14;
+    /// The server ignores Client Auto-Reconnect Packets.
+    pub const REFUSE_AUTO_RECONNECT: u16 = 1 << 15;
 
-    fn has(self, flag: u8) -> bool {
+    fn has(self, flag: u16) -> bool {
         self.0 & flag != 0
+    }
+
+    /// The UDP transport the server requests.
+    fn multitransport_protocol(self) -> RequestedProtocol {
+        if self.has(Self::LOSSY_MULTITRANSPORT) {
+            RequestedProtocol::UdpFecL
+        } else {
+            RequestedProtocol::UdpFecR
+        }
+    }
+
+    /// The multitransport flags both sides advertise with [`AcceptorConfig::MULTITRANSPORT`].
+    fn multitransport_flags(self) -> MultiTransportFlags {
+        if self.has(Self::LOSSY_MULTITRANSPORT) {
+            MULTITRANSPORT_FLAGS | MultiTransportFlags::TRANSPORT_TYPE_UDP_FECL
+        } else {
+            MULTITRANSPORT_FLAGS
+        }
+    }
+
+    /// The desktop size the server negotiates with the replayed client.
+    fn negotiated_desktop_size(self) -> DesktopSize {
+        if self.has(Self::HONOR_DESKTOP_SIZE) {
+            honored_desktop_size(CLIENT_DESKTOP_SIZE).unwrap_or(SERVER_DESKTOP_SIZE)
+        } else {
+            SERVER_DESKTOP_SIZE
+        }
     }
 }
 
@@ -884,12 +1155,24 @@ struct OutputChecks<'a> {
     expected_channels: Option<&'a ServerChannels>,
     /// Whether the server honors the desktop size the client requests, up to [`MAX_HONORED_DESKTOP_SIZE`].
     honor_desktop_size: bool,
+    /// Whether the server announces the client's monitor layout.
+    honor_monitor_layout: bool,
+    /// Whether the server offers the Graphics Pipeline Extension.
+    graphics_pipeline: bool,
+    /// The UDP transport the server requests.
+    multitransport_protocol: RequestedProtocol,
+    /// Whether the acceptor runs a Deactivation-Reactivation Sequence.
+    reactivation: bool,
     /// Desktop size the next Demand Active must advertise.
     desktop_size: DesktopSize,
     /// Channels the client's Connect Initial asked for.
     requested_channels: Option<RequestedChannels>,
-    /// Desktop size the client's Connect Initial asked for, as sent.
-    client_desktop_size: Option<DesktopSize>,
+    /// What the client's Connect Initial announced.
+    client_settings: Option<ClientSettings>,
+    /// The client's Client Info PDU.
+    client_info: Option<ClientInfo>,
+    /// Input frames the client sent during a reactivation before its Confirm Active, in order.
+    reactivation_input: Vec<Vec<u8>>,
     /// Channels the Connect Response advertised.
     channels: Option<ServerChannels>,
     /// User channel the Attach User Confirm assigned.
@@ -900,6 +1183,20 @@ struct OutputChecks<'a> {
     joined: Vec<u16>,
     /// Desktop size the last Demand Active advertised.
     advertised_desktop_size: Option<DesktopSize>,
+}
+
+/// What a Connect Initial announced that the server reports or acts on.
+struct ClientSettings {
+    desktop_size: DesktopSize,
+    name: String,
+    version: RdpVersion,
+    build: u32,
+    /// Flags of the Multitransport Channel Data, if the client sent it.
+    multitransport: Option<MultiTransportFlags>,
+    /// Monitors of the Client Monitor Data, empty if the client sent none.
+    monitors: Vec<Monitor>,
+    /// Entries of the Client Monitor Extended Data, if the client sent it.
+    monitors_ex: Option<Vec<ExtendedMonitorInfo>>,
 }
 
 /// Channels a Connect Initial asks for.
@@ -983,16 +1280,31 @@ fn client_handshake(config: AcceptorConfig) -> ClientHandshake {
                 .collect(),
         }),
         cluster: None,
-        monitor: None,
+        monitor: config.has(AcceptorConfig::CLIENT_MONITORS).then(|| ClientMonitorData {
+            monitors: client_monitors(config.negotiated_desktop_size()),
+        }),
         message_channel: config
             .has(AcceptorConfig::MESSAGE_CHANNEL)
             .then_some(ClientMessageChannelData),
         multi_transport_channel: config
             .has(AcceptorConfig::MULTITRANSPORT)
-            .then_some(MultiTransportChannelData {
-                flags: MULTITRANSPORT_FLAGS,
+            .then(|| MultiTransportChannelData {
+                flags: config.multitransport_flags(),
             }),
-        monitor_extended: None,
+        monitor_extended: config
+            .has(AcceptorConfig::CLIENT_MONITORS)
+            .then(|| ClientMonitorExtendedData {
+                extended_monitors_info: vec![
+                    ExtendedMonitorInfo {
+                        physical_width: 300,
+                        physical_height: 200,
+                        orientation: MonitorOrientation::Landscape,
+                        desktop_scale_factor: 100,
+                        device_scale_factor: 100,
+                    };
+                    2
+                ],
+            }),
     };
 
     let mut frames = vec![
@@ -1051,18 +1363,22 @@ fn client_handshake(config: AcceptorConfig) -> ClientHandshake {
                     flags: BasicSecurityHeaderFlags::INFO_PKT,
                 },
                 client_info: ClientInfo {
-                    credentials: client_credentials(),
+                    credentials: if config.has(AcceptorConfig::UNVERIFIED_CREDENTIALS) {
+                        unlisted_credentials()
+                    } else {
+                        client_credentials()
+                    },
                     password_cookie: None,
                     code_page: 0,
                     flags: ClientInfoFlags::MOUSE | ClientInfoFlags::UNICODE | ClientInfoFlags::LOGON_NOTIFY,
                     compression_type: CompressionType::K8,
-                    alternate_shell: String::new(),
-                    work_dir: String::new(),
+                    alternate_shell: CLIENT_ALTERNATE_SHELL.to_owned(),
+                    work_dir: CLIENT_WORK_DIR.to_owned(),
                     extra_info: ExtendedClientInfo {
                         address_family: AddressFamily::INET,
                         address: "192.0.2.1".to_owned(),
                         dir: String::new(),
-                        optional_data: ExtendedClientOptionalInfo::default(),
+                        optional_data: client_optional_info(config),
                     },
                 },
             },
@@ -1158,23 +1474,32 @@ fn client_handshake(config: AcceptorConfig) -> ClientHandshake {
     ];
     activation.extend(finalization.into_iter().map(|share_data_pdu| ClientFrame {
         state: "ConnectionFinalization",
-        bytes: client_send_data(
-            IO_CHANNEL_ID,
-            &ShareControlHeader {
-                share_id: 0,
-                pdu_source: USER_CHANNEL_ID,
-                share_control_pdu: ShareControlPdu::Data(ShareDataHeader {
-                    share_data_pdu,
-                    stream_priority: StreamPriority::Undefined,
-                    compression_flags: CompressionFlags::empty(),
-                    compression_type: CompressionType::K8,
-                }),
-            },
-        ),
+        bytes: client_send_data(IO_CHANNEL_ID, &share_data(share_data_pdu)),
     }));
 
+    // A client can still have input in flight when the server starts a reactivation, and it reaches the server before
+    // the Confirm Active: here a key press as a Fast-Path Input Event PDU, then its release as a Slow-Path Input Event
+    // PDU.
     let reactivation = if config.has(AcceptorConfig::REACTIVATION) {
-        activation.clone()
+        let press = FastPathInput::single(FastPathInputEvent::KeyboardEvent(
+            fast_path::KeyboardFlags::empty(),
+            IN_FLIGHT_SCAN_CODE,
+        ));
+        let release = ShareDataPdu::Input(InputEventPdu(vec![InputEvent::ScanCode(ScanCodePdu {
+            flags: scan_code::KeyboardFlags::RELEASE,
+            key_code: u16::from(IN_FLIGHT_SCAN_CODE),
+        })]));
+        let in_flight = [
+            ClientFrame {
+                state: "CapabilitiesWaitConfirm",
+                bytes: encode_frame(&press),
+            },
+            ClientFrame {
+                state: "CapabilitiesWaitConfirm",
+                bytes: client_send_data(IO_CHANNEL_ID, &share_data(release)),
+            },
+        ];
+        in_flight.into_iter().chain(activation.iter().cloned()).collect()
     } else {
         Vec::new()
     };
@@ -1192,6 +1517,73 @@ fn client_handshake(config: AcceptorConfig) -> ClientHandshake {
 
     fn client_send_data(channel_id: u16, user_data: &dyn Encode) -> Vec<u8> {
         send_data_request(USER_CHANNEL_ID, channel_id, user_data).expect("failed to encode a handshake frame")
+    }
+
+    fn share_data(share_data_pdu: ShareDataPdu) -> ShareControlHeader {
+        ShareControlHeader {
+            share_id: 0,
+            pdu_source: USER_CHANNEL_ID,
+            share_control_pdu: ShareControlPdu::Data(ShareDataHeader {
+                share_data_pdu,
+                stream_priority: StreamPriority::Undefined,
+                compression_flags: CompressionFlags::empty(),
+                compression_type: CompressionType::K8,
+            }),
+        }
+    }
+
+    /// Two side-by-side monitors, the left one primary, that together span `desktop`.
+    ///
+    /// Their right and bottom edges are inclusive (MS-RDPBCGR 2.2.1.3.6.1).
+    fn client_monitors(desktop: DesktopSize) -> Vec<Monitor> {
+        let width = i32::from(desktop.width);
+        let height = i32::from(desktop.height);
+        let split = width / 2;
+        vec![
+            Monitor {
+                left: 0,
+                top: 0,
+                right: split - 1,
+                bottom: height - 1,
+                flags: MonitorFlags::PRIMARY,
+            },
+            Monitor {
+                left: split,
+                top: 0,
+                right: width - 1,
+                bottom: height - 1,
+                flags: MonitorFlags::empty(),
+            },
+        ]
+    }
+
+    /// The Extended Info Packet's optional fields: a time zone, a Dynamic DST time zone and, with
+    /// [`AcceptorConfig::AUTO_RECONNECT`], an auto-reconnect packet.
+    fn client_optional_info(config: AcceptorConfig) -> ExtendedClientOptionalInfo {
+        let timezone = TimezoneInfo {
+            bias: -60,
+            standard_name: "W. Europe Standard Time".to_owned(),
+            standard_date: OptionalSystemTime(None),
+            standard_bias: 0,
+            daylight_name: "W. Europe Daylight Time".to_owned(),
+            daylight_date: OptionalSystemTime(None),
+            daylight_bias: -60,
+        };
+        let dynamic_time_zone = DynamicTimeZone {
+            key_name: "W. Europe Standard Time".to_owned(),
+            daylight_time_disabled: false,
+        };
+        let info = ExtendedClientOptionalInfoBuilder::new()
+            .timezone(timezone)
+            .session_id(0)
+            .performance_flags(PerformanceFlags::empty());
+        if config.has(AcceptorConfig::AUTO_RECONNECT) {
+            info.reconnect_cookie(CLIENT_AUTO_RECONNECT.to_bytes())
+                .dynamic_time_zone(dynamic_time_zone)
+                .build()
+        } else {
+            info.dynamic_time_zone(dynamic_time_zone).build()
+        }
     }
 }
 
@@ -1214,6 +1606,8 @@ pub enum AcceptorPduKind {
     ClientInfo,
     ConfirmActive,
     MultitransportResponse,
+    FastPathInput,
+    SlowPathInput,
     Synchronize,
     Control,
     FontList,
@@ -1221,7 +1615,7 @@ pub enum AcceptorPduKind {
 
 impl AcceptorPduKind {
     /// Every kind a typed frame can carry.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::ConnectionRequest,
         Self::ConnectInitial,
         Self::ErectDomain,
@@ -1230,18 +1624,27 @@ impl AcceptorPduKind {
         Self::ClientInfo,
         Self::ConfirmActive,
         Self::MultitransportResponse,
+        Self::FastPathInput,
+        Self::SlowPathInput,
         Self::Synchronize,
         Self::Control,
         Self::FontList,
     ];
 
-    /// Client PDUs the acceptor state named `state` reads.
-    fn read_in(state: &str) -> &'static [Self] {
+    /// Client PDUs the acceptor state named `state` reads, in a reactivation when `reactivation` is set.
+    fn read_in(state: &str, reactivation: bool) -> &'static [Self] {
         match state {
             "InitiationWaitRequest" => &[Self::ConnectionRequest],
             "BasicSettingsWaitInitial" => &[Self::ConnectInitial],
             "ChannelConnection" => &[Self::ErectDomain, Self::AttachUser, Self::ChannelJoin],
             "SecureSettingsExchange" => &[Self::ClientInfo],
+            // Input the client still had in flight when a reactivation started arrives before its Confirm Active.
+            "CapabilitiesWaitConfirm" if reactivation => &[
+                Self::ConfirmActive,
+                Self::MultitransportResponse,
+                Self::FastPathInput,
+                Self::SlowPathInput,
+            ],
             "CapabilitiesWaitConfirm" => &[Self::ConfirmActive, Self::MultitransportResponse],
             "ConnectionFinalization" => &[Self::Synchronize, Self::Control, Self::FontList],
             _ => &Self::ALL,
@@ -1353,8 +1756,33 @@ fn typed_frame(kind: AcceptorPduKind, checks: &OutputChecks<'_>, u: &mut Unstruc
             };
             send_data_request(initiator_id, channel_id(io_channel_id, u)?, &header)
         }
-        AcceptorPduKind::Synchronize | AcceptorPduKind::Control | AcceptorPduKind::FontList => {
+        AcceptorPduKind::FastPathInput => {
+            let count = u.int_in_range(1..=FastPathInput::MAX_EVENTS).ok()?;
+            let mut events = core::iter::repeat_with(|| u.arbitrary())
+                .take(count)
+                .collect::<arbitrary::Result<Vec<FastPathInputEvent>>>()
+                .ok()?;
+            for event in &mut events {
+                if let FastPathInputEvent::MouseEvent(mouse) = event {
+                    clamp_wheel_rotation(mouse);
+                }
+            }
+            encode_capped(&FastPathInput::new(events).ok()?)
+        }
+        AcceptorPduKind::SlowPathInput
+        | AcceptorPduKind::Synchronize
+        | AcceptorPduKind::Control
+        | AcceptorPduKind::FontList => {
             let share_data_pdu = match kind {
+                AcceptorPduKind::SlowPathInput => {
+                    let mut pdu: InputEventPdu = u.arbitrary().ok()?;
+                    for event in &mut pdu.0 {
+                        if let InputEvent::Mouse(mouse) = event {
+                            clamp_wheel_rotation(mouse);
+                        }
+                    }
+                    ShareDataPdu::Input(pdu)
+                }
                 AcceptorPduKind::Synchronize => ShareDataPdu::Synchronize(u.arbitrary().ok()?),
                 AcceptorPduKind::Control => ShareDataPdu::Control(u.arbitrary().ok()?),
                 _ => ShareDataPdu::FontList(u.arbitrary().ok()?),
@@ -1374,6 +1802,16 @@ fn typed_frame(kind: AcceptorPduKind, checks: &OutputChecks<'_>, u: &mut Unstruc
             send_data_request(initiator_id, channel_id(io_channel_id, u)?, &header)
         }
     }
+}
+
+/// Keeps a generated wheel rotation within [`MousePdu::WHEEL_ROTATION_RANGE`], the range of its 9-bit wire field.
+///
+/// `MousePdu` leaves that range to its callers and only debug-asserts it when encoding.
+fn clamp_wheel_rotation(mouse: &mut MousePdu) {
+    mouse.number_of_wheel_rotation_units = mouse.number_of_wheel_rotation_units.clamp(
+        *MousePdu::WHEEL_ROTATION_RANGE.start(),
+        *MousePdu::WHEEL_ROTATION_RANGE.end(),
+    );
 }
 
 /// Builds the Bitmap Capability Set that both the server and the replayed client send, for a desktop of `size`.
@@ -1412,6 +1850,7 @@ fn encode_capped(pdu: &dyn Encode) -> Option<Vec<u8>> {
     Some(frame)
 }
 
+/// Credentials of the account the client logs on with, which the server lists unless it accepts any credentials.
 fn client_credentials() -> Credentials {
     Credentials {
         username: "user".to_owned(),
@@ -1420,15 +1859,83 @@ fn client_credentials() -> Credentials {
     }
 }
 
-/// Whether `credentials` carry the password of [`client_credentials`] and name its account.
+/// Credentials of the account the client logs on with under [`AcceptorConfig::UNVERIFIED_CREDENTIALS`], which the
+/// server never lists.
+fn unlisted_credentials() -> Credentials {
+    Credentials {
+        username: "guest".to_owned(),
+        password: "guest-password".to_owned(),
+        domain: None,
+    }
+}
+
+/// The accounts the server accepts, unless it accepts any credentials.
+fn listed_accounts(config: AcceptorConfig) -> Vec<Credentials> {
+    let mut accounts = Vec::new();
+    if config.has(AcceptorConfig::CREDENTIAL_LIST) {
+        accounts.push(Credentials {
+            username: "admin".to_owned(),
+            password: "admin-password".to_owned(),
+            domain: None,
+        });
+    }
+    accounts.push(client_credentials());
+    accounts
+}
+
+/// Whether `credentials` carry the password of an account the server lists and name that account.
 ///
-/// Account names compare without regard to ASCII case, and the account has no domain, so only a domain-less user name
-/// that differs at most in case names it.
-fn is_client_account(credentials: &Credentials) -> bool {
-    let expected = client_credentials();
-    credentials.password == expected.password
-        && credentials.domain.is_none()
-        && credentials.username.eq_ignore_ascii_case(&expected.username)
+/// Account names compare without regard to ASCII case, and the listed accounts have no domain, so only a domain-less
+/// user name that differs at most in case names one.
+fn names_listed_account(credentials: &Credentials, config: AcceptorConfig) -> bool {
+    listed_accounts(config).iter().any(|account| {
+        credentials.password == account.password
+            && credentials.domain.is_none()
+            && credentials.username.eq_ignore_ascii_case(&account.username)
+    })
+}
+
+/// The flag that advertises the UDP transport `protocol` names.
+fn transport_flag(protocol: RequestedProtocol) -> MultiTransportFlags {
+    match protocol {
+        RequestedProtocol::UdpFecR => MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR,
+        RequestedProtocol::UdpFecL => MultiTransportFlags::TRANSPORT_TYPE_UDP_FECL,
+    }
+}
+
+/// The size a server honoring the client's desktop size adopts for `requested`: each dimension clamped to
+/// [`MAX_HONORED_DESKTOP_SIZE`], or none when a clamped dimension falls below [`MIN_HONORED_DESKTOP_DIMENSION`].
+fn honored_desktop_size(requested: DesktopSize) -> Option<DesktopSize> {
+    let clamped = DesktopSize {
+        width: requested.width.min(MAX_HONORED_DESKTOP_SIZE.width),
+        height: requested.height.min(MAX_HONORED_DESKTOP_SIZE.height),
+    };
+    (MIN_HONORED_DESKTOP_DIMENSION <= clamped.width && MIN_HONORED_DESKTOP_DIMENSION <= clamped.height)
+        .then_some(clamped)
+}
+
+/// Whether `frame` is a Fast-Path frame: the action field, the low two bits of its first byte, is
+/// FASTPATH_INPUT_ACTION_FASTPATH ([MS-RDPBCGR 2.2.8.1.2]).
+///
+/// [MS-RDPBCGR 2.2.8.1.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/b8e7c588-51cb-455b-bb73-92d480903133
+fn is_fast_path(frame: &[u8]) -> bool {
+    frame.first().is_some_and(|header| header & 0b11 == 0)
+}
+
+/// Whether `frame` carries a Slow-Path Input Event PDU (MS-RDPBCGR 2.2.8.1.1.3) on the I/O channel.
+fn is_slow_path_input(frame: &[u8], io_channel_id: u16) -> bool {
+    decode::<X224<mcs::SendDataRequest<'_>>>(frame).is_ok_and(|request| {
+        request.0.channel_id == io_channel_id
+            && decode::<ShareControlHeader>(request.0.user_data.as_ref()).is_ok_and(|header| {
+                matches!(
+                    header.share_control_pdu,
+                    ShareControlPdu::Data(ShareDataHeader {
+                        share_data_pdu: ShareDataPdu::Input(_),
+                        ..
+                    })
+                )
+            })
+    })
 }
 
 /// Deterministic security cookie and request ID, so the same input always produces the same Initiate Multitransport

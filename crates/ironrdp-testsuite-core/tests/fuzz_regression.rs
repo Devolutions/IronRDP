@@ -342,6 +342,13 @@ fn rdpsec_oracle_handles_frames_certificates_and_mutations() {
     rdpsec(&stream);
 }
 
+// oracle: regression crates/ironrdp-testsuite-core/test_data/fuzz_regression/acceptor_state_machine/mouse_wheel_out_of_range.bin
+// (a typed input frame whose mouse event carries a wheel rotation outside the range `MousePdu` can encode)
+#[test]
+fn check_acceptor_state_machine() {
+    check!(acceptor_state_machine);
+}
+
 // oracle: spec MS-RDPBCGR §1.3.1.1 (each seed passes a valid connection sequence from the state it names on, so the
 // server accepts it)
 #[test]
@@ -352,7 +359,7 @@ fn rdpsec_oracle_handles_frames_certificates_and_mutations() {
 fn acceptor_state_machine_accepts_every_seed() {
     use ironrdp_fuzzing::oracles;
 
-    for config in u8::MIN..=u8::MAX {
+    for config in u16::MIN..=u16::MAX {
         for seed in oracles::acceptor_state_machine_seeds(config) {
             println!("Check {}", seed.name);
             let outcome = oracles::acceptor_state_machine(&seed.bytes);
@@ -374,10 +381,11 @@ fn acceptor_state_machine_holds_for_typed_frames() {
     use ironrdp_fuzzing::oracles::{self, AcceptorFrameMode, AcceptorPduKind};
 
     // A configuration with every option off, two that cover every option between them, and every option on.
-    const CONFIGS: [u8; 4] = [0x00, 0xbb, 0x44, 0xff];
+    const CONFIGS: [u16; 4] = [0x0000, 0x5abb, 0xa544, 0xffff];
 
-    // The client PDUs that each phase of the connection sequence reads, after MS-RDPBCGR 1.3.1.1.
-    fn read_in(state: &str) -> &'static [AcceptorPduKind] {
+    // The client PDUs that each phase of the connection sequence reads, after MS-RDPBCGR 1.3.1.1, and in a
+    // reactivation the input the client sent before it, after MS-RDPBCGR 1.3.1.3.
+    fn read_in(state: &str, reactivation: bool) -> &'static [AcceptorPduKind] {
         match state {
             "InitiationWaitRequest" => &[AcceptorPduKind::ConnectionRequest],
             "BasicSettingsWaitInitial" => &[AcceptorPduKind::ConnectInitial],
@@ -387,6 +395,12 @@ fn acceptor_state_machine_holds_for_typed_frames() {
                 AcceptorPduKind::ChannelJoin,
             ],
             "SecureSettingsExchange" => &[AcceptorPduKind::ClientInfo],
+            "CapabilitiesWaitConfirm" if reactivation => &[
+                AcceptorPduKind::ConfirmActive,
+                AcceptorPduKind::MultitransportResponse,
+                AcceptorPduKind::FastPathInput,
+                AcceptorPduKind::SlowPathInput,
+            ],
             "CapabilitiesWaitConfirm" => &[AcceptorPduKind::ConfirmActive, AcceptorPduKind::MultitransportResponse],
             "ConnectionFinalization" => &[
                 AcceptorPduKind::Synchronize,
@@ -403,13 +417,13 @@ fn acceptor_state_machine_holds_for_typed_frames() {
             .into_iter()
             .filter_map(|seed| Some((seed.outcome.takeover?, seed)));
         for (takeover, seed) in seeds {
-            let (header, rest) = seed.bytes.split_at(2);
+            let (header, rest) = seed.bytes.split_at(3);
             let modes = [
                 (
                     AcceptorFrameMode::TYPED | AcceptorFrameMode::ANY_KIND,
                     &AcceptorPduKind::ALL[..],
                 ),
-                (AcceptorFrameMode::TYPED, read_in(takeover.state)),
+                (AcceptorFrameMode::TYPED, read_in(takeover.state, takeover.reactivation)),
             ];
             for (mode, expected) in modes {
                 let input = |first: u8, second: u8| {
