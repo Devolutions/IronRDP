@@ -98,7 +98,7 @@ pub async fn connect_finalize_with_multitransport<S, N, H>(
     server_name: ServerName,
     server_public_key: Vec<u8>,
     kerberos_config: Option<KerberosConfig>,
-    multitransport_handler: H,
+    mut multitransport_handler: H,
 ) -> ConnectorResult<ConnectionOutcome>
 where
     S: FramedRead + FramedWrite,
@@ -116,7 +116,7 @@ where
         server_name,
         server_public_key,
         kerberos_config,
-        WithoutData(multitransport_handler),
+        async move |request, _data, soft_sync| multitransport_handler(request, soft_sync).await,
     ))
     .await
 }
@@ -141,7 +141,7 @@ pub async fn connect_finalize_with_multitransport_data<S, N, H>(
     server_name: ServerName,
     server_public_key: Vec<u8>,
     kerberos_config: Option<KerberosConfig>,
-    multitransport_handler: H,
+    mut multitransport_handler: H,
 ) -> ConnectorResult<ConnectionOutcome>
 where
     S: FramedRead + FramedWrite,
@@ -160,68 +160,16 @@ where
         server_name,
         server_public_key,
         kerberos_config,
-        WithData(multitransport_handler),
+        async move |request, data, soft_sync| {
+            let data = data.ok_or_else(|| general_err!("multitransport is pending without its request data"))?;
+            multitransport_handler(request, data, soft_sync).await
+        },
     ))
     .await
 }
 
-/// The handler of a multitransport finalization; it gets the request body, or `None` when the connector did not keep
-/// it.
-///
-/// The two finalizations wrap their handler in a type of their own rather than in an async closure that borrows it:
-/// rustc cannot prove such a closure's future `Send` for every lifetime, so the finalization future would not be `Send`.
-trait MultitransportHandler {
-    async fn handle(
-        &mut self,
-        request: ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
-        data: Option<Vec<u8>>,
-        soft_sync: bool,
-    ) -> ConnectorResult<ironrdp_connector::MultitransportResult>;
-}
-
-/// A handler that does not take the request body.
-struct WithoutData<H>(H);
-
-impl<H> MultitransportHandler for WithoutData<H>
-where
-    H: AsyncFnMut(
-        ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
-        bool,
-    ) -> ConnectorResult<ironrdp_connector::MultitransportResult>,
-{
-    async fn handle(
-        &mut self,
-        request: ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
-        _data: Option<Vec<u8>>,
-        soft_sync: bool,
-    ) -> ConnectorResult<ironrdp_connector::MultitransportResult> {
-        (self.0)(request, soft_sync).await
-    }
-}
-
-/// A handler that takes the request body, and fails without it.
-struct WithData<H>(H);
-
-impl<H> MultitransportHandler for WithData<H>
-where
-    H: AsyncFnMut(
-        ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
-        Vec<u8>,
-        bool,
-    ) -> ConnectorResult<ironrdp_connector::MultitransportResult>,
-{
-    async fn handle(
-        &mut self,
-        request: ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
-        data: Option<Vec<u8>>,
-        soft_sync: bool,
-    ) -> ConnectorResult<ironrdp_connector::MultitransportResult> {
-        let data = data.ok_or_else(|| general_err!("multitransport is pending without its request data"))?;
-        (self.0)(request, data, soft_sync).await
-    }
-}
-
-/// Shared body of the two multitransport finalizations.
+/// Shared body of the two multitransport finalizations; the handler gets the request body, or `None` when the
+/// connector did not keep it.
 #[expect(
     clippy::too_many_arguments,
     reason = "extends the established connection-finalization API with a multitransport callback"
@@ -239,7 +187,11 @@ async fn finalize_with_multitransport<S, N, H>(
 where
     S: FramedRead + FramedWrite,
     N: NetworkClient,
-    H: MultitransportHandler,
+    H: AsyncFnMut(
+        ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
+        Option<Vec<u8>>,
+        bool,
+    ) -> ConnectorResult<ironrdp_connector::MultitransportResult>,
 {
     let mut buf = WriteBuf::new();
 
@@ -271,7 +223,7 @@ where
             let soft_sync = connector
                 .multitransport_soft_sync_negotiated()
                 .ok_or_else(|| general_err!("multitransport is pending without Soft-Sync state"))?;
-            let result = match multitransport_handler.handle(request, request_data, soft_sync).await {
+            let result = match multitransport_handler(request, request_data, soft_sync).await {
                 Ok(result) => result,
                 Err(error) => {
                     if let Err(response_error) = complete_multitransport(
