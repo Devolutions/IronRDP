@@ -2,11 +2,10 @@
 
 use std::borrow::Cow;
 
-use ironrdp_egfx::compositor::Compositor;
+use ironrdp_egfx::compositor::{Compositor, MAX_COMPOSITOR_BYTES};
 use ironrdp_egfx::pdu::{Color, PixelFormat, Point};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 
-const MAX_COMPOSITOR_BYTES: usize = 256 * 1024 * 1024;
 const DESCRIPTOR_BYTES: usize = Compositor::DESCRIPTOR_BYTES;
 
 fn rect(left: u16, top: u16, right: u16, bottom: u16) -> ExclusiveRectangle {
@@ -546,7 +545,7 @@ fn freed_cache_space_preserves_a_borrowed_strip_before_the_next_write() {
     assert_eq!(updates[0].data, [1; 48]);
     assert_eq!(updates[1].region, rect(14, 0, 22, 1));
     assert_eq!(updates[1].data, [2; 32]);
-    assert_eq!(c.allocated_bytes(), MAX_COMPOSITOR_BYTES - 92 + DESCRIPTOR_BYTES);
+    assert_snapshots_returned_once(&mut c);
 }
 
 // oracle: mutant recovering a strip prevents the next write from recording damage.
@@ -598,9 +597,14 @@ fn a_reset_cannot_reclaim_a_discarded_snapshot_twice() {
     let mut c = after_tile_eviction(12);
     c.apply_bitmap(1, &rect(0, 0, 12, 1), &[3; 48]);
     c.reset(24, 1);
+    assert_snapshots_returned_once(&mut c);
+}
 
+// oracle: mutant a drain or reset releases optional pixels but a later reservation can reclaim them again.
+fn assert_snapshots_returned_once(c: &mut Compositor) {
     // Eviction left 92 bytes and the unfinished frame still needs its descriptor.
     let available = 92 - DESCRIPTOR_BYTES;
+    assert_eq!(c.allocated_bytes(), MAX_COMPOSITOR_BYTES - available);
     assert!(!c.reserve_for_surface(1, available + 1));
     assert!(c.reserve_for_surface(1, available));
 }
@@ -617,7 +621,7 @@ fn refusing_an_oversized_tile_preserves_recovered_pixels() {
     assert_eq!(views.next().unwrap().data.as_ref(), [2; 32]);
     assert!(views.next().is_none());
     drop(views);
-    assert_eq!(c.allocated_bytes(), MAX_COMPOSITOR_BYTES - 92 + DESCRIPTOR_BYTES);
+    assert_snapshots_returned_once(&mut c);
 }
 
 // oracle: mutant letting borrowed rows exhaust the work limit before an admitted final pixel.

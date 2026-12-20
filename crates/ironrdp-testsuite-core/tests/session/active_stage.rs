@@ -347,6 +347,7 @@ fn pipeline_after_first_frame() -> ironrdp_egfx::client::GraphicsPipelineClient 
 
 /// An external pipeline uses `composite_graphics_pipeline` to update the image.
 /// The reset resizes the image before the frame paints it.
+// oracle: spec MS-RDPEGFX 3.3.5.4 sets the fill color and 3.3.5.12 maps the completed region onto the output.
 #[test]
 fn composite_graphics_pipeline_follows_a_reset_then_paints_the_frame() {
     use ironrdp_session::composite_graphics_pipeline;

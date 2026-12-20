@@ -49,6 +49,7 @@ const MAX_OUTPUT_DIM: u16 = 32766;
 /// legitimately keep a handful of those plus an offscreen cache, so this leaves
 /// room for roughly eight full-screen 4K canvases while making the 1 GiB
 /// single-surface case (16384*16384*4) impossible to reach.
+#[cfg_attr(feature = "__test", visibility::make(pub))]
 const MAX_COMPOSITOR_BYTES: usize = 256 * 1024 * 1024;
 
 /// A rectangular region of the graphics output whose pixels changed within a frame.
@@ -1082,6 +1083,7 @@ impl Compositor {
         // Optional views may only use spare work.
         // Even overlapping requests must leave room for all the repaints admitted in wire order.
         let mut spare = MAX_COMPOSITOR_BYTES.saturating_sub(bytes + reserved);
+        let mut reported_drop = false;
         let owned = snapshots.into_iter().map(|Snapshot { update, .. }| OutputView {
             stride: usize::from(update.region.right - update.region.left) * BYTES_PER_PIXEL,
             region: update.region,
@@ -1094,10 +1096,17 @@ impl Compositor {
             let (mapping, region, len) = surface.project(&dirty.rect, width, height)?;
             let unscaled = surface.unscaled(mapping);
             if !Self::spend_snapshot(&mut reserved, len) {
-                if !unscaled {
+                if !unscaled || spare < len {
+                    if !reported_drop {
+                        debug!(
+                            len,
+                            spare, unscaled, "Skipped an output view after exhausting the frame budget"
+                        );
+                        reported_drop = true;
+                    }
                     return None;
                 }
-                spare = spare.checked_sub(len)?;
+                spare -= len;
             }
             let w = usize::from(region.right - region.left);
             let h = usize::from(region.bottom - region.top);
@@ -2646,6 +2655,7 @@ mod tests {
         c.create_surface(1, 2048, 2048, PixelFormat::XRgb);
         c.map_surface(1, 2048, 2048);
         c.end_frame();
+        // oracle: spec MS-RDPEGFX 3.3.5.12 commits updated mapped surfaces on EndFrame.
         assert!(
             !c.committed.is_empty(),
             "the mapped surface must have committed a delta"
