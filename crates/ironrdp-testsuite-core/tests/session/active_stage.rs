@@ -281,20 +281,15 @@ fn reset_graphics_clips_a_hotspot_cursor_to_one_pixel() {
     assert_eq!(image.data(), &[0xFF, 0xFF, 0xFF, 0]);
 }
 
-/// A pipeline run outside `ActiveStage` (say, on a thread of its own) is
-/// composited by `composite_graphics_pipeline` the way `ActiveStage` composites
-/// its own: the reset resizes the image, and the frame's fill lands in it.
-#[test]
-fn composite_graphics_pipeline_follows_a_reset_then_paints_the_frame() {
+fn pipeline_after_first_frame() -> ironrdp_egfx::client::GraphicsPipelineClient {
     use ironrdp_core::encode_vec;
     use ironrdp_dvc::DvcProcessor as _;
     use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
     use ironrdp_egfx::pdu::{
-        Codec1Type, Color, CreateSurfacePdu, EndFramePdu, GfxPdu, MapSurfaceToOutputPdu, PixelFormat as GfxPixelFormat,
-        ResetGraphicsPdu, SolidFillPdu, StartFramePdu, Timestamp, WireToSurface1Pdu,
+        Color, CreateSurfacePdu, EndFramePdu, GfxPdu, MapSurfaceToOutputPdu, PixelFormat as GfxPixelFormat,
+        ResetGraphicsPdu, SolidFillPdu, StartFramePdu, Timestamp,
     };
     use ironrdp_graphics::zgfx::wrap_uncompressed;
-    use ironrdp_session::composite_graphics_pipeline;
 
     struct Handler;
     impl GraphicsPipelineHandler for Handler {}
@@ -347,6 +342,17 @@ fn composite_graphics_pipeline_follows_a_reset_then_paints_the_frame() {
             .expect("process PDU");
     }
 
+    gfx
+}
+
+/// A pipeline run outside `ActiveStage` (say, on a thread of its own) is
+/// composited by `composite_graphics_pipeline` the way `ActiveStage` composites
+/// its own: the reset resizes the image, and the frame's fill lands in it.
+#[test]
+fn composite_graphics_pipeline_follows_a_reset_then_paints_the_frame() {
+    use ironrdp_session::composite_graphics_pipeline;
+
+    let mut gfx = pipeline_after_first_frame();
     let mut image = DecodedImage::new(PixelFormat::RgbA32, 2, 2);
     let composited = composite_graphics_pipeline(&mut gfx, &mut image).expect("composite");
     assert!(composited.reset);
@@ -361,8 +367,24 @@ fn composite_graphics_pipeline_follows_a_reset_then_paints_the_frame() {
 
     let again = composite_graphics_pipeline(&mut gfx, &mut image).expect("composite again");
     assert!(!again.reset && again.region.is_none(), "drained output came back");
+}
 
-    // oracle: reference paint red, green and blue rows at the bottom right.
+// oracle: spec MS-RDPEGFX §2.2.2.1 (uncompressed pixels are in left-to-right, top-to-bottom order).
+// oracle: mutant copy padding from the surface into the next row or demand it after the last row.
+#[test]
+fn composite_graphics_pipeline_applies_strided_partial_frames() {
+    use ironrdp_core::encode_vec;
+    use ironrdp_dvc::DvcProcessor as _;
+    use ironrdp_egfx::pdu::{
+        Codec1Type, EndFramePdu, GfxPdu, PixelFormat as GfxPixelFormat, StartFramePdu, Timestamp, WireToSurface1Pdu,
+    };
+    use ironrdp_graphics::zgfx::wrap_uncompressed;
+    use ironrdp_session::composite_graphics_pipeline;
+
+    let mut gfx = pipeline_after_first_frame();
+    let mut image = DecodedImage::new(PixelFormat::RgbA32, 2, 2);
+    composite_graphics_pipeline(&mut gfx, &mut image).expect("composite first frame");
+
     // Mapping the surface dirtied the whole first frame.
     // The second frame has padding between rows and none after the last pixel.
     let mut expected = image.data().to_vec();

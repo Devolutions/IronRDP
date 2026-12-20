@@ -1,6 +1,7 @@
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_session::image::DecodedImage;
+use proptest::prelude::*;
 
 fn pixel(image: &DecodedImage, x: usize, y: usize) -> [u8; 4] {
     let offset = (y * usize::from(image.width()) + x) * 4;
@@ -104,4 +105,41 @@ fn a_strided_region_omits_the_last_rows_padding() {
         .expect("only the first row is padded");
     let pixels = [[1; 4], [2; 4], [3; 4], [4; 4], [5; 4], [6; 4]];
     assert_eq!(image.data(), pixels.as_flattened());
+}
+
+proptest! {
+    // oracle: mutant an aligned fast path or an odd stride copies padding as pixels.
+    // The packed path needs neither a stride nor a padded last row.
+    #[test]
+    fn strided_pixels_match_packed_pixels(
+        (width, height, pixels) in (1u16..=32, 1u16..=24).prop_flat_map(|(w,h)| {
+            (Just(w), Just(h), prop::collection::vec(any::<u8>(), usize::from(w) * usize::from(h) * 4))
+        }),
+        padding in 0usize..=32,
+        left in 0u16..=4,
+        top in 0u16..=4,
+        format in prop::sample::select(vec![PixelFormat::RgbA32, PixelFormat::BgrA32,
+            PixelFormat::ARgb32, PixelFormat::XBgr32]),
+    ) {
+        let region = InclusiveRectangle {
+            left,
+            top,
+            right: left + width - 1,
+            bottom: top + height - 1,
+        };
+        let row_bytes = usize::from(width) * 4;
+        let mut padded = Vec::new();
+        for row in pixels.chunks_exact(row_bytes) {
+            if !padded.is_empty() {
+                padded.extend(core::iter::repeat_n(0xa5, padding));
+            }
+            padded.extend_from_slice(row);
+        }
+        let mut packed_image = DecodedImage::new(format, width + left + 1, height + top + 1);
+        let mut strided_image = DecodedImage::new(format, width + left + 1, height + top + 1);
+        let expected = packed_image.apply_rgba32(&pixels, &region, false).unwrap();
+        let actual = strided_image.apply_rgba32_strided(&padded, &region, row_bytes + padding).unwrap();
+        prop_assert_eq!(actual, expected);
+        prop_assert_eq!(strided_image.data(), packed_image.data());
+    }
 }
