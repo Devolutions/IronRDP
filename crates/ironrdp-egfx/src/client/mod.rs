@@ -766,11 +766,10 @@ impl GraphicsPipelineClient {
         self.compositor.drain_output()
     }
 
-    /// Drain completed desktop updates in paint order, borrowing unscaled
-    /// surface pixels when possible. Each view describes its own row stride.
+    /// Drain completed desktop updates in paint order, borrowing unscaled surface pixels when possible.
+    /// Each view describes its own row stride.
     /// Drain promptly after each batch.
-    /// If another command needs to overwrite a surface first, only the regions
-    /// that fit as copies in the compositor budget can survive that write.
+    /// Only regions that fit in the snapshot budget survive a subsequent write to their surface.
     /// Dropping the iterator discards all remaining updates.
     pub fn drain_output_views(&mut self) -> impl Iterator<Item = OutputView<'_>> {
         self.compositor.drain_output_views()

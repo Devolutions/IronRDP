@@ -3338,6 +3338,7 @@ dependencies = [
  "ironrdp-pdu",
  "openh264",
  "tracing",
+ "visibility",
  "yuv",
 ]
 

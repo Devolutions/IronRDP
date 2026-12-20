@@ -345,9 +345,8 @@ fn pipeline_after_first_frame() -> ironrdp_egfx::client::GraphicsPipelineClient 
     gfx
 }
 
-/// A pipeline run outside `ActiveStage` (say, on a thread of its own) is
-/// composited by `composite_graphics_pipeline` the way `ActiveStage` composites
-/// its own: the reset resizes the image, and the frame's fill lands in it.
+/// An external pipeline uses `composite_graphics_pipeline` to update the image.
+/// The reset resizes the image before the frame paints it.
 #[test]
 fn composite_graphics_pipeline_follows_a_reset_then_paints_the_frame() {
     use ironrdp_session::composite_graphics_pipeline;

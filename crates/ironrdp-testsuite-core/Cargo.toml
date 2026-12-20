@@ -29,7 +29,7 @@ array-concat = "0.5"
 expect-test = "1"
 ironrdp-cliprdr.path = "../ironrdp-cliprdr"
 ironrdp-core.path = "../ironrdp-core"
-ironrdp-egfx.path = "../ironrdp-egfx"
+ironrdp-egfx = { path = "../ironrdp-egfx", features = ["__test"] }
 ironrdp-pdu.path = "../ironrdp-pdu"
 ironrdp-svc.path = "../ironrdp-svc"
 paste = "1"

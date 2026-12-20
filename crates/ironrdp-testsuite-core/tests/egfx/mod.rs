@@ -5,6 +5,7 @@ mod avc444;
 mod capabilities;
 mod client;
 mod codecs;
+mod compositor;
 #[cfg(feature = "openh264-bundled")]
 mod decode;
 mod decoded_frame;
