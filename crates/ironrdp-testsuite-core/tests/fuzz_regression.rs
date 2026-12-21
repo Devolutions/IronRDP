@@ -452,8 +452,9 @@ fn acceptor_state_machine_holds_for_typed_frames() {
 
     // The client PDUs that each phase of the connection sequence reads, after MS-RDPBCGR 1.3.1.1, and in a
     // reactivation the input the client sent before it, after MS-RDPBCGR 1.3.1.3.
-    // The client may send input once it has sent its Confirm Active (MS-RDPBCGR 1.3.1.1), and its Initiate Multitransport
-    // Response may still arrive during finalization (MS-RDPBCGR 3.2.5.15.1).
+    // The client may send input once it has sent its Confirm Active (MS-RDPBCGR 1.3.1.1).
+    // The acceptor also tolerates an Initiate Multitransport Response that arrives during finalization, a timing
+    // MS-RDPBCGR 3.2.5.15.1 leaves open.
     fn read_in(state: &str, reactivation: bool) -> &'static [AcceptorPduKind] {
         match state {
             "InitiationWaitRequest" => &[AcceptorPduKind::ConnectionRequest],

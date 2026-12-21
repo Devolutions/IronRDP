@@ -1651,8 +1651,8 @@ impl AcceptorPduKind {
                 Self::SlowPathInput,
             ],
             "CapabilitiesWaitConfirm" => &[Self::ConfirmActive, Self::MultitransportResponse],
-            // The client may send input once it has sent its Confirm Active, and its Initiate Multitransport Response may
-            // still arrive during finalization.
+            // The client may send input once it has sent its Confirm Active.
+            // The acceptor also tolerates an Initiate Multitransport Response that arrives during finalization.
             "ConnectionFinalization" => &[
                 Self::Synchronize,
                 Self::Control,
