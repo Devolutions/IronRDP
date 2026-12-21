@@ -129,6 +129,7 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
             accepted: false,
             takeover: None,
             typed_frames: Vec::new(),
+            stepped_typed_frames: Vec::new(),
         };
     };
     let mut stream = stream;
@@ -160,6 +161,7 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
     // Where the fuzzer input took over from the replayed handshake.
     let mut takeover: Option<Takeover> = None;
     let mut typed_frames = Vec::new();
+    let mut stepped_typed_frames = Vec::new();
 
     let mut acceptor = Acceptor::new(
         SecurityProtocol::SSL,
@@ -412,7 +414,7 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
         };
         stream = rest;
 
-        let frame = if mode & AcceptorFrameMode::TYPED == 0 {
+        let (frame, typed_kind) = if mode & AcceptorFrameMode::TYPED == 0 {
             // Frame the stream the way the server's I/O driver does: a PDU the hint does not match is read and
             // dropped, and a stream that ends mid-PDU leaves the acceptor waiting for more bytes.
             let Ok(Some((matched, length @ 1..))) = hint.find_size(stream) else {
@@ -425,7 +427,7 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
             if !matched {
                 continue;
             }
-            Cow::Borrowed(frame)
+            (Cow::Borrowed(frame), None)
         } else {
             let [length_low, length_high, rest @ ..] = stream else {
                 break false;
@@ -446,18 +448,20 @@ pub fn acceptor_state_machine(data: &[u8]) -> AcceptorOutcome {
                 continue;
             };
             typed_frames.push(kind);
-            Cow::Owned(frame)
+            (Cow::Owned(frame), Some(kind))
         };
 
         if !checked_step(&mut acceptor, &mut checks, &mut output, Some(&frame)) {
             break false;
         }
+        stepped_typed_frames.extend(typed_kind);
     };
 
     return AcceptorOutcome {
         accepted,
         takeover,
         typed_frames,
+        stepped_typed_frames,
     };
 
     /// Runs one acceptor step and checks the output and state transition.
@@ -880,6 +884,8 @@ pub struct AcceptorOutcome {
     pub takeover: Option<Takeover>,
     /// The kind of each typed frame the acceptor was stepped with, in order.
     pub typed_frames: Vec<AcceptorPduKind>,
+    /// The kind of each typed frame the acceptor stepped without an error, in order.
+    pub stepped_typed_frames: Vec<AcceptorPduKind>,
 }
 
 /// Acceptor state that waited for input when the replayed handshake ran out.
@@ -939,6 +945,7 @@ pub fn acceptor_state_machine_seeds(config: u16) -> Vec<AcceptorSeed> {
                     accepted: true,
                     takeover: Some(Takeover { reactivation, state }),
                     typed_frames: Vec::new(),
+                    stepped_typed_frames: Vec::new(),
                 },
                 bytes,
             }
@@ -949,6 +956,7 @@ pub fn acceptor_state_machine_seeds(config: u16) -> Vec<AcceptorSeed> {
             accepted: true,
             takeover: None,
             typed_frames: Vec::new(),
+            stepped_typed_frames: Vec::new(),
         },
         bytes: config_byte(frames.len()).to_vec(),
     };
@@ -1688,6 +1696,22 @@ fn typed_frame(kind: AcceptorPduKind, checks: &OutputChecks<'_>, u: &mut Unstruc
     };
     let channel_id =
         |expected: u16, u: &mut Unstructured<'_>| if correlate { Some(expected) } else { u.arbitrary().ok() };
+    // Wraps a Share Data PDU generated before the headers, so the headers read the bytes after it.
+    let share_data_frame = |share_data_pdu: ShareDataPdu, u: &mut Unstructured<'_>| {
+        let mut data_header: ShareDataHeader = u.arbitrary().ok()?;
+        data_header.share_data_pdu = share_data_pdu;
+        if correlate {
+            data_header.stream_priority = StreamPriority::Undefined;
+            data_header.compression_flags = CompressionFlags::empty();
+            data_header.compression_type = CompressionType::K8;
+        }
+        let header = ShareControlHeader {
+            share_id,
+            pdu_source: initiator_id,
+            share_control_pdu: ShareControlPdu::Data(data_header),
+        };
+        send_data_request(initiator_id, channel_id(io_channel_id, u)?, &header)
+    };
 
     match kind {
         AcceptorPduKind::ConnectionRequest => {
@@ -1783,38 +1807,18 @@ fn typed_frame(kind: AcceptorPduKind, checks: &OutputChecks<'_>, u: &mut Unstruc
             }
             encode_capped(&FastPathInput::new(events).ok()?)
         }
-        AcceptorPduKind::SlowPathInput
-        | AcceptorPduKind::Synchronize
-        | AcceptorPduKind::Control
-        | AcceptorPduKind::FontList => {
-            let share_data_pdu = match kind {
-                AcceptorPduKind::SlowPathInput => {
-                    let mut pdu: InputEventPdu = u.arbitrary().ok()?;
-                    for event in &mut pdu.0 {
-                        if let InputEvent::Mouse(mouse) = event {
-                            clamp_wheel_rotation(mouse);
-                        }
-                    }
-                    ShareDataPdu::Input(pdu)
+        AcceptorPduKind::SlowPathInput => {
+            let mut pdu: InputEventPdu = u.arbitrary().ok()?;
+            for event in &mut pdu.0 {
+                if let InputEvent::Mouse(mouse) = event {
+                    clamp_wheel_rotation(mouse);
                 }
-                AcceptorPduKind::Synchronize => ShareDataPdu::Synchronize(u.arbitrary().ok()?),
-                AcceptorPduKind::Control => ShareDataPdu::Control(u.arbitrary().ok()?),
-                _ => ShareDataPdu::FontList(u.arbitrary().ok()?),
-            };
-            let mut data_header: ShareDataHeader = u.arbitrary().ok()?;
-            data_header.share_data_pdu = share_data_pdu;
-            if correlate {
-                data_header.stream_priority = StreamPriority::Undefined;
-                data_header.compression_flags = CompressionFlags::empty();
-                data_header.compression_type = CompressionType::K8;
             }
-            let header = ShareControlHeader {
-                share_id,
-                pdu_source: initiator_id,
-                share_control_pdu: ShareControlPdu::Data(data_header),
-            };
-            send_data_request(initiator_id, channel_id(io_channel_id, u)?, &header)
+            share_data_frame(ShareDataPdu::Input(pdu), u)
         }
+        AcceptorPduKind::Synchronize => share_data_frame(ShareDataPdu::Synchronize(u.arbitrary().ok()?), u),
+        AcceptorPduKind::Control => share_data_frame(ShareDataPdu::Control(u.arbitrary().ok()?), u),
+        AcceptorPduKind::FontList => share_data_frame(ShareDataPdu::FontList(u.arbitrary().ok()?), u),
     }
 }
 

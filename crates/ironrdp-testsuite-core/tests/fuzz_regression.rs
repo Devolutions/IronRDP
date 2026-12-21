@@ -381,6 +381,9 @@ proptest::proptest! {
     }
 }
 
+/// Acceptor configurations with every option off, two that cover every option between them, and every option on.
+const ACCEPTOR_CONFIGS: [u16; 4] = [0x0000, 0x5abb, 0xa544, 0xffff];
+
 // oracle: mutant acceptor that panics, or breaks one of the per-step checks of the oracle, on a well-formed client PDU
 // of any kind (each check inside the oracle carries its own marker)
 #[test]
@@ -391,10 +394,7 @@ proptest::proptest! {
 fn acceptor_state_machine_holds_for_typed_frames() {
     use ironrdp_fuzzing::oracles::{self, AcceptorFrameMode, AcceptorPduKind};
 
-    // A configuration with every option off, two that cover every option between them, and every option on.
-    const CONFIGS: [u16; 4] = [0x0000, 0x5abb, 0xa544, 0xffff];
-
-    for config in CONFIGS {
+    for config in ACCEPTOR_CONFIGS {
         // The full-replay seed reads no fuzzer input, so only the takeover seeds can carry a typed frame.
         let seeds = oracles::acceptor_state_machine_seeds(config)
             .into_iter()
@@ -422,8 +422,12 @@ fn acceptor_state_machine_holds_for_typed_frames() {
                 let kinds: Vec<_> = (u8::MIN..=u8::MAX)
                     .flat_map(|first| oracles::acceptor_state_machine(&input(first, 0)).typed_frames)
                     .collect();
-                // oracle: spec MS-RDPBCGR §1.3.1.1 (the client PDUs the takeover state reads; mutant typed frame
-                // builder that never yields a PDU of some kind, or reads the kind from a byte other than the first)
+                // oracle: spec MS-RDPBCGR §1.3.1.1 and §1.3.1.3 (the client PDUs the takeover state reads, apart from
+                // the Initiate Multitransport Response during finalization)
+                // oracle: mutant PDU table that no longer offers the Initiate Multitransport Response during
+                // finalization, which the acceptor tolerates there and MS-RDPBCGR §3.2.5.15.1 leaves open
+                // oracle: mutant typed frame builder that never yields a PDU of some kind, or reads the kind from a
+                // byte other than the first
                 for kind in expected {
                     assert!(
                         kinds.contains(kind),
@@ -481,6 +485,65 @@ fn acceptor_state_machine_holds_for_typed_frames() {
                 AcceptorPduKind::SlowPathInput,
             ],
             state => panic!("no client PDU is listed for {state}"),
+        }
+    }
+}
+
+// oracle: spec MS-RDPBCGR §1.3.1.1 (the client PDUs that continue the connection sequence from each takeover state)
+// oracle: mutant typed frame builder that stops carrying the credentials or the Info Packet flag the server expects,
+// so that the acceptor rejects every typed Client Info PDU
+#[test]
+fn acceptor_state_machine_steps_correlated_typed_frames() {
+    use ironrdp_fuzzing::oracles::{self, AcceptorConfig, AcceptorFrameMode, AcceptorPduKind};
+
+    for config in ACCEPTOR_CONFIGS {
+        let multitransport = AcceptorConfig::MESSAGE_CHANNEL | AcceptorConfig::MULTITRANSPORT;
+        let requests_multitransport = config & multitransport == multitransport;
+        let seeds = oracles::acceptor_state_machine_seeds(config)
+            .into_iter()
+            .filter_map(|seed| Some((seed.outcome.takeover?, seed)));
+        for (takeover, seed) in seeds {
+            let next: &[AcceptorPduKind] = match takeover.state {
+                "InitiationWaitRequest" => &[AcceptorPduKind::ConnectionRequest],
+                "BasicSettingsWaitInitial" => &[AcceptorPduKind::ConnectInitial],
+                // When both sides support skipping the channel joins, the Attach User Confirm ends the phase.
+                "ChannelConnection" if config & AcceptorConfig::SKIP_CHANNEL_JOIN != 0 => {
+                    &[AcceptorPduKind::ErectDomain, AcceptorPduKind::AttachUser]
+                }
+                "ChannelConnection" => &[
+                    AcceptorPduKind::ErectDomain,
+                    AcceptorPduKind::AttachUser,
+                    AcceptorPduKind::ChannelJoin,
+                ],
+                "SecureSettingsExchange" => &[AcceptorPduKind::ClientInfo],
+                // The server sends its Initiate Multitransport Request before its Demand Active, so the response can
+                // come first.
+                "CapabilitiesWaitConfirm" if requests_multitransport && !takeover.reactivation => {
+                    &[AcceptorPduKind::MultitransportResponse, AcceptorPduKind::ConfirmActive]
+                }
+                "CapabilitiesWaitConfirm" => &[AcceptorPduKind::ConfirmActive],
+                "ConnectionFinalization" => &[AcceptorPduKind::Synchronize],
+                state => panic!("no client PDU is listed for {state}"),
+            };
+
+            let header = &seed.bytes[..3];
+            // A chunk whose second byte is 0 and whose other bytes run out builds a frame with the values the server
+            // expects, of the kind the first byte selects.
+            let frame = |first: u8| [AcceptorFrameMode::TYPED, 4, 0, first, 0, 0, 0];
+            let mut input = header.to_vec();
+            for kind in next {
+                let first = (u8::MIN..=u8::MAX)
+                    .find(|&first| {
+                        let mut probe = input.clone();
+                        probe.extend(frame(first));
+                        oracles::acceptor_state_machine(&probe).typed_frames.last() == Some(kind)
+                    })
+                    .unwrap_or_else(|| panic!("{} never builds a typed {kind:?}", seed.name));
+                input.extend(frame(first));
+            }
+
+            let outcome = oracles::acceptor_state_machine(&input);
+            assert_eq!(outcome.stepped_typed_frames, next, "{}", seed.name);
         }
     }
 }
