@@ -3,7 +3,18 @@ use winit::keyboard::KeyCode;
 #[cfg(windows)]
 use winit::{keyboard::PhysicalKey, platform::scancode::PhysicalKeyExtScancode as _};
 
+/// Modifier keys whose state is forwarded from `ModifiersChanged` instead of `KeyboardInput`.
 pub(crate) fn is_modifier(key_code: KeyCode) -> bool {
+    // On Windows, winit hides AltGr from `ModifiersChanged`: with an AltGr layout, holding right Alt
+    // clears both CONTROL and ALT (see `get_agnostic_mods`). If right Alt were treated as a modifier
+    // here, the remote session would never see AltGr and would receive e.g. `q` instead of `@` on a
+    // German layout. Forward right Alt as an ordinary (extended) key instead, so the server's own
+    // layout handling turns it into AltGr.
+    #[cfg(windows)]
+    if key_code == KeyCode::AltRight {
+        return false;
+    }
+
     matches!(
         key_code,
         KeyCode::ShiftLeft
@@ -30,6 +41,12 @@ pub(crate) fn map_key_code(key_code: KeyCode) -> Option<(Scancode, bool)> {
 
         // Korean Lang1 and Lang2 are reported only on release, so flag their required make synthesis.
         return Some((scancode, matches!(native_scancode, 0xE0F1 | 0xE0F2)));
+    }
+
+    // Right Alt (AltGr) is the extended Alt scancode; see `is_modifier` for why it reaches this point.
+    #[cfg(windows)]
+    if key_code == KeyCode::AltRight {
+        return Some((Scancode::from_u8(true, 0x38), false));
     }
 
     Some((map_standard_key_code(key_code)?, false))
