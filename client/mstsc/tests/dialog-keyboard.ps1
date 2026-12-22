@@ -1,9 +1,7 @@
 param([Parameter(Mandatory)][string]$Executable)
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 Add-Type @'
 using System;
-using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 public static class DialogKeyboard {
@@ -11,38 +9,75 @@ public static class DialogKeyboard {
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback, IntPtr parameter);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint process);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder name, int size);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder text, int size);
+    [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr dialog, int id);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint message, IntPtr wparam, IntPtr lparam);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h, uint message, IntPtr wparam, StringBuilder lparam);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h, uint message, IntPtr wparam, string lparam);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint message, IntPtr wparam, IntPtr lparam);
     [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint tid, ref GUITHREADINFO info);
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct GUITHREADINFO {
+        public uint cbSize, flags;
+        public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret;
+        public RECT rcCaret;
+    }
+    public static IntPtr Focused(uint tid) {
+        var info = new GUITHREADINFO { cbSize = (uint)Marshal.SizeOf<GUITHREADINFO>() };
+        return GetGUIThreadInfo(tid, ref info) ? info.hwndFocus : IntPtr.Zero;
+    }
+    public static string ClassOf(IntPtr h) {
+        var name = new StringBuilder(128);
+        GetClassName(h, name, 128);
+        return name.ToString();
+    }
+    public static string TextOf(IntPtr h) {
+        var text = new StringBuilder(256);
+        SendMessage(h, 0x000D, (IntPtr)text.Capacity, text);
+        return text.ToString();
+    }
     public static IntPtr Dialog(int process) {
         IntPtr found = IntPtr.Zero;
         EnumWindows((h, p) => {
             GetWindowThreadProcessId(h, out uint owner);
-            var name = new StringBuilder(128);
-            GetClassName(h, name, 128);
-            if (owner == process && name.ToString() == "#32770") found = h;
+            if (owner == process && ClassOf(h) == "#32770") found = h;
             return true;
         }, IntPtr.Zero);
         return found;
     }
+    public static IntPtr FindButtonByName(IntPtr dialog, string label) {
+        IntPtr found = IntPtr.Zero;
+        EnumChildWindows(dialog, (h, p) => {
+            if (ClassOf(h) == "Button" && TextOf(h) == label) { found = h; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc callback, IntPtr parameter);
 }
 '@
 
+$tabNames = @('General', 'Display', 'Local Resources', 'Experience', 'Advanced')
+
 function Assert-Focus([string]$Expected) {
-    $root = [Windows.Automation.AutomationElement]::FromHandle($window)
     $deadline = [DateTime]::UtcNow.AddSeconds(5)
     do {
-        $focused = $root.FindFirst(
-            [Windows.Automation.TreeScope]::Descendants,
-            [Windows.Automation.PropertyCondition]::new(
-                [Windows.Automation.AutomationElement]::HasKeyboardFocusProperty, $true
-            )
-        )
+        $focused = [DialogKeyboard]::Focused($threadId)
         $actual = '<none>'
-        if ($focused) {
-            $current = $focused.Current
-            $actual = if ($current.ControlType -eq [Windows.Automation.ControlType]::Edit) {
-                if ($current.AutomationId -eq 'PART_EditableTextBox') { 'Computer' } else { 'User name' }
-            } else { $current.Name }
+        if ($focused -ne [IntPtr]::Zero) {
+            $class = [DialogKeyboard]::ClassOf($focused)
+            $actual = if ($class -eq 'Edit') {
+                if ([DialogKeyboard]::GetDlgCtrlID($focused) -eq 1001) { 'Computer' } else { 'User name' }
+            } elseif ($class -eq 'SysTabControl32') {
+                $idx = [DialogKeyboard]::SendMessage($focused, 0x130B, [IntPtr]0, [IntPtr]0).ToInt32()
+                if ($idx -ge 0 -and $idx -lt $tabNames.Count) { $tabNames[$idx] } else { "<tab $idx>" }
+            } else {
+                [DialogKeyboard]::TextOf($focused)
+            }
         }
         if ($actual -ceq $Expected) {
             Write-Output "FOCUS=$actual"
@@ -70,18 +105,15 @@ function Send-Key([int]$Key) {
 }
 
 function Assert-Connect {
-    $root = [Windows.Automation.AutomationElement]::FromHandle($window)
-    $computer = $root.FindFirst(
-        [Windows.Automation.TreeScope]::Descendants,
-        [Windows.Automation.PropertyCondition]::new(
-            [Windows.Automation.AutomationElement]::AutomationIdProperty, 'PART_EditableTextBox'
-        )
-    )
-    if (-not $computer) { throw 'The Computer field was not found' }
-    $value = $computer.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+    $computer = [DialogKeyboard]::Focused($threadId)
+    if ($computer -eq [IntPtr]::Zero -or [DialogKeyboard]::ClassOf($computer) -ne 'Edit') {
+        throw 'The Computer field is not focused'
+    }
     # Public mode still opens Documents\Default.rdp, which may name a computer; public mode never writes it back.
-    if ($value.Current.Value -ne '') { $value.SetValue('') }
-    if ($value.Current.Value -ne '') {
+    if ([DialogKeyboard]::TextOf($computer) -ne '') {
+        [void][DialogKeyboard]::SendMessage($computer, 0x000C, [IntPtr]0, '')
+    }
+    if ([DialogKeyboard]::TextOf($computer) -ne '') {
         throw 'The test Computer field could not be cleared; refusing to connect'
     }
     if ([DialogKeyboard]::Dialog($client.Id) -ne [IntPtr]::Zero) { throw 'An unexpected dialog is already open' }
@@ -93,17 +125,11 @@ function Assert-Connect {
         if ([DateTime]::UtcNow -gt $deadline) { throw 'Enter did not invoke Connect validation' }
         Start-Sleep -Milliseconds 50
     } while ($true)
-    $root = [Windows.Automation.AutomationElement]::FromHandle($dialog)
-    $ok = $root.FindFirst(
-        [Windows.Automation.TreeScope]::Descendants,
-        [Windows.Automation.PropertyCondition]::new(
-            [Windows.Automation.AutomationElement]::NameProperty, 'OK'
-        )
-    )
-    if (-not $ok) { throw 'The validation dialog has no OK button' }
-    if (-not [DialogKeyboard]::PostMessage(
-        [IntPtr]$ok.Current.NativeWindowHandle, 0xF5, [IntPtr]0, [IntPtr]0
-    )) { throw 'Could not click the validation OK button' }
+    $ok = [DialogKeyboard]::FindButtonByName($dialog, 'OK')
+    if ($ok -eq [IntPtr]::Zero) { throw 'The validation dialog has no OK button' }
+    if (-not [DialogKeyboard]::PostMessage($ok, 0xF5, [IntPtr]0, [IntPtr]0)) {
+        throw 'Could not click the validation OK button'
+    }
     $deadline = [DateTime]::UtcNow.AddSeconds(5)
     while ([DialogKeyboard]::Dialog($client.Id) -ne [IntPtr]::Zero) {
         if ([DateTime]::UtcNow -gt $deadline) { throw 'The validation dialog did not close' }
@@ -126,9 +152,19 @@ $client = [Diagnostics.Process]::Start($start)
 try {
     if (-not $client.WaitForInputIdle(15000)) { throw 'The test window did not become ready' }
     Start-Sleep -Milliseconds 750
+    # Dismiss any startup notice caused by unsupported keys in the host's Documents\Default.rdp.
+    $startupDialog = [DialogKeyboard]::Dialog($client.Id)
+    if ($startupDialog -ne [IntPtr]::Zero) {
+        $ok = [DialogKeyboard]::FindButtonByName($startupDialog, 'OK')
+        if ($ok -ne [IntPtr]::Zero) { [void][DialogKeyboard]::PostMessage($ok, 0xF5, [IntPtr]0, [IntPtr]0) }
+        else { [void][DialogKeyboard]::PostMessage($startupDialog, 0x10, [IntPtr]0, [IntPtr]0) }
+        Start-Sleep -Milliseconds 300
+    }
     $client.Refresh()
     $window = $client.MainWindowHandle
     if ($window -eq [IntPtr]::Zero) { throw 'The test window did not open' }
+    [uint32]$ownerPid = 0
+    $threadId = [DialogKeyboard]::GetWindowThreadProcessId($window, [ref]$ownerPid)
     # oracle: reference mstsc.exe 10.0.26100.8875 compact and expanded General dialog.
     # Saving credentials is disabled here, so its native tab stop is intentionally absent.
     Assert-Focus 'Computer'

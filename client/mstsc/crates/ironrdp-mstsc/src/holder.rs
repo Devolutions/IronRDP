@@ -1,17 +1,15 @@
-//! The layered child window that parents the control's window.
-//!
-//! The Rustolonia window is composed without a redirection bitmap, so a GDI-painted child window parented to it directly is never shown.
-//! A layered child window has its own surface, which is how Avalonia hosts native controls.
+//! The child window that parents the control's window.
 //!
 //! UNTESTED: the holder fills the window's client area, whose physical size comes from the window's DPI.
 //! A wrong value clips the desktop or leaves a gap, and only a display with a scale other than 100% shows it.
 //! When changing the placement code, check the session on a scaled monitor and while moving between monitors.
 
-use windows::Win32::Foundation::{COLORREF, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, LWA_ALPHA, MoveWindow, RegisterClassExW,
-    SetLayeredWindowAttributes, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, MoveWindow, RegisterClassExW, WINDOW_EX_STYLE, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE,
 };
 use windows_core::{Error, HRESULT, PCWSTR, Result, w};
 
@@ -34,10 +32,13 @@ impl Holder {
     pub(crate) fn new(parent: HWND, rect: RECT) -> Result<Self> {
         // SAFETY: a null module name returns the handle of the running executable.
         let instance = unsafe { GetModuleHandleW(None)? };
+        // SAFETY: `BLACK_BRUSH` is a stock brush that lives for the process.
+        let background = HBRUSH(unsafe { GetStockObject(BLACK_BRUSH) }.0);
         let class = WNDCLASSEXW {
             cbSize: CLASS_SIZE,
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
+            hbrBackground: background,
             lpszClassName: CLASS_NAME,
             ..Default::default()
         };
@@ -52,10 +53,10 @@ impl Holder {
         // SAFETY: the class is registered and `parent` is a live window of this thread.
         let window = unsafe {
             CreateWindowExW(
-                WS_EX_LAYERED,
+                WINDOW_EX_STYLE::default(),
                 CLASS_NAME,
                 PCWSTR::null(),
-                WS_CHILD | WS_CLIPCHILDREN | WS_VISIBLE,
+                WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_VISIBLE,
                 rect.left,
                 rect.top,
                 rect.right - rect.left,
@@ -66,11 +67,7 @@ impl Holder {
                 None,
             )?
         };
-        let holder = Self { window };
-        // A layered window paints nothing until its attributes are set; full opacity makes it a plain surface.
-        // SAFETY: the window was created above and is owned by `holder`.
-        unsafe { SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA)? };
-        Ok(holder)
+        Ok(Self { window })
     }
 
     pub(crate) fn hwnd(&self) -> HWND {

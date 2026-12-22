@@ -23,6 +23,7 @@ mod store;
 mod tsc;
 mod ui;
 mod win;
+mod winui;
 
 use core::error::Error;
 use std::process::ExitCode;
@@ -64,6 +65,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
+    winui::init_common_controls()?;
     // The control is an apartment-threaded object, so it must live on the thread that runs the window's message loop.
     // SAFETY: this is the first COM call on the process's only UI thread.
     unsafe { OleInitialize(None) }?;

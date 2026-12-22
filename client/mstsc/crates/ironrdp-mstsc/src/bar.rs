@@ -1,23 +1,48 @@
-//! The connection bar, a small window at the top of the screen while a session is full screen.
+//! The native Win32 connection bar, a small popup window at the top of the screen while a session is full screen.
 //!
-//! The remote desktop is a native child window that covers the application window, so the bar is a window of its own above it.
+//! The remote desktop is a native child window that covers the application window, so the bar is a topmost owned popup above it.
 
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
+use core::ffi::c_void;
+use core::ptr;
 use core::time::Duration;
 use std::rc::Rc;
 use std::time::Instant;
 
-use rustolonia::{
-    AppScope, Border, Button, Canvas, Color, ControlKeyDownEventArgs, El, FontWeight, HorizontalAlignment, Key,
-    KeyModifiers, NavigationMethod, NodeRef, PixelPoint, ReactiveScope, Show, Signal, Style, TextAlignment, TextBlock,
-    VerticalAlignment, Viewbox, Window, WindowDecorations,
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreatePen, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW,
+    EndPaint, FillRect, FrameRect, HBRUSH, HGDIOBJ, InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED, WM_MOUSELEAVE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CANCEL, VK_CONTROL, VK_ESCAPE,
+    VK_MENU, VK_PAUSE, VK_SHIFT, VK_TAB,
+};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BN_CLICKED, BS_OWNERDRAW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST,
+    IsWindowVisible, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_COMMAND, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_MOUSEMOVE, WM_NCDESTROY,
+    WM_PAINT, WM_SETFOCUS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP,
+};
+use windows_core::{PCWSTR, Result, w};
 
-use crate::art::{BarGlyph, bar_glyph, quality_glyph};
+use crate::art::{self, BarGlyph};
 use crate::events::NetworkStatus;
 use crate::ui::Shell;
+use crate::winui::{self, OwnedBrush, OwnedFont, colorref_from_argb};
 use crate::{dialogs, store, win};
+
+const BAR_CLASS: PCWSTR = w!("IronRdpMstscBar");
+const BUTTON_SUBCLASS_ID: usize = 10;
+
+const ID_PIN: u16 = 2000;
+const ID_QUALITY: u16 = 2001;
+const ID_MINIMIZE: u16 = 2002;
+const ID_RESTORE: u16 = 2003;
+const ID_CLOSE: u16 = 2004;
 
 const END_PANEL: i32 = 8;
 const GEOMETRY_PREFERENCE: &str = "ConnectionBarGeometry";
@@ -101,38 +126,6 @@ impl Metrics {
             font,
             text_inset,
         }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Layout {
-    width: f64,
-    height: f64,
-    button: f64,
-    font: f64,
-    inset: f64,
-    icon: f64,
-    text_inset: f64,
-    border: f64,
-}
-
-impl Layout {
-    fn new(width: i32, scale: f64, border: i32) -> Self {
-        let metrics = Metrics::at(scale);
-        Self {
-            width: f64::from(width) / scale,
-            height: f64::from(metrics.height) / scale,
-            button: f64::from(metrics.height * 3 / 2) / scale,
-            font: f64::from(metrics.font) / scale,
-            inset: f64::from(END_PANEL) / scale,
-            icon: f64::from(metrics.height / 2) / scale,
-            text_inset: f64::from(metrics.text_inset) / scale,
-            border: f64::from(border) / scale,
-        }
-    }
-
-    fn window_height(self) -> f64 {
-        self.height + self.border
     }
 }
 
@@ -258,36 +251,23 @@ impl Autohide {
     }
 }
 
-struct Navigation {
-    buttons: [NodeRef<Button>; 5],
-    current: Rc<Cell<usize>>,
-    keyboard: Rc<Cell<bool>>,
-}
-
-struct ContentScope(ReactiveScope);
-
-impl Drop for ContentScope {
-    fn drop(&mut self) {
-        self.0.dispose();
-    }
-}
-
 pub(crate) struct Bar {
-    window: Window,
-    content_scope: RefCell<ContentScope>,
     handle: HWND,
-    pinned: Signal<bool>,
-    focused: Signal<bool>,
-    layout: Signal<Layout>,
+    tooltip: HWND,
+    buttons: [HWND; 5],
+    hovered: Cell<Option<usize>>,
+    focused: Cell<bool>,
+    current: Cell<usize>,
+    keyboard: Cell<bool>,
+    pinned: Cell<bool>,
     scale: Cell<f64>,
     border: i32,
-    navigation: Navigation,
     drag: Cell<Option<Drag>>,
     controls: bool,
-    network: Signal<Option<NetworkStatus>>,
+    network: Cell<Option<NetworkStatus>>,
     colors: Cell<win::BarColors>,
     theme_checked: Cell<Instant>,
-    address: String,
+    title: String,
     autohide: Autohide,
 }
 
@@ -295,14 +275,14 @@ impl Bar {
     /// Builds the bar for `address`, centred at the top of the session's monitor, without showing it.
     pub(crate) fn create(
         shell: &Rc<Shell>,
+        owner: HWND,
         address: &str,
         scale: f64,
         monitor: RECT,
         pinned: bool,
         controls: bool,
-    ) -> rustolonia::Result<Self> {
-        let pinned = shell.scope.signal(pinned && controls);
-        let focused = shell.scope.signal(false);
+    ) -> Result<Self> {
+        winui::register_class(BAR_CLASS, Some(bar_proc), CS_DBLCLKS, HBRUSH::default())?;
         let saved = read_geometry().unwrap_or_else(|error| {
             dialogs::message(
                 shell,
@@ -310,222 +290,237 @@ impl Bar {
             );
             None
         });
-        let border =
-            i32::from(win::legacy_bar_border().map_err(|error| rustolonia::Error::InvalidValue(error.message()))?);
+        let border = i32::from(win::legacy_bar_border()?);
         let (position, mut size) = restored_placement(monitor, scale, saved);
         size.1 += border;
-        let dimensions = Layout::new(size.0, scale, border);
-        let layout = shell.scope.signal(dimensions);
-        let buttons = core::array::from_fn(|_| shell.scope.node_ref::<Button>());
-        let current = Rc::new(Cell::new(0usize));
-        let keyboard = Rc::new(Cell::new(false));
-        let colors = win::bar_colors().map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
-        let keys = Rc::clone(shell);
-        let key_current = Rc::clone(&current);
-        let key_mode = Rc::clone(&keyboard);
-        let navigation = Navigation {
-            buttons,
-            current,
-            keyboard,
+        let colors = win::bar_colors()?;
+        let module = winui::instance()?;
+        // SAFETY: `BAR_CLASS` is registered and `owner` is a live session window on this thread.
+        let handle = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                BAR_CLASS,
+                w!("Connection bar"),
+                WS_POPUP,
+                position.0,
+                position.1,
+                size.0,
+                size.1,
+                Some(owner),
+                None,
+                Some(module),
+                None,
+            )?
         };
-        let content_scope = ContentScope(ReactiveScope::new());
-        let canvas = content_scope.0.run(|| {
-            content(shell, address, pinned, layout, &navigation, controls, colors)
-                .styles(styles(colors))
-                .build(&shell.scope)
-        })?;
-        let window = Window::el()
-            .title(String::from("Connection bar"))
-            .background(Color::from_argb_u32(colors.background))
-            .can_resize(false)
-            .can_minimize(false)
-            .can_maximize(false)
-            .show_in_taskbar(false)
-            .show_activated(false)
-            .window_decorations(WindowDecorations::None)
-            // Apply the frameless style before sizing, and replace the system's minimum track height.
-            .min_height(dimensions.window_height())
-            .max_height(dimensions.window_height())
-            .width(dimensions.width)
-            .height(dimensions.window_height())
-            .on_got_focus(move |_| focused.set(true))
-            .on_lost_focus(move |_| focused.set(false))
-            .on_key_down(move |args: &mut ControlKeyDownEventArgs| -> rustolonia::Result<()> {
-                match args.key {
-                    Key::Cancel | Key::Pause
-                        if args.key_modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                    {
-                        args.handled = true;
-                        keys.leave_full_screen();
-                    }
-                    Key::Tab => {
-                        args.handled = true;
-                        key_mode.set(true);
-                        let backward = args.key_modifiers.contains(KeyModifiers::SHIFT);
-                        let start = key_current.get();
-                        let count = buttons.len();
-                        for offset in 1..=count {
-                            let index = if backward {
-                                (start + count - offset) % count
-                            } else {
-                                (start + offset) % count
-                            };
-                            if let Some(button) = buttons[index].get()
-                                && button.is_visible()?
-                                && button.is_enabled()?
-                            {
-                                Self::focus_button(buttons[index])?;
-                                break;
-                            }
-                        }
-                    }
-                    Key::Escape => {
-                        args.handled = true;
-                        key_mode.set(false);
-                        keys.focus_session();
-                    }
-                    _ => {}
-                }
-                Ok(())
-            })
-            .with_op(move |_, window| window.set_content(&canvas))
-            .build(&shell.scope)?;
-        window.set_position(PixelPoint::from(position))?;
-        let handle = shell.scope.platform_handle(&window).and_then(|handle| {
-            win::hwnd_from(handle).ok_or_else(|| rustolonia::Error::InvalidValue("connection bar has no HWND".into()))
-        })?;
-        win::install_bar(handle, crate::ui::bar_native)
-            .map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
-        let owner = shell
-            .window_handle()
-            .ok_or_else(|| rustolonia::Error::InvalidValue("bar owner has no HWND".into()))?;
-        win::shadow_bar(handle, owner, colors.high_contrast)
-            .map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
-        Ok(Self {
-            window,
-            content_scope: RefCell::new(content_scope),
+        win::install_bar(handle, crate::ui::bar_native)?;
+        win::shadow_bar(handle, owner, colors.high_contrast)?;
+        let tooltip = winui::create_tooltip(handle)?;
+
+        let pinned_initial = pinned && controls;
+        let network_initial = shell.network.get();
+        let make_button = |id: u16, name: &str, index: usize| -> Result<HWND> {
+            let hwnd = winui::create_control(
+                handle,
+                w!("BUTTON"),
+                name,
+                WINDOW_STYLE(u32::try_from(BS_OWNERDRAW).unwrap_or(0xB)) | WS_TABSTOP,
+                WINDOW_EX_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                id,
+                None,
+            )?;
+            // SAFETY: `button_subclass` matches the subclass ABI and `hwnd` belongs to this UI thread.
+            unsafe { SetWindowSubclass(hwnd, Some(button_subclass), BUTTON_SUBCLASS_ID, index).ok()? };
+            Ok(hwnd)
+        };
+        let pin = make_button(ID_PIN, pin_accessible_name(pinned_initial), 0)?;
+        let quality = make_button(ID_QUALITY, &quality_tip(network_initial), 1)?;
+        let minimize = make_button(ID_MINIMIZE, "Minimize", 2)?;
+        let restore = make_button(ID_RESTORE, "Restore", 3)?;
+        let close = make_button(ID_CLOSE, "Close", 4)?;
+
+        winui::tooltip_add_control(tooltip, handle, pin, pin_tip(pinned_initial));
+        winui::tooltip_add_control(tooltip, handle, quality, &quality_tip(network_initial));
+        winui::tooltip_add_control(tooltip, handle, minimize, "Minimize");
+        winui::tooltip_add_control(tooltip, handle, restore, "Restore");
+        winui::tooltip_add_control(tooltip, handle, close, "Close");
+
+        let bar = Self {
             handle,
-            pinned,
-            focused,
-            layout,
+            tooltip,
+            buttons: [pin, quality, minimize, restore, close],
+            hovered: Cell::new(None),
+            focused: Cell::new(false),
+            current: Cell::new(0),
+            keyboard: Cell::new(false),
+            pinned: Cell::new(pinned_initial),
             scale: Cell::new(scale),
             border,
-            navigation,
             drag: Cell::new(None),
             controls,
-            network: shell.network,
+            network: Cell::new(network_initial),
             colors: Cell::new(colors),
             theme_checked: Cell::new(Instant::now()),
-            address: address.to_owned(),
+            title: crate::profile::split_server_address(address).0,
             autohide: Autohide::new(monitor, position, size, win::rest_slop(), Instant::now()),
-        })
+        };
+        bar.layout_buttons();
+        bar.sync_button_visibility();
+        Ok(bar)
     }
 
-    pub(crate) fn place(&self, monitor: RECT, scale: f64) -> rustolonia::Result<()> {
+    fn layout_buttons(&self) {
+        let width = self.autohide.size.get().0;
+        let height = Metrics::at(self.scale.get()).height;
+        let button_w = height * 3 / 2;
+        winui::set_rect(self.buttons[0], END_PANEL, 0, button_w, height);
+        winui::set_rect(self.buttons[1], END_PANEL + button_w, 0, button_w, height);
+        winui::set_rect(self.buttons[2], width - END_PANEL - 3 * button_w, 0, button_w, height);
+        winui::set_rect(self.buttons[3], width - END_PANEL - 2 * button_w, 0, button_w, height);
+        winui::set_rect(self.buttons[4], width - END_PANEL - button_w, 0, button_w, height);
+    }
+
+    fn sync_button_visibility(&self) {
+        winui::show(self.buttons[0], self.controls);
+        winui::show(self.buttons[1], self.controls && self.network.get().is_some());
+        winui::show(self.buttons[2], true);
+        winui::show(self.buttons[3], true);
+        winui::show(self.buttons[4], true);
+    }
+
+    fn invalidate(&self) {
+        // SAFETY: `self.handle` is a live window owned by this thread.
+        let _ = unsafe { InvalidateRect(Some(self.handle), None, false) };
+        for button in self.buttons {
+            // SAFETY: each button is a live child window of `self.handle`.
+            let _ = unsafe { InvalidateRect(Some(button), None, false) };
+        }
+    }
+
+    pub(crate) fn set_network(&self, status: Option<NetworkStatus>) {
+        self.network.set(status);
+        let tip = quality_tip(status);
+        winui::set_text(self.buttons[1], &tip);
+        winui::tooltip_update_control(self.tooltip, self.handle, self.buttons[1], &tip);
+        self.sync_button_visibility();
+        self.invalidate();
+    }
+
+    pub(crate) fn place(&self, monitor: RECT, scale: f64) -> Result<()> {
         if monitor == self.autohide.monitor.get() && (scale - self.scale.get()).abs() < f64::EPSILON {
             return Ok(());
         }
         self.drag.set(None);
-        win::release_mouse(self.handle).map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
+        win::release_mouse(self.handle)?;
         let saved = Some((self.autohide.position.get().0, self.autohide.size.get().0));
         let (position, mut size) = restored_placement(monitor, scale, saved);
         size.1 += self.border;
-        let layout = Layout::new(size.0, scale, self.border);
-        self.window.set_min_height(layout.window_height())?;
-        self.window.set_max_height(layout.window_height())?;
-        self.window.set_width(layout.width)?;
-        self.window.set_height(layout.window_height())?;
-        self.window.set_position(PixelPoint::from(position))?;
-        win::size_bar(self.handle, size).map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
-        self.layout.set(layout);
         self.scale.set(scale);
         self.autohide.relocated(monitor, position, size, Instant::now());
+        // SAFETY: `self.handle` is a live popup window owned by this thread.
+        unsafe {
+            SetWindowPos(
+                self.handle,
+                Some(HWND_TOPMOST),
+                position.0,
+                position.1,
+                size.0,
+                size.1,
+                SWP_NOACTIVATE,
+            )?;
+        }
+        self.layout_buttons();
+        self.invalidate();
         Ok(())
     }
 
     /// Shows the bar above the other windows without taking the keyboard focus from the session.
-    pub(crate) fn reveal(&self, scope: &AppScope, owner: &Window) -> rustolonia::Result<()> {
-        self.window.show_with_window(owner)?;
-        win::size_bar(self.handle, self.autohide.size.get())
-            .map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
-        if self.border == 0 {
-            win::round_bar(self.handle).map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
+    pub(crate) fn reveal(&self, owner: HWND) -> Result<()> {
+        let pos = self.autohide.position.get();
+        let size = self.autohide.size.get();
+        // SAFETY: `self.handle` is a live topmost popup window.
+        unsafe {
+            SetWindowPos(
+                self.handle,
+                Some(HWND_TOPMOST),
+                pos.0,
+                pos.1,
+                size.0,
+                size.1,
+                SWP_NOACTIVATE,
+            )?;
         }
-        let owner = scope.platform_handle(owner).and_then(|handle| {
-            win::hwnd_from(handle).ok_or_else(|| rustolonia::Error::InvalidValue("bar owner has no HWND".into()))
-        })?;
-        win::shadow_bar(self.handle, owner, self.colors.get().high_contrast)
-            .map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
-        scope.set_topmost(&self.window, true)?;
+        if self.border == 0 {
+            win::round_bar(self.handle)?;
+        }
+        win::shadow_bar(self.handle, owner, self.colors.get().high_contrast)?;
+        // SAFETY: reveals the bar without taking keyboard focus.
+        let _ = unsafe { ShowWindow(self.handle, SW_SHOWNOACTIVATE) };
         self.autohide.shown(Instant::now());
+        self.invalidate();
         Ok(())
     }
 
-    pub(crate) fn conceal(&self) -> rustolonia::Result<()> {
+    pub(crate) fn conceal(&self) -> Result<()> {
         self.drag.set(None);
-        win::release_mouse(self.handle).map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
+        win::release_mouse(self.handle)?;
         if self.autohide.visible.get() {
-            self.window.hide()?;
+            // SAFETY: hides the live bar window.
+            let _ = unsafe { ShowWindow(self.handle, SW_HIDE) };
         }
         self.autohide.hidden();
         Ok(())
     }
 
-    pub(crate) fn close(self) -> rustolonia::Result<()> {
-        let released =
-            win::release_mouse(self.handle).map_err(|error| rustolonia::Error::InvalidValue(error.message()));
-        let closed = self.window.close();
-        released.and(closed)
+    pub(crate) fn close(self) -> Result<()> {
+        let released = win::release_mouse(self.handle);
+        // SAFETY: destroys the live bar window owned by this thread.
+        let destroyed = unsafe { DestroyWindow(self.handle) };
+        released.and(destroyed)
     }
 
-    pub(crate) fn refresh_colors(&self, shell: &Rc<Shell>) -> rustolonia::Result<()> {
+    pub(crate) fn refresh_colors(&self, owner: HWND) -> Result<()> {
         let now = Instant::now();
         if now.duration_since(self.theme_checked.get()) < Duration::from_secs(1) || self.drag.get().is_some() {
             return Ok(());
         }
         self.theme_checked.set(now);
-        let colors = win::bar_colors().map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
-        let owner = shell
-            .window_handle()
-            .ok_or_else(|| rustolonia::Error::InvalidValue("bar owner has no HWND".into()))?;
-        win::shadow_bar(self.handle, owner, colors.high_contrast)
-            .map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
+        let colors = win::bar_colors()?;
+        win::shadow_bar(self.handle, owner, colors.high_contrast)?;
         if colors == self.colors.get() {
             return Ok(());
         }
-        let focused = self.focused.get_untracked();
-        let selected = self.navigation.current.get();
-        let next_scope = ContentScope(ReactiveScope::new());
-        let canvas = next_scope.0.run(|| {
-            content(
-                shell,
-                &self.address,
-                self.pinned,
-                self.layout,
-                &self.navigation,
-                self.controls,
-                colors,
-            )
-            .styles(styles(colors))
-            .build(&shell.scope)
-        })?;
-        self.window.set_background(Color::from_argb_u32(colors.background))?;
-        self.window.set_content(&canvas)?;
-        self.content_scope.replace(next_scope);
         self.colors.set(colors);
-        if focused {
-            Self::focus_button(self.navigation.buttons[selected])?;
-        }
+        self.invalidate();
         Ok(())
     }
 
-    pub(crate) fn focus(&self) -> rustolonia::Result<()> {
-        self.navigation.keyboard.set(true);
-        win::focus_bar(self.handle).map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
-        Self::focus_button(self.navigation.buttons[if self.controls { 0 } else { 2 }])
+    pub(crate) fn focus(&self) -> Result<()> {
+        self.keyboard.set(true);
+        let index = if self.controls { 0 } else { 2 };
+        self.focus_button(index)
     }
 
-    /// Decides from the pointer position, in physical screen pixels, whether to show or hide the bar.
+    fn focus_button(&self, index: usize) -> Result<()> {
+        let button = self.buttons[index];
+        // SAFETY: `button` is a live child window of this thread's bar.
+        let _ = unsafe { SetFocus(Some(button)) };
+        // SAFETY: querying focus on this thread has no preconditions.
+        if unsafe { GetFocus() } != button {
+            return Err(windows_core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "connection bar button refused keyboard focus",
+            ));
+        }
+        self.current.set(index);
+        self.focused.set(true);
+        self.invalidate();
+        Ok(())
+    }
+
     pub(crate) fn step(&self, pointer: (i32, i32), active: bool, modal: bool) -> Step {
         if !self.controls && !self.autohide.visible.get() {
             return Step::Stay;
@@ -533,12 +528,235 @@ impl Bar {
         self.autohide.step(
             pointer,
             active,
-            modal || self.pinned.get_untracked() || self.focused.get_untracked() || self.drag.get().is_some(),
+            modal || self.pinned.get() || self.focused.get() || self.drag.get().is_some(),
             Instant::now(),
         )
     }
 
-    pub(crate) fn input(&self, input: win::BarInput) -> Result<Action, String> {
+    pub(crate) fn on_paint(&self) {
+        let mut paint = PAINTSTRUCT::default();
+        // SAFETY: `self.handle` is a live window handling `WM_PAINT`.
+        let hdc = unsafe { BeginPaint(self.handle, &mut paint) };
+        let colors = self.colors.get();
+        let size = self.autohide.size.get();
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: size.0,
+            bottom: size.1,
+        };
+        let bg = OwnedBrush::solid(colorref_from_argb(colors.background));
+        // SAFETY: `hdc` and `full` are valid during paint.
+        unsafe { FillRect(hdc, &full, bg.handle()) };
+
+        let metrics = Metrics::at(self.scale.get());
+        let button_w = metrics.height * 3 / 2;
+        let text_inset = END_PANEL + 3 * button_w + metrics.text_inset;
+        let mut title_rect = RECT {
+            left: text_inset,
+            top: 0,
+            right: (size.0 - text_inset).max(text_inset),
+            bottom: metrics.height,
+        };
+        let font = OwnedFont::new(96, f64::from(metrics.font), false);
+        // SAFETY: `hdc` and `font` are live.
+        let old_font = unsafe { SelectObject(hdc, font.handle().into()) };
+        // SAFETY: `hdc` is live.
+        unsafe { SetBkMode(hdc, TRANSPARENT) };
+        // SAFETY: `hdc` is live.
+        unsafe { SetTextColor(hdc, colorref_from_argb(colors.foreground)) };
+        let mut wide: Vec<u16> = self.title.encode_utf16().collect();
+        // SAFETY: `hdc`, `wide`, and `title_rect` are valid.
+        unsafe {
+            DrawTextW(
+                hdc,
+                &mut wide,
+                &mut title_rect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
+        // SAFETY: restores the prior font before `font` drops.
+        unsafe { SelectObject(hdc, old_font) };
+
+        if self.border > 0 {
+            // SAFETY: creates a 1-pixel solid pen for the Windows 10 side and bottom border.
+            let pen = unsafe { CreatePen(PS_SOLID, self.border, colorref_from_argb(colors.border)) };
+            // SAFETY: selects the pen into `hdc`.
+            let old_pen = unsafe { SelectObject(hdc, pen.into()) };
+            // SAFETY: draws left, bottom, and right borders.
+            let _ = unsafe { MoveToEx(hdc, 0, 0, None) };
+            // SAFETY: line to bottom-left.
+            let _ = unsafe { LineTo(hdc, 0, size.1 - 1) };
+            // SAFETY: line to bottom-right.
+            let _ = unsafe { LineTo(hdc, size.0 - 1, size.1 - 1) };
+            // SAFETY: line to top-right.
+            let _ = unsafe { LineTo(hdc, size.0 - 1, -1) };
+            // SAFETY: restores prior pen.
+            unsafe { SelectObject(hdc, old_pen) };
+            // SAFETY: deletes the temporary pen.
+            let _ = unsafe { DeleteObject(HGDIOBJ(pen.0)) };
+        }
+
+        // SAFETY: balances `BeginPaint`.
+        let _ = unsafe { EndPaint(self.handle, &paint) };
+    }
+
+    pub(crate) fn on_draw_item(&self, item: &DRAWITEMSTRUCT) -> bool {
+        let index = match u16::try_from(item.CtlID).unwrap_or(0) {
+            ID_PIN => 0,
+            ID_QUALITY => 1,
+            ID_MINIMIZE => 2,
+            ID_RESTORE => 3,
+            ID_CLOSE => 4,
+            _ => return false,
+        };
+        let colors = self.colors.get();
+        let hovered = self.hovered.get() == Some(index);
+        let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
+        let (bg_argb, fg_argb) = if index == 4 {
+            if pressed {
+                (colors.close, colors.close_pressed_foreground)
+            } else if hovered {
+                (colors.close, colors.close_foreground)
+            } else {
+                (colors.background, colors.foreground)
+            }
+        } else if pressed {
+            (colors.pressed, colors.pressed_foreground)
+        } else if hovered {
+            (colors.hover, colors.hover_foreground)
+        } else {
+            (colors.background, colors.foreground)
+        };
+        let bg = OwnedBrush::solid(colorref_from_argb(bg_argb));
+        // SAFETY: `item.hDC` and `item.rcItem` are valid during `WM_DRAWITEM`.
+        unsafe { FillRect(item.hDC, &item.rcItem, bg.handle()) };
+
+        let icon = Metrics::at(self.scale.get()).height / 2;
+        let w = item.rcItem.right - item.rcItem.left;
+        let h = item.rcItem.bottom - item.rcItem.top;
+        let icon_rect = RECT {
+            left: item.rcItem.left + (w - icon) / 2,
+            top: item.rcItem.top + (h - icon) / 2,
+            right: item.rcItem.left + (w - icon) / 2 + icon,
+            bottom: item.rcItem.top + (h - icon) / 2 + icon,
+        };
+        match index {
+            0 => art::draw_bar_glyph(
+                item.hDC,
+                icon_rect,
+                if self.pinned.get() {
+                    BarGlyph::Unpin
+                } else {
+                    BarGlyph::Pin
+                },
+                fg_argb,
+            ),
+            1 => {
+                let level = self.network.get().map_or(0, |status| status.quality);
+                art::draw_quality_glyph(item.hDC, icon_rect, level, fg_argb);
+            }
+            2 => art::draw_bar_glyph(item.hDC, icon_rect, BarGlyph::Minimize, fg_argb),
+            3 => art::draw_bar_glyph(item.hDC, icon_rect, BarGlyph::Restore, fg_argb),
+            4 => art::draw_bar_glyph(item.hDC, icon_rect, BarGlyph::Close, fg_argb),
+            _ => {}
+        }
+
+        if self.keyboard.get() && self.focused.get() && self.current.get() == index {
+            let border = OwnedBrush::solid(colorref_from_argb(fg_argb));
+            // SAFETY: draws a 1-pixel keyboard focus outline inside `item.rcItem`.
+            unsafe { FrameRect(item.hDC, &item.rcItem, border.handle()) };
+        }
+        true
+    }
+
+    pub(crate) fn on_command(&self, shell: &Rc<Shell>, id: u16, code: u16) {
+        if code != u16::try_from(BN_CLICKED).unwrap_or(0) {
+            return;
+        }
+        match id {
+            ID_PIN => {
+                let value = !self.pinned.get();
+                self.pinned.set(value);
+                winui::set_text(self.buttons[0], pin_accessible_name(value));
+                winui::tooltip_update_control(self.tooltip, self.handle, self.buttons[0], pin_tip(value));
+                self.invalidate();
+                if let Err(error) = store::set_preference_flag(PIN_BAR, value) {
+                    dialogs::message(shell, &format!("The pin setting could not be saved: {error}"));
+                }
+                if !self.keyboard.get() {
+                    shell.focus_session();
+                }
+            }
+            ID_QUALITY => shell.show_connection_info(),
+            ID_MINIMIZE => shell.minimize(),
+            ID_RESTORE => shell.leave_full_screen(),
+            ID_CLOSE => shell.confirm_disconnect(),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn on_button_hover(&self, index: Option<usize>) {
+        if self.hovered.replace(index) != index {
+            self.invalidate();
+        }
+    }
+
+    pub(crate) fn on_button_focus(&self, index: usize, gained: bool) {
+        if gained {
+            self.current.set(index);
+            self.focused.set(true);
+        } else {
+            // SAFETY: querying current focus has no preconditions.
+            let next = unsafe { GetFocus() };
+            let still_on_bar = next == self.handle || self.buttons.contains(&next);
+            self.focused.set(still_on_bar);
+        }
+        self.invalidate();
+    }
+
+    pub(crate) fn on_key(&self, shell: &Rc<Shell>, vkey: u16) -> bool {
+        let down = |vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| {
+            // SAFETY: querying key state has no preconditions.
+            let state = unsafe { GetKeyState(i32::from(vk.0)) };
+            state < 0
+        };
+        let ctrl_alt = down(VK_CONTROL) && down(VK_MENU);
+        if (vkey == VK_PAUSE.0 || vkey == VK_CANCEL.0) && ctrl_alt {
+            shell.leave_full_screen();
+            return true;
+        }
+        if vkey == VK_TAB.0 {
+            self.keyboard.set(true);
+            let backward = down(VK_SHIFT);
+            let start = self.current.get();
+            let count = self.buttons.len();
+            for offset in 1..=count {
+                let index = if backward {
+                    (start + count - offset) % count
+                } else {
+                    (start + offset) % count
+                };
+                let button = self.buttons[index];
+                // SAFETY: querying visibility of our own live button.
+                let visible = unsafe { IsWindowVisible(button) }.as_bool();
+                if visible && win::is_enabled(button) {
+                    let _ = self.focus_button(index);
+                    break;
+                }
+            }
+            return true;
+        }
+        if vkey == VK_ESCAPE.0 {
+            self.keyboard.set(false);
+            self.focused.set(false);
+            shell.focus_session();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn input(&self, input: win::BarInput) -> core::result::Result<Action, String> {
         match input {
             win::BarInput::Cursor => {
                 let pointer = win::cursor().map_err(|error| error.message())?;
@@ -554,11 +772,11 @@ impl Bar {
                 }
             }
             win::BarInput::Activate => {
-                self.navigation.keyboard.set(false);
+                self.keyboard.set(false);
                 Ok(Action::FocusOwner)
             }
             win::BarInput::Pressed(point) => {
-                self.navigation.keyboard.set(false);
+                self.keyboard.set(false);
                 let Some(kind) = self.hit_test(point) else {
                     return Ok(Action::Pass);
                 };
@@ -590,14 +808,22 @@ impl Bar {
                 };
                 let position = (left, monitor.top);
                 let size = (width, height);
-                let layout = Layout::new(width, self.scale.get(), self.border);
-                self.layout.set(layout);
-                self.window.set_width(layout.width).map_err(|error| error.to_string())?;
-                self.window
-                    .set_position(PixelPoint::from(position))
-                    .map_err(|error| error.to_string())?;
-                win::size_bar(self.handle, size).map_err(|error| error.message())?;
                 self.autohide.relocated(monitor, position, size, Instant::now());
+                // SAFETY: moves and resizes our own bar window without activating it.
+                unsafe {
+                    SetWindowPos(
+                        self.handle,
+                        Some(HWND_TOPMOST),
+                        position.0,
+                        position.1,
+                        size.0,
+                        size.1,
+                        SWP_NOACTIVATE,
+                    )
+                    .map_err(|error| error.message())?;
+                }
+                self.layout_buttons();
+                self.invalidate();
                 Ok(Action::Handled)
             }
             win::BarInput::Released => {
@@ -632,7 +858,7 @@ impl Bar {
         let button = Metrics::at(self.scale.get()).height * 3 / 2;
         let left_count = if !self.controls {
             0
-        } else if self.network.get_untracked().is_some() {
+        } else if self.network.get().is_some() {
             2
         } else {
             1
@@ -650,19 +876,110 @@ impl Bar {
             DragKind::Move
         })
     }
+}
 
-    fn focus_button(node: NodeRef<Button>) -> rustolonia::Result<()> {
-        let button = node
-            .get()
-            .ok_or_else(|| rustolonia::Error::InvalidValue("connection bar button is not ready".into()))?;
-        if button.focus_with_navigation_method_and_key_modifiers(NavigationMethod::Tab, KeyModifiers::NONE)? {
-            Ok(())
-        } else {
-            Err(rustolonia::Error::InvalidValue(
-                "connection bar button refused keyboard focus".into(),
-            ))
+unsafe extern "system" fn bar_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match message {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            crate::ui::bar_paint();
+            return LRESULT(0);
         }
+        WM_DRAWITEM => {
+            let item = ptr::with_exposed_provenance::<DRAWITEMSTRUCT>(lparam.0.cast_unsigned());
+            if !item.is_null() {
+                // SAFETY: Windows passes a valid `DRAWITEMSTRUCT` pointer for `WM_DRAWITEM`.
+                let item_ref = unsafe { &*item };
+                if crate::ui::bar_draw_item(item_ref) {
+                    return LRESULT(1);
+                }
+            }
+        }
+        WM_COMMAND => {
+            let id = u16::try_from(wparam.0 & 0xFFFF).unwrap_or(0);
+            let code = u16::try_from((wparam.0 >> 16) & 0xFFFF).unwrap_or(0);
+            crate::ui::bar_command(id, code);
+            return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            let vkey = u16::try_from(wparam.0 & 0xFFFF).unwrap_or(0);
+            if crate::ui::bar_key(vkey) {
+                return LRESULT(0);
+            }
+        }
+        _ => {}
     }
+    // SAFETY: forwards unmodified messages to the default procedure.
+    unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+unsafe extern "system" fn button_subclass(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    index: usize,
+) -> LRESULT {
+    match message {
+        WM_MOUSEMOVE => {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: u32::try_from(size_of::<TRACKMOUSEEVENT>()).unwrap_or(0),
+                dwFlags: TME_LEAVE,
+                hwndTrack: window,
+                dwHoverTime: 0,
+            };
+            // SAFETY: `track` is properly initialized for `window`.
+            let _ = unsafe { TrackMouseEvent(&mut track) };
+            crate::ui::bar_button_hover(Some(index));
+        }
+        WM_MOUSELEAVE => {
+            crate::ui::bar_button_hover(None);
+        }
+        WM_SETFOCUS => {
+            crate::ui::bar_button_focus(index, true);
+        }
+        WM_KILLFOCUS => {
+            crate::ui::bar_button_focus(index, false);
+        }
+        WM_KEYDOWN => {
+            let vkey = u16::try_from(wparam.0 & 0xFFFF).unwrap_or(0);
+            if crate::ui::bar_key(vkey) {
+                return LRESULT(0);
+            }
+        }
+        WM_NCDESTROY => {
+            // SAFETY: removes this subclass from the button being destroyed.
+            let _ = unsafe { RemoveWindowSubclass(window, Some(button_subclass), BUTTON_SUBCLASS_ID) };
+        }
+        _ => {}
+    }
+    let _ = ptr::null::<c_void>();
+    // SAFETY: forwards unmodified messages to the next procedure.
+    unsafe { DefSubclassProc(window, message, wparam, lparam) }
+}
+
+const fn pin_tip(pinned: bool) -> &'static str {
+    if pinned {
+        "Click to let the connection bar hide"
+    } else {
+        "Click to keep the connection bar down"
+    }
+}
+
+const fn pin_accessible_name(pinned: bool) -> &'static str {
+    if pinned {
+        "Pin connection bar (pinned)"
+    } else {
+        "Pin connection bar (unpinned)"
+    }
+}
+
+fn quality_tip(status: Option<NetworkStatus>) -> String {
+    status.map_or_else(
+        || String::from("Connection quality: not reported"),
+        |status| format!("Connection quality: {}", status.quality_text()),
+    )
 }
 
 fn placement(monitor: RECT, scale: f64) -> ((i32, i32), (i32, i32)) {
@@ -706,229 +1023,6 @@ fn squared_distance(left: (i32, i32), right: (i32, i32)) -> i64 {
     let dx = i64::from(left.0) - i64::from(right.0);
     let dy = i64::from(left.1) - i64::from(right.1);
     dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
-}
-
-/// A keyboard-focusable face of the bar; the caller adds the glyph.
-fn button(scope: &AppScope, layout: Signal<Layout>, index: u32, action: impl Fn() + 'static) -> El<Button> {
-    Button::el()
-        .class("bar")
-        .width(scope.memo(move || layout.get().button))
-        .height(scope.memo(move || layout.get().height))
-        .canvas_left(scope.memo(move || {
-            let layout = layout.get();
-            if index == 0 {
-                layout.inset
-            } else {
-                layout.width - layout.inset - f64::from(4 - index) * layout.button
-            }
-        }))
-        .canvas_top(0.0)
-        .on_click(move |_| action())
-}
-
-fn glyph_button(
-    scope: &AppScope,
-    layout: Signal<Layout>,
-    index: u32,
-    glyph: BarGlyph,
-    tip: &str,
-    action: impl Fn() + 'static,
-) -> El<Button> {
-    // ContentControlAutomationPeer uses the first content TextBlock as the button's accessible name.
-    button(scope, layout, index, action)
-        .tool_tip_tip(tip.to_owned())
-        .rsx_child(
-            Viewbox::el()
-                .width(scope.memo(move || layout.get().icon))
-                .height(scope.memo(move || layout.get().icon))
-                .horizontal_alignment(HorizontalAlignment::Center)
-                .vertical_alignment(VerticalAlignment::Center)
-                .child(bar_glyph(glyph).child(TextBlock::el().text(tip.to_owned()).is_visible(false))),
-        )
-}
-
-fn content(
-    shell: &Rc<Shell>,
-    address: &str,
-    pinned: Signal<bool>,
-    layout: Signal<Layout>,
-    navigation: &Navigation,
-    controls: bool,
-    colors: win::BarColors,
-) -> El<Canvas> {
-    let scope = &shell.scope;
-    let buttons = navigation.buttons;
-    let current = Rc::clone(&navigation.current);
-    let keyboard = Rc::clone(&navigation.keyboard);
-    let ink = Color::from_argb_u32(colors.foreground);
-    let on = |action: fn(&Rc<Shell>)| {
-        let shell = Rc::clone(shell);
-        move || action(&shell)
-    };
-    let pin_shell = Rc::clone(shell);
-    let pin_tip = shell.scope.memo(move || {
-        String::from(if pinned.get() {
-            "Click to let the connection bar hide"
-        } else {
-            "Click to keep the connection bar down"
-        })
-    });
-    let pin = button(scope, layout, 0, move || {
-        let value = !pinned.get_untracked();
-        pinned.set(value);
-        if let Err(error) = store::set_preference_flag(PIN_BAR, value) {
-            dialogs::message(&pin_shell, &format!("The pin setting could not be saved: {error}"));
-        }
-        if !keyboard.get() {
-            pin_shell.focus_session();
-        }
-    })
-    .name(String::from("PinConnectionBar"))
-    .is_visible(controls)
-    .tool_tip_tip(pin_tip)
-    .rsx_child(
-        Viewbox::el()
-            .width(scope.memo(move || layout.get().icon))
-            .height(scope.memo(move || layout.get().icon))
-            .horizontal_alignment(HorizontalAlignment::Center)
-            .vertical_alignment(VerticalAlignment::Center)
-            .rsx_child(Show::when_else(
-                pinned,
-                move || {
-                    bar_glyph(BarGlyph::Unpin)
-                        .child(TextBlock::el().text("Pin connection bar (pinned)").is_visible(false))
-                },
-                move || {
-                    bar_glyph(BarGlyph::Pin)
-                        .child(TextBlock::el().text("Pin connection bar (unpinned)").is_visible(false))
-                },
-            )),
-    );
-    let focus = |button: El<Button>, index: usize| {
-        let current = Rc::clone(&current);
-        button
-            .node_ref(buttons[index])
-            .on_got_focus(move |_| current.set(index))
-    };
-    let network = shell.network;
-    let quality = scope.memo(move || network.get().map_or(0, |status| status.quality));
-    let quality_tip = scope.memo(move || {
-        network.get().map_or_else(
-            || String::from("Connection quality: not reported"),
-            |status| format!("Connection quality: {}", status.quality_text()),
-        )
-    });
-    let quality_button = button(scope, layout, 0, on(Shell::show_connection_info))
-        .name(String::from("ConnectionQuality"))
-        .canvas_left(scope.memo(move || {
-            let layout = layout.get();
-            layout.inset + layout.button
-        }))
-        .is_visible(scope.memo(move || controls && network.get().is_some()))
-        .tool_tip_tip(quality_tip)
-        .rsx_child(
-            Viewbox::el()
-                .width(scope.memo(move || layout.get().icon))
-                .height(scope.memo(move || layout.get().icon))
-                .child(quality_glyph(scope, quality).child(TextBlock::el().text(quality_tip).is_visible(false))),
-        );
-    Canvas::el()
-        .width(scope.memo(move || layout.get().width))
-        .height(scope.memo(move || layout.get().window_height()))
-        .background(Color::from_argb_u32(colors.background))
-        .child(
-            Border::el()
-                .width(scope.memo(move || layout.get().width))
-                .height(scope.memo(move || layout.get().window_height()))
-                .border_brush(Color::from_argb_u32(colors.border))
-                .border_thickness(scope.memo(move || {
-                    let border = layout.get().border;
-                    rustolonia::Thickness::new(border, 0.0, border, border)
-                })),
-        )
-        .child(focus(pin, 0))
-        .child(focus(quality_button, 1))
-        .child(
-            Border::el()
-                .width(scope.memo(move || {
-                    let layout = layout.get();
-                    (layout.width - 2.0 * (layout.inset + 3.0 * layout.button + layout.text_inset)).max(0.0)
-                }))
-                .height(scope.memo(move || layout.get().height))
-                .canvas_left(scope.memo(move || {
-                    let layout = layout.get();
-                    layout.inset + 3.0 * layout.button + layout.text_inset
-                }))
-                .child(
-                    TextBlock::el()
-                        .text(crate::profile::split_server_address(address).0)
-                        .font_family(String::from("Segoe UI"))
-                        // Native GDI resolves Segoe UI weight 500 to the regular face.
-                        .font_weight(FontWeight::Normal)
-                        .font_size(scope.memo(move || layout.get().font))
-                        .foreground(ink)
-                        .text_alignment(TextAlignment::Center)
-                        .text_trimming(String::from("CharacterEllipsis"))
-                        .vertical_alignment(VerticalAlignment::Center),
-                ),
-        )
-        .child(focus(
-            glyph_button(scope, layout, 1, BarGlyph::Minimize, "Minimize", on(Shell::minimize))
-                .name(String::from("MinimizeSession")),
-            2,
-        ))
-        .child(focus(
-            glyph_button(
-                scope,
-                layout,
-                2,
-                BarGlyph::Restore,
-                "Restore",
-                on(Shell::leave_full_screen),
-            )
-            .name(String::from("RestoreSession")),
-            3,
-        ))
-        .child(focus(
-            glyph_button(
-                scope,
-                layout,
-                3,
-                BarGlyph::Close,
-                "Close",
-                on(Shell::confirm_disconnect),
-            )
-            .class("close")
-            .name(String::from("CloseSession")),
-            4,
-        ))
-}
-
-fn styles(colors: win::BarColors) -> [Style; 6] {
-    [
-        Style::select("Button.bar")
-            .min_width(0.0)
-            .min_height(0.0)
-            .padding(0.0)
-            .border_thickness(0.0)
-            .corner_radius(0.0)
-            .background(Color::from_argb_u32(colors.background))
-            .foreground(Color::from_argb_u32(colors.foreground))
-            .border_brush(Color::from_argb_u32(colors.foreground)),
-        Style::select("Button.bar:pointerover")
-            .background(Color::from_argb_u32(colors.hover))
-            .foreground(Color::from_argb_u32(colors.hover_foreground)),
-        Style::select("Button.bar:pressed")
-            .background(Color::from_argb_u32(colors.pressed))
-            .foreground(Color::from_argb_u32(colors.pressed_foreground)),
-        Style::select("Button.bar:focus-visible").border_thickness(1.0),
-        Style::select("Button.bar.close:pointerover")
-            .background(Color::from_argb_u32(colors.close))
-            .foreground(Color::from_argb_u32(colors.close_foreground)),
-        Style::select("Button.bar.close:pressed")
-            .background(Color::from_argb_u32(colors.close))
-            .foreground(Color::from_argb_u32(colors.close_pressed_foreground)),
-    ]
 }
 
 #[cfg(test)]
