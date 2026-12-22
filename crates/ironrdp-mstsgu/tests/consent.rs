@@ -656,6 +656,55 @@ async fn the_tunnel_keeps_sending_while_the_reader_is_behind() {
 }
 
 #[tokio::test]
+async fn a_write_larger_than_one_packet_reaches_the_gateway_whole() {
+    // oracle: mutant tunnel encodes the whole write into one packet
+    // A clipboard file copy hands the tunnel tens of kilobytes in one write.
+    const LEN: usize = 100_000;
+    let (out_client, out_server) = tokio::io::duplex(1 << 16);
+    let (in_client, in_server) = tokio::io::duplex(1 << 16);
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel(1);
+    let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    out_tx
+        .send(Bytes::from(out_response([
+            packet(2, &handshake_response(0)),
+            packet(5, &tunnel_response(0, &[])),
+            packet(7, &control_response(0)),
+            packet(9, &control_response(0)),
+        ])))
+        .await
+        .expect("send tunnel setup");
+    let out_server = tokio::spawn(mock_streaming_out_server(out_server, out_rx));
+    let in_server = tokio::spawn(mock_draining_in_server(in_server, sent_tx));
+
+    let transport = GatewayTransport::connect(out_client, in_client)
+        .await
+        .expect("connect transport");
+    let mut client = transport
+        .connect_tunnel(test_target(), "client.test", 3389, None)
+        .await
+        .expect("connect tunnel");
+
+    let data: Vec<u8> = (0..=250).cycle().take(LEN).collect();
+    client.write_all(&data).await.expect("write data");
+
+    let mut received = Vec::new();
+    while received.len() < LEN {
+        let part = tokio::time::timeout(core::time::Duration::from_secs(5), sent_rx.recv())
+            .await
+            .expect("data reached the gateway")
+            .expect("the tunnel stays open");
+        received.extend(part);
+    }
+    assert!(received == data, "the gateway received other bytes than were written");
+
+    drop(out_tx);
+    drop(client);
+    out_server.await.expect("serve OUT");
+    in_server.abort();
+}
+
+#[tokio::test]
 async fn failed_reauthentication_preserves_the_data_transport() {
     let reauth_tunnel_context = 0x8877_6655_4433_2211;
     let (initial_out_client, initial_out_server) = tokio::io::duplex(4096);
