@@ -1,4 +1,5 @@
 use ironrdp_egfx::decode::{DecodedFrame, Yuv420Frame};
+use ironrdp_pdu::geometry::ExclusiveRectangle;
 
 #[test]
 fn getters_return_constructor_inputs() {
@@ -120,4 +121,56 @@ fn refill_rejecting_planes_leaves_the_picture_unchanged() {
 
     assert_eq!((frame.width(), frame.height()), (4, 2));
     assert_eq!(frame.luma_row(1).expect("row"), &[10; 4]);
+}
+
+/// The reverse transform of MS-RDPEGFX 3.3.8.3.1, straight from its matrix.
+fn reference_rgba(y: u8, u: u8, v: u8) -> [u8; 4] {
+    let (y, u, v) = (i32::from(y), i32::from(u) - 128, i32::from(v) - 128);
+    let channel = |value: i32| u8::try_from((value >> 8).clamp(0, 255)).unwrap();
+    [
+        channel(256 * y + 403 * v),
+        channel(256 * y - 48 * u - 120 * v),
+        channel(256 * y + 475 * u),
+        0xFF,
+    ]
+}
+
+// oracle: spec MS-RDPEGFX §3.3.8.3.1
+#[test]
+fn yuv420_regions_convert_like_single_pixels() {
+    let (width, height) = (53u16, 5u16);
+    let (columns, rows) = (usize::from(width), usize::from(height));
+    let (chroma_columns, chroma_rows) = (columns.div_ceil(2), rows.div_ceil(2));
+    let noise = |length: usize, factor: usize| -> Vec<u8> {
+        (0..length)
+            .map(|index| u8::try_from(index * factor % 256).unwrap())
+            .collect()
+    };
+    let y = noise(columns * rows, 97);
+    let u = noise(chroma_columns * chroma_rows, 151);
+    let v = noise(chroma_columns * chroma_rows, 211);
+    let picture = Yuv420Frame::new(width, height, y.clone(), columns, u.clone(), v.clone(), chroma_columns).unwrap();
+
+    // Every row length and start, as each splits into vectorized steps and a remainder differently.
+    let mut converted = vec![1; 7];
+    for left in 0..width {
+        for right in left..=width {
+            let region = ExclusiveRectangle {
+                left,
+                top: 1,
+                right,
+                bottom: height,
+            };
+            picture.region_to_rgba_into(&region, &mut converted);
+            let expected: Vec<u8> = (1..rows)
+                .flat_map(|row| (usize::from(left)..usize::from(right)).map(move |column| (row, column)))
+                .flat_map(|(row, column)| {
+                    let chroma = row / 2 * chroma_columns + column / 2;
+                    reference_rgba(y[row * columns + column], u[chroma], v[chroma])
+                })
+                .collect();
+            assert_eq!(converted, expected, "columns {left}..{right}");
+        }
+    }
+    assert_eq!(picture.to_rgba().data().len(), columns * rows * 4);
 }

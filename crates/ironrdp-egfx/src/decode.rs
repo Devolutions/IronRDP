@@ -236,16 +236,12 @@ impl Yuv420Frame {
     ///
     /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
     pub fn to_rgba(&self) -> DecodedFrame {
-        let (width, height) = (usize::from(self.width), usize::from(self.height));
-        let mut rgba = Vec::with_capacity(width * height * 4);
-        for row in 0..height {
-            let (Some(y), Some(u), Some(v)) = (self.luma_row(row), self.u_row(row / 2), self.v_row(row / 2)) else {
-                break;
-            };
-            for (col, &y) in y.iter().enumerate() {
-                rgba.extend_from_slice(&crate::avc444::yuv_to_rgba(y, u[col / 2], v[col / 2]));
-            }
-        }
+        let rgba = self.region_to_rgba(&ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: self.width,
+            bottom: self.height,
+        });
         DecodedFrame::new(rgba, u32::from(self.width), u32::from(self.height))
     }
 
@@ -253,22 +249,34 @@ impl Yuv420Frame {
     ///
     /// The region is clipped to the picture, and an empty one converts to nothing.
     pub fn region_to_rgba(&self, region: &ExclusiveRectangle) -> Vec<u8> {
+        let mut rgba = Vec::new();
+        self.region_to_rgba_into(region, &mut rgba);
+        rgba
+    }
+
+    /// Converts like [`Yuv420Frame::region_to_rgba`], into `rgba` so that its allocation can serve the next picture.
+    pub fn region_to_rgba_into(&self, region: &ExclusiveRectangle, rgba: &mut Vec<u8>) {
         let right = usize::from(region.right.min(self.width));
         let bottom = usize::from(region.bottom.min(self.height));
         let (left, top) = (usize::from(region.left), usize::from(region.top));
         if !(left < right && top < bottom) {
-            return Vec::new();
+            rgba.clear();
+            return;
         }
-        let mut rgba = Vec::with_capacity((right - left) * (bottom - top) * 4);
-        for row in top..bottom {
+        let row_bytes = (right - left) * 4;
+        rgba.resize(row_bytes * (bottom - top), 0);
+        for (row, out) in (top..bottom).zip(rgba.chunks_exact_mut(row_bytes)) {
             let (Some(y), Some(u), Some(v)) = (self.luma_row(row), self.u_row(row / 2), self.v_row(row / 2)) else {
                 break;
             };
-            for col in left..right {
-                rgba.extend_from_slice(&crate::avc444::yuv_to_rgba(y[col], u[col / 2], v[col / 2]));
-            }
+            crate::avc444::yuv420_row_to_rgba(
+                &y[left..right],
+                left % 2 == 1,
+                &u[left / 2..right.div_ceil(2)],
+                &v[left / 2..right.div_ceil(2)],
+                out,
+            );
         }
-        rgba
     }
 
     /// The bytes the planes hold.

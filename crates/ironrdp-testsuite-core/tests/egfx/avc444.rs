@@ -713,6 +713,28 @@ fn a_main_view_keeps_luma_outside_its_rectangles(#[case] layout: Avc444Layout) {
     assert!(max_difference(pixel(1), &[200; 3]) <= TOLERANCE, "{:?}", pixel(1));
 }
 
+// oracle: spec MS-RDPEGFX §3.3.8.3.1
+#[test]
+fn a_main_view_colors_the_last_column_of_an_odd_width() {
+    let (width, height) = (5u16, 2u16);
+    let view = Yuv420Frame::new(width, height, vec![100; 10], 5, vec![10, 20, 200], vec![30, 40, 90], 3).unwrap();
+    let mut picture = Yuv444Frame::new(width, height);
+    let everything = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+    };
+    picture.apply_main_view(&view, core::slice::from_ref(&everything));
+
+    // Coloring whole pairs of columns only would leave the last one gray.
+    // The chroma filter leaves odd rows alone.
+    let rgba = picture.to_rgba(&everything);
+    let last = &rgba[rgba.len() - 4..];
+    // R = Y + 1.5748 (V - 128), G = Y - 0.1873 (U - 128) - 0.4681 (V - 128), B = Y + 1.8556 (U - 128)
+    assert_eq!(last, [40, 104, 233, 255]);
+}
+
 // oracle: mutant the AVC444 picture allocated outside the compositor budget
 #[test]
 fn avc444_on_a_surface_the_compositor_refused_is_dropped() {
