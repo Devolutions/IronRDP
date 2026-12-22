@@ -3,7 +3,7 @@ use ironrdp_connector::{
 };
 use ironrdp_core::{WriteBuf, decode};
 use ironrdp_pdu::x224::X224;
-use ironrdp_pdu::{mcs, rdp};
+use ironrdp_pdu::{Action, mcs, rdp};
 use tracing::debug;
 
 use crate::util::{self, wrap_share_data};
@@ -34,6 +34,11 @@ impl InputEventBuffer {
 }
 
 /// Server side of the Connection Finalization phase of the [1.3.1.1] Connection Sequence.
+///
+/// A client may send input once it has sent its Confirm Active PDU ([1.3.1.1] Connection Sequence), so Fast-Path and
+/// Slow-Path input can arrive in any state that waits for the client.
+/// Such input, and data of channels other than the I/O channel, is not part of the finalization: it doesn't move the
+/// sequence along, and [`FinalizationSequence::into_input_events`] returns it in the order it arrived.
 ///
 /// Once a step fails, or once the finalization is finished, further steps return an error.
 /// A finished sequence stays finished: [`FinalizationSequence::is_done`] still returns true after such a step.
@@ -95,10 +100,11 @@ impl Sequence for FinalizationSequence {
     fn next_pdu_hint(&self) -> Option<&dyn ironrdp_pdu::PduHint> {
         match &self.state {
             FinalizationState::Consumed => None,
-            FinalizationState::WaitSynchronize => Some(&ironrdp_pdu::X224Hint),
-            FinalizationState::WaitControlCooperate => Some(&ironrdp_pdu::X224Hint),
-            FinalizationState::WaitRequestControl => Some(&ironrdp_pdu::X224Hint),
-            FinalizationState::WaitFontList => Some(&ironrdp_pdu::RdpHint),
+            // Input may arrive as a Fast-Path frame, which an X224 hint would let the driver drop unread.
+            FinalizationState::WaitSynchronize
+            | FinalizationState::WaitControlCooperate
+            | FinalizationState::WaitRequestControl
+            | FinalizationState::WaitFontList => Some(&ironrdp_pdu::RdpHint),
             FinalizationState::SendSynchronizeConfirm => None,
             FinalizationState::SendControlCooperateConfirm => None,
             FinalizationState::SendGrantedControlConfirm => None,
@@ -124,12 +130,33 @@ impl Sequence for FinalizationSequence {
                 | FinalizationState::WaitControlCooperate
                 | FinalizationState::WaitRequestControl
                 | FinalizationState::WaitFontList
-        ) && let Ok(X224(data)) = decode::<X224<mcs::SendDataRequest<'_>>>(input)
-            && data.channel_id != self.io_channel_id
-        {
-            self.input_events.push(input)?;
-            self.state = prev_state;
-            return Ok(Written::Nothing);
+        ) {
+            // Client data that belongs to the session waits for it instead of standing in for the PDU the state reads:
+            // a Fast-Path frame, a frame of another channel, and a Slow-Path Input Event PDU, which travels on the I/O
+            // channel like the finalization PDUs do.
+            let is_client_data = if let Ok(X224(data)) = decode::<X224<mcs::SendDataRequest<'_>>>(input) {
+                data.channel_id != self.io_channel_id
+                    || matches!(
+                        decode::<rdp::headers::ShareControlHeader>(data.user_data.as_ref()),
+                        Ok(rdp::headers::ShareControlHeader {
+                            share_control_pdu: rdp::headers::ShareControlPdu::Data(rdp::headers::ShareDataHeader {
+                                share_data_pdu: rdp::headers::ShareDataPdu::Input(_),
+                                ..
+                            }),
+                            ..
+                        })
+                    )
+            } else {
+                input
+                    .first()
+                    .is_some_and(|header| matches!(Action::from_fp_output_header(*header), Ok(Action::FastPath)))
+            };
+
+            if is_client_data {
+                self.input_events.push(input)?;
+                self.state = prev_state;
+                return Ok(Written::Nothing);
+            }
         }
 
         let (written, next_state) = match prev_state {

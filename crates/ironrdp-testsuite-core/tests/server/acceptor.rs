@@ -3402,6 +3402,118 @@ fn stepping_a_failed_finalization_returns_an_error() {
     sequence.step(&vc_frame, None, &mut WriteBuf::new()).unwrap_err();
 }
 
+/// A Slow-Path and a Fast-Path input frame, as a client sends them once it has sent its Confirm Active PDU.
+fn client_input_frames() -> [Vec<u8>; 2] {
+    let slow_path = ShareDataPdu::Input(InputEventPdu(vec![InputEvent::ScanCode(ScanCodePdu {
+        flags: ScanCodeFlags::DOWN,
+        key_code: 0x1e,
+    })]));
+    let fast_path = FastPathInput::single(FastPathInputEvent::KeyboardEvent(FastPathKeyboardFlags::empty(), 0x30));
+    [
+        encode_send_data_request(USER_CHANNEL_ID, IO_CHANNEL_ID, &encode_client_share_data(slow_path)),
+        encode_vec(&fast_path).unwrap(),
+    ]
+}
+
+// oracle: spec MS-RDPBCGR §1.3.1.1 (once the client has sent its Confirm Active PDU, it can start sending input)
+// oracle: mutant waiting state that takes an input frame for the finalization PDU it waits for, which then shifts every
+// later PDU by one state and leaves the input out of the result
+#[rstest::rstest]
+#[case::wait_synchronize(0)]
+#[case::wait_control_cooperate(1)]
+#[case::wait_request_control(2)]
+#[case::wait_font_list(3)]
+fn client_input_during_finalization_is_kept_without_taking_the_place_of_a_pdu(#[case] finalization_pdus_before: usize) {
+    for input in client_input_frames() {
+        let mut sequence = FinalizationSequence::new(USER_CHANNEL_ID, IO_CHANNEL_ID);
+        send_client_finalization_pdus(
+            &mut sequence,
+            USER_CHANNEL_ID,
+            IO_CHANNEL_ID,
+            client_finalization_pdus().into_iter().take(finalization_pdus_before),
+        );
+        sequence.step(&input, None, &mut WriteBuf::new()).unwrap();
+
+        send_client_finalization_pdus(
+            &mut sequence,
+            USER_CHANNEL_ID,
+            IO_CHANNEL_ID,
+            client_finalization_pdus().into_iter().skip(finalization_pdus_before),
+        );
+        for _ in 0..4 {
+            sequence.step(&[], None, &mut WriteBuf::new()).unwrap();
+        }
+        assert!(sequence.is_done());
+        assert_eq!(sequence.into_input_events(), vec![input]);
+    }
+}
+
+// oracle: mutant waiting state that hints at X224 frames only, so that the driver reads a Fast-Path input frame and
+// drops it before the sequence sees it
+#[rstest::rstest]
+#[case::wait_synchronize(0)]
+#[case::wait_control_cooperate(1)]
+#[case::wait_request_control(2)]
+#[case::wait_font_list(3)]
+fn finalization_reads_both_frame_kinds_in_every_state_that_waits_for_the_client(
+    #[case] finalization_pdus_before: usize,
+) {
+    let mut sequence = FinalizationSequence::new(USER_CHANNEL_ID, IO_CHANNEL_ID);
+    send_client_finalization_pdus(
+        &mut sequence,
+        USER_CHANNEL_ID,
+        IO_CHANNEL_ID,
+        client_finalization_pdus().into_iter().take(finalization_pdus_before),
+    );
+    let hint = sequence
+        .next_pdu_hint()
+        .expect("a state that waits for the client has a hint");
+
+    for frame in client_input_frames() {
+        assert_eq!(hint.find_size(&frame).unwrap(), Some((true, frame.len())));
+    }
+}
+
+// oracle: spec MS-RDPBCGR §1.3.1.1 (once the client has sent its Confirm Active PDU, it can start sending input)
+#[test]
+fn client_input_during_finalization_reaches_the_acceptor_result_in_order() {
+    let mut acceptor = Acceptor::new(SecurityProtocol::SSL, DESKTOP_SIZE, Vec::new(), None);
+    let (user_channel_id, io_channel_id, ..) =
+        drive_to_secure_settings_exchange(&mut acceptor, CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone());
+    for _ in 0..3 {
+        acceptor.step(&[], None, &mut WriteBuf::new()).unwrap(); // Licensing, Multitransport, Capabilities send
+    }
+    let confirm_active = encode_send_data_request(user_channel_id, io_channel_id, &CLIENT_DEMAND_ACTIVE_PDU_BUFFER);
+    acceptor.step(&confirm_active, None, &mut WriteBuf::new()).unwrap();
+
+    // The input arrives between the finalization PDUs, as the client sent it.
+    let [slow_path, fast_path] = client_input_frames();
+    let [synchronize, cooperate, request_control, font_list] = client_finalization_pdus()
+        .map(|pdu| encode_send_data_request(user_channel_id, io_channel_id, &encode_client_share_data(pdu)));
+    for frame in [
+        &slow_path,
+        &synchronize,
+        &fast_path,
+        &cooperate,
+        &request_control,
+        &font_list,
+    ] {
+        acceptor.step(frame, None, &mut WriteBuf::new()).unwrap();
+    }
+    for _ in 0..4 {
+        acceptor.step(&[], None, &mut WriteBuf::new()).unwrap();
+    }
+
+    assert_eq!(acceptor.state().name(), "Connected");
+    assert_eq!(
+        acceptor
+            .get_result()
+            .expect("a connected acceptor has a result")
+            .input_events,
+        vec![slow_path, fast_path]
+    );
+}
+
 fn one_primary() -> Monitor {
     Monitor {
         left: 0,
