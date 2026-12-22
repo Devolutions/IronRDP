@@ -62,6 +62,13 @@ pub use self::udp::{
     UdpCorrelationInfo, UdpPacketHeader, UdpPktType, encode_connect_request, fragment_connect_pkt,
 };
 
+/// Size of the largest packet the tunnel task sends after setup.
+const MAX_SENT_PACKET_SIZE: usize = 8192;
+
+/// Data that fits one HTTP_DATA_PACKET.
+const MAX_SENT_DATA_SIZE: usize =
+    MAX_SENT_PACKET_SIZE - (2 /* packetType */ + 2 /* reserved */ + 4 /* packetLength */ + 2/* cbDataLen */);
+
 /// Smart-card credentials used for HTTP Negotiate Kerberos PKINIT authentication.
 ///
 /// This type owns application-supplied identity material and reader metadata.
@@ -537,7 +544,7 @@ impl GwClient {
             let mut reauthentication: Option<ReauthenticationFuture> = None;
 
             loop {
-                let mut wsbuf = [0u8; 8192];
+                let mut wsbuf = [0u8; MAX_SENT_PACKET_SIZE];
 
                 tokio::select!(
                     result = async {
@@ -1044,10 +1051,12 @@ impl AsyncWrite for GwClient {
 
         match self.tx.poll_reserve(cx) {
             Poll::Ready(Ok(())) => {
-                if self.tx.send_item(Bytes::from(buf.to_vec())).is_err() {
+                // The caller writes the rest with its next calls.
+                let chunk = &buf[..buf.len().min(MAX_SENT_DATA_SIZE)];
+                if self.tx.send_item(Bytes::copy_from_slice(chunk)).is_err() {
                     return Poll::Ready(Err(io::Error::other("Sender closed")));
                 }
-                return Poll::Ready(Ok(buf.len()));
+                return Poll::Ready(Ok(chunk.len()));
             }
             Poll::Ready(Err(err)) => {
                 return Poll::Ready(Err(io::Error::other(err)));
