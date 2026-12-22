@@ -22,7 +22,10 @@ const MACROBLOCK: usize = 16;
 /// Largest change the reverse chroma filter may make before it is applied ([MS-RDPEGFX] 3.3.8.3.2).
 ///
 /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
-const REVERSE_FILTER_THRESHOLD: u8 = 30;
+const REVERSE_FILTER_THRESHOLD: i16 = 30;
+
+/// Pixels converted to RGBA at once, so that the compiler can use vector instructions.
+const STEP: usize = 16;
 
 /// How the auxiliary view packs the chroma samples the main view leaves out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,10 +163,10 @@ impl Yuv444Frame {
                 if luma_rows.contains(&row) && luma_left < luma_right {
                     self.y[line + luma_left..line + luma_right].copy_from_slice(&luma[luma_left..luma_right]);
                 }
-                for col in area.left..right {
-                    self.u[line + col] = u[col / 2];
-                    self.v[line + col] = v[col / 2];
-                }
+                // INVARIANT: `area.left` is even, so pairs of columns line up with the subsampled chroma.
+                let columns = line + area.left..line + right;
+                double_samples(&mut self.u[columns.clone()], &u[area.left / 2..]);
+                double_samples(&mut self.v[columns], &v[area.left / 2..]);
             }
         }
     }
@@ -190,57 +193,43 @@ impl Yuv444Frame {
     ///
     /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
     pub fn to_rgba(&self, rect: &ExclusiveRectangle) -> Vec<u8> {
+        let mut rgba = Vec::new();
+        self.to_rgba_into(rect, &mut rgba);
+        rgba
+    }
+
+    /// Converts like [`Self::to_rgba`], into `rgba` so that its allocation can serve the next picture.
+    pub fn to_rgba_into(&self, rect: &ExclusiveRectangle, rgba: &mut Vec<u8>) {
         let right = usize::from(rect.right.min(self.width));
         let bottom = usize::from(rect.bottom.min(self.height));
         let (left, top) = (usize::from(rect.left), usize::from(rect.top));
         if !(left < right && top < bottom) {
-            return Vec::new();
+            rgba.clear();
+            return;
         }
-        let width = right - left;
-        let mut rgba = vec![0; width * (bottom - top) * 4];
-        for (row, out) in (top..bottom).zip(rgba.chunks_exact_mut(width * 4)) {
+        let row_bytes = (right - left) * 4;
+        rgba.resize(row_bytes * (bottom - top), 0);
+
+        // The chroma filter works on whole 2x2 blocks.
+        // INVARIANT: the blocks are inside the padded planes, because `stride` and `rows` are even.
+        let blocks = left & !1..right.next_multiple_of(2);
+        let shown = left - blocks.start..right - blocks.start;
+        let mut filtered_u = vec![0; blocks.len()];
+        let mut filtered_v = vec![0; blocks.len()];
+        for (row, out) in (top..bottom).zip(rgba.chunks_exact_mut(row_bytes)) {
             let line = row * self.stride;
             let luma = &self.y[line + left..line + right];
-            let (u, v) = (&self.u[line..line + self.stride], &self.v[line..line + self.stride]);
-            let mut pixels = out.chunks_exact_mut(4).zip(luma);
-            if row % 2 == 0 {
-                // INVARIANT: the row below is inside the padded planes, because `rows` is even, and so is `row`.
-                let below = line + self.stride;
-                let (u_below, v_below) = (&self.u[below..below + self.stride], &self.v[below..below + self.stride]);
-                // INVARIANT: columns go in pairs that start at an even one, which is the one the filter applies to.
-                // A rectangle with an odd left edge starts at the second of a pair.
-                let mut col = left;
-                if col % 2 == 1 {
-                    if let Some((pixel, &y)) = pixels.next() {
-                        pixel.copy_from_slice(&yuv_to_rgba(y, u[col], v[col]));
-                    }
-                    col += 1;
-                }
-                // INVARIANT: the pair's second sample is inside the padded planes even when the rectangle ends
-                // before it, because `stride` is even, and so is the first sample's column.
-                let pairs = u[col..]
-                    .chunks_exact(2)
-                    .zip(v[col..].chunks_exact(2))
-                    .zip(u_below[col..].chunks_exact(2).zip(v_below[col..].chunks_exact(2)));
-                for ((u, v), (u_below, v_below)) in pairs {
-                    let Some((pixel, &y)) = pixels.next() else {
-                        break;
-                    };
-                    let filtered_u = reverse_filter(u[0], u[1], u_below[0], u_below[1]);
-                    let filtered_v = reverse_filter(v[0], v[1], v_below[0], v_below[1]);
-                    pixel.copy_from_slice(&yuv_to_rgba(y, filtered_u, filtered_v));
-                    let Some((pixel, &y)) = pixels.next() else {
-                        break;
-                    };
-                    pixel.copy_from_slice(&yuv_to_rgba(y, u[1], v[1]));
-                }
-            } else {
-                for ((pixel, &y), (&u, &v)) in pixels.zip(u[left..right].iter().zip(&v[left..right])) {
-                    pixel.copy_from_slice(&yuv_to_rgba(y, u, v));
-                }
+            if row % 2 == 1 {
+                let columns = line + left..line + right;
+                yuv444_row_to_rgba(luma, &self.u[columns.clone()], &self.v[columns], out);
+                continue;
             }
+            let current = line + blocks.start..line + blocks.end;
+            let below = current.start + self.stride..current.end + self.stride;
+            reverse_filter_row(&self.u[current.clone()], &self.u[below.clone()], &mut filtered_u);
+            reverse_filter_row(&self.v[current], &self.v[below], &mut filtered_v);
+            yuv444_row_to_rgba(luma, &filtered_u[shown.clone()], &filtered_v[shown.clone()], out);
         }
-        rgba
     }
 
     /// Splits the picture into its main and auxiliary views.
@@ -338,13 +327,9 @@ impl Yuv444Frame {
                 let (Some(u), Some(v)) = (view.u_row(row / 2), view.v_row(row / 2)) else {
                     continue;
                 };
-                for col in (area.left + 1..area.right).step_by(2) {
-                    let (Some(&u), Some(&v)) = (u.get(col / 2), v.get(col / 2)) else {
-                        break;
-                    };
-                    self.u[line + col] = u;
-                    self.v[line + col] = v;
-                }
+                let columns = line + area.left..line + area.right;
+                fill_odd_samples(&mut self.u[columns.clone()], u.get(area.left / 2..).unwrap_or_default());
+                fill_odd_samples(&mut self.v[columns], v.get(area.left / 2..).unwrap_or_default());
             }
         }
     }
@@ -356,13 +341,12 @@ impl Yuv444Frame {
             let line = row * self.stride;
             // B4 and B5: odd columns, U on the left half of the auxiliary luma row and V on the right.
             if let Some(luma) = view.luma_row(row) {
-                for col in (area.left + 1..area.right).step_by(2) {
-                    let (Some(&u), Some(&v)) = (luma.get(col / 2), luma.get(half_width + col / 2)) else {
-                        break;
-                    };
-                    self.u[line + col] = u;
-                    self.v[line + col] = v;
-                }
+                let columns = line + area.left..line + area.right;
+                let u = luma.get(area.left / 2..).unwrap_or_default();
+                let v = luma.get(half_width + area.left / 2..).unwrap_or_default();
+                // U and V share the row, so a row too short for V ends both.
+                fill_odd_samples(&mut self.u[columns.clone()], &u[..v.len()]);
+                fill_odd_samples(&mut self.v[columns], v);
             }
             if row % 2 == 0 {
                 continue;
@@ -372,14 +356,11 @@ impl Yuv444Frame {
             let (Some(first), Some(second)) = (view.u_row(row / 2), view.v_row(row / 2)) else {
                 continue;
             };
-            for col in (area.left..area.right).step_by(2) {
-                let source = if col % 4 == 0 { first } else { second };
-                let (Some(&u), Some(&v)) = (source.get(col / 4), source.get(quarter_width + col / 4)) else {
-                    break;
-                };
-                self.u[line + col] = u;
-                self.v[line + col] = v;
-            }
+            let columns = line + area.left..line + area.right;
+            let v = [first, second].map(|row| row.get(quarter_width..).unwrap_or_default());
+            let u = [&first[..v[0].len()], &second[..v[1].len()]];
+            fill_even_samples(&mut self.u[columns.clone()], area.left, u);
+            fill_even_samples(&mut self.v[columns], area.left, v);
         }
     }
 
@@ -440,19 +421,69 @@ fn v2_view_width(view: &Yuv420Frame) -> usize {
     usize::from(view.width()).next_multiple_of(MACROBLOCK)
 }
 
-/// Recovers an even-row, even-column chroma sample from the main view's 2x2 average and the
-/// block's other three samples ([MS-RDPEGFX] 3.3.8.3.2).
+/// Writes each of `samples` to two columns of `out`, and the last one to a single column when `out` has an odd one left.
+fn double_samples(out: &mut [u8], samples: &[u8]) {
+    let whole_pairs = out.len() / 2;
+    for (pair, &sample) in out.chunks_exact_mut(2).zip(samples) {
+        pair[0] = sample;
+        pair[1] = sample;
+    }
+    if let (Some(last), Some(&sample)) = (out.get_mut(2 * whole_pairs), samples.get(whole_pairs)) {
+        *last = sample;
+    }
+}
+
+/// Writes `samples` to the odd columns of `out`, whose first column is an even one.
+fn fill_odd_samples(out: &mut [u8], samples: &[u8]) {
+    for (pair, &sample) in out.chunks_exact_mut(2).zip(samples) {
+        pair[1] = sample;
+    }
+}
+
+/// Writes the even columns of `out`, whose first column is the even column `left` of the picture.
 ///
-/// A change below the threshold is quantization noise, so the average is kept.
+/// Columns that are multiples of four come from the first row of samples, and the others from the second.
+/// Both rows start at the picture's first column.
+fn fill_even_samples(out: &mut [u8], left: usize, [first, second]: [&[u8]; 2]) {
+    // The row can start with the second pair of a group of four columns.
+    let started = left % 4 / 2;
+    let (pair, out) = out.split_at_mut((2 * started).min(out.len()));
+    if let ([sample, ..], Some(&second)) = (pair, second.get(left / 4)) {
+        *sample = second;
+    }
+    let group = left / 4 + started;
+    let first = first.get(group..).unwrap_or_default();
+    let second = second.get(group..).unwrap_or_default();
+    let whole_groups = out.len() / 4;
+    for ((group, &first), &second) in out.chunks_exact_mut(4).zip(first).zip(second) {
+        group[0] = first;
+        group[2] = second;
+    }
+    // A last pair is left when the row ends at a column that is no multiple of four.
+    if let (Some(last), Some(&first)) = (out.get_mut(4 * whole_groups), first.get(whole_groups)) {
+        *last = first;
+    }
+}
+
+/// Recovers the even-column chroma samples of an even row from the main view's 2x2 averages and
+/// each block's other three samples ([MS-RDPEGFX] 3.3.8.3.2), and copies the odd-column ones.
 ///
 /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
-fn reverse_filter(average: u8, right: u8, below: u8, diagonal: u8) -> u8 {
-    let reversed = clamp_channel(4 * i32::from(average) - i32::from(right) - i32::from(below) - i32::from(diagonal));
-    if reversed.abs_diff(average) < REVERSE_FILTER_THRESHOLD {
-        average
-    } else {
-        reversed
+fn reverse_filter_row(row: &[u8], below: &[u8], out: &mut [u8]) {
+    let blocks = row.chunks_exact(2).zip(below.chunks_exact(2));
+    for (out, (row, below)) in out.chunks_exact_mut(2).zip(blocks) {
+        out[0] = reverse_filter(row[0], row[1], below[0], below[1]);
+        out[1] = row[1];
     }
+}
+
+/// A change below the threshold is quantization noise, so the average is kept.
+fn reverse_filter(average: u8, right: u8, below: u8, diagonal: u8) -> u8 {
+    let average = i16::from(average);
+    let reversed = (4 * average - i16::from(right) - i16::from(below) - i16::from(diagonal)).clamp(0, 255);
+    let kept = (reversed - average).abs() < REVERSE_FILTER_THRESHOLD;
+    let [low, _] = if kept { average } else { reversed }.to_le_bytes();
+    low
 }
 
 fn average(a: u8, b: u8, c: u8, d: u8) -> u8 {
@@ -472,6 +503,93 @@ pub(crate) fn yuv_to_rgba(y: u8, u: u8, v: u8) -> [u8; 4] {
         clamp_channel((luma + 475 * u) >> 8),
         0xFF,
     ]
+}
+
+/// Converts a row of a YUV 4:2:0 picture like [`yuv_to_rgba`], where each chroma sample serves two pixels.
+///
+/// `starts_odd` is set when the first pixel is the second one of its chroma sample.
+///
+/// Luma has the factor 256 in the transform, so dividing by it leaves an exact sum of luma and a chroma term.
+/// Steps of a fixed size let the compiler use vector instructions for the rest.
+pub(crate) fn yuv420_row_to_rgba(y: &[u8], starts_odd: bool, u: &[u8], v: &[u8], rgba: &mut [u8]) {
+    const PAIRS: usize = STEP / 2;
+
+    let odd = usize::from(starts_odd && !y.is_empty());
+    let (first_y, y) = y.split_at(odd);
+    let (first_rgba, rgba) = rgba.split_at_mut(odd * 4);
+    if let ([y], [u, ..], [v, ..]) = (first_y, u, v) {
+        first_rgba.copy_from_slice(&yuv_to_rgba(*y, *u, *v));
+    }
+    let (u, v) = (u.get(odd..).unwrap_or_default(), v.get(odd..).unwrap_or_default());
+
+    // INVARIANT: the chroma rows cover the luma row, so each full step has its chroma samples.
+    let steps = y
+        .chunks_exact(2 * PAIRS)
+        .zip(u.chunks_exact(PAIRS).zip(v.chunks_exact(PAIRS)))
+        .zip(rgba.chunks_exact_mut(8 * PAIRS));
+    for ((y, (u, v)), out) in steps {
+        let (mut red, mut green, mut blue) = ([0; 2 * PAIRS], [0; 2 * PAIRS], [0; 2 * PAIRS]);
+        for pair in 0..PAIRS {
+            let terms = chroma_terms(u[pair], v[pair]);
+            [red[2 * pair], green[2 * pair], blue[2 * pair]] = terms;
+            [red[2 * pair + 1], green[2 * pair + 1], blue[2 * pair + 1]] = terms;
+        }
+        write_pixels(y, &red, &green, &blue, out);
+    }
+    let done = y.len() - y.len() % (2 * PAIRS);
+    let pixels = y.iter().zip(rgba.chunks_exact_mut(4)).enumerate().skip(done);
+    for (column, (&y, out)) in pixels {
+        let (Some(&u), Some(&v)) = (u.get(column / 2), v.get(column / 2)) else {
+            break;
+        };
+        out.copy_from_slice(&yuv_to_rgba(y, u, v));
+    }
+}
+
+/// Converts a row of a YUV 4:4:4 picture like [`yuv_to_rgba`], in the steps of [`yuv420_row_to_rgba`].
+fn yuv444_row_to_rgba(y: &[u8], u: &[u8], v: &[u8], rgba: &mut [u8]) {
+    let steps = y
+        .chunks_exact(STEP)
+        .zip(u.chunks_exact(STEP).zip(v.chunks_exact(STEP)))
+        .zip(rgba.chunks_exact_mut(4 * STEP));
+    for ((y, (u, v)), out) in steps {
+        let (mut red, mut green, mut blue) = ([0; STEP], [0; STEP], [0; STEP]);
+        for index in 0..STEP {
+            [red[index], green[index], blue[index]] = chroma_terms(u[index], v[index]);
+        }
+        write_pixels(y, &red, &green, &blue, out);
+    }
+    let done = y.len() - y.len() % STEP;
+    let rest = y[done..].iter().zip(u[done..].iter().zip(&v[done..]));
+    for ((&y, (&u, &v)), out) in rest.zip(rgba[4 * done..].chunks_exact_mut(4)) {
+        out.copy_from_slice(&yuv_to_rgba(y, u, v));
+    }
+}
+
+/// What the chroma samples of a pixel add to its luma, for red, green and blue.
+///
+/// The factors 403 and 475 of the transform are split into 256 + 147 and 256 + 219.
+/// The part 256 divides out exactly, and what is left fits 16 bits, for which every x86-64 processor has vector
+/// multiplications.
+fn chroma_terms(u: u8, v: u8) -> [i16; 3] {
+    let (u, v) = (i16::from(u) - 128, i16::from(v) - 128);
+    [v + ((147 * v) >> 8), (-48 * u - 120 * v) >> 8, u + ((219 * u) >> 8)]
+}
+
+/// Writes [`STEP`] pixels from their luma and chroma terms.
+fn write_pixels(y: &[u8], red: &[i16; STEP], green: &[i16; STEP], blue: &[i16; STEP], out: &mut [u8]) {
+    // The channels are paired up first, so that values stay as narrow as possible.
+    let (mut red_green, mut blue_alpha) = ([0; STEP], [0; STEP]);
+    for index in 0..STEP {
+        let y = i16::from(y[index]);
+        let channel = |term: i16| (y + term).clamp(0, 255).cast_unsigned();
+        red_green[index] = channel(red[index]) | (channel(green[index]) << 8);
+        blue_alpha[index] = channel(blue[index]) | 0xFF00;
+    }
+    for (out, (red_green, blue_alpha)) in out.chunks_exact_mut(4).zip(red_green.into_iter().zip(blue_alpha)) {
+        let pixel = u32::from(red_green) | (u32::from(blue_alpha) << 16);
+        out.copy_from_slice(&pixel.to_le_bytes());
+    }
 }
 
 /// Converts a pixel with the forward transform of [MS-RDPEGFX] 3.3.8.3.1 ("Color Conversion").
