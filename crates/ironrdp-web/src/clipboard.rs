@@ -266,6 +266,8 @@ impl WasmClipboard {
     pub(crate) fn backend(&self) -> WasmClipboardBackend {
         WasmClipboardBackend {
             proxy: self.proxy.clone(),
+            file_transfer: self.js_callbacks.on_files_available.is_some()
+                || self.js_callbacks.on_file_contents_request.is_some(),
         }
     }
 
@@ -455,7 +457,10 @@ impl WasmClipboard {
         // We defer this paste until after all text/image formats are fetched
         // to avoid conflicts with the FormatDataRequest/Response chain.
         // The first one in the list is the one the cliprdr layer intercepts the response for.
-        self.pending_file_list_paste = file_list.map(|(_, format)| format.id());
+        // Without a callback to receive the files, the list is not fetched.
+        self.pending_file_list_paste = file_list
+            .filter(|_| self.js_callbacks.on_files_available.is_some())
+            .map(|(_, format)| format.id());
 
         let html = mime_html.or(win_html);
         let image = png.or(mime_png).or(dibv5).or(dib);
@@ -867,6 +872,8 @@ impl WasmClipboard {
 #[derive(Debug)]
 pub(crate) struct WasmClipboardBackend {
     proxy: WasmClipboardMessageProxy,
+    /// Whether JS registered a callback to receive files or to serve them.
+    file_transfer: bool,
 }
 
 impl WasmClipboardBackend {
@@ -883,6 +890,10 @@ impl CliprdrBackend for WasmClipboardBackend {
     }
 
     fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
+        if !self.file_transfer {
+            return ClipboardGeneralCapabilityFlags::empty();
+        }
+
         // [MS-RDPECLIP] 2.2.2.1 General Capability Set (CLIPRDR_GENERAL_CAPABILITY)
         // Advertise file transfer support via CLIPRDR virtual channel:
         // - STREAM_FILECLIP_ENABLED: support stream-based file copy/paste via FileContentsRequest/Response PDUs
@@ -1503,7 +1514,10 @@ mod tests {
     #[test]
     fn test_clipboard_backend_capabilities() {
         let (proxy, _rx) = create_test_proxy();
-        let backend = WasmClipboardBackend { proxy };
+        let backend = WasmClipboardBackend {
+            proxy,
+            file_transfer: true,
+        };
 
         let caps = backend.client_capabilities();
 
@@ -1516,7 +1530,10 @@ mod tests {
     #[test]
     fn test_clipboard_backend_as_any() {
         let (proxy, _rx) = create_test_proxy();
-        let mut backend = WasmClipboardBackend { proxy };
+        let mut backend = WasmClipboardBackend {
+            proxy,
+            file_transfer: true,
+        };
 
         // Test AsAny trait implementation
         let any_ref = backend.as_any();
@@ -1576,7 +1593,10 @@ mod tests {
     #[test]
     fn test_backend_temporary_directory() {
         let (proxy, _rx) = create_test_proxy();
-        let backend = WasmClipboardBackend { proxy };
+        let backend = WasmClipboardBackend {
+            proxy,
+            file_transfer: true,
+        };
 
         let temp_dir = backend.temporary_directory();
 
@@ -1827,6 +1847,48 @@ mod tests {
     fn inert_clipboard() -> (WasmClipboard, mpsc::UnboundedReceiver<RdpInputEvent>) {
         let (proxy, rx) = create_test_proxy();
         (WasmClipboard::new(proxy, inert_callbacks()), rx)
+    }
+
+    // oracle: spec MS-RDPECLIP §2.2.2.1.1.1
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn file_transfer_is_advertised_only_with_a_callback_to_receive_or_serve_files() {
+        let file_flags = ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED
+            | ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA;
+        let advertised = |receives: bool, serves: bool| {
+            let (proxy, _rx) = create_test_proxy();
+            let mut callbacks = inert_callbacks();
+            if !receives {
+                callbacks.on_files_available = None;
+            }
+            if !serves {
+                callbacks.on_file_contents_request = None;
+            }
+            WasmClipboard::new(proxy, callbacks).backend().client_capabilities()
+        };
+
+        assert!(!advertised(false, false).intersects(file_flags));
+        assert!(advertised(true, false).contains(file_flags));
+        assert!(advertised(false, true).contains(file_flags));
+    }
+
+    // oracle: mutant a file list fetched for a page that cannot receive files
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn remote_format_list_skips_the_file_list_without_a_callback_for_it() {
+        let (proxy, _rx) = create_test_proxy();
+        let mut callbacks = inert_callbacks();
+        callbacks.on_files_available = None;
+        let mut clipboard = WasmClipboard::new(proxy, callbacks);
+        let formats = vec![
+            file_list_format(0xC080),
+            ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
+        ];
+
+        clipboard.process_remote_clipboard_changed(formats).unwrap();
+
+        assert_eq!(clipboard.pending_file_list_paste, None);
+        assert_eq!(clipboard.remote_formats_to_read, [ClipboardFormatId::CF_UNICODETEXT]);
     }
 
     fn named_format(id: u32, name: &'static str) -> ClipboardFormat {
