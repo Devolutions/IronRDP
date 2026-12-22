@@ -125,6 +125,10 @@ impl H264Decoder for BackgroundDecoder {
         self.ready()?.decode_yuv420(data)
     }
 
+    fn decode_yuv420_into(&mut self, data: &[u8], out: &mut Yuv420Frame) -> DecoderResult<()> {
+        self.ready()?.decode_yuv420_into(data, out)
+    }
+
     fn supports_yuv420(&self) -> bool {
         matches!(&self.state, BackgroundState::Ready(decoder) if decoder.supports_yuv420())
     }
