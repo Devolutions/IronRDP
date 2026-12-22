@@ -713,7 +713,7 @@ fn a_main_view_keeps_luma_outside_its_rectangles(#[case] layout: Avc444Layout) {
     assert!(max_difference(pixel(1), &[200; 3]) <= TOLERANCE, "{:?}", pixel(1));
 }
 
-// oracle: mutant that colors whole pairs of columns only, and leaves the last column of an odd width gray
+// oracle: spec MS-RDPEGFX §3.3.8.3.1
 #[test]
 fn a_main_view_colors_the_last_column_of_an_odd_width() {
     let (width, height) = (5u16, 2u16);
@@ -727,6 +727,7 @@ fn a_main_view_colors_the_last_column_of_an_odd_width() {
     };
     picture.apply_main_view(&view, core::slice::from_ref(&everything));
 
+    // Coloring whole pairs of columns only would leave the last one gray.
     // The chroma filter leaves odd rows alone.
     let rgba = picture.to_rgba(&everything);
     let last = &rgba[rgba.len() - 4..];

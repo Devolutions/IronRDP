@@ -135,7 +135,7 @@ fn reference_rgba(y: u8, u: u8, v: u8) -> [u8; 4] {
     ]
 }
 
-// oracle: the transform applied to each pixel alone, for every row length and start a vectorized step can get wrong
+// oracle: spec MS-RDPEGFX §3.3.8.3.1
 #[test]
 fn yuv420_regions_convert_like_single_pixels() {
     let (width, height) = (53u16, 5u16);
@@ -151,6 +151,7 @@ fn yuv420_regions_convert_like_single_pixels() {
     let v = noise(chroma_columns * chroma_rows, 211);
     let picture = Yuv420Frame::new(width, height, y.clone(), columns, u.clone(), v.clone(), chroma_columns).unwrap();
 
+    // Every row length and start, as each splits into vectorized steps and a remainder differently.
     let mut converted = vec![1; 7];
     for left in 0..width {
         for right in left..=width {
