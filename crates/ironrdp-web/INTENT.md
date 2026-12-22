@@ -32,8 +32,13 @@ Otherwise the host could read the old drive's listings, or act on its handles, t
 <a id="file-transfer"></a>
 ## Clipboard file transfer
 
-The session offers file transfer to the host only when the page registered a callback that receives files or one that serves them.
+The session advertises file transfer to the host only when the page registered `files_available_callback`, which receives files, or `file_contents_request_callback`, which serves them.
 Otherwise the host would offer files that nothing takes, and every copied file list would lock the host's clipboard for nothing.
-A host's file list is fetched only for a page that receives files.
-A page that only serves files still offers clipboard locking: the host's lock lets it finish reading one copy after the page has offered the next.
-A host's request for file contents fails at once when the page does not serve files, because a paste on the host waits for the answer.
+`file_contents_response_callback` does not count, because it only carries the contents of files that the first callback announced.
+Without file transfer, the session refuses to copy the page's files to the host, and it does not warn that the host lacks the capabilities, since it never asked for them.
+The session fetches a host's file list only for a page that receives files.
+
+For a page that only serves files, the session still advertises clipboard locking: the host's lock lets it finish reading one copy after the page has announced the next.
+The accepted cost is a lock on the host's clipboard for each file list that such a page never fetches.
+
+A host's request for file contents fails at once when the page does not serve files or its callback throws, because a paste on the host waits for the answer.
