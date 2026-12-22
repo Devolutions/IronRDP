@@ -1792,6 +1792,40 @@ fn a_decoder_started_in_background_is_ready_later() {
     assert!(decoder.supports_yuv420());
 }
 
+// oracle: mutant the default `decode_yuv420_into`, which replaces the caller's picture with a new one
+#[test]
+fn a_decoder_started_in_background_reuses_the_picture_it_is_given() {
+    use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
+
+    struct ReusingDecoder;
+
+    impl H264Decoder for ReusingDecoder {
+        fn decode(&mut self, _data: &[u8]) -> DecoderResult<DecodedFrame> {
+            Err(DecoderError::msg("not decoded to RGBA"))
+        }
+
+        fn decode_yuv420(&mut self, _data: &[u8]) -> DecoderResult<Yuv420Frame> {
+            Err(DecoderError::msg("not decoded to new planes"))
+        }
+
+        fn decode_yuv420_into(&mut self, _data: &[u8], out: &mut Yuv420Frame) -> DecoderResult<()> {
+            out.refill(2, 2, &[7; 4], 2, &[8], &[9], 1)
+        }
+
+        fn supports_yuv420(&self) -> bool {
+            true
+        }
+    }
+
+    let mut decoder = H264DecoderFactory::new(|| Some(Box::new(ReusingDecoder))).create_in_background();
+    assert!(decoder.wait_until_ready());
+    let mut picture = Yuv420Frame::default();
+    decoder
+        .decode_yuv420_into(&[0, 0, 0, 1], &mut picture)
+        .expect("decoded into the picture");
+    assert_eq!(picture.luma_row(1), Some(&[7, 7][..]));
+}
+
 // oracle: mutant an unavailable backend reported as ready
 #[test]
 fn an_unavailable_decoder_is_not_ready() {
