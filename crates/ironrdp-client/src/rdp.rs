@@ -4480,6 +4480,7 @@ fn gateway_connect_target(config: &Config, gw: &crate::config::GatewayConfig) ->
             crate::config::SspiBackend::Sspi => ironrdp_mstsgu::GwSspiBackend::Sspi,
             crate::config::SspiBackend::Windows => ironrdp_mstsgu::GwSspiBackend::Windows,
         },
+        send_channel_binding: config.gateway_channel_binding,
         server: config.destination.name().to_owned(),
     }
 }
@@ -8442,6 +8443,33 @@ mod tests {
         #[cfg(feature = "rdpdr")]
         let builder = builder.with_rdpdr(false);
         builder
+    }
+
+    #[cfg(feature = "gateway")]
+    fn gateway_sends_channel_binding(builder: crate::config::ConfigBuilder) -> bool {
+        let config = builder
+            .with_transport(crate::config::TransportKind::Gateway {
+                endpoint: "gateway.example:443".to_owned(),
+                prefer_direct: false,
+            })
+            .with_gateway_username("gateway-user")
+            .with_gateway_password("gateway-password")
+            .build()
+            .expect("valid gateway configuration");
+        let Transport::Gateway(gateway) = config.transport() else {
+            panic!("gateway transport expected");
+        };
+        gateway_connect_target(&config, gateway).send_channel_binding
+    }
+
+    // oracle: mutant sending a setting other than the configured one, or none by default.
+    #[cfg(feature = "gateway")]
+    #[test]
+    fn gateway_target_takes_the_channel_binding_setting() {
+        assert!(gateway_sends_channel_binding(test_config_builder()));
+        assert!(!gateway_sends_channel_binding(
+            test_config_builder().with_gateway_channel_binding(false)
+        ));
     }
 
     #[cfg(feature = "rdpdr")]

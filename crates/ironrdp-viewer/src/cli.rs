@@ -143,6 +143,12 @@ struct Args {
     gw_user: Option<String>,
     #[clap(long, value_parser)]
     gw_pass: Option<String>,
+    /// Do not bind the gateway authentication to the gateway's TLS certificate
+    ///
+    /// Use it only when a proxy terminates TLS with its own certificate in front of the gateway.
+    /// The gateway must then accept a sign-in without a channel binding, and can no longer detect a relayed one.
+    #[clap(long)]
+    no_gw_channel_binding: bool,
 
     /// An address on which the client will connect.
     #[clap(env = "RDP_HOSTNAME")]
@@ -1151,6 +1157,9 @@ fn apply_cli_to_builder(
             SspiBackend::Sspi => ResolvedSspiBackend::Sspi,
             SspiBackend::Windows => ResolvedSspiBackend::Windows,
         });
+    }
+    if args.no_gw_channel_binding {
+        builder = builder.with_gateway_channel_binding(false);
     }
     if let Some(scale) = args.scale_desktop {
         builder = builder.with_desktop_scale_factor(scale);

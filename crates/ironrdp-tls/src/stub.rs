@@ -32,7 +32,7 @@ impl<S> AsyncWrite for TlsStream<S> {
     }
 }
 
-pub async fn upgrade<S>(stream: S, server_name: &str) -> io::Result<(TlsStream<S>, Vec<u8>)>
+pub async fn upgrade<S>(stream: S, server_name: &str) -> io::Result<(TlsStream<S>, x509_cert::Certificate)>
 where
     S: Unpin + AsyncRead + AsyncWrite,
 {
@@ -44,7 +44,7 @@ pub async fn upgrade_with_certificate_validation<S>(
     stream: S,
     server_name: &str,
     certificate_validation: CertificateValidation,
-) -> io::Result<(TlsStream<S>, Vec<u8>)>
+) -> io::Result<(TlsStream<S>, x509_cert::Certificate)>
 where
     S: Unpin + AsyncRead + AsyncWrite,
 {
@@ -57,7 +57,7 @@ pub async fn upgrade_with_certificate_validation_callback<S>(
     stream: S,
     server_name: &str,
     callback: CertificateValidationCallback,
-) -> io::Result<(TlsStream<S>, Vec<u8>)>
+) -> io::Result<(TlsStream<S>, x509_cert::Certificate)>
 where
     S: Unpin + AsyncRead + AsyncWrite,
 {
@@ -71,12 +71,20 @@ pub async fn upgrade_with_certificate_validation_callback_for_endpoint<S>(
     server_name: &str,
     endpoint: &str,
     callback: CertificateValidationCallback,
-) -> io::Result<(TlsStream<S>, Vec<u8>)>
+) -> io::Result<(TlsStream<S>, x509_cert::Certificate)>
 where
     S: Unpin + AsyncRead + AsyncWrite,
 {
     let _ = endpoint;
     upgrade_with_certificate_validation_callback(stream, server_name, callback).await
+}
+
+/// The stub backend performs no handshake, so there is no peer certificate.
+pub fn peer_certificate_der<S>(_stream: &TlsStream<S>) -> io::Result<Vec<u8>>
+where
+    S: Unpin + AsyncRead + AsyncWrite,
+{
+    Err(io::Error::other("the stub TLS backend has no peer certificate"))
 }
 
 /// The stub backend performs no handshake and reports nothing.

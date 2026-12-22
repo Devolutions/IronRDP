@@ -775,6 +775,11 @@ struct GwForwardArgs {
     /// RD Gateway password. Defaults to the RDP password when unset.
     #[arg(long, env = "RDG_PASSWORD", hide_env_values = true)]
     gateway_password: Option<String>,
+    /// Do not bind the authentication to the gateway's TLS certificate. Use it only when a
+    /// proxy terminates TLS with its own certificate in front of the gateway, which must then
+    /// accept a sign-in without a channel binding.
+    #[arg(long)]
+    no_channel_binding: bool,
     /// RDP account user name, used as the default gateway username.
     #[arg(short, long, env = "RDP_USERNAME")]
     username: Option<String>,
@@ -2094,6 +2099,7 @@ async fn run_gw_forward(args: GwForwardArgs) -> anyhow::Result<()> {
         gateway_endpoint: gateway,
         username,
         password,
+        send_channel_binding: !args.no_channel_binding,
         client_name: "ironrdp-agent".to_owned(),
     };
 

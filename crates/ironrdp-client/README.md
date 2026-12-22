@@ -97,6 +97,9 @@ Windows uses its own NTLM and Kerberos implementations and locates the KDC itsel
 Smart cards require a Windows minidriver.
 Use `SspiBackend::Sspi` for emulated smart cards or Remote Credential Guard.
 
+HTTP RD Gateway authentication carries the channel binding of the gateway's TLS certificate.
+Call `ConfigBuilder::with_gateway_channel_binding(false)` only when a proxy terminates TLS with its own certificate in front of the gateway; the gateway must then accept a sign-in without a binding.
+
 The optional `camera` feature enables MS-RDPECAM camera redirection, selected with `ConfigBuilder::with_cameras` or the `camerastoredirect` `.rdp` property.
 Capture uses Media Foundation and is only available on Windows; cameras attached or removed during the session are advertised or withdrawn as they come and go.
 Raw camera frames are encoded to H.264 unless the camera produces H.264 or MJPEG itself or `CameraConfig::encode_video` is off.

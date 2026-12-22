@@ -36,18 +36,7 @@ where
 
     tls_stream.flush().await?;
 
-    let tls_cert = {
-        use x509_cert::der::Decode as _;
-
-        let cert = tls_stream
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|certificates| certificates.first())
-            .ok_or_else(|| io::Error::other("peer certificate is missing"))?;
-
-        x509_cert::Certificate::from_der(cert).map_err(io::Error::other)?
-    };
+    let tls_cert = peer_certificate(&tls_stream)?;
 
     Ok((tls_stream, tls_cert))
 }
@@ -88,20 +77,33 @@ where
         .await?;
     tls_stream.flush().await?;
 
-    let tls_cert = {
-        use x509_cert::der::Decode as _;
-
-        let cert = tls_stream
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|certificates| certificates.first())
-            .ok_or_else(|| io::Error::other("peer certificate is missing"))?;
-
-        x509_cert::Certificate::from_der(cert).map_err(io::Error::other)?
-    };
+    let tls_cert = peer_certificate(&tls_stream)?;
 
     Ok((tls_stream, tls_cert))
+}
+
+fn peer_certificate<S>(stream: &TlsStream<S>) -> io::Result<x509_cert::Certificate>
+where
+    S: Unpin + AsyncRead + AsyncWrite,
+{
+    use x509_cert::der::Decode as _;
+
+    x509_cert::Certificate::from_der(&peer_certificate_der(stream)?).map_err(io::Error::other)
+}
+
+/// The peer's leaf certificate as received in the handshake, rather than encoded again from the parsed certificate.
+///
+/// Encoding it again can give other bytes, which breaks a hash that the peer computes too.
+pub fn peer_certificate_der<S>(stream: &TlsStream<S>) -> io::Result<Vec<u8>>
+where
+    S: Unpin + AsyncRead + AsyncWrite,
+{
+    let (_, connection) = stream.get_ref();
+    connection
+        .peer_certificates()
+        .and_then(|certificates| certificates.first())
+        .map(|certificate| certificate.to_vec())
+        .ok_or_else(|| io::Error::other("peer certificate is missing"))
 }
 
 /// Report the TLS version and cipher suite negotiated for `stream`.

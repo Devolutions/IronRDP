@@ -169,6 +169,8 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
                                  SSH `-L`-style fixed forward. Credentials come from
                                  `--username`/`--password` or `RDG_USERNAME`/`RDG_PASSWORD`,
                                  falling back to `RDP_USERNAME`/`RDP_PASSWORD`.
+                                 `--no-channel-binding` is for a gateway behind a proxy that
+                                 terminates TLS with its own certificate.
                                  The listener defaults to `127.0.0.1`; do not expose unauthenticated SOCKS5 to untrusted networks.
 - `disconnect [--server HOST[:PORT]]`  Alias for `session disconnect`; the optional server
                                  must match the active destination before any disconnect occurs.
