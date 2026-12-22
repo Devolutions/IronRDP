@@ -28,3 +28,12 @@ Until then the channel still holds the removed drive under that ID, so a drive a
 A drive the page removed is not announced again when the host restarts the channel, even if its removal had not gone to the host yet.
 A removed drive's open files and unfinished directory listings end with it, so a drive added again under its device ID starts with none.
 Otherwise the host could read the old drive's listings, or act on its handles, through the new drive, which may be another folder.
+
+<a id="file-transfer"></a>
+## Clipboard file transfer
+
+The session offers file transfer to the host only when the page registered a callback that receives files or one that serves them.
+Otherwise the host would offer files that nothing takes, and every copied file list would lock the host's clipboard for nothing.
+A host's file list is fetched only for a page that receives files.
+A page that only serves files still offers clipboard locking: the host's lock lets it finish reading one copy after the page has offered the next.
+A host's request for file contents fails at once when the page does not serve files, because a paste on the host waits for the answer.
