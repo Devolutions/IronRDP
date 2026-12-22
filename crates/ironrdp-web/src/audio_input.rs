@@ -49,22 +49,32 @@ struct OpenCapture {
     buffer: Vec<u8>,
 }
 
+#[derive(Default)]
+struct CaptureState {
+    open: Option<OpenCapture>,
+    /// [`AudioInputMessage::Open`]s on their way to JS. Until JS has them all, what it pushes is in an older format.
+    untold_opens: usize,
+}
+
 /// Where PCM from JS goes: the open channel's packet sink, if the server has the device open.
 ///
 /// Shared by the session (which receives the PCM) and the capture backends the listener creates.
 #[derive(Clone, Default)]
-pub(crate) struct AudioInputSink(Arc<Mutex<Option<OpenCapture>>>);
+pub(crate) struct AudioInputSink(Arc<Mutex<CaptureState>>);
 
 impl AudioInputSink {
     /// Queues interleaved 16-bit little-endian PCM in the negotiated format, and sends every full packet.
     ///
     /// Returns false (and drops the data) while the server has no capture open, which is normal right after it
-    /// closed the device.
+    /// closed the device, and while JS has yet to hear of the current format.
     pub(crate) fn push(&self, data: &[u8]) -> bool {
         let Ok(mut guard) = self.0.lock() else {
             return false;
         };
-        let Some(open) = guard.as_mut() else {
+        if 0 < guard.untold_opens {
+            return false;
+        }
+        let Some(open) = guard.open.as_mut() else {
             return false;
         };
         open.buffer.extend_from_slice(data);
@@ -78,9 +88,19 @@ impl AudioInputSink {
         true
     }
 
+    /// Notes that JS is about to receive `message`.
+    pub(crate) fn telling_js(&self, message: AudioInputMessage) {
+        if matches!(message, AudioInputMessage::Open { .. }) {
+            if let Ok(mut guard) = self.0.lock() {
+                guard.untold_opens = guard.untold_opens.saturating_sub(1);
+            }
+        }
+    }
+
     fn open(&self, sink: AudioPacketSink, packet_size: usize) {
         if let Ok(mut guard) = self.0.lock() {
-            *guard = Some(OpenCapture {
+            guard.untold_opens += 1;
+            guard.open = Some(OpenCapture {
                 sink,
                 packet_size,
                 buffer: Vec::with_capacity(packet_size),
@@ -90,7 +110,8 @@ impl AudioInputSink {
 
     fn set_packet_size(&self, packet_size: usize) {
         if let Ok(mut guard) = self.0.lock() {
-            if let Some(open) = guard.as_mut() {
+            guard.untold_opens += 1;
+            if let Some(open) = guard.open.as_mut() {
                 open.packet_size = packet_size;
                 // Samples buffered in the previous format would be misread in the new one.
                 open.buffer.clear();
@@ -100,14 +121,15 @@ impl AudioInputSink {
 
     fn close(&self) {
         if let Ok(mut guard) = self.0.lock() {
-            *guard = None;
+            guard.open = None;
         }
     }
 }
 
-/// Uncompressed 16-bit PCM only: it's what the browser produces (after resampling), and all servers accept it.
+/// Uncompressed 16-bit PCM only: it's what the browser produces (after resampling).
 ///
-/// GNOME Remote Desktop only takes 44.1 kHz stereo (or A-law); Windows offers many and picks from this list.
+/// GNOME Remote Desktop only takes 44.1 kHz stereo (or A-law), and a Windows 11 host has offered 30 formats of
+/// which that was the only one in this list.
 /// Mono first where the server also has it: it halves the upload, and a microphone is mono anyway.
 fn default_formats() -> Vec<AudioFormat> {
     vec![
@@ -299,6 +321,13 @@ mod tests {
         }
     }
 
+    /// Hands the next message to JS, as the session loop does.
+    fn tell_js(rx: &mut mpsc::UnboundedReceiver<RdpInputEvent>, sink: &AudioInputSink) -> Option<AudioInputMessage> {
+        let message = next_message(rx)?;
+        sink.telling_js(message);
+        Some(message)
+    }
+
     /// GNOME Remote Desktop's Open: 441 frames of 44.1 kHz stereo, described as WAVE_FORMAT_EXTENSIBLE.
     fn extensible_capture_format() -> AudioFormat {
         AudioFormat {
@@ -308,7 +337,9 @@ mod tests {
         }
     }
 
-    #[test]
+    // oracle: spec MS-RDPEAI §2.2.2.3 (FramesPerPacket)
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn open_reports_the_encoding_format_and_packetizes_pushed_pcm() {
         let (mut backend, mut rx, sink) = backend();
         let (packet_sink, packets) = collecting_sink();
@@ -320,7 +351,7 @@ mod tests {
         );
         assert_eq!(result, OpenReplyPdu::S_OK);
         assert_eq!(
-            next_message(&mut rx),
+            tell_js(&mut rx, &sink),
             Some(AudioInputMessage::Open {
                 sample_rate: 44_100,
                 channels: 2
@@ -337,21 +368,26 @@ mod tests {
         assert_eq!(sent[0][1000], 2);
     }
 
-    #[test]
+    // oracle: spec MS-RDPEAI §2.2.2.3 (FramesPerPacket)
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn packet_length_follows_the_encoding_channels() {
         // Stereo capture described, mono encoding chosen: same frames per packet, half the bytes.
-        let (mut backend, _rx, sink) = backend();
+        let (mut backend, mut rx, sink) = backend();
         let (packet_sink, packets) = collecting_sink();
         let capture = pcm_format(2, 48_000, 16);
         assert_eq!(
             backend.open(&capture, &pcm_format(1, 48_000, 16), 480 * 4, packet_sink),
             OpenReplyPdu::S_OK
         );
+        let _ = tell_js(&mut rx, &sink);
         sink.push(&[0; 960]);
         assert_eq!(packets.lock().expect("lock").len(), 1);
     }
 
-    #[test]
+    // oracle: intent crates/ironrdp-web/INTENT.md §microphone-format
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn format_change_keeps_frames_per_packet_and_tells_js() {
         let (mut backend, mut rx, sink) = backend();
         let (packet_sink, packets) = collecting_sink();
@@ -361,25 +397,45 @@ mod tests {
             480 * 2,
             packet_sink,
         );
-        let _ = next_message(&mut rx);
-        sink.push(&[0; 100]);
+        let _ = tell_js(&mut rx, &sink);
+        assert!(sink.push(&[0; 100]));
 
         assert!(backend.set_format(&pcm_format(2, 44_100, 16), 480 * 2));
+        // JS still captures in the old format.
+        assert!(!sink.push(&[1; 1920]));
         assert_eq!(
-            next_message(&mut rx),
+            tell_js(&mut rx, &sink),
             Some(AudioInputMessage::Open {
                 sample_rate: 44_100,
                 channels: 2
             })
         );
-        // The 100 bytes in the old format were dropped; a packet is now 480 stereo frames.
+        // What came in the old format was dropped; a packet is now 480 stereo frames.
         sink.push(&[0; 1920]);
         let sent = packets.lock().expect("lock").clone();
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].len(), 1920);
+        assert_eq!(sent, [vec![0; 1920]]);
     }
 
-    #[test]
+    // oracle: intent crates/ironrdp-web/INTENT.md §microphone-format
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn data_waits_until_js_has_the_last_of_several_formats() {
+        let (mut backend, mut rx, sink) = backend();
+        let (packet_sink, packets) = collecting_sink();
+        let first = pcm_format(1, 48_000, 16);
+        backend.open(&first, &first, 480 * 2, packet_sink);
+        assert!(backend.set_format(&pcm_format(2, 44_100, 16), 480 * 2));
+
+        let _ = tell_js(&mut rx, &sink);
+        assert!(!sink.push(&[0; 1920]));
+        let _ = tell_js(&mut rx, &sink);
+        assert!(sink.push(&[0; 1920]));
+        assert_eq!(packets.lock().expect("lock").len(), 1);
+    }
+
+    // oracle: mutant audio forwarded after the server closed the device, or the close reported twice
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn close_stops_forwarding_and_is_reported_once() {
         let (mut backend, mut rx, sink) = backend();
         let (packet_sink, packets) = collecting_sink();
@@ -389,7 +445,7 @@ mod tests {
             160 * 2,
             packet_sink,
         );
-        let _ = next_message(&mut rx);
+        let _ = tell_js(&mut rx, &sink);
 
         backend.close();
         backend.close();
@@ -399,14 +455,18 @@ mod tests {
         assert!(packets.lock().expect("lock").is_empty());
     }
 
-    #[test]
+    // oracle: mutant a close reported for a device JS was never told to open
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn close_without_open_says_nothing() {
         let (mut backend, mut rx, _sink) = backend();
         backend.close();
         assert_eq!(next_message(&mut rx), None);
     }
 
-    #[test]
+    // oracle: mutant success reported for a format JS cannot capture in
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn open_refuses_formats_it_cannot_produce() {
         let (mut backend, mut rx, _sink) = backend();
         let (packet_sink, _) = collecting_sink();

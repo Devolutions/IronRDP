@@ -824,6 +824,7 @@ impl RdpeaiCaptureHandler for PushCapture {
 
 /// GNOME Remote Desktop offers A-law and PCM, both 44.1 kHz stereo, and describes the capture format of its Open
 /// as WAVE_FORMAT_EXTENSIBLE (PCM subtype), with 441 frames per packet.
+// oracle: spec MS-RDPEAI §3.2.5.1.5 and §2.2.2.3
 #[test]
 fn gnome_remote_desktop_negotiation_and_pushed_data() {
     let pcm = pcm_format(2, 44_100, 16);

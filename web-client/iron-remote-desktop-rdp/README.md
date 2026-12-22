@@ -163,7 +163,7 @@ The server opens the device when a remote application starts recording, not when
 No close message follows the end of the session itself; the session's end is that signal.
 
 After an open message, push interleaved 16-bit little-endian PCM, in pieces of any length, with `session.invokeExtension(audioInputData(samples))`.
-`invokeExtension` returns `false` when no capture is open, in which case the samples are dropped.
+`invokeExtension` returns `false` and drops the samples when no capture is open, or when the open message for a new format has not reached the callback yet.
 
 [MS-RDPEAI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/
 

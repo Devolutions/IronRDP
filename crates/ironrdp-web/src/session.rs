@@ -1727,6 +1727,9 @@ impl iron_remote_desktop::Session for Session {
                             Vec::new()
                         }
                         RdpInputEvent::AudioInput(message) => {
+                            if let Some(audio_input) = &self.audio_input {
+                                audio_input.telling_js(message);
+                            }
                             if let Some(callback) = &self.audio_input_callback {
                                 if let Err(error) = callback.call1(&JsValue::NULL, &crate::audio_input::to_js(message)) {
                                     warn!(?error, "audio input callback failed");

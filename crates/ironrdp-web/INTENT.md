@@ -28,3 +28,15 @@ Until then the channel still holds the removed drive under that ID, so a drive a
 A drive the page removed is not announced again when the host restarts the channel, even if its removal had not gone to the host yet.
 A removed drive's open files and unfinished directory listings end with it, so a drive added again under its device ID starts with none.
 Otherwise the host could read the old drive's listings, or act on its handles, through the new drive, which may be another folder.
+
+<a id="microphone"></a>
+## Microphone redirection
+
+Without an audio input callback, the session does not advertise audio capture, so the host offers no remote microphone.
+Nothing would capture for it, and a remote application would record silence.
+
+<a id="microphone-format"></a>
+## Microphone data after a format change
+
+Audio the page pushes before its callback has received the latest format is dropped, not sent.
+The client has confirmed the new format to the host by then, so the host would play audio in the old one at the wrong speed.
