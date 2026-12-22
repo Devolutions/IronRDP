@@ -116,7 +116,7 @@ where
         server_name,
         server_public_key,
         kerberos_config,
-        async |request, _data, soft_sync| multitransport_handler(request, soft_sync).await,
+        async move |request, _data, soft_sync| multitransport_handler(request, soft_sync).await,
     ))
     .await
 }
@@ -160,7 +160,7 @@ where
         server_name,
         server_public_key,
         kerberos_config,
-        async |request, data, soft_sync| {
+        async move |request, data, soft_sync| {
             let data = data.ok_or_else(|| general_err!("multitransport is pending without its request data"))?;
             multitransport_handler(request, data, soft_sync).await
         },
