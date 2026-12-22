@@ -54,8 +54,10 @@ impl Logon {
 
         let logon = request_credentials(callback).await?;
 
+        // A server offered CredSSP may still select TLS, as xrdp does, and then shows its logon screen unless
+        // AUTOLOGON is set; a server that selects CredSSP has already authenticated the user with these credentials.
         Ok(Self {
-            autologon: !credssp,
+            autologon: true,
             ..logon
         })
     }
@@ -195,13 +197,13 @@ mod tests {
 
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen_test::wasm_bindgen_test]
-    async fn callback_credentials_with_credssp_leave_autologon_off() {
-        // oracle: mutant setting AUTOLOGON when CredSSP is offered, which changes what the session asks of the server.
+    async fn callback_credentials_with_credssp_log_on_automatically() {
+        // oracle: reference FreeRDP/FreeRDP@5998385dcc75:libfreerdp/core/connection.c sets AUTOLOGON with a password when the server selects TLS, which a server offered CredSSP may do.
         let Ok(logon) = Logon::resolve(false, Some(&credentials_callback()), true).await else {
             panic!("the callback supplies credentials");
         };
 
-        assert!(!logon.autologon);
+        assert!(logon.autologon);
     }
 
     #[cfg(target_arch = "wasm32")]
