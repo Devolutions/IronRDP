@@ -1,6 +1,6 @@
 # IronRDP mstsc-style client
 
-A Windows-only Remote Desktop client with a [Rustolonia] window around an in-process ActiveX control.
+A Windows-only Remote Desktop client with a native Win32 window around an in-process ActiveX control.
 The control is either the `IronRDP.ActiveX` control linked into the executable or the one in Windows' own `mstscax.dll`.
 The client drives either through the same `IMsRdpClient` automation interface that `mstsc.exe` uses.
 It builds to one executable that needs no registration, installer or companion files.
@@ -15,15 +15,14 @@ Install Rust 1.94 or later, the MSVC build tools and Git, then run from this dir
 .\build-static.ps1
 ```
 
-The script downloads the static Rustolonia host that matches the version pinned in `crates/ironrdp-mstsc/Cargo.toml`, checks it against the checksums published with the release, and runs `cargo build --release --locked`.
-It then fails unless the executable meets all of these conditions:
+The script runs `cargo build --release --locked` and fails unless the executable meets all of these conditions:
 
 - It imports only Windows system libraries and no C runtime library.
 - It delay-loads nothing.
 - It embeds the common controls version 6 manifest.
 
 The result is `target\release\ironrdp-mstsc.exe`.
-The Rustolonia host, the IronRDP control, every native library they need and the C runtime are linked into it.
+The IronRDP control, every native library it needs and the C runtime are linked into it.
 The Windows control is not: `mstscax.dll` stays a Windows-provided library that the client loads by name at run time.
 
 The embedded control uses native Windows cursors rather than drawing pointers into desktop frames.
@@ -216,7 +215,6 @@ The help and explanatory text is written for this project.
 - The client's bar does not offer authentication details, USB devices, legacy remote actions, touch-specific sizing or RTL layouts.
   Buttons have accessible names; the pin names its pinned/unpinned state but does not expose UI Automation's TogglePattern.
   Windows 10 rendering, compositor shadows and live system-theme transitions remain unverified.
-  Native and Rustolonia glyphs and font rasterization differ.
 - Both bars were exercised against a Windows server through pinning, autohide, horizontal movement, both resize ends, minimize/restore, keyboard focus and close confirmation acceptance/cancellation.
   Fresh-process pin persistence was verified with the IronRDP control only.
   Injected virtual-key Pause toggles the IronRDP view but not the Windows view; hardware Pause remains unverified.
@@ -233,21 +231,17 @@ The help and explanatory text is written for this project.
 - Repeated connections with the Windows control retained PAL threads and timer/IME windows after control teardown.
   The cause remains unresolved; process exit removes them.
 - The restored window is centred on its current monitor and limited to 80% of its dimensions.
-- The check boxes and sliders are the Rustolonia controls, so their drawing differs slightly from the stock dialog.
 - A display scale other than 100% is tested only at 125%.
 
 ## Development
 
-This directory is a Cargo workspace of its own, because it needs a static C runtime and a prebuilt Rustolonia host that the main workspace does not use.
+This directory is a Cargo workspace of its own, because it links the C runtime statically while the main workspace does not.
 `cargo xtask ci` does not build it, so check changes from this directory:
 
 ```powershell
 cargo fmt --all -- --check
 cargo clippy --locked --release -p ironrdp-mstsc
 ```
-
-Both commands need the `RUSTOLONIA_HOST_DIR` and `RUSTOLONIA_NO_DOWNLOAD=1` environment variables that `build-static.ps1` sets.
-Point `RUSTOLONIA_HOST_DIR` at the extracted host, which the script leaves in `target\rustolonia-host\<version>-win-x64-static`.
 
 Check initial focus, default Enter and tab navigation against the built executable with PowerShell 7:
 
@@ -272,5 +266,3 @@ It does not establish physical pointer motion or hardware-plane use.
 
 The `ironrdp` crate's `server` example makes a local endpoint for trying both controls.
 It stops sending pictures to a client that negotiates audio, so test with `audiomode:i:2` in the `.rdp` file.
-
-[Rustolonia]: https://github.com/Devolutions/rustolonia

@@ -1,9 +1,9 @@
-//! The state behind the connection dialog: one signal per setting, converted to and from a `Profile`.
+//! The state behind the connection dialog, converted to and from a `Profile`.
 
 use core::cell::{Cell, RefCell};
 
 use ironrdp_propertyset::PropertySet;
-use rustolonia::Signal;
+use windows_core::Result;
 
 use crate::profile::{
     AudioPlayback, ColorDepth, ConnectionType, Experience, GatewayUsage, KeyboardHook, Profile, ServerAuthentication,
@@ -29,53 +29,51 @@ const STANDARD_SIZES: [(i32, i32); 15] = [
 ];
 
 /// Reads the computer name the dialog's box shows, or returns `None` while no box is shown.
-type AddressReader = Box<dyn Fn() -> rustolonia::Result<Option<String>>>;
+type AddressReader = Box<dyn Fn() -> Result<Option<String>>>;
 
-/// One signal per dialog setting.
-///
-/// Every field is a handle, so the dialog and the connect action share the same state.
+/// Mutable dialog settings shared between the dialog views and the connect action.
 pub(crate) struct Form {
-    pub(crate) expanded: Signal<bool>,
-    pub(crate) tab: Signal<i32>,
+    pub(crate) expanded: Cell<bool>,
+    pub(crate) tab: Cell<i32>,
     /// The computer name a newly drawn box shows.
-    /// INVARIANT: while a box is shown, the box holds the current name, because its edits do not reach this signal.
-    pub(crate) address: Signal<String>,
+    /// INVARIANT: while a box is shown, the box holds the current name until committed.
+    pub(crate) address: RefCell<String>,
     shown_address: RefCell<Option<AddressReader>>,
-    pub(crate) user_name: Signal<String>,
+    pub(crate) user_name: RefCell<String>,
     /// Desktop sizes the slider steps through; the position after the last one is the full screen.
-    pub(crate) sizes: Signal<Vec<(i32, i32)>>,
-    pub(crate) size_position: Signal<f64>,
-    pub(crate) use_multimon: Signal<bool>,
-    pub(crate) color_index: Signal<i32>,
-    pub(crate) show_connection_bar: Signal<bool>,
-    pub(crate) keyboard_index: Signal<i32>,
-    pub(crate) audio_playback: Signal<AudioPlayback>,
-    pub(crate) audio_capture: Signal<bool>,
-    pub(crate) redirect_printers: Signal<bool>,
-    pub(crate) redirect_clipboard: Signal<bool>,
-    pub(crate) redirect_drives: Signal<bool>,
-    pub(crate) redirect_smart_cards: Signal<bool>,
-    pub(crate) redirect_ports: Signal<bool>,
-    pub(crate) connection_index: Signal<i32>,
-    pub(crate) wallpaper: Signal<bool>,
-    pub(crate) font_smoothing: Signal<bool>,
-    pub(crate) composition: Signal<bool>,
-    pub(crate) full_window_drag: Signal<bool>,
-    pub(crate) menu_animations: Signal<bool>,
-    pub(crate) themes: Signal<bool>,
-    pub(crate) persistent_cache: Signal<bool>,
-    pub(crate) auto_reconnect: Signal<bool>,
-    pub(crate) authentication_index: Signal<i32>,
-    pub(crate) gateway_usage: Signal<bool>,
+    pub(crate) sizes: RefCell<Vec<(i32, i32)>>,
+    pub(crate) size_position: Cell<usize>,
+    pub(crate) use_multimon: Cell<bool>,
+    pub(crate) color_index: Cell<i32>,
+    pub(crate) show_connection_bar: Cell<bool>,
+    pub(crate) keyboard_index: Cell<i32>,
+    pub(crate) audio_playback: Cell<AudioPlayback>,
+    pub(crate) audio_capture: Cell<bool>,
+    pub(crate) redirect_printers: Cell<bool>,
+    pub(crate) redirect_clipboard: Cell<bool>,
+    pub(crate) redirect_drives: Cell<bool>,
+    pub(crate) redirect_smart_cards: Cell<bool>,
+    pub(crate) redirect_ports: Cell<bool>,
+    pub(crate) connection_index: Cell<i32>,
+    pub(crate) wallpaper: Cell<bool>,
+    pub(crate) font_smoothing: Cell<bool>,
+    pub(crate) composition: Cell<bool>,
+    pub(crate) full_window_drag: Cell<bool>,
+    pub(crate) menu_animations: Cell<bool>,
+    pub(crate) themes: Cell<bool>,
+    pub(crate) persistent_cache: Cell<bool>,
+    pub(crate) auto_reconnect: Cell<bool>,
+    pub(crate) authentication_index: Cell<i32>,
+    pub(crate) gateway_usage: Cell<bool>,
     /// The `gatewayusagemethod` the loaded settings use for no gateway, which saving keeps while the gateway stays off.
     gateway_off: Cell<i32>,
-    pub(crate) gateway_host: Signal<String>,
+    pub(crate) gateway_host: RefCell<String>,
     /// "Always ask for credentials", which the dialog offers when credentials are saved for the computer.
-    pub(crate) always_prompt: Signal<bool>,
+    pub(crate) always_prompt: Cell<bool>,
     /// "Allow me to save credentials", which offers to save the credentials typed for this run only and is never written to a file.
-    pub(crate) allow_saving: Signal<bool>,
+    pub(crate) allow_saving: Cell<bool>,
     /// The account of the credentials saved for the computer the dialog shows, if any.
-    pub(crate) saved_account: Signal<Option<String>>,
+    pub(crate) saved_account: RefCell<Option<String>>,
     /// The connection type whose experience preset was last applied, so that reloading a selection does not overwrite custom flags.
     pub(crate) applied_connection: Cell<i32>,
     /// Settings the dialog has no control for, kept so that saving a loaded file does not drop them.
@@ -88,40 +86,40 @@ pub(crate) struct Form {
 impl Form {
     pub(crate) fn new(profile: &Profile, screen: (i32, i32), public: bool) -> Self {
         let form = Self {
-            expanded: Signal::new(false),
-            tab: Signal::new(0),
-            address: Signal::new(String::new()),
+            expanded: Cell::new(false),
+            tab: Cell::new(0),
+            address: RefCell::new(String::new()),
             shown_address: RefCell::new(None),
-            user_name: Signal::new(String::new()),
-            sizes: Signal::new(Vec::new()),
-            size_position: Signal::new(0.0),
-            use_multimon: Signal::new(false),
-            color_index: Signal::new(0),
-            show_connection_bar: Signal::new(true),
-            keyboard_index: Signal::new(2),
-            audio_playback: Signal::new(AudioPlayback::Local),
-            audio_capture: Signal::new(false),
-            redirect_printers: Signal::new(true),
-            redirect_clipboard: Signal::new(true),
-            redirect_drives: Signal::new(false),
-            redirect_smart_cards: Signal::new(false),
-            redirect_ports: Signal::new(false),
-            connection_index: Signal::new(0),
-            wallpaper: Signal::new(false),
-            font_smoothing: Signal::new(false),
-            composition: Signal::new(false),
-            full_window_drag: Signal::new(false),
-            menu_animations: Signal::new(false),
-            themes: Signal::new(false),
-            persistent_cache: Signal::new(true),
-            auto_reconnect: Signal::new(true),
-            authentication_index: Signal::new(0),
-            gateway_usage: Signal::new(false),
+            user_name: RefCell::new(String::new()),
+            sizes: RefCell::new(Vec::new()),
+            size_position: Cell::new(0),
+            use_multimon: Cell::new(false),
+            color_index: Cell::new(0),
+            show_connection_bar: Cell::new(true),
+            keyboard_index: Cell::new(2),
+            audio_playback: Cell::new(AudioPlayback::Local),
+            audio_capture: Cell::new(false),
+            redirect_printers: Cell::new(true),
+            redirect_clipboard: Cell::new(true),
+            redirect_drives: Cell::new(false),
+            redirect_smart_cards: Cell::new(false),
+            redirect_ports: Cell::new(false),
+            connection_index: Cell::new(0),
+            wallpaper: Cell::new(false),
+            font_smoothing: Cell::new(false),
+            composition: Cell::new(false),
+            full_window_drag: Cell::new(false),
+            menu_animations: Cell::new(false),
+            themes: Cell::new(false),
+            persistent_cache: Cell::new(true),
+            auto_reconnect: Cell::new(true),
+            authentication_index: Cell::new(0),
+            gateway_usage: Cell::new(false),
             gateway_off: Cell::new(0),
-            gateway_host: Signal::new(String::new()),
-            always_prompt: Signal::new(false),
-            allow_saving: Signal::new(false),
-            saved_account: Signal::new(None),
+            gateway_host: RefCell::new(String::new()),
+            always_prompt: Cell::new(false),
+            allow_saving: Cell::new(false),
+            saved_account: RefCell::new(None),
             applied_connection: Cell::new(0),
             unmodeled: RefCell::new(PropertySet::default()),
             screen,
@@ -133,8 +131,8 @@ impl Form {
 
     /// Replaces every setting with the profile's, except the expanded state and the selected tab.
     pub(crate) fn load(&self, profile: &Profile) {
-        self.address.set(profile.address.clone());
-        self.user_name.set(profile.user_name.clone());
+        *self.address.borrow_mut() = profile.address.clone();
+        *self.user_name.borrow_mut() = profile.user_name.clone();
         self.load_size(profile);
         self.use_multimon.set(profile.use_multimon);
         self.color_index.set(index_in(&ColorDepth::ALL, profile.color_depth));
@@ -168,7 +166,7 @@ impl Form {
             GatewayUsage::Never(value) => value,
             GatewayUsage::Always => 0,
         });
-        self.gateway_host.set(profile.gateway_host.clone());
+        *self.gateway_host.borrow_mut() = profile.gateway_host.clone();
         self.always_prompt.set(profile.always_prompt);
         *self.unmodeled.borrow_mut() = profile.unmodeled.clone();
     }
@@ -192,22 +190,27 @@ impl Form {
                 }
             }
         };
-        self.sizes.set(sizes);
-        self.size_position.set(slider_value(position));
+        *self.sizes.borrow_mut() = sizes;
+        self.size_position.set(position);
+    }
+
+    /// Maximum tick index on the size slider (representing full screen).
+    pub(crate) fn size_max(&self) -> usize {
+        self.sizes.borrow().len()
     }
 
     /// The text under the size slider.
     pub(crate) fn size_label(&self) -> String {
-        let position = slider_position(self.size_position.get());
-        self.sizes.with(|sizes| match sizes.get(position) {
+        let position = self.size_position.get();
+        match self.sizes.borrow().get(position) {
             Some(&(width, height)) => format!("{width} by {height} pixels"),
             None => "Full Screen".to_owned(),
-        })
+        }
     }
 
     /// Applies the experience preset of the selected connection type, unless it is already applied or is automatic.
     pub(crate) fn apply_connection_preset(&self) {
-        let index = self.connection_index.get_untracked();
+        let index = self.connection_index.get();
         if self.applied_connection.replace(index) == index {
             return;
         }
@@ -230,18 +233,22 @@ impl Form {
     }
 
     /// Makes the form take the computer name from `read`, which returns what the dialog's box shows, or `None` while no box is shown.
-    pub(crate) fn read_address_from(&self, read: impl Fn() -> rustolonia::Result<Option<String>> + 'static) {
+    pub(crate) fn read_address_from(&self, read: impl Fn() -> Result<Option<String>> + 'static) {
         *self.shown_address.borrow_mut() = Some(Box::new(read));
     }
 
     /// Copies the computer name the box shows into `address`, so that a box drawn in its place shows the same name.
-    pub(crate) fn commit_address(&self) -> rustolonia::Result<()> {
-        self.address.set_if_changed(self.current_address()?);
+    pub(crate) fn commit_address(&self) -> Result<()> {
+        let current = self.current_address()?;
+        let mut slot = self.address.borrow_mut();
+        if *slot != current {
+            *slot = current;
+        }
         Ok(())
     }
 
     /// The computer name the box shows, or the last one committed while no box is shown.
-    pub(crate) fn current_address(&self) -> rustolonia::Result<String> {
+    pub(crate) fn current_address(&self) -> Result<String> {
         Ok(self
             .shown_address
             .borrow()
@@ -249,11 +256,21 @@ impl Form {
             .map(|read| read())
             .transpose()?
             .flatten()
-            .unwrap_or_else(|| self.address.get_untracked()))
+            .unwrap_or_else(|| self.address.borrow().clone()))
+    }
+
+    /// Updates `saved_account` and returns whether it changed.
+    pub(crate) fn set_saved_account(&self, account: Option<String>) -> bool {
+        let mut slot = self.saved_account.borrow_mut();
+        if *slot == account {
+            return false;
+        }
+        *slot = account;
+        true
     }
 
     /// The settings to connect with: the dialog's, after what public mode overrides.
-    pub(crate) fn connection_profile(&self) -> rustolonia::Result<Profile> {
+    pub(crate) fn connection_profile(&self) -> Result<Profile> {
         let mut profile = self.to_profile()?;
         if self.public {
             profile.restrict_for_public_mode();
@@ -261,61 +278,57 @@ impl Form {
         Ok(profile)
     }
 
-    pub(crate) fn to_profile(&self) -> rustolonia::Result<Profile> {
-        let position = slider_position(self.size_position.get_untracked());
-        let (full_screen, size) = self.sizes.with_untracked(|sizes| match sizes.get(position) {
+    pub(crate) fn to_profile(&self) -> Result<Profile> {
+        let position = self.size_position.get();
+        let (full_screen, size) = match self.sizes.borrow().get(position) {
             Some(&size) => (false, size),
             None => (true, self.screen),
-        });
+        };
         let default = Profile::default();
         Ok(Profile {
             address: self.current_address()?.trim().to_owned(),
-            user_name: self.user_name.get_untracked().trim().to_owned(),
+            user_name: self.user_name.borrow().trim().to_owned(),
             full_screen,
             desktop_width: size.0,
             desktop_height: size.1,
-            use_multimon: self.use_multimon.get_untracked(),
-            color_depth: pick(&ColorDepth::ALL, self.color_index.get_untracked(), default.color_depth),
-            show_connection_bar: self.show_connection_bar.get_untracked(),
-            keyboard: pick(
-                &KeyboardHook::ALL,
-                self.keyboard_index.get_untracked(),
-                default.keyboard,
-            ),
-            audio_playback: self.audio_playback.get_untracked(),
-            audio_capture: self.audio_capture.get_untracked(),
-            redirect_printers: self.redirect_printers.get_untracked(),
-            redirect_clipboard: self.redirect_clipboard.get_untracked(),
-            redirect_drives: self.redirect_drives.get_untracked(),
-            redirect_smart_cards: self.redirect_smart_cards.get_untracked(),
-            redirect_ports: self.redirect_ports.get_untracked(),
+            use_multimon: self.use_multimon.get(),
+            color_depth: pick(&ColorDepth::ALL, self.color_index.get(), default.color_depth),
+            show_connection_bar: self.show_connection_bar.get(),
+            keyboard: pick(&KeyboardHook::ALL, self.keyboard_index.get(), default.keyboard),
+            audio_playback: self.audio_playback.get(),
+            audio_capture: self.audio_capture.get(),
+            redirect_printers: self.redirect_printers.get(),
+            redirect_clipboard: self.redirect_clipboard.get(),
+            redirect_drives: self.redirect_drives.get(),
+            redirect_smart_cards: self.redirect_smart_cards.get(),
+            redirect_ports: self.redirect_ports.get(),
             connection_type: pick(
                 &ConnectionType::ALL,
-                self.connection_index.get_untracked(),
+                self.connection_index.get(),
                 default.connection_type,
             ),
             experience: Experience {
-                wallpaper: self.wallpaper.get_untracked(),
-                font_smoothing: self.font_smoothing.get_untracked(),
-                composition: self.composition.get_untracked(),
-                full_window_drag: self.full_window_drag.get_untracked(),
-                menu_animations: self.menu_animations.get_untracked(),
-                themes: self.themes.get_untracked(),
+                wallpaper: self.wallpaper.get(),
+                font_smoothing: self.font_smoothing.get(),
+                composition: self.composition.get(),
+                full_window_drag: self.full_window_drag.get(),
+                menu_animations: self.menu_animations.get(),
+                themes: self.themes.get(),
             },
-            persistent_cache: self.persistent_cache.get_untracked(),
-            auto_reconnect: self.auto_reconnect.get_untracked(),
-            server_authentication: match self.authentication_index.get_untracked() {
+            persistent_cache: self.persistent_cache.get(),
+            auto_reconnect: self.auto_reconnect.get(),
+            server_authentication: match self.authentication_index.get() {
                 0 => ServerAuthentication::ConnectSilently,
                 2 => ServerAuthentication::Refuse,
                 _ => ServerAuthentication::Warn,
             },
-            gateway_usage: if self.gateway_usage.get_untracked() {
+            gateway_usage: if self.gateway_usage.get() {
                 GatewayUsage::Always
             } else {
                 GatewayUsage::Never(self.gateway_off.get())
             },
-            gateway_host: self.gateway_host.get_untracked().trim().to_owned(),
-            always_prompt: self.always_prompt.get_untracked(),
+            gateway_host: self.gateway_host.borrow().trim().to_owned(),
+            always_prompt: self.always_prompt.get(),
             unmodeled: self.unmodeled.borrow().clone(),
         })
     }
@@ -335,23 +348,10 @@ fn pick<T: Copy>(all: &[T], index: i32, fallback: T) -> T {
         .unwrap_or(fallback)
 }
 
-fn slider_value(position: usize) -> f64 {
-    f64::from(u32::try_from(position).unwrap_or(u32::MAX))
-}
-
-/// The slider position nearest to `value`; the slider never leaves 0 to a few dozen steps.
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the value is clamped to a range that fits a usize"
-)]
-fn slider_position(value: f64) -> usize {
-    value.round().clamp(0.0, 1024.0) as usize
-}
-
 #[cfg(test)]
 mod tests {
+    use windows::Win32::Foundation::E_HANDLE;
+
     use super::*;
 
     #[test]
@@ -362,7 +362,7 @@ mod tests {
         };
         let public = Form::new(&Profile::default(), (1920, 1080), true);
         public.load(&cached);
-        assert!(!public.persistent_cache.get_untracked());
+        assert!(!public.persistent_cache.get());
         assert!(!public.connection_profile().expect("readable form").persistent_cache);
 
         public.persistent_cache.set(true);
@@ -391,7 +391,7 @@ mod tests {
         let form = Form::new(&Profile::default(), (1920, 1080), false);
         form.read_address_from(|| Ok(Some("test-host.local".to_owned())));
         form.commit_address().expect("readable form");
-        assert_eq!(form.address.get_untracked(), "test-host.local");
+        assert_eq!(form.address.borrow().as_str(), "test-host.local");
     }
 
     #[test]
@@ -418,12 +418,12 @@ mod tests {
             ..Profile::default()
         };
         let form = Form::new(&profile, (1920, 1080), false);
-        form.read_address_from(|| Err(rustolonia::Error::NoUiContext));
+        form.read_address_from(|| Err(windows_core::Error::from(E_HANDLE)));
 
-        assert!(matches!(form.connection_profile(), Err(rustolonia::Error::NoUiContext)));
-        assert!(matches!(form.to_profile(), Err(rustolonia::Error::NoUiContext)));
-        assert!(matches!(form.commit_address(), Err(rustolonia::Error::NoUiContext)));
-        assert_eq!(form.address.get_untracked(), "previous-host.local");
+        assert_eq!(form.connection_profile().unwrap_err().code(), E_HANDLE);
+        assert_eq!(form.to_profile().unwrap_err().code(), E_HANDLE);
+        assert_eq!(form.commit_address().unwrap_err().code(), E_HANDLE);
+        assert_eq!(form.address.borrow().as_str(), "previous-host.local");
     }
 
     #[test]

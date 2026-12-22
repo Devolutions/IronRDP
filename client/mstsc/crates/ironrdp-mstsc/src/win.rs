@@ -1,7 +1,6 @@
 //! Win32 queries about the application window and the screen, and the window's system menu, icon and timer.
 
 use core::cell::{Cell, RefCell};
-use core::ffi::c_void;
 use core::ptr;
 
 use windows::Win32::Foundation::{
@@ -14,15 +13,14 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, IsWindowEnabled, ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMenu,
-    GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HICON, HTCAPTION, ICON_BIG, ICON_SMALL,
-    IMAGE_ICON, InsertMenuW, IsIconic, KillTimer, LR_DEFAULTCOLOR, LoadImageW, MA_NOACTIVATE, MA_NOACTIVATEANDEAT,
-    MF_BYCOMMAND, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostMessageW, SC_CLOSE, SC_MOVE, SM_CXDOUBLECLK,
-    SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYDOUBLECLK, SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SPI_GETWINARRANGING,
-    SW_MINIMIZE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_ACTIVATE,
-    WM_CAPTURECHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY,
-    WM_SETFOCUS, WM_SETICON, WM_SYSCOMMAND, WM_TIMER, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_POPUP,
+    GW_OWNER, GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMenu, GetSystemMetrics, GetWindow,
+    GetWindowThreadProcessId, HICON, HTCAPTION, ICON_BIG, ICON_SMALL, IMAGE_ICON, InsertMenuW, IsIconic, KillTimer,
+    LR_DEFAULTCOLOR, LoadImageW, MA_NOACTIVATE, MA_NOACTIVATEANDEAT, MF_BYCOMMAND, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, PostMessageW, SC_CLOSE, SC_MOVE, SM_CXDOUBLECLK, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYDOUBLECLK,
+    SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SPI_GETWINARRANGING, SW_MINIMIZE, SWP_NOACTIVATE, SWP_NOZORDER,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    WM_ACTIVATE, WM_CAPTURECHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCDESTROY, WM_SETFOCUS, WM_SETICON, WM_SYSCOMMAND, WM_TIMER,
 };
 use windows_core::{HSTRING, PCWSTR, Result};
 
@@ -228,41 +226,6 @@ pub(crate) fn stop_resize_timer(window: HWND) {
     let _ = unsafe { KillTimer(Some(window), RESIZE_TIMER_ID) };
 }
 
-/// Gives the frameless bar popup semantics rather than the minimum height of an overlapped window.
-pub(crate) fn size_bar(window: HWND, size: (i32, i32)) -> Result<()> {
-    let [style, extended] = [GWL_STYLE, GWL_EXSTYLE].map(|index| {
-        // SAFETY: the caller owns this live bar window and the index identifies a style.
-        unsafe { GetWindowLongPtrW(window, index) }
-    });
-    for (index, value) in [
-        (
-            GWL_STYLE,
-            style | isize::try_from(WS_POPUP.0).expect("window style fits isize"),
-        ),
-        (
-            GWL_EXSTYLE,
-            (extended | isize::try_from(WS_EX_TOOLWINDOW.0).expect("window style fits isize"))
-                & !isize::try_from(WS_EX_APPWINDOW.0).expect("window style fits isize"),
-        ),
-    ] {
-        // SAFETY: the window and style index are valid.
-        checked_long_write(|| unsafe { SetWindowLongPtrW(window, index, value) })?;
-    }
-    // SAFETY: the caller owns this live bar window.
-    unsafe {
-        SetWindowPos(
-            window,
-            None,
-            0,
-            0,
-            size.0,
-            size.1,
-            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_FRAMECHANGED,
-        )?;
-    }
-    Ok(())
-}
-
 pub(crate) fn install_bar(window: HWND, handler: BarHandler) -> Result<()> {
     // SAFETY: the window belongs to this UI thread and the callback has the required ABI.
     unsafe { SetWindowSubclass(window, Some(bar_subclass), BAR_SUBCLASS_ID, 0).ok()? };
@@ -329,20 +292,6 @@ pub(crate) fn capture_mouse(window: HWND) -> Result<()> {
         return Err(windows_core::Error::new(
             E_FAIL,
             "the connection bar could not capture the pointer",
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) fn focus_bar(window: HWND) -> Result<()> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
-    // SAFETY: the caller owns this live bar on the calling UI thread.
-    let _previous = unsafe { SetFocus(Some(window)) };
-    // SAFETY: querying the calling thread's focus has no preconditions.
-    if unsafe { GetFocus() } != window {
-        return Err(windows_core::Error::new(
-            E_FAIL,
-            "the connection bar could not receive keyboard input",
         ));
     }
     Ok(())
@@ -688,14 +637,6 @@ pub(crate) fn rest_slop() -> (i32, i32) {
 }
 
 /// Gives the window the application icon, which the executable carries as resource 1, and keeps it there.
-///
-/// Avalonia takes a window icon only from a file, so the window has no Avalonia icon.
-/// Avalonia then clears the window's icon when it shows the window and when the window's DPI changes, by setting a null icon.
-/// The window puts the application icon, at its current DPI, in place of every null icon.
-///
-/// UNTESTED: the icon survives Avalonia's refreshes only while Avalonia clears it through `WM_SETICON` and leaves `WM_GETICON` to the default procedure.
-/// Without that, the title bar falls back to the generic icon after the window is shown or moved to a monitor with another DPI.
-/// When updating Avalonia, show the dialog, move it to a monitor with another scale and check that `WM_GETICON` still returns an icon.
 pub(crate) fn keep_icon(window: HWND) -> Result<()> {
     // SAFETY: `icon_subclass` matches the subclass procedure signature, and the window belongs to this thread.
     unsafe { SetWindowSubclass(window, Some(icon_subclass), ICON_SUBCLASS_ID, 0).ok()? };
@@ -766,11 +707,6 @@ fn application_icon(window: HWND, kind: u32) -> Result<HICON> {
 
 fn icon_parameter(icon: HICON) -> LPARAM {
     LPARAM(icon.0.expose_provenance().cast_signed())
-}
-
-/// The window a Rustolonia platform handle names.
-pub(crate) fn hwnd_from(handle: isize) -> Option<HWND> {
-    (handle != 0).then(|| HWND(ptr::with_exposed_provenance_mut::<c_void>(handle.cast_unsigned())))
 }
 
 /// The size of the primary screen in physical pixels.

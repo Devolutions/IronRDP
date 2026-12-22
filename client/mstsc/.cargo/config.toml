@@ -1,4 +1,4 @@
-# The static Rustolonia host links the C runtime statically on Windows.
+# Link the C runtime statically so the standalone executable imports only Windows system libraries.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
 

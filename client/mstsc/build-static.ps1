@@ -3,45 +3,15 @@
 Builds the single statically linked ironrdp-mstsc.exe and checks what it links.
 
 .DESCRIPTION
-Downloads the static Rustolonia host that matches the version pinned in crates/ironrdp-mstsc/Cargo.toml and verifies it against the release checksums.
-Then builds the release executable and fails if it imports anything but Windows system libraries, delay-loads a library, or lacks the common controls manifest.
+Builds the release executable and fails if it imports anything but Windows system libraries, delay-loads a library, or lacks the common controls manifest.
 #>
 [CmdletBinding()]
 param(
-    [string] $WorkDirectory = (Join-Path $PSScriptRoot 'target\rustolonia-host'),
     [string] $TargetDirectory = (Join-Path $PSScriptRoot 'target')
 )
 
 $ErrorActionPreference = 'Stop'
 
-if ((Get-Content (Join-Path $PSScriptRoot 'crates\ironrdp-mstsc\Cargo.toml') -Raw) -notmatch '(?m)^rustolonia = \{ version = "=(?<version>[0-9.]+)"') {
-    throw 'crates/ironrdp-mstsc/Cargo.toml does not pin an exact Rustolonia version.'
-}
-$version = $Matches.version
-$name = "rustolonia-host-$version-win-x64-static.tar.gz"
-$release = "https://github.com/Devolutions/rustolonia/releases/download/v$version"
-$archive = Join-Path $WorkDirectory $name
-$hostDirectory = Join-Path $WorkDirectory "$version-win-x64-static"
-
-[void][IO.Directory]::CreateDirectory($WorkDirectory)
-$checksums = Join-Path $WorkDirectory "SHA256SUMS-$version"
-Invoke-WebRequest -Uri "$release/SHA256SUMS" -OutFile $checksums
-$expected = [regex]::Match((Get-Content $checksums -Raw), "(?m)^(?<hash>[a-f0-9]{64})\s+\*?$([regex]::Escape($name))\r?$")
-if (-not $expected.Success) { throw "The release checksums do not list $name." }
-if (-not (Test-Path $archive)) { Invoke-WebRequest -Uri "$release/$name" -OutFile $archive }
-if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $expected.Groups['hash'].Value.ToUpperInvariant()) {
-    Remove-Item $archive
-    throw "$name does not match its published checksum."
-}
-if (-not (Test-Path (Join-Path $hostDirectory 'host-manifest.json'))) {
-    Remove-Item $hostDirectory -Recurse -Force -ErrorAction Ignore
-    [void][IO.Directory]::CreateDirectory($hostDirectory)
-    tar -xzf $archive -C $hostDirectory
-    if ($LASTEXITCODE) { throw "Extracting $name failed with exit code $LASTEXITCODE." }
-}
-
-$env:RUSTOLONIA_HOST_DIR = $hostDirectory
-$env:RUSTOLONIA_NO_DOWNLOAD = '1'
 Push-Location $PSScriptRoot
 try {
     cargo build --release --locked -p ironrdp-mstsc --target-dir $TargetDirectory
