@@ -1252,25 +1252,17 @@ impl DisconnectInfo {
             return disconnect;
         }
         if let ConnectorErrorKind::Negotiation(failure) = error.kind() {
-            let (event_reason, description) = match failure.code() {
-                FailureCode::HYBRID_REQUIRED_BY_SERVER | FailureCode::SSL_WITH_USER_AUTH_REQUIRED_BY_SERVER => (
-                    DISCONNECT_REASON_CREDSSP_REQUIRED,
-                    "The remote computer requires Network Level Authentication.",
-                ),
-                FailureCode::SSL_REQUIRED_BY_SERVER => (
-                    DISCONNECT_REASON_SSL_REQUIRED,
-                    "The remote computer requires TLS security.",
-                ),
-                FailureCode::SSL_NOT_ALLOWED_BY_SERVER => (
-                    DISCONNECT_REASON_SSL_NOT_ALLOWED,
-                    "The remote computer does not allow TLS security.",
-                ),
-                FailureCode::SSL_CERT_NOT_ON_SERVER => (
-                    DISCONNECT_REASON_SSL_CERT_NOT_ON_SERVER,
-                    "The remote computer does not have a valid server authentication certificate.",
-                ),
-                _ => (0, "RDP security negotiation failed."),
+            let event_reason = match failure.code() {
+                FailureCode::HYBRID_REQUIRED_BY_SERVER | FailureCode::SSL_WITH_USER_AUTH_REQUIRED_BY_SERVER => {
+                    DISCONNECT_REASON_CREDSSP_REQUIRED
+                }
+                FailureCode::SSL_REQUIRED_BY_SERVER => DISCONNECT_REASON_SSL_REQUIRED,
+                FailureCode::SSL_NOT_ALLOWED_BY_SERVER => DISCONNECT_REASON_SSL_NOT_ALLOWED,
+                FailureCode::SSL_CERT_NOT_ON_SERVER => DISCONNECT_REASON_SSL_CERT_NOT_ON_SERVER,
+                _ => 0,
             };
+            let description =
+                Self::known_client_reason_description(event_reason).unwrap_or("RDP security negotiation failed.");
             return Self {
                 event_reason,
                 description,
@@ -4821,12 +4813,8 @@ unsafe extern "system" fn advanced_put_notify_ts_public_key(this: *mut c_void, v
 unsafe extern "system" fn advanced_get_notify_ts_public_key(this: *mut c_void, value: *mut i16) -> HRESULT {
     trace_host_call("IMsRdpClientAdvancedSettings::get_NotifyTSPublicKey");
     let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
-    let raw = if object.settings.borrow().notify_ts_public_key {
-        VARIANT_TRUE.0
-    } else {
-        VARIANT_FALSE.0
-    };
-    write_out(value, raw).map_or_else(|error| error.code(), |_| S_OK)
+    write_out(value, variant_bool_i16(object.settings.borrow().notify_ts_public_key))
+        .map_or_else(|error| error.code(), |_| S_OK)
 }
 
 unsafe extern "system" fn advanced_put_video_playback_mode(this: *mut c_void, value: u32) -> HRESULT {
@@ -5097,7 +5085,7 @@ unsafe extern "system" fn transport_get_gateway_cred_sharing(this: *mut c_void, 
 
 unsafe extern "system" fn transport_put_gateway_user_selected_creds_source(this: *mut c_void, value: u32) -> HRESULT {
     trace_host_call("IMsRdpClientTransportSettings::put_GatewayUserSelectedCredsSource");
-    if value > 6 {
+    if 6 < value {
         return E_INVALIDARG;
     }
     let object = unsafe { &*(this.cast::<TransportSettingsObject>()) };
@@ -5358,12 +5346,16 @@ unsafe extern "system" fn transport_get_gateway_auth_login_page(this: *mut c_voi
 }
 
 unsafe extern "system" fn transport_put_gateway_brokering_type(this: *mut c_void, value: u32) -> HRESULT {
-    if value > 1 {
+    if 1 < value {
         return E_INVALIDARG;
     }
     let object = unsafe { &*(this.cast::<TransportSettingsObject>()) };
     object.settings.borrow_mut().gateway_brokering_type = value;
     S_OK
+}
+
+unsafe extern "system" fn transport_not_implemented(_this: *mut c_void) -> HRESULT {
+    E_NOTIMPL
 }
 
 fn advanced_vtable() -> &'static CompatibilitySettingsVtable<195> {
@@ -5595,7 +5587,7 @@ fn transport_vtable() -> &'static CompatibilitySettingsVtable<TRANSPORT_SETTINGS
     static VTABLE: std::sync::OnceLock<CompatibilitySettingsVtable<TRANSPORT_SETTINGS_SLOTS>> =
         std::sync::OnceLock::new();
     VTABLE.get_or_init(|| {
-        let mut slots = [transport_put_gateway_brokering_type as *const () as usize; TRANSPORT_SETTINGS_SLOTS];
+        let mut slots = [transport_not_implemented as *const () as usize; TRANSPORT_SETTINGS_SLOTS];
         slots[0] = transport_put_gateway_hostname as *const () as usize;
         slots[1] = transport_get_gateway_hostname as *const () as usize;
         slots[2] = transport_put_gateway_usage_method as *const () as usize;
@@ -10868,24 +10860,13 @@ impl Control {
         Ok(())
     }
 
-    fn fire_classic_callbacks(&self, dispid: i32, params: &DISPPARAMS) {
-        let callbacks = self
-            .classic_callbacks
-            .borrow()
-            .get(&dispid)
-            .cloned()
-            .unwrap_or_default();
-        if callbacks.is_empty() {
-            return;
-        }
+    fn invoke_classic_event(&self, dispid: i32, params: &DISPPARAMS) {
         let iid_null = GUID::zeroed();
-        for callback in callbacks {
-            if let Err(error) = unsafe { callback.Invoke(0, &iid_null, 0, DISPATCH_METHOD, params, None, None, None) } {
-                tracing::debug!(
-                    ?error,
-                    event_dispid = dispid,
-                    "Attached classic ActiveX event callback rejected event"
-                );
+        for (target, target_dispid) in self.event_dispatch_targets(dispid) {
+            let result =
+                unsafe { target.Invoke(target_dispid, &iid_null, 0, DISPATCH_METHOD, params, None, None, None) };
+            if let Err(error) = result {
+                tracing::debug!(?error, event_dispid = dispid, "ActiveX event target rejected event");
             }
         }
     }
@@ -12072,7 +12053,7 @@ impl Control {
             && let Some(topology) = self.active_monitor_topology.borrow().as_ref()
         {
             let (left, top, right, bottom) = topology.bounds();
-            if right >= left && bottom >= top {
+            if left <= right && top <= bottom {
                 return RECT {
                     left,
                     top,
@@ -12864,22 +12845,7 @@ impl Control {
             cArgs: variants.len() as u32,
             cNamedArgs: 0,
         };
-        let iid_null = GUID::zeroed();
-
-        let sinks = self
-            .sinks
-            .borrow()
-            .values()
-            .map(|sink| sink.dispatch.clone())
-            .collect::<Vec<_>>();
-
-        for sink in sinks {
-            let result = unsafe { sink.Invoke(dispid, &iid_null, 0, DISPATCH_METHOD, &params, None, None, None) };
-            if let Err(error) = result {
-                tracing::debug!(?error, event_dispid = dispid, "ActiveX event sink rejected event");
-            }
-        }
-        self.fire_classic_callbacks(dispid, &params);
+        self.invoke_classic_event(dispid, &params);
 
         match dispid {
             DISPID_ON_CONNECTING => self.fire_modern_event("OnConnecting", Vec::new()),
@@ -12933,21 +12899,7 @@ impl Control {
             cArgs: variants.len() as u32,
             cNamedArgs: 0,
         };
-        let iid_null = GUID::zeroed();
-        let sinks = self
-            .sinks
-            .borrow()
-            .values()
-            .map(|sink| sink.dispatch.clone())
-            .collect::<Vec<_>>();
-
-        for sink in sinks {
-            let result = unsafe { sink.Invoke(dispid, &iid_null, 0, DISPATCH_METHOD, &params, None, None, None) };
-            if let Err(error) = result {
-                tracing::debug!(?error, event_dispid = dispid, "ActiveX event sink rejected event");
-            }
-        }
-        self.fire_classic_callbacks(dispid, &params);
+        self.invoke_classic_event(dispid, &params);
 
         for variant in &mut variants {
             free_owned_bstr_variant(variant);
@@ -18882,8 +18834,8 @@ impl IMsRdpDesktopBitmapAccess_Impl for Control_Impl {
             || y < 0
             || width <= 0
             || height <= 0
-            || x.checked_add(width).is_none_or(|right| right > surf_w)
-            || y.checked_add(height).is_none_or(|bottom| bottom > surf_h)
+            || x.checked_add(width).is_none_or(|right| surf_w < right)
+            || y.checked_add(height).is_none_or(|bottom| surf_h < bottom)
         {
             return Err(Error::from_hresult(E_INVALIDARG));
         }
@@ -19106,14 +19058,7 @@ impl IMsRdpClientEncoderServices_Impl for Control_Impl {
 
     unsafe fn get_CroppedView(&self, enabled: *mut i16) -> Result<()> {
         trace_host_call("IMsRdpClientEncoderServices::get_CroppedView");
-        write_out(
-            enabled,
-            if self.cropped_view.get() {
-                VARIANT_TRUE.0
-            } else {
-                VARIANT_FALSE.0
-            },
-        )
+        write_out(enabled, variant_bool_i16(self.cropped_view.get()))
     }
 
     unsafe fn StartRecording(&self, recording_file: Bstr) -> Result<()> {
