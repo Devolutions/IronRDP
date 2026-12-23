@@ -10,8 +10,9 @@ use std::borrow::Cow;
 
 use futures_channel::mpsc;
 use ironrdp::rdpsnd::client::RdpsndClientHandler;
+use ironrdp::rdpsnd::codec::{AudioDecoder, CodecError};
 use ironrdp::rdpsnd::pdu::{AudioFormat, PitchPdu, VolumePdu, WaveFormat};
-use tracing::debug;
+use tracing::{debug, warn};
 use wasm_bindgen::JsValue;
 
 use crate::session::RdpInputEvent;
@@ -37,11 +38,13 @@ pub(crate) enum AudioMessage {
 pub(crate) struct WasmAudioBackend {
     tx: mpsc::UnboundedSender<RdpInputEvent>,
     formats: Vec<AudioFormat>,
+    /// Take IMA ADPCM instead of PCM when the server offers it.
+    adpcm: bool,
 }
 
 impl WasmAudioBackend {
-    pub(crate) fn new(tx: mpsc::UnboundedSender<RdpInputEvent>) -> Self {
-        // Uncompressed PCM only: Web Audio plays it directly, and it keeps the client simple.
+    pub(crate) fn new(tx: mpsc::UnboundedSender<RdpInputEvent>, adpcm: bool) -> Self {
+        // Web Audio plays uncompressed PCM directly, and it keeps the client simple.
         let pcm = |rate: u32, channels: u16| AudioFormat {
             format: WaveFormat::PCM,
             n_channels: channels,
@@ -54,6 +57,7 @@ impl WasmAudioBackend {
         Self {
             tx,
             formats: vec![pcm(48_000, 2), pcm(44_100, 2), pcm(22_050, 2)],
+            adpcm,
         }
     }
 
@@ -69,8 +73,38 @@ impl RdpsndClientHandler for WasmAudioBackend {
         &self.formats
     }
 
+    fn choose_formats(&self, server_formats: &[AudioFormat]) -> Vec<AudioFormat> {
+        if self.adpcm {
+            // The server's own entry is returned, because the block size and the extra bytes are its choice.
+            let adpcm = self.formats.iter().find_map(|pcm| {
+                server_formats.iter().find(|server| {
+                    server.format == WaveFormat::DVI_ADPCM
+                        && server.n_channels == pcm.n_channels
+                        && server.n_samples_per_sec == pcm.n_samples_per_sec
+                        && AudioDecoder::supports(server)
+                })
+            });
+            if let Some(adpcm) = adpcm {
+                // Alone: the server picks among the formats in the reply, so PCM next to it could win.
+                return vec![adpcm.clone()];
+            }
+        }
+        self.formats.clone()
+    }
+
     fn wave(&mut self, format: &AudioFormat, _ts: u32, data: Cow<'_, [u8]>) {
-        // Rdpsnd supplies a negotiated entry from get_formats(), which contains only 16-bit PCM.
+        // Rdpsnd supplies a negotiated entry from choose_formats(): 16-bit PCM or IMA ADPCM.
+        let data = if format.format == WaveFormat::DVI_ADPCM {
+            match decode_adpcm(format, &data) {
+                Ok(pcm) => Cow::Owned(pcm),
+                Err(error) => {
+                    warn!(%error, "Dropping an audio block that does not decode");
+                    return;
+                }
+            }
+        } else {
+            data
+        };
         self.send(AudioMessage::Wave {
             sample_rate: format.n_samples_per_sec,
             channels: format.n_channels,
@@ -90,6 +124,15 @@ impl RdpsndClientHandler for WasmAudioBackend {
     fn close(&mut self) {
         self.send(AudioMessage::Close);
     }
+}
+
+/// Decodes a block of IMA ADPCM to interleaved 16-bit little-endian PCM.
+///
+/// The decoder is not kept between calls: every IMA ADPCM block starts from its own header.
+fn decode_adpcm(format: &AudioFormat, data: &[u8]) -> Result<Vec<u8>, CodecError> {
+    let mut samples = Vec::new();
+    AudioDecoder::new(format)?.decode(data, &mut samples)?;
+    Ok(samples.into_iter().flat_map(i16::to_le_bytes).collect())
 }
 
 /// Converts a message to the JavaScript object documented in the [audio playback API].
@@ -125,11 +168,13 @@ pub(crate) fn to_js(message: AudioMessage) -> JsValue {
 
 #[cfg(test)]
 mod tests {
+    use ironrdp::rdpsnd::codec::ima_adpcm_format;
+
     use super::*;
 
     fn backend() -> (WasmAudioBackend, mpsc::UnboundedReceiver<RdpInputEvent>) {
         let (tx, rx) = mpsc::unbounded();
-        (WasmAudioBackend::new(tx), rx)
+        (WasmAudioBackend::new(tx, false), rx)
     }
 
     fn next_audio(rx: &mut mpsc::UnboundedReceiver<RdpInputEvent>) -> AudioMessage {
@@ -237,11 +282,6 @@ mod tests {
         mpsc::UnboundedReceiver<RdpInputEvent>,
         Vec<AudioFormat>,
     ) {
-        use ironrdp::rdpsnd::pdu::{self, ServerAudioOutputPdu};
-        use ironrdp_core::{decode, encode_vec};
-        use ironrdp_svc::SvcProcessor as _;
-
-        let (backend, mut rx) = backend();
         let formats = expected_formats();
         let mut compressed = formats[0].clone();
         compressed.format = WaveFormat::ADPCM;
@@ -249,12 +289,39 @@ mod tests {
         eight_bit.bits_per_sample = 8;
         eight_bit.n_block_align = 2;
         eight_bit.n_avg_bytes_per_sec = 96_000;
+        negotiate(
+            false,
+            vec![
+                compressed,
+                ima_adpcm_format(2, 44_100, 2048),
+                eight_bit,
+                formats[1].clone(),
+                formats[0].clone(),
+            ],
+        )
+    }
+
+    /// Runs the negotiation with a server offering `server_formats`; the last item is the client's reply.
+    fn negotiate(
+        adpcm: bool,
+        server_formats: Vec<AudioFormat>,
+    ) -> (
+        ironrdp::rdpsnd::client::Rdpsnd,
+        mpsc::UnboundedReceiver<RdpInputEvent>,
+        Vec<AudioFormat>,
+    ) {
+        use ironrdp::rdpsnd::pdu::{self, ServerAudioOutputPdu};
+        use ironrdp_core::{decode, encode_vec};
+        use ironrdp_svc::SvcProcessor as _;
+
+        let (tx, mut rx) = mpsc::unbounded();
+        let backend = WasmAudioBackend::new(tx, adpcm);
         let mut rdpsnd = ironrdp::rdpsnd::client::Rdpsnd::new(Box::new(backend));
         let response = rdpsnd
             .process(
                 &encode_vec(&ServerAudioOutputPdu::AudioFormat(pdu::ServerAudioFormatPdu {
                     version: pdu::Version::V8,
-                    formats: vec![compressed, eight_bit, formats[1].clone(), formats[0].clone()],
+                    formats: server_formats,
                 }))
                 .expect("encode server formats"),
             )
@@ -281,7 +348,7 @@ mod tests {
         (rdpsnd, rx, client_formats.formats)
     }
 
-    fn send_wave(rdpsnd: &mut ironrdp::rdpsnd::client::Rdpsnd, format_no: u16) {
+    fn send_wave(rdpsnd: &mut ironrdp::rdpsnd::client::Rdpsnd, format_no: u16, data: &[u8]) {
         use ironrdp::rdpsnd::pdu::{ServerAudioOutputPdu, Wave2Pdu};
         use ironrdp_svc::SvcProcessor as _;
 
@@ -292,7 +359,7 @@ mod tests {
                     format_no,
                     block_no: 0,
                     audio_timestamp: 0,
-                    data: Cow::Borrowed(&[0, 128, 255, 127]),
+                    data: Cow::Borrowed(data),
                 }))
                 .expect("encode wave"),
             )
@@ -301,7 +368,7 @@ mod tests {
 
     fn assert_negotiated_wave(format_no: u16, expected_rate: u32) {
         let (mut rdpsnd, mut rx, _) = negotiated_audio();
-        send_wave(&mut rdpsnd, format_no);
+        send_wave(&mut rdpsnd, format_no, &[0, 128, 255, 127]);
         match next_audio(&mut rx) {
             AudioMessage::Wave {
                 sample_rate,
@@ -345,7 +412,78 @@ mod tests {
         // oracle: spec MS-RDPEA §2.2.3.10 defines wFormatNo as an index into the client's formats.
         // An index outside the negotiated client list must not reach the audio callback.
         let (mut rdpsnd, mut rx, _) = negotiated_audio();
-        send_wave(&mut rdpsnd, 2);
+        send_wave(&mut rdpsnd, 2, &[0, 128, 255, 127]);
+        let result = rx.try_recv();
+        assert!(
+            matches!(result, Err(mpsc::TryRecvError::Empty)),
+            "expected an open, empty audio queue, got {result:?}"
+        );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn adpcm_is_the_only_format_in_the_reply() {
+        // oracle: spec MS-RDPEA §2.2.2.2 restricts the client reply to formats the server offered.
+        // oracle: mutant replying with PCM too, inventing a block size, or ignoring the preference order.
+        let [pcm_48k, pcm_44k, _] = expected_formats();
+        let offered = ima_adpcm_format(2, 44_100, 2048);
+        let (_rdpsnd, _rx, formats) = negotiate(
+            true,
+            vec![pcm_48k, pcm_44k, ima_adpcm_format(2, 22_050, 1024), offered.clone()],
+        );
+        assert_eq!(formats, [offered]);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn adpcm_falls_back_to_pcm() {
+        // oracle: mutant accepting an ADPCM entry it cannot decode or play, or replying with no format.
+        let [pcm_48k, ..] = expected_formats();
+        let mut undecodable = ima_adpcm_format(2, 44_100, 2048);
+        undecodable.n_block_align = 8;
+        let (_rdpsnd, _rx, formats) = negotiate(
+            true,
+            vec![undecodable, ima_adpcm_format(1, 44_100, 1024), pcm_48k.clone()],
+        );
+        assert_eq!(formats, [pcm_48k]);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn adpcm_wave_reaches_js_as_pcm() {
+        // oracle: spec IMA ADPCM reference algorithm, worked by hand from the block below.
+        // Each channel has a header (predictor, step index, reserved) giving the first sample, then four bytes of codes.
+        // Left: code 7 at step 7 adds 11, then code 0 adds an eighth of a shrinking step. Right: code 0 at step 7 adds 0.
+        let block = [100, 0, 0, 0, 0xFB, 0xFF, 0, 0, 0x07, 0, 0, 0, 0, 0, 0, 0];
+        let left = [100i16, 111, 113, 114, 115, 116, 117, 118, 119];
+        let expected: Vec<u8> = left
+            .into_iter()
+            .flat_map(|sample| [sample, -5])
+            .flat_map(i16::to_le_bytes)
+            .collect();
+
+        let (mut rdpsnd, mut rx, _) = negotiate(true, vec![ima_adpcm_format(2, 22_050, 16)]);
+        send_wave(&mut rdpsnd, 0, &block);
+        match next_audio(&mut rx) {
+            AudioMessage::Wave {
+                sample_rate,
+                channels,
+                data,
+            } => {
+                assert_eq!(sample_rate, 22_050);
+                assert_eq!(channels, 2);
+                assert_eq!(data, expected);
+            }
+            other => panic!("expected a decoded wave, got {other:?}"),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn undecodable_adpcm_wave_is_dropped() {
+        // oracle: mutant forwarding the encoded bytes, which the page would play as noise.
+        let (mut rdpsnd, mut rx, _) = negotiate(true, vec![ima_adpcm_format(2, 44_100, 2048)]);
+        send_wave(&mut rdpsnd, 0, &[0, 128, 255, 127]);
         let result = rx.try_recv();
         assert!(
             matches!(result, Err(mpsc::TryRecvError::Empty)),

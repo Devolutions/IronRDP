@@ -89,6 +89,15 @@ export function credentialsCallback(
 }
 
 /**
+ * Take the audio as IMA ADPCM when the server offers it, a quarter of the bytes of PCM at the same rate.
+ * It is lossy, so it is off by default.
+ * The client decodes it: `audioPlayback` receives the same PCM messages either way.
+ */
+export function audioPlaybackAdpcm(enable: boolean): Extension {
+    return new Extension('audio_playback_adpcm', enable);
+}
+
+/**
  * Receives the remote desktop's audio through the callback described in README.md, Audio playback.
  * Wave messages contain interleaved 16-bit little-endian PCM in a Uint8Array.
  * Volume messages contain normalized logarithmic protocol levels, not linear amplitude gains.
