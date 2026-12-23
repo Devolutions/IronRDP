@@ -24,7 +24,7 @@ native-sspi = ["ironrdp-client/native-sspi"]
 [target.'cfg(windows)'.dependencies]
 anyhow = "1"
 base64 = "0.22"
-ironrdp-client = { path = "../ironrdp-client", version = "0.3", features = ["camera", "clipboard", "dvc-com-plugin", "gateway", "location", "rdpdr", "remote-guard", "rustls", "smartcard", "sound", "udp", "usb", "vmconnect", "webauthn"] }
+ironrdp-client = { path = "../ironrdp-client", version = "0.3", features = ["audio-endpoints", "camera", "clipboard", "core-input", "dvc-com-plugin", "easy-print", "entra-auth", "gateway", "location", "mmr", "parallel-graphics", "rail-dvc", "rdpdr", "rdsext", "rdsredir", "remote-guard", "rustls", "smartcard", "sound", "telemetry", "text-input", "tsmf", "twain", "udp", "usb", "video", "vmconnect", "webauthn", "wslg"] }
 ironrdp-cliprdr = { path = "../ironrdp-cliprdr", version = "0.10" }
 ironrdp-cliprdr-format = { path = "../ironrdp-cliprdr-format", version = "0.3.1" }
 ironrdp-cliprdr-native = { path = "../ironrdp-cliprdr-native", version = "0.10" }

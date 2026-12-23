@@ -432,6 +432,10 @@ pub enum RdpOutputEvent {
     PresentationPriorityChanged {
         raised: bool,
     },
+    /// An administrative service message pushed by an RD Gateway (`HTTP_PACKET_TYPE_SERVICE_MESSAGE`).
+    ServiceMessage(String),
+    /// Whether the reliable RDP-UDP multitransport tunnel is currently connected (`true`) or not (`false`).
+    UdpTransportConnected(bool),
     Terminated(SessionResult<GracefulDisconnectReason>),
 }
 
@@ -1165,6 +1169,12 @@ impl RdpInputSender {
     /// immediately cancel a connection attempt or active session instead.
     pub fn request_graceful_close(&self) {
         self.graceful_close_sender.send_replace(true);
+    }
+
+    /// Returns whether a graceful RDP shutdown has been requested on this sender.
+    #[must_use]
+    pub fn is_graceful_close_requested(&self) -> bool {
+        *self.graceful_close_sender.borrow()
     }
 
     /// Returns whether the active session negotiated support for RDPDR drive hotplug.
@@ -3479,6 +3489,30 @@ fn build_connector(
                 }
             }
         }
+        for plugin_object in &config.dvc_plugin_objects {
+            info!("Loading in-process DVC COM plugin object");
+            let sender_clone = input_sender.clone();
+            match ironrdp_dvc_com_plugin::load_dvc_plugin_object_listeners(plugin_object.clone(), move || {
+                let sender = sender_clone.clone();
+                Box::new(move |channel_id, messages| {
+                    sender
+                        .try_send(RdpInputEvent::SendDvcMessages { channel_id, messages })
+                        .map_err(|_| ironrdp_pdu::pdu_other_err!("send COM DVC messages to the event loop"))?;
+                    Ok(())
+                })
+            }) {
+                Ok(listeners) => {
+                    for listener in listeners {
+                        info!(channel_name = %listener.channel_name(), "Registered in-process COM DVC channel listener");
+                        drdynvc = drdynvc.with_listener(listener);
+                    }
+                }
+                Err(e) => {
+                    error!(error = %e, "Failed to load in-process DVC COM plugin object");
+                    return Err(ironrdp_connector::general_err!("load in-process DVC COM plugin").with_source(e));
+                }
+            }
+        }
     }
 
     // Attach user-defined DVC channels from the extension registry.
@@ -4131,12 +4165,11 @@ async fn connect_direct(
     }
 
     let stream = tcp_connect_destination(config).await?;
-    #[cfg(feature = "vmconnect")]
-    let pcb_deadline = tokio::time::Instant::now() + ironrdp_vmconnect::PCB_TRANSMIT_DEADLINE;
+    let pcb_deadline = tokio::time::Instant::now() + PRECONNECTION_BLOB_DEADLINE;
     let client_addr = stream
         .local_addr()
         .map_err(|e| ironrdp_connector::custom_err!("get socket local address", e))?;
-    let framed = ironrdp_tokio::TokioFramed::new(stream);
+    let mut framed = ironrdp_tokio::TokioFramed::new(stream);
     #[cfg(feature = "udp")]
     let enable_udp = config.udp_transport_enabled && !config.connector.enable_standard_rdp_security && {
         #[cfg(feature = "vmconnect")]
@@ -4189,10 +4222,40 @@ async fn connect_direct(
     #[cfg(not(feature = "udp"))]
     let udp_peer = None;
     let timer = ConnectionTimer::start(config.connection_timeout, ConnectStep::Negotiation);
+    if let Some(pcb) = config.preconnection_blob() {
+        send_preconnection_blob_payload(&mut framed, pcb, pcb_deadline).await?;
+    }
     Box::pin(security_upgrade_and_finalize(
         framed, connector, config, timer, udp_peer,
     ))
     .await
+}
+
+/// MS-RDPEPS requires the complete preconnection PDU within ten seconds of stream creation.
+const PRECONNECTION_BLOB_DEADLINE: Duration = Duration::from_secs(10);
+
+async fn send_preconnection_blob_payload<S>(
+    framed: &mut ironrdp_tokio::TokioFramed<S>,
+    pcb: &str,
+    deadline: tokio::time::Instant,
+) -> ConnectorResult<()>
+where
+    S: AsyncWrite + Unpin + Send + Sync,
+{
+    use ironrdp_connector::ConnectorErrorExt as _;
+
+    let bytes = ironrdp_core::encode_vec(&ironrdp_pdu::pcb::PreconnectionBlob {
+        id: 0,
+        version: ironrdp_pdu::pcb::PcbVersion::V2,
+        v2_payload: Some(pcb.to_owned().into()),
+    })
+    .map_err(ironrdp_connector::ConnectorError::encode)?;
+
+    debug!(length = bytes.len(), "Send Preconnection Blob");
+    tokio::time::timeout_at(deadline, framed.write_all(&bytes))
+        .await
+        .map_err(|_| ironrdp_connector::general_err!("timed out writing preconnection blob"))?
+        .map_err(|error| ironrdp_connector::custom_err!("write preconnection blob", error))
 }
 
 /// Opens the TCP connection of a direct transport.
@@ -4402,7 +4465,7 @@ async fn connect_gateway(
 
     let gw_target = gateway_connect_target(config, gw);
 
-    let (gw_stream, client_addr) = ironrdp_mstsgu::GwClient::connect_with_port_and_certificate_validation(
+    let (mut gw_stream, client_addr) = ironrdp_mstsgu::GwClient::connect_with_port_and_certificate_validation(
         &gw_target,
         &config.connector.client_name,
         config.destination.port(),
@@ -4411,6 +4474,21 @@ async fn connect_gateway(
     )
     .await
     .map_err(|e| ironrdp_connector::custom_err!("GW connect", e))?;
+
+    if let Some(mut service_messages) = gw_stream.take_service_messages() {
+        let output_sender = output_event_sender.clone();
+        tokio::spawn(async move {
+            while let Some(message) = service_messages.recv().await {
+                if output_sender
+                    .send(RdpOutputEvent::ServiceMessage(message))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
 
     let tunnel_policy = gw_stream.tunnel_policy().clone();
     finish_gateway_connection(
@@ -4476,6 +4554,7 @@ fn gateway_connect_target(config: &Config, gw: &crate::config::GatewayConfig) ->
         gw_user: gw.username.clone(),
         gw_pass: gw.password.clone(),
         smart_card: gw.smart_card.clone(),
+        paa_cookie: gw.paa_cookie.clone(),
         sspi_backend: match config.sspi_backend {
             crate::config::SspiBackend::Sspi => ironrdp_mstsgu::GwSspiBackend::Sspi,
             crate::config::SspiBackend::Windows => ironrdp_mstsgu::GwSspiBackend::Windows,
@@ -4652,7 +4731,7 @@ where
         GatewayTunnelPolicy::Rpch(_flags) => {}
     }
 
-    let framed = ironrdp_tokio::TokioFramed::new(gw_stream);
+    let mut framed = ironrdp_tokio::TokioFramed::new(gw_stream);
 
     let connector = build_connector(
         config,
@@ -4678,6 +4757,10 @@ where
             pcb_deadline,
         ))
         .await;
+    }
+    if let Some(pcb) = config.preconnection_blob() {
+        let pcb_deadline = tokio::time::Instant::now() + PRECONNECTION_BLOB_DEADLINE;
+        send_preconnection_blob_payload(&mut framed, pcb, pcb_deadline).await?;
     }
     Box::pin(security_upgrade_and_finalize(
         framed, connector, config, timer, udp_peer,
@@ -4759,6 +4842,7 @@ async fn connect_rdcleanpath_transport(
         // Checking it later would hand the password to a server other than the reported target.
         // When changing this function, keep the check between the RDCleanPath handshake and `connect_finalize`.
         check_target_certificate(config, || Ok(server_certificate))?;
+        check_server_public_key(config, &server_public_key)?;
 
         timer.enter(ConnectStep::Finalization);
         let connection_result = ironrdp_tokio::connect_finalize(
@@ -4782,6 +4866,15 @@ async fn connect_rdcleanpath_transport(
 }
 
 // ── Shared security upgrade + finalize ────────────────────────────────────────
+
+fn check_server_public_key(config: &Config, server_public_key: &[u8]) -> ConnectorResult<()> {
+    if let Some(callback) = config.server_public_key_callback()
+        && !callback(server_public_key)
+    {
+        return Err(ironrdp_connector::general_err!("server public key rejected by host"));
+    }
+    Ok(())
+}
 
 /// After X.224 negotiation, either perform TLS (enhanced security) or mark a no-op upgrade
 /// for standard RDP security / plain local transports (Windows Sandbox named pipe).
@@ -4894,6 +4987,7 @@ where
         let server_public_key = ironrdp_tls::extract_tls_server_public_key(&tls_cert)
             .ok_or_else(|| ironrdp_connector::general_err!("unable to extract tls server public key"))?
             .to_owned();
+        check_server_public_key(config, &server_public_key)?;
         timer.enter(ConnectStep::Finalization);
 
         #[cfg(feature = "udp")]
@@ -5191,6 +5285,7 @@ where
         let server_public_key = ironrdp_tls::extract_tls_server_public_key(&tls_cert)
             .ok_or_else(|| ironrdp_connector::general_err!("unable to extract tls server public key"))?
             .to_owned();
+        check_server_public_key(config, &server_public_key)?;
 
         let mut network_client = ReqwestNetworkClient::new();
         let server_name = ironrdp_connector::ServerName::from(&config.destination);
@@ -6051,6 +6146,17 @@ async fn active_session(
     if udp_tunnel.transport.is_some() {
         active_stage.enable_reliable_udp_dvc_tunnel()?;
         trace!("Reliable UDP tunnel established; awaiting DVC Soft-Sync");
+        if !send_active_output_event(
+            output_event_sender,
+            RdpOutputEvent::UdpTransportConnected(true),
+            close_receiver,
+        )
+        .await?
+        {
+            return Ok(RdpControlFlow::TerminatedGracefully(
+                GracefulDisconnectReason::UserInitiated,
+            ));
+        }
     }
     #[cfg(feature = "nano-side")]
     let mut side_tunnel = {
@@ -6378,6 +6484,17 @@ async fn active_session(
                         #[cfg(feature = "udp")]
                         {
                             udp_tunnel.transport = None;
+                            if !send_active_output_event(
+                                output_event_sender,
+                                RdpOutputEvent::UdpTransportConnected(false),
+                                close_receiver,
+                            )
+                            .await?
+                            {
+                                return Ok(RdpControlFlow::TerminatedGracefully(
+                                    GracefulDisconnectReason::UserInitiated,
+                                ));
+                            }
                         }
                         active_stage.disable_reliable_udp_dvc_tunnel()?;
                         warn!("Reliable UDP tunnel closed before Soft-Sync; continuing with TCP");
@@ -7692,6 +7809,17 @@ async fn active_session(
                     if let Some(transport) = established_transport {
                         udp_tunnel.transport = Some(transport);
                         active_stage.enable_reliable_udp_dvc_tunnel()?;
+                        if !send_active_output_event(
+                            output_event_sender,
+                            RdpOutputEvent::UdpTransportConnected(true),
+                            close_receiver,
+                        )
+                        .await?
+                        {
+                            return Ok(RdpControlFlow::TerminatedGracefully(
+                                GracefulDisconnectReason::UserInitiated,
+                            ));
+                        }
                     }
                 }
                 ActiveStageOutput::AutoDetect(request) => {

@@ -20,7 +20,7 @@ use windows::Win32::System::Com::IClassFactory;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::RemoteDesktop::{IWTSListenerCallback, IWTSPlugin, IWTSVirtualChannelManager};
 use windows::core::{HRESULT, PCSTR, PCWSTR};
-use windows_core::{GUID, Interface as _};
+use windows_core::{GUID, IUnknown, Interface as _};
 
 use crate::com::{ChannelManager, OnWriteDvc};
 use crate::worker::{ComCommand, run_com_worker};
@@ -215,6 +215,63 @@ where
     load_dvc_plugin_listeners_with_class(dll_path, None, on_write_dvc_factory)
 }
 
+/// An owned COM reference to an in-process `IWTSPlugin` object.
+///
+/// The wrapped COM object is queried for `IWTSPlugin` and invoked on the DVC COM worker thread,
+/// matching the threading contract of `IMsRdpExInstance::SetWTSPluginObject` and `mstscax.dll`.
+#[derive(Clone, Debug)]
+pub struct DvcComPluginObject {
+    unknown: IUnknown,
+}
+
+// SAFETY: In-process DVC plugin objects registered via `SetWTSPluginObject` (such as .NET CCWs and
+// free-threaded native plugins) are queried and driven from the DVC COM worker thread, matching
+// MsRdpEx's `CDvcPluginClassFactory::CreateInstance` and `mstscax.dll`.
+unsafe impl Send for DvcComPluginObject {}
+// SAFETY: Cloning calls COM `IUnknown::AddRef`, which is thread-safe.
+unsafe impl Sync for DvcComPluginObject {}
+
+impl DvcComPluginObject {
+    /// Retains an owned COM reference from a borrowed `IUnknown` pointer.
+    ///
+    /// Returns `None` when `unknown` is null.
+    ///
+    /// # Safety
+    ///
+    /// When non-null, `unknown` must point to a valid COM `IUnknown` whose underlying object
+    /// supports `IWTSPlugin` and can be queried and invoked on the DVC COM worker thread.
+    pub unsafe fn from_borrowed_raw(unknown: *mut c_void) -> Option<Self> {
+        // SAFETY: the caller guarantees `unknown` is null or a valid COM `IUnknown` pointer.
+        let borrowed = unsafe { IUnknown::from_raw_borrowed(&unknown) }?;
+        Some(Self {
+            unknown: borrowed.clone(),
+        })
+    }
+}
+
+/// Load listeners from an in-process COM `IWTSPlugin` object.
+///
+/// # Panics
+///
+/// Panics if the COM worker thread cannot be spawned.
+pub fn load_dvc_plugin_object_listeners<F>(
+    plugin_object: DvcComPluginObject,
+    on_write_dvc_factory: F,
+) -> PduResult<Vec<DvcComChannelListener>>
+where
+    F: Fn() -> OnWriteDvcMessage + Send + Sync + 'static,
+{
+    let (shared, channel_names) = load_plugin_shared_with(
+        "in-process IWTSPlugin",
+        move || initialize_plugin_object_on_thread(&plugin_object),
+        on_write_dvc_factory,
+    )?;
+    Ok(channel_names
+        .into_iter()
+        .map(|name| DvcComChannelListener::new(name, Arc::clone(&shared)))
+        .collect())
+}
+
 /// Load listeners using the DLL's `DllGetClassObject` for an explicit CLSID.
 ///
 /// Without a CLSID, use `VirtualChannelGetInstance` instead.
@@ -246,34 +303,56 @@ fn load_plugin_shared<F>(
 where
     F: Fn() -> OnWriteDvcMessage + Send + Sync + 'static,
 {
-    debug!(dll = %dll_path.display(), "Loading DVC COM plugin");
+    let label = dll_path.display().to_string();
+    let dll_path_owned = dll_path.to_path_buf();
+    load_plugin_shared_with(
+        &label,
+        move || initialize_plugin_class_on_thread(&dll_path_owned, class_id),
+        on_write_dvc_factory,
+    )
+}
+
+fn load_plugin_shared_with<I, F>(
+    plugin_label: &str,
+    initialize: I,
+    on_write_dvc_factory: F,
+) -> PduResult<(Arc<ComPluginShared>, Vec<String>)>
+where
+    I: FnOnce() -> Result<
+            (
+                IWTSPlugin,
+                IWTSVirtualChannelManager,
+                HashMap<String, IWTSListenerCallback>,
+            ),
+            String,
+        > + Send
+        + 'static,
+    F: Fn() -> OnWriteDvcMessage + Send + Sync + 'static,
+{
+    debug!(plugin = plugin_label, "Loading DVC COM plugin");
 
     let (command_tx, command_rx) = std_mpsc::channel();
     let (on_write_dvc_tx, on_write_dvc_rx) = std_mpsc::channel();
     let (init_tx, init_rx) = std_mpsc::sync_channel::<Result<Vec<String>, String>>(1);
 
-    let dll_path_owned = dll_path.to_path_buf();
-
     let worker_handle = thread::Builder::new()
         .name("dvc-com-worker".into())
-        .spawn(
-            move || match initialize_plugin_class_on_thread(&dll_path_owned, class_id) {
-                Ok((plugin, manager, listeners)) => {
-                    let channel_names: Vec<String> = listeners.keys().cloned().collect();
-                    debug!(
-                        channels = ?channel_names,
-                        "Plugin initialized, registered {} listener(s)",
-                        channel_names.len()
-                    );
-                    let _ = init_tx.send(Ok(channel_names));
-                    run_com_worker(plugin, manager, listeners, command_rx, on_write_dvc_rx);
-                }
-                Err(e) => {
-                    error!(error = %e, "Failed to initialize DVC COM plugin");
-                    let _ = init_tx.send(Err(e));
-                }
-            },
-        )
+        .spawn(move || match initialize() {
+            Ok((plugin, manager, listeners)) => {
+                let channel_names: Vec<String> = listeners.keys().cloned().collect();
+                debug!(
+                    channels = ?channel_names,
+                    "Plugin initialized, registered {} listener(s)",
+                    channel_names.len()
+                );
+                let _ = init_tx.send(Ok(channel_names));
+                run_com_worker(plugin, manager, listeners, command_rx, on_write_dvc_rx);
+            }
+            Err(e) => {
+                error!(error = %e, "Failed to initialize DVC COM plugin");
+                let _ = init_tx.send(Err(e));
+            }
+        })
         .expect("spawn COM worker thread");
 
     let channel_names = init_rx
@@ -282,7 +361,7 @@ where
         .map_err(|e| pdu_other_err!("plugin initialization failed").with_source(std::io::Error::other(e)))?;
 
     if channel_names.is_empty() {
-        warn!(dll = %dll_path.display(), "Plugin registered no listeners");
+        warn!(plugin = plugin_label, "Plugin registered no listeners");
     }
 
     let shared = Arc::new(ComPluginShared {
@@ -294,6 +373,44 @@ where
     });
 
     Ok((shared, channel_names))
+}
+
+fn initialize_plugin_object_on_thread(
+    plugin_object: &DvcComPluginObject,
+) -> Result<
+    (
+        IWTSPlugin,
+        IWTSVirtualChannelManager,
+        HashMap<String, IWTSListenerCallback>,
+    ),
+    String,
+> {
+    let plugin = plugin_object
+        .unknown
+        .cast::<IWTSPlugin>()
+        .map_err(|error| format!("QueryInterface(IWTSPlugin) failed: {error}"))?;
+    initialize_wts_plugin(plugin)
+}
+
+fn initialize_wts_plugin(
+    plugin: IWTSPlugin,
+) -> Result<
+    (
+        IWTSPlugin,
+        IWTSVirtualChannelManager,
+        HashMap<String, IWTSListenerCallback>,
+    ),
+    String,
+> {
+    let listeners_rc = std::rc::Rc::new(core::cell::RefCell::new(HashMap::new()));
+    let channel_manager_impl = ChannelManager::new(std::rc::Rc::clone(&listeners_rc));
+    let manager: IWTSVirtualChannelManager = channel_manager_impl.into();
+
+    // SAFETY: The plugin and channel manager are owned by this thread.
+    unsafe { plugin.Initialize(&manager) }.map_err(|e| format!("IWTSPlugin::Initialize failed: {e}"))?;
+
+    let listeners: HashMap<String, IWTSListenerCallback> = listeners_rc.borrow().clone();
+    Ok((plugin, manager, listeners))
 }
 
 /// Load the plugin DLL and call VirtualChannelGetInstance + Initialize on the COM thread.
@@ -353,15 +470,7 @@ fn initialize_plugin_class_on_thread(
         load_exported_plugin(hmodule)?
     };
 
-    let listeners_rc = std::rc::Rc::new(core::cell::RefCell::new(HashMap::new()));
-    let channel_manager_impl = ChannelManager::new(std::rc::Rc::clone(&listeners_rc));
-    let manager: IWTSVirtualChannelManager = channel_manager_impl.into();
-
-    // SAFETY: The plugin and channel manager are owned by this thread.
-    unsafe { plugin.Initialize(&manager) }.map_err(|e| format!("IWTSPlugin::Initialize failed: {e}"))?;
-
-    let listeners: HashMap<String, IWTSListenerCallback> = listeners_rc.borrow().clone();
-    Ok((plugin, manager, listeners))
+    initialize_wts_plugin(plugin)
 }
 
 fn load_exported_plugin(hmodule: windows::Win32::Foundation::HMODULE) -> Result<IWTSPlugin, String> {

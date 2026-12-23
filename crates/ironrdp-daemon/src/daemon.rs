@@ -2920,7 +2920,9 @@ async fn consume_output(
             RdpOutputEvent::KeyboardIndicators(_)
             | RdpOutputEvent::KeyboardImeStatus(_)
             | RdpOutputEvent::PlaySound(_)
-            | RdpOutputEvent::ServerStatus(_) => false,
+            | RdpOutputEvent::ServerStatus(_)
+            | RdpOutputEvent::ServiceMessage(_)
+            | RdpOutputEvent::UdpTransportConnected(_) => false,
             RdpOutputEvent::WindowingOrders(orders) => {
                 guard.rail_desktop.apply_orders(&orders);
                 // Moving, hiding or closing a window changes the composed desktop too.

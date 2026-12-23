@@ -2404,6 +2404,7 @@ mod tests {
             gw_user: "CONTOSO\\alice".to_owned(),
             gw_pass: "secret".to_owned(),
             smart_card: None,
+            paa_cookie: None,
             sspi_backend: GwSspiBackend::Sspi,
             send_channel_binding: true,
             server: "rdp.contoso.com".to_owned(),

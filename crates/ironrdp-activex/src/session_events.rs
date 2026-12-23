@@ -12,6 +12,7 @@ const DISPID_ON_REQUEST_CONTAINER_MINIMIZE: i32 = 14;
 const DISPID_ON_REMOTE_PROGRAM_DISPLAYED: i32 = 21;
 const DISPID_ON_LOGON_ERROR: i32 = 22;
 const DISPID_ON_USER_NAME_ACQUIRED: i32 = 24;
+const DISPID_ON_SERVICE_MESSAGE_RECEIVED: i32 = 28;
 const DISPID_ON_REMOTE_WINDOW_DISPLAYED: i32 = 29;
 const DISPID_ON_NETWORK_STATUS_CHANGED: i32 = 32;
 
@@ -38,6 +39,8 @@ pub(super) enum SessionNotification {
     LogonError(i32),
     /// The control acquired the account name from its own credential prompt.
     UserNameAcquired(String),
+    /// An administrative service message pushed by an RD Gateway.
+    ServiceMessage(String),
     /// The server reported new network characteristics.
     NetworkStatus {
         quality_level: u32,
@@ -80,6 +83,10 @@ impl SessionNotification {
             Self::UserNameAcquired(user_name) => (
                 DISPID_ON_USER_NAME_ACQUIRED,
                 vec![VariantValue::String(user_name.clone())],
+            ),
+            Self::ServiceMessage(message) => (
+                DISPID_ON_SERVICE_MESSAGE_RECEIVED,
+                vec![VariantValue::String(message.clone())],
             ),
             Self::NetworkStatus {
                 quality_level,
@@ -133,6 +140,9 @@ impl SessionNotification {
                     VariantValue::Integer(*rtt_ms),
                 ],
             )),
+            Self::ServiceMessage(message) => {
+                Some(("OnAdminMessageReceived", vec![VariantValue::String(message.clone())]))
+            }
             // The modern facade drops these classic events rather than re-raising them.
             Self::RequestContainerMinimize
             | Self::LogonError(_)
@@ -500,5 +510,26 @@ mod tests {
         manager.apply_window_order(order(1, false, Some(5)));
         manager.stop();
         assert!(manager.take_notifications().is_empty());
+    }
+
+    #[test]
+    fn service_message_maps_to_classic_dispid_28_and_modern_admin_message() {
+        // oracle: reference mstscax.dll IMsTscAxEvents::OnServiceMessageReceived (DISPID 28) and
+        // IRemoteDesktopClientEvents::OnAdminMessageReceived.
+        let notification = SessionNotification::ServiceMessage("Gateway maintenance in 5m".to_owned());
+        assert_eq!(
+            notification.classic_event(),
+            (
+                DISPID_ON_SERVICE_MESSAGE_RECEIVED,
+                vec![VariantValue::String("Gateway maintenance in 5m".to_owned())],
+            )
+        );
+        assert_eq!(
+            notification.modern_event(),
+            Some((
+                "OnAdminMessageReceived",
+                vec![VariantValue::String("Gateway maintenance in 5m".to_owned())],
+            ))
+        );
     }
 }

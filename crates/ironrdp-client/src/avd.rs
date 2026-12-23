@@ -1724,6 +1724,40 @@ async fn acquire_aadj_pop_token_via_wam(
     Ok(token)
 }
 
+/// Acquires an Entra RDS AAD Proof-of-Possession (`PoP`) session for a direct session host
+/// through the Windows Web Account Manager (`WebAuthenticationCoreManager`).
+#[cfg(windows)]
+pub fn acquire_direct_entra_session_via_wam_blocking(
+    resource: &crate::entra::RdpResource,
+    username_hint: Option<&str>,
+) -> anyhow::Result<EntraAuthSession> {
+    let _ = resource.uri()?;
+    let resource_uri = match resource {
+        crate::entra::RdpResource::DeviceId(id) => {
+            format!("ms-device-service://{DEFAULT_RDS_AAD_RESOURCE_APP_ID}/id/{id}")
+        }
+        crate::entra::RdpResource::HostName(name) => {
+            format!("ms-device-service://{DEFAULT_RDS_AAD_RESOURCE_APP_ID}/name/{name}")
+        }
+    };
+    let pop_key = EntraPopKey::generate()?;
+    let req_cnf = pop_key.req_cnf()?;
+    let (pop_token, _) = wam_windows::acquire_token(
+        "https://login.microsoftonline.com/common",
+        DEFAULT_WVD_CLIENT_ID,
+        "user_impersonation",
+        &resource_uri,
+        None,
+        None,
+        Some(&req_cnf),
+        username_hint.filter(|hint| !hint.is_empty()),
+    )?;
+    let expires_in = jwt_remaining_lifetime(&pop_token)?.unwrap_or(Duration::from_secs(3600));
+    let tenant_id = decode_jwt_payload(&pop_token)
+        .and_then(|json| json.get("tid").and_then(serde_json::Value::as_str).map(str::to_owned));
+    EntraAuthSession::from_pop_token(pop_token, expires_in, pop_key, resource_uri, tenant_id.as_deref())
+}
+
 fn authority_host(authority: &str) -> Option<String> {
     Url::parse(authority).ok()?.host_str().map(str::to_ascii_lowercase)
 }

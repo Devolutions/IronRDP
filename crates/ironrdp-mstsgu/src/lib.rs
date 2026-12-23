@@ -110,7 +110,7 @@ impl fmt::Debug for GwSmartCardCredentials {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GwConnectTarget {
     /// Gateway host with an optional port.
     ///
@@ -121,6 +121,8 @@ pub struct GwConnectTarget {
     pub gw_pass: String,
     /// Optional smart-card credentials for HTTP Negotiate Kerberos PKINIT authentication.
     pub smart_card: Option<Box<GwSmartCardCredentials>>,
+    /// Optional pluggable authentication (PAA) cookie carried in `HTTP_TUNNEL_PACKET`.
+    pub paa_cookie: Option<String>,
     /// The implementation of the NTLM and Negotiate security packages that authenticate to the gateway.
     pub sspi_backend: GwSspiBackend,
     /// Whether HTTP NTLM and Negotiate authentication carries the channel binding of the gateway's TLS certificate.
@@ -133,6 +135,21 @@ pub struct GwConnectTarget {
     pub send_channel_binding: bool,
 
     pub server: String,
+}
+
+impl fmt::Debug for GwConnectTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GwConnectTarget")
+            .field("gw_endpoint", &self.gw_endpoint)
+            .field("gw_user", &self.gw_user)
+            .field("gw_pass", &"<redacted>")
+            .field("smart_card", &self.smart_card)
+            .field("paa_cookie", &self.paa_cookie.as_ref().map(|_| "<redacted>"))
+            .field("sspi_backend", &self.sspi_backend)
+            .field("send_channel_binding", &self.send_channel_binding)
+            .field("server", &self.server)
+            .finish()
+    }
 }
 
 /// The implementation of the security packages that authenticate to the gateway.
@@ -219,6 +236,8 @@ pub enum GwSessionAuthentication {
     Http,
     /// NTLM authentication completed with `HTTP_EXTENDED_AUTH_PACKET` messages.
     NtlmSspi,
+    /// Pluggable authentication (PAA) cookie carried in `HTTP_TUNNEL_PACKET`.
+    Paa,
 }
 
 /// An extended authentication method advertised by the gateway.
@@ -338,6 +357,7 @@ pub struct GwClient {
     tx: PollSender<Bytes>,
     policy: GwTunnelPolicy,
     session_authentication: GwSessionAuthentication,
+    service_messages: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
 }
 
 impl Drop for GwClient {
@@ -533,6 +553,7 @@ impl GwClient {
 
         let (in_tx, in_rx) = tokio::sync::mpsc::channel(4);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+        let (service_msg_tx, service_msg_rx) = tokio::sync::mpsc::unbounded_channel();
 
         let work = tokio::spawn(async move {
             let iv = Duration::from_secs(15 * 60);
@@ -611,6 +632,7 @@ impl GwClient {
                             PktTy::ServiceMessage => {
                                 let msg = ServiceMessagePkt::decode(&mut cur).map_err(|e| custom_err!("PktDecode", e))?;
                                 warn!("RD Gateway service message: {}", msg.message);
+                                let _ = service_msg_tx.send(msg.message);
                             },
                             PktTy::ReauthMessage => {
                                 let msg = ReauthMessagePkt::decode(&mut cur).map_err(|e| custom_err!("PktDecode", e))?;
@@ -698,6 +720,7 @@ impl GwClient {
             tx: PollSender::new(out_tx),
             policy,
             session_authentication,
+            service_messages: Some(service_msg_rx),
         })
     }
 
@@ -709,6 +732,13 @@ impl GwClient {
     /// Authentication selected for the initial gateway connection.
     pub fn session_authentication(&self) -> GwSessionAuthentication {
         self.session_authentication
+    }
+
+    /// Takes the stream of asynchronous RD Gateway service messages (`PktTy::ServiceMessage`).
+    ///
+    /// Returns `None` if the receiver has already been taken.
+    pub fn take_service_messages(&mut self) -> Option<tokio::sync::mpsc::UnboundedReceiver<String>> {
+        self.service_messages.take()
     }
 }
 
@@ -748,13 +778,19 @@ impl GwConn {
         &mut self,
         session_authentication: GwSessionAuthentication,
     ) -> Result<GwSessionAuthentication, Error> {
+        let extended_auth = if self.target.paa_cookie.is_some() {
+            HttpExtendedAuth::HTTP_EXTENDED_AUTH_PAA
+        } else {
+            match session_authentication {
+                GwSessionAuthentication::Http => HttpExtendedAuth::HTTP_EXTENDED_AUTH_NONE,
+                GwSessionAuthentication::NtlmSspi => HttpExtendedAuth::HTTP_EXTENDED_AUTH_SSPI_NTLM,
+                GwSessionAuthentication::Paa => HttpExtendedAuth::HTTP_EXTENDED_AUTH_PAA,
+            }
+        };
         let hs = HandshakeReqPkt {
             ver_major: 1,
             ver_minor: 0,
-            extended_auth: match session_authentication {
-                GwSessionAuthentication::Http => HttpExtendedAuth::HTTP_EXTENDED_AUTH_NONE,
-                GwSessionAuthentication::NtlmSspi => HttpExtendedAuth::HTTP_EXTENDED_AUTH_SSPI_NTLM,
-            },
+            extended_auth,
             ..HandshakeReqPkt::default()
         };
         self.send_packet(&hs).await?;
@@ -787,7 +823,7 @@ impl GwConn {
                 ));
             }
             GwSessionAuthentication::NtlmSspi => self.extended_auth_sspi_ntlm().await?,
-            GwSessionAuthentication::Http => {}
+            GwSessionAuthentication::Http | GwSessionAuthentication::Paa => {}
         }
 
         Ok(session_authentication)
@@ -866,11 +902,19 @@ impl GwConn {
         consent_callback: Option<&mut GwConsentCallback<'_>>,
         default_consent: ConsentFallback,
     ) -> Result<(), Error> {
+        let paa_cookie = self.target.paa_cookie.as_deref().map(|cookie| {
+            cookie
+                .encode_utf16()
+                .chain(core::iter::once(0))
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<u8>>()
+        });
         let req = TunnelReqPkt {
             // No observed server works without this capability.
             caps: HttpCapsTy::MessagingConsentSign.as_u32() | HttpCapsTy::Reauth.as_u32(),
             fields_present: 0,
             reauth_tunnel_context,
+            paa_cookie,
             ..TunnelReqPkt::default()
         };
         self.send_packet(&req).await?;
