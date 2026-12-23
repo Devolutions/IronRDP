@@ -179,6 +179,8 @@ async fn run_remote_app_session(frames: Vec<Vec<u8>>, launch: Option<ExecutePdu>
         set_cursor_style_callback_context: JsValue::NULL,
         audio_playback_callback: None,
         drive_request_callback: None,
+        audio_input_callback: None,
+        audio_input: None,
         camera_callback: None,
         camera: None,
         monitor_layout_callback: None,

@@ -147,6 +147,26 @@ It does not mean the RDP session ended, and subsequent wave messages can resume 
 [MS-RDPEA §2.2.4.1 Volume PDU]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/d13a7930-00cc-4cdb-a17d-7bda00f6edb7
 [§2.2.2.2 Client Audio Formats and Version PDU]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/d58d4d57-cb36-453a-866f-86beacc6d79b
 
+## Microphone
+
+Register `audioInput(callback)` before connecting to redirect a microphone to the remote desktop ([MS-RDPEAI]).
+The embedding application owns the capture.
+
+The callback receives these message shapes.
+
+| Message                                  | Fields                                                                                                      |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `{ type: 'open', sampleRate, channels }` | Capture at this rate and channel count; a second open message without a close between them is a new format. |
+| `{ type: 'close' }`                      | The server closed the device; stop capturing.                                                               |
+
+The server opens the device when a remote application starts recording, not when the session starts.
+No close message follows the end of the session itself; the session's end is that signal.
+
+After an open message, push interleaved 16-bit little-endian PCM, in pieces of any length, with `session.invokeExtension(audioInputData(samples))`.
+`invokeExtension` returns `false` and drops the samples when no capture is open, or when the callback has not returned from the open message for the current format yet.
+
+[MS-RDPEAI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/
+
 ## Camera
 
 Register `camera(callback)` before connecting to redirect one camera to the remote desktop, shown there as `Browser camera` or the name given with `cameraName(name)`.
