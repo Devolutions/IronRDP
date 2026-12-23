@@ -1598,6 +1598,34 @@ fn file_lifecycle_inside_a_subdirectory() {
     assert!(!renamed.exists());
 }
 
+/// A server may ask for any of the classes that [MS-RDPEFS] lists, and xrdp asks for FileDirectoryInformation.
+// oracle: spec MS-RDPEFS §2.2.3.3.10, MS-FSCC §2.4.10, §2.4.14, §2.4.8 and §2.4.28 (the offsets of FileNameLength and FileName)
+#[rstest]
+#[case::directory(FileInformationClassLevel::FILE_DIRECTORY_INFORMATION, 60, 64)]
+#[case::full_directory(FileInformationClassLevel::FILE_FULL_DIRECTORY_INFORMATION, 60, 68)]
+#[case::both_directory(FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION, 60, 93)]
+#[case::names(FileInformationClassLevel::FILE_NAMES_INFORMATION, 8, 12)]
+fn a_listing_answers_every_directory_class(
+    #[case] class: FileInformationClassLevel,
+    #[case] name_length: usize,
+    #[case] name: usize,
+) {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.share.join("a.txt"), b"hello").expect("write file");
+    let mut backend = fixture.backend();
+    let root_id = create(&mut backend, r"\", CreateDisposition::FILE_OPEN);
+
+    let first = query_directory_class(&mut backend, root_id, r"\*", true, class.clone());
+    let end = query_directory_class(&mut backend, root_id, "", false, class);
+
+    assert_eq!(response_status(&first), NtStatus::SUCCESS);
+    let response = first[0].encode_unframed_pdu().expect("encode query directory response");
+    let entry = &response[DIRECTORY_ENTRY..];
+    assert_eq!(entry[name_length..name_length + 4], 10_u32.to_le_bytes());
+    assert_eq!(entry[name..name + 10], *b"a\0.\0t\0x\0t\0");
+    assert_eq!(response_status(&end), NtStatus::NO_MORE_FILES);
+}
+
 // oracle: spec MS-FSCC §2.4.8
 #[test]
 fn a_listing_reports_when_a_file_was_written_and_read() {
@@ -3309,11 +3337,27 @@ fn close(backend: &mut NixRdpdrBackend, file_id: u32) -> Vec<SvcMessage> {
 }
 
 fn query_directory(backend: &mut NixRdpdrBackend, file_id: u32, path: &str, initial_query: bool) -> Vec<SvcMessage> {
+    query_directory_class(
+        backend,
+        file_id,
+        path,
+        initial_query,
+        FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION,
+    )
+}
+
+fn query_directory_class(
+    backend: &mut NixRdpdrBackend,
+    file_id: u32,
+    path: &str,
+    initial_query: bool,
+    class: FileInformationClassLevel,
+) -> Vec<SvcMessage> {
     backend
         .handle_drive_io_request(ServerDriveIoRequest::ServerDriveQueryDirectoryRequest(
             ServerDriveQueryDirectoryRequest {
                 device_io_request: request_header(file_id, MajorFunction::DirectoryControl),
-                file_info_class_lvl: FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION,
+                file_info_class_lvl: class,
                 initial_query: u8::from(initial_query),
                 path: path.to_owned(),
             },
