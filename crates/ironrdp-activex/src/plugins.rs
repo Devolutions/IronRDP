@@ -6,6 +6,18 @@ pub(super) struct PluginRegistration {
     class_id: Option<u128>,
 }
 
+fn parse_plugin_entry(entry: &str) -> Result<(&str, Option<u128>)> {
+    if let Some((path, class)) = entry.rsplit_once(":{") {
+        let class = class
+            .strip_suffix('}')
+            .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
+        let class = GUID::try_from(class).map_err(|_| Error::from_hresult(E_INVALIDARG))?;
+        Ok((path, Some(class.to_u128())))
+    } else {
+        Ok((entry, None))
+    }
+}
+
 fn parse_plugin_dlls(value: &str) -> Result<Vec<PluginRegistration>> {
     if value.is_empty() {
         return Ok(Vec::new());
@@ -16,15 +28,7 @@ fn parse_plugin_dlls(value: &str) -> Result<Vec<PluginRegistration>> {
         if MAX_ACTIVEX_DVC_PLUGINS <= plugins.len() || entry.is_empty() {
             return Err(Error::from_hresult(E_INVALIDARG));
         }
-        let (path, class_id) = if let Some((path, class)) = entry.rsplit_once(":{") {
-            let class = class
-                .strip_suffix('}')
-                .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
-            let class = GUID::try_from(class).map_err(|_| Error::from_hresult(E_INVALIDARG))?;
-            (path, Some(class.to_u128()))
-        } else {
-            (entry, None)
-        };
+        let (path, class_id) = parse_plugin_entry(entry)?;
         let path = resolve_plugin_dll_path(path)?;
         let registration = PluginRegistration { path, class_id };
         if plugins.contains(&registration) {
@@ -37,7 +41,7 @@ fn parse_plugin_dlls(value: &str) -> Result<Vec<PluginRegistration>> {
 
 fn resolve_plugin_dll_path(path: &str) -> Result<PathBuf> {
     if !path.contains(['\\', '/', ':']) {
-        if let Some(resolved) = search_bare_dll_path(path) {
+        if let Some(resolved) = resolve_system32_dll_path(path) {
             let mut paths = validated_dvc_plugin_paths(&resolved.to_string_lossy())?;
             if paths.len() == 1 {
                 return Ok(paths.remove(0));
@@ -53,8 +57,10 @@ fn resolve_plugin_dll_path(path: &str) -> Result<PathBuf> {
     Ok(paths.remove(0))
 }
 
-fn search_bare_dll_path(name: &str) -> Option<PathBuf> {
-    use windows::Win32::Storage::FileSystem::SearchPathW;
+/// Resolves a bare plugin DLL filename strictly inside the Windows System32 directory so
+/// application-directory, current-working-directory, and `PATH` DLL planting cannot hijack it.
+fn resolve_system32_dll_path(name: &str) -> Option<PathBuf> {
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 
     if name.is_empty()
         || name.contains("..")
@@ -64,27 +70,123 @@ fn search_bare_dll_path(name: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    let wide_name = name.encode_utf16().chain(core::iter::once(0)).collect::<Vec<_>>();
     let mut buffer = vec![0u16; 260];
     loop {
-        // SAFETY: `wide_name` is NUL-terminated and `buffer` is valid writable storage for its length.
-        let len = unsafe {
-            SearchPathW(
-                PCWSTR::null(),
-                PCWSTR(wide_name.as_ptr()),
-                PCWSTR::null(),
-                Some(&mut buffer),
-                None,
-            )
-        } as usize;
+        // SAFETY: `buffer` is valid writable storage for its length.
+        let len = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
         if len == 0 {
             return None;
         }
         if len < buffer.len() {
-            return String::from_utf16(&buffer[..len]).ok().map(PathBuf::from);
+            let system_dir = String::from_utf16(&buffer[..len]).ok()?;
+            let candidate = PathBuf::from(system_dir).join(name);
+            return candidate.is_file().then_some(candidate);
         }
         buffer.resize(len + 1, 0);
     }
+}
+
+/// Inspects a PE file's export directory without loading or executing the DLL to check whether it
+/// exports `symbol` (e.g. `VirtualChannelGetInstance`).
+fn pe_exports_symbol(path: &Path, symbol: &[u8]) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let read_u16 = |off: usize| -> Option<u16> {
+        let s = bytes.get(off..off.checked_add(2)?)?;
+        Some(u16::from_le_bytes([s[0], s[1]]))
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let s = bytes.get(off..off.checked_add(4)?)?;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+
+    if bytes.get(0..2) != Some(b"MZ") {
+        return false;
+    }
+    let Some(pe_offset) = read_u32(0x3c).map(|v| v as usize) else {
+        return false;
+    };
+    if bytes.get(pe_offset..pe_offset.saturating_add(4)) != Some(b"PE\0\0") {
+        return false;
+    }
+    let coff = pe_offset + 4;
+    let Some(num_sections) = read_u16(coff + 2).map(usize::from) else {
+        return false;
+    };
+    let Some(opt_size) = read_u16(coff + 16).map(usize::from) else {
+        return false;
+    };
+    let opt = coff + 20;
+    let Some(magic) = read_u16(opt) else {
+        return false;
+    };
+    let export_dir_off = match magic {
+        0x010b => opt + 96,  // PE32
+        0x020b => opt + 112, // PE32+
+        _ => return false,
+    };
+    let Some(export_rva) = read_u32(export_dir_off) else {
+        return false;
+    };
+    let Some(export_size) = read_u32(export_dir_off + 4) else {
+        return false;
+    };
+    if export_rva == 0 || export_size == 0 {
+        return false;
+    }
+
+    let sections_start = opt + opt_size;
+    let rva_to_offset = |rva: u32| -> Option<usize> {
+        for idx in 0..num_sections {
+            let sh = sections_start.checked_add(idx.checked_mul(40)?)?;
+            let virtual_size = read_u32(sh + 8)?;
+            let virtual_addr = read_u32(sh + 12)?;
+            let raw_size = read_u32(sh + 16)?;
+            let raw_ptr = read_u32(sh + 20)?;
+            let span = virtual_size.max(raw_size);
+            if virtual_addr <= rva && rva < virtual_addr.saturating_add(span) {
+                let delta = rva - virtual_addr;
+                if delta < raw_size {
+                    return raw_ptr.checked_add(delta).map(|v| v as usize);
+                }
+            }
+        }
+        None
+    };
+
+    let Some(export_off) = rva_to_offset(export_rva) else {
+        return false;
+    };
+    let Some(num_names) = read_u32(export_off + 24).map(|v| v as usize) else {
+        return false;
+    };
+    let Some(table_rva) = read_u32(export_off + 32) else {
+        return false;
+    };
+    let Some(table_off) = rva_to_offset(table_rva) else {
+        return false;
+    };
+
+    for idx in 0..num_names.min(65536) {
+        let Some(entry_off) = idx.checked_mul(4).and_then(|delta| table_off.checked_add(delta)) else {
+            return false;
+        };
+        let Some(name_rva) = read_u32(entry_off) else {
+            return false;
+        };
+        let Some(name_off) = rva_to_offset(name_rva) else {
+            continue;
+        };
+        let Some(rest) = bytes.get(name_off..) else {
+            continue;
+        };
+        let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+        if &rest[..end] == symbol {
+            return true;
+        }
+    }
+    false
 }
 
 fn put_plugin_dlls(settings: &mut CompatibilitySettings, value: &str) -> Result<()> {
@@ -176,8 +278,15 @@ fn resolve_registry_addin_entry(raw_name: &str) -> Option<PluginRegistration> {
             class_id: Some(guid.to_u128()),
         });
     }
-    let path = resolve_plugin_dll_path(trimmed).ok()?;
-    Some(PluginRegistration { path, class_id: None })
+    let (raw_path, class_id) = parse_plugin_entry(trimmed).ok()?;
+    let path = resolve_plugin_dll_path(raw_path).ok()?;
+    // `Default\AddIns` also holds static virtual-channel DLLs exporting only `VirtualChannelEntry`.
+    // Only auto-load export-based registry add-ins that actually export `VirtualChannelGetInstance`.
+    if class_id.is_none() && !pe_exports_symbol(&path, b"VirtualChannelGetInstance") {
+        tracing::debug!(path = %path.display(), "Skipping non-DVC static add-in in Default\\AddIns");
+        return None;
+    }
+    Some(PluginRegistration { path, class_id })
 }
 
 /// Discovers DVC plugins registered under `HKCU` and `HKLM\Software\Microsoft\Terminal Server Client\Default\AddIns`.
@@ -452,5 +561,28 @@ mod tests {
         assert!(config.dvc_plugin_classes().is_empty());
         assert_eq!(config.dvc_plugins(), &[PathBuf::from(r"C:\plugins\addin.dll")]);
         assert_eq!(config.dvc_plugin_object_count(), 1);
+    }
+
+    #[test]
+    fn registry_addin_entry_parses_path_clsid_and_skips_non_dvc_dlls() {
+        // oracle: reference mstscax.dll Default\AddIns supports path:{CLSID} and skips static non-DVC DLLs.
+        let path = fixture();
+        std::fs::write(&path, []).expect("create non-DVC DLL placeholder");
+        let canonical = path.canonicalize().expect("canonical DLL path");
+        // Plain DLL without a VirtualChannelGetInstance PE export is skipped as a non-DVC add-in.
+        assert!(resolve_registry_addin_entry(&path.to_string_lossy()).is_none());
+        // Explicit path:{CLSID} registration is parsed cleanly.
+        let class_id = 0x5d3e_2b4c_6860_462e_8e9d_0c4d_2b09_4c5f;
+        let with_clsid = format!("{}:{{5D3E2B4C-6860-462E-8E9D-0C4D2B094C5F}}", path.display());
+        assert_eq!(
+            resolve_registry_addin_entry(&with_clsid),
+            Some(PluginRegistration {
+                path: canonical,
+                class_id: Some(class_id),
+            })
+        );
+        // kernel32.dll exists in System32 and does not export VirtualChannelGetInstance, so it is skipped.
+        assert!(resolve_registry_addin_entry("kernel32.dll").is_none());
+        std::fs::remove_file(path).expect("remove DLL placeholder");
     }
 }

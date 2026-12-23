@@ -8,13 +8,13 @@ use ironrdp_pdu::rdp::session_info::LogonErrorsInfo;
 
 use super::VariantValue;
 
-const DISPID_ON_REQUEST_CONTAINER_MINIMIZE: i32 = 14;
-const DISPID_ON_REMOTE_PROGRAM_DISPLAYED: i32 = 21;
-const DISPID_ON_LOGON_ERROR: i32 = 22;
-const DISPID_ON_USER_NAME_ACQUIRED: i32 = 24;
-const DISPID_ON_SERVICE_MESSAGE_RECEIVED: i32 = 28;
-const DISPID_ON_REMOTE_WINDOW_DISPLAYED: i32 = 29;
-const DISPID_ON_NETWORK_STATUS_CHANGED: i32 = 32;
+pub(super) const DISPID_ON_REQUEST_CONTAINER_MINIMIZE: i32 = 14;
+pub(super) const DISPID_ON_REMOTE_PROGRAM_DISPLAYED: i32 = 21;
+pub(super) const DISPID_ON_LOGON_ERROR: i32 = 22;
+pub(super) const DISPID_ON_USER_NAME_ACQUIRED: i32 = 24;
+pub(super) const DISPID_ON_SERVICE_MESSAGE_RECEIVED: i32 = 28;
+pub(super) const DISPID_ON_REMOTE_WINDOW_DISPLAYED: i32 = 29;
+pub(super) const DISPID_ON_NETWORK_STATUS_CHANGED: i32 = 32;
 
 /// `remoteAppWindowDisplayed`, the `RemoteWindowDisplayedAttribute` of a projected RemoteApp window.
 pub(super) const REMOTE_APP_WINDOW_DISPLAYED: u32 = 1;

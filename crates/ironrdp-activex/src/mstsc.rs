@@ -114,6 +114,7 @@ pub(crate) unsafe trait IMsRdpDeviceCollection: IUnknown {
     pub(crate) fn get_DeviceCount(&self, count: *mut u32) -> Result<()>;
 }
 
+/// COM interface mirroring Microsoft's [`IMsRdpDeviceCollectionV2`](https://learn.microsoft.com/en-us/windows/win32/termserv/imsrdpdevicecollectionv2).
 #[interface("E0E5D68A-F2E7-4350-ADFE-AC0E08D74DE0")]
 pub(crate) unsafe trait IMsRdpDeviceCollectionV2: IMsRdpDeviceCollection {
     pub(crate) fn AddDeviceByInstanceId(&self, device_type: i32, instance_id: Bstr) -> Result<()>;
@@ -129,6 +130,7 @@ pub(crate) unsafe trait IMsRdpDevice: IUnknown {
     pub(crate) fn get_RedirectionState(&self, state: *mut i16) -> Result<()>;
 }
 
+/// COM interface mirroring Microsoft's [`IMsRdpDeviceV2`](https://learn.microsoft.com/en-us/windows/win32/termserv/imsrdpdevicev2).
 #[interface("5FB94466-7661-42A8-98B7-01904C11668F")]
 pub(crate) unsafe trait IMsRdpDeviceV2: IMsRdpDevice {
     pub(crate) fn get_DeviceText(&self, text: BstrOut) -> Result<()>;
@@ -154,6 +156,7 @@ pub(crate) unsafe trait IMsRdpDrive: IUnknown {
     pub(crate) fn get_RedirectionState(&self, state: *mut i16) -> Result<()>;
 }
 
+/// COM interface mirroring Microsoft's [`IMsRdpDriveV2`](https://learn.microsoft.com/en-us/windows/win32/termserv/imsrdpdrivev2).
 #[interface("3E05417C-2721-4008-9D80-4EDF1539C817")]
 pub(crate) unsafe trait IMsRdpDriveV2: IMsRdpDrive {
     pub(crate) fn get_DriveLetterIndex(&self, index: *mut u32) -> Result<()>;
@@ -192,6 +195,7 @@ pub(crate) unsafe trait IMsRdpPreferredRedirectionInfo: IUnknown {
     pub(crate) fn get_UseRedirectionServerName(&self, value: *mut i16) -> Result<()>;
 }
 
+/// COM interface mirroring `mstscax.dll`'s `IMsRdpDesktopBitmapAccess` desktop pixel-readback surface.
 #[interface("29E8420B-E6B0-4CEF-B445-B019601DF0FE")]
 pub(crate) unsafe trait IMsRdpDesktopBitmapAccess: IUnknown {
     pub(crate) fn GetDesktopBitmapInfo(&self, width: *mut i32, height: *mut i32, bpp: *mut i32) -> Result<()>;
@@ -208,6 +212,7 @@ pub(crate) unsafe trait IMsRdpDesktopBitmapAccess: IUnknown {
     ) -> Result<()>;
 }
 
+/// COM interface mirroring `mstscax.dll`'s `IMsRdpInputSink` programmatic input injection surface.
 #[interface("4606850E-76A7-4E28-A47E-C7174F619351")]
 pub(crate) unsafe trait IMsRdpInputSink: IUnknown {
     pub(crate) fn SendMouseButtonEvent(&self, button: i32, is_down: i16, x: u32, y: u32) -> Result<()>;
@@ -227,6 +232,7 @@ pub(crate) unsafe trait IMsRdpInputSink: IUnknown {
     pub(crate) fn EndTouchFrame(&self) -> Result<()>;
 }
 
+/// COM interface mirroring `mstscax.dll`'s `IMsRdpClientEncoderServices` cropping, recording, and input-gating surface.
 #[interface("2C4EC725-F3D0-4E75-B574-7D7D22A08E98")]
 pub(crate) unsafe trait IMsRdpClientEncoderServices: IUnknown {
     pub(crate) fn SetWriteCompletionOptions(&self, channel_name: Bstr, enabled: i32, max_queue_size: u32)
@@ -239,6 +245,7 @@ pub(crate) unsafe trait IMsRdpClientEncoderServices: IUnknown {
     pub(crate) fn put_InputAllowed(&self, allowed: i16) -> Result<()>;
 }
 
+/// COM interface mirroring `mstscax.dll`'s `IMsRdpClientEncoderServices2` extension.
 #[interface("F7CB0498-FBFE-44A2-99F9-59E59C05FD15")]
 pub(crate) unsafe trait IMsRdpClientEncoderServices2: IMsRdpClientEncoderServices {
     pub(crate) fn SetSharerCertificate(&self, certificate: Bstr) -> Result<()>;
@@ -252,6 +259,7 @@ pub(crate) unsafe trait IMsRdpClipboard: IUnknown {
     pub(crate) fn SyncRemoteClipboardToLocalSession(&self) -> Result<()>;
 }
 
+/// COM interface mirroring Microsoft's [`IObjectSafety`](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/aa768224(v=vs.85)).
 #[interface("CB5BDC81-93C1-11CF-8F20-00805F2CD064")]
 pub(crate) unsafe trait IObjectSafety: IUnknown {
     pub(crate) fn GetInterfaceSafetyOptions(

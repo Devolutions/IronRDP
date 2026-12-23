@@ -378,7 +378,7 @@ impl ExtendedSettings {
         } else {
             enable_credssp
         };
-        Ok((credssp, Some(true)))
+        Ok((credssp, Some(allow_tls)))
     }
 }
 
@@ -2047,7 +2047,7 @@ mod tests {
                 .extended
                 .resolve_security_protocols(Some(false), None)
                 .expect("resolve CredSSP"),
-            (Some(true), Some(true))
+            (Some(true), Some(false))
         );
 
         put(
