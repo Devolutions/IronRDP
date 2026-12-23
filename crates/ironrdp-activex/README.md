@@ -1328,7 +1328,7 @@ Microsoft's control loads only `Server`, `FullScreen`, `StartConnected`, and `Rd
 `IQuickActivate` performs the container handshake in one call: it sets the client site, registers the view advise sink, advises the supplied event sink on the `IMsTscAxEvents` connection point, and reports misc status and view status.
 `SetContentExtent` and `GetContentExtent` use the `IOleObject` content extent.
 No MSTSCLib property is bindable, so the control offers no `IPropertyNotifySink` connection point and `IQuickActivate` leaves the property-notification cookie at zero.
-The control implements `IObjectSafety` for supported interfaces, reporting `INTERFACESAFE_FOR_UNTRUSTED_CALLER | INTERFACESAFE_FOR_UNTRUSTED_DATA` (`0x03`) and tracking the host-enabled option mask.
+The control implements `IObjectSafety` for supported interfaces, reporting `0` supported/enabled untrusted safety options and rejecting untrusted-caller/data opt-in because the control exposes trusted-host capabilities (local DVC plugin loading, recording, and device redirection) without a script sandbox.
 
 The child window retains the decoded `RgbA32` desktop in an STA-owned top-down 32-bpp DIB section and scales that surface to the ActiveX bounds.
 The RDP worker sends tightly packed dirty regions; fully covered pending unions are coalesced, while disjoint regions retain order under a 64-event and 256 MiB pixel-data budget that backpressures the producer.

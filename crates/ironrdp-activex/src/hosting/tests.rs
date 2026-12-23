@@ -231,6 +231,7 @@ fn property_bag_round_trips_non_secret_settings() {
 
 #[test]
 fn property_bag_values_are_coerced_and_validated() {
+    // oracle: reference mstscax.dll put_ColorDepth accepts 8, 15, 16, 24, and 32 bpp and rejects other values.
     let bag = Bag::default();
     bag.0.insert("server", VARIANT::from(BSTR::from("host")));
     bag.0.insert("DESKTOPHEIGHT", VARIANT::from(BSTR::from("900")));

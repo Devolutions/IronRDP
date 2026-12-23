@@ -158,21 +158,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetDlgItem, GetForegroundWindow, GetMessageExtraInfo, GetParent, GetScrollInfo, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HMENU, HTCLIENT, HWND_MESSAGE,
     HWND_TOP, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MINMAXINFO, PT_PEN, PT_TOUCH,
-    PostMessageW, RegisterClassW, SB_BOTH, SB_BOTTOM, SB_HORZ, SB_LINEDOWN, SB_LINELEFT, SB_LINERIGHT, SB_LINEUP,
-    SB_PAGEDOWN, SB_PAGELEFT, SB_PAGERIGHT, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SC_MAXIMIZE,
-    SC_MINIMIZE, SC_RESTORE, SCROLLBAR_CONSTANTS, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SIZE_MINIMIZED,
-    SM_CXVSCROLL, SM_CYHSCROLL, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNA, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetCursorPos,
-    SetForegroundWindow, SetParent, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    TOUCH_MASK_CONTACTAREA, TOUCH_MASK_ORIENTATION, TOUCH_MASK_PRESSURE, UnregisterClassW, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_ENABLE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HSCROLL, WM_KEYDOWN, WM_KEYUP,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN,
-    WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETFOCUS, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-    WM_VSCROLL, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_POPUP, WS_TABSTOP, WS_VISIBLE, WindowFromPoint,
+    PostMessageW, RegisterClassW, SB_BOTH, SB_BOTTOM, SB_HORZ, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP,
+    SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SCROLLBAR_CONSTANTS,
+    SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SIZE_MINIMIZED, SM_CXVSCROLL, SM_CYHSCROLL, SW_HIDE,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetCursorPos, SetForegroundWindow, SetParent,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TOUCH_MASK_CONTACTAREA,
+    TOUCH_MASK_ORIENTATION, TOUCH_MASK_PRESSURE, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENABLE,
+    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HSCROLL, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
+    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE,
+    WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE,
+    WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_VSCROLL, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_TABSTOP,
+    WS_VISIBLE, WindowFromPoint,
 };
 use windows::core::{s, w};
 use windows_core::{
@@ -708,7 +708,10 @@ fn classic_event_dispid_for_name(name: &str) -> Option<i32> {
         ("OnWarning", 11),
         ("OnRemoteDesktopSizeChange", DISPID_ON_REMOTE_DESKTOP_SIZE_CHANGE),
         ("OnIdleTimeoutNotification", DISPID_ON_IDLE_TIMEOUT_NOTIFICATION),
-        ("OnRequestContainerMinimize", 14),
+        (
+            "OnRequestContainerMinimize",
+            session_events::DISPID_ON_REQUEST_CONTAINER_MINIMIZE,
+        ),
         ("OnConfirmClose", DISPID_ON_CONFIRM_CLOSE),
         ("OnReceivedTSPublicKey", DISPID_ON_RECEIVED_TS_PUBLIC_KEY),
         ("OnAutoReconnecting", DISPID_ON_AUTO_RECONNECTING),
@@ -721,18 +724,29 @@ fn classic_event_dispid_for_name(name: &str) -> Option<i32> {
             DISPID_ON_AUTHENTICATION_WARNING_DISMISSED,
         ),
         ("OnRemoteProgramResult", DISPID_ON_REMOTE_PROGRAM_RESULT),
-        ("OnRemoteProgramDisplayed", 21),
-        ("OnRemoteWindowDisplayed", 22),
-        ("OnLogonError", 23),
-        ("OnFocusReleased", 24),
-        ("OnUserNameAcquired", 25),
+        (
+            "OnRemoteProgramDisplayed",
+            session_events::DISPID_ON_REMOTE_PROGRAM_DISPLAYED,
+        ),
+        ("OnLogonError", session_events::DISPID_ON_LOGON_ERROR),
+        ("OnFocusReleased", input_policy::DISPID_ON_FOCUS_RELEASED),
+        ("OnUserNameAcquired", session_events::DISPID_ON_USER_NAME_ACQUIRED),
         ("OnMouseInputModeChanged", 26),
-        ("OnServiceMessageReceived", 28),
-        ("OnNetworkBandwidthDetectionCompleted", 29),
+        (
+            "OnServiceMessageReceived",
+            session_events::DISPID_ON_SERVICE_MESSAGE_RECEIVED,
+        ),
+        (
+            "OnRemoteWindowDisplayed",
+            session_events::DISPID_ON_REMOTE_WINDOW_DISPLAYED,
+        ),
+        ("OnConnectionBarPullDown", DISPID_ON_CONNECTION_BAR_PULL_DOWN),
+        (
+            "OnNetworkStatusChanged",
+            session_events::DISPID_ON_NETWORK_STATUS_CHANGED,
+        ),
         ("OnAutoReconnected", DISPID_ON_AUTO_RECONNECTED),
         ("OnAutoReconnecting2", DISPID_ON_AUTO_RECONNECTING2),
-        ("OnConnectionBarPullDown", DISPID_ON_CONNECTION_BAR_PULL_DOWN),
-        ("OnNetworkStatusChanged", 32),
         ("OnDevicesButtonPressed", 35),
     ];
     EVENTS
@@ -5250,12 +5264,15 @@ unsafe extern "system" fn transport_get_gateway_support_url(this: *mut c_void, v
 }
 
 unsafe extern "system" fn transport_put_gateway_cred_source_cookie(this: *mut c_void, value: u32) -> HRESULT {
-    if value > 1 {
+    if 1 < value {
         return E_INVALIDARG;
     }
     let object = unsafe { &*(this.cast::<TransportSettingsObject>()) };
+    let mut settings = object.settings.borrow_mut();
     if value != 0 {
-        object.settings.borrow_mut().gateway_creds_source = GATEWAY_CREDS_COOKIE;
+        settings.gateway_creds_source = GATEWAY_CREDS_COOKIE;
+    } else if settings.gateway_creds_source == GATEWAY_CREDS_COOKIE {
+        settings.gateway_creds_source = 0;
     }
     S_OK
 }
@@ -5986,6 +6003,7 @@ enum WorkerEvent {
     AutoReconnecting {
         generation: u64,
         disconnect_reason: u32,
+        network_available: bool,
         attempt: u32,
         maximum_attempts: u32,
         response: oneshot::Sender<AutoReconnectDecision>,
@@ -6025,6 +6043,10 @@ enum WorkerEvent {
         generation: u64,
         connected: bool,
     },
+    GatewayTransportUsed {
+        generation: u64,
+        used: bool,
+    },
     Stopped {
         generation: u64,
     },
@@ -6061,6 +6083,7 @@ impl WorkerEvent {
             | Self::IdleTimeout { generation }
             | Self::SessionNotification { generation, .. }
             | Self::UdpTransportConnected { generation, .. }
+            | Self::GatewayTransportUsed { generation, .. }
             | Self::Stopped { generation } => *generation,
         }
     }
@@ -10004,7 +10027,7 @@ pub(crate) struct Control {
     next_property_notify_cookie: Rc<Cell<u32>>,
     ole_advise_sinks: Rc<RefCell<BTreeMap<u32, IAdviseSink>>>,
     next_ole_advise_cookie: Rc<Cell<u32>>,
-    data_advise_sinks: RefCell<BTreeMap<u32, IAdviseSink>>,
+    data_advise_sinks: RefCell<BTreeMap<u32, (IAdviseSink, u32)>>,
     next_data_advise_cookie: Cell<u32>,
     view_advise: RefCell<Option<ViewAdvise>>,
     events: Arc<WorkerEventQueue>,
@@ -13381,6 +13404,19 @@ impl Control {
         DisconnectInfo::no_info().description
     }
 
+    fn event_dispatch_targets(&self, dispid: i32) -> Vec<(IDispatch, i32)> {
+        let mut targets = self
+            .sinks
+            .borrow()
+            .values()
+            .map(|sink| (sink.dispatch.clone(), dispid))
+            .collect::<Vec<_>>();
+        if let Some(attached) = self.classic_callbacks.borrow().get(&dispid) {
+            targets.extend(attached.iter().cloned().map(|handler| (handler, 0)));
+        }
+        targets
+    }
+
     fn fire_channel_received_data(&self, channel_name: &str, data: &[u8]) {
         if self.events_are_frozen() {
             return;
@@ -13398,26 +13434,9 @@ impl Control {
             cNamedArgs: 0,
         };
         let iid_null = GUID::zeroed();
-        let sinks = self
-            .sinks
-            .borrow()
-            .values()
-            .map(|sink| sink.dispatch.clone())
-            .collect::<Vec<_>>();
-
-        for sink in sinks {
-            let result = unsafe {
-                sink.Invoke(
-                    DISPID_ON_CHANNEL_RECEIVED_DATA,
-                    &iid_null,
-                    0,
-                    DISPATCH_METHOD,
-                    &params,
-                    None,
-                    None,
-                    None,
-                )
-            };
+        for (sink, target_dispid) in self.event_dispatch_targets(DISPID_ON_CHANNEL_RECEIVED_DATA) {
+            let result =
+                unsafe { sink.Invoke(target_dispid, &iid_null, 0, DISPATCH_METHOD, &params, None, None, None) };
             if let Err(error) = result {
                 tracing::debug!(?error, "ActiveX event sink rejected static channel data");
             }
@@ -13446,26 +13465,9 @@ impl Control {
             cNamedArgs: 0,
         };
         let iid_null = GUID::zeroed();
-        let sinks = self
-            .sinks
-            .borrow()
-            .values()
-            .map(|sink| sink.dispatch.clone())
-            .collect::<Vec<_>>();
-
-        for sink in sinks {
-            let result = unsafe {
-                sink.Invoke(
-                    DISPID_ON_REMOTE_PROGRAM_RESULT,
-                    &iid_null,
-                    0,
-                    DISPATCH_METHOD,
-                    &params,
-                    None,
-                    None,
-                    None,
-                )
-            };
+        for (sink, target_dispid) in self.event_dispatch_targets(DISPID_ON_REMOTE_PROGRAM_RESULT) {
+            let result =
+                unsafe { sink.Invoke(target_dispid, &iid_null, 0, DISPATCH_METHOD, &params, None, None, None) };
             if let Err(error) = result {
                 tracing::debug!(?error, "ActiveX event sink rejected RemoteApp execution result");
             }
@@ -13532,26 +13534,9 @@ impl Control {
             cNamedArgs: 0,
         };
         let iid_null = GUID::zeroed();
-        let sinks = self
-            .sinks
-            .borrow()
-            .values()
-            .map(|sink| sink.dispatch.clone())
-            .collect::<Vec<_>>();
-
-        for sink in sinks {
-            let result = unsafe {
-                sink.Invoke(
-                    DISPID_ON_CONFIRM_CLOSE,
-                    &iid_null,
-                    0,
-                    DISPATCH_METHOD,
-                    &params,
-                    None,
-                    None,
-                    None,
-                )
-            };
+        for (sink, target_dispid) in self.event_dispatch_targets(DISPID_ON_CONFIRM_CLOSE) {
+            let result =
+                unsafe { sink.Invoke(target_dispid, &iid_null, 0, DISPATCH_METHOD, &params, None, None, None) };
             if let Err(error) = result {
                 tracing::debug!(?error, "ActiveX event sink rejected close confirmation");
             }
@@ -13599,38 +13584,15 @@ impl Control {
             cNamedArgs: 0,
         };
         let iid_null = GUID::zeroed();
-        let sinks = self
-            .sinks
-            .borrow()
-            .values()
-            .map(|sink| sink.dispatch.clone())
-            .collect::<Vec<_>>();
-        let attached = self
-            .classic_callbacks
-            .borrow()
-            .get(&DISPID_ON_RECEIVED_TS_PUBLIC_KEY)
-            .cloned()
-            .unwrap_or_default();
-
         let mut accepted = true;
-        for sink in sinks {
-            let result = unsafe {
-                sink.Invoke(
-                    DISPID_ON_RECEIVED_TS_PUBLIC_KEY,
-                    &iid_null,
-                    0,
-                    DISPATCH_METHOD,
-                    &params,
-                    None,
-                    None,
-                    None,
-                )
-            };
+        for (target, target_dispid) in self.event_dispatch_targets(DISPID_ON_RECEIVED_TS_PUBLIC_KEY) {
+            let result =
+                unsafe { target.Invoke(target_dispid, &iid_null, 0, DISPATCH_METHOD, &params, None, None, None) };
             match result {
                 Ok(()) => {}
                 Err(error) if error.code() == E_NOTIMPL => continue,
                 Err(error) => {
-                    tracing::debug!(?error, "ActiveX event sink rejected server public key");
+                    tracing::debug!(?error, "ActiveX event handler rejected server public key");
                     accepted = false;
                     break;
                 }
@@ -13640,65 +13602,36 @@ impl Control {
                 break;
             }
         }
-        if accepted {
-            for handler in attached {
-                let result = unsafe { handler.Invoke(0, &iid_null, 0, DISPATCH_METHOD, &params, None, None, None) };
-                match result {
-                    Ok(()) => {}
-                    Err(error) if error.code() == E_NOTIMPL => continue,
-                    Err(error) => {
-                        tracing::debug!(?error, "Attached event handler rejected server public key");
-                        accepted = false;
-                        break;
-                    }
-                }
-                if continue_logon == VARIANT_FALSE {
-                    accepted = false;
-                    break;
-                }
-            }
-        }
         accepted
     }
 
-    fn probe_network_available(&self) -> bool {
-        let target = {
-            let compatibility = self.compatibility.borrow();
-            if self.using_gateway_transport.get() && !compatibility.gateway_hostname.trim().is_empty() {
-                let endpoint = compatibility.gateway_hostname.trim();
-                if endpoint.contains(':') {
-                    endpoint.to_owned()
-                } else {
-                    format!("{endpoint}:443")
-                }
+    fn format_network_probe_target(
+        using_gateway: bool,
+        gateway_hostname: &str,
+        server: &str,
+        rdp_port: Option<u16>,
+    ) -> Option<String> {
+        if using_gateway && !gateway_hostname.trim().is_empty() {
+            let endpoint = gateway_hostname.trim();
+            return Some(if endpoint.contains(':') {
+                endpoint.to_owned()
             } else {
-                let server = self.settings.borrow().server.trim().to_owned();
-                if server.is_empty() {
-                    return false;
-                }
-                let port = compatibility.rdp_port.unwrap_or(3389);
-                if (server.contains(':') && !server.starts_with('['))
-                    || (server.starts_with('[') && server.contains("]:"))
-                {
-                    server
-                } else {
-                    format!("{server}:{port}")
-                }
-            }
-        };
-        let Ok(mut addrs) = std::net::ToSocketAddrs::to_socket_addrs(&target) else {
-            return false;
-        };
-        addrs.any(|addr| {
-            let bind_addr: std::net::SocketAddr = if addr.is_ipv6() {
-                "[::]:0".parse().expect("valid IPv6 unspecified socket address")
+                format!("{endpoint}:443")
+            });
+        }
+        let server = server.trim();
+        if server.is_empty() {
+            return None;
+        }
+        let port = rdp_port.unwrap_or(3389);
+        Some(
+            if (server.contains(':') && !server.starts_with('[')) || (server.starts_with('[') && server.contains("]:"))
+            {
+                server.to_owned()
             } else {
-                "0.0.0.0:0".parse().expect("valid IPv4 unspecified socket address")
-            };
-            std::net::UdpSocket::bind(bind_addr)
-                .and_then(|socket| socket.connect(addr))
-                .is_ok()
-        })
+                format!("{server}:{port}")
+            },
+        )
     }
 
     fn dispatch_pending_events(&self) {
@@ -13802,6 +13735,9 @@ impl Control {
                 WorkerEvent::UdpTransportConnected { connected, .. } => {
                     self.udp_transport_connected.set(connected);
                 }
+                WorkerEvent::GatewayTransportUsed { used, .. } => {
+                    self.using_gateway_transport.set(used);
+                }
                 WorkerEvent::LoginComplete { .. } => {
                     // The stored `UsernameHint` stays as it is: `ironrdp-session` reports login completion without the account,
                     // and the requested credential may not name it, as with a smart card or an account typed at the remote logon screen.
@@ -13899,6 +13835,7 @@ impl Control {
                 }
                 WorkerEvent::AutoReconnecting {
                     disconnect_reason,
+                    network_available,
                     attempt,
                     maximum_attempts,
                     response,
@@ -13910,7 +13847,6 @@ impl Control {
                     let attempt = i32::try_from(attempt).unwrap_or(i32::MAX);
                     let maximum_attempts = i32::try_from(maximum_attempts).unwrap_or(i32::MAX);
                     let disconnect = self.last_disconnect.get();
-                    let network_available = self.probe_network_available();
                     self.fire_modern_event(
                         "OnAutoReconnecting",
                         vec![
@@ -14917,6 +14853,18 @@ impl Control {
         } else {
             builder
         };
+        let builder = if !extended.wslg_shared_memory_path.trim().is_empty() {
+            let mut wslg_props = PropertySet::new();
+            wslg_props.insert(
+                "wslgsharedmemorypath",
+                extended.wslg_shared_memory_path.trim().to_owned(),
+            );
+            builder
+                .with_property_set(&wslg_props)
+                .map_err(|error| Error::new(E_INVALIDARG, format!("invalid WSLg configuration: {error}")))?
+        } else {
+            builder
+        };
         let builder = extended.apply_authentication(
             builder,
             self.rpc_kerberos_config.borrow_mut().take(),
@@ -15050,7 +14998,10 @@ impl Control {
         } else {
             builder
         };
-        self.using_gateway_transport.set(using_gateway);
+        let probe_gateway_hostname = self.compatibility.borrow().gateway_hostname.clone();
+        let probe_server = self.settings.borrow().server.clone();
+        let probe_rdp_port = self.compatibility.borrow().rdp_port;
+        self.using_gateway_transport.set(false);
         self.udp_transport_connected.set(false);
         let builder = dvc_plugin_paths
             .into_iter()
@@ -15179,6 +15130,7 @@ impl Control {
                                     });
                                     let mut connection_failed = false;
                                     let mut terminal_received = false;
+                                    let mut active_using_gateway = using_gateway;
                                     let mut network_status = NetworkStatusTracker::default();
                                     while let Some(output) = worker_timers.next(&mut output_receiver).await {
                                         let output = match output {
@@ -15411,6 +15363,15 @@ impl Control {
                                                     WorkerEvent::UdpTransportConnected { generation, connected },
                                                 );
                                             }
+                                            RdpOutputEvent::GatewayTransportUsed(used) => {
+                                                active_using_gateway = used;
+                                                queue_worker_event(
+                                                    &worker_events,
+                                                    &worker_event_posted,
+                                                    hwnd,
+                                                    WorkerEvent::GatewayTransportUsed { generation, used },
+                                                );
+                                            }
                                             RdpOutputEvent::PostLogonDisplayRedraw => {
                                                 trace_host_call("RdpWorker::PostLogonDisplayRedraw");
                                             }
@@ -15459,6 +15420,24 @@ impl Control {
                                                 maximum_attempts,
                                                 response,
                                             } => {
+                                                let network_available = match Control::format_network_probe_target(
+                                                    active_using_gateway,
+                                                    &probe_gateway_hostname,
+                                                    &probe_server,
+                                                    probe_rdp_port,
+                                                ) {
+                                                    Some(target) => tokio::time::timeout(
+                                                        Duration::from_secs(1),
+                                                        tokio::task::spawn_blocking(move || {
+                                                            probe_network_available_target(&target)
+                                                        }),
+                                                    )
+                                                    .await
+                                                    .ok()
+                                                    .and_then(|res| res.ok())
+                                                    .unwrap_or(false),
+                                                    None => false,
+                                                };
                                                 if !queue_worker_event(
                                                     &worker_events,
                                                     &worker_event_posted,
@@ -15466,6 +15445,7 @@ impl Control {
                                                     WorkerEvent::AutoReconnecting {
                                                         generation,
                                                         disconnect_reason,
+                                                        network_available,
                                                         attempt,
                                                         maximum_attempts,
                                                         response,
@@ -16470,19 +16450,142 @@ impl Control {
     }
 
     fn update_presentation_surface(&self, frame: &Frame, update: &FrameUpdate) -> Result<bool> {
-        let mut surface = self.presentation_surface.borrow_mut();
-        if let Some(surface) = surface.as_mut()
-            && surface.matches_extent(frame)
-        {
-            if !surface.copy_from(frame, update) {
-                return Err(Error::from_hresult(E_INVALIDARG));
+        let recreated = {
+            let mut surface = self.presentation_surface.borrow_mut();
+            if let Some(surface) = surface.as_mut()
+                && surface.matches_extent(frame)
+            {
+                if !surface.copy_from(frame, update) {
+                    return Err(Error::from_hresult(E_INVALIDARG));
+                }
+                false
+            } else {
+                let surface_for_frame = PresentationSurface::new(frame, update)?;
+                *surface = Some(surface_for_frame);
+                true
             }
-            return Ok(false);
-        }
+        };
+        self.notify_data_advise_sinks();
+        Ok(recreated)
+    }
 
-        let surface_for_frame = PresentationSurface::new(frame, update)?;
-        *surface = Some(surface_for_frame);
-        Ok(true)
+    fn build_dib_medium(&self) -> Result<STGMEDIUM> {
+        let surface = self.presentation_surface.borrow();
+        let Some(surface) = surface.as_ref() else {
+            return Err(Error::from_hresult(OLE_E_BLANK));
+        };
+        let width = usize::from(surface.width);
+        let height = usize::from(surface.height);
+        let row_bytes = width.checked_mul(4).ok_or_else(|| Error::from_hresult(E_OUTOFMEMORY))?;
+        let image_bytes = row_bytes
+            .checked_mul(height)
+            .ok_or_else(|| Error::from_hresult(E_OUTOFMEMORY))?;
+        let header_size = size_of::<BITMAPINFOHEADER>();
+        let total_bytes = header_size
+            .checked_add(image_bytes)
+            .ok_or_else(|| Error::from_hresult(E_OUTOFMEMORY))?;
+        let header = BITMAPINFOHEADER {
+            biSize: u32::try_from(header_size).map_err(|_| Error::from_hresult(E_FAIL))?,
+            biWidth: i32::from(surface.width),
+            biHeight: i32::from(surface.height),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: u32::try_from(image_bytes).map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?,
+            ..BITMAPINFOHEADER::default()
+        };
+        let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, total_bytes) }?;
+        let destination = unsafe { GlobalLock(memory) }.cast::<u8>();
+        if destination.is_null() {
+            unsafe {
+                let _ = GlobalFree(Some(memory));
+            }
+            return Err(Error::from_hresult(E_OUTOFMEMORY));
+        }
+        // SAFETY: `destination` holds `header_size + image_bytes`; convert top-down `surface.pixels`
+        // to standard bottom-up `CF_DIB` scanline order.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                (&header as *const BITMAPINFOHEADER).cast::<u8>(),
+                destination,
+                header_size,
+            );
+            let pixels_dst = destination.add(header_size);
+            for row in 0..height {
+                let src_row = surface.pixels.add((height - 1 - row) * width).cast::<u8>();
+                let dst_row = pixels_dst.add(row * row_bytes);
+                ptr::copy_nonoverlapping(src_row, dst_row, row_bytes);
+            }
+        }
+        if let Err(error) = unlock_global_memory(memory) {
+            unsafe {
+                let _ = GlobalFree(Some(memory));
+            }
+            return Err(error);
+        }
+        Ok(STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            u: STGMEDIUM_0 { hGlobal: memory },
+            pUnkForRelease: ManuallyDrop::new(None),
+        })
+    }
+
+    fn deliver_data_advise(&self, sink: &IAdviseSink, advf: u32) {
+        use windows::Win32::System::Com::{ADVF_NODATA, TYMED_NULL};
+
+        let dib_format = FORMATETC {
+            cfFormat: CF_DIB.0,
+            ptd: ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: if (advf & (ADVF_NODATA.0 as u32)) != 0 {
+                TYMED_NULL.0 as u32
+            } else {
+                TYMED_HGLOBAL.0 as u32
+            },
+        };
+        if (advf & (ADVF_NODATA.0 as u32)) != 0 {
+            let empty = STGMEDIUM {
+                tymed: TYMED_NULL.0 as u32,
+                u: STGMEDIUM_0 {
+                    hGlobal: HGLOBAL(ptr::null_mut()),
+                },
+                pUnkForRelease: ManuallyDrop::new(None),
+            };
+            unsafe {
+                sink.OnDataChange(&dib_format, &empty);
+            }
+            return;
+        }
+        let Ok(medium) = self.build_dib_medium() else {
+            return;
+        };
+        let handle = unsafe { medium.u.hGlobal };
+        unsafe {
+            sink.OnDataChange(&dib_format, &medium);
+            let _ = GlobalFree(Some(handle));
+        }
+    }
+
+    fn notify_data_advise_sinks(&self) {
+        use windows::Win32::System::Com::ADVF_ONLYONCE;
+
+        let entries = {
+            let mut sinks = self.data_advise_sinks.borrow_mut();
+            let list = sinks
+                .iter()
+                .map(|(cookie, (sink, advf))| (*cookie, sink.clone(), *advf))
+                .collect::<Vec<_>>();
+            for (cookie, _, advf) in &list {
+                if (*advf & (ADVF_ONLYONCE.0 as u32)) != 0 {
+                    sinks.remove(cookie);
+                }
+            }
+            list
+        };
+        for (_, sink, advf) in entries {
+            self.deliver_data_advise(&sink, advf);
+        }
     }
 
     fn update_presentation_backbuffer(&self, width: i32, height: i32) -> Result<()> {
@@ -17464,8 +17567,9 @@ impl Control {
             return;
         };
 
-        let content_width = (i64::from(frame_width) * zoom_level / 100).clamp(1, i64::from(i32::MAX)) as i32;
-        let content_height = (i64::from(frame_height) * zoom_level / 100).clamp(1, i64::from(i32::MAX)) as i32;
+        let (_, _, source_width, source_height) = self.effective_source_rect(frame_width, frame_height);
+        let content_width = (i64::from(source_width) * zoom_level / 100).clamp(1, i64::from(i32::MAX)) as i32;
+        let content_height = (i64::from(source_height) * zoom_level / 100).clamp(1, i64::from(i32::MAX)) as i32;
 
         let mut window_rect = RECT::default();
         if unsafe { GetWindowRect(window, &mut window_rect) }.is_err() {
@@ -17476,12 +17580,12 @@ impl Control {
         let vscroll_width = unsafe { GetSystemMetrics(SM_CXVSCROLL) }.max(0);
         let hscroll_height = unsafe { GetSystemMetrics(SM_CYHSCROLL) }.max(0);
 
-        let mut show_h = content_width > outer_width;
-        let mut show_v = content_height > outer_height;
-        if show_h && !show_v && content_height > (outer_height - hscroll_height).max(1) {
+        let mut show_h = outer_width < content_width;
+        let mut show_v = outer_height < content_height;
+        if show_h && !show_v && (outer_height - hscroll_height).max(1) < content_height {
             show_v = true;
         }
-        if show_v && !show_h && content_width > (outer_width - vscroll_width).max(1) {
+        if show_v && !show_h && (outer_width - vscroll_width).max(1) < content_width {
             show_h = true;
         }
 
@@ -17502,38 +17606,27 @@ impl Control {
         self.scroll_offset.set((new_x, new_y));
         self.scrollbars_visible.set((show_h, show_v));
 
-        unsafe {
-            let _ = ShowScrollBar(window, SB_HORZ, show_h);
-            let _ = ShowScrollBar(window, SB_VERT, show_v);
-        }
-        if show_h {
-            let info = SCROLLINFO {
-                cbSize: size_of::<SCROLLINFO>() as u32,
-                fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
-                nMin: 0,
-                nMax: content_width.saturating_sub(1),
-                nPage: visible_width as u32,
-                nPos: new_x,
-                nTrackPos: 0,
-            };
+        let apply_axis = |bar: SCROLLBAR_CONSTANTS, show: bool, content: i32, visible: i32, pos: i32| {
             unsafe {
-                let _ = SetScrollInfo(window, SB_HORZ, &info, true);
+                let _ = ShowScrollBar(window, bar, show);
             }
-        }
-        if show_v {
-            let info = SCROLLINFO {
-                cbSize: size_of::<SCROLLINFO>() as u32,
-                fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
-                nMin: 0,
-                nMax: content_height.saturating_sub(1),
-                nPage: visible_height as u32,
-                nPos: new_y,
-                nTrackPos: 0,
-            };
-            unsafe {
-                let _ = SetScrollInfo(window, SB_VERT, &info, true);
+            if show {
+                let info = SCROLLINFO {
+                    cbSize: size_of::<SCROLLINFO>() as u32,
+                    fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+                    nMin: 0,
+                    nMax: content.saturating_sub(1),
+                    nPage: visible as u32,
+                    nPos: pos,
+                    nTrackPos: 0,
+                };
+                unsafe {
+                    let _ = SetScrollInfo(window, bar, &info, true);
+                }
             }
-        }
+        };
+        apply_axis(SB_HORZ, show_h, content_width, visible_width, new_x);
+        apply_axis(SB_VERT, show_v, content_height, visible_height, new_y);
     }
 
     fn handle_scroll_message(&self, window: HWND, vertical: bool, wparam: WPARAM) {
@@ -17553,28 +17646,17 @@ impl Control {
             .max(info.nMin);
         let code = (wparam.0 & 0xffff) as u32;
         let page = i32::try_from(info.nPage).unwrap_or(LINE_STEP).max(LINE_STEP);
-        let next_pos = if vertical {
-            match code {
-                c if c == SB_LINEUP.0 as u32 => info.nPos.saturating_sub(LINE_STEP),
-                c if c == SB_LINEDOWN.0 as u32 => info.nPos.saturating_add(LINE_STEP),
-                c if c == SB_PAGEUP.0 as u32 => info.nPos.saturating_sub(page),
-                c if c == SB_PAGEDOWN.0 as u32 => info.nPos.saturating_add(page),
-                c if c == SB_TOP.0 as u32 => info.nMin,
-                c if c == SB_BOTTOM.0 as u32 => max_pos,
-                c if c == SB_THUMBTRACK.0 as u32 || c == SB_THUMBPOSITION.0 as u32 => info.nTrackPos,
-                _ => info.nPos,
-            }
-        } else {
-            match code {
-                c if c == SB_LINELEFT.0 as u32 => info.nPos.saturating_sub(LINE_STEP),
-                c if c == SB_LINERIGHT.0 as u32 => info.nPos.saturating_add(LINE_STEP),
-                c if c == SB_PAGELEFT.0 as u32 => info.nPos.saturating_sub(page),
-                c if c == SB_PAGERIGHT.0 as u32 => info.nPos.saturating_add(page),
-                c if c == SB_TOP.0 as u32 => info.nMin,
-                c if c == SB_BOTTOM.0 as u32 => max_pos,
-                c if c == SB_THUMBTRACK.0 as u32 || c == SB_THUMBPOSITION.0 as u32 => info.nTrackPos,
-                _ => info.nPos,
-            }
+        // Win32 horizontal and vertical SB_* request codes are pairwise numerically identical
+        // (SB_LINEUP == SB_LINELEFT == 0, SB_LINEDOWN == SB_LINERIGHT == 1, etc.).
+        let next_pos = match code {
+            c if c == SB_LINEUP.0 as u32 => info.nPos.saturating_sub(LINE_STEP),
+            c if c == SB_LINEDOWN.0 as u32 => info.nPos.saturating_add(LINE_STEP),
+            c if c == SB_PAGEUP.0 as u32 => info.nPos.saturating_sub(page),
+            c if c == SB_PAGEDOWN.0 as u32 => info.nPos.saturating_add(page),
+            c if c == SB_TOP.0 as u32 => info.nMin,
+            c if c == SB_BOTTOM.0 as u32 => max_pos,
+            c if c == SB_THUMBTRACK.0 as u32 || c == SB_THUMBPOSITION.0 as u32 => info.nTrackPos,
+            _ => info.nPos,
         }
         .clamp(info.nMin, max_pos);
 
@@ -17600,19 +17682,27 @@ impl Control {
         frame_height: u16,
         region: InclusiveRectangle,
     ) -> RECT {
+        let (source_x, source_y, source_width, source_height) = self.effective_source_rect(frame_width, frame_height);
         let (destination_x, destination_y, destination_width, destination_height) =
-            self.frame_viewport(client_rect, frame_width, frame_height);
-        let frame_width = i64::from(frame_width);
-        let frame_height = i64::from(frame_height);
+            self.frame_viewport(client_rect, source_width as u16, source_height as u16);
+        let source_x = i64::from(source_x);
+        let source_y = i64::from(source_y);
+        let source_width = i64::from(source_width);
+        let source_height = i64::from(source_height);
+        let region_left = i64::from(region.left).clamp(source_x, source_x + source_width) - source_x;
+        let region_top = i64::from(region.top).clamp(source_y, source_y + source_height) - source_y;
+        let region_right = (i64::from(region.right) + 1).clamp(source_x, source_x + source_width) - source_x;
+        let region_bottom = (i64::from(region.bottom) + 1).clamp(source_y, source_y + source_height) - source_y;
+        if region_right <= region_left || region_bottom <= region_top {
+            return RECT::default();
+        }
         let destination_width = i64::from(destination_width);
         let destination_height = i64::from(destination_height);
-        let left = i64::from(destination_x) + i64::from(region.left) * destination_width / frame_width;
-        let top = i64::from(destination_y) + i64::from(region.top) * destination_height / frame_height;
-        let right_numerator = i64::from(region.right) + 1;
-        let bottom_numerator = i64::from(region.bottom) + 1;
-        let right = i64::from(destination_x) + (right_numerator * destination_width + frame_width - 1) / frame_width;
+        let left = i64::from(destination_x) + region_left * destination_width / source_width;
+        let top = i64::from(destination_y) + region_top * destination_height / source_height;
+        let right = i64::from(destination_x) + (region_right * destination_width + source_width - 1) / source_width;
         let bottom =
-            i64::from(destination_y) + (bottom_numerator * destination_height + frame_height - 1) / frame_height;
+            i64::from(destination_y) + (region_bottom * destination_height + source_height - 1) / source_height;
 
         RECT {
             left: i32::try_from((left - 1).max(i64::from(client_rect.left))).unwrap_or(client_rect.left),
@@ -17811,6 +17901,7 @@ impl Control {
                     repeats = repeats.saturating_sub(1);
                 }
                 if repeats != 0
+                    && self.input_allowed.get()
                     && let Some(sender) = self.input_sender.borrow().as_ref()
                 {
                     send_key_repeats(sender, scancode, repeats);
@@ -18937,7 +19028,7 @@ impl IMsRdpInputSink_Impl for Control_Impl {
     unsafe fn AddTouchInput(&self, id: u32, flags: u32, x: i32, y: i32) -> Result<()> {
         trace_host_call("IMsRdpInputSink::AddTouchInput");
         let mut frame = self.sink_touch_frame.borrow_mut();
-        if frame.len() >= MAX_SINK_TOUCH_CONTACTS {
+        if MAX_SINK_TOUCH_CONTACTS <= frame.len() {
             return Err(Error::from_hresult(E_FAIL));
         }
         frame.push(SinkTouchInput { id, flags, x, y });
@@ -18998,14 +19089,18 @@ impl IMsRdpClientEncoderServices_Impl for Control_Impl {
             return Err(Error::from_hresult(E_INVALIDARG));
         }
         self.cropped_view_rect.set(rect);
-        invalidate_renderer(self.activex_window.get());
+        let window = self.activex_window.get();
+        self.sync_scrollbars(window);
+        invalidate_renderer(window);
         Ok(())
     }
 
     unsafe fn put_CroppedView(&self, enabled: i16) -> Result<()> {
         trace_host_call("IMsRdpClientEncoderServices::put_CroppedView");
         self.cropped_view.set(enabled != VARIANT_FALSE.0);
-        invalidate_renderer(self.activex_window.get());
+        let window = self.activex_window.get();
+        self.sync_scrollbars(window);
+        invalidate_renderer(window);
         Ok(())
     }
 
@@ -19039,7 +19134,11 @@ impl IMsRdpClientEncoderServices_Impl for Control_Impl {
 
     unsafe fn put_InputAllowed(&self, allowed: i16) -> Result<()> {
         trace_host_call("IMsRdpClientEncoderServices::put_InputAllowed");
-        self.input_allowed.set(allowed != VARIANT_FALSE.0);
+        let next_allowed = allowed != VARIANT_FALSE.0;
+        if self.input_allowed.get() && !next_allowed {
+            self.release_input();
+        }
+        self.input_allowed.set(next_allowed);
         Ok(())
     }
 }
@@ -19080,64 +19179,7 @@ fn validate_control_data_format(format: *const FORMATETC) -> Result<FORMATETC> {
 impl IDataObject_Impl for Control_Impl {
     fn GetData(&self, format: *const FORMATETC) -> Result<STGMEDIUM> {
         let _ = validate_control_data_format(format)?;
-        let surface = self.presentation_surface.borrow();
-        let Some(surface) = surface.as_ref() else {
-            return Err(Error::from_hresult(OLE_E_BLANK));
-        };
-        let width = usize::from(surface.width);
-        let height = usize::from(surface.height);
-        let row_bytes = width.checked_mul(4).ok_or_else(|| Error::from_hresult(E_OUTOFMEMORY))?;
-        let image_bytes = row_bytes
-            .checked_mul(height)
-            .ok_or_else(|| Error::from_hresult(E_OUTOFMEMORY))?;
-        let header_size = size_of::<BITMAPINFOHEADER>();
-        let total_bytes = header_size
-            .checked_add(image_bytes)
-            .ok_or_else(|| Error::from_hresult(E_OUTOFMEMORY))?;
-        let header = BITMAPINFOHEADER {
-            biSize: u32::try_from(header_size).map_err(|_| Error::from_hresult(E_FAIL))?,
-            biWidth: i32::from(surface.width),
-            biHeight: i32::from(surface.height),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            biSizeImage: u32::try_from(image_bytes).map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?,
-            ..BITMAPINFOHEADER::default()
-        };
-        let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, total_bytes) }?;
-        let destination = unsafe { GlobalLock(memory) }.cast::<u8>();
-        if destination.is_null() {
-            unsafe {
-                let _ = GlobalFree(Some(memory));
-            }
-            return Err(Error::from_hresult(E_OUTOFMEMORY));
-        }
-        // SAFETY: `destination` holds `header_size + image_bytes`; convert top-down `surface.pixels`
-        // to standard bottom-up `CF_DIB` scanline order.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                (&header as *const BITMAPINFOHEADER).cast::<u8>(),
-                destination,
-                header_size,
-            );
-            let pixels_dst = destination.add(header_size);
-            for row in 0..height {
-                let src_row = surface.pixels.add((height - 1 - row) * width).cast::<u8>();
-                let dst_row = pixels_dst.add(row * row_bytes);
-                ptr::copy_nonoverlapping(src_row, dst_row, row_bytes);
-            }
-        }
-        if let Err(error) = unlock_global_memory(memory) {
-            unsafe {
-                let _ = GlobalFree(Some(memory));
-            }
-            return Err(error);
-        }
-        Ok(STGMEDIUM {
-            tymed: TYMED_HGLOBAL.0 as u32,
-            u: STGMEDIUM_0 { hGlobal: memory },
-            pUnkForRelease: ManuallyDrop::new(None),
-        })
+        self.build_dib_medium()
     }
 
     fn GetDataHere(&self, format: *const FORMATETC, medium: *mut STGMEDIUM) -> Result<()> {
@@ -19196,9 +19238,14 @@ impl IDataObject_Impl for Control_Impl {
         }
     }
 
-    fn DAdvise(&self, format: *const FORMATETC, _advf: u32, sink: Ref<'_, IAdviseSink>) -> Result<u32> {
-        if format.is_null() {
-            return Err(Error::from_hresult(E_POINTER));
+    fn DAdvise(&self, format: *const FORMATETC, advf: u32, sink: Ref<'_, IAdviseSink>) -> Result<u32> {
+        use windows::Win32::System::Com::{ADVF_NODATA, ADVF_ONLYONCE, ADVF_PRIMEFIRST};
+
+        let validated = unsafe { format.as_ref() }.ok_or_else(|| Error::from_hresult(E_POINTER))?;
+        if (advf & (ADVF_NODATA.0 as u32)) == 0 {
+            let _ = validate_control_data_format(format)?;
+        } else if validated.cfFormat != CF_DIB.0 || validated.dwAspect != DVASPECT_CONTENT.0 || validated.lindex != -1 {
+            return Err(Error::from_hresult(DV_E_FORMATETC));
         }
         let sink = sink.ok()?.clone();
         let mut sinks = self.data_advise_sinks.borrow_mut();
@@ -19209,7 +19256,14 @@ impl IDataObject_Impl for Control_Impl {
                 break candidate;
             }
         };
-        sinks.insert(cookie, sink);
+        let prime_now = (advf & (ADVF_PRIMEFIRST.0 as u32)) != 0 && self.presentation_surface.borrow().is_some();
+        if !(prime_now && (advf & (ADVF_ONLYONCE.0 as u32)) != 0) {
+            sinks.insert(cookie, (sink.clone(), advf));
+        }
+        drop(sinks);
+        if prime_now {
+            self.deliver_data_advise(&sink, advf);
+        }
         Ok(cookie)
     }
 
@@ -19226,7 +19280,7 @@ impl IDataObject_Impl for Control_Impl {
             .data_advise_sinks
             .borrow()
             .iter()
-            .map(|(cookie, sink)| (*cookie, sink.clone()))
+            .map(|(cookie, (sink, _))| (*cookie, sink.clone()))
             .collect();
         Ok(OleAdviseEnumerator::new(entries, 0).into())
     }
@@ -19241,7 +19295,10 @@ impl IObjectSafety_Impl for Control_Impl {
     ) -> Result<()> {
         use windows::Win32::Foundation::E_NOINTERFACE;
 
-        const SUPPORTED_SAFETY_OPTIONS: u32 = 0x03;
+        // The control exposes trusted-host capabilities (local DVC DLL loading, recording, and
+        // device redirection) without an untrusted-script sandbox, so report no untrusted safety
+        // options supported rather than falsely advertising safe-for-scripting.
+        const SUPPORTED_SAFETY_OPTIONS: u32 = 0;
 
         if supported_options.is_null() || enabled_options.is_null() {
             return Err(Error::from_hresult(E_POINTER));
@@ -19274,7 +19331,7 @@ impl IObjectSafety_Impl for Control_Impl {
     ) -> Result<()> {
         use windows::Win32::Foundation::E_NOINTERFACE;
 
-        const SUPPORTED_SAFETY_OPTIONS: u32 = 0x03;
+        const SUPPORTED_SAFETY_OPTIONS: u32 = 0;
 
         if riid.is_null() {
             return Err(Error::from_hresult(E_NOINTERFACE));
@@ -19288,11 +19345,9 @@ impl IObjectSafety_Impl for Control_Impl {
         if !queried.is_null() {
             drop(unsafe { IUnknown::from_raw(queried) });
         }
-        if (option_set_mask & !SUPPORTED_SAFETY_OPTIONS) != 0 {
+        if (option_set_mask & !SUPPORTED_SAFETY_OPTIONS) != 0 || (enabled_options & !SUPPORTED_SAFETY_OPTIONS) != 0 {
             return Err(Error::from_hresult(E_FAIL));
         }
-        let updated = (enabled_options & option_set_mask) | (self.safety_options.get() & !option_set_mask);
-        self.safety_options.set(updated);
         Ok(())
     }
 }
@@ -20716,6 +20771,13 @@ impl IOleObject_Impl for Control_Impl {
             trace_host_call("IOleObject::DoVerb: renderer created");
             self.start_native_mstsc_layout_observer(window);
             self.update_connection_health_window();
+            if self.settings.borrow().fullscreen
+                && self.compatibility.borrow().container_handled_fullscreen == 0
+                && self.native_mstsc_shell_window().is_none()
+            {
+                self.remember_callback_owner(self);
+                self.enter_fullscreen_container()?;
+            }
         } else {
             self.resize_activex_window(rect)?;
             self.update_connection_health_window();
@@ -22003,6 +22065,22 @@ impl IEnumConnections_Impl for ConnectionEnumerator_Impl {
     }
 }
 
+fn probe_network_available_target(target: &str) -> bool {
+    let Ok(mut addrs) = std::net::ToSocketAddrs::to_socket_addrs(target) else {
+        return false;
+    };
+    addrs.any(|addr| {
+        let bind_addr: std::net::SocketAddr = if addr.is_ipv6() {
+            "[::]:0".parse().expect("valid IPv6 unspecified socket address")
+        } else {
+            "0.0.0.0:0".parse().expect("valid IPv4 unspecified socket address")
+        };
+        std::net::UdpSocket::bind(bind_addr)
+            .and_then(|socket| socket.connect(addr))
+            .is_ok()
+    })
+}
+
 fn post_worker_event_dispatch(event_posted: &AtomicBool, hwnd: HWND) -> bool {
     if event_posted.swap(true, Ordering::AcqRel) {
         return true;
@@ -22143,7 +22221,8 @@ fn queue_worker_event(
         }
         WorkerEvent::AutoReconnecting { .. }
         | WorkerEvent::RemoteSessionId { .. }
-        | WorkerEvent::UdpTransportConnected { .. } => {
+        | WorkerEvent::UdpTransportConnected { .. }
+        | WorkerEvent::GatewayTransportUsed { .. } => {
             while queue.len() >= MAX_PENDING_WORKER_EVENTS {
                 if !post_worker_event_dispatch(event_posted, hwnd) {
                     return false;
@@ -24781,20 +24860,33 @@ mod tests {
     }
 
     #[test]
-    fn request_close_while_connected_signals_graceful_shutdown_and_probes_network() {
+    fn request_close_while_connected_signals_graceful_shutdown() {
         // oracle: reference mstscax.dll CMsTscAx::RequestClose returns controlCloseWaitForEvents (1) after sending
-        // Shutdown Request PDU while connected; probe_network_available reports route availability without blocking.
+        // Shutdown Request PDU while connected.
         let control = Control::new();
-        assert!(!control.probe_network_available());
-        control.settings.borrow_mut().server = "127.0.0.1".to_owned();
-        assert!(control.probe_network_available());
-
         let (sender, _receiver) = RdpInputSender::channel(4);
         assert!(!sender.is_graceful_close_requested());
         *control.input_sender.borrow_mut() = Some(sender.clone());
         control.state.set(ConnectionState::Connected);
         assert_eq!(control.request_close_status(), CONTROL_CLOSE_WAIT_FOR_EVENTS);
         assert!(sender.is_graceful_close_requested());
+    }
+
+    #[test]
+    fn network_probe_target_formats_direct_and_gateway_endpoints() {
+        assert_eq!(Control::format_network_probe_target(false, "", "", None), None);
+        assert_eq!(
+            Control::format_network_probe_target(false, "gw.example", "rdp.example", Some(3390)),
+            Some("rdp.example:3390".to_owned())
+        );
+        assert_eq!(
+            Control::format_network_probe_target(true, "gw.example", "rdp.example", Some(3390)),
+            Some("gw.example:443".to_owned())
+        );
+        assert_eq!(
+            Control::format_network_probe_target(true, "gw.example:8443", "rdp.example", None),
+            Some("gw.example:8443".to_owned())
+        );
     }
 
     #[implement(IDispatch)]
@@ -25320,6 +25412,26 @@ mod tests {
             }
             _ => panic!("expected gateway transport"),
         }
+
+        assert_eq!(
+            unsafe { transport_put_gateway_cred_source_cookie(raw_transport, 0) },
+            S_OK
+        );
+        assert_eq!(
+            unsafe { transport_get_gateway_cred_source_cookie(raw_transport, &mut cookie_mode) },
+            S_OK
+        );
+        assert_eq!(cookie_mode, 0);
+        let mut password_settings = settings.clone();
+        password_settings.username = "gw-user".to_owned();
+        password_settings.password = Some("gw-pass".to_owned());
+        let cleared_transport = active_x_transport(&password_settings, &compatibility.borrow(), None)
+            .expect("password gateway transport after clearing cookie mode")
+            .expect("transport present");
+        assert!(matches!(
+            cleared_transport,
+            ActiveXTransport::Gateway { paa_cookie: None, .. }
+        ));
 
         assert_eq!(
             unsafe { transport_put_gateway_brokering_type(raw_transport, 2) },
@@ -29968,7 +30080,11 @@ try {
         unsafe { GetClientRect(renderer.0, &mut client_rect) }.expect("client rect");
         assert_eq!(raw_control.frame_viewport(&client_rect, 800, 600), (0, 0, 800, 600));
 
-        raw_control.handle_scroll_message(renderer.0, false, WPARAM(SB_LINERIGHT.0 as usize));
+        raw_control.handle_scroll_message(
+            renderer.0,
+            false,
+            WPARAM(windows::Win32::UI::WindowsAndMessaging::SB_LINERIGHT.0 as usize),
+        );
         raw_control.handle_scroll_message(renderer.0, true, WPARAM(SB_LINEDOWN.0 as usize));
         assert_eq!(raw_control.frame_viewport(&client_rect, 800, 600), (-16, -16, 800, 600));
 
@@ -30092,19 +30208,14 @@ try {
     }
 
     #[test]
-    fn input_sink_touch_cropped_view_error_table_and_property_notifications_match_mstscax() {
-        // oracle: reference mstscax.dll CMsTscAx::BeginTouchFrame / AddTouchInput / EndTouchFrame,
-        // RdpClientPointerInputHandler::SendTouchFrames, CTSWin32CoreApi::GetErrorDescription,
-        // and IPropertyNotifySink::OnChanged.
+    fn input_sink_touch_frames_enforce_mstscax_limits_and_emit_rdpei_events() {
+        // oracle: reference mstscax.dll CMsTscAx::BeginTouchFrame / AddTouchInput / EndTouchFrame
+        // and RdpClientPointerInputHandler::SendTouchFrames (0=DOWN, 1=UPDATE, 2=UP; max 256 contacts).
         let control = Control::new();
         let client: IMsRdpClient = control.into();
         let raw_control = unsafe { client.as_impl() };
         let sink = client.cast::<IMsRdpInputSink>().expect("IMsRdpInputSink");
-        let enc = client
-            .cast::<IMsRdpClientEncoderServices>()
-            .expect("IMsRdpClientEncoderServices");
 
-        // Touch sink requires Connected state and a non-empty frame, and caps buffered contacts at 256.
         unsafe { sink.BeginTouchFrame() }.expect("BeginTouchFrame");
         assert_eq!(
             unsafe { sink.EndTouchFrame() }
@@ -30131,7 +30242,6 @@ try {
             E_FAIL
         );
 
-        // Invalid touch enum flag (outside 0=DOWN, 1=UPDATE, 2=UP) returns E_INVALIDARG on EndTouchFrame.
         unsafe { sink.BeginTouchFrame() }.expect("reset frame");
         unsafe { sink.AddTouchInput(1, 99, 10, 20) }.expect("buffer invalid flag");
         assert_eq!(
@@ -30139,23 +30249,23 @@ try {
             E_INVALIDARG
         );
 
-        // Valid DOWN -> UPDATE -> UP sequence queues MS-RDPEI Touch events.
-        unsafe { sink.BeginTouchFrame() }.expect("down frame");
-        unsafe { sink.AddTouchInput(7, 0, 100, 200) }.expect("down contact");
-        unsafe { sink.EndTouchFrame() }.expect("send down");
-        assert!(matches!(receiver.try_recv(), Ok(RdpInputEvent::Touch(_))));
+        for (flags, x, y) in [(0u32, 100, 200), (1, 110, 210), (2, 110, 210)] {
+            unsafe { sink.BeginTouchFrame() }.expect("begin touch frame");
+            unsafe { sink.AddTouchInput(7, flags, x, y) }.expect("add touch contact");
+            unsafe { sink.EndTouchFrame() }.expect("end touch frame");
+            assert!(matches!(receiver.try_recv(), Ok(RdpInputEvent::Touch(_))));
+        }
+    }
 
-        unsafe { sink.BeginTouchFrame() }.expect("update frame");
-        unsafe { sink.AddTouchInput(7, 1, 110, 210) }.expect("update contact");
-        unsafe { sink.EndTouchFrame() }.expect("send update");
-        assert!(matches!(receiver.try_recv(), Ok(RdpInputEvent::Touch(_))));
+    #[test]
+    fn cropped_view_clamps_source_rect_and_projects_damage_rectangles() {
+        // oracle: reference mstscax.dll IMsRdpClientEncoderServices::SetCroppedViewRect / put_CroppedView.
+        let client: IMsRdpClient = Control::new().into();
+        let raw_control = unsafe { client.as_impl() };
+        let enc = client
+            .cast::<IMsRdpClientEncoderServices>()
+            .expect("IMsRdpClientEncoderServices");
 
-        unsafe { sink.BeginTouchFrame() }.expect("up frame");
-        unsafe { sink.AddTouchInput(7, 2, 110, 210) }.expect("up contact");
-        unsafe { sink.EndTouchFrame() }.expect("send up");
-        assert!(matches!(receiver.try_recv(), Ok(RdpInputEvent::Touch(_))));
-
-        // Cropped view clamps to frame bounds when enabled and falls back to full frame when disabled or empty.
         assert_eq!(raw_control.effective_source_rect(800, 600), (0, 0, 800, 600));
         unsafe {
             enc.SetCroppedViewRect(RECT {
@@ -30169,10 +30279,47 @@ try {
         assert_eq!(raw_control.effective_source_rect(800, 600), (0, 0, 800, 600));
         unsafe { enc.put_CroppedView(VARIANT_TRUE.0) }.expect("enable cropped view");
         assert_eq!(raw_control.effective_source_rect(800, 600), (50, 40, 750, 460));
+
+        let client_rect = RECT {
+            left: 0,
+            top: 0,
+            right: 750,
+            bottom: 460,
+        };
+        let outside = raw_control.frame_damage_rect(
+            &client_rect,
+            800,
+            600,
+            InclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: 10,
+                bottom: 10,
+            },
+        );
+        assert_eq!(outside, RECT::default());
+        let inside = raw_control.frame_damage_rect(
+            &client_rect,
+            800,
+            600,
+            InclusiveRectangle {
+                left: 100,
+                top: 80,
+                right: 150,
+                bottom: 120,
+            },
+        );
+        assert!(inside.left < inside.right && inside.top < inside.bottom);
+        assert!(inside.left <= 50 && 100 <= inside.right);
+
         unsafe { enc.put_CroppedView(VARIANT_FALSE.0) }.expect("disable cropped view");
         assert_eq!(raw_control.effective_source_rect(800, 600), (0, 0, 800, 600));
+    }
 
-        // Stateless GetErrorDescription covers Account, Security, Gateway, and Extended codes.
+    #[test]
+    fn stateless_get_error_description_covers_core_account_gateway_and_extended_codes() {
+        // oracle: reference mstscax.dll CTSWin32CoreApi::GetErrorDescription.
+        let control = Control::new();
         let no_info = DisconnectInfo::no_info().description;
         for code in [
             772u32,
@@ -30188,20 +30335,54 @@ try {
             0x0300_0004,
             0x0300_0010,
         ] {
-            let desc = raw_control.disconnect_description(code, 0);
+            let desc = control.disconnect_description(code, 0);
             assert_ne!(desc, no_info, "expected description for disconnect code {code:#x}");
         }
-        assert_ne!(raw_control.disconnect_description(3, 3), no_info);
-        assert_ne!(raw_control.disconnect_description(3, 0x0101), no_info);
-        assert_eq!(raw_control.disconnect_description(0, 3), no_info);
-        assert_eq!(raw_control.disconnect_description(3, 0), no_info);
+        assert_ne!(control.disconnect_description(3, 3), no_info);
+        assert_ne!(control.disconnect_description(3, 0x0101), no_info);
+        assert_eq!(control.disconnect_description(0, 3), no_info);
+        assert_eq!(control.disconnect_description(3, 0), no_info);
+    }
 
-        // Live IPropertyNotifySink::OnChanged fires exact DISPIDs on property updates.
+    #[test]
+    fn classic_event_dispid_table_matches_all_emitters() {
+        // oracle: reference mstscax.dll IMsTscAxEvents dispinterface DISPIDs.
+        assert_eq!(
+            classic_event_dispid_for_name("OnLogonError"),
+            Some(session_events::DISPID_ON_LOGON_ERROR)
+        );
+        assert_eq!(
+            classic_event_dispid_for_name("OnFocusReleased"),
+            Some(input_policy::DISPID_ON_FOCUS_RELEASED)
+        );
+        assert_eq!(
+            classic_event_dispid_for_name("OnUserNameAcquired"),
+            Some(session_events::DISPID_ON_USER_NAME_ACQUIRED)
+        );
+        assert_eq!(
+            classic_event_dispid_for_name("OnRemoteWindowDisplayed"),
+            Some(session_events::DISPID_ON_REMOTE_WINDOW_DISPLAYED)
+        );
+        assert_eq!(
+            classic_event_dispid_for_name("OnNetworkBandwidthDetectionCompleted"),
+            None
+        );
+    }
+
+    #[test]
+    fn property_notify_sink_receives_changed_dispids() {
+        // oracle: reference mstscax.dll ATL::IPropertyNotifySinkCP::FireOnChanged.
+        let client: IMsRdpClient = Control::new().into();
+        let raw_control = unsafe { client.as_impl() };
         let container = client
             .cast::<IConnectionPointContainer>()
             .expect("IConnectionPointContainer");
         let cp = unsafe { container.FindConnectionPoint(&IPropertyNotifySink::IID) }
             .expect("FindConnectionPoint(IPropertyNotifySink)");
+        assert_eq!(
+            unsafe { cp.GetConnectionInterface() }.expect("IID"),
+            IPropertyNotifySink::IID
+        );
         let recorded = Rc::new(RefCell::new(Vec::new()));
         let notify_sink: IPropertyNotifySink = RecordingPropertyNotifySink {
             changed: Rc::clone(&recorded),
@@ -30230,13 +30411,11 @@ try {
     }
 
     #[test]
-    fn encoder_services_data_object_and_property_notify_cp_conform_to_mstscax() {
-        // oracle: reference mstscax.dll CMsTscAx::IMsRdpClientEncoderServices2, ATL::IDataObjectImpl,
-        // and ATL::IPropertyNotifySinkCP connection point.
+    fn encoder_services_vtable_and_input_allowed_release_held_input() {
+        // oracle: reference mstscax.dll CMsTscAx::IMsRdpClientEncoderServices2.
         let client: IMsRdpClient10 = Control::new().into();
         let raw_control = unsafe { AsImpl::<Control>::as_impl(&client) };
 
-        // EncoderServices + EncoderServices2 vtable and input gating.
         let enc1 = client
             .cast::<IMsRdpClientEncoderServices>()
             .expect("IMsRdpClientEncoderServices");
@@ -30277,14 +30456,26 @@ try {
         let (sender, mut receiver) = RdpInputSender::channel(8);
         *raw_control.input_sender.borrow_mut() = Some(sender);
         raw_control.state.set(ConnectionState::Connected);
+        raw_control.apply_input([Operation::KeyPressed(Scancode::from_u8(false, 0x1e))]);
+        assert!(receiver.try_recv().is_ok(), "key press queued");
+
+        // Disabling InputAllowed releases held keys before gating subsequent input.
         unsafe { enc1.put_InputAllowed(VARIANT_FALSE.0) }.expect("disallow input");
+        assert!(receiver.try_recv().is_ok(), "held key must be released on disable");
         raw_control.apply_input([Operation::MouseMove(MousePosition { x: 5, y: 6 })]);
         assert!(receiver.try_recv().is_err(), "disallowed input must not be queued");
         unsafe { enc1.put_InputAllowed(VARIANT_TRUE.0) }.expect("allow input");
         raw_control.apply_input([Operation::MouseMove(MousePosition { x: 5, y: 6 })]);
         assert!(receiver.try_recv().is_ok(), "allowed input must be queued");
+    }
 
-        // Control IDataObject CF_DIB + DAdvise.
+    #[test]
+    fn control_data_object_returns_cf_dib_and_notifies_advise_sinks() {
+        // oracle: reference mstscax.dll ATL::IDataObjectImpl (CF_DIB snapshot + DAdvise notifications).
+        use windows::Win32::System::Com::ADVF_NODATA;
+
+        let client: IMsRdpClient10 = Control::new().into();
+        let raw_control = unsafe { AsImpl::<Control>::as_impl(&client) };
         let data_object = client.cast::<IDataObject>().expect("Control IDataObject");
         let dib_fmt = FORMATETC {
             cfFormat: CF_DIB.0,
@@ -30301,6 +30492,13 @@ try {
                 .code(),
             OLE_E_BLANK
         );
+        let advise_changes = Rc::new(Cell::new(0u32));
+        let advise_sink: IAdviseSink = RecordingDataAdviseSink {
+            changes: Rc::clone(&advise_changes),
+        }
+        .into();
+        let cookie = unsafe { data_object.DAdvise(&dib_fmt, ADVF_NODATA.0 as u32, &advise_sink) }.expect("DAdvise");
+
         let frame = Frame::new(2, 2, 1).expect("frame");
         let update = FrameUpdate {
             width: 2,
@@ -30321,6 +30519,9 @@ try {
         raw_control
             .update_presentation_surface(&frame, &update)
             .expect("surface");
+        assert_eq!(advise_changes.get(), 1, "DAdvise sink must receive OnDataChange");
+        unsafe { data_object.DUnadvise(cookie) }.expect("DUnadvise");
+
         let medium = unsafe { data_object.GetData(&dib_fmt) }.expect("CF_DIB from surface");
         assert_eq!(medium.tymed, TYMED_HGLOBAL.0 as u32);
         let hglobal = unsafe { medium.u.hGlobal };
@@ -30335,19 +30536,22 @@ try {
         unsafe {
             let _ = GlobalFree(Some(hglobal));
         }
+    }
 
-        // IPropertyNotifySink connection point.
-        let cpc = client
-            .cast::<IConnectionPointContainer>()
-            .expect("IConnectionPointContainer");
-        let prop_cp = unsafe { cpc.FindConnectionPoint(&IPropertyNotifySink::IID) }.expect("IPropertyNotifySink CP");
-        assert_eq!(
-            unsafe { prop_cp.GetConnectionInterface() }.expect("IID"),
-            IPropertyNotifySink::IID
-        );
-        let sink: IPropertyNotifySink = DummyPropertyNotifySink.into();
-        let cookie = unsafe { prop_cp.Advise(&sink) }.expect("Advise IPropertyNotifySink");
-        unsafe { prop_cp.Unadvise(cookie) }.expect("Unadvise IPropertyNotifySink");
+    #[implement(IAdviseSink)]
+    struct RecordingDataAdviseSink {
+        changes: Rc<Cell<u32>>,
+    }
+
+    impl IAdviseSink_Impl for RecordingDataAdviseSink_Impl {
+        fn OnDataChange(&self, _format: *const FORMATETC, _medium: *const STGMEDIUM) {
+            self.changes.set(self.changes.get() + 1);
+        }
+
+        fn OnViewChange(&self, _aspect: u32, _index: i32) {}
+        fn OnRename(&self, _moniker: Ref<'_, IMoniker>) {}
+        fn OnSave(&self) {}
+        fn OnClose(&self) {}
     }
 
     #[test]
@@ -30377,40 +30581,42 @@ try {
         assert_eq!(unsafe { advanced_get_bitmap_cache_size(adv_this, &mut value) }, S_OK);
         assert_eq!(value, 4096);
 
-        let virtual_caches: [(
-            unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
-            unsafe extern "system" fn(*mut c_void, i32) -> HRESULT,
-            i32,
-        ); 4] = [
+        type CacheGetter = unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT;
+        type CacheSetter = unsafe extern "system" fn(*mut c_void, i32) -> HRESULT;
+        let virtual_caches: [(&str, CacheGetter, CacheSetter, i32); 4] = [
             (
+                "8bpp",
                 advanced_get_bitmap_virtual_cache_size,
                 advanced_put_bitmap_virtual_cache_size,
                 10,
             ),
             (
+                "16bpp",
                 advanced_get_bitmap_virtual_cache_16bpp_size,
                 advanced_put_bitmap_virtual_cache_16bpp_size,
                 20,
             ),
             (
+                "24bpp",
                 advanced_get_bitmap_virtual_cache_24bpp_size,
                 advanced_put_bitmap_virtual_cache_24bpp_size,
                 30,
             ),
             (
+                "32bpp",
                 advanced_get_bitmap_virtual_cache_32bpp_size,
                 advanced_put_bitmap_virtual_cache_32bpp_size,
                 40,
             ),
         ];
-        for (getter, setter, expected_default) in virtual_caches {
-            assert_eq!(unsafe { getter(adv_this, &mut value) }, S_OK);
-            assert_eq!(value, expected_default);
-            assert_eq!(unsafe { setter(adv_this, 0) }, E_INVALIDARG);
-            assert_eq!(unsafe { setter(adv_this, 49) }, E_INVALIDARG);
-            assert_eq!(unsafe { setter(adv_this, 32) }, S_OK);
-            assert_eq!(unsafe { getter(adv_this, &mut value) }, S_OK);
-            assert_eq!(value, 32);
+        for (label, getter, setter, expected_default) in virtual_caches {
+            assert_eq!(unsafe { getter(adv_this, &mut value) }, S_OK, "{label}: initial get");
+            assert_eq!(value, expected_default, "{label}: default cache size");
+            assert_eq!(unsafe { setter(adv_this, 0) }, E_INVALIDARG, "{label}: reject 0");
+            assert_eq!(unsafe { setter(adv_this, 49) }, E_INVALIDARG, "{label}: reject 49");
+            assert_eq!(unsafe { setter(adv_this, 32) }, S_OK, "{label}: accept 32");
+            assert_eq!(unsafe { getter(adv_this, &mut value) }, S_OK, "{label}: read back 32");
+            assert_eq!(value, 32, "{label}: stored cache size");
         }
 
         let icon = BSTR::from(r"C:\Windows\System32\mstsc.exe");
@@ -30513,21 +30719,24 @@ try {
     }
 
     #[test]
-    fn object_safety_exposes_supported_scripting_and_data_safety_options() {
-        // oracle: reference mstscax.dll ATL::IObjectSafetyImpl<CMsTscAxWebControl, 3>.
+    fn object_safety_rejects_untrusted_scripting_and_data_safety_options() {
+        // The control exposes trusted-host capabilities without a script sandbox, so it must not
+        // advertise safe-for-untrusted-caller/data options.
         let client: IMsRdpClient10 = Control::new().into();
         let safety = client.cast::<IObjectSafety>().expect("IObjectSafety");
 
-        let (mut supported, mut enabled) = (0u32, 0u32);
+        let (mut supported, mut enabled) = (0xffu32, 0xffu32);
         unsafe { safety.GetInterfaceSafetyOptions(&IMsRdpClient10::IID, &mut supported, &mut enabled) }
             .expect("supported interface");
-        assert_eq!((supported, enabled), (0x03, 0));
+        assert_eq!((supported, enabled), (0, 0));
 
-        unsafe { safety.SetInterfaceSafetyOptions(&IMsRdpClient10::IID, 0x03, 0x01) }.expect("enable caller safety");
-        unsafe { safety.GetInterfaceSafetyOptions(&IMsRdpClient10::IID, &mut supported, &mut enabled) }
-            .expect("read updated options");
-        assert_eq!((supported, enabled), (0x03, 0x01));
-
+        unsafe { safety.SetInterfaceSafetyOptions(&IMsRdpClient10::IID, 0, 0) }.expect("zero mask succeeds");
+        assert_eq!(
+            unsafe { safety.SetInterfaceSafetyOptions(&IMsRdpClient10::IID, 0x03, 0x01) }
+                .expect_err("untrusted caller safety must be rejected")
+                .code(),
+            E_FAIL
+        );
         assert_eq!(
             unsafe { safety.SetInterfaceSafetyOptions(&IMsRdpClient10::IID, 0x08, 0x08) }
                 .expect_err("unsupported option bit")
@@ -34823,6 +35032,7 @@ try {
                 WorkerEvent::AutoReconnecting {
                     generation: 7,
                     disconnect_reason: 0,
+                    network_available: true,
                     attempt,
                     maximum_attempts: 2,
                     response,
@@ -34867,6 +35077,7 @@ try {
                 WorkerEvent::AutoReconnecting {
                     generation: 7,
                     disconnect_reason: 0,
+                    network_available: true,
                     attempt: 1,
                     maximum_attempts: 1,
                     response: sender,
@@ -34914,6 +35125,7 @@ try {
                 WorkerEvent::AutoReconnecting {
                     generation: 7,
                     disconnect_reason: 0,
+                    network_available: true,
                     attempt: 1,
                     maximum_attempts: 1,
                     response,
@@ -34951,6 +35163,7 @@ try {
                 WorkerEvent::AutoReconnecting {
                     generation: 7,
                     disconnect_reason: 0,
+                    network_available: true,
                     attempt: 1,
                     maximum_attempts: 1,
                     response,
@@ -34990,6 +35203,7 @@ try {
             WorkerEvent::AutoReconnecting {
                 generation: 7,
                 disconnect_reason: 0,
+                network_available: true,
                 attempt: 1,
                 maximum_attempts: 1,
                 response,
@@ -35016,6 +35230,7 @@ try {
             WorkerEvent::AutoReconnecting {
                 generation: 7,
                 disconnect_reason: 0,
+                network_available: true,
                 attempt: 1,
                 maximum_attempts: 1,
                 response: sender,

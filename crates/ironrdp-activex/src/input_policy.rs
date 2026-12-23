@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::*;
 
 /// `IMsTscAxEvents::OnFocusReleased`; its argument is the release direction.
-const DISPID_ON_FOCUS_RELEASED: i32 = 23;
+pub(super) const DISPID_ON_FOCUS_RELEASED: i32 = 23;
 /// `IMsTscAxEvents::OnMouseInputModeChanged(VARIANT_BOOL fMouseModeRelative)`.
 const DISPID_ON_MOUSE_INPUT_MODE_CHANGED: i32 = 26;
 
@@ -131,44 +131,64 @@ enum HookedKeyKind {
     SystemShortcut(Scancode),
 }
 
+struct HookedKeyRule {
+    virtual_key: u16,
+    release_scancodes: &'static [Scancode],
+    classify: fn(bool, bool) -> Option<HookedKeyKind>,
+}
+
+const HOOKED_KEY_RULES: &[HookedKeyRule] = &[
+    HookedKeyRule {
+        virtual_key: VK_LWIN.0,
+        release_scancodes: &[LEFT_WIN],
+        classify: |_, _| Some(HookedKeyKind::WindowsKey(LEFT_WIN)),
+    },
+    HookedKeyRule {
+        virtual_key: VK_RWIN.0,
+        release_scancodes: &[RIGHT_WIN],
+        classify: |_, _| Some(HookedKeyKind::WindowsKey(RIGHT_WIN)),
+    },
+    HookedKeyRule {
+        virtual_key: VK_TAB.0,
+        release_scancodes: &[TAB],
+        classify: |alt, _| alt.then_some(HookedKeyKind::SystemShortcut(TAB)),
+    },
+    HookedKeyRule {
+        virtual_key: VK_ESCAPE.0,
+        release_scancodes: &[ESCAPE],
+        classify: |alt, ctrl| (alt || ctrl).then_some(HookedKeyKind::SystemShortcut(ESCAPE)),
+    },
+    HookedKeyRule {
+        virtual_key: VK_SPACE.0,
+        release_scancodes: &[SPACE],
+        classify: |alt, _| alt.then_some(HookedKeyKind::SystemShortcut(SPACE)),
+    },
+    HookedKeyRule {
+        virtual_key: VK_SNAPSHOT.0,
+        release_scancodes: &[SYSTEM_REQUEST, PRINT_SCREEN],
+        classify: |alt, _| {
+            Some(HookedKeyKind::SystemShortcut(if alt {
+                SYSTEM_REQUEST
+            } else {
+                PRINT_SCREEN
+            }))
+        },
+    },
+];
+
 fn classify_hooked_system_key(virtual_key: u32, alt_down: bool, control_down: bool) -> Option<HookedKeyKind> {
-    if virtual_key == u32::from(VK_LWIN.0) {
-        Some(HookedKeyKind::WindowsKey(LEFT_WIN))
-    } else if virtual_key == u32::from(VK_RWIN.0) {
-        Some(HookedKeyKind::WindowsKey(RIGHT_WIN))
-    } else if virtual_key == u32::from(VK_TAB.0) && alt_down {
-        Some(HookedKeyKind::SystemShortcut(TAB))
-    } else if virtual_key == u32::from(VK_ESCAPE.0) && (alt_down || control_down) {
-        Some(HookedKeyKind::SystemShortcut(ESCAPE))
-    } else if virtual_key == u32::from(VK_SPACE.0) && alt_down {
-        Some(HookedKeyKind::SystemShortcut(SPACE))
-    } else if virtual_key == u32::from(VK_SNAPSHOT.0) {
-        Some(HookedKeyKind::SystemShortcut(if alt_down {
-            SYSTEM_REQUEST
-        } else {
-            PRINT_SCREEN
-        }))
-    } else {
-        None
-    }
+    let vk = u16::try_from(virtual_key).ok()?;
+    HOOKED_KEY_RULES
+        .iter()
+        .find(|rule| rule.virtual_key == vk)
+        .and_then(|rule| (rule.classify)(alt_down, control_down))
 }
 
 fn possible_hooked_release_scancodes(virtual_key: u32) -> &'static [Scancode] {
-    if virtual_key == u32::from(VK_LWIN.0) {
-        &[LEFT_WIN]
-    } else if virtual_key == u32::from(VK_RWIN.0) {
-        &[RIGHT_WIN]
-    } else if virtual_key == u32::from(VK_TAB.0) {
-        &[TAB]
-    } else if virtual_key == u32::from(VK_ESCAPE.0) {
-        &[ESCAPE]
-    } else if virtual_key == u32::from(VK_SPACE.0) {
-        &[SPACE]
-    } else if virtual_key == u32::from(VK_SNAPSHOT.0) {
-        &[SYSTEM_REQUEST, PRINT_SCREEN]
-    } else {
-        &[]
-    }
+    u16::try_from(virtual_key)
+        .ok()
+        .and_then(|vk| HOOKED_KEY_RULES.iter().find(|rule| rule.virtual_key == vk))
+        .map_or(&[], |rule| rule.release_scancodes)
 }
 
 fn forward_hooked_system_key(
@@ -215,6 +235,10 @@ fn forward_hooked_system_key(
         return true;
     }
 
+    if !control.input_allowed.get() {
+        return false;
+    }
+
     let Some(kind) = classify_hooked_system_key(virtual_key, alt_down, control_down) else {
         return false;
     };
@@ -259,11 +283,6 @@ fn forward_hooked_system_key(
     drop(database);
     send_input_event(&sender, RdpInputEvent::FastPath(events));
     true
-}
-
-#[cfg(test)]
-fn forward_hooked_windows_key(control: &Control, message: u32, virtual_key: u32) -> bool {
-    forward_hooked_system_key(control, message, virtual_key, false, false)
 }
 
 /// The virtual-key codes of the `IMsRdpClientAdvancedSettings` hotkeys.
@@ -1465,6 +1484,10 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::WM_CHAR;
 
     use super::*;
+
+    fn forward_hooked_windows_key(control: &Control, message: u32, virtual_key: u32) -> bool {
+        forward_hooked_system_key(control, message, virtual_key, false, false)
+    }
 
     struct ThreadKeyboardState([u8; 256]);
 
@@ -3356,36 +3379,78 @@ mod tests {
         // Ctrl+Esc, Alt+Space, and PrintScreen when KeyboardHookMode routes system keys remotely.
         let (control, mut receiver) = windows_key_control(ConnectionState::Connected, false, 1, false);
         let cases = [
-            (u32::from(VK_TAB.0), true, false, false, 0x0f),
-            (u32::from(VK_ESCAPE.0), true, false, false, 0x01),
-            (u32::from(VK_ESCAPE.0), false, true, false, 0x01),
-            (u32::from(VK_SPACE.0), true, false, false, 0x39),
-            (u32::from(VK_SNAPSHOT.0), false, false, true, 0x37),
-            (u32::from(VK_SNAPSHOT.0), true, false, false, 0x54),
+            ("Alt+Tab", u32::from(VK_TAB.0), true, false, false, 0x0f),
+            ("Alt+Esc", u32::from(VK_ESCAPE.0), true, false, false, 0x01),
+            ("Ctrl+Esc", u32::from(VK_ESCAPE.0), false, true, false, 0x01),
+            ("Alt+Space", u32::from(VK_SPACE.0), true, false, false, 0x39),
+            ("PrintScreen", u32::from(VK_SNAPSHOT.0), false, false, true, 0x37),
+            ("Alt+PrintScreen", u32::from(VK_SNAPSHOT.0), true, false, false, 0x54),
         ];
 
-        for (vk, alt, ctrl, extended, code) in cases {
-            assert!(forward_hooked_system_key(&control, WM_SYSKEYDOWN, vk, alt, ctrl));
+        for (label, vk, alt, ctrl, extended, code) in cases {
+            assert!(
+                forward_hooked_system_key(&control, WM_SYSKEYDOWN, vk, alt, ctrl),
+                "{label}: expected key-down to be intercepted"
+            );
             let expected_flags = if extended {
                 KeyboardFlags::EXTENDED
             } else {
                 KeyboardFlags::empty()
             };
-            assert!(matches!(
-                receiver.try_recv(),
-                Ok(RdpInputEvent::FastPath(events))
-                    if events.as_slice() == [FastPathInputEvent::KeyboardEvent(expected_flags, code)]
-            ));
+            assert!(
+                matches!(
+                    receiver.try_recv(),
+                    Ok(RdpInputEvent::FastPath(events))
+                        if events.as_slice() == [FastPathInputEvent::KeyboardEvent(expected_flags, code)]
+                ),
+                "{label}: expected remote press event"
+            );
             // Releasing the key even after the modifier is released still closes the remote press.
-            assert!(forward_hooked_system_key(&control, WM_KEYUP, vk, false, false));
-            assert!(matches!(
-                receiver.try_recv(),
-                Ok(RdpInputEvent::FastPath(events))
-                    if events.as_slice() == [FastPathInputEvent::KeyboardEvent(expected_flags | KeyboardFlags::RELEASE, code)]
-            ));
+            assert!(
+                forward_hooked_system_key(&control, WM_KEYUP, vk, false, false),
+                "{label}: expected key-up to be intercepted"
+            );
+            assert!(
+                matches!(
+                    receiver.try_recv(),
+                    Ok(RdpInputEvent::FastPath(events))
+                        if events.as_slice() == [FastPathInputEvent::KeyboardEvent(expected_flags | KeyboardFlags::RELEASE, code)]
+                ),
+                "{label}: expected remote release event"
+            );
             // A subsequent bare release is not swallowed.
-            assert!(!forward_hooked_system_key(&control, WM_KEYUP, vk, false, false));
+            assert!(
+                !forward_hooked_system_key(&control, WM_KEYUP, vk, false, false),
+                "{label}: duplicate bare key-up must pass through"
+            );
         }
+
+        // Disabling InputAllowed blocks new low-level hook presses while still allowing releases.
+        assert!(forward_hooked_system_key(
+            &control,
+            WM_SYSKEYDOWN,
+            u32::from(VK_TAB.0),
+            true,
+            false
+        ));
+        let _ = receiver.try_recv();
+        control.input_allowed.set(false);
+        assert!(!forward_hooked_system_key(
+            &control,
+            WM_SYSKEYDOWN,
+            u32::from(VK_ESCAPE.0),
+            true,
+            false
+        ));
+        assert!(forward_hooked_system_key(
+            &control,
+            WM_KEYUP,
+            u32::from(VK_TAB.0),
+            false,
+            false
+        ));
+        assert!(receiver.try_recv().is_ok());
+        control.input_allowed.set(true);
 
         // Plain Tab/Esc/Space without Alt/Ctrl are not intercepted by the low-level hook.
         assert!(!forward_hooked_system_key(

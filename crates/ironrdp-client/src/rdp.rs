@@ -436,6 +436,8 @@ pub enum RdpOutputEvent {
     ServiceMessage(String),
     /// Whether the reliable RDP-UDP multitransport tunnel is currently connected (`true`) or not (`false`).
     UdpTransportConnected(bool),
+    /// Whether the active connection established its transport through an RD Gateway (`true`) or directly (`false`).
+    GatewayTransportUsed(bool),
     Terminated(SessionResult<GracefulDisconnectReason>),
 }
 
@@ -1757,6 +1759,7 @@ impl RdpClient {
             let used_auto_reconnect_cookie = reconnect_cookie.is_some();
             #[cfg(feature = "telemetry")]
             let connection_started = Instant::now();
+            let mut used_gateway = false;
             let (connection_outcome, framed, udp_tunnel) = match &self.config.transport {
                 Transport::Direct => match Box::pin(cancelable_operation(
                     connect_direct(
@@ -1827,23 +1830,34 @@ impl RdpClient {
                     let connect_result = if let Some(direct_config) = &direct_config {
                         Box::pin(connect_preferring_direct(
                             &mut self.close_receiver,
-                            connect_direct(
-                                direct_config,
-                                &self.input_event_sender,
-                                &self.output_event_sender,
-                                cliprdr_factory,
-                                rdpdr_factory,
-                                reconnect_cookie,
-                            ),
-                            || gateway_connect,
+                            async {
+                                connect_direct(
+                                    direct_config,
+                                    &self.input_event_sender,
+                                    &self.output_event_sender,
+                                    cliprdr_factory,
+                                    rdpdr_factory,
+                                    reconnect_cookie,
+                                )
+                                .await
+                                .map(|result| (result, false))
+                            },
+                            || async { gateway_connect.await.map(|result| (result, true)) },
                         ))
                         .await
                     } else {
-                        Box::pin(cancelable_operation(gateway_connect, &mut self.close_receiver)).await
+                        Box::pin(cancelable_operation(
+                            async { gateway_connect.await.map(|result| (result, true)) },
+                            &mut self.close_receiver,
+                        ))
+                        .await
                     };
 
                     match connect_result {
-                        Some(Ok(result)) => result,
+                        Some(Ok((result, via_gateway))) => {
+                            used_gateway = via_gateway;
+                            result
+                        }
                         Some(Err(error)) => {
                             if self
                                 .try_auto_reconnect(
@@ -2021,6 +2035,13 @@ impl RdpClient {
             };
             let connection_established_at = tokio::time::Instant::now();
 
+            if !self
+                .send_output_event(RdpOutputEvent::GatewayTransportUsed(used_gateway))
+                .await
+            {
+                self.emit_user_initiated_termination();
+                break;
+            }
             if !self
                 .send_output_event(RdpOutputEvent::Authentication {
                     certificate: !connection_result.selected_protocol.is_standard_rdp_security(),
@@ -10408,5 +10429,45 @@ mod tests {
 
         assert_eq!(connector.config.audio_playback_mode(), AudioPlaybackMode::Client);
         assert!(has_rdpsnd);
+    }
+
+    // oracle: spec MS-RDPEPS §2.2.1.1 (Preconnection PDU V2 wire format: 18-byte header + NUL-terminated UTF-16LE PCB)
+    #[tokio::test]
+    async fn send_preconnection_blob_payload_encodes_v2_wire_pdu_for_non_guid_strings() {
+        use tokio::io::AsyncReadExt as _;
+
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0YXJnZXQifQ.sig";
+        let (client_io, mut server_io) = tokio::io::duplex(512);
+        let mut framed = ironrdp_tokio::TokioFramed::new(client_io);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+
+        send_preconnection_blob_payload(&mut framed, jwt, deadline)
+            .await
+            .expect("write preconnection blob");
+        drop(framed);
+
+        let mut wire = Vec::new();
+        server_io.read_to_end(&mut wire).await.expect("read wire bytes");
+
+        // V2 header is 18 bytes (cbSize:4, Flags:4, Version:4, Id:4, cchPCB:2) + (len + 1) * 2 UTF-16LE bytes.
+        let expected_size = 18 + (jwt.encode_utf16().count() + 1) * 2;
+        assert_eq!(wire.len(), expected_size);
+        assert_eq!(
+            u32::from_le_bytes(wire[0..4].try_into().unwrap()),
+            u32::try_from(expected_size).unwrap()
+        );
+        assert_eq!(u32::from_le_bytes(wire[8..12].try_into().unwrap()), 2);
+
+        let decoded: ironrdp_pdu::pcb::PreconnectionBlob =
+            ironrdp_core::decode(&wire).expect("decode PreconnectionBlob V2");
+        assert_eq!(decoded.version, ironrdp_pdu::pcb::PcbVersion::V2);
+        assert_eq!(
+            decoded
+                .v2_payload
+                .as_ref()
+                .map(|payload| payload.to_native().expect("valid UTF-16"))
+                .as_deref(),
+            Some(jwt)
+        );
     }
 }

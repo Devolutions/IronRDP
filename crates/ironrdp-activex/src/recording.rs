@@ -127,7 +127,7 @@ impl Recorder {
                     }
                     "recordingpipename" => {
                         let pipe = strip_pipe_prefix(&text);
-                        if pipe.contains(['\\', '/', ':']) || pipe.encode_utf16().count() > 240 {
+                        if pipe.contains(['\\', '/', ':']) || 240 < pipe.encode_utf16().count() {
                             return Err(Error::from_hresult(E_INVALIDARG));
                         }
                         self.settings.pipe = pipe.to_owned();

@@ -347,6 +347,8 @@ fn network_transport_factory(
     })
 }
 
+const MAX_QUEUED_SERVICE_MESSAGES: usize = 64;
+
 pub struct GwClient {
     work: tokio::task::JoinHandle<Result<(), Error>>,
     /// Set once the work task has completed; its `JoinHandle` must not be polled again
@@ -357,7 +359,7 @@ pub struct GwClient {
     tx: PollSender<Bytes>,
     policy: GwTunnelPolicy,
     session_authentication: GwSessionAuthentication,
-    service_messages: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
+    service_messages: Option<tokio::sync::mpsc::Receiver<String>>,
 }
 
 impl Drop for GwClient {
@@ -547,13 +549,14 @@ impl GwClient {
         } else {
             ConsentFallback::Accept
         };
-        gw.tunnel(None, consent_callback, ConsentFallback::Accept).await?;
+        gw.tunnel(session_authentication, None, consent_callback, ConsentFallback::Accept)
+            .await?;
         let policy = gw.tunnel_auth().await?;
         gw.channel().await?;
 
         let (in_tx, in_rx) = tokio::sync::mpsc::channel(4);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Bytes>(4);
-        let (service_msg_tx, service_msg_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (service_msg_tx, service_msg_rx) = tokio::sync::mpsc::channel(MAX_QUEUED_SERVICE_MESSAGES);
 
         let work = tokio::spawn(async move {
             let iv = Duration::from_secs(15 * 60);
@@ -632,7 +635,11 @@ impl GwClient {
                             PktTy::ServiceMessage => {
                                 let msg = ServiceMessagePkt::decode(&mut cur).map_err(|e| custom_err!("PktDecode", e))?;
                                 warn!("RD Gateway service message: {}", msg.message);
-                                let _ = service_msg_tx.send(msg.message);
+                                if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
+                                    service_msg_tx.try_send(msg.message)
+                                {
+                                    warn!("Dropping RD Gateway service message because queue is full");
+                                }
                             },
                             PktTy::ReauthMessage => {
                                 let msg = ReauthMessagePkt::decode(&mut cur).map_err(|e| custom_err!("PktDecode", e))?;
@@ -654,9 +661,14 @@ impl GwClient {
                                         server_port,
                                         io: transport.io,
                                     };
-                                    secondary.handshake(session_authentication).await?;
+                                    let session_authentication = secondary.handshake(session_authentication).await?;
                                     secondary
-                                        .tunnel(Some(reauth_tunnel_context), None, reauthentication_consent_fallback)
+                                        .tunnel(
+                                            session_authentication,
+                                            Some(reauth_tunnel_context),
+                                            None,
+                                            reauthentication_consent_fallback,
+                                        )
                                         .await?;
                                     secondary.tunnel_auth().await?;
                                     secondary.channel().await?;
@@ -736,8 +748,11 @@ impl GwClient {
 
     /// Takes the stream of asynchronous RD Gateway service messages (`PktTy::ServiceMessage`).
     ///
+    /// Up to 64 unread messages are buffered; newer messages are dropped if the queue is full so
+    /// unconsumed service messages cannot retain unbounded memory or stall the tunnel loop.
+    ///
     /// Returns `None` if the receiver has already been taken.
-    pub fn take_service_messages(&mut self) -> Option<tokio::sync::mpsc::UnboundedReceiver<String>> {
+    pub fn take_service_messages(&mut self) -> Option<tokio::sync::mpsc::Receiver<String>> {
         self.service_messages.take()
     }
 }
@@ -778,14 +793,10 @@ impl GwConn {
         &mut self,
         session_authentication: GwSessionAuthentication,
     ) -> Result<GwSessionAuthentication, Error> {
-        let extended_auth = if self.target.paa_cookie.is_some() {
-            HttpExtendedAuth::HTTP_EXTENDED_AUTH_PAA
-        } else {
-            match session_authentication {
-                GwSessionAuthentication::Http => HttpExtendedAuth::HTTP_EXTENDED_AUTH_NONE,
-                GwSessionAuthentication::NtlmSspi => HttpExtendedAuth::HTTP_EXTENDED_AUTH_SSPI_NTLM,
-                GwSessionAuthentication::Paa => HttpExtendedAuth::HTTP_EXTENDED_AUTH_PAA,
-            }
+        let extended_auth = match session_authentication {
+            GwSessionAuthentication::Http => HttpExtendedAuth::HTTP_EXTENDED_AUTH_NONE,
+            GwSessionAuthentication::NtlmSspi => HttpExtendedAuth::HTTP_EXTENDED_AUTH_SSPI_NTLM,
+            GwSessionAuthentication::Paa => HttpExtendedAuth::HTTP_EXTENDED_AUTH_PAA,
         };
         let hs = HandshakeReqPkt {
             ver_major: 1,
@@ -898,17 +909,21 @@ impl GwConn {
 
     async fn tunnel(
         &mut self,
+        session_authentication: GwSessionAuthentication,
         reauth_tunnel_context: Option<u64>,
         consent_callback: Option<&mut GwConsentCallback<'_>>,
         default_consent: ConsentFallback,
     ) -> Result<(), Error> {
-        let paa_cookie = self.target.paa_cookie.as_deref().map(|cookie| {
-            cookie
-                .encode_utf16()
-                .chain(core::iter::once(0))
-                .flat_map(u16::to_le_bytes)
-                .collect::<Vec<u8>>()
-        });
+        let paa_cookie = matches!(session_authentication, GwSessionAuthentication::Paa)
+            .then(|| self.target.paa_cookie.as_deref())
+            .flatten()
+            .map(|cookie| {
+                cookie
+                    .encode_utf16()
+                    .chain(core::iter::once(0))
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<u8>>()
+            });
         let req = TunnelReqPkt {
             // No observed server works without this capability.
             caps: HttpCapsTy::MessagingConsentSign.as_u32() | HttpCapsTy::Reauth.as_u32(),

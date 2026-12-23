@@ -218,7 +218,7 @@ impl IMsRdpDeviceV2_Impl for Device_Impl {
     }
 
     unsafe fn get_IsCompositeDevice(&self, is_composite: *mut i16) -> Result<()> {
-        let composite = self.entry.device.borrow().identity.interface_classes.len() > 1;
+        let composite = 1 < self.entry.device.borrow().identity.interface_classes.len();
         write_out(is_composite, if composite { VARIANT_TRUE.0 } else { VARIANT_FALSE.0 })
     }
 

@@ -1093,6 +1093,9 @@ impl RpcApp {
             RdpOutputEvent::UdpTransportConnected(connected) => {
                 debug!(connected, "UDP transport status changed");
             }
+            RdpOutputEvent::GatewayTransportUsed(used) => {
+                debug!(used, "RD Gateway transport status updated");
+            }
             RdpOutputEvent::NetworkCharacteristics {
                 base_rtt_ms,
                 bandwidth_kbps,
