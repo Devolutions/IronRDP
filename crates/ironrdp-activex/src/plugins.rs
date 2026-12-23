@@ -328,7 +328,8 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::relative("legacy.dll")]
+    #[case::relative(r"sub\legacy.dll")]
+    #[case::missing_bare("ironrdp_nonexistent_plugin_test.dll")]
     #[case::unc(r"\\server\share\plugin.dll")]
     #[case::invalid_class(r"C:\missing\plugin.dll:{invalid}")]
     #[case::unclosed_class(r"C:\missing\plugin.dll:{5D3E2B4C-6860-462E-8E9D-0C4D2B094C5F")]
@@ -353,7 +354,7 @@ mod tests {
         };
         settings.plugin_dlls.push(registration.clone());
         assert_eq!(
-            put_plugin_dlls(&mut settings, "relative.dll").unwrap_err().code(),
+            put_plugin_dlls(&mut settings, r"sub\relative.dll").unwrap_err().code(),
             E_INVALIDARG
         );
         assert_eq!(settings.plugin_dlls, vec![registration]);
