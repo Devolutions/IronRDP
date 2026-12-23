@@ -36,7 +36,8 @@ Without an audio input callback, the session does not advertise audio capture, s
 Nothing would capture for it, and a remote application would record silence.
 
 <a id="microphone-format"></a>
-## Microphone data after a format change
+## Microphone data before the page has the format
 
-Audio the page pushes before its callback has received the latest format is dropped, not sent.
-The client has confirmed the new format to the host by then, so the host would play audio in the old one at the wrong speed.
+Audio the page pushes before its callback has taken the latest format, the first one included, is dropped, not sent.
+The client has confirmed that format to the host by then, so the host would play audio in any other at the wrong speed.
+A callback that throws has not taken the format, so audio stays dropped until it takes a later one.

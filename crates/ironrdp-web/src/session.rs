@@ -859,15 +859,10 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         let use_display_control = self.0.borrow().use_display_control;
         let held_layout = HeldLayout::default();
 
-        // Camera redirection (RDPECAM) when a callback takes the capture requests.
-        // Microphone redirection (AUDIO_INPUT) when a callback captures for it: servers only offer the channel
-        // to clients that set INFO_AUDIOCAPTURE.
         let audio_input_callback = self.0.borrow().audio_input_callback.clone();
-        config.enable_audio_capture = audio_input_callback.is_some();
-        let audio_input = audio_input_callback
-            .as_ref()
-            .map(|_| crate::audio_input::AudioInputSink::default());
+        let audio_input = crate::audio_input::redirect_microphone(&mut config, audio_input_callback.as_ref());
 
+        // Camera redirection (RDPECAM) when a callback takes the capture requests.
         let camera_callback = self.0.borrow().camera_callback.clone();
         let camera = camera_callback.as_ref().map(|_| crate::camera::CameraSink::default());
         let camera_channels = camera
@@ -1727,12 +1722,11 @@ impl iron_remote_desktop::Session for Session {
                             Vec::new()
                         }
                         RdpInputEvent::AudioInput(message) => {
-                            if let Some(audio_input) = &self.audio_input {
-                                audio_input.telling_js(message);
-                            }
-                            if let Some(callback) = &self.audio_input_callback {
-                                if let Err(error) = callback.call1(&JsValue::NULL, &crate::audio_input::to_js(message)) {
-                                    warn!(?error, "audio input callback failed");
+                            if let (Some(audio_input), Some(callback)) = (&self.audio_input, &self.audio_input_callback) {
+                                let result = callback.call1(&JsValue::NULL, &crate::audio_input::to_js(message));
+                                audio_input.told_js(message, result.is_ok());
+                                if let Err(error) = result {
+                                    warn!(?error, "Audio input callback failed");
                                 }
                             }
                             Vec::new()
@@ -3752,6 +3746,26 @@ mod tests {
             legacy_graphics,
             security,
         )
+    }
+
+    // oracle: intent crates/ironrdp-web/INTENT.md §microphone
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn audio_capture_is_advertised_only_with_a_callback() {
+        let mut config = connector_config(
+            false,
+            SecurityConfig {
+                enable_credssp: true,
+                enable_standard_rdp_security: false,
+            },
+        );
+
+        assert!(crate::audio_input::redirect_microphone(&mut config, None).is_none());
+        assert!(!config.enable_audio_capture);
+
+        let callback = JsValue::UNDEFINED.unchecked_into::<js_sys::Function>();
+        assert!(crate::audio_input::redirect_microphone(&mut config, Some(&callback)).is_some());
+        assert!(config.enable_audio_capture);
     }
 
     fn rdcleanpath_response(protocol: ironrdp::pdu::nego::SecurityProtocol) -> Vec<u8> {

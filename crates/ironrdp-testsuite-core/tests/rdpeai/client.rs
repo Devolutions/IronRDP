@@ -824,7 +824,8 @@ impl RdpeaiCaptureHandler for PushCapture {
 
 /// GNOME Remote Desktop offers A-law and PCM, both 44.1 kHz stereo, and describes the capture format of its Open
 /// as WAVE_FORMAT_EXTENSIBLE (PCM subtype), with 441 frames per packet.
-// oracle: spec MS-RDPEAI §3.2.5.1.5 and §2.2.2.3
+// oracle: reference GNOME/gnome-remote-desktop@352786374261:src/grd-rdp-dvc-audio-input.c (its formats and Open)
+// oracle: spec MS-RDPEAI §3.2.5.1.5 (the reply's formats) and §2.2.2.3 (the packet size)
 #[test]
 fn gnome_remote_desktop_negotiation_and_pushed_data() {
     let pcm = pcm_format(2, 44_100, 16);
@@ -895,6 +896,7 @@ fn gnome_remote_desktop_negotiation_and_pushed_data() {
     assert_eq!(open_encode, pcm);
     assert_eq!(packet_size, 441 * 2 * 2);
 
+    // oracle: mutant a packet sent without Incoming Data, or not split for the channel
     // Audio pushed later goes out on the channel as Incoming Data, then Data (1765 bytes: two DVC chunks).
     sink(vec![0; packet_size]);
     assert_eq!(*uplinked.lock().unwrap(), vec![(3, 3)]);
