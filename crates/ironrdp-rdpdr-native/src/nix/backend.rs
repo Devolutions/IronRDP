@@ -323,7 +323,7 @@ impl NixRdpdrBackend {
     /// Server-supplied paths are resolved beneath `file_base` and never follow symbolic links, so the server cannot reach files outside it.
     pub fn new(file_base: String) -> Self {
         Self {
-            file_id: 0,
+            file_id: 1,
             file_base,
             open_files: HashMap::new(),
             max_open_files: open_file_limit(),
@@ -390,13 +390,14 @@ impl NixRdpdrBackend {
         (responses, None)
     }
 
-    /// Returns an ID no open file holds, counting up and wrapping around after the last one.
+    /// Returns a nonzero ID no open file holds, counting up and wrapping around after the last one.
     ///
+    /// xrdp takes zero for a failed open and never closes it.
     /// At most `max_open_files` files are open, far fewer than there are IDs, so the search ends.
     fn next_file_id(&mut self) -> u32 {
         loop {
             let file_id = self.file_id;
-            self.file_id = self.file_id.wrapping_add(1);
+            self.file_id = self.file_id.wrapping_add(1).max(1);
             if !self.open_files.contains_key(&file_id) {
                 return file_id;
             }
@@ -2019,7 +2020,7 @@ mod tests {
         backend.file_id = u32::MAX;
 
         assert_eq!(open_share(&mut backend), (NtStatus::SUCCESS, u32::MAX));
-        assert_eq!(open_share(&mut backend), (NtStatus::SUCCESS, 0));
+        assert_eq!(open_share(&mut backend), (NtStatus::SUCCESS, 1));
     }
 
     // oracle: reference crates/ironrdp-rdpdr-native/src/windows/backend.rs

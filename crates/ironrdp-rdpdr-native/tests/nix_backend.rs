@@ -1554,6 +1554,18 @@ fn create_reports_the_failure_status(
     assert_eq!(response_status(&response), status);
 }
 
+/// xrdp takes a FileId of zero for a failed open and never closes it, which would leave a deleted file in place.
+// oracle: reference https://github.com/neutrinolabs/xrdp/blob/0b58308/sesman/chansrv/devredir.c (lookup_done, setattr_done)
+#[test]
+fn the_first_open_file_has_a_nonzero_id() {
+    let fixture = Fixture::new();
+    let mut backend = fixture.backend();
+
+    let file_id = create(&mut backend, r"\", CreateDisposition::FILE_OPEN);
+
+    assert_ne!(file_id, 0);
+}
+
 /// Each operation that resolves a server-supplied path works on paths inside a subdirectory of the share.
 #[test]
 fn file_lifecycle_inside_a_subdirectory() {
