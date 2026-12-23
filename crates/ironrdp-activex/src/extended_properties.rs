@@ -114,7 +114,7 @@ pub(super) struct AllowedSecurityProtocols {
 }
 
 fn parse_allowed_security_protocols(value: &str) -> Result<AllowedSecurityProtocols> {
-    if value.encode_utf16().count() > 256 {
+    if 256 < value.encode_utf16().count() {
         return Err(Error::new(
             E_INVALIDARG,
             "allowed security protocols exceeds 256 UTF-16 code units",

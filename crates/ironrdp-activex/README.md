@@ -243,11 +243,12 @@ Microsoft's deprecated `RemoteActionSnap` value remains a successful no-op, matc
 JPEG and BMP snapshots return `E_INVALIDARG`.
 Snapshot RGB data is capped at 16 MiB before encoding.
 
-`attachEvent` and `detachEvent` retain and release `IDispatch` callbacks for `OnConnecting`, `OnConnected`, `OnLoginCompleted`, `OnDisconnected`, `OnAutoReconnecting`, `OnAutoReconnected`, `OnDialogDisplaying`, `OnDialogDismissed`, `OnRemoteDesktopSizeChanged`, `OnNetworkStatusChanged`, and `OnKeyCombinationPressed`.
+`attachEvent` and `detachEvent` retain and release `IDispatch` callbacks for `OnConnecting`, `OnConnected`, `OnLoginCompleted`, `OnDisconnected`, `OnAutoReconnecting`, `OnAutoReconnected`, `OnDialogDisplaying`, `OnDialogDismissed`, `OnRemoteDesktopSizeChanged`, `OnNetworkStatusChanged`, `OnKeyCombinationPressed`, and `OnAdminMessageReceived`.
 `OnNetworkStatusChanged(qualityLevel, bandwidth, rtt)` carries the same values as the classic event below.
 `OnKeyCombinationPressed(0)` reports the connection-bar pull-down, as mstscax's facade does.
+`OnAdminMessageReceived(adminMessage)` fires alongside classic `OnServiceMessageReceived` when an RD Gateway pushes a `ServiceMessage` packet.
 Other event names return `E_INVALIDARG` until IronRDP has an equivalent event source.
-`OnStatusChanged` needs connection-stage notifications and mstscax's localized status text, `OnAdminMessageReceived` needs RD Gateway service messages, which IronRDP's gateway client decodes but does not forward, and `OnTouchPointerCursorMoved` needs the unimplemented touch pointer.
+`OnStatusChanged` needs connection-stage notifications and mstscax's localized status text, and `OnTouchPointerCursorMoved` needs the unimplemented touch pointer.
 Callbacks run on the creating apartment with the documented modern argument order, and detaching one registration does not affect duplicate registrations.
 
 `TouchPointer` returns `E_NOTIMPL` and a null interface because Microsoft's touch-pointer feature translates local touch into remote mouse input, while IronRDP's existing touch path sends native [MS-RDPEI] contacts.
@@ -1136,12 +1137,12 @@ The BSTR value is a semicolon-delimited list of at most 16 local absolute paths.
 Each path is canonicalized, must name a distinct existing `.dll`, rejects UNC paths, and can only be changed while disconnected.
 An empty value clears the configured list.
 
-AdvancedSettings `PluginDlls` accepts comma-separated local absolute paths or bare DLL names resolved on the Windows DLL search path, enabled by default to match `mstscax.dll`.
-A bare DLL must export `VirtualChannelGetInstance`; `dll:{CLSID}` calls that DLL's `DllGetClassObject` and class factory, never registry-based COM activation.
+AdvancedSettings `PluginDlls` accepts comma-separated local absolute paths or bare DLL names resolved in the Windows system directory (`GetSystemDirectoryW`), enabled by default to match `mstscax.dll`.
+A bare DLL must export `VirtualChannelGetInstance`; `dll:{CLSID}` calls that DLL's `DllGetClassObject` and class factory, and `{CLSID}` resolves `HKCR\CLSID\{CLSID}\InprocServer32` to the backing DLL.
 Unresolved relative DLL names, UNC paths, malformed class IDs, and duplicate registrations are rejected.
 The loader supports up to 16 registrations and waits for plugin termination before reconnecting.
 `IMsRdpExInstance::SetWTSPluginObject` accepts an in-process `IWTSPlugin` COM object directly; when a host also passes `{MsRdpExDllPath}:{sessionId}` in `PluginDlls` matching `GetSessionId`, IronRDP routes that registration to the stored in-process object without calling `MsRdpEx.dll`.
-Registry add-in discovery and static `VirtualChannelEntry` hosting are not implemented.
+When `DisableRDPDR` is not set, registry add-ins under `HKCU`/`HKLM\Software\Microsoft\Terminal Server Client\Default\AddIns` are also discovered, filtering out static `VirtualChannelEntry`-only DLLs by inspecting PE exports for `VirtualChannelGetInstance`; static `VirtualChannelEntry` hosting remains unsupported.
 
 The DVC loader owns each plugin's COM objects on dedicated worker threads and bridges channel data
 through IronRDP's `drdynvc` implementation. It does not grant remote code execution: the embedding

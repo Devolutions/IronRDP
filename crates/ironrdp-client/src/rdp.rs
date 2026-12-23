@@ -2632,6 +2632,26 @@ async fn send_active_output_event(
         .map_err(|error| ironrdp_session::custom_err!("output_event_sender", error))
 }
 
+#[cfg(feature = "udp")]
+async fn notify_udp_transport_connected(
+    output_event_sender: &crate::output_channel::OutputEventSender,
+    connected: bool,
+    close_receiver: &mut watch::Receiver<bool>,
+) -> SessionResult<Option<RdpControlFlow>> {
+    if !send_active_output_event(
+        output_event_sender,
+        RdpOutputEvent::UdpTransportConnected(connected),
+        close_receiver,
+    )
+    .await?
+    {
+        return Ok(Some(RdpControlFlow::TerminatedGracefully(
+            GracefulDisconnectReason::UserInitiated,
+        )));
+    }
+    Ok(None)
+}
+
 async fn send_connect_time_network_characteristics(
     output_event_sender: &crate::output_channel::OutputEventSender,
     network: Option<ironrdp_connector::NetworkCharacteristics>,
@@ -3511,7 +3531,7 @@ fn build_connector(
             }
         }
         for plugin_object in &config.dvc_plugin_objects {
-            info!("Loading in-process DVC COM plugin object");
+            debug!("Loading in-process DVC COM plugin object");
             let sender_clone = input_sender.clone();
             match ironrdp_dvc_com_plugin::load_dvc_plugin_object_listeners(plugin_object.clone(), move || {
                 let sender = sender_clone.clone();
@@ -3524,7 +3544,7 @@ fn build_connector(
             }) {
                 Ok(listeners) => {
                     for listener in listeners {
-                        info!(channel_name = %listener.channel_name(), "Registered in-process COM DVC channel listener");
+                        debug!(channel_name = %listener.channel_name(), "Registered in-process COM DVC channel listener");
                         drdynvc = drdynvc.with_listener(listener);
                     }
                 }
@@ -6167,16 +6187,8 @@ async fn active_session(
     if udp_tunnel.transport.is_some() {
         active_stage.enable_reliable_udp_dvc_tunnel()?;
         trace!("Reliable UDP tunnel established; awaiting DVC Soft-Sync");
-        if !send_active_output_event(
-            output_event_sender,
-            RdpOutputEvent::UdpTransportConnected(true),
-            close_receiver,
-        )
-        .await?
-        {
-            return Ok(RdpControlFlow::TerminatedGracefully(
-                GracefulDisconnectReason::UserInitiated,
-            ));
+        if let Some(flow) = notify_udp_transport_connected(output_event_sender, true, close_receiver).await? {
+            return Ok(flow);
         }
     }
     #[cfg(feature = "nano-side")]
@@ -6505,16 +6517,10 @@ async fn active_session(
                         #[cfg(feature = "udp")]
                         {
                             udp_tunnel.transport = None;
-                            if !send_active_output_event(
-                                output_event_sender,
-                                RdpOutputEvent::UdpTransportConnected(false),
-                                close_receiver,
-                            )
-                            .await?
+                            if let Some(flow) =
+                                notify_udp_transport_connected(output_event_sender, false, close_receiver).await?
                             {
-                                return Ok(RdpControlFlow::TerminatedGracefully(
-                                    GracefulDisconnectReason::UserInitiated,
-                                ));
+                                return Ok(flow);
                             }
                         }
                         active_stage.disable_reliable_udp_dvc_tunnel()?;
@@ -7830,16 +7836,10 @@ async fn active_session(
                     if let Some(transport) = established_transport {
                         udp_tunnel.transport = Some(transport);
                         active_stage.enable_reliable_udp_dvc_tunnel()?;
-                        if !send_active_output_event(
-                            output_event_sender,
-                            RdpOutputEvent::UdpTransportConnected(true),
-                            close_receiver,
-                        )
-                        .await?
+                        if let Some(flow) =
+                            notify_udp_transport_connected(output_event_sender, true, close_receiver).await?
                         {
-                            return Ok(RdpControlFlow::TerminatedGracefully(
-                                GracefulDisconnectReason::UserInitiated,
-                            ));
+                            return Ok(flow);
                         }
                     }
                 }

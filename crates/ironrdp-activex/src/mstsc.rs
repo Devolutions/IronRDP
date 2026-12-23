@@ -114,7 +114,9 @@ pub(crate) unsafe trait IMsRdpDeviceCollection: IUnknown {
     pub(crate) fn get_DeviceCount(&self, count: *mut u32) -> Result<()>;
 }
 
-/// COM interface mirroring Microsoft's [`IMsRdpDeviceCollectionV2`](https://learn.microsoft.com/en-us/windows/win32/termserv/imsrdpdevicecollectionv2).
+/// COM interface mirroring Microsoft's [`IMsRdpDeviceCollectionV2`][imsrdpdevicecollectionv2].
+///
+/// [imsrdpdevicecollectionv2]: https://learn.microsoft.com/en-us/windows/win32/termserv/imsrdpdevicecollectionv2
 #[interface("E0E5D68A-F2E7-4350-ADFE-AC0E08D74DE0")]
 pub(crate) unsafe trait IMsRdpDeviceCollectionV2: IMsRdpDeviceCollection {
     pub(crate) fn AddDeviceByInstanceId(&self, device_type: i32, instance_id: Bstr) -> Result<()>;
@@ -130,7 +132,9 @@ pub(crate) unsafe trait IMsRdpDevice: IUnknown {
     pub(crate) fn get_RedirectionState(&self, state: *mut i16) -> Result<()>;
 }
 
-/// COM interface mirroring Microsoft's [`IMsRdpDeviceV2`](https://learn.microsoft.com/en-us/windows/win32/termserv/imsrdpdevicev2).
+/// COM interface mirroring Microsoft's [`IMsRdpDeviceV2`][imsrdpdevicev2].
+///
+/// [imsrdpdevicev2]: https://learn.microsoft.com/en-us/windows/win32/termserv/imsrdpdevicev2
 #[interface("5FB94466-7661-42A8-98B7-01904C11668F")]
 pub(crate) unsafe trait IMsRdpDeviceV2: IMsRdpDevice {
     pub(crate) fn get_DeviceText(&self, text: BstrOut) -> Result<()>;
@@ -156,7 +160,9 @@ pub(crate) unsafe trait IMsRdpDrive: IUnknown {
     pub(crate) fn get_RedirectionState(&self, state: *mut i16) -> Result<()>;
 }
 
-/// COM interface mirroring Microsoft's [`IMsRdpDriveV2`](https://learn.microsoft.com/en-us/windows/win32/termserv/imsrdpdrivev2).
+/// COM interface mirroring Microsoft's [`IMsRdpDriveV2`][imsrdpdrivev2].
+///
+/// [imsrdpdrivev2]: https://learn.microsoft.com/en-us/windows/win32/termserv/imsrdpdrivev2
 #[interface("3E05417C-2721-4008-9D80-4EDF1539C817")]
 pub(crate) unsafe trait IMsRdpDriveV2: IMsRdpDrive {
     pub(crate) fn get_DriveLetterIndex(&self, index: *mut u32) -> Result<()>;
@@ -259,7 +265,9 @@ pub(crate) unsafe trait IMsRdpClipboard: IUnknown {
     pub(crate) fn SyncRemoteClipboardToLocalSession(&self) -> Result<()>;
 }
 
-/// COM interface mirroring Microsoft's [`IObjectSafety`](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/aa768224(v=vs.85)).
+/// COM interface mirroring Microsoft's [`IObjectSafety`][iobjectsafety].
+///
+/// [iobjectsafety]: https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/aa768224(v=vs.85)
 #[interface("CB5BDC81-93C1-11CF-8F20-00805F2CD064")]
 pub(crate) unsafe trait IObjectSafety: IUnknown {
     pub(crate) fn GetInterfaceSafetyOptions(
