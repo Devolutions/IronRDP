@@ -2110,7 +2110,7 @@ mod tests {
 
     #[test]
     fn avd_rdmi_core_properties_and_ignore_cursors_round_trip() {
-        // oracle: RDM FreEmbeddedRDP.cs CoreProperties AVD/RDMI properties and reference mstscax.dll IgnoreCursors.
+        // oracle: RDM embedded RDP host CoreProperties AVD/RDMI properties and reference mstscax.dll IgnoreCursors.
         let control = Control::new();
         put(&control, "HostPoolId", variant_bstr("hp-123".to_owned())).expect("HostPoolId");
         put(&control, "armPath", variant_bstr("/subscriptions/sub/rg/hp".to_owned())).expect("armPath");
@@ -2242,7 +2242,7 @@ mod tests {
 
     #[test]
     fn rdm_msrdc_wslg_vail_and_uia_extended_properties_round_trip() {
-        // oracle: RDM FreEmbeddedRDP.cs RequestUseNewOutputPresenter and reference mstscax.dll IMsRdpExtendedSettings.
+        // oracle: RDM embedded RDP host RequestUseNewOutputPresenter and reference mstscax.dll IMsRdpExtendedSettings.
         let control = Control::new();
         for name in [
             "RequestUseNewOutputPresenter",

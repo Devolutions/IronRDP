@@ -25233,7 +25233,7 @@ mod tests {
 
     #[test]
     fn gateway_encrypted_auth_cookie_decrypts_dpapi_blob_and_brokering_type_selects_avd() {
-        // oracle: RDM FreEmbeddedRDP.cs EncryptAuthCookieString (DPAPI CryptProtectData on NUL-terminated UTF-16LE
+        // oracle: RDM embedded RDP host EncryptAuthCookieString (DPAPI CryptProtectData on NUL-terminated UTF-16LE
         // then Base64) and reference mstscax.dll CMsTscTransportSettings::put_GatewayCredSourceCookie /
         // put_GatewayEncryptedAuthCookie / put_GatewayBrokeringType.
         use base64::Engine as _;
