@@ -10,6 +10,7 @@
 
 use core::ffi::c_void;
 
+use windows::Win32::Foundation::RECT;
 use windows::Win32::System::Com::{IDispatch, IDispatch_Impl, IDispatch_Vtbl};
 use windows::Win32::System::Variant::VARIANT;
 use windows_core::{HRESULT, IUnknown, IUnknown_Vtbl, Result, interface};
@@ -113,6 +114,12 @@ pub(crate) unsafe trait IMsRdpDeviceCollection: IUnknown {
     pub(crate) fn get_DeviceCount(&self, count: *mut u32) -> Result<()>;
 }
 
+#[interface("E0E5D68A-F2E7-4350-ADFE-AC0E08D74DE0")]
+pub(crate) unsafe trait IMsRdpDeviceCollectionV2: IMsRdpDeviceCollection {
+    pub(crate) fn AddDeviceByInstanceId(&self, device_type: i32, instance_id: Bstr) -> Result<()>;
+    pub(crate) fn RedirectNow(&self, device_type: i32) -> Result<()>;
+}
+
 #[interface("60C3B9C8-9E92-4F5E-A3E7-604A912093EA")]
 pub(crate) unsafe trait IMsRdpDevice: IUnknown {
     pub(crate) fn get_DeviceInstanceId(&self, id: BstrOut) -> Result<()>;
@@ -120,6 +127,17 @@ pub(crate) unsafe trait IMsRdpDevice: IUnknown {
     pub(crate) fn get_DeviceDescription(&self, description: BstrOut) -> Result<()>;
     pub(crate) fn put_RedirectionState(&self, state: i16) -> Result<()>;
     pub(crate) fn get_RedirectionState(&self, state: *mut i16) -> Result<()>;
+}
+
+#[interface("5FB94466-7661-42A8-98B7-01904C11668F")]
+pub(crate) unsafe trait IMsRdpDeviceV2: IMsRdpDevice {
+    pub(crate) fn get_DeviceText(&self, text: BstrOut) -> Result<()>;
+    pub(crate) fn get_IsUSBDevice(&self, is_usb: *mut i16) -> Result<()>;
+    pub(crate) fn get_IsCompositeDevice(&self, is_composite: *mut i16) -> Result<()>;
+    pub(crate) fn get_DriveLetterBitmap(&self, bitmap: *mut u32) -> Result<()>;
+    pub(crate) fn get_CmDeviceInstance(&self, instance: *mut u32) -> Result<()>;
+    pub(crate) fn get_IsOptionalDevice(&self, is_optional: *mut i16) -> Result<()>;
+    pub(crate) fn get_CmClassGuid(&self, class_guid: BstrOut) -> Result<()>;
 }
 
 #[interface("7FF17599-DA2C-4677-AD35-F60C04FE1585")]
@@ -134,6 +152,11 @@ pub(crate) unsafe trait IMsRdpDrive: IUnknown {
     pub(crate) fn get_Name(&self, name: BstrOut) -> Result<()>;
     pub(crate) fn put_RedirectionState(&self, state: i16) -> Result<()>;
     pub(crate) fn get_RedirectionState(&self, state: *mut i16) -> Result<()>;
+}
+
+#[interface("3E05417C-2721-4008-9D80-4EDF1539C817")]
+pub(crate) unsafe trait IMsRdpDriveV2: IMsRdpDrive {
+    pub(crate) fn get_DriveLetterIndex(&self, index: *mut u32) -> Result<()>;
 }
 
 #[interface("AE45252B-AAAB-4504-B681-649D6073A37A")]
@@ -169,12 +192,80 @@ pub(crate) unsafe trait IMsRdpPreferredRedirectionInfo: IUnknown {
     pub(crate) fn get_UseRedirectionServerName(&self, value: *mut i16) -> Result<()>;
 }
 
+#[interface("29E8420B-E6B0-4CEF-B445-B019601DF0FE")]
+pub(crate) unsafe trait IMsRdpDesktopBitmapAccess: IUnknown {
+    pub(crate) fn GetDesktopBitmapInfo(&self, width: *mut i32, height: *mut i32, bpp: *mut i32) -> Result<()>;
+    pub(crate) fn GetDesktopBitmapBits(
+        &self,
+        desktop_width: i32,
+        desktop_height: i32,
+        desktop_bpp: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        bits: Bstr,
+    ) -> Result<()>;
+}
+
+#[interface("4606850E-76A7-4E28-A47E-C7174F619351")]
+pub(crate) unsafe trait IMsRdpInputSink: IUnknown {
+    pub(crate) fn SendMouseButtonEvent(&self, button: i32, is_down: i16, x: u32, y: u32) -> Result<()>;
+    pub(crate) fn SendMouseMoveEvent(&self, x: u32, y: u32) -> Result<()>;
+    pub(crate) fn SendMouseWheelEvent(&self, delta: u16) -> Result<()>;
+    pub(crate) fn SendKeyboardEvent(
+        &self,
+        key_type: i32,
+        code: u16,
+        is_down: i16,
+        is_extended: i16,
+        is_extended1: i16,
+    ) -> Result<()>;
+    pub(crate) fn SendSyncEvent(&self, flags: u32) -> Result<()>;
+    pub(crate) fn BeginTouchFrame(&self) -> Result<()>;
+    pub(crate) fn AddTouchInput(&self, id: u32, flags: u32, x: i32, y: i32) -> Result<()>;
+    pub(crate) fn EndTouchFrame(&self) -> Result<()>;
+}
+
+#[interface("2C4EC725-F3D0-4E75-B574-7D7D22A08E98")]
+pub(crate) unsafe trait IMsRdpClientEncoderServices: IUnknown {
+    pub(crate) fn SetWriteCompletionOptions(&self, channel_name: Bstr, enabled: i32, max_queue_size: u32)
+    -> Result<()>;
+    pub(crate) fn SetCroppedViewRect(&self, rect: RECT) -> Result<()>;
+    pub(crate) fn put_CroppedView(&self, enabled: i16) -> Result<()>;
+    pub(crate) fn get_CroppedView(&self, enabled: *mut i16) -> Result<()>;
+    pub(crate) fn StartRecording(&self, recording_file: Bstr) -> Result<()>;
+    pub(crate) fn StopRecording(&self) -> Result<()>;
+    pub(crate) fn put_InputAllowed(&self, allowed: i16) -> Result<()>;
+}
+
+#[interface("F7CB0498-FBFE-44A2-99F9-59E59C05FD15")]
+pub(crate) unsafe trait IMsRdpClientEncoderServices2: IMsRdpClientEncoderServices {
+    pub(crate) fn SetSharerCertificate(&self, certificate: Bstr) -> Result<()>;
+}
+
 #[interface("2E769EE8-00C7-43DC-AFD9-235D75B72A40")]
 pub(crate) unsafe trait IMsRdpClipboard: IUnknown {
     pub(crate) fn CanSyncLocalClipboardToRemoteSession(&self, can_sync: *mut i16) -> Result<()>;
     pub(crate) fn SyncLocalClipboardToRemoteSession(&self) -> Result<()>;
     pub(crate) fn CanSyncRemoteClipboardToLocalSession(&self, can_sync: *mut i16) -> Result<()>;
     pub(crate) fn SyncRemoteClipboardToLocalSession(&self) -> Result<()>;
+}
+
+#[interface("CB5BDC81-93C1-11CF-8F20-00805F2CD064")]
+pub(crate) unsafe trait IObjectSafety: IUnknown {
+    pub(crate) fn GetInterfaceSafetyOptions(
+        &self,
+        riid: *const windows_core::GUID,
+        supported_options: *mut u32,
+        enabled_options: *mut u32,
+    ) -> Result<()>;
+    pub(crate) fn SetInterfaceSafetyOptions(
+        &self,
+        riid: *const windows_core::GUID,
+        option_set_mask: u32,
+        enabled_options: u32,
+    ) -> Result<()>;
 }
 
 #[interface("C1E6743A-41C1-4A74-832A-0DD06C1C7A0E")]
@@ -316,16 +407,16 @@ pub(crate) unsafe trait IMsTscAx: IMsTscAx_Redist {
     fn get_DisconnectedText(&self, text: BstrOut) -> Result<()>;
     fn put_ConnectingText(&self, text: Bstr) -> Result<()>;
     fn get_ConnectingText(&self, text: BstrOut) -> Result<()>;
-    fn get_Connected(&self, connected: *mut i16) -> Result<()>;
+    pub(crate) fn get_Connected(&self, connected: *mut i16) -> Result<()>;
     fn put_DesktopWidth(&self, width: i32) -> Result<()>;
     fn get_DesktopWidth(&self, width: *mut i32) -> Result<()>;
     fn put_DesktopHeight(&self, height: i32) -> Result<()>;
     fn get_DesktopHeight(&self, height: *mut i32) -> Result<()>;
     fn put_StartConnected(&self, start_connected: i32) -> Result<()>;
     fn get_StartConnected(&self, start_connected: *mut i32) -> Result<()>;
-    fn get_HorizontalScrollBarVisible(&self, visible: *mut i32) -> Result<()>;
-    fn get_VerticalScrollBarVisible(&self, visible: *mut i32) -> Result<()>;
-    fn put_FullScreenTitle(&self, title: Bstr) -> Result<()>;
+    pub(crate) fn get_HorizontalScrollBarVisible(&self, visible: *mut i32) -> Result<()>;
+    pub(crate) fn get_VerticalScrollBarVisible(&self, visible: *mut i32) -> Result<()>;
+    pub(crate) fn put_FullScreenTitle(&self, title: Bstr) -> Result<()>;
     fn get_CipherStrength(&self, strength: *mut i32) -> Result<()>;
     fn get_Version(&self, version: BstrOut) -> Result<()>;
     fn get_SecuredSettingsEnabled(&self, enabled: *mut i32) -> Result<()>;
@@ -340,13 +431,13 @@ pub(crate) unsafe trait IMsTscAx: IMsTscAx_Redist {
 
 #[interface("92B4A539-7115-4B7C-A5A9-E5D9EFC2780A")]
 pub(crate) unsafe trait IMsRdpClient: IMsTscAx {
-    fn put_ColorDepth(&self, color_depth: i32) -> Result<()>;
-    fn get_ColorDepth(&self, color_depth: *mut i32) -> Result<()>;
+    pub(crate) fn put_ColorDepth(&self, color_depth: i32) -> Result<()>;
+    pub(crate) fn get_ColorDepth(&self, color_depth: *mut i32) -> Result<()>;
     fn get_AdvancedSettings2(&self, settings: InterfaceOut) -> Result<()>;
     fn get_SecuredSettings2(&self, settings: InterfaceOut) -> Result<()>;
     fn get_ExtendedDisconnectReason(&self, reason: *mut i32) -> Result<()>;
-    fn put_FullScreen(&self, fullscreen: i16) -> Result<()>;
-    fn get_FullScreen(&self, fullscreen: *mut i16) -> Result<()>;
+    pub(crate) fn put_FullScreen(&self, fullscreen: i16) -> Result<()>;
+    pub(crate) fn get_FullScreen(&self, fullscreen: *mut i16) -> Result<()>;
     pub(crate) fn SetVirtualChannelOptions(&self, channel: Bstr, options: i32) -> Result<()>;
     pub(crate) fn GetVirtualChannelOptions(&self, channel: Bstr, options: *mut i32) -> Result<()>;
     fn RequestClose(&self, status: *mut i32) -> Result<()>;
@@ -393,7 +484,7 @@ pub(crate) unsafe trait IMsRdpClient6: IMsRdpClient5 {
 pub(crate) unsafe trait IMsRdpClient7: IMsRdpClient6 {
     fn get_AdvancedSettings8(&self, settings: InterfaceOut) -> Result<()>;
     fn get_TransportSettings3(&self, settings: InterfaceOut) -> Result<()>;
-    fn GetStatusText(&self, status: u32, text: BstrOut) -> Result<()>;
+    pub(crate) fn GetStatusText(&self, status: u32, text: BstrOut) -> Result<()>;
     fn get_SecuredSettings3(&self, settings: InterfaceOut) -> Result<()>;
     pub(crate) fn get_RemoteProgram2(&self, program: InterfaceOut) -> Result<()>;
 }
@@ -419,8 +510,8 @@ pub(crate) unsafe trait IMsRdpClient9: IMsRdpClient8 {
         desktop_scale_factor: u32,
         device_scale_factor: u32,
     ) -> Result<()>;
-    fn attachEvent(&self, event_name: Bstr, callback: *mut c_void) -> Result<()>;
-    fn detachEvent(&self, event_name: Bstr, callback: *mut c_void) -> Result<()>;
+    pub(crate) fn attachEvent(&self, event_name: Bstr, callback: *mut c_void) -> Result<()>;
+    pub(crate) fn detachEvent(&self, event_name: Bstr, callback: *mut c_void) -> Result<()>;
 }
 
 #[interface("7ED92C39-EB38-4927-A70A-708AC5A59321")]

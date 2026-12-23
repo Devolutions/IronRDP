@@ -1087,6 +1087,12 @@ impl RpcApp {
                     "Server status"
                 );
             }
+            RdpOutputEvent::ServiceMessage(message) => {
+                info!(%message, "RD Gateway service message");
+            }
+            RdpOutputEvent::UdpTransportConnected(connected) => {
+                debug!(connected, "UDP transport status changed");
+            }
             RdpOutputEvent::NetworkCharacteristics {
                 base_rtt_ms,
                 bandwidth_kbps,

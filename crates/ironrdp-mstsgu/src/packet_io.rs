@@ -990,6 +990,7 @@ pub(crate) async fn open_test_transport(
         gw_user: "user".to_owned(),
         gw_pass: "pass".to_owned(),
         smart_card: None,
+        paa_cookie: None,
         sspi_backend: crate::GwSspiBackend::Sspi,
         send_channel_binding: true,
         server: "server.test".to_owned(),
@@ -1097,8 +1098,11 @@ async fn authenticated_rdg_request(
 ) -> Result<AuthenticatedRdgResponse, Error> {
     let mut http_auth: Option<GatewayHttpAuth> = None;
     let mut session_authentication = requested_session_authentication.unwrap_or_default();
-    let mut authorization =
-        (session_authentication == GwSessionAuthentication::NtlmSspi).then(|| "SSPI_NTLM".to_owned());
+    let mut authorization = match session_authentication {
+        GwSessionAuthentication::NtlmSspi => Some("SSPI_NTLM".to_owned()),
+        GwSessionAuthentication::Paa => Some("PAA".to_owned()),
+        GwSessionAuthentication::Http => None,
+    };
     let mut use_basic = false;
     const MAX_AUTH_ROUNDS: usize = 8;
 
@@ -1135,7 +1139,10 @@ async fn authenticated_rdg_request(
             });
         }
 
-        if requested_session_authentication == Some(GwSessionAuthentication::NtlmSspi) {
+        if matches!(
+            requested_session_authentication,
+            Some(GwSessionAuthentication::NtlmSspi | GwSessionAuthentication::Paa)
+        ) {
             let status = response.status();
             drain_response_body(response.into_body(), "drain rdg extended authentication body").await?;
             return Err(Error::new(
@@ -1169,6 +1176,15 @@ async fn authenticated_rdg_request(
             .filter(|_| context.target.send_channel_binding)
             .map(<[u8]>::to_vec);
         let step = if requested_session_authentication.is_none()
+            && http_auth.is_none()
+            && context.target.paa_cookie.is_some()
+            && challenges
+                .iter()
+                .any(|challenge| split_auth_challenge(challenge, "PAA").is_some())
+        {
+            session_authentication = GwSessionAuthentication::Paa;
+            AuthStep::Continue("PAA".to_owned())
+        } else if requested_session_authentication.is_none()
             && http_auth.is_none()
             && smart_card.is_none()
             && challenges

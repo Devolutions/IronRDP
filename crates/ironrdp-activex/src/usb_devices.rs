@@ -1,7 +1,13 @@
 use ironrdp_rdpeusb_native::{LocalUsbDevice, UsbDeviceMatch, UsbRedirectionConfig};
 
 use super::*;
-use crate::mstsc::{IMsRdpDevice, IMsRdpDevice_Impl};
+use crate::mstsc::{
+    IMsRdpDevice, IMsRdpDevice_Impl, IMsRdpDeviceCollectionV2, IMsRdpDeviceCollectionV2_Impl, IMsRdpDeviceV2,
+    IMsRdpDeviceV2_Impl,
+};
+
+/// Standard Windows USB device setup class GUID (`GUID_DEVCLASS_USB`).
+const GUID_DEVCLASS_USB: &str = "{36fc9e60-c465-11cf-8056-444553540000}";
 
 #[derive(Default)]
 pub(super) struct UsbCatalog {
@@ -135,7 +141,7 @@ pub(super) unsafe extern "system" fn advanced_get_redirect_devices(this: *mut c_
     .map_or_else(|error| error.code(), |_| S_OK)
 }
 
-#[implement(IMsRdpDevice)]
+#[implement(IMsRdpDevice, IMsRdpDeviceV2)]
 struct Device {
     _lifetime: ServerObjectLifetime,
     entry: Rc<UsbEntry>,
@@ -195,7 +201,45 @@ impl IMsRdpDevice_Impl for Device_Impl {
     }
 }
 
-#[implement(IMsRdpDeviceCollection)]
+impl IMsRdpDeviceV2_Impl for Device_Impl {
+    unsafe fn get_DeviceText(&self, text: BstrOut) -> Result<()> {
+        let device = self.entry.device.borrow();
+        let label = device
+            .product
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .or_else(|| device.manufacturer.as_deref().filter(|name| !name.is_empty()))
+            .unwrap_or(&self.entry.instance_id);
+        write_bstr(text, label)
+    }
+
+    unsafe fn get_IsUSBDevice(&self, is_usb: *mut i16) -> Result<()> {
+        write_out(is_usb, VARIANT_TRUE.0)
+    }
+
+    unsafe fn get_IsCompositeDevice(&self, is_composite: *mut i16) -> Result<()> {
+        let composite = self.entry.device.borrow().identity.interface_classes.len() > 1;
+        write_out(is_composite, if composite { VARIANT_TRUE.0 } else { VARIANT_FALSE.0 })
+    }
+
+    unsafe fn get_DriveLetterBitmap(&self, bitmap: *mut u32) -> Result<()> {
+        write_out(bitmap, 0)
+    }
+
+    unsafe fn get_CmDeviceInstance(&self, instance: *mut u32) -> Result<()> {
+        write_out(instance, 0)
+    }
+
+    unsafe fn get_IsOptionalDevice(&self, is_optional: *mut i16) -> Result<()> {
+        write_out(is_optional, VARIANT_FALSE.0)
+    }
+
+    unsafe fn get_CmClassGuid(&self, class_guid: BstrOut) -> Result<()> {
+        write_bstr(class_guid, GUID_DEVCLASS_USB)
+    }
+}
+
+#[implement(IMsRdpDeviceCollection, IMsRdpDeviceCollectionV2)]
 pub(super) struct DeviceCollection {
     _lifetime: ServerObjectLifetime,
     settings: Rc<RefCell<CompatibilitySettings>>,
@@ -269,6 +313,46 @@ impl IMsRdpDeviceCollection_Impl for DeviceCollection_Impl {
             count,
             u32::try_from(catalog.entries.len()).map_err(|_| Error::from_hresult(E_FAIL))?,
         )
+    }
+}
+
+impl IMsRdpDeviceCollectionV2_Impl for DeviceCollection_Impl {
+    unsafe fn AddDeviceByInstanceId(&self, device_type: i32, instance_id: Bstr) -> Result<()> {
+        if device_type != 0 {
+            return Err(Error::from_hresult(E_NOTIMPL));
+        }
+        if self.state.get() != ConnectionState::Disconnected || self.settings.borrow().connection_settings_sealed {
+            return Err(Error::from_hresult(E_NOTIMPL));
+        }
+        let instance_id = string_from_bstr(instance_id)?;
+        if instance_id.is_empty() || instance_id.contains('\0') {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        let settings = self.settings.borrow();
+        let mut catalog = settings.usb_catalog.borrow_mut();
+        catalog.ensure_initialized()?;
+        let entry = catalog
+            .known
+            .get(&instance_id.to_ascii_uppercase())
+            .filter(|entry| entry.present.get())
+            .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
+        if !(UsbRedirectionConfig {
+            devices: vec![UsbDeviceMatch::InstanceId(entry.instance_id.clone())],
+            ..UsbRedirectionConfig::default()
+        })
+        .redirect_at_connect(&entry.device.borrow().identity)
+        {
+            return Err(Error::from_hresult(E_NOTIMPL));
+        }
+        entry.selected.set(true);
+        Ok(())
+    }
+
+    unsafe fn RedirectNow(&self, device_type: i32) -> Result<()> {
+        if device_type != 0 || self.state.get() != ConnectionState::Disconnected {
+            return Err(Error::from_hresult(E_NOTIMPL));
+        }
+        Ok(())
     }
 }
 
@@ -528,5 +612,64 @@ mod tests {
         assert!(settings.borrow().usb_catalog.borrow().configuration().is_none());
         assert_eq!(unsafe { advanced_get_redirect_devices(this, &mut enabled) }, S_OK);
         assert_eq!(enabled, VARIANT_FALSE.0);
+    }
+
+    #[test]
+    fn device_v2_and_collection_v2_match_mstscax_contract() {
+        // oracle: reference mstscax.dll CMsRdpDevice / CMsRdpDeviceCollection V2 interfaces.
+        let id = r"USB\VID_1234&PID_5678\COMPOSITE";
+        let mut dev = local_device(id, 0xff);
+        dev.identity.interface_classes = vec![0xff, 0x08];
+        let (coll, settings, _state) = collection(vec![dev]);
+        let coll_v2 = coll
+            .cast::<IMsRdpDeviceCollectionV2>()
+            .expect("IMsRdpDeviceCollectionV2");
+
+        let bstr_id = BSTR::from(id);
+        assert_eq!(
+            unsafe { coll_v2.AddDeviceByInstanceId(1, bstr_id.as_ptr()) }
+                .expect_err("non-zero device type")
+                .code(),
+            E_NOTIMPL
+        );
+        unsafe { coll_v2.AddDeviceByInstanceId(0, bstr_id.as_ptr()) }.expect("select USB device");
+        assert!(settings.borrow().usb_catalog.borrow().configuration().is_some());
+        unsafe { coll_v2.RedirectNow(0) }.expect("redirect now while disconnected");
+        assert_eq!(
+            unsafe { coll_v2.RedirectNow(1) }
+                .expect_err("non-zero device type")
+                .code(),
+            E_NOTIMPL
+        );
+
+        let device = by_index(&coll, 0);
+        let device_v2 = device.cast::<IMsRdpDeviceV2>().expect("IMsRdpDeviceV2");
+        let (mut is_usb, mut is_composite, mut is_optional) = (0i16, 0i16, 0i16);
+        let (mut bitmap, mut cm_inst) = (99u32, 99u32);
+        let (mut text, mut class_guid) = (ptr::null(), ptr::null());
+        unsafe {
+            device_v2.get_IsUSBDevice(&mut is_usb).expect("is usb");
+            device_v2
+                .get_IsCompositeDevice(&mut is_composite)
+                .expect("is composite");
+            device_v2.get_IsOptionalDevice(&mut is_optional).expect("is optional");
+            device_v2.get_DriveLetterBitmap(&mut bitmap).expect("drive bitmap");
+            device_v2.get_CmDeviceInstance(&mut cm_inst).expect("cm instance");
+            device_v2.get_DeviceText(&mut text).expect("device text");
+            device_v2.get_CmClassGuid(&mut class_guid).expect("class guid");
+        }
+        assert_eq!(is_usb, VARIANT_TRUE.0);
+        assert_eq!(is_composite, VARIANT_TRUE.0);
+        assert_eq!(is_optional, VARIANT_FALSE.0);
+        assert_eq!(bitmap, 0);
+        assert_eq!(cm_inst, 0);
+        assert_eq!(
+            String::try_from(&unsafe { BSTR::from_raw(text) }).expect("UTF-16 text"),
+            "Test USB peripheral"
+        );
+        assert_eq!(
+            String::try_from(&unsafe { BSTR::from_raw(class_guid) }).expect("UTF-16 class GUID"),
+            GUID_DEVCLASS_USB
+        );
     }
 }

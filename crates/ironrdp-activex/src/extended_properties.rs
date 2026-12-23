@@ -101,6 +101,48 @@ pub(super) const MSTSCAX_GET_ONLY_PROPERTY_NAMES: &[&str] = &[
     "UDPTransportConnected",
 ];
 
+const ALLOWED_PROTOCOL_TLS: u32 = 0x01;
+const ALLOWED_PROTOCOL_CREDSSP: u32 = 0x0A;
+const ALLOWED_PROTOCOL_RDSTLS: u32 = 0x04;
+const ALLOWED_PROTOCOL_RDS_AAD: u32 = 0x10;
+
+/// Parsed `IMsRdpExtendedSettings["allowed security protocols"]` policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AllowedSecurityProtocols {
+    pub(super) raw: String,
+    pub(super) mask: u32,
+}
+
+fn parse_allowed_security_protocols(value: &str) -> Result<AllowedSecurityProtocols> {
+    if value.encode_utf16().count() > 256 {
+        return Err(Error::new(
+            E_INVALIDARG,
+            "allowed security protocols exceeds 256 UTF-16 code units",
+        ));
+    }
+    let mask = if value == "*" {
+        u32::MAX
+    } else {
+        let mut mask = 0u32;
+        for token in value.split(';').filter(|token| !token.is_empty()) {
+            if token.eq_ignore_ascii_case("TLS") {
+                mask |= ALLOWED_PROTOCOL_TLS;
+            } else if token.eq_ignore_ascii_case("CredSSP") {
+                mask |= ALLOWED_PROTOCOL_CREDSSP;
+            } else if token.eq_ignore_ascii_case("RDSTLS") {
+                mask |= ALLOWED_PROTOCOL_RDSTLS;
+            } else if token.eq_ignore_ascii_case("RDS AAD Auth") {
+                mask |= ALLOWED_PROTOCOL_RDS_AAD;
+            }
+        }
+        mask
+    };
+    Ok(AllowedSecurityProtocols {
+        raw: value.to_owned(),
+        mask,
+    })
+}
+
 /// Settings from mstscax extended property names that have no AdvancedSettings counterpart.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ExtendedSettings {
@@ -136,6 +178,48 @@ pub(super) struct ExtendedSettings {
     pub(super) mouse_jiggler: bool,
     pub(super) jiggler_seconds: u32,
     pub(super) jiggler_method: u32,
+    pub(super) enable_rds_aad_auth: bool,
+    pub(super) ignore_cursors: bool,
+    pub(super) host_pool_id: String,
+    pub(super) arm_path: String,
+    pub(super) workspace_id: String,
+    pub(super) aad_tenant_id: String,
+    pub(super) wvd_endpoint_pool: String,
+    pub(super) rdmi_resource_provider: String,
+    pub(super) rdmi_diagnostics_url: String,
+    pub(super) rdmi_eh_discovery_url: String,
+    pub(super) disable_h264_hardware_decode: bool,
+    pub(super) enable_media_optimizations: bool,
+    pub(super) hv_socket_enabled: bool,
+    pub(super) hv_socket_service_id: String,
+    pub(super) redirect_text_processing: bool,
+    pub(super) redirect_multiple_audio_devices: bool,
+    pub(super) sync_server_default_audio_device: bool,
+    pub(super) enable_core_input: bool,
+    pub(super) endpoint_fed_auth: bool,
+    pub(super) gateway_certificate_logon_authority: String,
+    pub(super) use_urcp: bool,
+    pub(super) suspend_heartbeat_check: bool,
+    pub(super) connection_bar_show_quality_button: bool,
+    pub(super) show_session_diagnostics: bool,
+    pub(super) request_use_new_output_presenter: bool,
+    pub(super) wslg_mode_enabled: bool,
+    pub(super) wslg_shared_memory_path: String,
+    pub(super) app_container_id: String,
+    pub(super) enable_vail_monitor_config: bool,
+    pub(super) uia_cross_machine_services: bool,
+    pub(super) uia_remote_machine_id: String,
+    pub(super) remote_application_app_id: String,
+    pub(super) remote_application_file: String,
+    pub(super) enable_zoom: bool,
+    pub(super) disable_touchpad_app_gesture_remoting: bool,
+    pub(super) disable_touchpad_global_gesture_remoting: bool,
+    pub(super) printing_progress_mode: u32,
+    pub(super) hidef_remote_app_container_guid: String,
+    pub(super) multipen_remoting_supported: bool,
+    pub(super) remote_app_mouse_move_inject: bool,
+    pub(super) redirection_warning_dialog_version: u32,
+    pub(super) allowed_security_protocols: Option<AllowedSecurityProtocols>,
 }
 
 impl Default for ExtendedSettings {
@@ -162,6 +246,48 @@ impl Default for ExtendedSettings {
             mouse_jiggler: false,
             jiggler_seconds: 60,
             jiggler_method: 0,
+            enable_rds_aad_auth: false,
+            ignore_cursors: false,
+            host_pool_id: String::new(),
+            arm_path: String::new(),
+            workspace_id: String::new(),
+            aad_tenant_id: String::new(),
+            wvd_endpoint_pool: String::new(),
+            rdmi_resource_provider: String::new(),
+            rdmi_diagnostics_url: String::new(),
+            rdmi_eh_discovery_url: String::new(),
+            disable_h264_hardware_decode: false,
+            enable_media_optimizations: false,
+            hv_socket_enabled: false,
+            hv_socket_service_id: String::new(),
+            redirect_text_processing: false,
+            redirect_multiple_audio_devices: false,
+            sync_server_default_audio_device: false,
+            enable_core_input: false,
+            endpoint_fed_auth: false,
+            gateway_certificate_logon_authority: String::new(),
+            use_urcp: false,
+            suspend_heartbeat_check: false,
+            connection_bar_show_quality_button: false,
+            show_session_diagnostics: false,
+            request_use_new_output_presenter: false,
+            wslg_mode_enabled: false,
+            wslg_shared_memory_path: String::new(),
+            app_container_id: String::new(),
+            enable_vail_monitor_config: false,
+            uia_cross_machine_services: false,
+            uia_remote_machine_id: String::new(),
+            remote_application_app_id: String::new(),
+            remote_application_file: String::new(),
+            enable_zoom: false,
+            disable_touchpad_app_gesture_remoting: false,
+            disable_touchpad_global_gesture_remoting: false,
+            printing_progress_mode: 0,
+            hidef_remote_app_container_guid: String::new(),
+            multipen_remoting_supported: false,
+            remote_app_mouse_move_inject: false,
+            redirection_warning_dialog_version: 0,
+            allowed_security_protocols: None,
         }
     }
 }
@@ -173,10 +299,15 @@ impl ExtendedSettings {
         kerberos_config: Option<ironrdp_connector::credssp::KerberosConfig>,
         client_name: &str,
         gateway_endpoint: Option<&str>,
+        allow_delegation_disabled: bool,
     ) -> Result<ConfigBuilder> {
         use ironrdp_connector::credssp::{KdcResolution, KerberosConfig};
 
-        if self.disable_credentials_delegation && !self.restricted_logon && !self.remote_guard_mode.is_enabled() {
+        if self.disable_credentials_delegation
+            && !self.restricted_logon
+            && !self.remote_guard_mode.is_enabled()
+            && !allow_delegation_disabled
+        {
             return Err(Error::new(
                 E_INVALIDARG,
                 "DisableCredentialsDelegation requires RestrictedLogon or RedirectedAuthentication",
@@ -219,6 +350,36 @@ impl ExtendedSettings {
         (self.physical_desktop_width != 0 && self.physical_desktop_height != 0)
             .then_some((self.physical_desktop_width, self.physical_desktop_height))
     }
+
+    /// Applies `allowed security protocols` on top of the explicit `enable_credssp`/`enable_tls` flags.
+    pub(super) fn resolve_security_protocols(
+        &self,
+        enable_credssp: Option<bool>,
+        enable_tls: Option<bool>,
+    ) -> Result<(Option<bool>, Option<bool>)> {
+        let Some(allowed) = &self.allowed_security_protocols else {
+            return Ok((enable_credssp, enable_tls));
+        };
+        if allowed.mask == u32::MAX {
+            return Ok((enable_credssp, enable_tls));
+        }
+        let allow_tls = (allowed.mask & ALLOWED_PROTOCOL_TLS) != 0;
+        let allow_credssp = (allowed.mask & ALLOWED_PROTOCOL_CREDSSP) != 0;
+        if !allow_tls && !allow_credssp {
+            return Err(Error::new(
+                E_NOTIMPL,
+                "allowed security protocols excludes TLS and CredSSP",
+            ));
+        }
+        let credssp = if !allow_credssp {
+            Some(false)
+        } else if !allow_tls {
+            Some(true)
+        } else {
+            enable_credssp
+        };
+        Ok((credssp, Some(true)))
+    }
 }
 
 fn validate_kdc_proxy_url(value: &str) -> Result<url::Url> {
@@ -242,7 +403,25 @@ fn validate_kdc_proxy_url(value: &str) -> Result<url::Url> {
 }
 
 fn kdc_proxy_name_url(value: &str) -> Result<url::Url> {
-    if value.is_empty() || value.contains(['/', '\\', '@', '?', '#']) {
+    if value.is_empty() || value.contains(['\\', '@', '?', '#']) {
+        return Err(Error::new(
+            E_INVALIDARG,
+            "KDC proxy name must be a hostname with an optional port",
+        ));
+    }
+    // MsRdpEx accepts `host:port:path` in addition to `host[:port]` (dll/RdpSettings.cpp).
+    if !value.starts_with('[') {
+        let mut parts = value.splitn(3, ':');
+        if let (Some(host), Some(port), Some(path)) = (parts.next(), parts.next(), parts.next())
+            && !host.is_empty()
+            && port.parse::<u16>().is_ok()
+            && !path.is_empty()
+        {
+            let path = path.trim_start_matches('/');
+            return validate_kdc_proxy_url(&format!("https://{host}:{port}/{path}"));
+        }
+    }
+    if value.contains('/') {
         return Err(Error::new(
             E_INVALIDARG,
             "KDC proxy name must be a hostname with an optional port",
@@ -384,6 +563,15 @@ const MSRDPEX_NAMES: &[&str] = &[
     "NegotiateSecurityLayer",
     "ClearTextPassword",
     "GatewayPassword",
+    "HostPoolId",
+    "armPath",
+    "AADTenantId",
+    "WvdEndpointPool",
+    "RDmiResourceProvider",
+    "RDmiEHDiscoveryUrl",
+    "RedirectMultipleAudioDevices",
+    "SyncServerDefaultAudioDevice",
+    "EnableCoreInput",
 ];
 
 fn validate_server_identity(name: &str) -> Result<()> {
@@ -658,6 +846,291 @@ fn supported_property_put(name: &str) -> Option<PropertyPut> {
                 Ok(())
             })
         },
+        "CorrelationId" => |control, value| {
+            before_connecting(control, |_| {
+                let raw = variant_string(value, ptr::null_mut())?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    control.correlation_id.set(None);
+                    return Ok(());
+                }
+                let inner = trimmed
+                    .strip_prefix('{')
+                    .and_then(|rest| rest.strip_suffix('}'))
+                    .unwrap_or(trimmed);
+                let parsed =
+                    GUID::try_from(inner).map_err(|_| Error::new(E_INVALIDARG, "correlation id must be a GUID"))?;
+                control.correlation_id.set(Some(parsed));
+                Ok(())
+            })
+        },
+        "EnableRdsAadAuth" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.enable_rds_aad_auth = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "IgnoreCursors" => |control, value| {
+            let ignore = variant_bool(value, ptr::null_mut())?;
+            control.compatibility.borrow_mut().extended.ignore_cursors = ignore;
+            if ignore {
+                control.replace_pointer(crate::cursor::Pointer::Default);
+            }
+            Ok(())
+        },
+        "HostPoolId" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.host_pool_id = variant_string(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "armPath" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.arm_path = variant_string(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "Workspace Id" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.workspace_id = variant_string(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "AADTenantId" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.aad_tenant_id = variant_string(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "WvdEndpointPool" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.wvd_endpoint_pool = variant_string(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "RDmiResourceProvider" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.rdmi_resource_provider = variant_string(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "RDmiDiagnosticsUrl" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.rdmi_diagnostics_url = variant_string(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "RDmiEHDiscoveryUrl" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.rdmi_eh_discovery_url = variant_string(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "DisableH264HardwareDecode" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.disable_h264_hardware_decode = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "EnableMediaOptimizations" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.enable_media_optimizations = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "HvSocketEnabled" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.hv_socket_enabled = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "HvSocketServiceId" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.hv_socket_service_id =
+                    validate_activex_extended_string(variant_string(value, ptr::null_mut())?)?;
+                Ok(())
+            })
+        },
+        "RedirectTextProcessing" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.redirect_text_processing = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "RedirectMultipleAudioDevices" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.redirect_multiple_audio_devices = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "SyncServerDefaultAudioDevice" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.sync_server_default_audio_device = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "EnableCoreInput" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.enable_core_input = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "EndpointFedAuth" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.endpoint_fed_auth = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "GatewayCertificateLogonAuthority" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.gateway_certificate_logon_authority =
+                    validate_activex_extended_string(variant_string(value, ptr::null_mut())?)?;
+                Ok(())
+            })
+        },
+        "UseURCP" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.use_urcp = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "SuspendHeartbeatCheck" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.suspend_heartbeat_check = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "ConnectionBarShowQualityButton" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.connection_bar_show_quality_button = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "ShowSessionDiagnostics" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.show_session_diagnostics = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "RequestUseNewOutputPresenter" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.request_use_new_output_presenter = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "WslgModeEnabled" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.wslg_mode_enabled = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "WslgSharedMemoryPath" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.wslg_shared_memory_path =
+                    validate_activex_extended_string(variant_string(value, ptr::null_mut())?)?;
+                Ok(())
+            })
+        },
+        "AppContainerID" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.app_container_id =
+                    validate_activex_extended_string(variant_string(value, ptr::null_mut())?)?;
+                Ok(())
+            })
+        },
+        "EnableVailMonitorConfig" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.enable_vail_monitor_config = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "UiaCrossMachineServices" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.uia_cross_machine_services = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "UiaRemoteMachineId" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.uia_remote_machine_id =
+                    validate_activex_extended_string(variant_string(value, ptr::null_mut())?)?;
+                Ok(())
+            })
+        },
+        "RemoteApplicationAppID" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.remote_application_app_id =
+                    validate_activex_extended_string(variant_string(value, ptr::null_mut())?)?;
+                Ok(())
+            })
+        },
+        "RemoteApplicationFile" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.remote_application_file =
+                    validate_activex_extended_string(variant_string(value, ptr::null_mut())?)?;
+                Ok(())
+            })
+        },
+        "EnableZoom" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.enable_zoom = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "DisableTouchpadAppGestureRemoting" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.disable_touchpad_app_gesture_remoting = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "DisableTouchpadGlobalGestureRemoting" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.disable_touchpad_global_gesture_remoting = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "PrintingProgressMode" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.printing_progress_mode = variant_u32(value)?;
+                Ok(())
+            })
+        },
+        "HiDefRemoteAppContainerGUID" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.hidef_remote_app_container_guid =
+                    validate_activex_extended_string(variant_string(value, ptr::null_mut())?)?;
+                Ok(())
+            })
+        },
+        "MultipenRemotingSupported" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.multipen_remoting_supported = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "RemoteAppMouseMoveInject" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.remote_app_mouse_move_inject = variant_bool(value, ptr::null_mut())?;
+                Ok(())
+            })
+        },
+        "RedirectionWarningDialogVersion" => |control, value| {
+            before_connecting(control, |compatibility| {
+                compatibility.extended.redirection_warning_dialog_version = variant_u32(value)?;
+                Ok(())
+            })
+        },
+        "allowed security protocols" => |control, value| {
+            before_connecting(control, |compatibility| {
+                let raw = variant_string(value, ptr::null_mut())?;
+                compatibility.extended.allowed_security_protocols = if raw.is_empty() {
+                    None
+                } else {
+                    Some(parse_allowed_security_protocols(&raw)?)
+                };
+                Ok(())
+            })
+        },
         _ => return None,
     };
     Some(apply)
@@ -721,15 +1194,71 @@ pub(super) fn get_property(control: &Control, name: &str, value: *mut VARIANT) -
         "DisableAutoReconnectComponent" => variant_bool_value(extended.disable_auto_reconnect),
         "EnableLocationRedirection" => variant_bool_value(extended.enable_location_redirection),
         "SelectedMonitors" => variant_bstr(format_selected_monitors(&extended.selected_monitors)),
+        "EnableRdsAadAuth" => variant_bool_value(extended.enable_rds_aad_auth),
+        "IgnoreCursors" => variant_bool_value(extended.ignore_cursors),
+        "HostPoolId" => variant_bstr(extended.host_pool_id.clone()),
+        "armPath" => variant_bstr(extended.arm_path.clone()),
+        "Workspace Id" => variant_bstr(extended.workspace_id.clone()),
+        "AADTenantId" => variant_bstr(extended.aad_tenant_id.clone()),
+        "WvdEndpointPool" => variant_bstr(extended.wvd_endpoint_pool.clone()),
+        "RDmiResourceProvider" => variant_bstr(extended.rdmi_resource_provider.clone()),
+        "RDmiDiagnosticsUrl" => variant_bstr(extended.rdmi_diagnostics_url.clone()),
+        "RDmiEHDiscoveryUrl" => variant_bstr(extended.rdmi_eh_discovery_url.clone()),
+        "DisableH264HardwareDecode" => variant_bool_value(extended.disable_h264_hardware_decode),
+        "EnableMediaOptimizations" => variant_bool_value(extended.enable_media_optimizations),
+        "HvSocketEnabled" => variant_bool_value(extended.hv_socket_enabled),
+        "HvSocketServiceId" => variant_bstr(extended.hv_socket_service_id.clone()),
+        "RedirectTextProcessing" => variant_bool_value(extended.redirect_text_processing),
+        "RedirectMultipleAudioDevices" => variant_bool_value(extended.redirect_multiple_audio_devices),
+        "SyncServerDefaultAudioDevice" => variant_bool_value(extended.sync_server_default_audio_device),
+        "EnableCoreInput" => variant_bool_value(extended.enable_core_input),
+        "EndpointFedAuth" => variant_bool_value(extended.endpoint_fed_auth),
+        "GatewayCertificateLogonAuthority" => variant_bstr(extended.gateway_certificate_logon_authority.clone()),
+        "UseURCP" => variant_bool_value(extended.use_urcp),
+        "SuspendHeartbeatCheck" => variant_bool_value(extended.suspend_heartbeat_check),
+        "ConnectionBarShowQualityButton" => variant_bool_value(extended.connection_bar_show_quality_button),
+        "ShowSessionDiagnostics" => variant_bool_value(extended.show_session_diagnostics),
+        "RequestUseNewOutputPresenter" => variant_bool_value(extended.request_use_new_output_presenter),
+        "WslgModeEnabled" => variant_bool_value(extended.wslg_mode_enabled),
+        "WslgSharedMemoryPath" => variant_bstr(extended.wslg_shared_memory_path.clone()),
+        "AppContainerID" => variant_bstr(extended.app_container_id.clone()),
+        "EnableVailMonitorConfig" => variant_bool_value(extended.enable_vail_monitor_config),
+        "UiaCrossMachineServices" => variant_bool_value(extended.uia_cross_machine_services),
+        "UiaRemoteMachineId" => variant_bstr(extended.uia_remote_machine_id.clone()),
+        "RemoteApplicationAppID" => variant_bstr(extended.remote_application_app_id.clone()),
+        "RemoteApplicationFile" => variant_bstr(extended.remote_application_file.clone()),
+        "EnableZoom" => variant_bool_value(extended.enable_zoom),
+        "DisableTouchpadAppGestureRemoting" => variant_bool_value(extended.disable_touchpad_app_gesture_remoting),
+        "DisableTouchpadGlobalGestureRemoting" => variant_bool_value(extended.disable_touchpad_global_gesture_remoting),
+        "PrintingProgressMode" => variant_u32_out(extended.printing_progress_mode),
+        "HiDefRemoteAppContainerGUID" => variant_bstr(extended.hidef_remote_app_container_guid.clone()),
+        "MultipenRemotingSupported" => variant_bool_value(extended.multipen_remoting_supported),
+        "RemoteAppMouseMoveInject" => variant_bool_value(extended.remote_app_mouse_move_inject),
+        "RedirectionWarningDialogVersion" => variant_u32_out(extended.redirection_warning_dialog_version),
+        "allowed security protocols" => variant_bstr(
+            extended
+                .allowed_security_protocols
+                .as_ref()
+                .map(|allowed| allowed.raw.clone())
+                .unwrap_or_default(),
+        ),
         "RailMode" => variant_bool_value(control.remote_application.borrow().enabled),
         // Like mstscax, zero until the server reports the session with a completed logon, and kept
         // after a disconnect.
         "RemoteSessionId" => variant_u32_out(control.remote_session_id.get()),
-        "EnableFrameBufferRedirection" => variant_bool_value(compatibility.vmconnect.framebuffer_redirection),
-        "UDPTransportConnected" if compatibility.udp_transport && control.state.get() == ConnectionState::Connected => {
-            return Some(write_out(value, VARIANT::default()).and_then(|()| Err(Error::from_hresult(E_NOTIMPL))));
+        "CorrelationId" => {
+            let Ok(id) = control.correlation_id() else {
+                return Some(Err(Error::from_hresult(E_FAIL)));
+            };
+            variant_bstr(format!("{{{id:?}}}").to_ascii_lowercase())
         }
-        "UDPTransportConnected" => variant_bool_value(false),
+        "EnableFrameBufferRedirection" => variant_bool_value(compatibility.vmconnect.framebuffer_redirection),
+        "TSGTransportIsUsed" => variant_bool_value(
+            control.using_gateway_transport.get() && control.state.get() == ConnectionState::Connected,
+        ),
+        "UDPTransportConnected" => variant_bool_value(
+            control.udp_transport_connected.get() && control.state.get() == ConnectionState::Connected,
+        ),
         _ => return None,
     };
     drop(compatibility);
@@ -813,7 +1342,7 @@ mod tests {
             .compatibility
             .borrow()
             .extended
-            .apply_authentication(authentication_builder(), None, "client.example.test", None)
+            .apply_authentication(authentication_builder(), None, "client.example.test", None, false)
             .expect("apply Restricted Admin")
             .build()
             .expect("valid Restricted Admin configuration");
@@ -829,7 +1358,7 @@ mod tests {
             .compatibility
             .borrow()
             .extended
-            .apply_authentication(authentication_builder(), None, "client.example.test", None)
+            .apply_authentication(authentication_builder(), None, "client.example.test", None, false)
             .expect("apply Remote Credential Guard")
             .build()
             .expect("valid Remote Credential Guard configuration");
@@ -847,10 +1376,20 @@ mod tests {
             .compatibility
             .borrow()
             .extended
-            .apply_authentication(authentication_builder(), None, "client.example.test", None)
+            .apply_authentication(authentication_builder(), None, "client.example.test", None, false)
             .err()
             .expect("ordinary CredSSP would delegate credentials");
         assert_eq!(error.code(), E_INVALIDARG);
+
+        // oracle: RDM Hyper-V VMConnect sets DisableCredentialsDelegation=true with implicit current-user auth.
+        control
+            .compatibility
+            .borrow()
+            .extended
+            .apply_authentication(authentication_builder(), None, "client.example.test", None, true)
+            .expect("VMConnect current-user auth allows DisableCredentialsDelegation")
+            .build()
+            .expect("valid configuration");
     }
 
     #[test]
@@ -864,7 +1403,7 @@ mod tests {
                 .compatibility
                 .borrow()
                 .extended
-                .apply_authentication(authentication_builder(), None, "client.example.test", None)
+                .apply_authentication(authentication_builder(), None, "client.example.test", None, false)
                 .expect("defer mode validation to the client")
                 .build()
                 .is_err()
@@ -881,6 +1420,7 @@ mod tests {
                     None,
                     "client.example.test",
                     None,
+                    false,
                 )
                 .expect("defer TLS policy validation to the client")
                 .build()
@@ -919,7 +1459,13 @@ mod tests {
         )
         .expect("valid RPC Kerberos configuration");
         let config = ExtendedSettings::default()
-            .apply_authentication(authentication_builder(), Some(kerberos), "client.example.test", None)
+            .apply_authentication(
+                authentication_builder(),
+                Some(kerberos),
+                "client.example.test",
+                None,
+                false,
+            )
             .expect("preserve Kerberos")
             .build()
             .expect("valid Kerberos configuration");
@@ -947,7 +1493,7 @@ mod tests {
             .compatibility
             .borrow()
             .extended
-            .apply_authentication(authentication_builder(), None, "client.example.test", None)
+            .apply_authentication(authentication_builder(), None, "client.example.test", None, false)
             .expect("apply the proxy")
             .build()
             .expect("valid proxy configuration");
@@ -963,7 +1509,7 @@ mod tests {
             .compatibility
             .borrow()
             .extended
-            .apply_authentication(authentication_builder(), None, "client.example.test", None)
+            .apply_authentication(authentication_builder(), None, "client.example.test", None, false)
             .expect("fall back to the proxy name")
             .build()
             .expect("valid proxy configuration");
@@ -986,7 +1532,13 @@ mod tests {
             .compatibility
             .borrow()
             .extended
-            .apply_authentication(authentication_builder(), Some(kerberos), "client.example.test", None)
+            .apply_authentication(
+                authentication_builder(),
+                Some(kerberos),
+                "client.example.test",
+                None,
+                false,
+            )
             .expect("merge the proxy")
             .build()
             .expect("valid Kerberos configuration");
@@ -997,6 +1549,28 @@ mod tests {
         };
         assert_eq!(url.as_str(), "https://kdc.example.test/KdcProxy");
         assert_eq!(get_string(&control, "KDCProxyName"), "kdc.example.test");
+
+        // oracle: reference MsRdpEx dll/RdpSettings.cpp accepts host:port:path in KDCProxyName.
+        put(
+            &control,
+            "KDCProxyName",
+            variant_bstr("kdc.example.test:8443:custom/KdcProxy".to_owned()),
+        )
+        .expect("accept MsRdpEx host:port:path");
+        let config = control
+            .compatibility
+            .borrow()
+            .extended
+            .apply_authentication(authentication_builder(), None, "client.example.test", None, false)
+            .expect("apply host:port:path proxy")
+            .build()
+            .expect("valid host:port:path configuration");
+        let KdcResolution::KdcUrl(Some(url)) =
+            &config.kerberos_config().expect("Kerberos is configured").kdc_resolution
+        else {
+            panic!("host:port:path proxy is configured");
+        };
+        assert_eq!(url.as_str(), "https://kdc.example.test:8443/custom/KdcProxy");
     }
 
     #[test]
@@ -1009,7 +1583,7 @@ mod tests {
             .compatibility
             .borrow()
             .extended
-            .apply_authentication(authentication_builder(), None, "client.example.test", None)
+            .apply_authentication(authentication_builder(), None, "client.example.test", None, false)
             .err()
             .expect("no gateway is configured");
         assert_eq!(error.code(), E_INVALIDARG);
@@ -1022,6 +1596,7 @@ mod tests {
                 None,
                 "client.example.test",
                 Some("gateway.example.test:4443"),
+                false,
             )
             .expect("use the gateway")
             .build()
@@ -1056,6 +1631,7 @@ mod tests {
                 None,
                 "client.example.test",
                 Some("gateway.example.test"),
+                false,
             )
             .unwrap()
             .build()
@@ -1075,7 +1651,7 @@ mod tests {
             .compatibility
             .borrow()
             .extended
-            .apply_authentication(authentication_builder(), None, "client.example.test", None)
+            .apply_authentication(authentication_builder(), None, "client.example.test", None, false)
             .unwrap()
             .build()
             .unwrap();
@@ -1410,5 +1986,293 @@ mod tests {
             Some("wasapi:{0.0.1.00000000}.{guid}")
         );
         assert_eq!(audio_device_selector("Headset").as_deref(), Some("Headset"));
+    }
+
+    #[test]
+    fn correlation_id_and_tsg_transport_properties_track_session_state() {
+        // oracle: reference mstscax.dll IMsRdpExtendedSettings CorrelationId and TSGTransportIsUsed.
+        let control = Control::new();
+        assert!(!get_bool(&control, "TSGTransportIsUsed"));
+        control.using_gateway_transport.set(true);
+        assert!(!get_bool(&control, "TSGTransportIsUsed"));
+        control.state.set(ConnectionState::Connected);
+        assert!(get_bool(&control, "TSGTransportIsUsed"));
+        control.state.set(ConnectionState::Disconnected);
+
+        put(
+            &control,
+            "CorrelationId",
+            variant_bstr("{12345678-1234-1234-1234-1234567890ab}".to_owned()),
+        )
+        .expect("set CorrelationId");
+        assert_eq!(
+            get_string(&control, "CorrelationId"),
+            "{12345678-1234-1234-1234-1234567890ab}"
+        );
+        assert_eq!(
+            control.correlation_id().expect("read GUID"),
+            GUID::try_from("12345678-1234-1234-1234-1234567890ab").expect("valid GUID")
+        );
+        let invalid = put(&control, "CorrelationId", variant_bstr("not-a-guid".to_owned())).unwrap_err();
+        assert_eq!(invalid.code(), E_INVALIDARG);
+    }
+
+    #[test]
+    fn allowed_security_protocols_and_live_udp_transport_state_match_mstscax() {
+        // oracle: reference mstscax.dll CTSX224Filter::GetAllowedSecurityProtocols and UDPTransportConnected.
+        let control = Control::new();
+        assert_eq!(get_string(&control, "allowed security protocols"), "");
+
+        put(&control, "allowed security protocols", variant_bstr("TLS".to_owned())).expect("TLS only");
+        assert_eq!(
+            control
+                .compatibility
+                .borrow()
+                .extended
+                .resolve_security_protocols(None, None)
+                .expect("resolve TLS"),
+            (Some(false), Some(true))
+        );
+
+        put(
+            &control,
+            "allowed security protocols",
+            variant_bstr("CredSSP".to_owned()),
+        )
+        .expect("CredSSP only");
+        assert_eq!(
+            control
+                .compatibility
+                .borrow()
+                .extended
+                .resolve_security_protocols(Some(false), None)
+                .expect("resolve CredSSP"),
+            (Some(true), Some(true))
+        );
+
+        put(
+            &control,
+            "allowed security protocols",
+            variant_bstr("RDSTLS".to_owned()),
+        )
+        .expect("store RDSTLS");
+        assert_eq!(
+            control
+                .compatibility
+                .borrow()
+                .extended
+                .resolve_security_protocols(None, None)
+                .expect_err("RDSTLS-only unsupported")
+                .code(),
+            E_NOTIMPL
+        );
+
+        put(&control, "allowed security protocols", variant_bstr("*".to_owned())).expect("wildcard");
+        assert_eq!(
+            control
+                .compatibility
+                .borrow()
+                .extended
+                .resolve_security_protocols(Some(false), Some(true))
+                .expect("wildcard preserves explicit flags"),
+            (Some(false), Some(true))
+        );
+
+        let too_long = put(&control, "allowed security protocols", variant_bstr("A".repeat(257))).unwrap_err();
+        assert_eq!(too_long.code(), E_INVALIDARG);
+
+        control.state.set(ConnectionState::Connected);
+        control.connection_generation.set(3);
+        assert!(!get_bool(&control, "UDPTransportConnected"));
+        control
+            .events
+            .events
+            .lock()
+            .expect("event queue")
+            .push(WorkerEvent::UdpTransportConnected {
+                generation: 3,
+                connected: true,
+            });
+        control.dispatch_pending_events();
+        assert!(get_bool(&control, "UDPTransportConnected"));
+        control
+            .events
+            .events
+            .lock()
+            .expect("event queue")
+            .push(WorkerEvent::UdpTransportConnected {
+                generation: 3,
+                connected: false,
+            });
+        control.dispatch_pending_events();
+        assert!(!get_bool(&control, "UDPTransportConnected"));
+    }
+
+    #[test]
+    fn avd_rdmi_core_properties_and_ignore_cursors_round_trip() {
+        // oracle: RDM FreEmbeddedRDP.cs CoreProperties AVD/RDMI properties and reference mstscax.dll IgnoreCursors.
+        let control = Control::new();
+        put(&control, "HostPoolId", variant_bstr("hp-123".to_owned())).expect("HostPoolId");
+        put(&control, "armPath", variant_bstr("/subscriptions/sub/rg/hp".to_owned())).expect("armPath");
+        put(&control, "Workspace Id", variant_bstr("ws-456".to_owned())).expect("Workspace Id");
+        put(&control, "AADTenantId", variant_bstr("tenant-guid".to_owned())).expect("AADTenantId");
+        put(
+            &control,
+            "WvdEndpointPool",
+            variant_bstr("https://rdweb.wvd.microsoft.com".to_owned()),
+        )
+        .expect("WvdEndpointPool");
+        put(&control, "RDmiResourceProvider", variant_bstr("rdmi".to_owned())).expect("RDmiResourceProvider");
+        put(
+            &control,
+            "RDmiDiagnosticsUrl",
+            variant_bstr("https://diag.example".to_owned()),
+        )
+        .expect("RDmiDiagnosticsUrl");
+        put(
+            &control,
+            "RDmiEHDiscoveryUrl",
+            variant_bstr("https://geo.example".to_owned()),
+        )
+        .expect("RDmiEHDiscoveryUrl");
+        put(&control, "EnableRdsAadAuth", variant_bool_value(true)).expect("EnableRdsAadAuth");
+
+        assert_eq!(get_string(&control, "HostPoolId"), "hp-123");
+        assert_eq!(get_string(&control, "armPath"), "/subscriptions/sub/rg/hp");
+        assert_eq!(get_string(&control, "Workspace Id"), "ws-456");
+        assert_eq!(get_string(&control, "AADTenantId"), "tenant-guid");
+        assert_eq!(
+            get_string(&control, "WvdEndpointPool"),
+            "https://rdweb.wvd.microsoft.com"
+        );
+        assert_eq!(get_string(&control, "RDmiResourceProvider"), "rdmi");
+        assert_eq!(get_string(&control, "RDmiDiagnosticsUrl"), "https://diag.example");
+        assert_eq!(get_string(&control, "RDmiEHDiscoveryUrl"), "https://geo.example");
+        assert!(get_bool(&control, "EnableRdsAadAuth"));
+
+        control.state.set(ConnectionState::Connected);
+        control.replace_pointer(crate::cursor::Pointer::Hidden);
+        assert!(!get_bool(&control, "IgnoreCursors"));
+        put(&control, "IgnoreCursors", variant_bool_value(true)).expect("IgnoreCursors while connected");
+        assert!(get_bool(&control, "IgnoreCursors"));
+        assert!(matches!(*control.pointer.borrow(), crate::cursor::Pointer::Default));
+    }
+
+    #[test]
+    fn media_and_hvsocket_extended_properties_round_trip_and_resolve_transport() {
+        // oracle: reference mstscax.dll IMsRdpExtendedSettings accepts DisableH264HardwareDecode,
+        // EnableMediaOptimizations, HvSocketEnabled, and HvSocketServiceId before connect.
+        let control = Control::new();
+        assert!(!get_bool(&control, "DisableH264HardwareDecode"));
+        assert!(!get_bool(&control, "EnableMediaOptimizations"));
+        assert!(!get_bool(&control, "HvSocketEnabled"));
+        assert_eq!(get_string(&control, "HvSocketServiceId"), "");
+
+        put(&control, "DisableH264HardwareDecode", variant_bool_value(true)).expect("DisableH264HardwareDecode");
+        put(&control, "EnableMediaOptimizations", variant_bool_value(true)).expect("EnableMediaOptimizations");
+        put(&control, "HvSocketEnabled", variant_bool_value(true)).expect("HvSocketEnabled");
+        assert!(get_bool(&control, "DisableH264HardwareDecode"));
+        assert!(get_bool(&control, "EnableMediaOptimizations"));
+        assert!(get_bool(&control, "HvSocketEnabled"));
+
+        let missing_service_id = active_x_transport(&control.settings.borrow(), &control.compatibility.borrow(), None);
+        assert_eq!(
+            missing_service_id.err().expect("missing service id").code(),
+            E_INVALIDARG
+        );
+
+        put(
+            &control,
+            "HvSocketServiceId",
+            variant_bstr("00000d3d-facb-11e6-bd58-64006a7986d3".to_owned()),
+        )
+        .expect("HvSocketServiceId");
+        assert_eq!(
+            get_string(&control, "HvSocketServiceId"),
+            "00000d3d-facb-11e6-bd58-64006a7986d3"
+        );
+        let transport = active_x_transport(&control.settings.borrow(), &control.compatibility.borrow(), None)
+            .expect("HvSocket transport")
+            .expect("transport present");
+        assert!(matches!(
+            transport,
+            ActiveXTransport::HvSocket { ref service_id }
+                if service_id == "00000d3d-facb-11e6-bd58-64006a7986d3"
+        ));
+
+        control.state.set(ConnectionState::Connected);
+        assert_eq!(
+            put(&control, "HvSocketEnabled", variant_bool_value(false))
+                .expect_err("immutable while connected")
+                .code(),
+            E_UNEXPECTED
+        );
+    }
+
+    #[test]
+    fn audio_endpoints_text_input_core_input_and_session_metadata_round_trip() {
+        // oracle: reference mstscax.dll IMsRdpExtendedSettings and Windows App channel toggles.
+        let control = Control::new();
+        for name in [
+            "RedirectTextProcessing",
+            "RedirectMultipleAudioDevices",
+            "SyncServerDefaultAudioDevice",
+            "EnableCoreInput",
+            "EndpointFedAuth",
+            "UseURCP",
+            "SuspendHeartbeatCheck",
+            "ConnectionBarShowQualityButton",
+            "ShowSessionDiagnostics",
+        ] {
+            assert!(!get_bool(&control, name), "{name} defaults false");
+            put(&control, name, variant_bool_value(true)).expect(name);
+            assert!(get_bool(&control, name), "{name} reads true");
+        }
+        put(
+            &control,
+            "GatewayCertificateLogonAuthority",
+            variant_bstr("https://login.microsoftonline.com/common".to_owned()),
+        )
+        .expect("GatewayCertificateLogonAuthority");
+        assert_eq!(
+            get_string(&control, "GatewayCertificateLogonAuthority"),
+            "https://login.microsoftonline.com/common"
+        );
+    }
+
+    #[test]
+    fn rdm_msrdc_wslg_vail_and_uia_extended_properties_round_trip() {
+        // oracle: RDM FreEmbeddedRDP.cs RequestUseNewOutputPresenter and reference mstscax.dll IMsRdpExtendedSettings.
+        let control = Control::new();
+        for name in [
+            "RequestUseNewOutputPresenter",
+            "WslgModeEnabled",
+            "EnableVailMonitorConfig",
+            "UiaCrossMachineServices",
+            "EnableZoom",
+            "DisableTouchpadAppGestureRemoting",
+            "DisableTouchpadGlobalGestureRemoting",
+            "MultipenRemotingSupported",
+            "RemoteAppMouseMoveInject",
+        ] {
+            assert!(!get_bool(&control, name), "{name} defaults false");
+            put(&control, name, variant_bool_value(true)).expect(name);
+            assert!(get_bool(&control, name), "{name} reads true");
+        }
+        for (name, val) in [
+            ("WslgSharedMemoryPath", r"\\wsl$\shared"),
+            ("AppContainerID", "app-container-1"),
+            ("UiaRemoteMachineId", "machine-guid"),
+            ("RemoteApplicationAppID", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
+            ("RemoteApplicationFile", r"C:\docs\readme.txt"),
+            ("HiDefRemoteAppContainerGUID", "{01234567-89ab-cdef-0123-456789abcdef}"),
+        ] {
+            put(&control, name, variant_bstr(val.to_owned())).expect(name);
+            assert_eq!(get_string(&control, name), val);
+        }
+        put(&control, "PrintingProgressMode", variant_u32_out(2)).expect("PrintingProgressMode");
+        assert_eq!(get_u32(&control, "PrintingProgressMode"), 2);
+        put(&control, "RedirectionWarningDialogVersion", variant_u32_out(1)).expect("RedirectionWarningDialogVersion");
+        assert_eq!(get_u32(&control, "RedirectionWarningDialogVersion"), 1);
     }
 }

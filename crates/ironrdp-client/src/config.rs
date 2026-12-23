@@ -118,6 +118,11 @@ impl Default for SspiBackend {
     }
 }
 
+/// Callback invoked with the server's extracted public key bytes after TLS negotiation and before logon.
+///
+/// Returning `false` aborts the connection before credentials are transmitted.
+pub type ServerPublicKeyCallback = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
+
 /// Fully resolved client configuration.
 ///
 /// This is the typed surface consumed by [`crate::rdp::RdpClient`]. Build it with
@@ -142,6 +147,7 @@ pub struct Config {
     pub(crate) direct_stream_gateway_fallback: bool,
     pub(crate) certificate_validation: ironrdp_tls::CertificateValidation,
     pub(crate) certificate_validation_callback: Option<ironrdp_tls::CertificateValidationCallback>,
+    pub(crate) server_public_key_callback: Option<ServerPublicKeyCallback>,
     #[cfg(feature = "entra-auth")]
     pub(crate) entra_auth: Option<Arc<crate::entra::EntraAuthSession>>,
     #[cfg(all(feature = "gateway", feature = "entra-auth"))]
@@ -154,6 +160,11 @@ pub struct Config {
     #[cfg(feature = "vmconnect")]
     /// Hyper-V VM ID when connecting to a VM console (port [`ironrdp_vmconnect::PORT`]).
     pub(crate) vm_id: Option<String>,
+    /// Opaque Preconnection Blob (MS-RDPEPS V2) sent before X.224 on non-VMConnect sessions,
+    /// such as a Devolutions Gateway routing token.
+    ///
+    /// INVARIANT: `Debug` output redacts this field because it may carry a bearer token.
+    pub(crate) preconnection_blob: Option<String>,
     #[cfg(feature = "vmconnect")]
     pub(crate) vmconnect_mode: VmConnectMode,
     #[cfg(all(windows, feature = "vmconnect"))]
@@ -206,6 +217,8 @@ pub struct Config {
     pub(crate) dvc_plugins: Vec<PathBuf>,
     #[cfg(all(windows, feature = "dvc-com-plugin"))]
     pub(crate) dvc_plugin_classes: Vec<(PathBuf, u128)>,
+    #[cfg(all(windows, feature = "dvc-com-plugin"))]
+    pub(crate) dvc_plugin_objects: Vec<ironrdp_dvc_com_plugin::DvcComPluginObject>,
 
     /// Parent HWND for WebAuthn UI prompts (Windows only).
     #[cfg(all(windows, feature = "webauthn"))]
@@ -271,10 +284,20 @@ impl Config {
         self.certificate_validation_callback.as_ref()
     }
 
+    /// Optional callback notified with the server's public key bytes before logon proceeds.
+    pub fn server_public_key_callback(&self) -> Option<&ServerPublicKeyCallback> {
+        self.server_public_key_callback.as_ref()
+    }
+
     #[cfg(feature = "vmconnect")]
     /// Hyper-V VM ID for a vmconnect session, if any.
     pub fn vm_id(&self) -> Option<&str> {
         self.vm_id.as_deref()
+    }
+
+    /// Opaque Preconnection Blob (MS-RDPEPS V2) sent before X.224 on non-VMConnect sessions, if any.
+    pub fn preconnection_blob(&self) -> Option<&str> {
+        self.preconnection_blob.as_deref()
     }
 
     #[cfg(feature = "vmconnect")]
@@ -416,6 +439,12 @@ impl Config {
         &self.dvc_plugin_classes
     }
 
+    /// Number of in-process COM `IWTSPlugin` objects attached directly to this configuration.
+    #[cfg(all(windows, feature = "dvc-com-plugin"))]
+    pub fn dvc_plugin_object_count(&self) -> usize {
+        self.dvc_plugin_objects.len()
+    }
+
     /// Parent HWND for native WebAuthn redirection prompts (Windows only).
     #[cfg(all(windows, feature = "webauthn"))]
     pub fn webauthn_parent_hwnd(&self) -> Option<isize> {
@@ -457,6 +486,10 @@ impl fmt::Debug for Config {
             "certificate_validation_callback",
             &self.certificate_validation_callback.as_ref().map(|_| "<configured>"),
         );
+        s.field(
+            "server_public_key_callback",
+            &self.server_public_key_callback.as_ref().map(|_| "<configured>"),
+        );
         #[cfg(feature = "vmconnect")]
         {
             s.field("vm_id", &self.vm_id);
@@ -468,6 +501,9 @@ impl fmt::Debug for Config {
                 "vmconnect_framebuffer_redirection",
                 &self.vmconnect_framebuffer_redirection(),
             );
+        }
+        if self.preconnection_blob.is_some() {
+            s.field("preconnection_blob", &"<redacted>");
         }
         s.field("kerberos_config", &self.kerberos_config);
         s.field("sspi_backend", &self.sspi_backend);
@@ -1053,7 +1089,7 @@ pub enum TransportKind {
 
 /// Endpoint and credentials for a fully-resolved RDS gateway connection.
 #[cfg(feature = "gateway")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GatewayConfig {
     /// Gateway endpoint address (e.g., `"rdg.contoso.com:443"`).
     pub endpoint: String,
@@ -1063,9 +1099,25 @@ pub struct GatewayConfig {
     pub password: String,
     /// Smart-card credentials that replace `username` and `password` for HTTP gateway authentication.
     pub smart_card: Option<Box<ironrdp_mstsgu::GwSmartCardCredentials>>,
+    /// Pluggable authentication (PAA) cookie replacing username/password on HTTP/WebSocket gateways.
+    pub paa_cookie: Option<String>,
     /// When `true` (`GatewayUsageMethod::Detect`), try direct TCP first and fall back to the
     /// gateway on connection failure.
     pub prefer_direct: bool,
+}
+
+#[cfg(feature = "gateway")]
+impl fmt::Debug for GatewayConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GatewayConfig")
+            .field("endpoint", &self.endpoint)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("smart_card", &self.smart_card)
+            .field("paa_cookie", &self.paa_cookie.as_ref().map(|_| "<redacted>"))
+            .field("prefer_direct", &self.prefer_direct)
+            .finish()
+    }
 }
 
 // ── Destination ───────────────────────────────────────────────────────────────
@@ -1286,6 +1338,8 @@ pub struct ConfigBuilder {
     gateway_password: Option<String>,
     #[cfg(feature = "gateway")]
     gateway_smart_card: Option<Box<ironrdp_mstsgu::GwSmartCardCredentials>>,
+    #[cfg(feature = "gateway")]
+    gateway_paa_cookie: Option<String>,
 
     // Optional (defaulted at build time).
     domain: Option<String>,
@@ -1293,6 +1347,7 @@ pub struct ConfigBuilder {
     enable_credssp: Option<bool>,
     certificate_validation: Option<ironrdp_tls::CertificateValidation>,
     certificate_validation_callback: Option<ironrdp_tls::CertificateValidationCallback>,
+    server_public_key_callback: Option<ServerPublicKeyCallback>,
     keyboard_type: Option<ironrdp_pdu::gcc::KeyboardType>,
     keyboard_subtype: Option<u32>,
     keyboard_functional_keys_count: Option<u32>,
@@ -1353,6 +1408,7 @@ pub struct ConfigBuilder {
     parallel_graphics: Option<bool>,
     #[cfg(feature = "vmconnect")]
     vm_id: Option<String>,
+    preconnection_blob: Option<String>,
     #[cfg(feature = "vmconnect")]
     vmconnect_mode: VmConnectMode,
     #[cfg(all(windows, feature = "vmconnect"))]
@@ -1390,6 +1446,8 @@ pub struct ConfigBuilder {
     dvc_plugins: Vec<PathBuf>,
     #[cfg(all(windows, feature = "dvc-com-plugin"))]
     dvc_plugin_classes: Vec<(PathBuf, u128)>,
+    #[cfg(all(windows, feature = "dvc-com-plugin"))]
+    dvc_plugin_objects: Vec<ironrdp_dvc_com_plugin::DvcComPluginObject>,
     #[cfg(all(windows, feature = "webauthn"))]
     webauthn_parent_hwnd: Option<isize>,
     properties: PropertySet,
@@ -1482,6 +1540,15 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_gateway_smart_card(mut self, smart_card: ironrdp_mstsgu::GwSmartCardCredentials) -> Self {
         self.gateway_smart_card = Some(Box::new(smart_card));
+        self
+    }
+
+    /// Supply a decrypted pluggable authentication (PAA) cookie for HTTP/WebSocket RD Gateway
+    /// connections (such as Azure Bastion or cookie-authenticated RD Gateways).
+    #[cfg(feature = "gateway")]
+    #[must_use]
+    pub fn with_gateway_paa_cookie(mut self, cookie: impl Into<String>) -> Self {
+        self.gateway_paa_cookie = Some(cookie.into());
         self
     }
 
@@ -1924,6 +1991,13 @@ impl ConfigBuilder {
         self
     }
 
+    /// Register a callback invoked with the server's TLS public key bytes before logon proceeds.
+    #[must_use]
+    pub fn with_server_public_key_callback(mut self, callback: ServerPublicKeyCallback) -> Self {
+        self.server_public_key_callback = Some(callback);
+        self
+    }
+
     #[must_use]
     pub fn with_server_pointer(mut self, enabled: bool) -> Self {
         self.enable_server_pointer = Some(enabled);
@@ -2178,6 +2252,18 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_egfx_persistent_cache(mut self, path: Option<PathBuf>) -> Self {
         self.channels.egfx_persistent_cache = path;
+        self
+    }
+
+    /// Send an opaque MS-RDPEPS Preconnection PDU V2 before the X.224 Connection Request.
+    ///
+    /// Used by routing proxies such as Devolutions Gateway that expect a preconnection blob
+    /// (for example a JWT) on a standard enhanced-security RDP connection. An empty string clears
+    /// the blob. Mutually exclusive with VMConnect (`with_vmconnect` / `with_vmconnect_mode`).
+    #[must_use]
+    pub fn with_preconnection_blob(mut self, blob: impl Into<String>) -> Self {
+        let blob = blob.into();
+        self.preconnection_blob = (!blob.is_empty()).then_some(blob);
         self
     }
 
@@ -2646,6 +2732,15 @@ impl ConfigBuilder {
         self
     }
 
+    /// Enable or disable MS-RDPEVOR video optimized remoting (`videoplaybackmode`).
+    #[cfg(feature = "video")]
+    #[must_use]
+    pub fn with_video_playback(mut self, enabled: bool) -> Self {
+        self.properties.insert("videoplaybackmode", i64::from(enabled));
+        self.channels.video.enabled = enabled;
+        self
+    }
+
     /// Enable or disable MS-RDPEV TSMF video redirection.
     #[cfg(feature = "tsmf")]
     #[must_use]
@@ -2912,6 +3007,26 @@ impl ConfigBuilder {
         self
     }
 
+    /// Attach an in-process COM `IWTSPlugin` object (such as one registered through
+    /// `IMsRdpExInstance::SetWTSPluginObject`).
+    ///
+    /// A null pointer is ignored.
+    ///
+    /// # Safety
+    ///
+    /// When non-null, `plugin_unknown` must point to a valid COM `IUnknown` whose underlying
+    /// object implements `IWTSPlugin` and can be queried and invoked on the DVC COM worker thread.
+    /// This method retains its own reference via `AddRef` and releases it on drop.
+    #[cfg(all(windows, feature = "dvc-com-plugin"))]
+    #[must_use]
+    pub unsafe fn with_dvc_plugin_object(mut self, plugin_unknown: *mut core::ffi::c_void) -> Self {
+        // SAFETY: forwarded from the caller's safety guarantee.
+        if let Some(object) = unsafe { ironrdp_dvc_com_plugin::DvcComPluginObject::from_borrowed_raw(plugin_unknown) } {
+            self.dvc_plugin_objects.push(object);
+        }
+        self
+    }
+
     /// Register a factory for a user-defined static virtual channel.
     ///
     /// `factory` is called once per connection attempt with the shared (read-only) [`PropertySet`],
@@ -3058,6 +3173,7 @@ impl ConfigBuilder {
         ) && !gateway_uses_server_credentials
             && !is_avd_gateway
             && self.gateway_smart_card.is_none()
+            && self.gateway_paa_cookie.is_none()
         {
             if self.gateway_username.is_none() {
                 missing.push(MissingField::GatewayUsername);
@@ -3229,6 +3345,10 @@ impl ConfigBuilder {
         #[cfg(feature = "vmconnect")]
         if let Some(vm_id) = &self.vm_id {
             anyhow::ensure!(!vm_id.trim().is_empty(), "vmconnect VM ID is empty");
+            anyhow::ensure!(
+                self.preconnection_blob.is_none(),
+                "preconnection blob and vmconnect VM ID are mutually exclusive"
+            );
         }
 
         #[cfg(feature = "vmconnect")]
@@ -3379,6 +3499,7 @@ impl ConfigBuilder {
                 username: self.gateway_username.unwrap_or_default(),
                 password: self.gateway_password.unwrap_or_default(),
                 smart_card: self.gateway_smart_card,
+                paa_cookie: self.gateway_paa_cookie,
                 prefer_direct,
             }),
             #[cfg(feature = "gateway")]
@@ -3390,11 +3511,16 @@ impl ConfigBuilder {
                     self.gateway_smart_card.is_none(),
                     "smart-card authentication is not supported for RPC-over-HTTP gateways"
                 );
+                anyhow::ensure!(
+                    self.gateway_paa_cookie.is_none(),
+                    "PAA cookie authentication is not supported for RPC-over-HTTP gateways"
+                );
                 Transport::GatewayRpch(GatewayConfig {
                     endpoint,
                     username: self.gateway_username.unwrap(),
                     password: self.gateway_password.unwrap(),
                     smart_card: None,
+                    paa_cookie: None,
                     prefer_direct,
                 })
             }
@@ -3684,6 +3810,7 @@ impl ConfigBuilder {
             direct_stream_gateway_fallback: self.direct_stream_gateway_fallback.unwrap_or(true),
             certificate_validation,
             certificate_validation_callback: self.certificate_validation_callback,
+            server_public_key_callback: self.server_public_key_callback,
             #[cfg(feature = "entra-auth")]
             entra_auth: self.entra_auth,
             #[cfg(all(feature = "gateway", feature = "entra-auth"))]
@@ -3694,6 +3821,7 @@ impl ConfigBuilder {
             avd_sso_logon_token: self.avd_sso_logon_token,
             #[cfg(feature = "vmconnect")]
             vm_id: self.vm_id,
+            preconnection_blob: self.preconnection_blob,
             #[cfg(feature = "remote-assistance")]
             remote_assistance: self.remote_assistance,
             #[cfg(feature = "vmconnect")]
@@ -3731,6 +3859,8 @@ impl ConfigBuilder {
             dvc_plugins: self.dvc_plugins,
             #[cfg(all(windows, feature = "dvc-com-plugin"))]
             dvc_plugin_classes: self.dvc_plugin_classes,
+            #[cfg(all(windows, feature = "dvc-com-plugin"))]
+            dvc_plugin_objects: self.dvc_plugin_objects,
             #[cfg(all(windows, feature = "webauthn"))]
             webauthn_parent_hwnd: self.webauthn_parent_hwnd,
             properties,
