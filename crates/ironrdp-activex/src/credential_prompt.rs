@@ -1,7 +1,7 @@
 //! The Windows sign-in prompt for an account and a password.
 
 use core::ffi::c_void;
-use core::ptr;
+use core::{ptr, slice};
 
 use windows::Win32::Foundation::{ERROR_CANCELLED, HWND, WIN32_ERROR};
 use windows::Win32::Security::Credentials::{
@@ -13,6 +13,9 @@ use windows_core::{HSTRING, PCWSTR, PWSTR, Result};
 
 use super::{CREDUI_PASSWORD_BUFFER_LENGTH, CREDUI_USERNAME_BUFFER_LENGTH, credential_prompt_buffer};
 
+// UNTESTED: the dialog is modal and runs in another process, so the tests cover only packing. It must
+// open with the given account filled in, return the account as typed, return `None` on Cancel, and add
+// nothing to Credential Manager. Check these by hand when changing the flags or the packing.
 /// Asks for an account and a password, offering `username` and `password` as the starting point.
 ///
 /// The account comes back as typed, including `DOMAIN\user` and UPN syntax.
@@ -57,19 +60,27 @@ pub(super) fn prompt(
             CREDUIWIN_GENERIC,
         )
     };
-    initial.fill(0);
+    wipe(&mut initial);
     if result == ERROR_CANCELLED.0 {
         return Ok(None);
     }
     WIN32_ERROR(result).ok()?;
 
     let credentials = unpack(buffer, buffer_size);
-    // SAFETY: CredUI allocated `buffer_size` bytes at `buffer` with CoTaskMemAlloc.
+    // SAFETY: CredUI allocated `buffer_size` initialized bytes at `buffer` with CoTaskMemAlloc.
     unsafe {
-        ptr::write_bytes(buffer.cast::<u8>(), 0, buffer_size as usize);
+        wipe(slice::from_raw_parts_mut(buffer.cast::<u8>(), buffer_size as usize));
         CoTaskMemFree(Some(buffer));
     }
     credentials.map(Some)
+}
+
+/// Zeroes memory that held a secret. Volatile writes keep the compiler from dropping the wipe.
+fn wipe<T: Default>(units: &mut [T]) {
+    for unit in units {
+        // SAFETY: the reference is valid for writes, and callers pass only integers, which need no drop.
+        unsafe { ptr::write_volatile(unit, T::default()) };
+    }
 }
 
 fn pack(username: &str, password: &str) -> Result<Vec<u8>> {
@@ -92,8 +103,8 @@ fn pack(username: &str, password: &str) -> Result<Vec<u8>> {
     let _ = pack(None, &mut size);
     let mut buffer = vec![0u8; size as usize];
     let packed = pack(Some(buffer.as_mut_ptr()), &mut size);
-    username.fill(0);
-    password.fill(0);
+    wipe(&mut username);
+    wipe(&mut password);
     packed.map(|()| buffer)
 }
 
@@ -120,8 +131,8 @@ fn unpack(buffer: *const c_void, size: u32) -> Result<(String, String)> {
         String::from_utf16_lossy(&buffer[..buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len())])
     };
     let credentials = unpacked.map(|()| (text(&username), text(&password)));
-    username.fill(0);
-    password.fill(0);
+    wipe(&mut username);
+    wipe(&mut password);
     credentials
 }
 
