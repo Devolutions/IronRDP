@@ -274,6 +274,7 @@ const ACTIVEX_DVC_PLUGIN_PATHS_PROPERTY: &str = "IronRdpDvcPluginPaths";
 const ACTIVEX_ENABLE_TLS_PROPERTY: &str = "IronRdpEnableTls";
 const ACTIVEX_AUTOLOGON_PROPERTY: &str = "IronRdpAutoLogon";
 const ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY: &str = "IronRdpHostReportsFailures";
+const ACTIVEX_HOST_REPORTS_CONNECTION_HEALTH_PROPERTY: &str = "IronRdpHostReportsConnectionHealth";
 const ACTIVEX_DESKTOP_SCALE_FACTOR_PROPERTY: &str = "IronRdpDesktopScaleFactor";
 const ACTIVEX_COMPRESSION_LEVEL_PROPERTY: &str = "IronRdpCompressionLevel";
 const ACTIVEX_CLIENT_BUILD_PROPERTY: &str = "IronRdpClientBuild";
@@ -1815,6 +1816,8 @@ struct CompatibilitySettings {
     autologon: Option<bool>,
     /// The host shows connection failures itself, so the control does not show its own failure dialog.
     host_reports_failures: bool,
+    /// The host shows connection progress itself, so the control does not show its connection-health popup.
+    host_reports_connection_health: bool,
     desktop_scale_factor: Option<u32>,
     compression_level: Option<u32>,
     client_build: u32,
@@ -1920,6 +1923,7 @@ impl Default for CompatibilitySettings {
             enable_tls: None,
             autologon: None,
             host_reports_failures: false,
+            host_reports_connection_health: false,
             desktop_scale_factor: None,
             compression_level: None,
             client_build: 10_000,
@@ -10822,6 +10826,9 @@ impl Control {
     }
 
     fn set_connection_health_status(&self, status: ConnectionHealthStatus) {
+        if self.compatibility.borrow().host_reports_connection_health {
+            return;
+        }
         self.connection_health_status.set(status);
         self.update_connection_health_window();
     }
@@ -17675,6 +17682,18 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
             trace_host_call("IMsRdpExtendedSettings::put_IronRdpHostReportsFailures");
             return Ok(());
         }
+        if name.eq_ignore_ascii_case(ACTIVEX_HOST_REPORTS_CONNECTION_HEALTH_PROPERTY) {
+            if value.is_null() {
+                return Err(Error::from_hresult(E_POINTER));
+            }
+            let host_reports = variant_bool(unsafe { &*value }, ptr::null_mut())?;
+            self.compatibility.borrow_mut().host_reports_connection_health = host_reports;
+            if host_reports {
+                self.clear_connection_health_window();
+            }
+            trace_host_call("IMsRdpExtendedSettings::put_IronRdpHostReportsConnectionHealth");
+            return Ok(());
+        }
         if name.eq_ignore_ascii_case(ACTIVEX_REMOTE_PROGRAM_MODE_PROPERTY) {
             if value.is_null() {
                 return Err(Error::from_hresult(E_POINTER));
@@ -17931,6 +17950,13 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
             return write_out(
                 value,
                 variant_bool_value(self.compatibility.borrow().host_reports_failures),
+            );
+        }
+        if name.eq_ignore_ascii_case(ACTIVEX_HOST_REPORTS_CONNECTION_HEALTH_PROPERTY) {
+            trace_host_call("IMsRdpExtendedSettings::get_IronRdpHostReportsConnectionHealth");
+            return write_out(
+                value,
+                variant_bool_value(self.compatibility.borrow().host_reports_connection_health),
             );
         }
         if name.eq_ignore_ascii_case(ACTIVEX_REMOTE_PROGRAM_MODE_PROPERTY) {
@@ -27085,6 +27111,45 @@ try {
         assert_eq!(control.connection_health_status.get(), ConnectionHealthStatus::Hidden);
         control.clear_connection_health_window();
         assert_eq!(control.connection_health_status.get(), ConnectionHealthStatus::Hidden);
+    }
+
+    #[test]
+    // oracle: the README: off by default, takes effect at any time, and leaves no connection-health popup.
+    fn host_reported_connection_health_replaces_the_popup() {
+        let control = windows_core::ComObject::new(Control::new());
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        let name = BSTR::from(ACTIVEX_HOST_REPORTS_CONNECTION_HEALTH_PROPERTY);
+        let get = || {
+            let mut value = VARIANT::default();
+            unsafe { extended.get_Property(name.as_ptr(), &mut value) }.expect("get the connection health setting");
+            variant_bool(&value, ptr::null_mut()).expect("connection health boolean")
+        };
+        let put = |enabled| {
+            let mut value = variant_bool_value(enabled);
+            unsafe { extended.put_Property(name.as_ptr(), &mut value) }.expect("set the connection health setting");
+        };
+
+        assert!(!get());
+        control.set_connection_health_status(ConnectionHealthStatus::Connecting);
+        assert_eq!(
+            control.connection_health_status.get(),
+            ConnectionHealthStatus::Connecting
+        );
+
+        put(true);
+        assert!(get());
+        assert_eq!(control.connection_health_status.get(), ConnectionHealthStatus::Hidden);
+        control.set_connection_health_status(ConnectionHealthStatus::Connecting);
+        control.report_reconnect_worker_progress(1, 3);
+        assert_eq!(control.connection_health_status.get(), ConnectionHealthStatus::Hidden);
+
+        put(false);
+        assert!(!get());
+        control.report_reconnect_worker_progress(2, 3);
+        assert_eq!(
+            control.connection_health_status.get(),
+            ConnectionHealthStatus::Reconnecting { attempt: 2, maximum: 3 }
+        );
     }
 
     #[test]

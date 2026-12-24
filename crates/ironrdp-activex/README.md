@@ -1166,6 +1166,10 @@ Set `IronRdpHostReportsFailures=true` when the host shows connection failures it
 The control then skips its own failure dialog.
 The setting is off by default and takes effect at any time.
 
+Set `IronRdpHostReportsConnectionHealth=true` when the host shows connection progress itself, such as from `OnConnecting` and `OnAutoReconnecting2`.
+The control then does not show its connection-health popup, and removes one that is already up.
+The setting is off by default and takes effect at any time.
+
 A connection that does not reach the server reports the stock Windows Sockets reason in `OnDisconnected`: 516 for a refused or unreachable server, 264 for a timeout, 520 for a name that does not resolve, and 2308 for a connection closed by the server.
 A session cut off by the network reports the same reasons.
 These reasons have extended reason 0 and use fixed descriptions that omit the underlying error text.
