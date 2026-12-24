@@ -17,6 +17,9 @@ compatibility, including connections to self-signed endpoints. Call
 `upgrade_with_certificate_validation` with `CertificateValidation::Strict` to validate
 the certificate chain and server name against the platform trust store.
 
+Without validation, the server must still prove that it has the private key of the certificate it presents.
+The rustls backend can check that proof only with an X.509 v3 certificate and a signature algorithm of its crypto provider, which excludes SHA-1 and RSA keys shorter than 2048 bits.
+
 The Rustls backend also supports `upgrade_with_certificate_validation_callback` for
 an explicit, per-handshake decision after normal validation fails. The callback must
 pin or otherwise verify the presented certificate; accepting a host blindly disables

@@ -70,6 +70,7 @@ pub enum CertificateValidation {
     /// Accept any peer certificate and server name, preserving historic behavior.
     ///
     /// This disables TLS authentication and is vulnerable to on-path attacks.
+    /// The server must still have the private key of the certificate it presents.
     #[default]
     DangerouslyAcceptInvalidCertificate,
 }
