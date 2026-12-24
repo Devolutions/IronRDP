@@ -93,10 +93,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Media::KernelStreaming::KSCATEGORY_VIDEO_CAMERA;
 use windows::Win32::Security::Credentials::{
-    CERT_CREDENTIAL_INFO, CRED_MARSHAL_TYPE, CRED_PACK_PROTECTED_CREDENTIALS, CREDUI_FLAGS_ALWAYS_SHOW_UI,
-    CREDUI_FLAGS_DO_NOT_PERSIST, CREDUI_FLAGS_GENERIC_CREDENTIALS, CREDUI_FLAGS_REQUIRE_SMARTCARD, CREDUI_INFOW,
-    CREDUIWIN_FLAGS, CertCredential, CredFree, CredIsMarshaledCredentialW, CredUIPromptForCredentialsW,
-    CredUIPromptForWindowsCredentialsW, CredUnPackAuthenticationBufferW, CredUnmarshalCredentialW,
+    CERT_CREDENTIAL_INFO, CRED_MARSHAL_TYPE, CRED_PACK_PROTECTED_CREDENTIALS, CREDUI_FLAGS_DO_NOT_PERSIST,
+    CREDUI_FLAGS_REQUIRE_SMARTCARD, CREDUI_INFOW, CREDUIWIN_FLAGS, CertCredential, CredFree,
+    CredIsMarshaledCredentialW, CredUIPromptForCredentialsW, CredUIPromptForWindowsCredentialsW,
+    CredUnPackAuthenticationBufferW, CredUnmarshalCredentialW,
 };
 use windows::Win32::Security::Cryptography::{
     CERT_CONTEXT, CERT_FIND_SHA1_HASH, CERT_KEY_PROV_INFO_PROP_ID, CERT_NAME_UPN_TYPE, CRYPT_INTEGER_BLOB,
@@ -177,6 +177,8 @@ use windows_core::{
 // control.rs instead of in a control/ directory.
 #[path = "advanced_settings_compat.rs"]
 mod advanced_settings_compat;
+#[path = "credential_prompt.rs"]
+mod credential_prompt;
 #[path = "plugins.rs"]
 mod plugins;
 use plugins::advanced_put_plugin_dlls;
@@ -11273,72 +11275,26 @@ impl Control {
             self.start_connection()?;
             return Ok(self.state.get() != ConnectionState::Disconnected);
         }
-        let target = HSTRING::from(format!("IronRDP:{server}"));
-        let message = HSTRING::from(format!("Enter credentials for {server}"));
-        let caption = HSTRING::from("IronRDP Remote Desktop Connection");
-        let parent = if self.credential_parent.get().0.is_null() {
-            self.activex_window.get()
-        } else {
-            self.credential_parent.get()
-        };
-        // Environment values only populate the local CredUI buffers. The user must still confirm
-        // the prompt, and CredUI's non-persistent flag prevents it from writing credential state.
+        let parent = self.credential_prompt_parent();
+        // Environment values only populate the local prompt. The user must still confirm it, and it
+        // never writes credential state.
         let initial_username = std::env::var("RDP_USERNAME").unwrap_or(configured_username);
         let initial_password = std::env::var("RDP_PASSWORD").unwrap_or_default();
-        let mut username = credential_prompt_buffer(&initial_username, CREDUI_USERNAME_BUFFER_LENGTH);
-        let mut password = credential_prompt_buffer(&initial_password, CREDUI_PASSWORD_BUFFER_LENGTH);
-        let mut save = windows_core::BOOL(0);
-        let prompt = CREDUI_INFOW {
-            cbSize: size_of::<CREDUI_INFOW>() as u32,
-            hwndParent: parent,
-            pszMessageText: PCWSTR(message.as_ptr()),
-            pszCaptionText: PCWSTR(caption.as_ptr()),
-            hbmBanner: Default::default(),
-        };
-        let result = unsafe {
-            CredUIPromptForCredentialsW(
-                Some(&prompt),
-                PCWSTR(target.as_ptr()),
-                None,
-                0,
-                &mut username,
-                &mut password,
-                Some(&mut save),
-                CREDUI_FLAGS_GENERIC_CREDENTIALS | CREDUI_FLAGS_ALWAYS_SHOW_UI | CREDUI_FLAGS_DO_NOT_PERSIST,
-            )
-        };
-
-        if result == ERROR_CANCELLED {
-            trace_host_call("NativeMstscCredentialBridge::Cancelled");
-            username.fill(0);
-            password.fill(0);
-            return Ok(false);
-        }
-        if result.0 != 0 {
+        let prompted = credential_prompt::prompt(
+            parent,
+            "IronRDP Remote Desktop Connection",
+            &format!("Enter credentials for {server}"),
+            &initial_username,
+            &initial_password,
+        )
+        .map_err(|error| {
             trace_host_call("NativeMstscCredentialBridge::PromptFailed");
-            username.fill(0);
-            password.fill(0);
-            return Err(Error::new(
-                E_FAIL,
-                format!("credential prompt failed with Win32 error {}", result.0),
-            ));
-        }
-
-        let prompted_username = String::from_utf16_lossy(
-            &username[..username
-                .iter()
-                .position(|character| *character == 0)
-                .unwrap_or(username.len())],
-        );
-        let prompted_password = String::from_utf16_lossy(
-            &password[..password
-                .iter()
-                .position(|character| *character == 0)
-                .unwrap_or(password.len())],
-        );
-        username.fill(0);
-        password.fill(0);
-
+            Error::new(E_FAIL, format!("credential prompt failed: {error}"))
+        })?;
+        let Some((prompted_username, prompted_password)) = prompted else {
+            trace_host_call("NativeMstscCredentialBridge::Cancelled");
+            return Ok(false);
+        };
         if prompted_password.is_empty() {
             trace_host_call("NativeMstscCredentialBridge::EmptyPassword");
             return Ok(false);
@@ -11367,66 +11323,23 @@ impl Control {
 
     fn prompt_for_gateway_credentials(&self, endpoint: &str, username: &str) -> Result<Option<(String, String)>> {
         trace_host_call("ActiveXGatewayCredentialPrompt::Prompt");
-        let target = HSTRING::from(format!("IronRDP Gateway:{endpoint}"));
-        let message = HSTRING::from(format!("Enter credentials for RD Gateway {endpoint}"));
-        let caption = HSTRING::from("IronRDP RD Gateway Credentials");
-        let parent = self.credential_prompt_parent();
-        let mut username = credential_prompt_buffer(username, CREDUI_USERNAME_BUFFER_LENGTH);
-        let mut password = credential_prompt_buffer("", CREDUI_PASSWORD_BUFFER_LENGTH);
-        let mut save = windows_core::BOOL(0);
-        let prompt = CREDUI_INFOW {
-            cbSize: size_of::<CREDUI_INFOW>() as u32,
-            hwndParent: parent,
-            pszMessageText: PCWSTR(message.as_ptr()),
-            pszCaptionText: PCWSTR(caption.as_ptr()),
-            hbmBanner: Default::default(),
-        };
-        let result = unsafe {
-            CredUIPromptForCredentialsW(
-                Some(&prompt),
-                PCWSTR(target.as_ptr()),
-                None,
-                0,
-                &mut username,
-                &mut password,
-                Some(&mut save),
-                CREDUI_FLAGS_GENERIC_CREDENTIALS | CREDUI_FLAGS_ALWAYS_SHOW_UI | CREDUI_FLAGS_DO_NOT_PERSIST,
-            )
-        };
-
-        if result == ERROR_CANCELLED {
-            trace_host_call("ActiveXGatewayCredentialPrompt::Cancelled");
-            username.fill(0);
-            password.fill(0);
-            return Ok(None);
-        }
-        if result.0 != 0 {
+        let prompted = credential_prompt::prompt(
+            self.credential_prompt_parent(),
+            "IronRDP RD Gateway Credentials",
+            &format!("Enter credentials for RD Gateway {endpoint}"),
+            username,
+            "",
+        )
+        .map_err(|error| {
             trace_host_call("ActiveXGatewayCredentialPrompt::PromptFailed");
-            username.fill(0);
-            password.fill(0);
-            return Err(Error::new(
-                E_FAIL,
-                format!("gateway credential prompt failed with Win32 error {}", result.0),
-            ));
-        }
-
-        let prompted_username = String::from_utf16_lossy(
-            &username[..username
-                .iter()
-                .position(|character| *character == 0)
-                .unwrap_or(username.len())],
-        );
-        let prompted_password = String::from_utf16_lossy(
-            &password[..password
-                .iter()
-                .position(|character| *character == 0)
-                .unwrap_or(password.len())],
-        );
-        username.fill(0);
-        password.fill(0);
-
-        trace_host_call("ActiveXGatewayCredentialPrompt::CredentialsAccepted");
-        Ok(Some((prompted_username, prompted_password)))
+            Error::new(E_FAIL, format!("gateway credential prompt failed: {error}"))
+        })?;
+        trace_host_call(if prompted.is_some() {
+            "ActiveXGatewayCredentialPrompt::CredentialsAccepted"
+        } else {
+            "ActiveXGatewayCredentialPrompt::Cancelled"
+        });
+        Ok(prompted)
     }
 
     fn credential_prompt_parent(&self) -> HWND {
