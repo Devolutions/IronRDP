@@ -1,3 +1,5 @@
+use core::fmt;
+
 use bitflags::bitflags;
 use ironrdp_core::{
     Decode, Encode, ReadCursor, WriteCursor, cast_int, cast_length, ensure_fixed_part_size, ensure_size,
@@ -343,10 +345,20 @@ impl Decode<'_> for TunnelRespPkt {
 }
 
 /// 2.2.10.7 HTTP_EXTENDED_AUTH_PACKET Structure
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ExtendedAuthPkt {
     pub(crate) error_code: u32,
     pub(crate) auth_blob: Vec<u8>,
+}
+
+/// Prints the length of the blob, which belongs to the user's login.
+impl fmt::Debug for ExtendedAuthPkt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtendedAuthPkt")
+            .field("error_code", &self.error_code)
+            .field("auth_blob", &format_args!("{} bytes", self.auth_blob.len()))
+            .finish()
+    }
 }
 
 impl Encode for ExtendedAuthPkt {

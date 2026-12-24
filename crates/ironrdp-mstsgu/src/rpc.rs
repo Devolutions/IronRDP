@@ -638,11 +638,22 @@ pub struct RpcBindAck<'a> {
 /// [MS-RPCE] 2.2.2.11 and 2.2.2.12.
 ///
 /// [MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/290c38b1-92fe-4229-91e6-4fc376610c8d
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RpcAuthenticatedBindAck<'a> {
     bind_ack: RpcBindAck<'a>,
     token: &'a [u8],
     supports_header_signing: bool,
+}
+
+/// Prints the length of the token, which belongs to the user's login.
+impl fmt::Debug for RpcAuthenticatedBindAck<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RpcAuthenticatedBindAck")
+            .field("bind_ack", &self.bind_ack)
+            .field("token", &format_args!("{} bytes", self.token.len()))
+            .field("supports_header_signing", &self.supports_header_signing)
+            .finish()
+    }
 }
 
 impl RpcAuthenticatedBindAck<'_> {

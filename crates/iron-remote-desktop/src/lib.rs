@@ -472,7 +472,7 @@ pub mod internal {
     }
 
     fn set_logger_once(level: tracing::Level) {
-        use tracing_subscriber::filter::LevelFilter;
+        use tracing_subscriber::filter::Targets;
         use tracing_subscriber::fmt::time::UtcTime;
         use tracing_subscriber::prelude::*;
         use tracing_web::MakeConsoleWriter;
@@ -485,7 +485,10 @@ pub mod internal {
                 .with_timer(UtcTime::rfc_3339()) // std::time is not available in browsers
                 .with_writer(MakeConsoleWriter);
 
-            let level_filter = LevelFilter::from_level(level);
+            // Below this level, the records of the authentication library hold login messages.
+            let level_filter = Targets::new()
+                .with_default(level)
+                .with_target("sspi", level.min(tracing::Level::INFO));
 
             tracing_subscriber::registry().with(fmt_layer).with(level_filter).init();
         })

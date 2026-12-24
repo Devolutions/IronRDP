@@ -4,6 +4,8 @@
 //! Negotiate prefers Kerberos (KDC discovered by sspi) and falls back to NTLM inside SPNEGO.
 //! Pure NTLM is used when the server only offers the NTLM scheme.
 
+use core::fmt;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use sspi::ntlm::NtlmConfig;
@@ -17,7 +19,6 @@ use crate::native_sspi::{NativeContext, NativeIdentity, NativePackage};
 use crate::{Error, GwErrorExt as _, GwErrorKind, GwSspiBackend};
 
 /// Result of consuming one HTTP auth challenge/response.
-#[derive(Debug)]
 pub enum AuthStep {
     /// Send another request with this `Authorization` header value.
     Continue(String),
@@ -25,6 +26,17 @@ pub enum AuthStep {
     Complete,
     /// Server did not offer NTLM/Negotiate; try HTTP Basic instead.
     TryBasic,
+}
+
+/// Prints the length of the header value, which belongs to the user's login.
+impl fmt::Debug for AuthStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Continue(authorization) => write!(f, "Continue({} bytes)", authorization.len()),
+            Self::Complete => f.write_str("Complete"),
+            Self::TryBasic => f.write_str("TryBasic"),
+        }
+    }
 }
 
 // SSPI state objects are large value types; boxing would add an indirection per call.

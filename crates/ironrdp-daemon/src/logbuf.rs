@@ -87,9 +87,14 @@ impl LogBuffer {
 /// in the ring buffer instead. The default level is `DEBUG`; `directive` (carried by
 /// `Request::Connect`) refines it per-session — a bare level sets the global session level, while a
 /// targeted directive (e.g. `ironrdp_connector=trace`) layers on top of the `DEBUG` default.
+/// No directive brings in the records of other libraries that hold login messages (see [`may_log`]).
+///
+/// [`may_log`]: ironrdp_connector::credssp::may_log
 pub fn session_dispatch(buffer: Arc<LogBuffer>, directive: Option<&str>) -> Dispatch {
+    use ironrdp_connector::credssp::may_log;
     use tracing::level_filters::LevelFilter;
     use tracing_subscriber::EnvFilter;
+    use tracing_subscriber::filter::filter_fn;
     use tracing_subscriber::prelude::*;
 
     let env_filter = EnvFilter::builder()
@@ -98,6 +103,7 @@ pub fn session_dispatch(buffer: Arc<LogBuffer>, directive: Option<&str>) -> Disp
 
     let subscriber = tracing_subscriber::registry()
         .with(env_filter)
+        .with(filter_fn(may_log))
         .with(LogLayer::new(buffer));
 
     Dispatch::new(subscriber)

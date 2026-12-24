@@ -33,8 +33,10 @@ fn setup_logging(log_file_path: Option<&str>) -> Result<(), Box<dyn Error>> {
     use std::fs::{OpenOptions, create_dir_all};
     use std::path::PathBuf;
 
+    use ironrdp::connector::credssp::may_log;
     use tracing::metadata::LevelFilter;
     use tracing_subscriber::EnvFilter;
+    use tracing_subscriber::filter::filter_fn;
     use tracing_subscriber::prelude::*;
 
     let env_filter = EnvFilter::builder()
@@ -55,6 +57,7 @@ fn setup_logging(log_file_path: Option<&str>) -> Result<(), Box<dyn Error>> {
             .compact();
         tracing_subscriber::registry()
             .with(env_filter)
+            .with(filter_fn(may_log))
             .with(fmt_layer)
             .try_init()?;
     } else {
@@ -66,6 +69,7 @@ fn setup_logging(log_file_path: Option<&str>) -> Result<(), Box<dyn Error>> {
             .with_target(false);
         tracing_subscriber::registry()
             .with(env_filter)
+            .with(filter_fn(may_log))
             .with(fmt_layer)
             .try_init()?;
     };

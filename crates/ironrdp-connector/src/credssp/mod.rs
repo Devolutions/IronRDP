@@ -1,3 +1,5 @@
+use core::fmt;
+
 use ironrdp_core::{WriteBuf, other_err};
 use ironrdp_pdu::{PduHint, nego};
 use picky::key::PrivateKey;
@@ -9,20 +11,35 @@ use sspi::{AuthIdentityBuffers, CredentialsBuffers, Username};
 use tracing::debug;
 use zeroize::Zeroizing;
 
+pub use self::logging::{TsRequestSummary, may_log};
 pub use self::provider::{CredsspClientRequest, CredsspSecurityContext, CredsspSecurityProvider, CredsspSecurityStep};
 use crate::{
     ConnectorError, ConnectorErrorKind, ConnectorResult, Credentials, ServerName, Written, custom_err, general_err,
 };
 
+mod logging;
 mod provider;
 
 /// Strategy for resolving the KDC to use for Kerberos authentication.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum KdcResolution {
     /// Use IAKerb extension to proxy KDC communication through the server to the LocalKDC.
     IAKerb,
     /// External KDC URL.
     KdcUrl(Option<url::Url>),
+}
+
+/// Prints only the scheme and host of a KDC URL, whose other parts can hold an access token of a KDC proxy.
+impl fmt::Debug for KdcResolution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IAKerb => f.write_str("IAKerb"),
+            Self::KdcUrl(None) => f.write_str("KdcUrl(None)"),
+            Self::KdcUrl(Some(url)) => {
+                write!(f, "KdcUrl({}://{})", url.scheme(), url.host_str().unwrap_or_default())
+            }
+        }
+    }
 }
 
 impl From<KdcResolution> for sspi::KdcResolution {
@@ -443,11 +460,11 @@ impl CredsspSequence {
             CredsspAuth::Negotiate(kerberos_config) | CredsspAuth::Kerberos(kerberos_config) => {
                 // Without a Kerberos configuration, Negotiate starts from NTLM and switches to Kerberos when sspi
                 // finds a KDC for the user's realm; with only Kerberos allowed, sspi switches unconditionally.
+                debug!(?kerberos_config, kerberos_only, "Negotiate the security package");
                 let protocol_config: Box<dyn sspi::negotiate::ProtocolConfig> = match kerberos_config {
                     Some(krb_config) => Box::new(Into::<sspi::KerberosConfig>::into(krb_config)),
                     None => Box::new(sspi::ntlm::NtlmConfig::default()),
                 };
-                debug!(?protocol_config, kerberos_only);
                 credssp::ClientMode::Negotiate(sspi::NegotiateConfig::new(
                     protocol_config,
                     kerberos_only.then(|| "kerberos".to_owned()),
@@ -497,7 +514,7 @@ impl CredsspSequence {
         match self.state {
             CredsspState::Ongoing => {
                 let message = credssp::TsRequest::from_buffer(input).map_err(|e| custom_err!("TsRequest", e))?;
-                debug!(?message, "Received");
+                debug!(message = ?TsRequestSummary(&message), "Received");
                 Ok(Some(message))
             }
             CredsspState::EarlyUserAuthResult => {
@@ -562,7 +579,7 @@ impl CredsspSequence {
                     ),
                 };
 
-                debug!(message = ?ts_request_from_client, "Send");
+                debug!(message = ?TsRequestSummary(&ts_request_from_client), "Send");
 
                 if self.negotiating && self.kerberos.is_none() {
                     self.kerberos = ts_request_from_client

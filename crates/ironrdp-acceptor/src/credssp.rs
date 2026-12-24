@@ -1,4 +1,6 @@
 use ironrdp_async::NetworkClient;
+use ironrdp_connector::credssp::TsRequestSummary;
+pub use ironrdp_connector::credssp::may_log;
 use ironrdp_connector::sspi::credssp::{
     CredSspServer, CredentialsProxy, NStatusCode, ServerError, ServerMode, ServerState, TsRequest,
 };
@@ -323,7 +325,7 @@ impl<'a> CredsspSequence<'a> {
                 let decode = || -> ConnectorResult<Option<TsRequest>> {
                     let message = TsRequest::from_buffer(input).map_err(|e| custom_err!("TsRequest", e))?;
 
-                    debug!(?message, "Received");
+                    debug!(message = ?TsRequestSummary(&message), "Received");
                     Ok(Some(message))
                 };
 
@@ -409,7 +411,7 @@ impl<'a> CredsspSequence<'a> {
 
         self.state = next_state;
         let written = if let Some(ts_request) = ts_request {
-            debug!(?ts_request, "Send");
+            debug!(message = ?TsRequestSummary(&ts_request), "Send");
             let length = usize::from(ts_request.buffer_len().map_err(|e| custom_err!("TsRequest", e))?);
             let unfilled_buffer = output.unfilled_to(length);
 

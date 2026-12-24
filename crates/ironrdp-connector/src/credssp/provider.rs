@@ -67,12 +67,21 @@ pub trait CredsspSecurityContext: Send + fmt::Debug {
 }
 
 /// The outcome of one [`CredsspSecurityContext::initialize`] call.
-#[derive(Debug)]
 pub enum CredsspSecurityStep {
     /// The context needs another server token after the server receives this one.
     Continue(Vec<u8>),
     /// The context is established; this last token, which may be empty, still goes to the server.
     Complete(Vec<u8>),
+}
+
+/// Prints the length of the token, which belongs to the user's login.
+impl fmt::Debug for CredsspSecurityStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Continue(token) => write!(f, "Continue({} bytes)", token.len()),
+            Self::Complete(token) => write!(f, "Complete({} bytes)", token.len()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

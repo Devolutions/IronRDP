@@ -3212,8 +3212,10 @@ fn encode_png(width: u16, height: u16, pixels: &[u32]) -> anyhow::Result<Vec<u8>
 /// ring buffer (see [`logbuf::session_dispatch`]). Best-effort: a no-op if a global subscriber is
 /// already set.
 fn init_daemon_logging(log: Option<std::fs::File>) {
+    use ironrdp_connector::credssp::may_log;
     use tracing::level_filters::LevelFilter;
     use tracing_subscriber::EnvFilter;
+    use tracing_subscriber::filter::filter_fn;
     use tracing_subscriber::fmt::writer::BoxMakeWriter;
     use tracing_subscriber::prelude::*;
 
@@ -3233,6 +3235,7 @@ fn init_daemon_logging(log: Option<std::fs::File>) {
 
     let _ = tracing_subscriber::registry()
         .with(env_filter)
+        .with(filter_fn(may_log))
         .with(fmt_layer)
         .try_init();
 }

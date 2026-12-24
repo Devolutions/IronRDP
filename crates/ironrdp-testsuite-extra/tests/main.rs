@@ -23,6 +23,7 @@ mod dynamic_channel;
 mod e2e;
 mod fuzz_regression;
 mod gateway_detect;
+mod login_log;
 mod media_redirection;
 mod outbound_queue;
 mod playback_device;

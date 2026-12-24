@@ -28,6 +28,7 @@ teams = [
 ironrdp-client = { path = "../ironrdp-client", version = "0.3.0", features = ["rustls", "dvc-pipe-proxy", "rdpdr", "smartcard", "vmconnect", "gateway", "entra-auth", "clipboard", "video"] } # public
 ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.5.0" }
 ironrdp-cliprdr = { path = "../ironrdp-cliprdr", version = "0.10.0" }
+ironrdp-connector = { path = "../ironrdp-connector", version = "0.14.0" }
 ironrdp-cliprdr-format = { path = "../ironrdp-cliprdr-format", version = "0.3.1" }
 ironrdp-input = { path = "../ironrdp-input", version = "0.10.0" }
 ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.12.0" }
@@ -49,7 +50,6 @@ sha2 = "0.10"
 now-proto-pdu = "0.5"
 
 [dev-dependencies]
-ironrdp-connector = { path = "../ironrdp-connector" }
 ironrdp-graphics = { path = "../ironrdp-graphics" }
 ironrdp-session = { path = "../ironrdp-session" }
 tokio = { version = "1", features = ["test-util"] }

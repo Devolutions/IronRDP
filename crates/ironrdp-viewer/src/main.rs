@@ -337,8 +337,10 @@ fn attach_windows_rdpdr_backend(
 fn setup_logging(log_file: Option<&str>) -> anyhow::Result<()> {
     use std::fs::OpenOptions;
 
+    use ironrdp::connector::credssp::may_log;
     use tracing::metadata::LevelFilter;
     use tracing_subscriber::EnvFilter;
+    use tracing_subscriber::filter::filter_fn;
     use tracing_subscriber::prelude::*;
 
     let env_filter = EnvFilter::builder()
@@ -358,6 +360,7 @@ fn setup_logging(log_file: Option<&str>) -> anyhow::Result<()> {
             .compact();
         tracing_subscriber::registry()
             .with(env_filter)
+            .with(filter_fn(may_log))
             .with(fmt_layer)
             .try_init()
             .context("failed to set tracing global subscriber")?;
@@ -370,6 +373,7 @@ fn setup_logging(log_file: Option<&str>) -> anyhow::Result<()> {
             .with_target(false);
         tracing_subscriber::registry()
             .with(env_filter)
+            .with(filter_fn(may_log))
             .with(fmt_layer)
             .try_init()
             .context("failed to set tracing global subscriber")?;

@@ -89,12 +89,21 @@ impl fmt::Debug for ClientIdentity<'_> {
 }
 
 /// The token one [`ClientContext::initialize`] call produced.
-#[derive(Debug)]
 pub struct InitializeStep {
     /// The token for the server, which may be empty.
     pub token: Vec<u8>,
     /// Whether the context is established, so that the server sends no further token.
     pub complete: bool,
+}
+
+/// Prints the length of the token, which belongs to the user's login.
+impl fmt::Debug for InitializeStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InitializeStep")
+            .field("token", &format_args!("{} bytes", self.token.len()))
+            .field("complete", &self.complete)
+            .finish()
+    }
 }
 
 /// The client side of a Windows SSPI security context, as `InitializeSecurityContextW` drives it.

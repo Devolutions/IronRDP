@@ -99,7 +99,7 @@ impl fmt::Debug for GwSmartCardCredentials {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GwConnectTarget {
     /// Gateway host with an optional port.
     ///
@@ -114,6 +114,19 @@ pub struct GwConnectTarget {
     pub sspi_backend: GwSspiBackend,
 
     pub server: String,
+}
+
+impl fmt::Debug for GwConnectTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GwConnectTarget")
+            .field("gw_endpoint", &self.gw_endpoint)
+            .field("gw_user", &self.gw_user)
+            .field("gw_pass", &"<redacted>")
+            .field("smart_card", &self.smart_card)
+            .field("sspi_backend", &self.sspi_backend)
+            .field("server", &self.server)
+            .finish()
+    }
 }
 
 /// The implementation of the security packages that authenticate to the gateway.

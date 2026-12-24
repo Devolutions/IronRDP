@@ -1,7 +1,7 @@
 #![allow(unused_crate_dependencies)]
 
 use ironrdp_mstsgu::http_auth::{AuthStep, GatewayHttpAuth, basic_authorization, split_auth_challenge};
-use ironrdp_mstsgu::{GwSmartCardCredentials, GwSspiBackend};
+use ironrdp_mstsgu::{GwConnectTarget, GwSmartCardCredentials, GwSspiBackend};
 
 fn smart_card_credentials() -> GwSmartCardCredentials {
     GwSmartCardCredentials {
@@ -32,6 +32,28 @@ fn split_auth_challenge_parses_schemes() {
 fn basic_authorization_format() {
     let value = basic_authorization("user", "pass");
     assert_eq!(value, "Basic dXNlcjpwYXNz");
+}
+
+// oracle: mutant deriving Debug on the types that hold the password or the Authorization header
+#[test]
+fn debug_output_leaves_the_login_out() {
+    let target = GwConnectTarget {
+        gw_endpoint: "gateway.example.com".to_owned(),
+        gw_user: "alice".to_owned(),
+        gw_pass: "sensitive-password".to_owned(),
+        smart_card: Some(Box::new(smart_card_credentials())),
+        sspi_backend: GwSspiBackend::Sspi,
+        server: "server.example.com".to_owned(),
+    };
+    let step = AuthStep::Continue("NTLM sensitive-token".to_owned());
+
+    let output = format!("{target:?} {step:?}");
+
+    assert!(!output.contains("sensitive"), "{output}");
+    assert!(
+        output.contains("gateway.example.com") && output.contains("Continue(20 bytes)"),
+        "{output}"
+    );
 }
 
 #[test]

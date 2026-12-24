@@ -181,8 +181,10 @@ fn parse_args(mut args: pico_args::Arguments) -> anyhow::Result<Action> {
 }
 
 fn setup_logging() -> anyhow::Result<()> {
+    use ironrdp::connector::credssp::may_log;
     use tracing::metadata::LevelFilter;
     use tracing_subscriber::EnvFilter;
+    use tracing_subscriber::filter::filter_fn;
     use tracing_subscriber::prelude::*;
 
     let fmt_layer = tracing_subscriber::fmt::layer().compact();
@@ -195,6 +197,7 @@ fn setup_logging() -> anyhow::Result<()> {
     tracing_subscriber::registry()
         .with(fmt_layer)
         .with(env_filter)
+        .with(filter_fn(may_log))
         .try_init()
         .context("failed to set tracing global subscriber")?;
 

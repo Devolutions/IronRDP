@@ -5770,6 +5770,10 @@ mod windows_main {
     }
 
     fn init_tracing() -> anyhow::Result<()> {
+        use ironrdp_acceptor::credssp::may_log;
+        use tracing_subscriber::filter::filter_fn;
+        use tracing_subscriber::prelude::*;
+
         let env_filter = EnvFilter::builder()
             .with_default_directive(tracing::level_filters::LevelFilter::INFO.into())
             .with_env_var("IRONRDP_LOG")
@@ -5779,6 +5783,8 @@ mod windows_main {
             .with_env_filter(env_filter)
             .with_target(true)
             .compact()
+            .finish()
+            .with(filter_fn(may_log))
             .try_init()
             .map_err(|error| anyhow::anyhow!("failed to initialize tracing subscriber: {error}"))
     }
