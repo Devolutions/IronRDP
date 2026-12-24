@@ -8,7 +8,8 @@ use windows::Win32::System::Com::IPersistStreamInit;
 use windows::Win32::System::Com::StructuredStorage::{IPropertyBag_Impl, IPropertyBag2_Impl};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::System::Ole::{
-    IPersistPropertyBag, IPersistPropertyBag2, IProvideClassInfo2, IQuickActivate, OLECLOSE_NOSAVE,
+    IPersistPropertyBag, IPersistPropertyBag2, IProvideClassInfo2, IQuickActivate, OLECLOSE_NOSAVE, OleInitialize,
+    OleUninitialize,
 };
 use windows::Win32::System::Variant::{VAR_CHANGE_FLAGS, VARIANT_0_0, VariantChangeType};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -363,44 +364,57 @@ fn quick_activate_preserves_the_pointer_policy_of_short_structures() {
     assert_eq!(control.dwPointerActivationPolicy, 0xA5A5_A5A5);
 }
 
+/// A window for ATL to host a control in, on a thread with OLE initialized.
+struct AtlContainer(HWND);
+
+impl AtlContainer {
+    fn new() -> Self {
+        unsafe { OleInitialize(None) }.expect("initialize OLE");
+        let window = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                320,
+                240,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        Self(window.expect("container window"))
+    }
+}
+
+impl Drop for AtlContainer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.0);
+            OleUninitialize();
+        }
+    }
+}
+
 #[test]
 fn control_activates_and_closes_in_an_atl_container() {
     // oracle: atl.dll, the container that ships with Windows, whose IOleClientSite::OnShowWindow returns E_NOTIMPL.
-    type AtlAxWinInit = unsafe extern "system" fn() -> BOOL;
     type AtlAxAttachControl = unsafe extern "system" fn(*mut c_void, HWND, *mut *mut c_void) -> HRESULT;
 
     let atl = unsafe { LoadLibraryExW(w!("atl.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.expect("atl.dll");
-    let init = unsafe { GetProcAddress(atl, s!("AtlAxWinInit")) }.expect("AtlAxWinInit");
-    let init: AtlAxWinInit = unsafe { transmute(init) };
     let attach = unsafe { GetProcAddress(atl, s!("AtlAxAttachControl")) }.expect("AtlAxAttachControl");
     let attach: AtlAxAttachControl = unsafe { transmute(attach) };
-    assert!(unsafe { init() }.as_bool());
 
-    let container = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("AtlAxWin"),
-            w!(""),
-            WS_POPUP,
-            0,
-            0,
-            320,
-            240,
-            None,
-            None,
-            None,
-            None,
-        )
-    }
-    .expect("ATL container");
+    let container = AtlContainer::new();
     let control = control();
-    unsafe { attach(control.as_raw(), container, ptr::null_mut()) }
+    unsafe { attach(control.as_raw(), container.0, ptr::null_mut()) }
         .ok()
         .expect("attach");
 
-    let renderer = unsafe { FindWindowExW(Some(container), None, w!("IronRDP.ActiveX.Renderer"), None) };
-    let closed = unsafe { control.cast::<IOleObject>().expect("IOleObject").Close(OLECLOSE_NOSAVE) };
-    unsafe { DestroyWindow(container) }.expect("destroy container");
-    renderer.expect("the control window outlives activation");
-    closed.expect("close");
+    unsafe { FindWindowExW(Some(container.0), None, w!("IronRDP.ActiveX.Renderer"), None) }
+        .expect("the control window outlives activation");
+    unsafe { control.cast::<IOleObject>().expect("IOleObject").Close(OLECLOSE_NOSAVE) }.expect("close");
 }
