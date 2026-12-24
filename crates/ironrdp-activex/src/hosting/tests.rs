@@ -1,12 +1,20 @@
 use core::cell::RefCell;
+use core::ffi::c_void;
+use core::mem::transmute;
 use std::collections::BTreeMap;
 
-use windows::Win32::Foundation::{S_FALSE, S_OK};
+use windows::Win32::Foundation::{HWND, S_FALSE, S_OK};
 use windows::Win32::System::Com::IPersistStreamInit;
 use windows::Win32::System::Com::StructuredStorage::{IPropertyBag_Impl, IPropertyBag2_Impl};
-use windows::Win32::System::Ole::{IPersistPropertyBag, IPersistPropertyBag2, IProvideClassInfo2, IQuickActivate};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows::Win32::System::Ole::{
+    IPersistPropertyBag, IPersistPropertyBag2, IProvideClassInfo2, IQuickActivate, OLECLOSE_NOSAVE,
+};
 use windows::Win32::System::Variant::{VAR_CHANGE_FLAGS, VARIANT_0_0, VariantChangeType};
-use windows_core::{AsImpl as _, BSTR, IUnknown, PCWSTR, implement};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, FindWindowExW, WINDOW_EX_STYLE, WS_POPUP,
+};
+use windows_core::{AsImpl as _, BSTR, IUnknown, PCWSTR, implement, s, w};
 
 use super::*;
 use crate::control::Control;
@@ -353,4 +361,46 @@ fn quick_activate_preserves_the_pointer_policy_of_short_structures() {
     unsafe { activate.QuickActivate(&container, &mut control) }.expect("short QACONTROL");
     assert_ne!(control.dwMiscStatus, 0);
     assert_eq!(control.dwPointerActivationPolicy, 0xA5A5_A5A5);
+}
+
+#[test]
+fn control_activates_and_closes_in_an_atl_container() {
+    // oracle: atl.dll, the container that ships with Windows, whose IOleClientSite::OnShowWindow returns E_NOTIMPL.
+    type AtlAxWinInit = unsafe extern "system" fn() -> BOOL;
+    type AtlAxAttachControl = unsafe extern "system" fn(*mut c_void, HWND, *mut *mut c_void) -> HRESULT;
+
+    let atl = unsafe { LoadLibraryExW(w!("atl.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.expect("atl.dll");
+    let init = unsafe { GetProcAddress(atl, s!("AtlAxWinInit")) }.expect("AtlAxWinInit");
+    let init: AtlAxWinInit = unsafe { transmute(init) };
+    let attach = unsafe { GetProcAddress(atl, s!("AtlAxAttachControl")) }.expect("AtlAxAttachControl");
+    let attach: AtlAxAttachControl = unsafe { transmute(attach) };
+    assert!(unsafe { init() }.as_bool());
+
+    let container = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("AtlAxWin"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            320,
+            240,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .expect("ATL container");
+    let control = control();
+    unsafe { attach(control.as_raw(), container, ptr::null_mut()) }
+        .ok()
+        .expect("attach");
+
+    let renderer = unsafe { FindWindowExW(Some(container), None, w!("IronRDP.ActiveX.Renderer"), None) };
+    let closed = unsafe { control.cast::<IOleObject>().expect("IOleObject").Close(OLECLOSE_NOSAVE) };
+    unsafe { DestroyWindow(container) }.expect("destroy container");
+    renderer.expect("the control window outlives activation");
+    closed.expect("close");
 }
