@@ -27129,27 +27129,31 @@ try {
             unsafe { extended.put_Property(name.as_ptr(), &mut value) }.expect("set the connection health setting");
         };
 
+        let renderer = OffscreenPaintWindow::new(640, 480);
+        control.activex_window.set(renderer.0);
+        control.callback_owner.set(&raw const *control);
+        let popup_is_up = || unsafe { IsWindow(Some(control.connection_health_window.get())) }.as_bool();
+
         assert!(!get());
         control.set_connection_health_status(ConnectionHealthStatus::Connecting);
-        assert_eq!(
-            control.connection_health_status.get(),
-            ConnectionHealthStatus::Connecting
-        );
+        assert!(popup_is_up());
+        let popup = control.connection_health_window.get();
 
         put(true);
         assert!(get());
-        assert_eq!(control.connection_health_status.get(), ConnectionHealthStatus::Hidden);
+        assert!(!unsafe { IsWindow(Some(popup)) }.as_bool());
         control.set_connection_health_status(ConnectionHealthStatus::Connecting);
         control.report_reconnect_worker_progress(1, 3);
-        assert_eq!(control.connection_health_status.get(), ConnectionHealthStatus::Hidden);
+        assert!(!popup_is_up());
 
         put(false);
         assert!(!get());
         control.report_reconnect_worker_progress(2, 3);
-        assert_eq!(
-            control.connection_health_status.get(),
-            ConnectionHealthStatus::Reconnecting { attempt: 2, maximum: 3 }
-        );
+        assert!(popup_is_up());
+
+        control.clear_connection_health_window();
+        control.activex_window.set(HWND(ptr::null_mut()));
+        control.callback_owner.set(ptr::null());
     }
 
     #[test]
