@@ -2,7 +2,10 @@ use std::sync::{Arc, Mutex};
 
 use ironrdp_core::{Decode as _, DecodeErrorKind, Encode, ReadCursor, WriteCursor, encode_vec};
 use ironrdp_dvc::DvcProcessor as _;
-use ironrdp_egfx::client::{BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler, Surface};
+use ironrdp_egfx::client::{
+    BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler, Surface, SurfaceCommand, SurfaceCommandCodec,
+    SurfaceCommandOutcome, SurfaceCommandStats,
+};
 use ironrdp_egfx::decode::{DecodedFrame, DecoderResult, H264Decoder, Yuv420Frame};
 use ironrdp_egfx::pdu::{
     Avc420BitmapStream, Avc420Region, Avc444BitmapStream, CacheToSurfacePdu, CapabilitiesAdvertisePdu,
@@ -2179,4 +2182,221 @@ fn rect(left: u16, top: u16, right: u16, bottom: u16) -> ExclusiveRectangle {
         right,
         bottom,
     }
+}
+
+// ============================================================================
+// Tests: Surface Command Hooks
+// ============================================================================
+
+/// What a handler was told, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CommandEvent {
+    FrameStarted(u32),
+    Command {
+        frame_id: Option<u32>,
+        codec: SurfaceCommandCodec,
+        data_len: usize,
+    },
+    Bitmap,
+    Done(SurfaceCommandOutcome),
+    Unhandled,
+    FrameComplete(u32),
+}
+
+struct CommandRecorder(Arc<Mutex<Vec<CommandEvent>>>);
+
+impl CommandRecorder {
+    fn record(&self, event: CommandEvent) {
+        self.0.lock().expect("event log").push(event);
+    }
+}
+
+impl GraphicsPipelineHandler for CommandRecorder {
+    fn on_frame_started(&mut self, frame_id: u32) {
+        self.record(CommandEvent::FrameStarted(frame_id));
+    }
+
+    fn on_surface_command(&mut self, command: &SurfaceCommand) {
+        self.record(CommandEvent::Command {
+            frame_id: command.frame_id,
+            codec: command.codec,
+            data_len: command.data_len,
+        });
+    }
+
+    fn on_bitmap_updated(&mut self, _update: &BitmapUpdate) {
+        self.record(CommandEvent::Bitmap);
+    }
+
+    fn on_surface_command_done(&mut self, _command: &SurfaceCommand, outcome: SurfaceCommandOutcome) {
+        self.record(CommandEvent::Done(outcome));
+    }
+
+    fn on_unhandled_pdu(&mut self, _pdu: &GfxPdu) {
+        self.record(CommandEvent::Unhandled);
+    }
+
+    fn on_frame_complete(&mut self, frame_id: u32) {
+        self.record(CommandEvent::FrameComplete(frame_id));
+    }
+}
+
+/// An active client with a 16x16 surface 1, and the log of what its handler is told.
+fn recording_client(decoder: Option<Box<dyn H264Decoder>>) -> (GraphicsPipelineClient, Arc<Mutex<Vec<CommandEvent>>>) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut client = GraphicsPipelineClient::new(Box::new(CommandRecorder(Arc::clone(&events))), decoder);
+    for pdu in [v107_confirm(), create_surface(1, 16, 16)] {
+        client.process(0, &encode_for_process(&pdu)).expect("setup");
+    }
+    (client, events)
+}
+
+fn wire_to_surface1(codec_id: Codec1Type, right: u16, bottom: u16, bitmap_data: Vec<u8>) -> GfxPdu {
+    GfxPdu::WireToSurface1(WireToSurface1Pdu {
+        surface_id: 1,
+        codec_id,
+        pixel_format: PixelFormat::XRgb,
+        destination_rectangle: rect(0, 0, right, bottom),
+        bitmap_data,
+    })
+}
+
+fn start_frame(frame_id: u32) -> GfxPdu {
+    GfxPdu::StartFrame(StartFramePdu {
+        timestamp: Timestamp {
+            milliseconds: 0,
+            seconds: 0,
+            minutes: 0,
+            hours: 0,
+        },
+        frame_id,
+    })
+}
+
+#[test]
+fn handler_is_told_of_a_frame_and_of_each_surface_command_around_its_updates() {
+    let (mut client, events) = recording_client(None);
+    let codec = SurfaceCommandCodec::Codec1(Codec1Type::Uncompressed);
+
+    for pdu in [
+        start_frame(7),
+        wire_to_surface1(Codec1Type::Uncompressed, 4, 4, vec![0u8; 4 * 4 * 4]),
+        GfxPdu::EndFrame(EndFramePdu { frame_id: 7 }),
+    ] {
+        client.process(0, &encode_for_process(&pdu)).expect("frame");
+    }
+
+    assert_eq!(
+        *events.lock().expect("event log"),
+        [
+            CommandEvent::FrameStarted(7),
+            CommandEvent::Command {
+                frame_id: Some(7),
+                codec,
+                data_len: 64,
+            },
+            CommandEvent::Bitmap,
+            CommandEvent::Done(SurfaceCommandOutcome::Applied),
+            CommandEvent::FrameComplete(7),
+        ]
+    );
+    let stats = client.surface_command_stats(codec);
+    assert_eq!((stats.commands, stats.bytes, stats.dropped), (1, 64, 0));
+}
+
+#[test]
+fn a_surface_command_outside_a_frame_has_no_frame_id() {
+    let (mut client, events) = recording_client(None);
+
+    let pdu = wire_to_surface1(Codec1Type::Uncompressed, 4, 4, vec![0u8; 4 * 4 * 4]);
+    client.process(0, &encode_for_process(&pdu)).expect("command");
+
+    assert!(matches!(
+        events.lock().expect("event log")[0],
+        CommandEvent::Command { frame_id: None, .. }
+    ));
+}
+
+#[test]
+fn an_undecodable_surface_command_is_reported_and_counted_as_dropped() {
+    let (mut client, events) = recording_client(None);
+    let codec = SurfaceCommandCodec::Codec1(Codec1Type::ClearCodec);
+
+    // One byte is no ClearCodec bitmap stream.
+    let pdu = wire_to_surface1(Codec1Type::ClearCodec, 16, 16, vec![0xff]);
+    client
+        .process(0, &encode_for_process(&pdu))
+        .expect("a dropped update keeps the channel");
+
+    assert_eq!(
+        *events.lock().expect("event log"),
+        [
+            CommandEvent::Command {
+                frame_id: None,
+                codec,
+                data_len: 1,
+            },
+            CommandEvent::Done(SurfaceCommandOutcome::Dropped),
+        ]
+    );
+    let stats = client.surface_command_stats(codec);
+    assert_eq!((stats.commands, stats.bytes, stats.dropped), (1, 1, 1));
+    assert_eq!(client.dropped_updates(), 1);
+}
+
+#[test]
+fn an_avc444_command_without_a_plane_decoder_is_reported_as_unhandled() {
+    // MockH264Decoder returns RGBA only, so AVC444 goes to the handler undecoded.
+    let (mut client, events) = recording_client(Some(Box::new(MockH264Decoder)));
+
+    let pdu = wire_to_surface1(Codec1Type::Avc444, 16, 16, vec![0u8; 8]);
+    client.process(0, &encode_for_process(&pdu)).expect("command");
+
+    assert_eq!(
+        events.lock().expect("event log")[1..],
+        [
+            CommandEvent::Unhandled,
+            CommandEvent::Done(SurfaceCommandOutcome::Unhandled),
+        ]
+    );
+}
+
+// oracle: mutant reporting a command the client left undecoded as applied
+#[test]
+fn an_avc420_command_without_a_decoder_is_reported_as_skipped() {
+    let (mut client, events) = recording_client(None);
+
+    client
+        .process(0, &encode_for_process(&avc420_update(1)))
+        .expect("command");
+
+    assert_eq!(
+        events.lock().expect("event log")[1..],
+        [CommandEvent::Done(SurfaceCommandOutcome::Skipped)]
+    );
+    assert_eq!(client.dropped_updates(), 0);
+}
+
+#[test]
+fn surface_command_stats_are_kept_per_codec() {
+    let (mut client, _events) = recording_client(None);
+
+    for len in [64, 64] {
+        let pdu = wire_to_surface1(Codec1Type::Uncompressed, 4, 4, vec![0u8; len]);
+        client.process(0, &encode_for_process(&pdu)).expect("command");
+    }
+    let pdu = wire_to_surface1(Codec1Type::ClearCodec, 16, 16, vec![0xff]);
+    client.process(0, &encode_for_process(&pdu)).expect("command");
+
+    let uncompressed = client.surface_command_stats(SurfaceCommandCodec::Codec1(Codec1Type::Uncompressed));
+    assert_eq!(
+        (uncompressed.commands, uncompressed.bytes, uncompressed.dropped),
+        (2, 128, 0)
+    );
+    let clearcodec = client.surface_command_stats(SurfaceCommandCodec::Codec1(Codec1Type::ClearCodec));
+    assert_eq!((clearcodec.commands, clearcodec.bytes, clearcodec.dropped), (1, 1, 1));
+    assert_eq!(
+        client.surface_command_stats(SurfaceCommandCodec::Codec1(Codec1Type::Planar)),
+        SurfaceCommandStats::default()
+    );
 }
