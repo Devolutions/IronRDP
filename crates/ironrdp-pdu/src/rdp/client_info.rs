@@ -5,6 +5,7 @@ use ironrdp_core::{
     Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size,
     ensure_size, invalid_field_err, write_padding,
 };
+use ironrdp_str::unframed::UnframedString;
 use num_derive::FromPrimitive;
 use num_traits::FromPrimitive as _;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -591,8 +592,9 @@ impl Encode for ExtendedClientOptionalInfo {
             dst.write_u16(0);
         }
         if let Some(dynamic_time_zone) = &self.dynamic_time_zone {
-            let key_name = utils::to_utf16_bytes(&dynamic_time_zone.key_name);
-            if DYNAMIC_DST_TIME_ZONE_KEY_NAME_MAX_SIZE < key_name.len() {
+            let key_name = &dynamic_time_zone.key_name;
+            let key_name_size = key_name.wire_size();
+            if DYNAMIC_DST_TIME_ZONE_KEY_NAME_MAX_SIZE < key_name_size {
                 return Err(invalid_field_err!(
                     "cbDynamicDSTTimeZoneKeyName",
                     "time zone key name is too long",
@@ -602,8 +604,8 @@ impl Encode for ExtendedClientOptionalInfo {
 
             dst.write_u16(0); // reserved1
             dst.write_u16(0); // reserved2
-            dst.write_u16(cast_length!("cbDynamicDSTTimeZoneKeyName", key_name.len(), in: dst)?);
-            dst.write_slice(&key_name);
+            dst.write_u16(cast_length!("cbDynamicDSTTimeZoneKeyName", key_name_size, in: dst)?);
+            key_name.encode_into(dst)?;
             dst.write_u16(u16::from(dynamic_time_zone.daylight_time_disabled));
         }
 
@@ -635,7 +637,7 @@ impl Encode for ExtendedClientOptionalInfo {
             size += RESERVED_SIZE /* reserved1 */
                 + RESERVED_SIZE /* reserved2 */
                 + DYNAMIC_DST_TIME_ZONE_KEY_NAME_LENGTH_SIZE
-                + string_len(&dynamic_time_zone.key_name, CharacterSet::Unicode)
+                + dynamic_time_zone.key_name.wire_size()
                 + DYNAMIC_DAYLIGHT_TIME_DISABLED_SIZE;
         }
 
@@ -693,15 +695,14 @@ impl<'de> Decode<'de> for ExtendedClientOptionalInfo {
             return Ok(optional_data);
         }
         let key_name_size = usize::from(src.read_u16());
-        if DYNAMIC_DST_TIME_ZONE_KEY_NAME_MAX_SIZE < key_name_size || key_name_size % 2 != 0 {
+        if DYNAMIC_DST_TIME_ZONE_KEY_NAME_MAX_SIZE < key_name_size {
             return Err(invalid_field_err!(
                 "cbDynamicDSTTimeZoneKeyName",
                 "invalid time zone key name size",
                 in: src
             ));
         }
-        ensure_size!(in: src, size: key_name_size);
-        let key_name = utils::decode_string(src.read_slice(key_name_size), CharacterSet::Unicode, false)?;
+        let key_name = UnframedString::decode_from_byte_len(src, key_name_size)?;
 
         // The flag is mandatory after the key name, but clients that omit it are tolerated, as FreeRDP does.
         let daylight_time_disabled = if src.len() < DYNAMIC_DAYLIGHT_TIME_DISABLED_SIZE {
@@ -721,7 +722,7 @@ impl<'de> Decode<'de> for ExtendedClientOptionalInfo {
         };
         // A client without a key name, such as FreeRDP, still sends the fields, with an empty key name.
         // The key name has no terminating null, but one sent anyway is dropped, as FreeRDP does.
-        optional_data.dynamic_time_zone = (!key_name.is_empty()).then_some(DynamicTimeZone {
+        optional_data.dynamic_time_zone = (key_name.wire_size() != 0).then_some(DynamicTimeZone {
             key_name,
             daylight_time_disabled,
         });
@@ -745,7 +746,7 @@ pub struct DynamicTimeZone {
     ///
     /// Encoding fails when the name is longer than 254 bytes in UTF-16.
     /// An empty name is sent as no key name, which decodes as no dynamic time zone.
-    pub key_name: String,
+    pub key_name: UnframedString,
     /// Whether Dynamic DST must be disabled in the remote session.
     pub daylight_time_disabled: bool,
 }
@@ -759,15 +760,38 @@ pub struct DynamicTimeZone {
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct TimezoneInfo {
     pub bias: i32,
-    pub standard_name: String,
+    /// Descriptive name for standard time on the client, such as `Pacific Standard Time`.
+    #[cfg_attr(feature = "arbitrary", arbitrary(with = TimezoneInfo::arbitrary_name))]
+    pub standard_name: UnframedString,
     pub standard_date: OptionalSystemTime,
     pub standard_bias: i32,
-    pub daylight_name: String,
+    /// Descriptive name for daylight saving time on the client, such as `Pacific Daylight Time`.
+    #[cfg_attr(feature = "arbitrary", arbitrary(with = TimezoneInfo::arbitrary_name))]
+    pub daylight_name: UnframedString,
     pub daylight_date: OptionalSystemTime,
     pub daylight_bias: i32,
 }
 
 impl TimezoneInfo {
+    #[cfg(feature = "arbitrary")]
+    fn arbitrary_name(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<UnframedString> {
+        let mut units = u.arbitrary::<Vec<u16>>()?;
+        units.truncate(TIMEZONE_INFO_NAME_LEN / 2);
+        Ok(UnframedString::from_wire_units(units))
+    }
+
+    /// Writes a 32-WCHAR field from [2.2.1.11.1.1.1.1] Time Zone Information (TS_TIME_ZONE_INFORMATION).
+    ///
+    /// [2.2.1.11.1.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/526ed635-d7a9-4d3c-bbe1-4e3fb17585f4
+    fn encode_name(dst: &mut WriteCursor<'_>, name: &UnframedString) -> EncodeResult<()> {
+        let padding = TIMEZONE_INFO_NAME_LEN
+            .checked_sub(name.wire_size())
+            .ok_or_else(|| invalid_field_err!("name", "time zone name exceeds 32 WCHARs", in: dst))?;
+        name.encode_into(dst)?;
+        write_padding!(dst, padding);
+        Ok(())
+    }
+
     const NAME: &'static str = "TimezoneInfo";
 
     const FIXED_PART_SIZE: usize = BIAS_SIZE
@@ -785,16 +809,12 @@ impl Encode for TimezoneInfo {
 
         dst.write_i32(self.bias);
 
-        let mut standard_name = utils::to_utf16_bytes(self.standard_name.as_str());
-        standard_name.resize(TIMEZONE_INFO_NAME_LEN, 0);
-        dst.write_slice(&standard_name);
+        Self::encode_name(dst, &self.standard_name)?;
 
         self.standard_date.encode(dst)?;
         dst.write_i32(self.standard_bias);
 
-        let mut daylight_name = utils::to_utf16_bytes(self.daylight_name.as_str());
-        daylight_name.resize(TIMEZONE_INFO_NAME_LEN, 0);
-        dst.write_slice(&daylight_name);
+        Self::encode_name(dst, &self.daylight_name)?;
 
         self.daylight_date.encode(dst)?;
         dst.write_i32(self.daylight_bias);
@@ -816,11 +836,11 @@ impl<'de> Decode<'de> for TimezoneInfo {
         ensure_fixed_part_size!(in: src);
 
         let bias = src.read_i32();
-        let standard_name = utils::decode_string(src.read_slice(TIMEZONE_INFO_NAME_LEN), CharacterSet::Unicode, false)?;
+        let standard_name = UnframedString::decode_from_byte_len(src, TIMEZONE_INFO_NAME_LEN)?;
         let standard_date = OptionalSystemTime::decode(src)?;
         let standard_bias = src.read_i32();
 
-        let daylight_name = utils::decode_string(src.read_slice(TIMEZONE_INFO_NAME_LEN), CharacterSet::Unicode, false)?;
+        let daylight_name = UnframedString::decode_from_byte_len(src, TIMEZONE_INFO_NAME_LEN)?;
         let daylight_date = OptionalSystemTime::decode(src)?;
         let daylight_bias = src.read_i32();
 
@@ -840,10 +860,10 @@ impl Default for TimezoneInfo {
     fn default() -> Self {
         Self {
             bias: 0,
-            standard_name: String::new(),
+            standard_name: "".into(),
             standard_date: OptionalSystemTime(None),
             standard_bias: 0,
-            daylight_name: String::new(),
+            daylight_name: "".into(),
             daylight_date: OptionalSystemTime(None),
             daylight_bias: 0,
         }
