@@ -291,7 +291,23 @@ pub(super) fn remove_owned(root: &Root, path: &RelativePath, identity: FileIdent
 
 #[cfg(target_os = "linux")]
 fn rename_exclusive(parent: BorrowedFd<'_>, from: &str, to: &str) -> nix::Result<()> {
-    nix::fcntl::renameat2(parent, from, parent, to, nix::fcntl::RenameFlags::RENAME_NOREPLACE)
+    use std::os::fd::AsRawFd as _;
+
+    let from = std::ffi::CString::new(from).map_err(|_| Errno::EINVAL)?;
+    let to = std::ffi::CString::new(to).map_err(|_| Errno::EINVAL)?;
+    // `nix` only wraps `renameat2` for glibc, so call it directly to support musl as well.
+    // SAFETY: both names are live NUL-terminated strings and parent remains a live directory descriptor.
+    let result = unsafe {
+        nix::libc::syscall(
+            nix::libc::SYS_renameat2,
+            parent.as_raw_fd(),
+            from.as_ptr(),
+            parent.as_raw_fd(),
+            to.as_ptr(),
+            nix::libc::RENAME_NOREPLACE,
+        )
+    };
+    Errno::result(result).map(|_| ())
 }
 
 #[cfg(target_os = "macos")]
