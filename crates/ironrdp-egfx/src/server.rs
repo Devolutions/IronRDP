@@ -389,16 +389,29 @@ pub struct FrameInfo {
 }
 
 /// Quality of Experience metrics from client
+///
+/// The fields hold the values of a [2.2.2.21] `RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU` as the client sent them.
+/// All three times are in milliseconds.
+///
+/// [2.2.2.21]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/17aaf205-23fe-467f-a629-447f428fdda0
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct QoeMetrics {
     /// Frame ID this relates to
     pub frame_id: u32,
-    /// Client timestamp when decode started
+    /// Client time, in milliseconds, at which it started decoding the frame's `RDPGFX_START_FRAME_PDU`
+    ///
+    /// The first timestamp a client sends is the origin of all later ones.
     pub timestamp: u32,
-    /// Time difference for serial encode (microseconds)
+    /// `timeDiffSE`: milliseconds between the client decoding the frame's `RDPGFX_START_FRAME_PDU` and its
+    /// `RDPGFX_END_FRAME_PDU`
+    ///
+    /// A client should send zero when that took longer than 65 seconds.
     pub time_diff_se: u16,
-    /// Time difference for decode and render (microseconds)
+    /// `timeDiffEDR`: milliseconds between the client decoding the frame's `RDPGFX_END_FRAME_PDU` and finishing
+    /// the rendering of the frame
+    ///
+    /// A client should send zero when that took longer than 65 seconds.
     pub time_diff_dr: u16,
 }
 
@@ -408,29 +421,30 @@ pub struct QoeMetrics {
 
 /// Accumulated Quality of Experience statistics.
 ///
-/// Tracks client-reported decode/render timing from [2.2.2.13] QoE Frame
-/// Acknowledge PDUs and server-measured round-trip latency from frame
-/// acknowledgments. Statistics are accumulated over the lifetime of the
-/// EGFX channel.
+/// Tracks the client-reported time from the end of a frame's decoding to the end of its rendering
+/// (`timeDiffEDR` of the [2.2.2.21] QoE Frame Acknowledge PDU) and server-measured round-trip latency
+/// from [2.2.2.13] frame acknowledgments.
+/// Statistics are accumulated over the lifetime of the EGFX channel.
 ///
 /// Use [`GraphicsPipelineServer::qoe_snapshot()`] to query current values.
 ///
 /// [2.2.2.13]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/40c1ada9-db39-407b-a760-fca4b3e9cc35
+/// [2.2.2.21]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/17aaf205-23fe-467f-a629-447f428fdda0
 #[derive(Debug)]
 struct QoeCollector {
     /// Total QoE reports received from client.
     total_reports: u64,
 
-    /// Most recent client decode+render time (microseconds).
+    /// Most recent `timeDiffEDR` the client reported (milliseconds).
     latest_decode_render_us: u16,
 
-    /// Exponential moving average of decode+render time (microseconds).
+    /// Exponential moving average of `timeDiffEDR` (milliseconds).
     avg_decode_render_us: f32,
 
-    /// Minimum decode+render time observed (microseconds).
+    /// Minimum `timeDiffEDR` observed (milliseconds).
     min_decode_render_us: u16,
 
-    /// Maximum decode+render time observed (microseconds).
+    /// Maximum `timeDiffEDR` observed (milliseconds).
     max_decode_render_us: u16,
 
     /// Total round-trip latency samples (frame send to ack receive).
@@ -571,22 +585,29 @@ impl Default for QoeCollector {
 /// Point-in-time snapshot of QoE statistics.
 ///
 /// Returned by [`GraphicsPipelineServer::qoe_snapshot()`].
+///
+/// The four `*_decode_render_us` fields hold `timeDiffEDR` of the [2.2.2.21] QoE Frame Acknowledge PDU: the time
+/// from the client decoding a frame's `RDPGFX_END_FRAME_PDU` to the end of its rendering, in milliseconds as the
+/// client sent it.
+/// The field names are kept as they are for compatibility until the next breaking release.
+///
+/// [2.2.2.21]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/17aaf205-23fe-467f-a629-447f428fdda0
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct QoeSnapshot {
     /// Total QoE reports received from client.
     pub total_qoe_reports: u64,
 
-    /// Most recent client decode+render time (microseconds).
+    /// Most recent `timeDiffEDR` the client reported (milliseconds).
     pub latest_decode_render_us: u16,
 
-    /// Exponential moving average of decode+render time (microseconds).
+    /// Exponential moving average of `timeDiffEDR` (milliseconds).
     pub avg_decode_render_us: f32,
 
-    /// Minimum decode+render time observed (microseconds).
+    /// Minimum `timeDiffEDR` observed (milliseconds).
     pub min_decode_render_us: u16,
 
-    /// Maximum decode+render time observed (microseconds).
+    /// Maximum `timeDiffEDR` observed (milliseconds).
     pub max_decode_render_us: u16,
 
     /// Total round-trip latency samples.
@@ -2054,11 +2075,11 @@ impl GraphicsPipelineServer {
     /// Returns `None` if no QoE reports have been received and no
     /// round-trip latency samples have been measured.
     ///
-    /// QoE reports are sent by clients that support [2.2.2.13] QoE Frame
-    /// Acknowledge PDUs (V10.4+). Round-trip latency is measured for all
-    /// EGFX versions from frame send to acknowledgment.
+    /// QoE reports are [2.2.2.21] QoE Frame Acknowledge PDUs, which are optional and which a client may
+    /// send only under version 10 or versions 10.2 to 10.7.
+    /// Round-trip latency is measured for all EGFX versions from frame send to acknowledgment.
     ///
-    /// [2.2.2.13]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/40c1ada9-db39-407b-a760-fca4b3e9cc35
+    /// [2.2.2.21]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/17aaf205-23fe-467f-a629-447f428fdda0
     #[must_use]
     pub fn qoe_snapshot(&self) -> Option<QoeSnapshot> {
         if self.qoe.total_reports == 0 && self.qoe.total_rtt_samples == 0 {
@@ -4099,8 +4120,8 @@ impl DvcProcessor for GraphicsPipelineServer {
         // client→server EGFX PDU at default debug builds without having to
         // enable TRACE (which floods on the encode side).
         // PROTOCOL COMPLIANCE: client-bound PDU types per MS-RDPEGFX 2.2:
-        // CapabilitiesAdvertise (2.2.1.1), FrameAcknowledge (2.2.4.3),
-        // QoeFrameAcknowledge (2.2.4.4), CacheImportOffer (2.2.2.16).
+        // CapabilitiesAdvertise (2.2.2.18), FrameAcknowledge (2.2.2.13),
+        // QoeFrameAcknowledge (2.2.2.21), CacheImportOffer (2.2.2.16).
         // Anything else lands in the `_` arm as `debug!("Unhandled")`.
         let pdu_kind = match &pdu {
             GfxPdu::CapabilitiesAdvertise(_) => "CapabilitiesAdvertise",
