@@ -341,3 +341,245 @@ fn rdpsec_oracle_handles_frames_certificates_and_mutations() {
     }
     rdpsec(&stream);
 }
+
+#[test]
+fn check_acceptor_state_machine() {
+    check!(acceptor_state_machine);
+}
+
+// oracle: regression crates/ironrdp-testsuite-core/test_data/fuzz_regression/acceptor_state_machine/mouse_wheel_out_of_range.bin
+// (a typed input frame whose mouse event carries a wheel rotation outside the range `MousePdu` can encode)
+#[test]
+fn acceptor_state_machine_mouse_wheel_out_of_range() {
+    use ironrdp_fuzzing::oracles::{self, AcceptorPduKind};
+
+    let outcome = oracles::acceptor_state_machine(include_bytes!(
+        "../test_data/fuzz_regression/acceptor_state_machine/mouse_wheel_out_of_range.bin"
+    ));
+
+    // The input still has to reach the typed Slow-Path Input Event PDU it was minimized for, or it no longer guards the
+    // crash.
+    assert!(
+        outcome.typed_frames.contains(&AcceptorPduKind::SlowPathInput),
+        "the regression input no longer builds a typed Slow-Path Input Event PDU: {outcome:?}"
+    );
+}
+
+// oracle: spec MS-RDPBCGR §1.3.1.1 (each seed passes a valid connection sequence from the state it names on, so the
+// server accepts it)
+// oracle: mutant seed whose replay length no longer stops at the state it is named for (the takeover check)
+proptest::proptest! {
+    #[test]
+    fn acceptor_state_machine_accepts_every_seed(config in proptest::num::u16::ANY) {
+        use ironrdp_fuzzing::oracles;
+
+        for seed in oracles::acceptor_state_machine_seeds(config) {
+            let outcome = oracles::acceptor_state_machine(&seed.bytes);
+            proptest::prop_assert!(outcome.accepted, "{}", seed.name);
+            proptest::prop_assert_eq!(outcome.takeover, seed.outcome.takeover, "{}", seed.name);
+        }
+    }
+}
+
+/// Acceptor configurations with every option off, two that cover every option between them, and every option on.
+const ACCEPTOR_CONFIGS: [u16; 4] = [0x0000, 0x5abb, 0xa544, 0xffff];
+
+// oracle: mutant acceptor that panics, or breaks one of the per-step checks of the oracle, on a well-formed client PDU
+// of any kind (each check inside the oracle carries its own marker)
+#[test]
+#[expect(
+    clippy::print_stdout,
+    reason = "names the case an assertion inside the oracle fails on, as `check!` does"
+)]
+fn acceptor_state_machine_holds_for_typed_frames() {
+    use ironrdp_fuzzing::oracles::{self, AcceptorFrameMode, AcceptorPduKind};
+
+    for config in ACCEPTOR_CONFIGS {
+        // The full-replay seed reads no fuzzer input, so only the takeover seeds can carry a typed frame.
+        let seeds = oracles::acceptor_state_machine_seeds(config)
+            .into_iter()
+            .filter_map(|seed| Some((seed.outcome.takeover?, seed)));
+        for (takeover, seed) in seeds {
+            let (header, rest) = seed.bytes.split_at(3);
+            let modes = [
+                (
+                    AcceptorFrameMode::TYPED | AcceptorFrameMode::ANY_KIND,
+                    &AcceptorPduKind::ALL[..],
+                ),
+                (AcceptorFrameMode::TYPED, read_in(takeover.state, takeover.reactivation)),
+            ];
+            for (mode, expected) in modes {
+                let input = |first: u8, second: u8| {
+                    println!("Check {} in mode {mode}, typed frame {first}, {second}", seed.name);
+                    let mut input = header.to_vec();
+                    input.extend([mode, 4, 0, first, second, 0, 0]);
+                    input.extend(rest);
+                    input
+                };
+
+                // Chunks starting with every byte value cover every client PDU type a typed frame can carry, and a
+                // second byte of 0 makes most frames carry the values the server expects.
+                let kinds: Vec<_> = (u8::MIN..=u8::MAX)
+                    .flat_map(|first| oracles::acceptor_state_machine(&input(first, 0)).typed_frames)
+                    .collect();
+                // oracle: spec MS-RDPBCGR §1.3.1.1 and §1.3.1.3 (the client PDUs the takeover state reads, apart from
+                // the Initiate Multitransport Response during finalization)
+                // oracle: mutant PDU table that no longer offers the Initiate Multitransport Response during
+                // finalization, which the acceptor tolerates there and MS-RDPBCGR §3.2.5.15.1 leaves open
+                // oracle: mutant typed frame builder that never yields a PDU of some kind, or reads the kind from a
+                // byte other than the first
+                for kind in expected {
+                    assert!(
+                        kinds.contains(kind),
+                        "{} in mode {mode} never reads a typed {kind:?}",
+                        seed.name
+                    );
+                }
+                for kind in &kinds {
+                    assert!(
+                        expected.contains(kind),
+                        "{} in mode {mode} reads a typed {kind:?}",
+                        seed.name
+                    );
+                }
+
+                // A second byte of 7 makes most frames keep their generated values instead, which need not encode, so
+                // only the oracle's own checks apply.
+                for first in u8::MIN..=u8::MAX {
+                    oracles::acceptor_state_machine(&input(first, 7));
+                }
+            }
+        }
+    }
+
+    return;
+
+    // The client PDUs that each phase of the connection sequence reads, after MS-RDPBCGR 1.3.1.1, and in a
+    // reactivation the input the client sent before it, after MS-RDPBCGR 1.3.1.3.
+    // The client may send input once it has sent its Confirm Active (MS-RDPBCGR 1.3.1.1).
+    // The acceptor also tolerates an Initiate Multitransport Response that arrives during finalization, a timing
+    // MS-RDPBCGR 3.2.5.15.1 leaves open.
+    fn read_in(state: &str, reactivation: bool) -> &'static [AcceptorPduKind] {
+        match state {
+            "InitiationWaitRequest" => &[AcceptorPduKind::ConnectionRequest],
+            "BasicSettingsWaitInitial" => &[AcceptorPduKind::ConnectInitial],
+            "ChannelConnection" => &[
+                AcceptorPduKind::ErectDomain,
+                AcceptorPduKind::AttachUser,
+                AcceptorPduKind::ChannelJoin,
+            ],
+            "SecureSettingsExchange" => &[AcceptorPduKind::ClientInfo],
+            "CapabilitiesWaitConfirm" if reactivation => &[
+                AcceptorPduKind::ConfirmActive,
+                AcceptorPduKind::MultitransportResponse,
+                AcceptorPduKind::FastPathInput,
+                AcceptorPduKind::SlowPathInput,
+            ],
+            "CapabilitiesWaitConfirm" => &[AcceptorPduKind::ConfirmActive, AcceptorPduKind::MultitransportResponse],
+            "ConnectionFinalization" => &[
+                AcceptorPduKind::Synchronize,
+                AcceptorPduKind::Control,
+                AcceptorPduKind::FontList,
+                AcceptorPduKind::MultitransportResponse,
+                AcceptorPduKind::FastPathInput,
+                AcceptorPduKind::SlowPathInput,
+            ],
+            state => panic!("no client PDU is listed for {state}"),
+        }
+    }
+}
+
+// oracle: spec MS-RDPBCGR §1.3.1.1 (the client PDUs that continue the connection sequence from each takeover state)
+// oracle: mutant typed frame builder that stops carrying the credentials or the Info Packet flag the server expects,
+// so that the acceptor rejects every typed Client Info PDU
+#[test]
+fn acceptor_state_machine_steps_correlated_typed_frames() {
+    use ironrdp_fuzzing::oracles::{self, AcceptorConfig, AcceptorFrameMode, AcceptorPduKind};
+
+    for config in ACCEPTOR_CONFIGS {
+        let multitransport = AcceptorConfig::MESSAGE_CHANNEL | AcceptorConfig::MULTITRANSPORT;
+        let requests_multitransport = config & multitransport == multitransport;
+        let seeds = oracles::acceptor_state_machine_seeds(config)
+            .into_iter()
+            .filter_map(|seed| Some((seed.outcome.takeover?, seed)));
+        for (takeover, seed) in seeds {
+            let next: &[AcceptorPduKind] = match takeover.state {
+                "InitiationWaitRequest" => &[AcceptorPduKind::ConnectionRequest],
+                "BasicSettingsWaitInitial" => &[AcceptorPduKind::ConnectInitial],
+                // When both sides support skipping the channel joins, the Attach User Confirm ends the phase.
+                "ChannelConnection" if config & AcceptorConfig::SKIP_CHANNEL_JOIN != 0 => {
+                    &[AcceptorPduKind::ErectDomain, AcceptorPduKind::AttachUser]
+                }
+                "ChannelConnection" => &[
+                    AcceptorPduKind::ErectDomain,
+                    AcceptorPduKind::AttachUser,
+                    AcceptorPduKind::ChannelJoin,
+                ],
+                "SecureSettingsExchange" => &[AcceptorPduKind::ClientInfo],
+                // The server sends its Initiate Multitransport Request before its Demand Active, so the response can
+                // come first.
+                "CapabilitiesWaitConfirm" if requests_multitransport && !takeover.reactivation => {
+                    &[AcceptorPduKind::MultitransportResponse, AcceptorPduKind::ConfirmActive]
+                }
+                "CapabilitiesWaitConfirm" => &[AcceptorPduKind::ConfirmActive],
+                "ConnectionFinalization" => &[AcceptorPduKind::Synchronize],
+                state => panic!("no client PDU is listed for {state}"),
+            };
+
+            let header = &seed.bytes[..3];
+            // A chunk whose second byte is 0 and whose other bytes run out builds a frame with the values the server
+            // expects, of the kind the first byte selects.
+            let frame = |first: u8| [AcceptorFrameMode::TYPED, 4, 0, first, 0, 0, 0];
+            let mut input = header.to_vec();
+            for kind in next {
+                let first = (u8::MIN..=u8::MAX)
+                    .find(|&first| {
+                        let mut probe = input.clone();
+                        probe.extend(frame(first));
+                        oracles::acceptor_state_machine(&probe).typed_frames.last() == Some(kind)
+                    })
+                    .unwrap_or_else(|| panic!("{} never builds a typed {kind:?}", seed.name));
+                input.extend(frame(first));
+            }
+
+            let outcome = oracles::acceptor_state_machine(&input);
+            assert_eq!(outcome.stepped_typed_frames, next, "{}", seed.name);
+        }
+    }
+}
+
+// oracle: mutant acceptor honoring a dimension below 200 or ignoring one at 200 (a dimension of 199 keeps the server
+// size and one of 200 is adopted, which the oracle's Demand Active check enforces)
+#[rstest::rstest]
+#[case::width_below_floor_keeps_server_size(0, 199)]
+#[case::width_at_floor_is_adopted(0, 200)]
+#[case::height_below_floor_keeps_server_size(2, 199)]
+#[case::height_at_floor_is_adopted(2, 200)]
+fn acceptor_state_machine_honors_desktop_sizes_from_the_floor(#[case] offset: usize, #[case] dimension: u16) {
+    use ironrdp_fuzzing::oracles::{self, AcceptorConfig, AcceptorSeed, Takeover};
+
+    let seed = oracles::acceptor_state_machine_seeds(AcceptorConfig::HONOR_DESKTOP_SIZE)
+        .into_iter()
+        .find(|seed| {
+            seed.outcome.takeover
+                == Some(Takeover {
+                    reactivation: false,
+                    state: "BasicSettingsWaitInitial",
+                })
+        })
+        .expect("a seed takes over at the Connect Initial");
+    // The Client Core Data of the Connect Initial is the first place the seed carries the requested size, as a width
+    // followed by a height.
+    let requested = AcceptorSeed::CLIENT_DESKTOP_SIZE;
+    let requested = [requested.width.to_le_bytes(), requested.height.to_le_bytes()].concat();
+    let at = seed
+        .bytes
+        .windows(requested.len())
+        .position(|window| window == requested)
+        .expect("the seed carries the requested desktop size")
+        + offset;
+
+    let mut input = seed.bytes;
+    input[at..at + 2].copy_from_slice(&dimension.to_le_bytes());
+    assert!(oracles::acceptor_state_machine(&input).accepted);
+}
