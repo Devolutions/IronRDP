@@ -130,6 +130,13 @@ async fn receive_client_ack(offer: UdpVersion, selected: UdpVersion, tls_timeout
     assert_eq!(syn_ack.syn_data_ex.unwrap().udp_ver, selected);
 
     // Freeze the runtime so a slow builder cannot create an artificial gap.
+    // A paused clock still jumps to the next timer whenever the runtime finds no ready I/O.
+    // On macOS, the ACK's readiness can arrive after the client has armed its pacing timer, so the clock would pass that
+    // timer before `ack_at` is read.
+    // A running blocking task stops those jumps until the ACK is in hand; its real-time bound keeps a lost ACK from
+    // hanging the test.
+    let (release_clock, hold_clock) = std::sync::mpsc::channel::<()>();
+    let clock_hold = tokio::task::spawn_blocking(move || hold_clock.recv_timeout(Duration::from_secs(5)));
     time::pause();
     socket.send_to(&reply.contents, peer).await.unwrap();
     let (n, _) = time::timeout(Duration::from_secs(1), socket.recv_from(&mut buf))
@@ -137,6 +144,8 @@ async fn receive_client_ack(offer: UdpVersion, selected: UdpVersion, tls_timeout
         .expect("client ACK")
         .unwrap();
     let ack_at = Instant::now();
+    drop(release_clock);
+    let _ = clock_hold.await.unwrap();
     let ack: V1Datagram = decode(&buf[..n]).unwrap();
     assert!(ack.header.flags.contains(V1Flags::ACK));
     assert!(ack.data.is_none());
