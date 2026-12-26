@@ -218,6 +218,7 @@ impl RsaPublicKey {
             &n,
             &BigUint::from(self.public_exponent),
             modulus.len(),
+            rsa::MIN_MODULUS_BITS,
         )?)
     }
 }
