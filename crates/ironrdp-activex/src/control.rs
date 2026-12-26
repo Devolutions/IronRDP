@@ -27114,7 +27114,7 @@ try {
     }
 
     #[test]
-    // oracle: the README: off by default, takes effect at any time, and leaves no connection-health popup.
+    // oracle: mutant that defaults to on, ignores the setting, or leaves a popup that is already up.
     fn host_reported_connection_health_replaces_the_popup() {
         let control = windows_core::ComObject::new(Control::new());
         let extended: IMsRdpExtendedSettings = control.to_interface();
@@ -27144,6 +27144,7 @@ try {
         assert!(!unsafe { IsWindow(Some(popup)) }.as_bool());
         control.set_connection_health_status(ConnectionHealthStatus::Connecting);
         control.report_reconnect_worker_progress(1, 3);
+        control.set_connection_health_status(ConnectionHealthStatus::UpdatingDisplay);
         assert!(!popup_is_up());
 
         put(false);
