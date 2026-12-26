@@ -8,7 +8,7 @@ use ironrdp_connector::{
 use ironrdp_core::{WriteBuf, decode, encode_vec};
 use ironrdp_pdu::gcc;
 use ironrdp_pdu::mcs::{McsMessage, SendDataIndication};
-use ironrdp_pdu::rdp::capability_sets::{CapabilitySet, Codec, MajorPlatformType};
+use ironrdp_pdu::rdp::capability_sets::{CapabilitySet, Codec, DemandActive, MajorPlatformType};
 use ironrdp_pdu::rdp::client_info::CompressionType;
 use ironrdp_pdu::rdp::headers::{
     BasicSecurityHeader, BasicSecurityHeaderFlags, CompressionFlags, ServerDeactivateAll, ShareControlHeader,
@@ -384,11 +384,11 @@ fn none_error_info_during_capabilities_exchange_is_skipped() {
 
 /// The capability sets of the Confirm Active PDU the client answers the Demand Active PDU with.
 fn confirm_active_capabilities(drawing_orders: bool) -> Vec<CapabilitySet> {
-    confirm_active_capabilities_with_codecs(drawing_orders, Vec::new())
+    confirm_active_with_codecs(drawing_orders, Vec::new()).capability_sets
 }
 
-/// The capability sets of the Confirm Active PDU of a client configured with the bitmap codecs `codecs`.
-fn confirm_active_capabilities_with_codecs(drawing_orders: bool, codecs: Vec<Codec>) -> Vec<CapabilitySet> {
+/// The Confirm Active payload of a client configured with the bitmap codecs `codecs`.
+fn confirm_active_with_codecs(drawing_orders: bool, codecs: Vec<Codec>) -> DemandActive {
     use ironrdp_connector::BitmapConfig;
     use ironrdp_pdu::mcs::SendDataRequest;
     use ironrdp_pdu::rdp::capability_sets::BitmapCodecs;
@@ -411,7 +411,14 @@ fn confirm_active_capabilities_with_codecs(drawing_orders: bool, codecs: Vec<Cod
     let ShareControlPdu::ClientConfirmActive(confirm) = header.share_control_pdu else {
         panic!("expected a Confirm Active PDU");
     };
-    confirm.pdu.capability_sets
+    confirm.pdu
+}
+
+// oracle: mutant. Changing the connector identifier or dropping its trailing zero changes the wire bytes.
+#[test]
+fn confirm_active_sends_the_terminated_connector_identifier() {
+    let confirm = confirm_active_with_codecs(false, Vec::new());
+    assert_eq!(confirm.source_descriptor, b"IRONRDP\0");
 }
 
 // oracle: spec MS-RDPBCGR §2.2.7.1.3 (orderSupport), §2.2.7.1.4.2 (Revision 2 Bitmap Cache), §2.2.7.1.8 (glyph
@@ -1196,7 +1203,8 @@ fn order_field(order: &ironrdp_pdu::rdp::capability_sets::Order, range: core::op
 
 /// Whether the Order Capability Set of the Confirm Active PDU sets ORDERFLAGS_EX_CACHE_BITMAP_REV3_SUPPORT (0x0002).
 fn advertises_cache_bitmap_rev3(drawing_orders: bool, codecs: Vec<Codec>) -> bool {
-    let flags = confirm_active_capabilities_with_codecs(drawing_orders, codecs)
+    let flags = confirm_active_with_codecs(drawing_orders, codecs)
+        .capability_sets
         .iter()
         .find_map(|set| match set {
             CapabilitySet::Order(order) => Some(order_field(order, ORDER_SUPPORT_EX_FLAGS)),

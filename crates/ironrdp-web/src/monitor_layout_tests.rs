@@ -283,7 +283,7 @@ async fn callback_receives_initial_changed_and_reactivated_layouts() {
         server_frame(ShareControlPdu::ServerDeactivateAll(ServerDeactivateAll)),
         server_frame(ShareControlPdu::ServerDemandActive(ServerDemandActive {
             pdu: DemandActive {
-                source_descriptor: "test".to_owned(),
+                source_descriptor: b"test\0".to_vec(),
                 capability_sets: Vec::new(),
             },
         })),
