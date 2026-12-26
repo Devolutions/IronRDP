@@ -1539,9 +1539,9 @@ fn make_query_dir_resp(
                 let file_attribute = get_file_attributes(is_dir, is_read_only(&stat), &name);
                 let info = FileBothDirectoryInformation::new(
                     transform_to_filetime(stat.st_ctime),
-                    transform_to_filetime(stat.st_ctime),
                     transform_to_filetime(stat.st_atime),
                     transform_to_filetime(stat.st_mtime),
+                    transform_to_filetime(stat.st_ctime),
                     stat.st_size,
                     file_attribute,
                     name,

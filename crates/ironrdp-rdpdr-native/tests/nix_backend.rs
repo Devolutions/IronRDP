@@ -10,12 +10,12 @@ use ironrdp_rdpdr::pdu::RdpdrPdu;
 use ironrdp_rdpdr::pdu::efs::{
     Boolean, CreateDisposition, CreateOptions, DesiredAccess, DeviceCloseRequest, DeviceCreateRequest,
     DeviceCreateResponse, DeviceFlushBuffersRequest, DeviceIoRequest, DeviceIoResponse, DeviceReadRequest,
-    DeviceWriteRequest, FileAttributes, FileDispositionInformation, FileInformationClass, FileInformationClassLevel,
-    FileRenameInformation, FileStandardInformation, FileSystemInformationClassLevel, Information, LockOperation,
-    MajorFunction, MinorFunction, NtStatus, RdpLockInfo, ServerDeviceAnnounceResponse, ServerDriveIoRequest,
-    ServerDriveLockControlRequest, ServerDriveQueryDirectoryRequest, ServerDriveQueryInformationRequest,
-    ServerDriveQueryVolumeInformationRequest, ServerDriveSetInformationRequest, SharedAccess, VersionAndIdPdu,
-    VersionAndIdPduKind,
+    DeviceWriteRequest, FileAttributes, FileBothDirectoryInformation, FileDispositionInformation, FileInformationClass,
+    FileInformationClassLevel, FileRenameInformation, FileStandardInformation, FileSystemInformationClassLevel,
+    Information, LockOperation, MajorFunction, MinorFunction, NtStatus, RdpLockInfo, ServerDeviceAnnounceResponse,
+    ServerDriveIoRequest, ServerDriveLockControlRequest, ServerDriveQueryDirectoryRequest,
+    ServerDriveQueryInformationRequest, ServerDriveQueryVolumeInformationRequest, ServerDriveSetInformationRequest,
+    SharedAccess, VersionAndIdPdu, VersionAndIdPduKind,
 };
 use ironrdp_rdpdr::{Rdpdr, RdpdrBackend, RdpdrBackendFactory};
 use ironrdp_rdpdr_native::backend::{NixRdpdrBackend, NixRdpdrBackendFactory};
@@ -1596,6 +1596,34 @@ fn file_lifecycle_inside_a_subdirectory() {
     assert_eq!(response_status(&response), NtStatus::SUCCESS);
     close(&mut backend, file_id);
     assert!(!renamed.exists());
+}
+
+// oracle: spec MS-FSCC §2.4.8
+#[test]
+fn a_listing_reports_when_a_file_was_written_and_read() {
+    let fixture = Fixture::new();
+    let path = fixture.share.join("a.txt");
+    std::fs::write(&path, b"a").expect("write file");
+    let unix_time = |seconds| std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .expect("open file")
+        .set_times(
+            std::fs::FileTimes::new()
+                .set_accessed(unix_time(1_000_000_000))
+                .set_modified(unix_time(1_500_000_000)),
+        )
+        .expect("set file times");
+    let mut backend = fixture.backend();
+    let root_id = create(&mut backend, r"\", CreateDisposition::FILE_OPEN);
+
+    let response = query_directory(&mut backend, root_id, r"\a.txt", true);
+
+    // Unix time zero is 116444736000000000 in the 100-nanosecond intervals of a FILETIME.
+    let entry = response_directory_entry(&response);
+    assert_eq!(entry.last_access_time, 126_444_736_000_000_000);
+    assert_eq!(entry.last_write_time, 131_444_736_000_000_000);
 }
 
 // MS-FSA §2.1.5.6.3 omits `.` and `..` for a pattern that matches ".", as `*` does, but Windows lists them.
@@ -3343,6 +3371,10 @@ fn response_file_id(messages: &[SvcMessage]) -> u32 {
 }
 
 fn response_file_name(messages: &[SvcMessage]) -> String {
+    response_directory_entry(messages).file_name
+}
+
+fn response_directory_entry(messages: &[SvcMessage]) -> FileBothDirectoryInformation {
     let response = messages[0]
         .encode_unframed_pdu()
         .expect("encode query directory response");
@@ -3356,7 +3388,7 @@ fn response_file_name(messages: &[SvcMessage]) -> String {
     let FileInformationClass::BothDirectory(entry) = entry else {
         panic!("expected a FileBothDirectoryInformation entry, got {entry:?}");
     };
-    entry.file_name
+    entry
 }
 
 fn read_u32(messages: &[SvcMessage], field: Range<usize>) -> u32 {
