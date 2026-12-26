@@ -91,7 +91,7 @@ rustls = { version = "0.23", default-features = false, features = ["std"] }
 windows = { version = "0.62", features = ["Win32_System_StationsAndDesktops"] }
 
 [target.'cfg(windows)'.build-dependencies]
-embed-resource = "3.0"
+embed-resource = "3.0.11"
 
 [lints]
 workspace = true
