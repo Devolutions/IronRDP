@@ -300,10 +300,11 @@ jobs:
           CORPUS_SHA: ${{ steps.download-corpus.outcome == 'success' && needs.evidence.outputs.openspecs-sha || '' }}
         run: |
           set -euo pipefail
-          mkdir -p review-sources/windows-protocols
           if [[ -n "$CORPUS_SHA" ]]; then
             printf 'Test specialist protocol corpus: awakecoding/openspecs@%s\n' "$CORPUS_SHA" >> "$GITHUB_STEP_SUMMARY"
           else
+            rm -rf -- review-sources/windows-protocols
+            mkdir -p review-sources/windows-protocols
             echo 'Test specialist has reduced coverage: the protocol corpus is unavailable for verifying specification requirements.' >> "$GITHUB_STEP_SUMMARY"
           fi
 
