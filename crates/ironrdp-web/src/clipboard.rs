@@ -266,6 +266,8 @@ impl WasmClipboard {
     pub(crate) fn backend(&self) -> WasmClipboardBackend {
         WasmClipboardBackend {
             proxy: self.proxy.clone(),
+            file_transfer: self.js_callbacks.on_files_available.is_some()
+                || self.js_callbacks.on_file_contents_request.is_some(),
         }
     }
 
@@ -455,7 +457,10 @@ impl WasmClipboard {
         // We defer this paste until after all text/image formats are fetched
         // to avoid conflicts with the FormatDataRequest/Response chain.
         // The first one in the list is the one the cliprdr layer intercepts the response for.
-        self.pending_file_list_paste = file_list.map(|(_, format)| format.id());
+        // Without a callback to receive the files, the list is not fetched.
+        self.pending_file_list_paste = file_list
+            .filter(|_| self.js_callbacks.on_files_available.is_some())
+            .map(|(_, format)| format.id());
 
         let html = mime_html.or(win_html);
         let image = png.or(mime_png).or(dibv5).or(dib);
@@ -575,6 +580,14 @@ impl WasmClipboard {
         }
 
         Ok(())
+    }
+
+    /// Answers a file contents request that cannot be served, because a paste on the host waits for the answer.
+    fn refuse_file_contents(&self, stream_id: u32) {
+        self.proxy
+            .send_cliprdr_message(ClipboardMessage::SendFileContentsResponse(
+                FileContentsResponse::new_error(stream_id),
+            ));
     }
 
     /// Process backend event. This method should be called from the main event loop.
@@ -754,6 +767,7 @@ impl WasmClipboard {
                     }
                     if let Err(e) = callback.call1(&JsValue::NULL, &js_request) {
                         error!(error = ?e, stream_id, "Failed to call JS file contents request callback");
+                        self.refuse_file_contents(stream_id);
                         return Ok(());
                     }
                 } else {
@@ -761,6 +775,7 @@ impl WasmClipboard {
                         stream_id,
                         index, "File contents request from remote but no JS callback registered"
                     );
+                    self.refuse_file_contents(stream_id);
                 }
             }
             WasmClipboardBackendMessage::FileContentsResponse {
@@ -867,6 +882,8 @@ impl WasmClipboard {
 #[derive(Debug)]
 pub(crate) struct WasmClipboardBackend {
     proxy: WasmClipboardMessageProxy,
+    /// Whether JS registered a callback to receive files or to serve them.
+    file_transfer: bool,
 }
 
 impl WasmClipboardBackend {
@@ -883,6 +900,10 @@ impl CliprdrBackend for WasmClipboardBackend {
     }
 
     fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
+        if !self.file_transfer {
+            return ClipboardGeneralCapabilityFlags::empty();
+        }
+
         // [MS-RDPECLIP] 2.2.2.1 General Capability Set (CLIPRDR_GENERAL_CAPABILITY)
         // Advertise file transfer support via CLIPRDR virtual channel:
         // - STREAM_FILECLIP_ENABLED: support stream-based file copy/paste via FileContentsRequest/Response PDUs
@@ -904,6 +925,10 @@ impl CliprdrBackend for WasmClipboardBackend {
 
     fn on_process_negotiated_capabilities(&mut self, capabilities: ClipboardGeneralCapabilityFlags) {
         info!(?capabilities, "CLIPRDR negotiated capabilities");
+
+        if !self.file_transfer {
+            return;
+        }
 
         if !capabilities.contains(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED) {
             warn!("CB_STREAM_FILECLIP_ENABLED not negotiated - file transfers will not work");
@@ -1500,10 +1525,14 @@ mod tests {
         }
     }
 
+    // oracle: intent crates/ironrdp-web/INTENT.md §file-transfer
     #[test]
     fn test_clipboard_backend_capabilities() {
         let (proxy, _rx) = create_test_proxy();
-        let backend = WasmClipboardBackend { proxy };
+        let backend = WasmClipboardBackend {
+            proxy,
+            file_transfer: true,
+        };
 
         let caps = backend.client_capabilities();
 
@@ -1516,7 +1545,10 @@ mod tests {
     #[test]
     fn test_clipboard_backend_as_any() {
         let (proxy, _rx) = create_test_proxy();
-        let mut backend = WasmClipboardBackend { proxy };
+        let mut backend = WasmClipboardBackend {
+            proxy,
+            file_transfer: true,
+        };
 
         // Test AsAny trait implementation
         let any_ref = backend.as_any();
@@ -1576,7 +1608,10 @@ mod tests {
     #[test]
     fn test_backend_temporary_directory() {
         let (proxy, _rx) = create_test_proxy();
-        let backend = WasmClipboardBackend { proxy };
+        let backend = WasmClipboardBackend {
+            proxy,
+            file_transfer: true,
+        };
 
         let temp_dir = backend.temporary_directory();
 
@@ -1827,6 +1862,90 @@ mod tests {
     fn inert_clipboard() -> (WasmClipboard, mpsc::UnboundedReceiver<RdpInputEvent>) {
         let (proxy, rx) = create_test_proxy();
         (WasmClipboard::new(proxy, inert_callbacks()), rx)
+    }
+
+    // oracle: intent crates/ironrdp-web/INTENT.md §file-transfer
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn file_transfer_is_advertised_only_with_a_callback_to_receive_or_serve_files() {
+        let file_transfer = ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED
+            | ClipboardGeneralCapabilityFlags::FILECLIP_NO_FILE_PATHS
+            | ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA
+            | ClipboardGeneralCapabilityFlags::HUGE_FILE_SUPPORT_ENABLED;
+        let advertised = |receives: bool, serves: bool| {
+            let (proxy, _rx) = create_test_proxy();
+            let mut callbacks = inert_callbacks();
+            if !receives {
+                callbacks.on_files_available = None;
+            }
+            if !serves {
+                callbacks.on_file_contents_request = None;
+            }
+            WasmClipboard::new(proxy, callbacks).backend().client_capabilities()
+        };
+
+        assert_eq!(advertised(false, false), ClipboardGeneralCapabilityFlags::empty());
+        assert_eq!(advertised(true, false), file_transfer);
+        assert_eq!(advertised(false, true), file_transfer);
+    }
+
+    // oracle: intent crates/ironrdp-web/INTENT.md §file-transfer
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn remote_format_list_skips_the_file_list_without_a_callback_for_it() {
+        let (proxy, _rx) = create_test_proxy();
+        let mut callbacks = inert_callbacks();
+        callbacks.on_files_available = None;
+        let mut clipboard = WasmClipboard::new(proxy, callbacks);
+        let formats = vec![
+            file_list_format(0xC080),
+            ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
+        ];
+
+        clipboard.process_remote_clipboard_changed(formats).unwrap();
+
+        assert_eq!(clipboard.pending_file_list_paste, None);
+        assert_eq!(clipboard.remote_formats_to_read, [ClipboardFormatId::CF_UNICODETEXT]);
+    }
+
+    /// Asks for the contents of a file and asserts that the host gets a failure.
+    fn assert_file_contents_refused(on_file_contents_request: Option<js_sys::Function>) {
+        let (proxy, mut rx) = create_test_proxy();
+        let mut callbacks = inert_callbacks();
+        callbacks.on_file_contents_request = on_file_contents_request;
+        let mut clipboard = WasmClipboard::new(proxy, callbacks);
+
+        clipboard
+            .process_event(WasmClipboardBackendMessage::FileContentsRequest {
+                stream_id: 7,
+                index: 0,
+                flags: FileContentsFlags::SIZE,
+                position: 0,
+                size: 8,
+                data_id: None,
+            })
+            .unwrap();
+
+        match rx.try_recv() {
+            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendFileContentsResponse(response))) => {
+                assert_eq!(response, FileContentsResponse::new_error(7));
+            }
+            other => panic!("expected a failed file contents response, got {other:?}"),
+        }
+    }
+
+    // oracle: intent crates/ironrdp-web/INTENT.md §file-transfer
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_file_contents_request_without_a_callback_to_serve_it_fails() {
+        assert_file_contents_refused(None);
+    }
+
+    // oracle: intent crates/ironrdp-web/INTENT.md §file-transfer
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn a_file_contents_request_whose_callback_throws_fails() {
+        assert_file_contents_refused(Some(js_sys::Function::new_no_args("throw new Error('no such file')")));
     }
 
     fn named_format(id: u32, name: &'static str) -> ClipboardFormat {
