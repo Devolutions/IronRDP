@@ -1,4 +1,4 @@
-use ironrdp_core::{Decode as _, Encode as _, ReadCursor, encode, encode_vec};
+use ironrdp_core::{Decode as _, Encode as _, ReadCursor, decode, encode, encode_vec};
 use ironrdp_pdu::rdp::headers::{BasicSecurityHeader, BasicSecurityHeaderFlags};
 use ironrdp_pdu::rdp::server_license::cert::{CertificateType, ProprietaryCertificate, RsaPublicKey};
 use ironrdp_pdu::rdp::server_license::{
@@ -11,6 +11,11 @@ use rstest::rstest;
 
 /// The annotated Client License Information of [MS-RDPELE] 4.3, from its preamble to its MAC.
 const ANNOTATED_LICENSE_INFO: &[u8] = include_bytes!("../../test_data/pdu/rdp/client_license_info.pdu");
+
+/// The Server License Request that xrdp 0.9 sends, from its TS_SECURITY_HEADER on.
+///
+/// Its proprietary certificate declares a 512-bit key whose modulus has 511 significant bits.
+const XRDP_LICENSE_REQUEST: &[u8] = include_bytes!("../../test_data/pdu/rdp/xrdp_license_request.pdu");
 
 /// The zero padding that follows the modulus bytes of a proprietary certificate's public key.
 const MODULUS_PADDING: [u8; 8] = [0; 8];
@@ -60,6 +65,8 @@ impl LicenseResponse {
 #[case::zero_modulus(vec![0; 64], false)]
 // oracle: mutant a guard that rejects only a zero modulus, accepting a 256-bit key
 #[case::modulus_below_512_bits(vec![0xff; 32], false)]
+// oracle: mutant a guard that only compares the modulus with the premaster secret, accepting a 448-bit key
+#[case::modulus_larger_than_the_premaster_secret_below_512_bits(vec![0xff; 56], false)]
 // oracle: spec MS-RDPBCGR §4.1.4
 #[case::modulus_of_512_bits(SPEC_EXAMPLE_MODULUS.to_vec(), true)]
 fn licensing_accepts_only_moduli_of_at_least_512_bits(
@@ -98,6 +105,19 @@ fn licensing_accepts_only_moduli_of_at_least_512_bits(
     };
 
     assert_eq!(response.build(&license_request), accepted);
+}
+
+// oracle: reference neutrinolabs/xrdp@85c863dba6b2:libxrdp/xrdp_sec.c sends these bytes as g_lic1
+// oracle: reference FreeRDP/FreeRDP@5998385dcc75:libfreerdp/crypto/crypto.c bounds the key by its width in bytes only
+#[rstest]
+fn licensing_accepts_the_xrdp_key_with_a_511_bit_modulus(
+    #[values(LicenseResponse::NewLicenseRequest, LicenseResponse::LicenseInfo)] response: LicenseResponse,
+) {
+    let LicensePdu::ServerLicenseRequest(license_request) = decode(XRDP_LICENSE_REQUEST).unwrap() else {
+        panic!("xrdp sends a Server License Request");
+    };
+
+    assert!(response.build(&license_request));
 }
 
 // oracle: spec MS-RDPELE §4.3
