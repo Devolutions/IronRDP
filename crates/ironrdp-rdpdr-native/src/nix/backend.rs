@@ -38,6 +38,7 @@ const MAX_READ_LENGTH: usize = 1_024 * 1_024;
 
 #[derive(Debug)]
 pub struct NixRdpdrBackend {
+    /// The ID that [`Self::next_file_id`] tries next, which takes zero for one.
     file_id: u32,
     /// The shared directory every server-supplied path resolves beneath.
     file_base: String,
@@ -323,7 +324,7 @@ impl NixRdpdrBackend {
     /// Server-supplied paths are resolved beneath `file_base` and never follow symbolic links, so the server cannot reach files outside it.
     pub fn new(file_base: String) -> Self {
         Self {
-            file_id: 0,
+            file_id: 1,
             file_base,
             open_files: HashMap::new(),
             max_open_files: open_file_limit(),
@@ -392,11 +393,13 @@ impl NixRdpdrBackend {
 
     /// Returns an ID no open file holds, counting up and wrapping around after the last one.
     ///
+    /// INVARIANT: never returns zero, whatever `file_id` holds.
+    /// xrdp takes zero for a failed open and never closes it.
     /// At most `max_open_files` files are open, far fewer than there are IDs, so the search ends.
     fn next_file_id(&mut self) -> u32 {
         loop {
-            let file_id = self.file_id;
-            self.file_id = self.file_id.wrapping_add(1);
+            let file_id = self.file_id.max(1);
+            self.file_id = file_id.wrapping_add(1);
             if !self.open_files.contains_key(&file_id) {
                 return file_id;
             }
@@ -1655,6 +1658,20 @@ fn make_create_drive_resp(
     });
     Ok(vec![SvcMessage::from(res)])
 }
+
+/// A failed create carries no file handle, which a peer such as xrdp tells from the zero.
+pub(crate) fn make_failed_create_resp(
+    device_io_request: DeviceIoRequest,
+    status: NtStatus,
+) -> PduResult<Vec<SvcMessage>> {
+    let res = RdpdrPdu::DeviceCreateResponse(DeviceCreateResponse {
+        device_io_reply: DeviceIoResponse::new(device_io_request, status),
+        file_id: 0,
+        information: Information::empty(),
+    });
+    Ok(vec![SvcMessage::from(res)])
+}
+
 pub(crate) fn create_drive(
     backend: &mut NixRdpdrBackend,
     req_inner: DeviceCreateRequest,
@@ -1698,15 +1715,7 @@ pub(crate) fn create_drive(
             );
             make_create_drive_resp(req_inner.device_io_request, req_inner.create_disposition, file_id)
         }
-        Err(status) => {
-            let io_response = DeviceIoResponse::new(req_inner.device_io_request, status);
-            let res = RdpdrPdu::DeviceCreateResponse(DeviceCreateResponse {
-                device_io_reply: io_response,
-                file_id,
-                information: Information::empty(),
-            });
-            Ok(vec![SvcMessage::from(res)])
-        }
+        Err(status) => make_failed_create_resp(req_inner.device_io_request, status),
     }
 }
 
@@ -2012,14 +2021,14 @@ mod tests {
         assert_ne!(second, first);
     }
 
-    // oracle: mutant file ID counter overflows instead of wrapping
+    // oracle: reference crates/ironrdp-rdpdr-native/src/windows/port.rs (allocate_file_id goes on with one after the last ID)
     #[test]
-    fn file_ids_wrap_around_after_the_last_one() {
+    fn file_ids_wrap_around_to_one_after_the_last_one() {
         let mut backend = NixRdpdrBackend::new(std::env::temp_dir().to_str().expect("UTF-8 path").to_owned());
         backend.file_id = u32::MAX;
 
         assert_eq!(open_share(&mut backend), (NtStatus::SUCCESS, u32::MAX));
-        assert_eq!(open_share(&mut backend), (NtStatus::SUCCESS, 0));
+        assert_eq!(open_share(&mut backend), (NtStatus::SUCCESS, 1));
     }
 
     // oracle: reference crates/ironrdp-rdpdr-native/src/windows/backend.rs
