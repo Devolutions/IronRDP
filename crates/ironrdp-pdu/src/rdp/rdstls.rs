@@ -10,8 +10,7 @@ use ironrdp_core::{
     Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size,
     ensure_size, invalid_field_err,
 };
-
-use crate::utils::{self, CharacterSet};
+use ironrdp_str::prefixed::CbStringNullIncluded;
 
 /// `RDSTLS_VERSION_1`, the only version this module encodes and accepts.
 pub const RDSTLS_VERSION_1: u16 = 0x0001;
@@ -84,10 +83,10 @@ impl<'de> Decode<'de> for RdstlsCapabilities {
 pub struct RdstlsPasswordAuthenticationRequest {
     /// `RedirectionGuid` of the Server Redirection Packet, as received.
     pub redirection_guid: Vec<u8>,
-    /// User name; the encoder adds the null terminator, so an empty name is sent as a lone terminator.
-    pub username: String,
-    /// Domain; the encoder adds the null terminator, so an empty domain is sent as a lone terminator.
-    pub domain: String,
+    /// User name from the Server Redirection Packet.
+    pub username: CbStringNullIncluded,
+    /// Domain the user connected to, from the Server Redirection Packet.
+    pub domain: CbStringNullIncluded,
     /// Encrypted password blob of the Server Redirection Packet, as received.
     pub password: Vec<u8>,
 }
@@ -97,8 +96,6 @@ impl RdstlsPasswordAuthenticationRequest {
 
     const FIXED_PART_SIZE: usize = HEADER_SIZE
         + 2 /* RedirectionGuidLength */
-        + 2 /* UserNameLength */
-        + 2 /* DomainLength */
         + 2 /* PasswordLength */;
 }
 
@@ -120,8 +117,8 @@ impl Encode for RdstlsPasswordAuthenticationRequest {
 
         write_header(dst, TYPE_AUTHREQ, DATA_PASSWORD_CREDS);
         write_bytes_field(dst, &self.redirection_guid)?;
-        write_unicode_field(dst, &self.username)?;
-        write_unicode_field(dst, &self.domain)?;
+        self.username.encode(dst)?;
+        self.domain.encode(dst)?;
         write_bytes_field(dst, &self.password)?;
 
         Ok(())
@@ -134,8 +131,8 @@ impl Encode for RdstlsPasswordAuthenticationRequest {
     fn size(&self) -> usize {
         Self::FIXED_PART_SIZE
             + self.redirection_guid.len()
-            + unicode_size(&self.username)
-            + unicode_size(&self.domain)
+            + self.username.size()
+            + self.domain.size()
             + self.password.len()
     }
 }
@@ -284,15 +281,6 @@ fn read_header(src: &mut ReadCursor<'_>, pdu_type: u16, data_type: u16) -> Decod
     Ok(())
 }
 
-fn unicode_size(value: &str) -> usize {
-    utils::encoded_str_len(value, CharacterSet::Unicode, true)
-}
-
-fn write_unicode_field(dst: &mut WriteCursor<'_>, value: &str) -> EncodeResult<()> {
-    dst.write_u16(cast_length!("length", unicode_size(value), in: dst)?);
-    utils::write_string_to_cursor(dst, value, CharacterSet::Unicode, true)
-}
-
 fn write_bytes_field(dst: &mut WriteCursor<'_>, value: &[u8]) -> EncodeResult<()> {
     dst.write_u16(cast_length!("length", value.len(), in: dst)?);
     dst.write_slice(value);
@@ -306,11 +294,8 @@ fn read_bytes_field<'de>(src: &mut ReadCursor<'de>) -> DecodeResult<&'de [u8]> {
     Ok(src.read_slice(length))
 }
 
-/// Reads a length-prefixed Unicode string, dropping its null terminator.
-fn read_unicode_field(src: &mut ReadCursor<'_>) -> DecodeResult<String> {
-    let bytes = read_bytes_field(src)?;
-    if bytes.len() % 2 != 0 {
-        return Err(invalid_field_err!("length", "odd length of a Unicode string", in: src));
-    }
-    utils::decode_string(bytes, CharacterSet::Unicode, false)
+/// Accept peers that omit or repeat the terminator within the declared field.
+fn read_unicode_field(src: &mut ReadCursor<'_>) -> DecodeResult<CbStringNullIncluded> {
+    CbStringNullIncluded::from_utf16le_bytes(read_bytes_field(src)?)
+        .ok_or_else(|| invalid_field_err!("length", "odd length of a Unicode string", in: src))
 }

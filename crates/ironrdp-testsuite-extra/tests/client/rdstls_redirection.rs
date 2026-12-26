@@ -97,8 +97,8 @@ fn encrypted_redirection_password_is_presented_through_rdstls() {
         request,
         RdstlsPasswordAuthenticationRequest {
             redirection_guid: REDIRECTION_GUID.to_vec(),
-            username: "target_user".to_owned(),
-            domain: "TARGET".to_owned(),
+            username: "target_user".into(),
+            domain: "TARGET".into(),
             password: ENCRYPTED_PASSWORD.to_vec(),
         }
     );

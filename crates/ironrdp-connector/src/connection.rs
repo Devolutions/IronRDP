@@ -2010,8 +2010,8 @@ impl Sequence for ClientConnector {
                 };
                 let request = RdstlsPasswordAuthenticationRequest {
                     redirection_guid: redirection_guid.clone(),
-                    username: self.config.credentials.username().unwrap_or_default().to_owned(),
-                    domain: self.config.domain.clone().unwrap_or_default(),
+                    username: self.config.credentials.username().unwrap_or_default().into(),
+                    domain: self.config.domain.as_deref().unwrap_or_default().into(),
                     password: password.0.clone(),
                 };
                 debug!(message = ?request, "Send");
