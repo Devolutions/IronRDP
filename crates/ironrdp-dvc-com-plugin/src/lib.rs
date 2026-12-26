@@ -37,7 +37,7 @@ mod oneshot;
 mod worker;
 
 pub use channel::{
-    DvcComChannel, DvcComChannelListener, load_dvc_plugin, load_dvc_plugin_listeners,
-    load_dvc_plugin_listeners_with_class,
+    DvcComChannel, DvcComChannelListener, DvcComPluginObject, load_dvc_plugin, load_dvc_plugin_listeners,
+    load_dvc_plugin_listeners_with_class, load_dvc_plugin_object_listeners,
 };
 pub use oneshot::{process_plugin_request, process_webauthn_dll_request, webauthn_dll_path};

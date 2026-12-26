@@ -231,6 +231,7 @@ fn property_bag_round_trips_non_secret_settings() {
 
 #[test]
 fn property_bag_values_are_coerced_and_validated() {
+    // oracle: reference mstscax.dll put_ColorDepth accepts 8, 15, 16, 24, and 32 bpp and rejects other values.
     let bag = Bag::default();
     bag.0.insert("server", VARIANT::from(BSTR::from("host")));
     bag.0.insert("DESKTOPHEIGHT", VARIANT::from(BSTR::from("900")));
@@ -243,10 +244,16 @@ fn property_bag_values_are_coerced_and_validated() {
     assert_eq!(BSTR::try_from(&get(&target, 1)).expect("Server"), "host");
     assert_eq!(i32::try_from(&get(&target, 13)), Ok(900));
 
+    let color_24 = Bag::default();
+    color_24.0.insert("ColorDepth", VARIANT::from(24i32));
+    let color_24: IPropertyBag = color_24.into();
+    unsafe { persist.Load(&color_24, None) }.expect("24-bit color is accepted");
+    assert_eq!(i32::try_from(&get(&target, 100)), Ok(24));
+
     let invalid = Bag::default();
-    invalid.0.insert("ColorDepth", VARIANT::from(24i32));
+    invalid.0.insert("ColorDepth", VARIANT::from(12i32));
     let invalid: IPropertyBag = invalid.into();
-    let error = unsafe { persist.Load(&invalid, None) }.expect_err("24-bit color is rejected");
+    let error = unsafe { persist.Load(&invalid, None) }.expect_err("12-bit color is rejected");
     assert_eq!(error.code(), E_INVALIDARG);
 
     let malformed = Bag::default();

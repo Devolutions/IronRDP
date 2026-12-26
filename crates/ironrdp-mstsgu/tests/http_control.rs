@@ -88,6 +88,30 @@ fn tunnel_request_encodes_reauth_context() {
 }
 
 #[test]
+fn tunnel_request_encodes_paa_cookie() {
+    // oracle: [MS-TSGU] 2.2.5.3.6 / 2.2.10.18-19 and reference mstscax.dll CAAHttpPacketHelper::MakeTunnelPacket.
+    let cookie: Vec<u8> = "tok"
+        .encode_utf16()
+        .chain(core::iter::once(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let bytes = encode_to_vec(&TunnelReqPkt {
+        caps: 0x14,
+        paa_cookie: Some(cookie.clone()),
+        ..TunnelReqPkt::default()
+    });
+
+    assert_eq!(bytes.len(), 16 + 2 + cookie.len());
+    assert_eq!(
+        u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+        u32::try_from(bytes.len()).unwrap()
+    );
+    assert_eq!(&bytes[12..14], &0x1u16.to_le_bytes());
+    assert_eq!(&bytes[16..18], &u16::try_from(cookie.len()).unwrap().to_le_bytes());
+    assert_eq!(&bytes[18..], cookie.as_slice());
+}
+
+#[test]
 fn service_message_roundtrip() {
     let pkt = ServiceMessagePkt {
         message: "OK".to_owned(),
