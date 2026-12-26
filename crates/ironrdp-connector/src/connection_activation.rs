@@ -780,7 +780,7 @@ fn create_client_confirm_active(
             keyboard_type: Some(config.keyboard_type),
             keyboard_subtype: config.keyboard_subtype,
             keyboard_function_key: config.keyboard_functional_keys_count,
-            keyboard_ime_filename: config.ime_file_name.clone(),
+            keyboard_ime_filename: config.ime_file_name.clone().into(),
         }),
         CapabilitySet::Pointer(Pointer {
             // Pointer cache should be set to non-zero value to enable client-side pointer rendering.
