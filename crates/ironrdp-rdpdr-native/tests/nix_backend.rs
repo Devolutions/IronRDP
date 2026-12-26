@@ -1598,8 +1598,14 @@ fn file_lifecycle_inside_a_subdirectory() {
     assert!(!renamed.exists());
 }
 
-/// A server may ask for any of the classes that [MS-RDPEFS] lists, and xrdp asks for FileDirectoryInformation.
-// oracle: spec MS-RDPEFS §2.2.3.3.10, MS-FSCC §2.4.10, §2.4.14, §2.4.8 and §2.4.28 (the offsets of FileNameLength and FileName)
+/// A server may ask for any of the classes that [2.2.3.3.10] Server Drive Query Directory Request
+/// (DR_DRIVE_QUERY_DIRECTORY_REQ) lists, and xrdp asks for FileDirectoryInformation.
+///
+/// [2.2.3.3.10]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/458019d2-5d5a-4fd4-92ef-8c05f8d7acb1
+// oracle: spec MS-RDPEFS §2.2.3.3.10 (the classes), and the offsets of FileNameLength and FileName in
+// MS-FSCC §2.4.10 FileDirectoryInformation, §2.4.15 FileFullDirectoryInformation, §2.4.8 FileBothDirectoryInformation
+// and §2.4.33 FileNamesInformation. In FileBothDirectoryInformation, MS-FSCC has a Reserved byte after ShortNameLength,
+// which puts FileName at 94. RDPDR peers leave that byte out (see the type in ironrdp-rdpdr), so it is at 93 here.
 #[rstest]
 #[case::directory(FileInformationClassLevel::FILE_DIRECTORY_INFORMATION, 60, 64)]
 #[case::full_directory(FileInformationClassLevel::FILE_FULL_DIRECTORY_INFORMATION, 60, 68)]
