@@ -240,6 +240,7 @@ fn build_config(config: &RunConfig, compression_type: Option<CompressionType>) -
             password: config.password.clone(),
         },
         domain: config.domain.clone(),
+        empty_client_info_password: false,
         enable_tls: config.tls_enabled,
         enable_credssp: config.credssp_enabled,
         enable_standard_rdp_security: config.standard_rdp_security,
