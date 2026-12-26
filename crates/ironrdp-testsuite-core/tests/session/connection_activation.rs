@@ -8,7 +8,7 @@ use ironrdp_connector::{
 use ironrdp_core::{WriteBuf, decode, encode_vec};
 use ironrdp_pdu::gcc;
 use ironrdp_pdu::mcs::{McsMessage, SendDataIndication};
-use ironrdp_pdu::rdp::capability_sets::{CapabilitySet, Codec, MajorPlatformType};
+use ironrdp_pdu::rdp::capability_sets::{CapabilitySet, Codec, GeneralExtraFlags, MajorPlatformType};
 use ironrdp_pdu::rdp::client_info::CompressionType;
 use ironrdp_pdu::rdp::headers::{
     BasicSecurityHeader, BasicSecurityHeaderFlags, CompressionFlags, ServerDeactivateAll, ShareControlHeader,
@@ -412,6 +412,20 @@ fn confirm_active_capabilities_with_codecs(drawing_orders: bool, codecs: Vec<Cod
         panic!("expected a Confirm Active PDU");
     };
     confirm.pdu.capability_sets
+}
+
+// oracle: spec MS-RDPBCGR §2.2.7.1.1 (AUTORECONNECT_SUPPORTED advertises support for auto-reconnection)
+#[test]
+fn confirm_active_advertises_auto_reconnect_support() {
+    let general = confirm_active_capabilities(false)
+        .into_iter()
+        .find_map(|capability_set| match capability_set {
+            CapabilitySet::General(general) => Some(general),
+            _ => None,
+        })
+        .expect("the Client Confirm Active PDU carries a General Capability Set");
+
+    assert!(general.extra_flags.contains(GeneralExtraFlags::AUTORECONNECT_SUPPORTED));
 }
 
 // oracle: spec MS-RDPBCGR §2.2.7.1.3 (orderSupport), §2.2.7.1.4.2 (Revision 2 Bitmap Cache), §2.2.7.1.8 (glyph
