@@ -8,8 +8,8 @@ use windows::Win32::System::Com::IPersistStreamInit;
 use windows::Win32::System::Com::StructuredStorage::{IPropertyBag_Impl, IPropertyBag2_Impl};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::System::Ole::{
-    IPersistPropertyBag, IPersistPropertyBag2, IProvideClassInfo2, IQuickActivate, OLECLOSE_NOSAVE, OleInitialize,
-    OleUninitialize,
+    IPersistPropertyBag, IPersistPropertyBag2, IProvideClassInfo2, IQuickActivate, OLECLOSE_NOSAVE, OLEIVERB_HIDE,
+    OleInitialize, OleUninitialize,
 };
 use windows::Win32::System::Variant::{VAR_CHANGE_FLAGS, VARIANT_0_0, VariantChangeType};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -369,7 +369,6 @@ struct AtlContainer(HWND);
 
 impl AtlContainer {
     fn new() -> Self {
-        unsafe { OleInitialize(None) }.expect("initialize OLE");
         let window = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
@@ -385,8 +384,10 @@ impl AtlContainer {
                 None,
                 None,
             )
-        };
-        Self(window.expect("container window"))
+        }
+        .expect("container window");
+        unsafe { OleInitialize(None) }.expect("initialize OLE");
+        Self(window)
     }
 }
 
@@ -400,8 +401,8 @@ impl Drop for AtlContainer {
 }
 
 #[test]
-fn control_activates_and_closes_in_an_atl_container() {
-    // oracle: atl.dll, the container that ships with Windows, whose IOleClientSite::OnShowWindow returns E_NOTIMPL.
+fn control_activates_hides_and_closes_in_an_atl_container() {
+    // oracle: reference atl.dll, the container that ships with Windows, whose OnShowWindow returns E_NOTIMPL.
     type AtlAxAttachControl = unsafe extern "system" fn(*mut c_void, HWND, *mut *mut c_void) -> HRESULT;
 
     let atl = unsafe { LoadLibraryExW(w!("atl.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.expect("atl.dll");
@@ -414,7 +415,18 @@ fn control_activates_and_closes_in_an_atl_container() {
         .ok()
         .expect("attach");
 
-    unsafe { FindWindowExW(Some(container.0), None, w!("IronRDP.ActiveX.Renderer"), None) }
-        .expect("the control window outlives activation");
-    unsafe { control.cast::<IOleObject>().expect("IOleObject").Close(OLECLOSE_NOSAVE) }.expect("close");
+    let object: IOleObject = control.cast().expect("IOleObject");
+    let site = unsafe { object.GetClientSite() }.expect("client site");
+    assert_eq!(
+        unsafe { site.OnShowWindow(true) }
+            .expect_err("ATL leaves OnShowWindow unimplemented")
+            .code(),
+        E_NOTIMPL
+    );
+
+    let renderer = || unsafe { FindWindowExW(Some(container.0), None, w!("IronRDP.ActiveX.Renderer"), None) };
+    renderer().expect("the control window outlives activation");
+    unsafe { object.DoVerb(OLEIVERB_HIDE.0, ptr::null(), &site, 0, container.0, ptr::null()) }.expect("hide");
+    assert!(renderer().is_err(), "hiding removes the control window");
+    unsafe { object.Close(OLECLOSE_NOSAVE) }.expect("close");
 }

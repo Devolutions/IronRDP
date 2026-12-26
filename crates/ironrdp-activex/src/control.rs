@@ -550,9 +550,14 @@ enum OleVerbAction {
 
 /// Tells the container that the control's window was shown or hidden.
 ///
-/// Containers may leave `OnShowWindow` unimplemented, as ATL's does, so its result is ignored.
+/// Containers may leave [`IOleClientSite::OnShowWindow`][on-show-window] unimplemented, as ATL's does,
+/// so a failure is only traced.
+///
+/// [on-show-window]: https://learn.microsoft.com/windows/win32/api/oleidl/nf-oleidl-ioleclientsite-onshowwindow
 fn notify_show_window(site: &IOleClientSite, visible: bool) {
-    let _ = unsafe { site.OnShowWindow(visible) };
+    if let Err(error) = unsafe { site.OnShowWindow(visible) } {
+        tracing::debug!(?error, visible, "Container did not handle OnShowWindow");
+    }
 }
 
 fn ole_verb_action(verb: i32) -> Result<OleVerbAction> {
