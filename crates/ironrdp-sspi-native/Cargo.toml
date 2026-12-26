@@ -19,7 +19,7 @@ test = false
 [target.'cfg(windows)'.dependencies]
 ironrdp-connector = { path = "../ironrdp-connector", version = "0.14.0" } # public
 num-traits = "0.2.19"
-sha1 = "0.10"
+sha1 = "0.11"
 sspi = "0.24" # public
 tracing = { version = "0.1", features = ["log"] }
 windows = { version = "0.62", features = [
