@@ -548,6 +548,18 @@ enum OleVerbAction {
     DiscardUndoState,
 }
 
+/// Tells the container that the control's window was shown or hidden.
+///
+/// Containers may leave [`IOleClientSite::OnShowWindow`][on-show-window] unimplemented, as ATL's does,
+/// so a failure is only traced.
+///
+/// [on-show-window]: https://learn.microsoft.com/windows/win32/api/oleidl/nf-oleidl-ioleclientsite-onshowwindow
+fn notify_show_window(site: &IOleClientSite, visible: bool) {
+    if let Err(error) = unsafe { site.OnShowWindow(visible) } {
+        tracing::debug!(?error, visible, "Container did not handle OnShowWindow");
+    }
+}
+
 fn ole_verb_action(verb: i32) -> Result<OleVerbAction> {
     match verb {
         verb if verb == OLEVERB_PRIMARY as i32
@@ -18226,9 +18238,7 @@ impl IOleObject_Impl for Control_Impl {
         self.destroy_activex_window()?;
         self.notify_ole_advise_close();
         if let Some(site) = client_site {
-            unsafe {
-                site.OnShowWindow(false)?;
-            }
+            notify_show_window(&site, false);
         }
         *self.client_site.borrow_mut() = None;
         Ok(())
@@ -18311,9 +18321,7 @@ impl IOleObject_Impl for Control_Impl {
                         in_place_site.OnInPlaceDeactivate()?;
                     }
                 }
-                unsafe {
-                    client_site.OnShowWindow(false)?;
-                }
+                notify_show_window(&client_site, false);
                 return Ok(());
             }
             OleVerbAction::Activate => {}
@@ -18426,7 +18434,8 @@ impl IOleObject_Impl for Control_Impl {
             }
             client_site.ShowObject()?;
             trace_host_call("IOleObject::DoVerb: ShowObject");
-            client_site.OnShowWindow(true)
+            notify_show_window(&client_site, true);
+            Ok(())
         })();
         if let Err(error) = activation_result {
             if let Err(cleanup_error) = self.destroy_activex_window() {
