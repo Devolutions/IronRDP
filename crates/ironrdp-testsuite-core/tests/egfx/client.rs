@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 use ironrdp_core::{Decode as _, DecodeErrorKind, Encode, ReadCursor, WriteCursor, encode_vec};
 use ironrdp_dvc::DvcProcessor as _;
 use ironrdp_egfx::client::{
-    BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler, Surface, SurfaceCommand, SurfaceCommandCodec,
-    SurfaceCommandOutcome, SurfaceCommandStats,
+    BitmapUpdate, FrameQoe, GraphicsPipelineClient, GraphicsPipelineHandler, Surface, SurfaceCommand,
+    SurfaceCommandCodec, SurfaceCommandOutcome, SurfaceCommandStats,
 };
 use ironrdp_egfx::decode::{DecodedFrame, DecoderResult, H264Decoder, Yuv420Frame};
 use ironrdp_egfx::pdu::{
@@ -867,6 +867,120 @@ fn client_sends_frame_ack_on_end_frame() {
 
     assert_eq!(responses.len(), 1, "should produce exactly one FrameAcknowledge");
     assert_eq!(client.total_frames_decoded(), 1);
+}
+
+/// Reports the same timing for every frame, and logs the frames it was asked about.
+struct QoeHandler {
+    qoe: Option<FrameQoe>,
+    asked: Arc<Mutex<Vec<u32>>>,
+}
+
+impl GraphicsPipelineHandler for QoeHandler {
+    fn frame_qoe(&mut self, frame_id: u32) -> Option<FrameQoe> {
+        self.asked.lock().expect("asked log").push(frame_id);
+        self.qoe
+    }
+}
+
+const QOE: FrameQoe = FrameQoe {
+    timestamp: 123_456,
+    start_to_end: 7,
+    end_to_rendered: 3,
+};
+
+/// Confirms `caps`, ends frame 42, and returns the client's messages with the frames the handler was asked about.
+fn end_frame_with_qoe(caps: &CapabilitySet, qoe: Option<FrameQoe>) -> (Vec<GfxPdu>, Vec<u32>) {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let handler = QoeHandler {
+        qoe,
+        asked: Arc::clone(&asked),
+    };
+    // The version 12 sets are advertised only when asked for, and only with a decoder returning YUV planes.
+    let mut client = GraphicsPipelineClient::new(Box::new(handler), Some(Box::new(YuvH264Decoder)))
+        .with_extended_capabilities(v12_sets());
+    client.start(0).expect("start should succeed");
+    let confirm = GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(caps));
+    client
+        .process(0, &encode_for_process(&confirm))
+        .expect("confirm should succeed");
+    assert_eq!(client.negotiated_capabilities(), Some(caps));
+
+    let end = GfxPdu::EndFrame(EndFramePdu { frame_id: 42 });
+    let messages = client
+        .process(0, &encode_for_process(&end))
+        .expect("end frame should succeed")
+        .iter()
+        .map(|message| {
+            let bytes = encode_vec(message.as_ref()).expect("encodable message");
+            ironrdp_core::decode::<GfxPdu>(&bytes).expect("a graphics PDU")
+        })
+        .collect();
+    let asked = asked.lock().expect("asked log").clone();
+    (messages, asked)
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.21 (frameId, timestamp, timeDiffSE and timeDiffEDR of the frame, from the client)
+#[test]
+fn client_sends_the_handlers_qoe_after_the_frame_acknowledgment() {
+    let caps = CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::empty(),
+    };
+
+    let (messages, asked) = end_frame_with_qoe(&caps, Some(QOE));
+
+    assert_eq!(asked, [42]);
+    let [GfxPdu::FrameAcknowledge(ack), GfxPdu::QoeFrameAcknowledge(qoe)] = messages.as_slice() else {
+        panic!("expected a frame acknowledgment and then a QoE acknowledgment, got {messages:?}");
+    };
+    assert_eq!(ack.frame_id, 42);
+    assert_eq!(
+        (qoe.frame_id, qoe.timestamp, qoe.time_diff_se, qoe.time_diff_dr),
+        (42, QOE.timestamp, QOE.start_to_end, QOE.end_to_rendered)
+    );
+}
+
+// oracle: mutant sending a QoE acknowledgment of zeros when the handler has no timing
+#[test]
+fn client_sends_no_qoe_when_the_handler_has_none() {
+    let caps = CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::empty(),
+    };
+
+    let (messages, asked) = end_frame_with_qoe(&caps, None);
+
+    assert_eq!(asked, [42]);
+    assert!(matches!(messages.as_slice(), [GfxPdu::FrameAcknowledge(_)]));
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.21 (MUST NOT be transmitted unless version 10, or 10.2 to 10.7, was received;
+// the 12.1 and 12.2 sets are not in that list)
+#[rstest]
+#[case::v8(CapabilitySet::V8 { flags: CapabilitiesV8Flags::empty() })]
+#[case::v8_1(CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::empty() })]
+#[case::v10_1(CapabilitySet::V10_1)]
+#[case::v12_1(v12_sets().remove(0))]
+#[case::v12_2(v12_sets().remove(1))]
+fn client_sends_no_qoe_for_a_version_that_forbids_it(#[case] caps: CapabilitySet) {
+    let (messages, asked) = end_frame_with_qoe(&caps, Some(QOE));
+
+    assert_eq!(asked, Vec::<u32>::new());
+    assert!(matches!(messages.as_slice(), [GfxPdu::FrameAcknowledge(_)]));
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.21 (the versions after which the message may be sent)
+#[rstest]
+#[case::v10(CapabilitySet::V10 { flags: CapabilitiesV10Flags::empty() })]
+#[case::v10_3(CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::empty() })]
+#[case::v10_4(CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::empty() })]
+// The alternate V10.6 value that some peers use counts as 10.6.
+#[case::v10_6_err(CapabilitySet::V10_6Err { flags: CapabilitiesV104Flags::empty() })]
+fn client_sends_qoe_for_a_version_that_allows_it(#[case] caps: CapabilitySet) {
+    let (messages, _) = end_frame_with_qoe(&caps, Some(QOE));
+
+    assert!(matches!(
+        messages.as_slice(),
+        [GfxPdu::FrameAcknowledge(_), GfxPdu::QoeFrameAcknowledge(_)]
+    ));
 }
 
 #[test]

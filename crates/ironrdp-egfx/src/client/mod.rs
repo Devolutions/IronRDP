@@ -10,6 +10,8 @@
 //! - **Capability Negotiation**: Advertises V8 through V10.7 ([2.2.3])
 //! - **Surface Management**: Tracks server-created surfaces ([3.3.1.6])
 //! - **Frame Acknowledgment**: Sends `FrameAcknowledge` after `EndFrame` ([3.3.5.12])
+//! - **QoE Acknowledgment**: Optionally sends `QoeFrameAcknowledge` after it, with the timing
+//!   [`GraphicsPipelineHandler::frame_qoe`] returns ([2.2.2.21])
 //! - **Codec Dispatch**: Routes `WireToSurface1` by `codec_id` ([3.3.5.2])
 //! - **Persistent Bitmap Cache**: Offers stored cache entries after `CapabilitiesConfirm` and
 //!   preloads the slots the server accepts ([3.3.5.16], [3.3.5.17]), through an embedder-supplied
@@ -31,6 +33,7 @@
 //!    |--- EndFrame ------------------------->|  -> FrameAcknowledge
 //!    |                                       |
 //!    |<---------- FrameAcknowledge ----------|
+//!    |<---------- QoeFrameAcknowledge -------|  (optional)
 //! ```
 //!
 //! # Usage
@@ -51,6 +54,7 @@
 //! ```
 //!
 //! [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
+//! [2.2.2.21]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/17aaf205-23fe-467f-a629-447f428fdda0
 //! [2.2.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/b5e09f90-6dde-47ca-8ec1-7dcdd5dc70b0
 //! [3.3.1.6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/83cb08ff-c97f-4d08-b834-7aa69cdea6c5
 //! [3.3.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/90aba3e3-d4a8-4af1-b1bb-a94e2313bbf0
@@ -92,8 +96,8 @@ use crate::pdu::{
     CapabilitiesAdvertisePdu, CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags,
     CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, CapabilityVersion, Codec1Type,
     DeleteEncodingContextPdu, Encoding, EvictCacheEntryPdu, FrameAcknowledgePdu, GfxPdu, MapSurfaceToScaledOutputPdu,
-    MapSurfaceToScaledWindowPdu, MapSurfaceToWindowPdu, PixelFormat, QueueDepth, RawCapabilitySet, SolidFillPdu,
-    SurfaceToCachePdu, SurfaceToSurfacePdu, WireToSurface2Pdu,
+    MapSurfaceToScaledWindowPdu, MapSurfaceToWindowPdu, PixelFormat, QoeFrameAcknowledgePdu, QueueDepth,
+    RawCapabilitySet, SolidFillPdu, SurfaceToCachePdu, SurfaceToSurfacePdu, WireToSurface2Pdu,
 };
 
 /// Upper bound on the region-clipping work of one RemoteFX command: rectangles scanned while
@@ -238,6 +242,31 @@ impl CodecCapabilities {
 // ============================================================================
 // Bitmap Update
 // ============================================================================
+
+/// Timing of one frame, as the client reports it in a QoE acknowledgment
+///
+/// The fields are those of [MS-RDPEGFX 2.2.2.21] "RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU", all in milliseconds.
+/// The client reads no clock, so the embedder measures them, between
+/// [`GraphicsPipelineHandler::on_frame_started`], [`GraphicsPipelineHandler::on_frame_complete`] and the end of its
+/// own rendering, and returns them from [`GraphicsPipelineHandler::frame_qoe`].
+///
+/// [MS-RDPEGFX 2.2.2.21]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/17aaf205-23fe-467f-a629-447f428fdda0
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameQoe {
+    /// When the client started decoding the frame's `StartFrame`
+    ///
+    /// Any clock of the embedder's will do: the first value sent is the origin of the later ones, and the server
+    /// handles the wrap.
+    pub timestamp: u32,
+    /// Time from the decoding of the frame's `StartFrame` to the decoding of its `EndFrame`
+    ///
+    /// Zero when it is longer than 65 seconds.
+    pub start_to_end: u16,
+    /// Time from the decoding of the frame's `EndFrame` to the end of the rendering of its commands
+    ///
+    /// Zero when it is longer than 65 seconds.
+    pub end_to_rendered: u16,
+}
 
 /// Decoded bitmap data for a surface region
 ///
@@ -429,6 +458,24 @@ pub trait GraphicsPipelineHandler: Send {
     /// All bitmap updates between the corresponding `StartFrame`
     /// and this notification belong to the same logical frame.
     fn on_frame_complete(&mut self, _frame_id: u32) {}
+
+    /// Returns the timing of a completed frame, to have the client report it to the server
+    ///
+    /// Called after [`on_frame_complete`](Self::on_frame_complete) for the same frame.
+    /// When it returns `Some`, the client sends a QoE acknowledgment with these values after the frame's
+    /// acknowledgment.
+    /// The default returns `None`, and nothing is sent.
+    ///
+    /// The message is optional and for information and debugging only.
+    /// [MS-RDPEGFX 2.2.2.21] "RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU" forbids it unless the server confirmed version
+    /// 10, or 10.2 to 10.7, so with any other confirmed version this method is not called.
+    ///
+    /// Rendering that the embedder does after this call returns is not part of what it can report here.
+    ///
+    /// [MS-RDPEGFX 2.2.2.21]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/17aaf205-23fe-467f-a629-447f428fdda0
+    fn frame_qoe(&mut self, _frame_id: u32) -> Option<FrameQoe> {
+        None
+    }
 
     /// Called when a logical frame starts
     ///
@@ -2845,7 +2892,44 @@ impl GraphicsPipelineClient {
         });
 
         trace!(frame_id, "Sending FrameAcknowledge");
-        Ok(vec![Box::new(ack) as DvcMessage])
+        let mut messages = vec![Box::new(ack) as DvcMessage];
+
+        if self.qoe_acknowledge_allowed()
+            && let Some(qoe) = self.handler.frame_qoe(frame_id)
+        {
+            trace!(frame_id, "Sending QoeFrameAcknowledge");
+            messages.push(Box::new(GfxPdu::QoeFrameAcknowledge(QoeFrameAcknowledgePdu {
+                frame_id,
+                timestamp: qoe.timestamp,
+                time_diff_se: qoe.start_to_end,
+                time_diff_dr: qoe.end_to_rendered,
+            })) as DvcMessage);
+        }
+
+        Ok(messages)
+    }
+
+    /// Whether the confirmed capability version is one that [MS-RDPEGFX 2.2.2.21]
+    /// "RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU" lets the client send a QoE acknowledgment after.
+    ///
+    /// `V10_6Err` is the alternate V10.6 value that some peers use, so it counts as 10.6 here as elsewhere.
+    /// The 12.1 and 12.2 sets are not in that section's list, so they do not allow it.
+    ///
+    /// [MS-RDPEGFX 2.2.2.21]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/17aaf205-23fe-467f-a629-447f428fdda0
+    fn qoe_acknowledge_allowed(&self) -> bool {
+        matches!(
+            self.negotiated_caps,
+            Some(
+                CapabilitySet::V10 { .. }
+                    | CapabilitySet::V10_2 { .. }
+                    | CapabilitySet::V10_3 { .. }
+                    | CapabilitySet::V10_4 { .. }
+                    | CapabilitySet::V10_5 { .. }
+                    | CapabilitySet::V10_6 { .. }
+                    | CapabilitySet::V10_6Err { .. }
+                    | CapabilitySet::V10_7 { .. }
+            )
+        )
     }
 }
 
