@@ -124,6 +124,7 @@ struct SessionBuilderInner {
     remote_app: Option<Result<ironrdp_rail::pdu::ExecutePdu, String>>,
     rail_windows_callback: Option<js_sys::Function>,
     rail_execute_result_callback: Option<js_sys::Function>,
+    audio_playback_adpcm: bool,
     audio_playback_callback: Option<js_sys::Function>,
     camera_callback: Option<js_sys::Function>,
     camera_name: Option<String>,
@@ -189,6 +190,7 @@ impl Default for SessionBuilderInner {
             drive_request_callback: None,
 
             use_display_control: false,
+            audio_playback_adpcm: false,
             audio_playback_callback: None,
             camera_callback: None,
             camera_name: None,
@@ -385,6 +387,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
                 self.0.borrow_mut().credentials_callback = callback;
             };
             |display_control: bool| { self.0.borrow_mut().use_display_control = display_control };
+            |audio_playback_adpcm: bool| { self.0.borrow_mut().audio_playback_adpcm = audio_playback_adpcm };
             |audio_playback: JsValue| {
                 // A function receiving the audio (see audio::to_js); anything else turns playback off.
                 self.0.borrow_mut().audio_playback_callback = audio_playback.dyn_into::<js_sys::Function>().ok();
@@ -704,6 +707,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
 
         // Audio playback (RDPSND) when a callback takes the audio.
         let audio_playback_callback = self.0.borrow().audio_playback_callback.clone();
+        let audio_playback_adpcm = self.0.borrow().audio_playback_adpcm;
         config.audio_playback_mode = Some(if audio_playback_callback.is_some() {
             connector::AudioPlaybackMode::Client
         } else {
@@ -893,7 +897,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             held_layout: held_layout.clone(),
             audio_backend: audio_playback_callback
                 .is_some()
-                .then(|| crate::audio::WasmAudioBackend::new(input_events_tx.clone())),
+                .then(|| crate::audio::WasmAudioBackend::new(input_events_tx.clone(), audio_playback_adpcm)),
             camera_channels,
             legacy_graphics,
             h264: h264.map(|codec| (codec, input_events_tx.clone())),
@@ -3742,7 +3746,7 @@ mod tests {
         );
         attach_audio_and_printer_channels(
             &mut connector,
-            audio.then(|| crate::audio::WasmAudioBackend::new(tx.clone())),
+            audio.then(|| crate::audio::WasmAudioBackend::new(tx.clone(), false)),
             printer.then(|| WasmPrinterBackend::new(crate::printer::WasmPrinterMessageProxy::new(tx.clone()))),
             vec![
                 RdpdrPrinter::new(7, "Test printer".to_owned(), DEFAULT_PRINTER_DRIVER_NAME.to_owned())
@@ -5324,6 +5328,22 @@ mod tests {
         assert_eq!(display_updates_toggle(true, true, (1024, 768)), Some(Some((1024, 768))));
         assert_eq!(display_updates_toggle(false, false, (1024, 768)), None);
         assert_eq!(display_updates_toggle(false, true, (1024, 768)), None);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn audio_playback_adpcm_extension_is_off_until_turned_on() {
+        // oracle: mutant the extension not dispatched by its name, on by default, or not turned off.
+        use iron_remote_desktop::SessionBuilder as _;
+
+        let builder = SessionBuilder::create();
+        assert!(!builder.0.borrow().audio_playback_adpcm);
+
+        let builder = builder.extension(Extension::create("audio_playback_adpcm".to_owned(), JsValue::TRUE));
+        assert!(builder.0.borrow().audio_playback_adpcm);
+
+        let builder = builder.extension(Extension::create("audio_playback_adpcm".to_owned(), JsValue::FALSE));
+        assert!(!builder.0.borrow().audio_playback_adpcm);
     }
 
     #[cfg(target_arch = "wasm32")]

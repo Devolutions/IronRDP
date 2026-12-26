@@ -141,6 +141,10 @@ The volume numbers preserve the protocol's logarithmic level scale, as specified
 They are not linear amplitude gains; mapping them to a playback API is the embedding application's responsibility.
 The extension advertises stereo 16-bit PCM at 48,000, 44,100, and 22,050 Hz in that preference order.
 
+With `audioPlaybackAdpcm(true)`, it takes stereo IMA ADPCM at the first of these rates the server offers it at, and PCM as above when there is none.
+IMA ADPCM needs a quarter of the bytes of PCM at the same rate and is lossy.
+The client decodes it, so the messages stay the same.
+
 A `close` message can arrive while the application has no active playback and again during renegotiation.
 It does not mean the RDP session ended, and subsequent wave messages can resume playback.
 
