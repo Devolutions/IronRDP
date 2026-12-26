@@ -1534,34 +1534,65 @@ fn make_query_dir_resp(
             },
         ))]),
         Ok(DirectoryEntry { name, stat }) => {
-            if file_class == FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION {
-                let is_dir = is_directory(&stat);
-                let file_attribute = get_file_attributes(is_dir, is_read_only(&stat), &name);
-                let info = FileBothDirectoryInformation::new(
-                    transform_to_filetime(stat.st_ctime),
-                    transform_to_filetime(stat.st_ctime),
-                    transform_to_filetime(stat.st_atime),
-                    transform_to_filetime(stat.st_mtime),
-                    stat.st_size,
-                    file_attribute,
-                    name,
-                );
-                let info2 = FileInformationClass::BothDirectory(info);
-                Ok(vec![SvcMessage::from(RdpdrPdu::ClientDriveQueryDirectoryResponse(
-                    ClientDriveQueryDirectoryResponse {
-                        device_io_reply: DeviceIoResponse::new(device_io_request, NtStatus::SUCCESS),
-                        buffer: Some(info2),
-                    },
-                ))])
+            let attributes = get_file_attributes(is_directory(&stat), is_read_only(&stat), &name);
+            let creation_time = transform_to_filetime(stat.st_ctime);
+            let last_access_time = transform_to_filetime(stat.st_atime);
+            let last_write_time = transform_to_filetime(stat.st_mtime);
+            let change_time = transform_to_filetime(stat.st_ctime);
+            // [MS-RDPEFS] 2.2.3.3.10 Server Drive Query Directory Request (DR_DRIVE_QUERY_DIRECTORY_REQ) allows these four classes.
+            let information = match file_class {
+                FileInformationClassLevel::FILE_DIRECTORY_INFORMATION => {
+                    Some(FileInformationClass::Directory(FileDirectoryInformation::new(
+                        creation_time,
+                        last_access_time,
+                        last_write_time,
+                        change_time,
+                        stat.st_size,
+                        attributes,
+                        name,
+                    )))
+                }
+                FileInformationClassLevel::FILE_FULL_DIRECTORY_INFORMATION => {
+                    Some(FileInformationClass::FullDirectory(FileFullDirectoryInformation::new(
+                        creation_time,
+                        last_access_time,
+                        last_write_time,
+                        change_time,
+                        stat.st_size,
+                        attributes,
+                        name,
+                    )))
+                }
+                FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION => {
+                    Some(FileInformationClass::BothDirectory(FileBothDirectoryInformation::new(
+                        creation_time,
+                        last_access_time,
+                        last_write_time,
+                        change_time,
+                        stat.st_size,
+                        attributes,
+                        name,
+                    )))
+                }
+                FileInformationClassLevel::FILE_NAMES_INFORMATION => {
+                    Some(FileInformationClass::Names(FileNamesInformation::new(name)))
+                }
+                _ => {
+                    warn!(?file_class, "Unsupported file class for query directory");
+                    None
+                }
+            };
+            let status = if information.is_some() {
+                NtStatus::SUCCESS
             } else {
-                warn!("Unsupported file class for query directory");
-                Ok(vec![SvcMessage::from(RdpdrPdu::ClientDriveQueryDirectoryResponse(
-                    ClientDriveQueryDirectoryResponse {
-                        device_io_reply: DeviceIoResponse::new(device_io_request, NtStatus::NOT_SUPPORTED),
-                        buffer: None,
-                    },
-                ))])
-            }
+                NtStatus::NOT_SUPPORTED
+            };
+            Ok(vec![SvcMessage::from(RdpdrPdu::ClientDriveQueryDirectoryResponse(
+                ClientDriveQueryDirectoryResponse {
+                    device_io_reply: DeviceIoResponse::new(device_io_request, status),
+                    buffer: information,
+                },
+            ))])
         }
     }
 }

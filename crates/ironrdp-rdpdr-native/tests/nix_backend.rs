@@ -10,12 +10,12 @@ use ironrdp_rdpdr::pdu::RdpdrPdu;
 use ironrdp_rdpdr::pdu::efs::{
     Boolean, CreateDisposition, CreateOptions, DesiredAccess, DeviceCloseRequest, DeviceCreateRequest,
     DeviceCreateResponse, DeviceFlushBuffersRequest, DeviceIoRequest, DeviceIoResponse, DeviceReadRequest,
-    DeviceWriteRequest, FileAttributes, FileDispositionInformation, FileInformationClass, FileInformationClassLevel,
-    FileRenameInformation, FileStandardInformation, FileSystemInformationClassLevel, Information, LockOperation,
-    MajorFunction, MinorFunction, NtStatus, RdpLockInfo, ServerDeviceAnnounceResponse, ServerDriveIoRequest,
-    ServerDriveLockControlRequest, ServerDriveQueryDirectoryRequest, ServerDriveQueryInformationRequest,
-    ServerDriveQueryVolumeInformationRequest, ServerDriveSetInformationRequest, SharedAccess, VersionAndIdPdu,
-    VersionAndIdPduKind,
+    DeviceWriteRequest, FileAttributes, FileBothDirectoryInformation, FileDispositionInformation, FileInformationClass,
+    FileInformationClassLevel, FileRenameInformation, FileStandardInformation, FileSystemInformationClassLevel,
+    Information, LockOperation, MajorFunction, MinorFunction, NtStatus, RdpLockInfo, ServerDeviceAnnounceResponse,
+    ServerDriveIoRequest, ServerDriveLockControlRequest, ServerDriveQueryDirectoryRequest,
+    ServerDriveQueryInformationRequest, ServerDriveQueryVolumeInformationRequest, ServerDriveSetInformationRequest,
+    SharedAccess, VersionAndIdPdu, VersionAndIdPduKind,
 };
 use ironrdp_rdpdr::{Rdpdr, RdpdrBackend, RdpdrBackendFactory};
 use ironrdp_rdpdr_native::backend::{NixRdpdrBackend, NixRdpdrBackendFactory};
@@ -1596,6 +1596,68 @@ fn file_lifecycle_inside_a_subdirectory() {
     assert_eq!(response_status(&response), NtStatus::SUCCESS);
     close(&mut backend, file_id);
     assert!(!renamed.exists());
+}
+
+/// A server may ask for any of the classes that [2.2.3.3.10] Server Drive Query Directory Request
+/// (DR_DRIVE_QUERY_DIRECTORY_REQ) lists, and xrdp asks for FileDirectoryInformation.
+///
+/// [2.2.3.3.10]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/458019d2-5d5a-4fd4-92ef-8c05f8d7acb1
+// oracle: spec MS-RDPEFS §2.2.3.3.10 (the classes), and the offsets of FileNameLength and FileName in
+// MS-FSCC §2.4.10 FileDirectoryInformation, §2.4.15 FileFullDirectoryInformation, §2.4.8 FileBothDirectoryInformation
+// and §2.4.33 FileNamesInformation. In FileBothDirectoryInformation, MS-FSCC has a Reserved byte after ShortNameLength,
+// which puts FileName at 94. RDPDR peers leave that byte out (see the type in ironrdp-rdpdr), so it is at 93 here.
+#[rstest]
+#[case::directory(FileInformationClassLevel::FILE_DIRECTORY_INFORMATION, 60, 64)]
+#[case::full_directory(FileInformationClassLevel::FILE_FULL_DIRECTORY_INFORMATION, 60, 68)]
+#[case::both_directory(FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION, 60, 93)]
+#[case::names(FileInformationClassLevel::FILE_NAMES_INFORMATION, 8, 12)]
+fn a_listing_answers_every_directory_class(
+    #[case] class: FileInformationClassLevel,
+    #[case] name_length: usize,
+    #[case] name: usize,
+) {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.share.join("a.txt"), b"hello").expect("write file");
+    let mut backend = fixture.backend();
+    let root_id = create(&mut backend, r"\", CreateDisposition::FILE_OPEN);
+
+    let first = query_directory_class(&mut backend, root_id, r"\*", true, class.clone());
+    let end = query_directory_class(&mut backend, root_id, "", false, class);
+
+    assert_eq!(response_status(&first), NtStatus::SUCCESS);
+    let response = first[0].encode_unframed_pdu().expect("encode query directory response");
+    let entry = &response[DIRECTORY_ENTRY..];
+    assert_eq!(entry[name_length..name_length + 4], 10_u32.to_le_bytes());
+    assert_eq!(entry[name..name + 10], *b"a\0.\0t\0x\0t\0");
+    assert_eq!(response_status(&end), NtStatus::NO_MORE_FILES);
+}
+
+// oracle: spec MS-FSCC §2.4.8
+#[test]
+fn a_listing_reports_when_a_file_was_written_and_read() {
+    let fixture = Fixture::new();
+    let path = fixture.share.join("a.txt");
+    std::fs::write(&path, b"a").expect("write file");
+    let unix_time = |seconds| std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .expect("open file")
+        .set_times(
+            std::fs::FileTimes::new()
+                .set_accessed(unix_time(1_000_000_000))
+                .set_modified(unix_time(1_500_000_000)),
+        )
+        .expect("set file times");
+    let mut backend = fixture.backend();
+    let root_id = create(&mut backend, r"\", CreateDisposition::FILE_OPEN);
+
+    let response = query_directory(&mut backend, root_id, r"\a.txt", true);
+
+    // Unix time zero is 116444736000000000 in the 100-nanosecond intervals of a FILETIME.
+    let entry = response_directory_entry(&response);
+    assert_eq!(entry.last_access_time, 126_444_736_000_000_000);
+    assert_eq!(entry.last_write_time, 131_444_736_000_000_000);
 }
 
 // MS-FSA §2.1.5.6.3 omits `.` and `..` for a pattern that matches ".", as `*` does, but Windows lists them.
@@ -3281,11 +3343,27 @@ fn close(backend: &mut NixRdpdrBackend, file_id: u32) -> Vec<SvcMessage> {
 }
 
 fn query_directory(backend: &mut NixRdpdrBackend, file_id: u32, path: &str, initial_query: bool) -> Vec<SvcMessage> {
+    query_directory_class(
+        backend,
+        file_id,
+        path,
+        initial_query,
+        FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION,
+    )
+}
+
+fn query_directory_class(
+    backend: &mut NixRdpdrBackend,
+    file_id: u32,
+    path: &str,
+    initial_query: bool,
+    class: FileInformationClassLevel,
+) -> Vec<SvcMessage> {
     backend
         .handle_drive_io_request(ServerDriveIoRequest::ServerDriveQueryDirectoryRequest(
             ServerDriveQueryDirectoryRequest {
                 device_io_request: request_header(file_id, MajorFunction::DirectoryControl),
-                file_info_class_lvl: FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION,
+                file_info_class_lvl: class,
                 initial_query: u8::from(initial_query),
                 path: path.to_owned(),
             },
@@ -3343,6 +3421,10 @@ fn response_file_id(messages: &[SvcMessage]) -> u32 {
 }
 
 fn response_file_name(messages: &[SvcMessage]) -> String {
+    response_directory_entry(messages).file_name
+}
+
+fn response_directory_entry(messages: &[SvcMessage]) -> FileBothDirectoryInformation {
     let response = messages[0]
         .encode_unframed_pdu()
         .expect("encode query directory response");
@@ -3356,7 +3438,7 @@ fn response_file_name(messages: &[SvcMessage]) -> String {
     let FileInformationClass::BothDirectory(entry) = entry else {
         panic!("expected a FileBothDirectoryInformation entry, got {entry:?}");
     };
-    entry.file_name
+    entry
 }
 
 fn read_u32(messages: &[SvcMessage], field: Range<usize>) -> u32 {
