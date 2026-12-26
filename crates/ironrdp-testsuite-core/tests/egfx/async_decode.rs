@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex};
 
 use ironrdp_core::{Decode as _, MonotonicInstant, ReadCursor, encode_vec};
 use ironrdp_dvc::{DvcMessage, DvcProcessor as _};
-use ironrdp_egfx::client::{BitmapUpdate, DecodeTimeouts, GraphicsPipelineClient, GraphicsPipelineHandler};
+use ironrdp_egfx::client::{
+    BitmapUpdate, DecodeTimeouts, GraphicsPipelineClient, GraphicsPipelineHandler, SurfaceCommand, SurfaceCommandCodec,
+    SurfaceCommandOutcome,
+};
 use ironrdp_egfx::decode::{
     DecodeStatus, DecodedFrame, DecodedPicture, DecoderError, DecoderResult, H264Decoder, Yuv420Frame,
 };
@@ -302,6 +305,99 @@ fn solid_fill(red: u8) -> GfxPdu {
         },
         rectangles: vec![full_surface()],
     })
+}
+
+/// Logs what the handler is told of surface commands, and nothing else.
+struct CommandHandler(Log);
+
+impl GraphicsPipelineHandler for CommandHandler {
+    fn on_surface_command(&mut self, command: &SurfaceCommand) {
+        self.0.push(format!("command of frame {:?}", command.frame_id));
+    }
+
+    fn on_surface_command_done(&mut self, _command: &SurfaceCommand, outcome: SurfaceCommandOutcome) {
+        self.0.push(format!("done {outcome:?}"));
+    }
+}
+
+/// An active client with a 16x16 surface 1 whose handler logs surface commands, its log emptied.
+fn command_client(log: &Log, decoder: Box<dyn H264Decoder>) -> GraphicsPipelineClient {
+    let mut client = GraphicsPipelineClient::new(Box::new(CommandHandler(log.clone())), Some(decoder))
+        .with_decode_timeouts(DecodeTimeouts::new(FLUSH_AFTER, GIVE_UP_AFTER));
+    client.start(0).expect("capabilities advertisement");
+    send(&mut client, &[confirm(), create_surface(1)]);
+    log.take();
+    client
+}
+
+/// A picture still decoding is reported as pending, and a second update of the same frame, which goes to the
+/// decoder ahead of nothing but that picture, is still a command of that frame.
+// oracle: mutant giving an H.264 update submitted behind a pending picture no frame
+#[test]
+fn h264_commands_of_one_frame_behind_a_pending_picture_keep_their_frame() {
+    let log = Log::default();
+    let decoder = AsyncDecoder::new(&log);
+    let mut client = command_client(&log, Box::new(decoder));
+
+    send(&mut client, &[start_frame(7), avc420(1), avc420(2), end_frame(7)]);
+
+    assert_eq!(
+        log.take(),
+        [
+            "command of frame Some(7)",
+            "submit 1",
+            "done Pending",
+            "command of frame Some(7)",
+            "submit 2",
+            "done Pending",
+        ]
+    );
+}
+
+/// An update of a later frame goes to the decoder while that frame's `StartFrame` is still held back, and is
+/// reported as a command of that later frame.
+// oracle: mutant reading a held-back command's frame from the frame applied last
+#[test]
+fn an_h264_command_submitted_ahead_of_its_held_start_frame_has_that_frame() {
+    let log = Log::default();
+    let decoder = AsyncDecoder::new(&log);
+    let mut client = command_client(&log, Box::new(decoder));
+
+    send(
+        &mut client,
+        &[start_frame(1), avc420(1), end_frame(1), start_frame(2), avc420(2)],
+    );
+
+    assert_eq!(
+        log.take(),
+        [
+            "command of frame Some(1)",
+            "submit 1",
+            "done Pending",
+            "command of frame Some(2)",
+            "submit 2",
+            "done Pending",
+        ]
+    );
+}
+
+/// A picture reported as pending that then fails is counted as dropped for its codec, as it is in the total.
+// oracle: mutant counting drops per codec only while the command is being submitted
+#[test]
+fn a_pending_picture_that_fails_is_counted_as_dropped_for_its_codec() {
+    let log = Log::default();
+    let decoder = AsyncDecoder::new(&log);
+    let mut client = command_client(&log, Box::new(decoder.clone()));
+    let codec = SurfaceCommandCodec::Codec1(Codec1Type::Avc420);
+
+    send(&mut client, &[start_frame(1), avc420(1), end_frame(1)]);
+    let while_pending = client.surface_command_stats(codec);
+    decoder.fail_next();
+    poll(&mut client, at(0));
+
+    assert_eq!((while_pending.commands, while_pending.dropped), (1, 0));
+    assert_eq!(client.surface_command_stats(codec).dropped, 1);
+    assert_eq!(client.dropped_updates(), 1);
 }
 
 /// A frame is acknowledged once its commands are decoded, so not before its picture is out.
