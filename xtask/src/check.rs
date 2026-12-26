@@ -1,4 +1,6 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+
+use tinyjson::JsonValue;
 
 use crate::prelude::*;
 
@@ -143,11 +145,25 @@ pub fn dependencies(sh: &Shell) -> anyhow::Result<()> {
 /// `cargo minimal-versions` leaves out unpublished crates and dev-dependencies, which never reach a downstream user,
 /// and checks each crate on its own, so that a feature enabled by another crate does not hide a missing one.
 /// Requirements on workspace crates are not exercised: a dependency with a `path` always resolves to the local crate.
+///
+/// Linux and Windows check every published crate.
+/// macOS checks only the crates with a macOS-specific third-party dependency, whose floors the other two never resolve.
 pub fn minimal_versions(sh: &Shell) -> anyhow::Result<()> {
     let _s = Section::new("MINIMAL-VERSIONS");
 
     cargo_install(sh, &CARGO_HACK)?;
     cargo_install(sh, &CARGO_MINIMAL_VERSIONS)?;
+
+    let selection = if cfg!(target_os = "macos") {
+        let packages = macos_specific_packages(&crate::cargo_metadata(sh)?)?;
+        println!("Crates with macOS-specific dependencies: {}", packages.join(", "));
+        packages
+            .into_iter()
+            .flat_map(|package| ["--package".to_owned(), package])
+            .collect()
+    } else {
+        vec!["--workspace".to_owned(), "--ignore-private".to_owned()]
+    };
 
     // `cargo minimal-versions` rewrites `Cargo.toml` files and `Cargo.lock` while it runs and restores them when it exits,
     // so a run killed before then leaves them modified.
@@ -155,13 +171,50 @@ pub fn minimal_versions(sh: &Shell) -> anyhow::Result<()> {
     // `--ignore-unknown-features` enables it only in the crates that define it.
     cmd!(
         sh,
-        "{CARGO} minimal-versions check --workspace --ignore-private --features rustls --ignore-unknown-features --keep-going"
+        "{CARGO} minimal-versions check {selection...} --features rustls --ignore-unknown-features --keep-going"
     )
     .run()?;
 
     println!("All good!");
 
     Ok(())
+}
+
+/// Published crates with a third-party dependency, outside dev-dependencies, that a `cfg` naming macOS selects.
+// UNTESTED: a dependency counts as macOS-specific when its `cfg` mentions `macos`,
+// so one selected through `target_vendor = "apple"` or a target triple alone is left unchecked;
+// widen the match before adding such a dependency.
+fn macos_specific_packages(metadata: &JsonValue) -> anyhow::Result<Vec<String>> {
+    let packages: &Vec<JsonValue> = metadata["packages"].get().context("cargo metadata has no packages")?;
+    let mut selected = Vec::new();
+
+    for package in packages {
+        // `publish = false` is reported as an empty registry list.
+        if matches!(&package["publish"], JsonValue::Array(registries) if registries.is_empty()) {
+            continue;
+        }
+
+        let dependencies: &Vec<JsonValue> = package["dependencies"].get().context("package has no dependencies")?;
+        let macos_specific = dependencies.iter().any(|dependency| {
+            let field = |key: &str| {
+                dependency
+                    .get::<HashMap<String, JsonValue>>()
+                    .and_then(|fields| fields.get(key))
+                    .and_then(|value| value.get::<String>())
+            };
+
+            field("kind").is_none_or(|kind| kind != "dev")
+                && field("path").is_none()
+                && field("target").is_some_and(|target| target.contains("macos"))
+        });
+
+        if macos_specific {
+            let name: &String = package["name"].get().context("package has no name")?;
+            selected.push(name.clone());
+        }
+    }
+
+    Ok(selected)
 }
 
 pub fn capture_files(sh: &Shell) -> anyhow::Result<()> {
@@ -556,4 +609,40 @@ pub fn lock_files(sh: &Shell) -> anyhow::Result<()> {
     println!("All good!");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // oracle: spec Cargo Book, `cargo metadata` output format, whose dependencies carry `kind`, `path` and `target`
+    #[test]
+    fn macos_selection_keeps_published_crates_with_a_macos_specific_third_party_dependency() {
+        let metadata: JsonValue = r#"{"packages": [
+            {"name": "selected", "publish": null, "dependencies": [
+                {"name": "objc2", "kind": null, "target": "cfg(target_os = \"macos\")"}
+            ]},
+            {"name": "build-dependency", "publish": null, "dependencies": [
+                {"name": "cc", "kind": "build", "target": "cfg(any(target_os = \"macos\", target_os = \"linux\"))"}
+            ]},
+            {"name": "workspace-dependency", "publish": null, "dependencies": [
+                {"name": "sibling", "kind": null, "path": "../sibling", "target": "cfg(target_os = \"macos\")"}
+            ]},
+            {"name": "dev-dependency", "publish": null, "dependencies": [
+                {"name": "objc2", "kind": "dev", "target": "cfg(target_os = \"macos\")"}
+            ]},
+            {"name": "other-target", "publish": null, "dependencies": [
+                {"name": "windows", "kind": null, "target": "cfg(windows)"}
+            ]},
+            {"name": "unpublished", "publish": [], "dependencies": [
+                {"name": "objc2", "kind": null, "target": "cfg(target_os = \"macos\")"}
+            ]}
+        ]}"#
+        .parse()
+        .expect("parse the metadata");
+
+        let selected = macos_specific_packages(&metadata).expect("select the crates");
+
+        assert_eq!(selected, ["selected", "build-dependency"]);
+    }
 }
