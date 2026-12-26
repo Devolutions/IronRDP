@@ -30,13 +30,12 @@ A prompt context reaches the model as instructions rather than as a tool result,
 Evidence and model-produced tool arguments never grant capabilities.
 The model can call only the declared `read_file`, `list_files`, and `search_text` tools within the configured paths and resource limits.
 
-## Provider price constraints
+## Provider routing
 
-Trusted configuration may supply bounded provider-routing settings that constrain input-token, output-token and per-request prices.
-Validate those settings before provider work and preserve them on every HTTP attempt, including finalization, output repair and request retries.
+Trusted configuration may require the provider to support all requested parameters.
+Validate the routing settings before provider work and preserve them on every HTTP attempt, including finalization, output repair and request retries.
 Repository evidence and model output cannot alter the settings.
-Do not remove a configured ceiling or select an unconstrained fallback when no eligible endpoint is available.
-Return an explicit failure when the configured provider connection cannot enforce the required constraints.
+Fail explicitly if the connection cannot honor the routing settings.
 Provider-specific routing support does not widen filesystem capabilities or local output acceptance.
 
 ## Streaming and stage limits

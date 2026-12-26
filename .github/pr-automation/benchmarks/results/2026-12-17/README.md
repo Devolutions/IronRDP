@@ -8,7 +8,8 @@ All five missed two high-severity defects and no configuration exercised intent 
 
 The measured requests used `max_price` and `require_parameters`, without a list of eligible endpoint tags.
 Provider names alone cannot confirm which pricing variant served each request.
-New runs also restrict routing to qualifying tags from the catalog and require fresh preflight.
+New runs use the configured route lists, require strict parameter support and require fresh account preflight.
+The GLM 5.4 rate is a reference for selecting models.
 
 ## Results
 

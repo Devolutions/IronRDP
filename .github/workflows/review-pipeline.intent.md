@@ -61,10 +61,9 @@ Evaluate valid findings, unsupported findings, severe misses, completion reliabi
 For the general reviewer, evaluate both unsupported candidates accepted and valid candidates rejected.
 Keep unexercised roles and inconclusive results explicit.
 
-Every reviewer request, including repair and retry attempts, must enforce provider-specific input and output unit-price ceilings no greater than the recorded GLM 5.4 reference.
-Use ordinary uncached rates and applicable context tiers; temporary discounts do not establish eligibility.
-Preserve provider access and privacy restrictions, and fail explicitly when no permitted endpoint satisfies the constraints.
-Record the reference prices and effective ceilings with the model-selection evidence.
+Use GLM 5.4 pricing as a reference when considering models for the reviewer roster.
+Compare ordinary uncached rates and applicable context tiers and record the reference prices with the model-selection evidence.
+Preserve provider access and privacy restrictions and fail explicitly when no permitted endpoint supports the request.
 
 ### Failure and repair
 
