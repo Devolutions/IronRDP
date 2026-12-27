@@ -931,6 +931,7 @@ fn client_builds_the_qoe_acknowledgment_of_a_completed_frame() {
 #[rstest]
 #[case::at_the_limit(Duration::from_secs(65), 65_000)]
 #[case::above_the_limit(Duration::from_millis(65_001), 0)]
+#[case::above_sixteen_bits(Duration::from_secs(70), 0)]
 fn client_sends_a_qoe_time_longer_than_65_seconds_as_zero(#[case] time: Duration, #[case] sent: u16) {
     let mut client = client_with_confirmed(&v10_7());
     end_frame(&mut client, 42);
@@ -1001,6 +1002,23 @@ fn client_builds_no_qoe_acknowledgment_for_a_version_that_forbids_it(#[case] cap
     end_frame(&mut client, 42);
 
     assert!(client.qoe_acknowledge(42, QOE).is_none());
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.21 (MUST NOT be transmitted unless one of the listed sets was received)
+#[test]
+fn client_builds_no_qoe_acknowledgment_before_a_reopened_channel_is_confirmed() {
+    let mut client = client_with_confirmed(&v10_7());
+    client.close(0);
+    client.start(0).expect("start should succeed");
+
+    end_frame(&mut client, 42);
+    assert!(client.qoe_acknowledge(42, QOE).is_none(), "nothing was confirmed since");
+
+    client
+        .process(0, &encode_for_process(&v107_confirm()))
+        .expect("confirm should succeed");
+    end_frame(&mut client, 43);
+    assert!(client.qoe_acknowledge(43, QOE).is_some());
 }
 
 // oracle: spec MS-RDPEGFX §2.2.2.21 (the versions after which the message may be sent)

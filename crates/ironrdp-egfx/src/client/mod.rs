@@ -1011,6 +1011,7 @@ impl GraphicsPipelineClient {
     /// - The frame's QoE acknowledgment was already built.
     /// - A graphics reset arrived, or [`Self::request_protocol_reset`] was called, after the frame completed.
     ///   Both clear the client's frame tracking, so that frame can no longer be reported.
+    /// - The server has not confirmed a version since the channel was opened.
     /// - The server confirmed a version other than 10 and 10.2 to 10.7, after which [MS-RDPEGFX 2.2.2.21]
     ///   "RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU" forbids the message.
     ///   That includes 12.1 and 12.2, which a client can advertise with [`Self::with_extended_capabilities`].
@@ -1027,22 +1028,26 @@ impl GraphicsPipelineClient {
         // It is allowed because a peer that confirms it means 10.6, and FreeRDP's client treats it as a version that
         // permits the message.
         // The 12.1 and 12.2 sets are not in the list of 2.2.2.21, so they do not allow it.
-        if !matches!(
-            self.negotiated_caps,
-            Some(
-                CapabilitySet::V10 { .. }
-                    | CapabilitySet::V10_2 { .. }
-                    | CapabilitySet::V10_3 { .. }
-                    | CapabilitySet::V10_4 { .. }
-                    | CapabilitySet::V10_5 { .. }
-                    | CapabilitySet::V10_6 { .. }
-                    | CapabilitySet::V10_6Err { .. }
-                    | CapabilitySet::V10_7 { .. }
+        // A reopened channel keeps the version of the one before until the server confirms again.
+        if !self.is_active()
+            || !matches!(
+                self.negotiated_caps,
+                Some(
+                    CapabilitySet::V10 { .. }
+                        | CapabilitySet::V10_2 { .. }
+                        | CapabilitySet::V10_3 { .. }
+                        | CapabilitySet::V10_4 { .. }
+                        | CapabilitySet::V10_5 { .. }
+                        | CapabilitySet::V10_6 { .. }
+                        | CapabilitySet::V10_6Err { .. }
+                        | CapabilitySet::V10_7 { .. }
+                )
             )
-        ) || self.qoe_frame_id != Some(frame_id)
+            || self.qoe_frame_id != Some(frame_id)
         {
             trace!(
                 frame_id,
+                state = ?self.state,
                 reportable = ?self.qoe_frame_id,
                 confirmed = ?self.negotiated_caps,
                 "No QoE acknowledgment for this frame"
@@ -1053,11 +1058,10 @@ impl GraphicsPipelineClient {
 
         // 2.2.2.21 has a time longer than 65 seconds sent as zero.
         let to_millis = |time: Duration| {
-            if time <= Duration::from_secs(65) {
-                u16::try_from(time.as_millis()).unwrap_or(0)
-            } else {
-                0
-            }
+            u16::try_from(time.as_millis())
+                .ok()
+                .filter(|millis| *millis <= 65_000)
+                .unwrap_or(0)
         };
 
         trace!(frame_id, "Building QoeFrameAcknowledge");
