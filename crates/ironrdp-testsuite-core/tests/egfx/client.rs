@@ -1,3 +1,4 @@
+use core::time::Duration;
 use std::sync::{Arc, Mutex};
 
 use ironrdp_core::{Decode as _, DecodeErrorKind, Encode, ReadCursor, WriteCursor, encode_vec};
@@ -107,19 +108,14 @@ fn encode_for_process(pdu: &GfxPdu) -> Vec<u8> {
 }
 
 fn decode_caps_from_message(msg: &DvcMessage) -> CapabilitiesAdvertisePdu {
-    let encoded = encode_vec(msg.as_ref()).expect("encode should succeed");
-    let mut cursor = ReadCursor::new(&encoded);
-    let pdu = GfxPdu::decode(&mut cursor).expect("decode should succeed");
-    match pdu {
+    match decode_message(msg) {
         GfxPdu::CapabilitiesAdvertise(caps) => caps,
         other => panic!("expected CapabilitiesAdvertise, got {other:?}"),
     }
 }
 
 fn v107_confirm() -> GfxPdu {
-    GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&CapabilitySet::V10_7 {
-        flags: CapabilitiesV107Flags::empty(),
-    }))
+    GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&v10_7()))
 }
 
 fn create_surface(surface_id: u16, width: u16, height: u16) -> GfxPdu {
@@ -871,8 +867,8 @@ fn client_sends_frame_ack_on_end_frame() {
 
 const QOE: FrameQoe = FrameQoe {
     timestamp: 123_456,
-    start_to_end: 7,
-    end_to_rendered: 3,
+    start_to_end: Duration::from_millis(7),
+    end_to_rendered: Duration::from_millis(3),
 };
 
 /// A client whose server confirmed `caps`.
@@ -927,8 +923,28 @@ fn client_builds_the_qoe_acknowledgment_of_a_completed_frame() {
     };
     assert_eq!(
         (qoe.frame_id, qoe.timestamp, qoe.time_diff_se, qoe.time_diff_dr),
-        (42, QOE.timestamp, QOE.start_to_end, QOE.end_to_rendered)
+        (42, QOE.timestamp, 7, 3)
     );
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.21 (timeDiffSE and timeDiffEDR SHOULD be 0 when the time is greater than 65 seconds)
+#[rstest]
+#[case::at_the_limit(Duration::from_secs(65), 65_000)]
+#[case::above_the_limit(Duration::from_millis(65_001), 0)]
+fn client_sends_a_qoe_time_longer_than_65_seconds_as_zero(#[case] time: Duration, #[case] sent: u16) {
+    let mut client = client_with_confirmed(&v10_7());
+    end_frame(&mut client, 42);
+
+    let qoe = FrameQoe {
+        start_to_end: time,
+        end_to_rendered: time,
+        ..QOE
+    };
+    let message = client.qoe_acknowledge(42, qoe).expect("a QoE acknowledgment");
+    let GfxPdu::QoeFrameAcknowledge(qoe) = decode_message(&message) else {
+        panic!("expected a QoE acknowledgment");
+    };
+    assert_eq!((qoe.time_diff_se, qoe.time_diff_dr), (sent, sent));
 }
 
 // oracle: spec MS-RDPEGFX §3.3.5.21 (frameId MUST be the ID of the most recently processed logical frame)
@@ -966,9 +982,8 @@ fn client_builds_one_qoe_acknowledgment_per_frame_and_none_across_a_reset() {
 
     end_frame(&mut client, 44);
     assert!(client.request_protocol_reset().is_some());
-    let confirm = GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&v10_7()));
     client
-        .process(0, &encode_for_process(&confirm))
+        .process(0, &encode_for_process(&v107_confirm()))
         .expect("confirm should succeed");
     assert!(client.qoe_acknowledge(44, QOE).is_none(), "the protocol was reset");
 }

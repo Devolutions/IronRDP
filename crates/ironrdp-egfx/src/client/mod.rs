@@ -62,6 +62,7 @@
 //! [3.3.5.16]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/adf5cc51-d0b1-4533-987f-16296bbe6966
 //! [3.3.5.17]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/df29d040-f74b-4002-92ed-f0903b8402c3
 
+use core::time::Duration;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -240,19 +241,20 @@ impl CodecCapabilities {
 }
 
 // ============================================================================
-// Bitmap Update
+// Frame Timing
 // ============================================================================
 
 /// Timing of one frame, as the client reports it in a QoE acknowledgment
 ///
-/// The fields are those of [MS-RDPEGFX 2.2.2.21] "RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU", all in milliseconds.
+/// The fields are those of [MS-RDPEGFX 2.2.2.21] "RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU".
+/// The message carries the two durations in whole milliseconds, and as zero when they are longer than 65 seconds.
 /// The client reads no clock, so the embedder measures them with its own and passes them to
 /// [`GraphicsPipelineClient::qoe_acknowledge`].
 ///
 /// [MS-RDPEGFX 2.2.2.21]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/17aaf205-23fe-467f-a629-447f428fdda0
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameQoe {
-    /// When the client started decoding the frame's `StartFrame`
+    /// When the client started decoding the frame's `StartFrame`, in milliseconds
     ///
     /// The embedder reads its clock in [`GraphicsPipelineHandler::on_frame_started`].
     /// Any clock will do: the first value sent is the origin of the later ones, and the server handles the wrap.
@@ -261,15 +263,17 @@ pub struct FrameQoe {
     ///
     /// This runs from [`GraphicsPipelineHandler::on_frame_started`] to
     /// [`GraphicsPipelineHandler::on_frame_complete`].
-    /// Zero when it is longer than 65 seconds.
-    pub start_to_end: u16,
+    pub start_to_end: Duration,
     /// Time from the decoding of the frame's `EndFrame` to the end of the rendering of its commands
     ///
     /// This runs from [`GraphicsPipelineHandler::on_frame_complete`] to the end of the embedder's own rendering of the
     /// frame's output.
-    /// Zero when it is longer than 65 seconds.
-    pub end_to_rendered: u16,
+    pub end_to_rendered: Duration,
 }
+
+// ============================================================================
+// Bitmap Update
+// ============================================================================
 
 /// Decoded bitmap data for a surface region
 ///
@@ -1037,16 +1041,31 @@ impl GraphicsPipelineClient {
             )
         ) || self.qoe_frame_id != Some(frame_id)
         {
+            trace!(
+                frame_id,
+                reportable = ?self.qoe_frame_id,
+                confirmed = ?self.negotiated_caps,
+                "No QoE acknowledgment for this frame"
+            );
             return None;
         }
         self.qoe_frame_id = None;
+
+        // 2.2.2.21 has a time longer than 65 seconds sent as zero.
+        let to_millis = |time: Duration| {
+            if time <= Duration::from_secs(65) {
+                u16::try_from(time.as_millis()).unwrap_or(0)
+            } else {
+                0
+            }
+        };
 
         trace!(frame_id, "Building QoeFrameAcknowledge");
         Some(Box::new(GfxPdu::QoeFrameAcknowledge(QoeFrameAcknowledgePdu {
             frame_id,
             timestamp: qoe.timestamp,
-            time_diff_se: qoe.start_to_end,
-            time_diff_dr: qoe.end_to_rendered,
+            time_diff_se: to_millis(qoe.start_to_end),
+            time_diff_dr: to_millis(qoe.end_to_rendered),
         })))
     }
 
