@@ -2996,10 +2996,14 @@ const NTLM_NEGOTIATE_HEADER: &[u8] = b"NTLMSSP\0\x01\0\0\0";
 /// [\[MS-NLMP\] 2.2.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/033d32cc-88f9-4483-9bf2-b273055038ce
 const NTLM_AUTHENTICATE_HEADER: &[u8] = b"NTLMSSP\0\x03\0\0\0";
 
-/// The MIC of an AUTHENTICATE that carries a Version ([MS-NLMP] 2.2.1.3), as sspi's client sends it.
+/// The MIC of an AUTHENTICATE that carries a Version ([\[MS-NLMP\] 2.2.1.3]), as sspi's client sends it.
+///
+/// [\[MS-NLMP\] 2.2.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/033d32cc-88f9-4483-9bf2-b273055038ce
 const NTLM_MIC: core::ops::Range<usize> = 72..88;
 
-/// The MsvAvFlags in `token`, which sspi's client sends with the MIC bit alone ([MS-NLMP] 2.2.2.1).
+/// The MsvAvFlags in `token`, which sspi's client sends with the MIC bit alone ([\[MS-NLMP\] 2.2.2.1]).
+///
+/// [\[MS-NLMP\] 2.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/83f5e789-660d-4781-8491-5f8c6641f75e
 fn av_flags_mut(token: &mut [u8]) -> Option<&mut [u8]> {
     const AV_FLAGS_WITH_MIC: &[u8] = &[6, 0, 4, 0, 2, 0, 0, 0];
     let pair = token
@@ -3009,24 +3013,14 @@ fn av_flags_mut(token: &mut [u8]) -> Option<&mut [u8]> {
 }
 
 /// Sets the MsvAvFlags of a bare AUTHENTICATE from alice/secret and signs it again, as a client that sends `flags` does
-/// ([MS-NLMP] 3.1.5.1.2 and 3.3.2).
+/// ([\[MS-NLMP\] 3.1.5.1.2] and [3.3.2]).
 ///
 /// The exported session key stays the same, so the client's later messages still match.
 /// `exchanged` holds the NEGOTIATE and the CHALLENGE.
+///
+/// [\[MS-NLMP\] 3.1.5.1.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/c0250a97-2940-40c7-82fb-20d208c71e96
+/// [3.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/5e550938-91d4-459f-b67d-75d70009e3f3
 fn sign_with_av_flags(authenticate: &mut [u8], exchanged: &[Vec<u8>], flags: u32) {
-    fn hmac_md5(key: &[u8], parts: &[&[u8]]) -> [u8; 16] {
-        let mut mac = Hmac::<Md5>::new_from_slice(key).unwrap();
-        parts.iter().for_each(|part| mac.update(part));
-        mac.finalize().into_bytes().into()
-    }
-    /// The payload field whose Len, MaxLen and BufferOffset start at `at`.
-    fn field(message: &[u8], at: usize) -> core::ops::Range<usize> {
-        let length = u16::from_le_bytes(message[at..at + 2].try_into().unwrap());
-        let offset = u32::from_le_bytes(message[at + 4..at + 8].try_into().unwrap());
-        let offset = usize::try_from(offset).unwrap();
-        offset..offset + usize::from(length)
-    }
-
     let [negotiate, challenge] = exchanged else {
         panic!("the AUTHENTICATE should follow the NEGOTIATE and the CHALLENGE");
     };
@@ -3061,6 +3055,21 @@ fn sign_with_av_flags(authenticate: &mut [u8], exchanged: &[Vec<u8>], flags: u32
     authenticate[NTLM_MIC].fill(0);
     let mic = hmac_md5(&exported_session_key, &[&negotiate, &challenge, authenticate]);
     authenticate[NTLM_MIC].copy_from_slice(&mic);
+    return;
+
+    fn hmac_md5(key: &[u8], parts: &[&[u8]]) -> [u8; 16] {
+        let mut mac = Hmac::<Md5>::new_from_slice(key).unwrap();
+        parts.iter().for_each(|part| mac.update(part));
+        mac.finalize().into_bytes().into()
+    }
+
+    /// The payload field whose Len, MaxLen and BufferOffset start at `at`.
+    fn field(message: &[u8], at: usize) -> core::ops::Range<usize> {
+        let length = u16::from_le_bytes(message[at..at + 2].try_into().unwrap());
+        let offset = u32::from_le_bytes(message[at + 4..at + 8].try_into().unwrap());
+        let offset = usize::try_from(offset).unwrap();
+        offset..offset + usize::from(length)
+    }
 }
 
 /// A change to the client's messages, made before the server reads them.
@@ -3357,6 +3366,7 @@ fn a_client_without_a_valid_mic_is_refused_when_the_mic_is_required(
 
     // oracle: mutant an answer that says which check refused the logon.
     assert_eq!(reply, logon_failure_answer());
+    // oracle: mutant leaving a message without a MIC to sspi, which the reply alone would not notice.
     assert_eq!(sspi_error_kind(&error), Some(reason));
 }
 

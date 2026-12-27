@@ -376,9 +376,12 @@ impl<'a> CredsspSequence<'a> {
     /// The MIC ([\[MS-NLMP\] 2.2.1.3] AUTHENTICATE_MESSAGE) shows that nobody changed the NEGOTIATE and CHALLENGE
     /// messages, and the flags negotiated in them, on the way.
     /// By default a client may leave it out.
-    /// A MIC that the client does send is always checked.
+    /// A client announces its MIC with bit 0x2 of the MsvAvFlags in the NTLMv2 response ([\[MS-NLMP\] 2.2.2.1] AV_PAIR).
+    /// This setting refuses a client that does not set the bit, even when its MIC field has a value.
+    /// An announced MIC is always checked.
     ///
     /// [\[MS-NLMP\] 2.2.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/033d32cc-88f9-4483-9bf2-b273055038ce
+    /// [\[MS-NLMP\] 2.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/83f5e789-660d-4781-8491-5f8c6641f75e
     pub fn set_require_ntlm_mic(&mut self, require: bool) {
         self.require_ntlm_mic = require;
     }
