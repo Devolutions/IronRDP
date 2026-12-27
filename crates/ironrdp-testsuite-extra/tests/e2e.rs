@@ -12496,12 +12496,12 @@ async fn the_mic_requirement_reaches_the_credssp_exchange() {
         framed.write_all(&message).await.unwrap();
         framed
     };
-    let (served, _client) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serve, log_on) })
+    let (outcome, _client) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serve, log_on) })
         .await
         .expect("test timed out");
 
     // Without the requirement the message is refused as well, but as one that comes too early.
-    let error = format!("{:?}", served.unwrap_err());
+    let error = format!("{:?}", outcome.unwrap_err());
     assert!(error.contains("the NTLM AUTHENTICATE announces no MIC"), "{error}");
 }
 
