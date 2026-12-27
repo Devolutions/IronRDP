@@ -755,3 +755,35 @@ fn full_column_in_a_taller_band_paints_the_extra_rows_black() {
     assert_eq!(bgr_at(&pixels, 2, 1, 2), [0, 0, 0]);
     assert_eq!(&pixels[28..], [0, 0, 0, 255]);
 }
+
+// oracle: spec MS-RDPEGFX §2.2.4.1.1.1.1
+#[rstest]
+#[case::longest_in_one_byte(0xFE, &[0xFE])]
+#[case::shortest_in_two_bytes(0xFF, &[0xFF, 0xFF, 0x00])]
+#[case::longest_in_two_bytes(0xFFFE, &[0xFF, 0xFE, 0xFF])]
+#[case::shortest_in_four_bytes(0xFFFF, &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00])]
+fn run_length_takes_the_shortest_form(#[case] run_length: u32, #[case] expected: &[u8]) {
+    let residual = make_solid_residual(0x11, 0x22, 0x33, run_length);
+    assert_eq!(residual[..3], [0x11, 0x22, 0x33]);
+    assert_eq!(&residual[3..], expected);
+}
+
+// oracle: spec MS-RDPEGFX §2.2.4.1, a glyph index is at most 3999.
+#[test]
+fn glyph_index_starts_over_after_the_last_one() {
+    let glyph = |number: u16| {
+        let [low, high] = number.to_le_bytes();
+        solid_bgra(low, high, 0, 4)
+    };
+    let mut enc = ClearCodecEncoder::new();
+    for number in 0..4001 {
+        let wire = enc.encode(&glyph(number), 2, 2);
+        assert_eq!(wire[0], FLAG_GLYPH_INDEX);
+        assert_eq!(wire[2..4], (number % 4000).to_le_bytes());
+    }
+
+    // Glyph 4000 has replaced glyph 0, and glyph 1 is still there.
+    assert_eq!(enc.encode(&glyph(4000), 2, 2)[2..], [0x00, 0x00]);
+    assert_eq!(enc.encode(&glyph(1), 2, 2)[2..], [0x01, 0x00]);
+    assert_eq!(enc.encode(&glyph(0), 2, 2)[0], FLAG_GLYPH_INDEX);
+}
