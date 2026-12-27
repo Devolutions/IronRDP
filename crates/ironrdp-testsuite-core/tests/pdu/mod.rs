@@ -20,5 +20,6 @@ mod server_license;
 mod server_notifications;
 mod server_redirection;
 mod slow_path;
+mod utils;
 mod window;
 mod x224;
