@@ -99,6 +99,9 @@ impl ConnectionSetupHandler for NoopConnectionSetupHandler {
     }
 }
 
+/// Runs the connection initiation until the client and the server agree on a security protocol.
+///
+/// Fails when the client sends more data before the security upgrade.
 pub async fn accept_begin<S>(mut framed: Framed<S>, acceptor: &mut Acceptor) -> ConnectorResult<BeginResult<S>>
 where
     S: FramedRead + FramedWrite + StreamWrapper,
@@ -107,13 +110,20 @@ where
 
     loop {
         if let Some(security) = acceptor.reached_security_upgrade() {
-            let result = if security.is_empty() {
-                BeginResult::Continue(framed)
-            } else {
-                BeginResult::ShouldUpgrade(framed.into_inner_no_leftover())
-            };
+            if security.is_empty() {
+                return Ok(BeginResult::Continue(framed));
+            }
 
-            return Ok(result);
+            let (stream, leftover) = framed.into_inner();
+            if !leftover.is_empty() {
+                return Err(reason_err!(
+                    "security upgrade",
+                    "client sent {} unexpected bytes before the security upgrade",
+                    leftover.len(),
+                ));
+            }
+
+            return Ok(BeginResult::ShouldUpgrade(stream));
         }
 
         acceptor_step(&mut framed, acceptor, &mut buf).await?;
