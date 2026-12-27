@@ -7,8 +7,9 @@
 //!
 //! [\[MS-RDPEGFX\] 2.2.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
 
-use core::hash::{BuildHasherDefault, Hasher};
+use core::hash::{BuildHasher, Hasher};
 use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
 use std::io::Write as _;
 use std::sync::LazyLock;
 
@@ -22,7 +23,8 @@ const MAX_MATCH_DISTANCE: usize = 2_097_152;
 /// Cap candidates per lookup to bound worst-case search time
 const MAX_CANDIDATES: usize = 16;
 
-/// Cap stored positions per prefix to bound memory. A lookup reads no more than this many.
+/// Cap stored positions per prefix to bound memory.
+/// A lookup reads no more than this many.
 const MAX_POSITIONS_PER_PREFIX: usize = MAX_CANDIDATES;
 
 /// Trigger hash table compaction when entry count exceeds this
@@ -38,7 +40,7 @@ pub struct Compressor {
     /// 3-byte prefix → low halves of absolute stream positions, for O(1) match candidate lookup.
     /// Positions are never rebased; candidates that have fallen out of reach are
     /// skipped at lookup time.
-    match_table: HashMap<Prefix, Positions, BuildHasherDefault<PrefixHasher>>,
+    match_table: HashMap<u32, Positions, PrefixHashKey>,
 }
 
 impl Compressor {
@@ -58,8 +60,7 @@ impl Compressor {
             let best_match = self.find_best_match(input, pos);
 
             if let Some(m) = best_match {
-                // Only the low half of a position is stored, so one that is 4 GiB old looks recent again.
-                // Other bytes are there now, and the match is shorter than the prefix.
+                // The prefix itself may not match: see `Positions`.
                 if m.length >= MIN_MATCH_LENGTH {
                     Self::encode_match(&mut bit_writer, m.distance, m.length);
                     self.add_to_history(&input[pos..pos + m.length]);
@@ -102,7 +103,7 @@ impl Compressor {
         let step_size = if bytes.len() > 256 { 4 } else { 1 };
 
         for i in (0..bytes.len().saturating_sub(MIN_MATCH_LENGTH - 1)).step_by(step_size) {
-            self.record_position([bytes[i], bytes[i + 1], bytes[i + 2]].into(), base_pos + as_u64(i));
+            self.record_position([bytes[i], bytes[i + 1], bytes[i + 2]], base_pos + as_u64(i));
         }
 
         if self.match_table.len() > MAX_HASH_TABLE_ENTRIES {
@@ -118,7 +119,7 @@ impl Compressor {
             let Some(prefix) = self.history.prefix_at(pos) else {
                 continue;
             };
-            self.record_position(prefix.into(), pos);
+            self.record_position(prefix, pos);
         }
     }
 
@@ -130,8 +131,8 @@ impl Compressor {
     /// and the boundary loop the two positions that straddle the append point, so no position
     /// is in both. Bytes added with `record_uncompressed` are not indexed, apart from the
     /// positions that straddle their end, which the next append indexes.
-    fn record_position(&mut self, prefix: Prefix, pos: u64) {
-        let positions = self.match_table.entry(prefix).or_default();
+    fn record_position(&mut self, prefix: [u8; 3], pos: u64) {
+        let positions = self.match_table.entry(prefix_key(prefix)).or_default();
         debug_assert!(positions.newest() != Some(low_half(pos)));
         positions.push(low_half(pos));
     }
@@ -169,7 +170,7 @@ impl Compressor {
             return None;
         }
 
-        let prefix = Prefix::from([input[pos], input[pos + 1], input[pos + 2]]);
+        let prefix = prefix_key([input[pos], input[pos + 1], input[pos + 2]]);
         let candidates = self.match_table.get(&prefix)?;
 
         let max_match_len = remaining.min(MAX_MATCH_LENGTH);
@@ -259,29 +260,38 @@ impl Default for Compressor {
     }
 }
 
-/// Three consecutive bytes of the stream, the key under which a position is found again.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Prefix(u32);
+/// Three consecutive bytes of the stream as the key under which their positions are found again.
+fn prefix_key([a, b, c]: [u8; 3]) -> u32 {
+    u32::from_le_bytes([a, b, c, 0])
+}
 
-impl From<[u8; 3]> for Prefix {
-    fn from([a, b, c]: [u8; 3]) -> Self {
-        Self(u32::from_le_bytes([a, b, c, 0]))
+/// The secret multiplier that a compressor hashes its prefixes with.
+///
+/// The compressed data decides which prefixes the table holds.
+/// With a multiplier that's known beforehand, data could be made to put them all in the same few places.
+struct PrefixHashKey(u64);
+
+impl Default for PrefixHashKey {
+    fn default() -> Self {
+        Self(RandomState::new().hash_one(0) | 1)
     }
 }
 
-impl core::hash::Hash for Prefix {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u32(self.0);
+impl BuildHasher for PrefixHashKey {
+    type Hasher = PrefixHasher;
+
+    fn build_hasher(&self) -> PrefixHasher {
+        PrefixHasher { key: self.0, hash: 0 }
     }
 }
 
-/// Spreads the 24 bits of a [`Prefix`] over the word with one multiplication.
+/// Spreads the 24 bits of a prefix over the word with one multiplication.
 ///
 /// The table takes both the lowest and the highest bits of the hash, so the high half is folded into the low one.
-/// Different prefixes have different hashes, and there are only 2^24 of them.
-/// So few can be made to share a place in the table that it needs no hash with a secret key.
-#[derive(Default)]
-struct PrefixHasher(u64);
+struct PrefixHasher {
+    key: u64,
+    hash: u64,
+}
 
 impl Hasher for PrefixHasher {
     fn write(&mut self, bytes: &[u8]) {
@@ -291,16 +301,20 @@ impl Hasher for PrefixHasher {
     }
 
     fn write_u32(&mut self, i: u32) {
-        let product = (self.0 ^ u64::from(i)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        self.0 = product ^ (product >> 32);
+        let product = (self.hash ^ u64::from(i)).wrapping_mul(self.key);
+        self.hash = product ^ (product >> 32);
     }
 
     fn finish(&self) -> u64 {
-        self.0
+        self.hash
     }
 }
 
 /// The newest `MAX_POSITIONS_PER_PREFIX` positions of a prefix, in a ring so that adding one moves none.
+///
+/// A position is only a hint.
+/// Its low half is all that is stored, so one that is 4 GiB old looks recent again, and any bytes can be there now.
+/// A lookup therefore compares from the first byte and never takes the prefix for granted.
 #[derive(Clone, Copy, Default)]
 struct Positions {
     /// The low halves of the positions, which is all it takes to tell how far back they are.
@@ -688,9 +702,16 @@ mod tests {
     }
 
     fn oldest_first(compressor: &Compressor, prefix: &[u8; 3]) -> Vec<u32> {
-        let mut positions: Vec<u32> = compressor.match_table[&(*prefix).into()].newest_first().collect();
+        let mut positions: Vec<u32> = compressor.match_table[&prefix_key(*prefix)].newest_first().collect();
         positions.reverse();
         positions
+    }
+
+    // oracle: mutant with one multiplier for every compressor
+    #[test]
+    fn each_compressor_hashes_with_a_key_of_its_own() {
+        let hash = || Compressor::new().match_table.hasher().hash_one(prefix_key(*b"abc"));
+        assert_ne!(hash(), hash());
     }
 
     #[test]
@@ -718,7 +739,10 @@ mod tests {
     #[test]
     fn compaction_evicts_the_oldest_prefixes() {
         let mut compressor = Compressor::new();
-        let prefix = |index: usize| Prefix(u32::try_from(index).unwrap());
+        let prefix = |index: usize| {
+            let [a, b, c, _] = u32::try_from(index).unwrap().to_le_bytes();
+            [a, b, c]
+        };
         for index in 0..=MAX_HASH_TABLE_ENTRIES {
             compressor.record_position(prefix(index), as_u64(index));
         }
@@ -729,7 +753,7 @@ mod tests {
         let table = &compressor.match_table;
         let oldest_kept = MAX_HASH_TABLE_ENTRIES + 1 - COMPACT_TARGET_ENTRIES;
         assert_eq!(table.len(), COMPACT_TARGET_ENTRIES);
-        assert!((oldest_kept..=MAX_HASH_TABLE_ENTRIES).all(|index| table.contains_key(&prefix(index))));
+        assert!((oldest_kept..=MAX_HASH_TABLE_ENTRIES).all(|index| table.contains_key(&prefix_key(prefix(index)))));
     }
 
     // oracle: mutant that keeps another number of positions, or the oldest ones
@@ -738,7 +762,7 @@ mod tests {
         let mut compressor = Compressor::new();
         let recorded = MAX_POSITIONS_PER_PREFIX + 8;
         for pos in 0..recorded {
-            compressor.record_position((*b"abc").into(), as_u64(pos));
+            compressor.record_position(*b"abc", as_u64(pos));
         }
 
         let expected: Vec<u32> = (8..recorded).map(|pos| low_half(as_u64(pos))).collect();
@@ -814,7 +838,7 @@ mod tests {
         decompressor
             .decompress_segment(&compressor.compress(b"uvabyzuvwxyz").unwrap(), &mut output)
             .unwrap();
-        compressor.record_position((*b"abc").into(), 2);
+        compressor.record_position(*b"abc", 2);
 
         output.clear();
         decompressor
