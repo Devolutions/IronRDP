@@ -671,7 +671,7 @@ pub struct GraphicsPipelineClient {
     current_frame_id: Option<u32>,
 
     /// INVARIANT: `Some` only for the most recently completed frame, and `None` once its QoE acknowledgment is built or
-    /// a reset clears the frame tracking.
+    /// the channel state is restarted.
     qoe_frame_id: Option<u32>,
     total_frames_decoded: u32,
     pending_output_reset: Option<(u16, u16)>,
@@ -1009,8 +1009,8 @@ impl GraphicsPipelineClient {
     /// - `frame_id` is not the most recently completed frame, the only one 3.3.5.21 allows the message to name.
     ///   When several frames complete in one call of `process` or `poll_decoded`, only the last can be reported.
     /// - The frame's QoE acknowledgment was already built.
-    /// - A graphics reset arrived, or [`Self::request_protocol_reset`] was called, after the frame completed.
-    ///   Both clear the client's frame tracking, so that frame can no longer be reported.
+    /// - [`Self::request_protocol_reset`] was called, or the channel was closed, after the frame completed.
+    ///   Both start the client's frame tracking over, so that frame can no longer be reported.
     /// - The server has not confirmed a version since the channel was opened.
     /// - The server confirmed a version other than 10 and 10.2 to 10.7, after which [MS-RDPEGFX 2.2.2.21]
     ///   "RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU" forbids the message.
@@ -1537,8 +1537,9 @@ impl GraphicsPipelineClient {
         // Capability state (negotiated_caps, codec_caps) is NOT reset here:
         // per spec, capabilities are negotiated via CapabilitiesConfirm before
         // ResetGraphics, and a ResetGraphics does not re-negotiate capabilities.
+        // `qoe_frame_id` is kept as well: the last completed frame is still the most recently processed one, and its
+        // timing was measured before the reset.
         self.current_frame_id = None;
-        self.qoe_frame_id = None;
         self.received_frame_id = None;
 
         // The Progressive decoder is deliberately NOT reset here either. Its context lifetime

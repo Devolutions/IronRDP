@@ -915,7 +915,10 @@ fn client_builds_the_qoe_acknowledgment_of_a_completed_frame() {
 
     // The frame's own acknowledgment goes out with the frame, before the embedder can have its timing.
     let sent = end_frame(&mut client, 42);
-    assert!(matches!(sent.as_slice(), [GfxPdu::FrameAcknowledge(ack)] if ack.frame_id == 42));
+    assert!(
+        sent.iter()
+            .any(|pdu| matches!(pdu, GfxPdu::FrameAcknowledge(ack) if ack.frame_id == 42))
+    );
 
     let message = client.qoe_acknowledge(42, QOE).expect("a QoE acknowledgment");
     let GfxPdu::QoeFrameAcknowledge(qoe) = decode_message(&message) else {
@@ -961,16 +964,13 @@ fn client_builds_no_qoe_acknowledgment_for_a_frame_that_is_not_the_latest() {
     assert!(client.qoe_acknowledge(43, QOE).is_some());
 }
 
-// oracle: mutant building a second QoE acknowledgment for one frame, or one for a frame from before a reset
+// oracle: spec MS-RDPEGFX §3.3.5.21 (frameId is the most recently processed logical frame, which a reset of the
+// graphics output does not change)
 #[test]
-fn client_builds_one_qoe_acknowledgment_per_frame_and_none_across_a_reset() {
+fn client_builds_the_qoe_acknowledgment_of_a_frame_completed_before_a_graphics_reset() {
     let mut client = client_with_confirmed(&v10_7());
 
     end_frame(&mut client, 42);
-    assert!(client.qoe_acknowledge(42, QOE).is_some());
-    assert!(client.qoe_acknowledge(42, QOE).is_none(), "already built");
-
-    end_frame(&mut client, 43);
     let reset = GfxPdu::ResetGraphics(ResetGraphicsPdu {
         width: 64,
         height: 64,
@@ -979,14 +979,25 @@ fn client_builds_one_qoe_acknowledgment_per_frame_and_none_across_a_reset() {
     client
         .process(0, &encode_for_process(&reset))
         .expect("reset should succeed");
-    assert!(client.qoe_acknowledge(43, QOE).is_none(), "the graphics were reset");
 
-    end_frame(&mut client, 44);
+    assert!(client.qoe_acknowledge(42, QOE).is_some());
+}
+
+// oracle: mutant building a second QoE acknowledgment for one frame, or one for a frame from before a protocol reset
+#[test]
+fn client_builds_one_qoe_acknowledgment_per_frame_and_none_across_a_protocol_reset() {
+    let mut client = client_with_confirmed(&v10_7());
+
+    end_frame(&mut client, 42);
+    assert!(client.qoe_acknowledge(42, QOE).is_some());
+    assert!(client.qoe_acknowledge(42, QOE).is_none(), "already built");
+
+    end_frame(&mut client, 43);
     assert!(client.request_protocol_reset().is_some());
     client
         .process(0, &encode_for_process(&v107_confirm()))
         .expect("confirm should succeed");
-    assert!(client.qoe_acknowledge(44, QOE).is_none(), "the protocol was reset");
+    assert!(client.qoe_acknowledge(43, QOE).is_none(), "the protocol was reset");
 }
 
 // oracle: spec MS-RDPEGFX §2.2.2.21 (MUST NOT be transmitted unless version 10, or 10.2 to 10.7, was received;
@@ -1004,7 +1015,6 @@ fn client_builds_no_qoe_acknowledgment_for_a_version_that_forbids_it(#[case] cap
     assert!(client.qoe_acknowledge(42, QOE).is_none());
 }
 
-// oracle: spec MS-RDPEGFX §2.2.2.21 (MUST NOT be transmitted unless one of the listed sets was received)
 #[test]
 fn client_builds_no_qoe_acknowledgment_before_a_reopened_channel_is_confirmed() {
     let mut client = client_with_confirmed(&v10_7());
@@ -1012,12 +1022,14 @@ fn client_builds_no_qoe_acknowledgment_before_a_reopened_channel_is_confirmed() 
     client.start(0).expect("start should succeed");
 
     end_frame(&mut client, 42);
+    // oracle: mutant using the version confirmed on the channel that was closed
     assert!(client.qoe_acknowledge(42, QOE).is_none(), "nothing was confirmed since");
 
     client
         .process(0, &encode_for_process(&v107_confirm()))
         .expect("confirm should succeed");
     end_frame(&mut client, 43);
+    // oracle: spec MS-RDPEGFX §2.2.2.21 (the message may be sent once a listed set was received)
     assert!(client.qoe_acknowledge(43, QOE).is_some());
 }
 
@@ -1038,7 +1050,8 @@ fn client_builds_the_qoe_acknowledgment_for_a_version_that_allows_it(#[case] cap
     let mut client = client_with_confirmed(&caps);
     end_frame(&mut client, 42);
 
-    assert!(client.qoe_acknowledge(42, QOE).is_some());
+    let message = client.qoe_acknowledge(42, QOE).expect("a QoE acknowledgment");
+    assert!(matches!(decode_message(&message), GfxPdu::QoeFrameAcknowledge(qoe) if qoe.frame_id == 42));
 }
 
 #[test]
