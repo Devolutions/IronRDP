@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use ironrdp_async::NetworkClient;
 use ironrdp_connector::sspi::credssp::{
     CredSspServer, CredentialsProxy, NStatusCode, ServerError, ServerMode, ServerState, TsRequest,
@@ -9,7 +11,7 @@ use ironrdp_connector::sspi::{
 use ironrdp_connector::{
     ConnectorError, ConnectorErrorKind, ConnectorResult, ServerName, Written, custom_err, general_err,
 };
-use ironrdp_core::{WriteBuf, other_err};
+use ironrdp_core::{ReadCursor, WriteBuf, other_err};
 use ironrdp_pdu::PduHint;
 use picky_krb::gss_api::NegTokenTarg1;
 use tracing::debug;
@@ -77,20 +79,71 @@ fn logon_failure() -> TsRequest {
     }
 }
 
-/// Whether a client's negoToken is the NTLM AUTHENTICATE message ([\[MS-NLMP\] 2.2.1.3] AUTHENTICATE_MESSAGE), bare
-/// or as the responseToken of an SPNEGO NegTokenResp ([RFC 4178] section 4.2.2, "negTokenResp").
+/// The NTLM AUTHENTICATE message ([\[MS-NLMP\] 2.2.1.3] AUTHENTICATE_MESSAGE) in a client's negoToken, bare or as the
+/// responseToken of an SPNEGO NegTokenResp ([RFC 4178] section 4.2.2, "negTokenResp").
 ///
 /// [\[MS-NLMP\] 2.2.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/033d32cc-88f9-4483-9bf2-b273055038ce
 /// [RFC 4178]: https://datatracker.ietf.org/doc/html/rfc4178#section-4.2.2
+fn ntlm_authenticate(nego_token: &[u8]) -> Option<Cow<'_, [u8]>> {
+    let message = if nego_token.starts_with(NTLM_SIGNATURE) {
+        Cow::Borrowed(nego_token)
+    } else {
+        let response: NegTokenTarg1 = picky_asn1_der::from_bytes(nego_token).ok()?;
+        Cow::Owned(response.0.response_token.0?.0.0)
+    };
+    (message.starts_with(NTLM_SIGNATURE) && message.get(8..12) == Some(&[3, 0, 0, 0])).then_some(message)
+}
+
 fn is_ntlm_authenticate(nego_token: &[u8]) -> bool {
-    let has_authenticate_type = |message: &[u8]| message.get(8..12) == Some(&[3, 0, 0, 0]);
-    if nego_token.starts_with(NTLM_SIGNATURE) {
-        return has_authenticate_type(nego_token);
-    }
-    picky_asn1_der::from_bytes::<NegTokenTarg1>(nego_token)
-        .ok()
-        .and_then(|response| response.0.response_token.0)
-        .is_some_and(|token| token.0.0.starts_with(NTLM_SIGNATURE) && has_authenticate_type(&token.0.0))
+    ntlm_authenticate(nego_token).is_some()
+}
+
+fn is_ntlm_authenticate_without_mic(nego_token: &[u8]) -> bool {
+    ntlm_authenticate(nego_token).is_some_and(|message| !announces_mic(&message))
+}
+
+/// Whether the MsvAvFlags pair in the NTLMv2 response of an AUTHENTICATE has the MIC bit
+/// ([\[MS-NLMP\] 2.2.2.1] AV_PAIR).
+///
+/// sspi checks the MIC exactly when the first such pair has the bit, whatever the negotiated flags say.
+/// NTProofStr covers the pair, so nobody without the password can clear the bit on the way.
+///
+/// [\[MS-NLMP\] 2.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/83f5e789-660d-4781-8491-5f8c6641f75e
+fn announces_mic(authenticate: &[u8]) -> bool {
+    const AV_FLAGS: u16 = 6;
+    const AV_FLAG_MIC: u32 = 0x2;
+    const AV_PAIRS_OFFSET: usize = 16 /* NTProofStr */ + 28 /* NTLMv2_CLIENT_CHALLENGE before AvPairs */;
+
+    let av_flags = || -> Option<u32> {
+        let mut nt_response_fields = ReadCursor::new(authenticate.get(20..)?);
+        let length = usize::from(nt_response_fields.try_read_u16().ok()?);
+        let _max_length = nt_response_fields.try_read_u16().ok()?;
+        let offset = usize::try_from(nt_response_fields.try_read_u32().ok()?).ok()?;
+
+        let mut av_pairs = ReadCursor::new(authenticate.get(offset..)?.get(AV_PAIRS_OFFSET..length)?);
+        loop {
+            let id = av_pairs.try_read_u16().ok()?;
+            let length = usize::from(av_pairs.try_read_u16().ok()?);
+            if id == AV_FLAGS {
+                return av_pairs.try_read_u32().ok();
+            }
+            if av_pairs.len() < length {
+                return None;
+            }
+            av_pairs.advance(length);
+        }
+    };
+    av_flags().is_some_and(|flags| flags & AV_FLAG_MIC != 0)
+}
+
+/// Ends the exchange with `reason` before sspi reads the client's request.
+fn refused<'a>(reason: &'static str) -> CredsspProcessGenerator<'a> {
+    Generator::new(move |_| async move {
+        Err(ServerError {
+            ts_request: None,
+            error: sspi::Error::new(sspi::ErrorKind::InvalidToken, reason),
+        })
+    })
 }
 
 /// Whether `nego_token` counts as the NTLM AUTHENTICATE, as `is_authenticate` recognises it.
@@ -114,6 +167,7 @@ pub struct CredsspSequence<'a> {
     state: CredsspState,
     /// Whether the client has sent its NTLM AUTHENTICATE, after which every failure gets [`logon_failure`].
     authenticate_received: bool,
+    require_ntlm_mic: bool,
 }
 
 #[derive(Debug)]
@@ -311,9 +365,22 @@ impl<'a> CredsspSequence<'a> {
             bare_ntlm_server,
             state: CredsspState::Ongoing,
             authenticate_received: false,
+            require_ntlm_mic: false,
         };
 
         Ok(sequence)
+    }
+
+    /// Refuses an NTLM client that sends no MIC.
+    ///
+    /// The MIC ([\[MS-NLMP\] 2.2.1.3] AUTHENTICATE_MESSAGE) shows that nobody changed the NEGOTIATE and CHALLENGE
+    /// messages, and the flags negotiated in them, on the way.
+    /// By default a client may leave it out.
+    /// A MIC that the client does send is always checked.
+    ///
+    /// [\[MS-NLMP\] 2.2.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/033d32cc-88f9-4483-9bf2-b273055038ce
+    pub fn set_require_ntlm_mic(&mut self, require: bool) {
+        self.require_ntlm_mic = require;
     }
 
     /// Returns Some(ts_request) when a TS request is received from client,
@@ -363,21 +430,19 @@ impl<'a> CredsspSequence<'a> {
             self.authenticate_received = true;
         }
 
+        if self.require_ntlm_mic
+            && counts_as_authenticate(request.nego_tokens.as_deref(), is_ntlm_authenticate_without_mic)
+        {
+            return refused("the NTLM AUTHENTICATE announces no MIC");
+        }
+
         // sspi 0.24 splits pubKeyAuth at the signature size without checking its length, and panics on a shorter one.
         if request
             .pub_key_auth
             .as_ref()
             .is_some_and(|proof| proof.len() < sspi::ntlm::SIGNATURE_SIZE)
         {
-            return Generator::new(move |_| async move {
-                Err(ServerError {
-                    ts_request: None,
-                    error: sspi::Error::new(
-                        sspi::ErrorKind::InvalidToken,
-                        "pubKeyAuth is shorter than a message signature",
-                    ),
-                })
-            });
+            return refused("pubKeyAuth is shorter than a message signature");
         }
 
         self.server.process(request)
