@@ -10,7 +10,7 @@ mod wrapper;
 use std::io::{self, Write as _};
 use std::sync::LazyLock;
 
-pub use api::{CompressionMode, compress_and_wrap_egfx, wrap_uncompressed_recorded};
+pub use api::{CompressionMode, compress_and_wrap_egfx, compress_and_wrap_egfx_within, wrap_uncompressed_recorded};
 use bitvec::bits;
 use bitvec::field::BitField as _;
 use bitvec::order::Msb0;
@@ -37,7 +37,7 @@ pub(crate) const HISTORY_SIZE: usize = 2_500_000;
 /// than 65,535 uncompressed bytes, whether sent as SINGLE or as one part of a
 /// MULTIPART stream. This crate's own compressor honors that bound: `wrapper.rs`
 /// panics if asked to wrap a compressed segment past it, and
-/// `compress_and_wrap_egfx`, the only production caller, falls back to
+/// `compress_segment` in `api.rs`, the only production caller, falls back to
 /// uncompressed rather than risk exceeding it.
 ///
 /// So 65,535 bounds every segment a conforming peer will ever send. 64 MiB is
