@@ -268,7 +268,9 @@ fn prefix_key([a, b, c]: [u8; 3]) -> u32 {
 /// The secret multiplier that a compressor hashes its prefixes with.
 ///
 /// The compressed data decides which prefixes the table holds.
-/// With a multiplier that's known beforehand, data could be made to put them all in the same few places.
+/// Whoever controls what's on the screen, such as the author of a web page, can choose that data.
+/// With a multiplier that's known beforehand, it could be made to put all the prefixes in the same few places, and each
+/// lookup would then search through many of them.
 struct PrefixHashKey(u64);
 
 impl Default for PrefixHashKey {
@@ -318,13 +320,20 @@ const OLDER_POSITIONS: usize = MAX_POSITIONS_PER_PREFIX - 1;
 /// The older ones are stored by how far each lies before the next, which takes half the space.
 struct Positions {
     newest: u64,
-    /// A ring, in which `next` is the place to write next and `len` how many places are in use.
+    /// How far each older position lies before the next one, in a ring.
     ///
-    /// A gap that doesn't fit is stored as `i32::MAX`.
-    /// That is far beyond `MAX_MATCH_DISTANCE`, so the positions before it stay out of reach as they should.
     /// A gap is negative where the positions across an append point are recorded after those of the appended bytes.
+    /// A gap that doesn't fit is stored as `i32::MAX`, about a thousand times `MAX_MATCH_DISTANCE`.
+    /// The positions before it then come out newer than they are, but still far out of reach.
+    /// A wrong position would only cost a comparison, since `find_best_match` compares the bytes in the history.
     gaps: [i32; OLDER_POSITIONS],
+    /// The place in `gaps` to write next.
+    ///
+    /// INVARIANT: `next < OLDER_POSITIONS`.
     next: u8,
+    /// How many places of `gaps` are in use.
+    ///
+    /// INVARIANT: `len <= OLDER_POSITIONS`.
     len: u8,
 }
 
@@ -379,7 +388,7 @@ struct MatchToken {
 /// [`TOKEN_TABLE`], arranged for writing.
 struct Codes {
     literals: [Code; 256],
-    /// By growing distance.
+    /// INVARIANT: by growing distance, and each range starts right after the one before it.
     matches: Vec<MatchToken>,
 }
 
@@ -389,7 +398,7 @@ static CODES: LazyLock<Codes> = LazyLock::new(|| {
         bits: u32::try_from(byte).expect("there are 256 bytes"),
         len: 9,
     });
-    let mut matches = Vec::new();
+    let mut matches: Vec<MatchToken> = Vec::new();
 
     for token in TOKEN_TABLE.iter() {
         let code = token.prefix.iter().fold(Code { bits: 0, len: 0 }, |code, bit| Code {
@@ -403,6 +412,7 @@ static CODES: LazyLock<Codes> = LazyLock::new(|| {
                 distance_value_size,
                 distance_base,
             } => {
+                debug_assert_eq!(distance_base, matches.last().map_or(0, |token| token.last_distance + 1));
                 let distance_bits = u32::try_from(distance_value_size).expect("at most 24 bits");
                 matches.push(MatchToken {
                     code,
@@ -717,25 +727,32 @@ mod tests {
         assert_ne!(hash(), hash());
     }
 
+    // oracle: spec MS-RDPEGFX §3.1.9.1.2 (all output bytes are recorded in the history, and a match references them)
     #[test]
     fn a_position_that_left_the_history_is_not_used() {
-        use super::super::Decompressor;
+        use super::super::{Decompressor, wrap_uncompressed_recorded};
 
         let mut compressor = Compressor::new();
         let mut decompressor = Decompressor::new();
-        let mut output = Vec::new();
         let marker = b"a line that comes twice";
+
+        let mut output = Vec::new();
         decompressor
             .decompress_segment(&compressor.compress(marker).unwrap(), &mut output)
             .unwrap();
+        assert_eq!(output, marker);
+
         // One byte short of pushing the marker out, then all of it.
         for filler in [HISTORY_SIZE - marker.len(), marker.len()] {
-            compressor.record_uncompressed(&vec![0; filler]);
+            let sent = wrap_uncompressed_recorded(&vec![0; filler], &mut compressor);
+            decompressor.decompress(&sent, &mut Vec::new()).unwrap();
         }
 
-        // oracle: spec MS-RDPEGFX §3.1.9.1.2, a match can only reach into the history
-        let again = compressor.compress(marker).unwrap();
-        assert!(marker.len() < again.len(), "sent as {} bytes", again.len());
+        output.clear();
+        decompressor
+            .decompress_segment(&compressor.compress(marker).unwrap(), &mut output)
+            .unwrap();
+        assert_eq!(output, marker);
     }
 
     // oracle: mutant that evicts the newest prefixes, or another number of them
@@ -901,6 +918,7 @@ mod tests {
         }
     }
 
+    // oracle: spec MS-RDPEGFX §3.1.9.1.2 (the first bit is the highest one, and the last byte counts the unused bits)
     #[test]
     fn bit_writer_basic() {
         let mut writer = BitWriter::new();
@@ -916,24 +934,23 @@ mod tests {
         assert_eq!(result[1], 2);
     }
 
+    // oracle: spec MS-RDPEGFX §3.1.9.1.2 (literal 0x00 is the token 11000, and 000000000 is reserved)
     #[test]
     fn encode_literal_with_token() {
         let mut writer = BitWriter::new();
 
         Compressor::encode_literal(&mut writer, 0x00);
 
-        let result = writer.finish();
-        assert!(!result.is_empty());
+        assert_eq!(writer.finish(), [0b1100_0000, 3]);
     }
 
+    // oracle: spec MS-RDPEGFX §3.1.9.1.2 (a literal without a token of its own is a zero bit and the byte)
     #[test]
     fn encode_literal_null_prefix() {
         let mut writer = BitWriter::new();
 
         Compressor::encode_literal(&mut writer, 0x42);
 
-        let result = writer.finish();
-        assert_eq!(result.len(), 3);
-        assert_eq!(result[2], 7);
+        assert_eq!(writer.finish(), [0b0010_0001, 0, 7]);
     }
 }

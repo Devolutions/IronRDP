@@ -68,7 +68,9 @@ impl FixedCircularBuffer {
 
     /// The last `count` bytes written, oldest first, in two parts where they wrap around.
     ///
-    /// INVARIANT: `count <= self.buffer.len()`.
+    /// INVARIANT: `count` is at most the number of bytes written so far, and `count <= self.buffer.len()`.
+    /// The ring doesn't count what was written, so only the second part is checked here.
+    /// `History::common_prefix`, the only caller, checks the first.
     pub(crate) fn last(&self, count: usize) -> (&[u8], &[u8]) {
         debug_assert!(count <= self.buffer.len());
         match self.position.checked_sub(count) {
