@@ -666,7 +666,8 @@ pub struct GraphicsPipelineClient {
     compositor: Compositor,
     current_frame_id: Option<u32>,
 
-    /// The most recently completed frame, until its QoE acknowledgment is built.
+    /// INVARIANT: `Some` only for the most recently completed frame, and `None` once its QoE acknowledgment is built or
+    /// a reset clears the frame tracking.
     qoe_frame_id: Option<u32>,
     total_frames_decoded: u32,
     pending_output_reset: Option<(u16, u16)>,
@@ -1008,6 +1009,9 @@ impl GraphicsPipelineClient {
     ///   Both clear the client's frame tracking, so that frame can no longer be reported.
     /// - The server confirmed a version other than 10 and 10.2 to 10.7, after which [MS-RDPEGFX 2.2.2.21]
     ///   "RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU" forbids the message.
+    ///   That includes 12.1 and 12.2, which a client can advertise with [`Self::with_extended_capabilities`].
+    ///   The alternate 10.6 value, [`CapabilitySet::V10_6Err`], counts as 10.6 here, although the specification does
+    ///   not list it.
     ///
     /// The message is optional and for information and debugging only.
     ///
@@ -1015,26 +1019,24 @@ impl GraphicsPipelineClient {
     /// [MS-RDPEGFX 3.3.5.21]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/0dc185a2-ab3f-4b9e-b885-03f3f617a6a0
     #[must_use]
     pub fn qoe_acknowledge(&mut self, frame_id: u32, qoe: FrameQoe) -> Option<DvcMessage> {
-        let version_allows_it = {
-            // `V10_6Err`, the alternate V10.6 value 0x000A0601, is not in the specification.
-            // It is allowed because a peer that confirms it means 10.6, and FreeRDP's client treats it as a version
-            // that permits the message.
-            // The 12.1 and 12.2 sets are not in the list of 2.2.2.21, so they do not allow it.
-            matches!(
-                self.negotiated_caps,
-                Some(
-                    CapabilitySet::V10 { .. }
-                        | CapabilitySet::V10_2 { .. }
-                        | CapabilitySet::V10_3 { .. }
-                        | CapabilitySet::V10_4 { .. }
-                        | CapabilitySet::V10_5 { .. }
-                        | CapabilitySet::V10_6 { .. }
-                        | CapabilitySet::V10_6Err { .. }
-                        | CapabilitySet::V10_7 { .. }
-                )
+        // `V10_6Err`, the alternate V10.6 value 0x000A0601, is not in the specification.
+        // It is allowed because a peer that confirms it means 10.6, and FreeRDP's client treats it as a version that
+        // permits the message.
+        // The 12.1 and 12.2 sets are not in the list of 2.2.2.21, so they do not allow it.
+        if !matches!(
+            self.negotiated_caps,
+            Some(
+                CapabilitySet::V10 { .. }
+                    | CapabilitySet::V10_2 { .. }
+                    | CapabilitySet::V10_3 { .. }
+                    | CapabilitySet::V10_4 { .. }
+                    | CapabilitySet::V10_5 { .. }
+                    | CapabilitySet::V10_6 { .. }
+                    | CapabilitySet::V10_6Err { .. }
+                    | CapabilitySet::V10_7 { .. }
             )
-        };
-        if !version_allows_it || self.qoe_frame_id != Some(frame_id) {
+        ) || self.qoe_frame_id != Some(frame_id)
+        {
             return None;
         }
         self.qoe_frame_id = None;
