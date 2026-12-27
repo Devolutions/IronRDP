@@ -7,11 +7,13 @@
 //!
 //! [\[MS-RDPEGFX\] 2.2.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
 
-use std::{collections::HashMap, io::Write as _};
+use core::hash::{BuildHasherDefault, Hasher};
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::sync::LazyLock;
 
-use bitvec::prelude::*;
+use super::{FixedCircularBuffer, HISTORY_SIZE, TOKEN_TABLE, TokenType, ZgfxError};
 
-use super::{FixedCircularBuffer, HISTORY_SIZE, TOKEN_TABLE, ZgfxError};
 const MIN_MATCH_LENGTH: usize = 3;
 const MAX_MATCH_LENGTH: usize = 65535;
 /// Maximum back-reference distance (last token in MS-RDPEGFX table)
@@ -20,8 +22,8 @@ const MAX_MATCH_DISTANCE: usize = 2_097_152;
 /// Cap candidates per lookup to bound worst-case search time
 const MAX_CANDIDATES: usize = 16;
 
-/// Cap stored positions per prefix to bound memory
-const MAX_POSITIONS_PER_PREFIX: usize = 32;
+/// Cap stored positions per prefix to bound memory. A lookup reads no more than this many.
+const MAX_POSITIONS_PER_PREFIX: usize = MAX_CANDIDATES;
 
 /// Trigger hash table compaction when entry count exceeds this
 const MAX_HASH_TABLE_ENTRIES: usize = 50_000;
@@ -33,31 +35,33 @@ const COMPACT_TARGET_ENTRIES: usize = MAX_HASH_TABLE_ENTRIES / 2;
 /// ZGFX compressor maintaining a 2.5 MB history buffer and prefix hash table.
 pub struct Compressor {
     history: History,
-    /// 3-byte prefix → absolute stream positions, for O(1) match candidate lookup.
+    /// 3-byte prefix → low halves of absolute stream positions, for O(1) match candidate lookup.
     /// Positions are never rebased; candidates that have fallen out of reach are
     /// skipped at lookup time.
-    match_table: HashMap<[u8; 3], Vec<u64>>,
+    match_table: HashMap<Prefix, Positions, BuildHasherDefault<PrefixHasher>>,
 }
 
 impl Compressor {
     pub fn new() -> Self {
         Self {
             history: History::new(),
-            match_table: HashMap::new(),
+            match_table: HashMap::default(),
         }
     }
 
     /// Compress `input` into raw ZGFX segment data (without segment headers).
     pub fn compress(&mut self, input: &[u8]) -> Result<Vec<u8>, ZgfxError> {
-        let mut bit_writer = BitWriter::new();
+        let mut bit_writer = BitWriter::with_capacity(input.len() / 2);
         let mut pos = 0;
 
         while pos < input.len() {
             let best_match = self.find_best_match(input, pos);
 
             if let Some(m) = best_match {
+                // Only the low half of a position is stored, so one that is 4 GiB old looks recent again.
+                // Other bytes are there now, and the match is shorter than the prefix.
                 if m.length >= MIN_MATCH_LENGTH {
-                    Self::encode_match(&mut bit_writer, m.distance, m.length)?;
+                    Self::encode_match(&mut bit_writer, m.distance, m.length);
                     self.add_to_history(&input[pos..pos + m.length]);
                     pos += m.length;
                     continue;
@@ -65,7 +69,7 @@ impl Compressor {
             }
 
             let byte = input[pos];
-            Self::encode_literal(&mut bit_writer, byte)?;
+            Self::encode_literal(&mut bit_writer, byte);
             self.add_to_history(&[byte]);
             pos += 1;
         }
@@ -98,7 +102,7 @@ impl Compressor {
         let step_size = if bytes.len() > 256 { 4 } else { 1 };
 
         for i in (0..bytes.len().saturating_sub(MIN_MATCH_LENGTH - 1)).step_by(step_size) {
-            self.record_position([bytes[i], bytes[i + 1], bytes[i + 2]], base_pos + as_u64(i));
+            self.record_position([bytes[i], bytes[i + 1], bytes[i + 2]].into(), base_pos + as_u64(i));
         }
 
         if self.match_table.len() > MAX_HASH_TABLE_ENTRIES {
@@ -114,7 +118,7 @@ impl Compressor {
             let Some(prefix) = self.history.prefix_at(pos) else {
                 continue;
             };
-            self.record_position(prefix, pos);
+            self.record_position(prefix.into(), pos);
         }
     }
 
@@ -126,18 +130,14 @@ impl Compressor {
     /// and the boundary loop the two positions that straddle the append point, so no position
     /// is in both. Bytes added with `record_uncompressed` are not indexed, apart from the
     /// positions that straddle their end, which the next append indexes.
-    fn record_position(&mut self, prefix: [u8; 3], pos: u64) {
+    fn record_position(&mut self, prefix: Prefix, pos: u64) {
         let positions = self.match_table.entry(prefix).or_default();
-        debug_assert!(positions.last() != Some(&pos));
-        if MAX_POSITIONS_PER_PREFIX <= positions.len() {
-            // Evict oldest position to keep recent data preferred
-            positions.remove(0);
-        }
-        positions.push(pos);
+        debug_assert!(positions.newest() != Some(low_half(pos)));
+        positions.push(low_half(pos));
     }
 
-    /// Halve stored positions per prefix, then evict whole prefixes down to
-    /// `COMPACT_TARGET_ENTRIES` when the table is over the cap.
+    /// Evict whole prefixes down to `COMPACT_TARGET_ENTRIES`, keeping the most
+    /// recently seen ones.
     ///
     /// INVARIANT: the table holds at most `MAX_HASH_TABLE_ENTRIES` prefixes on
     /// return. Incompressible input yields a near-unique prefix per byte, so
@@ -146,14 +146,6 @@ impl Compressor {
     /// caller would re-run compaction on every literal byte at O(table) cost.
     /// Evicting to a lower watermark amortizes that cost to O(1) per byte.
     fn compact_hash_table(&mut self) {
-        for positions in self.match_table.values_mut() {
-            if positions.len() > MAX_POSITIONS_PER_PREFIX / 2 {
-                let keep_from = positions.len() - (MAX_POSITIONS_PER_PREFIX / 2);
-                *positions = positions[keep_from..].to_vec();
-            }
-        }
-        self.match_table.retain(|_, positions| !positions.is_empty());
-
         if self.match_table.len() <= COMPACT_TARGET_ENTRIES {
             return;
         }
@@ -163,15 +155,11 @@ impl Compressor {
         // MAX_MATCH_DISTANCE regardless. Each history position belongs to a
         // single prefix, so these newest positions are distinct and the cutoff
         // retains exactly COMPACT_TARGET_ENTRIES entries.
-        let mut newest: Vec<u64> = self
-            .match_table
-            .values()
-            .map(|positions| positions.last().copied().unwrap_or(0))
-            .collect();
-        let cutoff_index = newest.len() - COMPACT_TARGET_ENTRIES;
-        let cutoff = *newest.select_nth_unstable(cutoff_index).1;
-        self.match_table
-            .retain(|_, positions| positions.last().is_some_and(|&pos| pos >= cutoff));
+        let total = low_half(self.history.total());
+        let age = |positions: &Positions| positions.newest().map_or(u32::MAX, |pos| total.wrapping_sub(pos));
+        let mut ages: Vec<u32> = self.match_table.values().map(age).collect();
+        let cutoff = *ages.select_nth_unstable(COMPACT_TARGET_ENTRIES - 1).1;
+        self.match_table.retain(|_, positions| age(positions) <= cutoff);
     }
 
     /// Search hash table for the longest match at `input[pos..]`.
@@ -181,34 +169,25 @@ impl Compressor {
             return None;
         }
 
-        let prefix = [input[pos], input[pos + 1], input[pos + 2]];
+        let prefix = Prefix::from([input[pos], input[pos + 1], input[pos + 2]]);
         let candidates = self.match_table.get(&prefix)?;
 
         let max_match_len = remaining.min(MAX_MATCH_LENGTH);
         let mut best_match: Option<Match> = None;
-        let search_limit = as_u64(self.history.len().min(MAX_MATCH_DISTANCE));
+        let search_limit = self.history.len().min(MAX_MATCH_DISTANCE);
         let total = self.history.total();
 
         // Most recent candidates first — better locality, often longer matches
-        for &hist_pos in candidates.iter().rev().take(MAX_CANDIDATES) {
-            // Positions are absolute, so anything older than the reachable
-            // window is simply skipped rather than rebased on every append.
-            let Some(distance) = total.checked_sub(hist_pos).filter(|d| *d <= search_limit) else {
+        for hist_pos in candidates.newest_first() {
+            // Positions are never rebased, so one older than the reachable window is skipped.
+            let distance = usize::try_from(low_half(total).wrapping_sub(hist_pos)).expect("usize has 32 bits or more");
+            if search_limit < distance {
                 continue;
-            };
-            let distance = usize::try_from(distance).expect("distance is at most MAX_MATCH_DISTANCE");
-
-            // Prefix already matched via hash table; extend from byte 3 onward.
-            // INVARIANT: match_len < distance, so the match reads only bytes
-            // already in the history.
-            let mut match_len = MIN_MATCH_LENGTH;
-
-            while match_len < max_match_len
-                && match_len < distance
-                && self.history.byte_back(distance - match_len) == input[pos + match_len]
-            {
-                match_len += 1;
             }
+
+            // INVARIANT: the match is no longer than `distance`, so it reads only bytes already in the history.
+            let limit = max_match_len.min(distance);
+            let match_len = self.history.common_prefix(distance, &input[pos..pos + limit]);
 
             if best_match.as_ref().is_none_or(|b| match_len > b.length) {
                 best_match = Some(Match {
@@ -226,84 +205,28 @@ impl Compressor {
         best_match
     }
 
-    /// Select the ZGFX token whose distance range covers `distance`.
-    #[expect(
-        clippy::as_conversions,
-        reason = "distance_base is u32 from TOKEN_TABLE, always fits usize on 32+ bit targets"
-    )]
-    fn find_match_token(distance: usize) -> MatchToken {
-        for token in TOKEN_TABLE.iter().skip(26) {
-            if let super::TokenType::Match {
-                distance_value_size,
-                distance_base,
-            } = token.ty
-            {
-                let max_distance = distance_base as usize + (1 << distance_value_size) - 1;
-                if distance <= max_distance {
-                    return MatchToken {
-                        prefix: token.prefix,
-                        distance_value_size,
-                        distance_base: distance_base as usize,
-                    };
-                }
-            }
-        }
-
-        // Fallback: last token covers the full 2 MB history range
-        if let super::TokenType::Match {
-            distance_value_size,
-            distance_base,
-        } = TOKEN_TABLE[39].ty
-        {
-            MatchToken {
-                prefix: TOKEN_TABLE[39].prefix,
-                distance_value_size,
-                distance_base: distance_base as usize,
-            }
-        } else {
-            unreachable!("TOKEN_TABLE[39] is always a Match variant");
-        }
-    }
-
-    /// Return the index of the literal token for `byte`, if one exists.
-    fn find_literal_token(byte: u8) -> Option<usize> {
-        for (i, token) in TOKEN_TABLE.iter().enumerate().take(26).skip(1) {
-            if let super::TokenType::Literal { literal_value } = token.ty {
-                if literal_value == byte {
-                    return Some(i);
-                }
-            }
-        }
-        None
-    }
-
-    fn encode_literal(writer: &mut BitWriter, byte: u8) -> Result<(), ZgfxError> {
-        if let Some(token_idx) = Self::find_literal_token(byte) {
-            writer.write_bits_from_slice(TOKEN_TABLE[token_idx].prefix);
-        } else {
-            // Null literal: "0" prefix + 8-bit value
-            writer.write_bit(false);
-            writer.write_bits(u32::from(byte), 8);
-        }
-        Ok(())
+    fn encode_literal(writer: &mut BitWriter, byte: u8) {
+        let code = CODES.literals[usize::from(byte)];
+        writer.write_bits(code.bits, code.len);
     }
 
     #[expect(
         clippy::as_conversions,
         clippy::cast_possible_truncation,
-        reason = "distance_value bounded by token table, value fits u32"
+        reason = "the distance is at most MAX_MATCH_DISTANCE, which fits u32"
     )]
-    fn encode_match(writer: &mut BitWriter, distance: usize, length: usize) -> Result<(), ZgfxError> {
-        let match_token = Self::find_match_token(distance);
+    fn encode_match(writer: &mut BitWriter, distance: usize, length: usize) {
+        let distance = distance as u32;
+        let token = CODES
+            .matches
+            .iter()
+            .find(|token| distance <= token.last_distance)
+            .expect("the last token reaches beyond MAX_MATCH_DISTANCE");
 
-        writer.write_bits_from_slice(match_token.prefix);
+        writer.write_bits(token.code.bits, token.code.len);
+        writer.write_bits(distance - token.first_distance, token.distance_bits);
 
-        let distance_value = distance - match_token.distance_base;
-        writer.write_bits(distance_value as u32, match_token.distance_value_size);
-
-        Self::encode_match_length(writer, length)?;
-
-        Ok(())
+        Self::encode_match_length(writer, length);
     }
 
     /// Encode match length using the variable-length scheme from the spec.
@@ -316,23 +239,17 @@ impl Compressor {
         clippy::cast_possible_truncation,
         reason = "length bounded by MAX_MATCH_LENGTH (u16), ilog2 result fits u32/usize"
     )]
-    fn encode_match_length(writer: &mut BitWriter, length: usize) -> Result<(), ZgfxError> {
+    fn encode_match_length(writer: &mut BitWriter, length: usize) {
         if length == 3 {
-            writer.write_bit(false);
+            writer.write_bits(0, 1);
         } else {
-            let length_token_size = usize::try_from(length.ilog2()).expect("ilog2 of usize fits usize") - 1;
-            let base = 1 << (length_token_size + 1);
-            let value = length - base;
+            let token_size = length.ilog2() - 1;
+            let value = length - (1 << (token_size + 1));
 
-            for _ in 0..length_token_size {
-                writer.write_bit(true);
-            }
-            writer.write_bit(false);
-
-            writer.write_bits(value as u32, length_token_size + 1);
+            // `token_size` one-bits and a zero bit.
+            writer.write_bits((1 << (token_size + 1)) - 2, token_size + 1);
+            writer.write_bits(value as u32, token_size + 1);
         }
-
-        Ok(())
     }
 }
 
@@ -341,6 +258,145 @@ impl Default for Compressor {
         Self::new()
     }
 }
+
+/// Three consecutive bytes of the stream, the key under which a position is found again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Prefix(u32);
+
+impl From<[u8; 3]> for Prefix {
+    fn from([a, b, c]: [u8; 3]) -> Self {
+        Self(u32::from_le_bytes([a, b, c, 0]))
+    }
+}
+
+impl core::hash::Hash for Prefix {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u32(self.0);
+    }
+}
+
+/// Spreads the 24 bits of a [`Prefix`] over the word with one multiplication.
+///
+/// The table takes both the lowest and the highest bits of the hash, so the high half is folded into the low one.
+/// Different prefixes have different hashes, and there are only 2^24 of them.
+/// So few can be made to share a place in the table that it needs no hash with a secret key.
+#[derive(Default)]
+struct PrefixHasher(u64);
+
+impl Hasher for PrefixHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u32(u32::from(*byte));
+        }
+    }
+
+    fn write_u32(&mut self, i: u32) {
+        let product = (self.0 ^ u64::from(i)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = product ^ (product >> 32);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// The newest `MAX_POSITIONS_PER_PREFIX` positions of a prefix, in a ring so that adding one moves none.
+#[derive(Clone, Copy, Default)]
+struct Positions {
+    /// The low halves of the positions, which is all it takes to tell how far back they are.
+    ring: [u32; MAX_POSITIONS_PER_PREFIX],
+    /// Positions pushed so far, less the length of the ring each time it has been filled again.
+    ///
+    /// INVARIANT: `pushed < 2 * MAX_POSITIONS_PER_PREFIX`.
+    pushed: u8,
+}
+
+impl Positions {
+    fn push(&mut self, pos: u32) {
+        let pushed = usize::from(self.pushed);
+        self.ring[pushed % MAX_POSITIONS_PER_PREFIX] = pos;
+        self.pushed += 1;
+        if pushed + 1 == 2 * MAX_POSITIONS_PER_PREFIX {
+            self.pushed /= 2;
+        }
+    }
+
+    fn newest(&self) -> Option<u32> {
+        self.newest_first().next()
+    }
+
+    fn newest_first(&self) -> impl Iterator<Item = u32> + '_ {
+        let pushed = usize::from(self.pushed);
+        (pushed.saturating_sub(MAX_POSITIONS_PER_PREFIX)..pushed)
+            .rev()
+            .map(|index| self.ring[index % MAX_POSITIONS_PER_PREFIX])
+    }
+}
+
+/// The low half of a stream position.
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "the high half is dropped on purpose"
+)]
+fn low_half(pos: u64) -> u32 {
+    pos as u32
+}
+
+/// The low `len` bits of `bits`, sent from the highest of them down.
+#[derive(Clone, Copy)]
+struct Code {
+    bits: u32,
+    len: u32,
+}
+
+struct MatchToken {
+    code: Code,
+    distance_bits: u32,
+    first_distance: u32,
+    last_distance: u32,
+}
+
+/// [`TOKEN_TABLE`], arranged for writing.
+struct Codes {
+    literals: [Code; 256],
+    /// By growing distance.
+    matches: Vec<MatchToken>,
+}
+
+static CODES: LazyLock<Codes> = LazyLock::new(|| {
+    // A byte without a token of its own is a zero bit and the byte.
+    let mut literals = core::array::from_fn(|byte| Code {
+        bits: u32::try_from(byte).expect("there are 256 bytes"),
+        len: 9,
+    });
+    let mut matches = Vec::new();
+
+    for token in TOKEN_TABLE.iter() {
+        let code = token.prefix.iter().fold(Code { bits: 0, len: 0 }, |code, bit| Code {
+            bits: (code.bits << 1) | u32::from(*bit),
+            len: code.len + 1,
+        });
+        match token.ty {
+            TokenType::NullLiteral => {}
+            TokenType::Literal { literal_value } => literals[usize::from(literal_value)] = code,
+            TokenType::Match {
+                distance_value_size,
+                distance_base,
+            } => {
+                let distance_bits = u32::try_from(distance_value_size).expect("at most 24 bits");
+                matches.push(MatchToken {
+                    code,
+                    distance_bits,
+                    first_distance: distance_base,
+                    last_distance: distance_base + (1 << distance_bits) - 1,
+                });
+            }
+        }
+    }
+
+    Codes { literals, matches }
+});
 
 fn as_u64(value: usize) -> u64 {
     u64::try_from(value).expect("usize fits in u64")
@@ -380,15 +436,26 @@ impl History {
 
     /// The byte `distance` positions before the end of the stream.
     ///
-    /// INVARIANT: `0 < distance <= self.len()`. Both callers establish it
-    /// themselves, which is why the check is a `debug_assert!` and not a branch
-    /// on every extended byte: `find_best_match` only keeps candidates within
-    /// the window and extends while `match_len < distance`, and `prefix_at`
-    /// checks the window before it reads. Tests run in debug builds, where a
-    /// violation panics, and the round-trip tests would catch a wrong byte.
+    /// INVARIANT: `0 < distance <= self.len()`.
+    /// `prefix_at` checks the window before it reads, so this is a `debug_assert!` and not another branch.
     fn byte_back(&self, distance: usize) -> u8 {
         debug_assert!(0 < distance && distance <= self.len());
         self.ring.byte_back(distance)
+    }
+
+    /// How many bytes of `other` equal the history from `distance` bytes before the end of the stream on.
+    ///
+    /// INVARIANT: `other.len() <= distance <= self.len()`.
+    /// `find_best_match` only keeps candidates within the window and limits the match to `distance`.
+    fn common_prefix(&self, distance: usize, other: &[u8]) -> usize {
+        debug_assert!(other.len() <= distance && distance <= self.len());
+        let (first, second) = self.ring.last(distance);
+        let (head, tail) = other.split_at(first.len().min(other.len()));
+        let equal = common_prefix(first, head);
+        if equal < head.len() {
+            return equal;
+        }
+        equal + common_prefix(second, tail)
     }
 
     /// The three bytes starting at absolute position `pos`, or `None` when they
@@ -413,73 +480,63 @@ struct Match {
     length: usize,
 }
 
-struct MatchToken {
-    prefix: &'static BitSlice<u8, Msb0>,
-    distance_value_size: usize,
-    distance_base: usize,
+/// The length of the common start of `a` and `b`, compared eight bytes at a time.
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    let mut equal = 0;
+    while let (Some(x), Some(y)) = (a[equal..].first_chunk(), b[equal..].first_chunk()) {
+        let difference = u64::from_le_bytes(*x) ^ u64::from_le_bytes(*y);
+        if difference != 0 {
+            return equal + usize::try_from(difference.trailing_zeros() / 8).expect("at most seven bytes");
+        }
+        equal += 8;
+    }
+    equal + a[equal..].iter().zip(&b[equal..]).take_while(|(x, y)| x == y).count()
 }
 
 /// MSB-first bit writer for ZGFX token encoding.
 struct BitWriter {
     bytes: Vec<u8>,
-    current_byte: u8,
-    bits_in_current: usize,
+    /// The bits not yet in `bytes`, in the low `pending_len` bits.
+    pending: u64,
+    /// INVARIANT: `pending_len < 8` between calls.
+    pending_len: u32,
 }
 
 impl BitWriter {
-    fn new() -> Self {
+    fn with_capacity(bytes: usize) -> Self {
         Self {
-            bytes: Vec::new(),
-            current_byte: 0,
-            bits_in_current: 0,
+            bytes: Vec::with_capacity(bytes),
+            pending: 0,
+            pending_len: 0,
         }
     }
 
-    fn write_bit(&mut self, bit: bool) {
-        if bit {
-            self.current_byte |= 1 << (7 - self.bits_in_current);
-        }
-        self.bits_in_current += 1;
-
-        if self.bits_in_current == 8 {
-            self.bytes.push(self.current_byte);
-            self.current_byte = 0;
-            self.bits_in_current = 0;
-        }
-    }
-
-    fn write_bits(&mut self, value: u32, num_bits: usize) {
-        for i in (0..num_bits).rev() {
-            self.write_bit((value >> i) & 1 == 1);
-        }
-    }
-
-    fn write_bits_from_slice(&mut self, bits: &BitSlice<u8, Msb0>) {
-        for bit in bits {
-            self.write_bit(*bit);
+    /// Write the low `len` bits of `value`, the highest of them first.
+    ///
+    /// INVARIANT: `value < 2^len` and `len <= 32`.
+    fn write_bits(&mut self, value: u32, len: u32) {
+        debug_assert!(len <= 32 && u64::from(value) < 1 << len);
+        self.pending = (self.pending << len) | u64::from(value);
+        self.pending_len += len;
+        let whole = self.pending_len / 8;
+        if whole != 0 {
+            self.pending_len %= 8;
+            // At most 39 bits are pending, so the whole bytes are among the last five of the word.
+            let out = (self.pending >> self.pending_len).to_be_bytes();
+            self.bytes
+                .extend_from_slice(&out[out.len() - usize::try_from(whole).expect("at most four bytes")..]);
+            self.pending &= (1 << self.pending_len) - 1;
         }
     }
 
     /// Finalize: append partial byte (if any) and the ZGFX-required
     /// trailing byte indicating unused bits in the final data byte.
-    #[expect(
-        clippy::as_conversions,
-        clippy::cast_possible_truncation,
-        reason = "unused_bits is 0..=7, always fits u8"
-    )]
     fn finish(mut self) -> Vec<u8> {
-        let unused_bits = if self.bits_in_current == 0 {
-            0
-        } else {
-            8 - self.bits_in_current
-        };
-
-        if self.bits_in_current > 0 {
-            self.bytes.push(self.current_byte);
+        let unused_bits = (8 - self.pending_len) % 8;
+        if 0 < self.pending_len {
+            self.write_bits(0, unused_bits);
         }
-
-        self.bytes.push(unused_bits as u8);
-
+        self.bytes.push(u8::try_from(unused_bits).expect("at most seven bits"));
         self.bytes
     }
 }
@@ -630,18 +687,65 @@ mod tests {
         assert!(compressor.history.total() > u64::try_from(2 * HISTORY_SIZE).unwrap());
     }
 
+    fn oldest_first(compressor: &Compressor, prefix: &[u8; 3]) -> Vec<u32> {
+        let mut positions: Vec<u32> = compressor.match_table[&(*prefix).into()].newest_first().collect();
+        positions.reverse();
+        positions
+    }
+
+    #[test]
+    fn a_position_that_left_the_history_is_not_used() {
+        use super::super::Decompressor;
+
+        let mut compressor = Compressor::new();
+        let mut decompressor = Decompressor::new();
+        let mut output = Vec::new();
+        let marker = b"a line that comes twice";
+        decompressor
+            .decompress_segment(&compressor.compress(marker).unwrap(), &mut output)
+            .unwrap();
+        // One byte short of pushing the marker out, then all of it.
+        for filler in [HISTORY_SIZE - marker.len(), marker.len()] {
+            compressor.record_uncompressed(&vec![0; filler]);
+        }
+
+        // oracle: spec MS-RDPEGFX §3.1.9.1.2, a match can only reach into the history
+        let again = compressor.compress(marker).unwrap();
+        assert!(marker.len() < again.len(), "sent as {} bytes", again.len());
+    }
+
+    // oracle: mutant that evicts the newest prefixes, or another number of them
+    #[test]
+    fn compaction_evicts_the_oldest_prefixes() {
+        let mut compressor = Compressor::new();
+        let prefix = |index: usize| Prefix(u32::try_from(index).unwrap());
+        for index in 0..=MAX_HASH_TABLE_ENTRIES {
+            compressor.record_position(prefix(index), as_u64(index));
+        }
+        compressor.history.push(&vec![0; MAX_HASH_TABLE_ENTRIES + 1]);
+
+        compressor.compact_hash_table();
+
+        let table = &compressor.match_table;
+        let oldest_kept = MAX_HASH_TABLE_ENTRIES + 1 - COMPACT_TARGET_ENTRIES;
+        assert_eq!(table.len(), COMPACT_TARGET_ENTRIES);
+        assert!((oldest_kept..=MAX_HASH_TABLE_ENTRIES).all(|index| table.contains_key(&prefix(index))));
+    }
+
+    // oracle: mutant that keeps another number of positions, or the oldest ones
     #[test]
     fn a_prefix_keeps_only_its_newest_positions() {
         let mut compressor = Compressor::new();
         let recorded = MAX_POSITIONS_PER_PREFIX + 8;
         for pos in 0..recorded {
-            compressor.record_position(*b"abc", as_u64(pos));
+            compressor.record_position((*b"abc").into(), as_u64(pos));
         }
 
-        let expected: Vec<u64> = (8..recorded).map(as_u64).collect();
-        assert_eq!(compressor.match_table[b"abc"], expected);
+        let expected: Vec<u32> = (8..recorded).map(|pos| low_half(as_u64(pos))).collect();
+        assert_eq!(oldest_first(&compressor, b"abc"), expected);
     }
 
+    // oracle: mutant that leaves out the positions across the append point, or records them twice
     #[test]
     fn positions_are_recorded_inside_a_chunk_and_across_the_append_point() {
         let mut compressor = Compressor::new();
@@ -650,12 +754,11 @@ mod tests {
 
         // The first chunk holds "abc" at 0 and "bcd" at 1. The second chunk completes "cde" at 2 and
         // "def" at 3, which start before the append point.
-        let table = &compressor.match_table;
-        assert_eq!(table[b"abc"], [0]);
-        assert_eq!(table[b"bcd"], [1]);
-        assert_eq!(table[b"cde"], [2]);
-        assert_eq!(table[b"def"], [3]);
-        assert_eq!(table.len(), 4);
+        assert_eq!(oldest_first(&compressor, b"abc"), [0]);
+        assert_eq!(oldest_first(&compressor, b"bcd"), [1]);
+        assert_eq!(oldest_first(&compressor, b"cde"), [2]);
+        assert_eq!(oldest_first(&compressor, b"def"), [3]);
+        assert_eq!(compressor.match_table.len(), 4);
     }
 
     #[test]
@@ -700,12 +803,69 @@ mod tests {
     }
 
     #[test]
-    fn bit_writer_basic() {
-        let mut writer = BitWriter::new();
+    fn a_position_from_4_gib_ago_is_not_taken_for_a_recent_one() {
+        use super::super::Decompressor;
 
-        writer.write_bit(true);
-        writer.write_bit(false);
-        writer.write_bit(true);
+        // Such a position has the same low half as one the history still holds, where other bytes are now.
+        // Here two of the three are the same.
+        let mut compressor = Compressor::new();
+        let mut decompressor = Decompressor::new();
+        let mut output = Vec::new();
+        decompressor
+            .decompress_segment(&compressor.compress(b"uvabyzuvwxyz").unwrap(), &mut output)
+            .unwrap();
+        compressor.record_position((*b"abc").into(), 2);
+
+        output.clear();
+        decompressor
+            .decompress_segment(&compressor.compress(b"abcdef").unwrap(), &mut output)
+            .unwrap();
+        // oracle: mutant that takes a match of any length
+        assert_eq!(output, b"abcdef");
+    }
+
+    proptest::proptest! {
+        // oracle: reference the bits one by one in a string.
+        #[test]
+        fn bit_writer_agrees_with_single_bits(codes in proptest::collection::vec((proptest::num::u32::ANY, 0u32..=32), 0..200)) {
+            let mut writer = BitWriter::with_capacity(0);
+            let mut expected = String::new();
+            for (value, len) in codes {
+                let value = u32::try_from(u64::from(value) & ((1 << len) - 1)).unwrap();
+                writer.write_bits(value, len);
+                for bit in (0..len).rev() {
+                    expected.push(if (value >> bit) & 1 == 1 { '1' } else { '0' });
+                }
+            }
+            let bytes = writer.finish();
+            let (unused, data) = bytes.split_last().unwrap();
+            let mut actual: String = data.iter().map(|byte| format!("{byte:08b}")).collect();
+            let padding = actual.split_off(actual.len() - usize::from(*unused));
+            proptest::prop_assert_eq!(actual, expected);
+            proptest::prop_assert!(*unused < 8 && !padding.contains('1'));
+        }
+
+        // oracle: reference a comparison byte by byte, over a history that has wrapped around.
+        #[test]
+        fn history_common_prefix_agrees_with_single_bytes(back in 1usize..60, equal in 0usize..60, len in 0usize..60, past_the_end in 0usize..60) {
+            let mut history = History::new();
+            let filler: Vec<u8> = (0..HISTORY_SIZE + past_the_end).map(|i| u8::try_from(i % 251).unwrap()).collect();
+            history.push(&filler);
+            let mut other: Vec<u8> = (0..len.min(back)).map(|i| history.byte_back(back - i)).collect();
+            if let Some(byte) = other.get_mut(equal) {
+                *byte ^= 0x80;
+            }
+            proptest::prop_assert_eq!(history.common_prefix(back, &other), equal.min(other.len()));
+        }
+    }
+
+    #[test]
+    fn bit_writer_basic() {
+        let mut writer = BitWriter::with_capacity(0);
+
+        writer.write_bits(1, 1);
+        writer.write_bits(0, 1);
+        writer.write_bits(1, 1);
         writer.write_bits(0b101, 3);
 
         let result = writer.finish();
@@ -716,9 +876,9 @@ mod tests {
 
     #[test]
     fn encode_literal_with_token() {
-        let mut writer = BitWriter::new();
+        let mut writer = BitWriter::with_capacity(0);
 
-        Compressor::encode_literal(&mut writer, 0x00).unwrap();
+        Compressor::encode_literal(&mut writer, 0x00);
 
         let result = writer.finish();
         assert!(!result.is_empty());
@@ -726,9 +886,9 @@ mod tests {
 
     #[test]
     fn encode_literal_null_prefix() {
-        let mut writer = BitWriter::new();
+        let mut writer = BitWriter::with_capacity(0);
 
-        Compressor::encode_literal(&mut writer, 0x42).unwrap();
+        Compressor::encode_literal(&mut writer, 0x42);
 
         let result = writer.finish();
         assert_eq!(result.len(), 3);

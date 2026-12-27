@@ -65,6 +65,20 @@ impl FixedCircularBuffer {
         debug_assert!(0 < distance && distance <= self.buffer.len());
         self.buffer[(self.position + self.buffer.len() - distance) % self.buffer.len()]
     }
+
+    /// The last `count` bytes written, oldest first, in two parts where they wrap around.
+    ///
+    /// INVARIANT: `count <= self.buffer.len()`.
+    pub(crate) fn last(&self, count: usize) -> (&[u8], &[u8]) {
+        debug_assert!(count <= self.buffer.len());
+        match self.position.checked_sub(count) {
+            Some(start) => (&self.buffer[start..self.position], &[]),
+            None => (
+                &self.buffer[self.position + self.buffer.len() - count..],
+                &self.buffer[..self.position],
+            ),
+        }
+    }
 }
 
 impl io::Write for FixedCircularBuffer {
