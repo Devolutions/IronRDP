@@ -107,6 +107,7 @@ pub fn read_string_from_cursor(
     match character_set {
         CharacterSet::Unicode => {
             ensure_size!(ctx: "Decode string (UTF-16)", in: cursor, size: size);
+            // `size` counts whole code units, so it is even.
             let mut text = cursor.read_slice(size);
             while let Some((rest, [0, 0])) = text.split_last_chunk() {
                 text = rest;
@@ -116,11 +117,15 @@ pub fn read_string_from_cursor(
                 char::decode_utf16(units)
             };
 
-            let utf8_len = chars().try_fold(0, |len, c| c.map(|c| len + c.len_utf8())).map_err(
-                |_| invalid_field_err!("UTF16 decode", "buffer", "Failed to decode UTF16 string", in: cursor),
-            )?;
+            let invalid = |_| invalid_field_err!("UTF16 decode", "buffer", "Failed to decode UTF16 string", in: cursor);
+
+            let utf8_len = chars()
+                .try_fold(0, |len, c| c.map(|c| len + c.len_utf8()))
+                .map_err(invalid)?;
             let mut result = String::with_capacity(utf8_len);
-            result.extend(chars().flatten());
+            for c in chars() {
+                result.push(c.map_err(invalid)?);
+            }
             Ok(result)
         }
         CharacterSet::Ansi => {
