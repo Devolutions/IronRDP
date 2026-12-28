@@ -2945,7 +2945,7 @@ fn create_client_info_pdu(
 
 #[cfg(test)]
 mod tests {
-    use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
+    use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, MinorPlatformType, RailSupportLevel};
     use ironrdp_pdu::rdp::client_info::ClientInfoFlags;
     use ironrdp_pdu::{gcc, nego};
 
@@ -3047,6 +3047,7 @@ mod tests {
             remote_application_mode: false,
             rail_support_level: RailSupportLevel::empty(),
             platform: MajorPlatformType::UNIX,
+            minor_platform: MinorPlatformType::UNSPECIFIED,
             hardware_id: None,
             request_data: None,
             autologon: false,
