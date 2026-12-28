@@ -385,6 +385,8 @@ pub struct ClearCodecEncoder {
     seq_number: u8,
     glyph_cache: GlyphCache,
     /// INVARIANT: `glyph_fingerprints[i]` is the fingerprint of the glyph that `glyph_cache` holds at `i`.
+    /// Only `store_glyph` writes to either of them.
+    /// A wrong fingerprint would only cost a missed match, since `find_glyph_match` compares the pixels.
     glyph_fingerprints: Vec<u64>,
     /// Keyed at random for each encoder, so that no picture can be made whose glyphs all have the same fingerprint.
     fingerprint_key: RandomState,
@@ -460,6 +462,11 @@ impl ClearCodecEncoder {
     }
 
     /// Encode a cache reset message (FLAG_CACHE_RESET).
+    ///
+    /// It resets the two V-bar storage cursors and nothing else, per [MS-RDPEGFX 2.2.4.1] "CLEARCODEC_BITMAP_STREAM".
+    /// The glyphs stay stored on both sides, so they are kept here as well.
+    ///
+    /// [MS-RDPEGFX 2.2.4.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/f6c8a114-eaba-489f-9626-f41ad27a19b1
     pub fn encode_cache_reset(&mut self) -> Vec<u8> {
         let seq = self.seq_number;
         self.seq_number = seq.wrapping_add(1);
@@ -468,16 +475,18 @@ impl ClearCodecEncoder {
 
     /// The index of the glyph with these pixels and dimensions.
     fn find_glyph_match(&self, fingerprint: u64, bgra: &[u8], width: u16, height: u16) -> Option<u16> {
-        self.glyph_fingerprints
-            .iter()
-            .zip(0..)
-            .filter(|(stored, _)| **stored == fingerprint)
-            .map(|(_, index)| index)
-            .find(|index| {
-                self.glyph_cache
-                    .get(*index)
-                    .is_some_and(|entry| entry.width == width && entry.height == height && entry.pixels == bgra)
-            })
+        for (index, stored) in (0..).zip(&self.glyph_fingerprints) {
+            if *stored == fingerprint
+                && let Some(entry) = self.glyph_cache.get(index)
+                && entry.width == width
+                && entry.height == height
+                && entry.pixels == bgra
+            {
+                return Some(index);
+            }
+        }
+
+        None
     }
 
     /// Store a glyph in place of the oldest one and return its index.
@@ -535,9 +544,14 @@ fn encode_runs(bgra: &[u8], pixel_count: usize, out: &mut Vec<u8>) {
 
         while let Some((step, next)) = after.split_first_chunk::<{ STEP * BGRA_BYTES }>() {
             // Without a branch for each pixel, the compiler turns this into vector instructions.
-            let difference = step.chunks_exact(BGRA_BYTES).fold(0, |difference, pixel| {
-                difference | (color(pixel.first_chunk().expect("a whole pixel")) ^ wanted)
-            });
+            #[expect(
+                clippy::incompatible_msrv,
+                reason = "slice::as_chunks is available in the pinned Rust 1.94 toolchain"
+            )]
+            let (pixels, _) = step.as_chunks::<BGRA_BYTES>();
+            let difference = pixels
+                .iter()
+                .fold(0, |difference, pixel| difference | (color(pixel) ^ wanted));
             if difference != 0 {
                 break;
             }
@@ -557,7 +571,7 @@ fn encode_runs(bgra: &[u8], pixel_count: usize, out: &mut Vec<u8>) {
             blue,
             green,
             red,
-            run_length: u32::try_from(run_length).unwrap_or(u32::MAX),
+            run_length: u32::try_from(run_length).expect("a bitmap has fewer than 2^32 pixels"),
         }
         .write_to(out);
         rest = after;

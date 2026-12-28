@@ -768,7 +768,6 @@ fn run_length_takes_the_shortest_form(#[case] run_length: u32, #[case] expected:
     assert_eq!(&residual[3..], expected);
 }
 
-// oracle: spec MS-RDPEGFX §2.2.4.1, a glyph index is at most 3999.
 #[test]
 fn glyph_index_starts_over_after_the_last_one() {
     let glyph = |number: u16| {
@@ -778,11 +777,16 @@ fn glyph_index_starts_over_after_the_last_one() {
     let mut enc = ClearCodecEncoder::new();
     for number in 0..4001 {
         let wire = enc.encode(&glyph(number), 2, 2);
+        let index = u16::from_le_bytes([wire[2], wire[3]]);
+        // oracle: spec MS-RDPEGFX §2.2.4.1 (glyphIndex MUST be in the range 0 to 3,999).
+        assert!(index <= 3999);
+        // oracle: mutant that doesn't store every small bitmap, or not in the order of the indices.
         assert_eq!(wire[0], FLAG_GLYPH_INDEX);
-        assert_eq!(wire[2..4], (number % 4000).to_le_bytes());
+        assert_eq!(index, number % 4000);
     }
 
     // Glyph 4000 has replaced glyph 0, and glyph 1 is still there.
+    // oracle: mutant that still finds a glyph that has been replaced, or replaces another one than the oldest.
     assert_eq!(enc.encode(&glyph(4000), 2, 2)[2..], [0x00, 0x00]);
     assert_eq!(enc.encode(&glyph(1), 2, 2)[2..], [0x01, 0x00]);
     assert_eq!(enc.encode(&glyph(0), 2, 2)[0], FLAG_GLYPH_INDEX);
