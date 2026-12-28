@@ -20,10 +20,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow,
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST,
     CBS_HASSTRINGS, CBS_OWNERDRAWFIXED, CreateWindowExW, DC_HASDEFID, DM_GETDEFID, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, IDCANCEL, IDOK, IDYES,
-    IsDialogMessageW, KillTimer, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO, MESSAGEBOX_STYLE, MSG, MessageBoxW,
-    PostQuitMessage, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
+    DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GetMessageW, GetNextDlgTabItem, GetWindowLongPtrW, IDCANCEL, IDOK,
+    IDYES, IsDialogMessageW, KillTimer, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO, MESSAGEBOX_STYLE, MSG,
+    MessageBoxW, PostQuitMessage, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
     WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_TIMER, WNDCLASS_STYLES, WS_CAPTION,
     WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
@@ -335,15 +335,11 @@ unsafe extern "system" fn modal_proc(window: HWND, message: u32, wparam: WPARAM,
                     };
                     if close {
                         state.closed.set(true);
-                        // SAFETY: destroys this modal window owned by the current thread.
-                        let _ = unsafe { DestroyWindow(window) };
                     }
                     return LRESULT(0);
                 }
                 if id == u16::try_from(IDCANCEL.0).unwrap_or(2) && code == u16::try_from(BN_CLICKED).unwrap_or(0) {
                     state.closed.set(true);
-                    // SAFETY: destroys this modal window owned by the current thread.
-                    let _ = unsafe { DestroyWindow(window) };
                     return LRESULT(0);
                 }
                 if let Ok(mut on_command) = state.on_command.try_borrow_mut() {
@@ -353,8 +349,6 @@ unsafe extern "system" fn modal_proc(window: HWND, message: u32, wparam: WPARAM,
             }
             WM_CLOSE => {
                 state.closed.set(true);
-                // SAFETY: destroys this modal window owned by the current thread.
-                let _ = unsafe { DestroyWindow(window) };
                 return LRESULT(0);
             }
             _ => {}
@@ -528,6 +522,13 @@ fn run_modal(
     let _ = unsafe { EnableWindow(owner, false) };
     // SAFETY: shows the modal window on screen.
     let _ = unsafe { ShowWindow(window, SW_SHOW) };
+    // SAFETY: locates the first visible, enabled tab-stop child so keyboard navigation works immediately.
+    if let Ok(first) = unsafe { GetNextDlgTabItem(window, None, false) }
+        && !first.is_invalid()
+    {
+        // SAFETY: focuses the initial tab-stop control of this live modal.
+        let _ = unsafe { SetFocus(Some(first)) };
+    }
 
     let mut msg = MSG::default();
     let mut quit_code: Option<i32> = None;
@@ -556,14 +557,12 @@ fn run_modal(
     }
     // SAFETY: clears user-data before `state` drops.
     unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, 0) };
-    if !state.closed.get() {
-        // SAFETY: ensures the modal window is destroyed if the loop exited early.
-        let _ = unsafe { DestroyWindow(window) };
-    }
-    // SAFETY: re-enables the owner window.
+    // SAFETY: re-enables the owner before destroying the modal so Windows activates the owner instead of another app.
     let _ = unsafe { EnableWindow(owner, true) };
-    // SAFETY: restores activation to the owner window.
+    // SAFETY: restores activation to the owner window before tearing down the modal.
     let _ = unsafe { SetActiveWindow(owner) };
+    // SAFETY: destroys this modal window owned by the current thread.
+    let _ = unsafe { DestroyWindow(window) };
     if let Some(code) = quit_code {
         // Re-post any quit message so the outer message loop exits cleanly.
         // SAFETY: re-posts the application quit code to the thread queue.

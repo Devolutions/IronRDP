@@ -11,16 +11,17 @@ use windows::Win32::Foundation::{COLORREF, E_HANDLE, HWND, LPARAM, LRESULT, RECT
 use windows::Win32::Graphics::Gdi::{FillRect, HDC, InvalidateRect, SetBkMode, TRANSPARENT};
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, NM_CLICK, NM_RETURN, NMHDR, NMLINK, TCN_SELCHANGE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, SetActiveWindow, VK_CONTROL, VK_F1, VK_NEXT, VK_PRIOR, VK_SHIFT, VK_TAB,
+    GetFocus, GetKeyState, SetActiveWindow, SetFocus, VK_CONTROL, VK_F1, VK_NEXT, VK_PRIOR, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, CreateWindowExW, DC_HASDEFID, DM_GETDEFID, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE,
-    GetMessageW, IDCANCEL, IDOK, IsChild, IsDialogMessageW, MSG, PostMessageW, PostQuitMessage, SW_MAXIMIZE,
-    SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_HSCROLL,
-    WM_KEYDOWN, WM_KEYUP, WM_NOTIFY, WM_SIZE, WNDCLASS_STYLES, WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    GetMessageW, GetNextDlgTabItem, GetWindowLongPtrW, IDCANCEL, IDOK, IsChild, IsDialogMessageW, IsWindow,
+    IsWindowVisible, MSG, PostMessageW, PostQuitMessage, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_HSCROLL, WM_KEYDOWN, WM_KEYUP,
+    WM_NOTIFY, WM_SIZE, WNDCLASS_STYLES, WS_CAPTION, WS_CLIPCHILDREN, WS_DISABLED, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows_core::{HSTRING, PCWSTR, Result, w};
 
@@ -180,6 +181,8 @@ pub(crate) struct Shell {
     programmatic_close: Cell<bool>,
     /// The control that hosts the next connection.
     pub(crate) engine: Cell<Engine>,
+    /// Last focused child control in dialog mode, restored after Alt+Tab reactivation.
+    last_dialog_focus: Cell<HWND>,
 }
 
 thread_local! {
@@ -301,6 +304,7 @@ pub(crate) fn run(command: cli::Command) -> Result<()> {
             focus_error_shown: Cell::new(false),
             programmatic_close: Cell::new(false),
             engine: Cell::new(engine),
+            last_dialog_focus: Cell::new(HWND::default()),
         }
     });
 
@@ -1010,7 +1014,10 @@ impl Shell {
     }
 
     fn apply_window_style(hwnd: HWND, style: WINDOW_STYLE) {
-        let value = isize::try_from(style.0).expect("window style fits isize");
+        // SAFETY: reads the current window style to preserve `WS_DISABLED` while an owned modal is open.
+        let current = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) }.cast_unsigned();
+        let disabled = u32::try_from(current & usize::try_from(WS_DISABLED.0).unwrap_or(0)).unwrap_or(0);
+        let value = isize::try_from(style.0 | disabled).expect("window style fits isize");
         // SAFETY: updates the style of our own live window.
         unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, value) };
         // SAFETY: applies the frame change without moving or resizing yet.
@@ -1629,6 +1636,18 @@ impl Shell {
             Message::Command(Command::UseEngine(engine)) => self.choose_engine(engine),
             Message::Tick => self.bar_tick(),
             Message::ResizeSettled => self.follow_window(),
+            Message::Deactivated => {
+                if self.mode.get() == Mode::Dialog
+                    && let Some(hwnd) = self.window_handle()
+                {
+                    // SAFETY: querying thread focus has no preconditions.
+                    let focused = unsafe { GetFocus() };
+                    // SAFETY: checking parent-child relation of live windows.
+                    if !focused.is_invalid() && unsafe { IsChild(hwnd, focused) }.as_bool() {
+                        self.last_dialog_focus.set(focused);
+                    }
+                }
+            }
             Message::Activated => {
                 if self.mode.get() == Mode::Session {
                     self.focus_control();
@@ -1638,7 +1657,26 @@ impl Shell {
                     // SAFETY: querying thread focus has no preconditions.
                     let focused = unsafe { GetFocus() };
                     if focused == hwnd || focused.is_invalid() {
-                        self.focus_address();
+                        let saved = self.last_dialog_focus.get();
+                        // SAFETY: validating the previously focused child control before restoring focus.
+                        let can_restore = !saved.is_invalid()
+                            && unsafe { IsWindow(Some(saved)) }.as_bool()
+                            && unsafe { IsChild(hwnd, saved) }.as_bool()
+                            && unsafe { IsWindowVisible(saved) }.as_bool()
+                            && win::is_enabled(saved);
+                        if can_restore {
+                            // SAFETY: `saved` is a live, visible, enabled child control of `hwnd`.
+                            let _ = unsafe { SetFocus(Some(saved)) };
+                        } else if let Ok(first) =
+                            // SAFETY: finds the first visible, enabled tab-stop child of `hwnd`.
+                            unsafe { GetNextDlgTabItem(hwnd, None, false) }
+                            && !first.is_invalid()
+                        {
+                            // SAFETY: focuses the first available tab-stop control in `hwnd`.
+                            let _ = unsafe { SetFocus(Some(first)) };
+                        } else {
+                            self.focus_address();
+                        }
                     }
                 }
             }

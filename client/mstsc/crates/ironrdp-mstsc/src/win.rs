@@ -99,6 +99,8 @@ pub(crate) enum Message {
     ResizeSettled,
     /// The window became active or received keyboard focus.
     Activated,
+    /// The window is being deactivated.
+    Deactivated,
 }
 
 /// One entry added to the system menu.
@@ -148,6 +150,13 @@ unsafe extern "system" fn subclass(
             handler(report);
         }
         return LRESULT(0);
+    }
+    if message == WM_ACTIVATE && wparam.0 & ACTIVATION_STATE_MASK == WA_INACTIVE {
+        if let Some(handler) = HANDLER.get() {
+            handler(Message::Deactivated);
+        }
+        // SAFETY: the arguments are the ones this procedure received.
+        return unsafe { DefSubclassProc(window, message, wparam, lparam) };
     }
     if message == WM_SETFOCUS || (message == WM_ACTIVATE && wparam.0 & ACTIVATION_STATE_MASK != WA_INACTIVE) {
         // SAFETY: the arguments are the ones this procedure received.
