@@ -32,11 +32,28 @@ impl CoefficientSet {
         (self.0[index / 64] >> (index % 64)) & 1 != 0
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0 == [0; WORDS]
+    }
+
     /// Adds the positions of `other`.
     pub(crate) fn extend(&mut self, other: &Self) {
         for (word, other) in self.0.iter_mut().zip(&other.0) {
             *word |= other;
         }
+    }
+
+    /// Whether any of the `count` positions from `start` on is in the set. `count` is within `1..=64`.
+    #[inline]
+    pub(crate) fn intersects(&self, start: usize, count: usize) -> bool {
+        debug_assert!((1..=64).contains(&count));
+
+        let (word, shift) = (start / 64, start % 64);
+        let mut bits = self.0[word] >> shift;
+        if 64 < shift + count {
+            bits |= self.0[word + 1] << (64 - shift);
+        }
+        bits << (64 - count) != 0
     }
 
     /// The positions within `64 * word..64 * (word + 1)`, the lowest one in the lowest bit.
@@ -80,6 +97,25 @@ mod tests {
                 .flat_map(|(word, mask)| set_bits(mask).map(move |bit| word * 64 + bit))
                 .collect();
             assert_eq!(positions, (start..end).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn a_set_intersects_only_the_ranges_that_hold_one_of_its_positions() {
+        for index in [0, 1, 63, 64, 100, 4095] {
+            let mut set = CoefficientSet::EMPTY;
+            set.insert(index);
+            for start in 0..COEFFICIENTS_PER_COMPONENT {
+                for count in [1, 9, 31, 33, 64] {
+                    if start + count <= COEFFICIENTS_PER_COMPONENT {
+                        assert_eq!(
+                            set.intersects(start, count),
+                            (start..start + count).contains(&index),
+                            "{index} in {count} positions from {start} on"
+                        );
+                    }
+                }
+            }
         }
     }
 }

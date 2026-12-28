@@ -20,6 +20,7 @@
 
 use wide::{i16x8, i32x8};
 
+use crate::coefficient_set::CoefficientSet;
 use crate::dwt::{floor_avg, vld, vst};
 
 /// Subband position and dimensions within the coefficient buffer.
@@ -107,13 +108,20 @@ pub fn band_layout() -> [BandInfo; 10] {
 ///
 /// Panics if either slice has fewer than 4096 elements.
 pub fn decode(buffer: &mut [i16], temp: &mut [i16]) {
+    decode_occupied(buffer, &CoefficientSet::ALL, temp);
+}
+
+/// Like [`decode`], leaving out the high-pass rows without a coefficient in `occupied`.
+///
+/// Every coefficient outside `occupied` must be zero.
+pub(crate) fn decode_occupied(buffer: &mut [i16], occupied: &CoefficientSet, temp: &mut [i16]) {
     assert!(buffer.len() >= 4096, "buffer must hold 4096 coefficients");
     assert!(temp.len() >= 4096, "temp must hold 4096 elements");
 
     // Inner-to-outer: level 3 first (smallest subbands), then 2, then 1
-    decode_block::<9, 8>(&mut buffer[3807..], temp);
-    decode_block::<17, 16>(&mut buffer[3007..], temp);
-    decode_block::<33, 31>(buffer, temp);
+    decode_block::<9, 8>(buffer, 3807, occupied, temp);
+    decode_block::<17, 16>(buffer, 3007, occupied, temp);
+    decode_block::<33, 31>(buffer, 0, occupied, temp);
 }
 
 /// Forward 3-level reduce-extrapolate DWT (64x64 tile to coefficients).
@@ -227,11 +235,24 @@ fn column_blocks(width: usize) -> impl Iterator<Item = usize> {
 /// Inverse DWT for one decomposition level.
 ///
 /// `N_L` and `N_H` are the low-pass and high-pass band counts.
-/// Buffer contains `[HL, LH, HH, LL]` contiguously.
-fn decode_block<const N_L: usize, const N_H: usize>(buffer: &mut [i16], temp: &mut [i16]) {
+/// Buffer contains `[HL, LH, HH, LL]` contiguously from `offset` on.
+/// `occupied` tells which rows of the high-pass bands hold a nonzero coefficient.
+fn decode_block<const N_L: usize, const N_H: usize>(
+    buffer: &mut [i16],
+    offset: usize,
+    occupied: &CoefficientSet,
+    temp: &mut [i16],
+) {
     let dst_w = N_L + N_H;
+    let buffer = &mut buffer[offset..];
+    // Whether each H row of temp holds anything.
+    // One that doesn't is not written either.
+    let mut high_rows = [false; N_H];
 
     {
+        let row_occupied =
+            |band: usize, width: usize, row: usize| occupied.intersects(offset + band + row * width, width);
+
         let (hl, rest) = buffer.split_at(N_H * N_L);
         let (lh, rest) = rest.split_at(N_L * N_H);
         let (hh, ll) = rest.split_at(N_H * N_H);
@@ -241,20 +262,24 @@ fn decode_block<const N_L: usize, const N_H: usize>(buffer: &mut [i16], temp: &m
 
         // Horizontal inverse: (LL + HL) -> L rows.
         let bands = ll.chunks_exact(N_L).zip(hl.chunks_exact(N_H));
-        for ((low, high), dst) in bands.zip(l_rows.chunks_exact_mut(dst_w)) {
-            idwt_row::<N_L, N_H>(low, high, dst);
+        for (row, ((low, high), dst)) in bands.zip(l_rows.chunks_exact_mut(dst_w)).enumerate() {
+            idwt_row::<N_L, N_H>(low, row_occupied(0, N_H, row).then_some(high), dst);
         }
 
         // Horizontal inverse: (LH + HH) -> H rows.
         let bands = lh.chunks_exact(N_L).zip(hh.chunks_exact(N_H));
-        for ((low, high), dst) in bands.zip(h_rows.chunks_exact_mut(dst_w)) {
-            idwt_row::<N_L, N_H>(low, high, dst);
+        for (row, ((low, high), dst)) in bands.zip(h_rows.chunks_exact_mut(dst_w)).enumerate() {
+            let high = row_occupied(2 * N_H * N_L, N_H, row).then_some(high);
+            high_rows[row] = high.is_some() || row_occupied(N_H * N_L, N_L, row);
+            if high_rows[row] {
+                idwt_row::<N_L, N_H>(low, high, dst);
+            }
         }
     }
 
     // Vertical inverse: (L + H) -> reconstructed columns in buffer
     for col in column_blocks(dst_w) {
-        idwt_columns::<N_L, N_H>(temp, buffer, col);
+        idwt_columns::<N_L, N_H>(temp, &high_rows, buffer, col);
     }
 }
 
@@ -276,12 +301,23 @@ const fn check_row_layout<const N_L: usize, const N_H: usize>() {
 /// 1D inverse DWT on a contiguous row.
 ///
 /// Reconstructs `N_L + N_H` output samples from `N_L` low-pass and `N_H` high-pass coefficients.
-fn idwt_row<const N_L: usize, const N_H: usize>(low: &[i16], high: &[i16], dst: &mut [i16]) {
+/// The high-pass ones are all zeros when `high` is `None`.
+fn idwt_row<const N_L: usize, const N_H: usize>(low: &[i16], high: Option<&[i16]>, dst: &mut [i16]) {
     const { check_row_layout::<N_L, N_H>() };
     debug_assert_eq!(dst.len(), N_L + N_H);
 
     let mut low_padded = [0i16; ROW_SCRATCH];
     low_padded[..N_L].copy_from_slice(low);
+
+    let Some(high) = high else {
+        // The even samples are the low-pass ones, and each odd sample is the average of its neighbours.
+        let mut odd = [0i16; ROW_SCRATCH];
+        for i in (0..dst.len() / 2).step_by(LANES) {
+            vst(&mut odd, i, average(vld(&low_padded, i), vld(&low_padded, i + 1)));
+        }
+        interleave(&low_padded, &odd, dst);
+        return;
+    };
 
     // `shifted[i + 1]` is high-pass sample `i`, so both neighbours of an even sample load contiguously.
     let mut shifted = [0i16; ROW_SCRATCH];
@@ -313,6 +349,14 @@ fn idwt_row<const N_L: usize, const N_H: usize>(low: &[i16], high: &[i16], dst: 
         i += LANES;
     }
 
+    interleave(&even, &odd, dst);
+}
+
+/// Fills `dst` with samples of `even` and `odd` in turn, starting with an even one.
+#[inline]
+fn interleave(even: &[i16; ROW_SCRATCH], odd: &[i16; ROW_SCRATCH], dst: &mut [i16]) {
+    let dst_len = dst.len();
+
     // UNTESTED: The interleave must compile to vector unpacks, because one store per sample makes the inverse transform
     // about 40 percent slower.
     // It does only while the loop runs over arrays of 16 samples: Over `chunks_exact` slices, the same loop extracts
@@ -342,7 +386,7 @@ fn idwt_row<const N_L: usize, const N_H: usize>(low: &[i16], high: &[i16], dst: 
         pair[1] = *odd_sample;
     }
     if let [last] = pairs.into_remainder() {
-        *last = even[odd_count];
+        *last = even[dst_len / 2];
     }
 }
 
@@ -350,29 +394,43 @@ fn idwt_row<const N_L: usize, const N_H: usize>(low: &[i16], high: &[i16], dst: 
 ///
 /// `src` holds `N_L` low-pass rows followed by `N_H` high-pass rows, and `dst` receives the `N_L + N_H` reconstructed
 /// rows.
-fn idwt_columns<const N_L: usize, const N_H: usize>(src: &[i16], dst: &mut [i16], col: usize) {
+/// A high-pass row counts as zeros, whatever `src` holds there, unless it is `occupied`.
+fn idwt_columns<const N_L: usize, const N_H: usize>(src: &[i16], occupied: &[bool; N_H], dst: &mut [i16], col: usize) {
     let stride = N_L + N_H;
     let src = &src[..stride * stride];
     let dst = &mut dst[..stride * stride];
     let low = |i: usize| vld(src, i * stride + col);
-    let high = |i: usize| vld(src, (N_L + i) * stride + col);
-
     // Past the end, a split with one extra low-pass row mirrors the last high-pass row.
     // A split with two takes zero, which averages to half of the last one.
-    let past_last = if N_L == N_H + 1 { high(N_H - 1) } else { i16x8::ZERO };
+    let is_occupied = |i: usize| {
+        if i < N_H {
+            occupied[i]
+        } else {
+            N_L == N_H + 1 && occupied[N_H - 1]
+        }
+    };
+    let high = |i: usize| {
+        if is_occupied(i) {
+            vld(src, (N_L + i.min(N_H - 1)) * stride + col)
+        } else {
+            i16x8::ZERO
+        }
+    };
 
     let mut h_prev = high(0);
     let mut even_prev = inverse_update(low(0), h_prev, h_prev);
     vst(dst, col, even_prev);
 
     for i in 1..=N_H {
-        let h = if i < N_H { high(i) } else { past_last };
-        let even = inverse_update(low(i), h_prev, h);
-        vst(
-            dst,
-            (2 * i - 1) * stride + col,
-            inverse_predict(h_prev, even_prev, even),
-        );
+        let h = high(i);
+        let (odd, even) = if is_occupied(i - 1) || is_occupied(i) {
+            let even = inverse_update(low(i), h_prev, h);
+            (inverse_predict(h_prev, even_prev, even), even)
+        } else {
+            // Without high-pass samples, the odd row is the average of its neighbours.
+            (average(even_prev, low(i)), low(i))
+        };
+        vst(dst, (2 * i - 1) * stride + col, odd);
         vst(dst, 2 * i * stride + col, even);
         h_prev = h;
         even_prev = even;
@@ -659,7 +717,7 @@ mod tests {
         let low = [10i16, 20, 30];
         let high = [5i16];
         let mut dst = [0i16; 4];
-        idwt_row::<3, 1>(&low, &high, &mut dst);
+        idwt_row::<3, 1>(&low, Some(&high), &mut dst);
         assert_eq!(dst, [5, 21, 18, 24]);
     }
 
@@ -670,7 +728,7 @@ mod tests {
         let low = [10i16, 20];
         let high = [5i16];
         let mut dst = [0i16; 3];
-        idwt_row::<2, 1>(&low, &high, &mut dst);
+        idwt_row::<2, 1>(&low, Some(&high), &mut dst);
         assert_eq!(dst, [5, 20, 15]);
     }
 }

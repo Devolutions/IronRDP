@@ -1015,6 +1015,40 @@ impl TileComponent {
         self.occupied.extend(&self.signed);
     }
 
+    /// Writes the nonzero coefficients to `output`, which holds zeros, with their base dequantization applied.
+    ///
+    /// Does what [`dequantize_component_ccq`] does to a copy of the coefficients, with [`SAMPLE_FRACTION_BITS`]
+    /// fractional bits.
+    fn dequantize(
+        &self,
+        base_quant: &ComponentCodecQuant,
+        use_reduce_extrapolate: bool,
+        output: &mut [i16; COEFFICIENTS_PER_COMPONENT],
+    ) {
+        for (band_idx, band) in get_band_layout(use_reduce_extrapolate).iter().enumerate() {
+            let factor = base_quant.for_band(band_idx) + SAMPLE_FRACTION_BITS;
+            let (left, right) = (factor.saturating_sub(6), 6u8.saturating_sub(factor));
+            // Half of the divisor, or zero without a division.
+            let half = (1i32 << right) >> 1;
+            let dequantize = |value: i16| clamp_i16(((i32::from(value) + half) >> right) << left);
+
+            for (word, mask) in coefficient_set::words(band.offset, band.offset + band.count()) {
+                let occupied = self.occupied.word(word) & mask;
+                // A loop over all 64 compiles to vector code, which is faster from about this many on.
+                if mask == u64::MAX && 12 < occupied.count_ones() {
+                    let range = word * 64..(word + 1) * 64;
+                    for (output, &value) in output[range.clone()].iter_mut().zip(&self.coefficients[range]) {
+                        *output = dequantize(value);
+                    }
+                } else {
+                    for bit in coefficient_set::set_bits(occupied) {
+                        output[word * 64 + bit] = dequantize(self.coefficients[word * 64 + bit]);
+                    }
+                }
+            }
+        }
+    }
+
     /// Adds an upgrade pass to the coefficients.
     ///
     /// The SRL stream holds the coefficients without a sign, and gives one to those it makes nonzero.
@@ -1270,41 +1304,35 @@ impl TileState {
     /// # Panics
     ///
     /// Panics if `pixels` has fewer than 64 * 64 * 4 = 16384 bytes.
-    #[expect(clippy::similar_names, reason = "y/cb/cr are standard YCbCr component names")]
     pub fn reconstruct_to_rgba(&self, pixels: &mut [u8]) {
         assert!(pixels.len() >= 64 * 64 * 4, "pixel buffer too small");
 
-        // Copy coefficients to scratch buffers for in-place DWT
-        let [mut y_buf, mut cb_buf, mut cr_buf] = self.components.each_ref().map(|component| component.coefficients);
+        let [mut y, mut cb, mut cr] = [[0i16; COEFFICIENTS_PER_COMPONENT]; 3];
         let mut temp = [0i16; COEFFICIENTS_PER_COMPONENT];
-
-        // The progressive state remains in DecDwtQ form until all refinements are applied.
-        for (buffer, quant) in [&mut y_buf, &mut cb_buf, &mut cr_buf].into_iter().zip(&self.base_quant) {
-            dequantize_component_ccq(buffer, quant, self.use_reduce_extrapolate, SAMPLE_FRACTION_BITS);
+        let components = self.components.iter().zip(&self.base_quant);
+        for ((component, base_quant), samples) in components.zip([&mut y, &mut cb, &mut cr]) {
+            // The samples of an empty component are the zeros they start as.
+            if !component.occupied.is_empty() {
+                // The progressive state remains in DecDwtQ form until all refinements are applied.
+                component.dequantize(base_quant, self.use_reduce_extrapolate, samples);
+                if self.use_reduce_extrapolate {
+                    crate::dwt_extrapolate::decode_occupied(samples, &component.occupied, &mut temp);
+                } else {
+                    // This inverse wraps rather than saturates, so at 12.4 every value it stores must fit an i16.
+                    // That's bounded, not tested, for factors up to 13 on every band: Every stored value is the exact
+                    // inverse of a tile of 8-bit samples plus each coefficient's quantization error times its weight,
+                    // and that stays under the 2047 levels an i16 holds at 12.4.
+                    // At 14 and 15 a search backs it, and the test
+                    // the_original_dwt_inverse_doesnt_wrap_on_the_worst_tiles_a_search_found
+                    // keeps the two worst tiles it found.
+                    // UNTESTED: apart from those two tiles and the sample tile, no test covers it, so check it again
+                    // before carrying more fractional bits or quantizing this path harder.
+                    crate::dwt::decode(samples, &mut temp);
+                }
+            }
         }
 
-        // Inverse DWT.
-        if self.use_reduce_extrapolate {
-            crate::dwt_extrapolate::decode(&mut y_buf, &mut temp);
-            crate::dwt_extrapolate::decode(&mut cb_buf, &mut temp);
-            crate::dwt_extrapolate::decode(&mut cr_buf, &mut temp);
-        } else {
-            // This inverse wraps rather than saturates, so at 12.4 every value it stores must fit an i16.
-            // That's bounded, not tested, for factors up to 13 on every band: Every stored value is the exact inverse
-            // of a tile of 8-bit samples plus each coefficient's quantization error times its weight, and that stays
-            // under the 2047 levels an i16 holds at 12.4.
-            // At 14 and 15 a search backs it, and the test
-            // the_original_dwt_inverse_doesnt_wrap_on_the_worst_tiles_a_search_found
-            // keeps the two worst tiles it found.
-            // UNTESTED: apart from those two tiles and the sample tile, no test covers it, so check it again before
-            // carrying more fractional bits or quantizing this path harder.
-            let mut dwt_temp = [0i16; COEFFICIENTS_PER_COMPONENT];
-            crate::dwt::decode(&mut y_buf, &mut dwt_temp);
-            crate::dwt::decode(&mut cb_buf, &mut dwt_temp);
-            crate::dwt::decode(&mut cr_buf, &mut dwt_temp);
-        }
-
-        samples_to_rgba(&y_buf, &cb_buf, &cr_buf, pixels);
+        samples_to_rgba(&y, &cb, &cr, pixels);
     }
 }
 
@@ -2326,6 +2354,69 @@ mod tests {
                 assert_eq!(component.coefficients(), &expected);
                 assert_eq!(component.sign(), expected.map(|value| value.signum() as i8));
             }
+        }
+    }
+
+    // oracle: reference the reconstruction of the same tile with every coefficient treated as a nonzero one
+    #[test]
+    fn leaving_zeros_out_of_the_reconstruction_does_not_change_the_pixels() {
+        let mut state = 0x9E37_79B9u32;
+        let mut next = move |bound: u32| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 3) % bound
+        };
+
+        for round in 0..60 {
+            let mut tile = TileState::new();
+            let nonzero = [0, 1, 5, 60, 700, 6000][next(6) as usize];
+            let magnitude = [2, 40, 32767][next(3) as usize];
+            let streams: [Vec<u8>; 3] = core::array::from_fn(|_| {
+                let mut wire = [0i16; COEFFICIENTS_PER_COMPONENT];
+                for _ in 0..nonzero {
+                    let value = next(2 * magnitude + 1) as i32 - magnitude as i32;
+                    wire[next(4096) as usize] = value as i16;
+                }
+                let mut encoded = vec![0; 1 << 16];
+                let len = crate::rlgr::encode(EntropyAlgorithm::Rlgr1, &wire, &mut encoded).unwrap();
+                encoded.truncate(len);
+                encoded
+            });
+            let mut factors = || {
+                let mut factor = || next(16) as u8;
+                ComponentCodecQuant {
+                    ll3: factor(),
+                    hl3: factor(),
+                    lh3: factor(),
+                    hh3: factor(),
+                    hl2: factor(),
+                    lh2: factor(),
+                    hh2: factor(),
+                    hl1: factor(),
+                    lh1: factor(),
+                    hh1: factor(),
+                }
+            };
+            let base_quant = factors();
+            tile.decode_first(
+                [&streams[0], &streams[1], &streams[2]],
+                [&base_quant; 3],
+                [ComponentCodecQuant::LOSSLESS; 3],
+                [0; 3],
+                0,
+                round % 3 != 0,
+            )
+            .unwrap();
+            let mut pixels = vec![0; 64 * 64 * 4];
+            tile.reconstruct_to_rgba(&mut pixels);
+
+            for component in &mut tile.components {
+                component.coefficients_mut();
+            }
+            let mut expected = vec![0; 64 * 64 * 4];
+            tile.reconstruct_to_rgba(&mut expected);
+            assert!(pixels == expected, "round {round}");
         }
     }
 
