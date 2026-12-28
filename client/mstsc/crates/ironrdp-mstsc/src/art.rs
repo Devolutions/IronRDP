@@ -70,7 +70,7 @@ thread_local! {
     static RENDERER: RefCell<Option<Renderer>> = const { RefCell::new(None) };
 }
 
-fn with_renderer(hdc: HDC, rect: RECT, draw: impl FnOnce(&Renderer) -> Result<()>) {
+fn with_renderer(hdc: HDC, rect: RECT, clear_argb: Option<u32>, draw: impl FnOnce(&Renderer) -> Result<()>) {
     RENDERER.with_borrow_mut(|slot| {
         if slot.is_none() {
             *slot = Renderer::new().ok();
@@ -85,6 +85,11 @@ fn with_renderer(hdc: HDC, rect: RECT, draw: impl FnOnce(&Renderer) -> Result<()
         }
         // SAFETY: `target` is bound to `hdc`.
         unsafe { renderer.target.BeginDraw() };
+        if let Some(bg) = clear_argb {
+            let color = d2d_color(bg);
+            // SAFETY: clears the cached DC target to the caller's background inside BeginDraw/EndDraw.
+            unsafe { renderer.target.Clear(Some(&color)) };
+        }
         // SAFETY: setting antialias mode inside BeginDraw/EndDraw.
         unsafe { renderer.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
         let _ = draw(renderer);
@@ -702,16 +707,16 @@ fn shapes_for(art: DialogArt) -> &'static [Shape<'static>] {
     }
 }
 
-/// Draws a dialog icon scaled uniformly into `rect`.
-pub(crate) fn draw_dialog_art(hdc: HDC, rect: RECT, art: DialogArt) {
-    with_renderer(hdc, rect, |renderer| {
+/// Draws a dialog icon scaled uniformly into `rect`, clearing to `bg_argb`.
+pub(crate) fn draw_dialog_art(hdc: HDC, rect: RECT, art: DialogArt, bg_argb: u32) {
+    with_renderer(hdc, rect, Some(bg_argb), |renderer| {
         render_shapes(renderer, shapes_for(art), uniform_transform(rect, GLYPH_SPACE))
     });
 }
 
 /// Draws the top dialog banner (`#DCE6F4` to `#F8FBFC` gradient, monitor icon, and two-line title).
 pub(crate) fn draw_banner(hdc: HDC, rect: RECT, dpi: u32) {
-    with_renderer(hdc, rect, |renderer| {
+    with_renderer(hdc, rect, None, |renderer| {
         #[expect(clippy::as_conversions, reason = "banner dimensions are small pixel counts")]
         let width = (rect.right - rect.left).max(1) as f32;
         #[expect(clippy::as_conversions, reason = "banner dimensions are small pixel counts")]
@@ -813,9 +818,9 @@ pub(crate) fn draw_banner(hdc: HDC, rect: RECT, dpi: u32) {
     unsafe { SetBkMode(hdc, BACKGROUND_MODE(u32::try_from(old_mode).unwrap_or(0))) };
 }
 
-/// Draws the round blue chevron icon (`16x16` logical space) inside `rect`.
-pub(crate) fn draw_options_chevron(hdc: HDC, rect: RECT, up: bool) {
-    with_renderer(hdc, rect, |renderer| {
+/// Draws the round blue chevron icon (`16x16` logical space) inside `rect`, clearing to `bg_argb`.
+pub(crate) fn draw_options_chevron(hdc: HDC, rect: RECT, up: bool, bg_argb: u32) {
+    with_renderer(hdc, rect, Some(bg_argb), |renderer| {
         let transform = uniform_transform(rect, 16.0);
         // SAFETY: inside BeginDraw/EndDraw.
         unsafe { renderer.target.SetTransform(&transform) };
@@ -862,8 +867,8 @@ pub(crate) fn draw_options_chevron(hdc: HDC, rect: RECT, up: bool) {
     });
 }
 
-/// Draws a connection bar glyph (12x12 coordinate space) scaled uniformly into `rect`.
-pub(crate) fn draw_bar_glyph(hdc: HDC, rect: RECT, glyph: BarGlyph, ink_argb: u32) {
+/// Draws a connection bar glyph (12x12 coordinate space) scaled uniformly into `rect`, clearing to `bg_argb`.
+pub(crate) fn draw_bar_glyph(hdc: HDC, rect: RECT, glyph: BarGlyph, ink_argb: u32, bg_argb: u32) {
     use Segment::{Close, Line, Move};
     // Coordinates translated from the original 12x12 PathIcon geometries in `art.rs`.
     let (segments, offset): (&[Segment], (f32, f32)) = match glyph {
@@ -954,7 +959,7 @@ pub(crate) fn draw_bar_glyph(hdc: HDC, rect: RECT, glyph: BarGlyph, ink_argb: u3
             (1.505, 1.505),
         ),
     };
-    with_renderer(hdc, rect, |renderer| {
+    with_renderer(hdc, rect, Some(bg_argb), |renderer| {
         let base = uniform_transform(rect, 12.0);
         let transform = Matrix3x2 {
             M11: base.M11,
@@ -974,9 +979,9 @@ pub(crate) fn draw_bar_glyph(hdc: HDC, rect: RECT, glyph: BarGlyph, ink_argb: u3
     });
 }
 
-/// Draws the 4-bar connection quality glyph (12x12 coordinate space) inside `rect`.
-pub(crate) fn draw_quality_glyph(hdc: HDC, rect: RECT, level: u32, ink_argb: u32) {
-    with_renderer(hdc, rect, |renderer| {
+/// Draws the 4-bar connection quality glyph (12x12 coordinate space) inside `rect`, clearing to `bg_argb`.
+pub(crate) fn draw_quality_glyph(hdc: HDC, rect: RECT, level: u32, ink_argb: u32, bg_argb: u32) {
+    with_renderer(hdc, rect, Some(bg_argb), |renderer| {
         let transform = uniform_transform(rect, 12.0);
         // SAFETY: inside BeginDraw/EndDraw.
         unsafe { renderer.target.SetTransform(&transform) };

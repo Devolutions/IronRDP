@@ -1636,11 +1636,12 @@ impl DialogView {
         if id == ID_OPTIONS_BUTTON {
             let expanded = self.expanded.get();
             let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
-            let bg = if pressed {
-                OwnedBrush::solid(COLORREF(0x00E6_E6E6))
+            let (bg_color, bg_argb) = if pressed {
+                (COLORREF(0x00E6_E6E6), 0xFFE6_E6E6)
             } else {
-                OwnedBrush::solid(winui::DIALOG_BG)
+                (winui::DIALOG_BG, 0xFFF0_F0F0)
             };
+            let bg = OwnedBrush::solid(bg_color);
             // SAFETY: `item.hDC` and `item.rcItem` are valid during `WM_DRAWITEM`.
             unsafe { FillRect(item.hDC, &item.rcItem, bg.handle()) };
             let chevron_size = scale(16.0, dpi);
@@ -1651,7 +1652,7 @@ impl DialogView {
                 right: item.rcItem.left + scale(2.0, dpi) + chevron_size,
                 bottom: chevron_top + chevron_size,
             };
-            art::draw_options_chevron(item.hDC, chevron_rect, expanded);
+            art::draw_options_chevron(item.hDC, chevron_rect, expanded, bg_argb);
 
             let label = if expanded { "Hide Options" } else { "Show Options" };
             let mut wide: Vec<u16> = label.encode_utf16().collect();
@@ -1704,7 +1705,7 @@ impl DialogView {
         if let Some(art) = art {
             // SAFETY: clears the icon rectangle to the tab page background before Direct2D paints.
             unsafe { FillRect(item.hDC, &item.rcItem, page_brush) };
-            art::draw_dialog_art(item.hDC, item.rcItem, art);
+            art::draw_dialog_art(item.hDC, item.rcItem, art, 0xFFFF_FFFF);
             return true;
         }
         false

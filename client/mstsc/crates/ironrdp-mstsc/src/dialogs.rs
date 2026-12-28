@@ -1,6 +1,6 @@
 //! Message boxes and the small native Win32 modal windows opened from the connection dialog.
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr;
 use std::rc::Rc;
@@ -8,8 +8,8 @@ use std::rc::Rc;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, DT_LEFT, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, DrawTextW, FillRect, GetSysColor, GetSysColorBrush, HBRUSH, HDC, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    DT_SINGLELINE, DT_VCENTER, DrawTextW, FillRect, GetSysColor, GetSysColorBrush, HBRUSH, HDC, HFONT, InvalidateRect,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::SystemServices::SS_LEFT;
 use windows::Win32::UI::Controls::{
@@ -22,10 +22,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CBS_HASSTRINGS, CBS_OWNERDRAWFIXED, CreateWindowExW, DC_HASDEFID, DM_GETDEFID, DefWindowProcW, DestroyWindow,
     DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, IDCANCEL, IDOK, IDYES,
     IsDialogMessageW, KillTimer, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO, MESSAGEBOX_STYLE, MSG, MessageBoxW,
-    PostQuitMessage, SW_SHOW, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND, WM_TIMER, WNDCLASS_STYLES,
-    WS_CAPTION, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    PostQuitMessage, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
+    WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_TIMER, WNDCLASS_STYLES, WS_CAPTION,
+    WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows_core::{BOOL, HSTRING, PCWSTR, w};
 
@@ -107,23 +107,174 @@ pub(crate) fn confirm_end_session(shell: &Shell, address: &str) -> EndChoice {
     }
 }
 
+const MODAL_STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_CAPTION.0 | WS_SYSMENU.0);
+const MODAL_EX_STYLE: WINDOW_EX_STYLE = WS_EX_DLGMODALFRAME;
+
+struct DipControl {
+    hwnd: HWND,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+struct DipTip {
+    id: usize,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+struct ModalBuilder {
+    window: HWND,
+    dpi: u32,
+    font: HFONT,
+    tip: HWND,
+    controls: Vec<DipControl>,
+    tips: Vec<DipTip>,
+}
+
+impl ModalBuilder {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "maps directly to Win32 control layout coordinates"
+    )]
+    fn control(
+        &mut self,
+        class: PCWSTR,
+        text: &str,
+        style: WINDOW_STYLE,
+        ex_style: WINDOW_EX_STYLE,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        id: u16,
+    ) -> windows_core::Result<HWND> {
+        let hwnd = winui::create_control(
+            self.window,
+            class,
+            text,
+            style,
+            ex_style,
+            scale(x, self.dpi),
+            scale(y, self.dpi),
+            scale(w, self.dpi),
+            scale(h, self.dpi),
+            id,
+            Some(self.font),
+        )?;
+        self.controls.push(DipControl { hwnd, x, y, w, h });
+        Ok(hwnd)
+    }
+
+    fn tip_rect(&mut self, id: usize, x: f64, y: f64, w: f64, h: f64, text: &str) {
+        let px = scale(x, self.dpi);
+        let py = scale(y, self.dpi);
+        let pw = scale(w, self.dpi);
+        let ph = scale(h, self.dpi);
+        winui::tooltip_add_rect(
+            self.tip,
+            self.window,
+            id,
+            RECT {
+                left: px,
+                top: py,
+                right: px + pw,
+                bottom: py + ph,
+            },
+            text,
+        );
+        self.tips.push(DipTip { id, x, y, w, h });
+    }
+}
+
+type OkHook = Box<dyn FnMut(HWND) -> bool>;
+type CommandHook = Box<dyn FnMut(HWND, u16, u16)>;
+type DrawItemHook = Box<dyn FnMut(&DRAWITEMSTRUCT, u32) -> bool>;
+type TimerHook = Box<dyn FnMut(HWND)>;
+
 struct ModalState {
     bg_brush: OwnedBrush,
-    _font: OwnedFont,
-    on_ok: Box<dyn FnMut(HWND) -> bool>,
-    on_command: Box<dyn FnMut(HWND, u16, u16)>,
-    on_draw_item: Box<dyn FnMut(&DRAWITEMSTRUCT) -> bool>,
-    on_timer: Box<dyn FnMut(HWND)>,
-    closed: bool,
+    font: RefCell<OwnedFont>,
+    dpi: Cell<u32>,
+    tip: HWND,
+    width_dip: f64,
+    height_dip: f64,
+    controls: Vec<DipControl>,
+    tips: Vec<DipTip>,
+    on_ok: RefCell<OkHook>,
+    on_command: RefCell<CommandHook>,
+    on_draw_item: RefCell<DrawItemHook>,
+    on_timer: RefCell<TimerHook>,
+    closed: Cell<bool>,
+}
+
+impl ModalState {
+    fn on_dpi_changed(&self, window: HWND, new_dpi: u32, suggested: Option<RECT>) {
+        let dpi = new_dpi.max(96);
+        self.dpi.set(dpi);
+        let new_font = {
+            let mut slot = self.font.borrow_mut();
+            *slot = OwnedFont::new(dpi, 12.0, false);
+            slot.handle()
+        };
+        let (win_w, win_h) = winui::adjust_window_size(
+            scale(self.width_dip, dpi),
+            scale(self.height_dip - 32.0, dpi),
+            MODAL_STYLE,
+            MODAL_EX_STYLE,
+            dpi,
+        );
+        let (x, y) = suggested.map_or((0, 0), |rect| (rect.left, rect.top));
+        let flags = if suggested.is_some() {
+            SWP_NOZORDER | SWP_NOACTIVATE
+        } else {
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+        };
+        // SAFETY: updates this modal's bounds for the new monitor DPI.
+        let _ = unsafe { SetWindowPos(window, None, x, y, win_w, win_h, flags) };
+        let _ = win::keep_icon(window);
+        for control in &self.controls {
+            winui::set_font(control.hwnd, new_font);
+            winui::set_rect(
+                control.hwnd,
+                scale(control.x, dpi),
+                scale(control.y, dpi),
+                scale(control.w, dpi),
+                scale(control.h, dpi),
+            );
+        }
+        for tip in &self.tips {
+            let px = scale(tip.x, dpi);
+            let py = scale(tip.y, dpi);
+            let pw = scale(tip.w, dpi);
+            let ph = scale(tip.h, dpi);
+            winui::tooltip_update_rect(
+                self.tip,
+                window,
+                tip.id,
+                RECT {
+                    left: px,
+                    top: py,
+                    right: px + pw,
+                    bottom: py + ph,
+                },
+            );
+        }
+        // SAFETY: repaints the modal with the new DPI layout and font.
+        let _ = unsafe { InvalidateRect(Some(window), None, true) };
+    }
 }
 
 unsafe extern "system" fn modal_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // SAFETY: reads the user-data pointer owned by `run_modal` on the stack while the window is alive.
     let raw = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) };
-    let state_ptr = ptr::with_exposed_provenance_mut::<RefCell<ModalState>>(raw.cast_unsigned());
+    let state_ptr = ptr::with_exposed_provenance::<ModalState>(raw.cast_unsigned());
     if !state_ptr.is_null() {
         // SAFETY: `state_ptr` lives on `run_modal`'s stack for the entire lifetime of `window`.
-        let cell = unsafe { &*state_ptr };
+        let state = unsafe { &*state_ptr };
         match message {
             DM_GETDEFID => {
                 let value = (usize::try_from(DC_HASDEFID).unwrap_or(0) << 16) | usize::try_from(IDOK.0).unwrap_or(1);
@@ -132,7 +283,7 @@ unsafe extern "system" fn modal_proc(window: HWND, message: u32, wparam: WPARAM,
             WM_ERASEBKGND => {
                 let hdc = HDC(ptr::with_exposed_provenance_mut::<c_void>(wparam.0));
                 if let Ok(rect) = win::client_rect(window) {
-                    let brush = cell.borrow().bg_brush.handle();
+                    let brush = state.bg_brush.handle();
                     // SAFETY: `hdc` and `rect` are valid during `WM_ERASEBKGND`.
                     unsafe { FillRect(hdc, &rect, brush) };
                     return LRESULT(1);
@@ -142,24 +293,33 @@ unsafe extern "system" fn modal_proc(window: HWND, message: u32, wparam: WPARAM,
                 let hdc = HDC(ptr::with_exposed_provenance_mut::<c_void>(wparam.0));
                 // SAFETY: `hdc` is the paint DC provided by Windows.
                 unsafe { SetBkMode(hdc, TRANSPARENT) };
-                let brush = cell.borrow().bg_brush.handle();
+                let brush = state.bg_brush.handle();
                 return LRESULT(brush.0.expose_provenance().cast_signed());
+            }
+            WM_DPICHANGED => {
+                let new_dpi = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(96);
+                let rect_ptr = ptr::with_exposed_provenance::<RECT>(lparam.0.cast_unsigned());
+                // SAFETY: Windows passes a valid suggested `RECT` pointer for `WM_DPICHANGED`.
+                let suggested = (!rect_ptr.is_null()).then(|| unsafe { *rect_ptr });
+                state.on_dpi_changed(window, new_dpi, suggested);
+                return LRESULT(0);
             }
             WM_DRAWITEM => {
                 let item = ptr::with_exposed_provenance::<DRAWITEMSTRUCT>(lparam.0.cast_unsigned());
                 if !item.is_null() {
                     // SAFETY: Windows passes a valid `DRAWITEMSTRUCT` pointer for `WM_DRAWITEM`.
                     let item_ref = unsafe { &*item };
-                    if let Ok(mut state) = cell.try_borrow_mut()
-                        && (state.on_draw_item)(item_ref)
+                    let dpi = state.dpi.get();
+                    if let Ok(mut draw_item) = state.on_draw_item.try_borrow_mut()
+                        && (draw_item)(item_ref, dpi)
                     {
                         return LRESULT(1);
                     }
                 }
             }
             WM_TIMER => {
-                if let Ok(mut state) = cell.try_borrow_mut() {
-                    (state.on_timer)(window);
+                if let Ok(mut timer) = state.on_timer.try_borrow_mut() {
+                    (timer)(window);
                 }
                 return LRESULT(0);
             }
@@ -168,31 +328,31 @@ unsafe extern "system" fn modal_proc(window: HWND, message: u32, wparam: WPARAM,
                 let code = u16::try_from((wparam.0 >> 16) & 0xFFFF).unwrap_or(0);
                 if id == u16::try_from(IDOK.0).unwrap_or(1) && code == u16::try_from(BN_CLICKED).unwrap_or(0) {
                     let close = {
-                        let Ok(mut state) = cell.try_borrow_mut() else {
+                        let Ok(mut on_ok) = state.on_ok.try_borrow_mut() else {
                             return LRESULT(0);
                         };
-                        (state.on_ok)(window)
+                        (on_ok)(window)
                     };
                     if close {
-                        cell.borrow_mut().closed = true;
+                        state.closed.set(true);
                         // SAFETY: destroys this modal window owned by the current thread.
                         let _ = unsafe { DestroyWindow(window) };
                     }
                     return LRESULT(0);
                 }
                 if id == u16::try_from(IDCANCEL.0).unwrap_or(2) && code == u16::try_from(BN_CLICKED).unwrap_or(0) {
-                    cell.borrow_mut().closed = true;
+                    state.closed.set(true);
                     // SAFETY: destroys this modal window owned by the current thread.
                     let _ = unsafe { DestroyWindow(window) };
                     return LRESULT(0);
                 }
-                if let Ok(mut state) = cell.try_borrow_mut() {
-                    (state.on_command)(window, id, code);
+                if let Ok(mut on_command) = state.on_command.try_borrow_mut() {
+                    (on_command)(window, id, code);
                 }
                 return LRESULT(0);
             }
             WM_CLOSE => {
-                cell.borrow_mut().closed = true;
+                state.closed.set(true);
                 // SAFETY: destroys this modal window owned by the current thread.
                 let _ = unsafe { DestroyWindow(window) };
                 return LRESULT(0);
@@ -205,10 +365,10 @@ unsafe extern "system" fn modal_proc(window: HWND, message: u32, wparam: WPARAM,
 }
 
 struct ModalHooks {
-    on_ok: Box<dyn FnMut(HWND) -> bool>,
-    on_command: Box<dyn FnMut(HWND, u16, u16)>,
-    on_draw_item: Box<dyn FnMut(&DRAWITEMSTRUCT) -> bool>,
-    on_timer: Box<dyn FnMut(HWND)>,
+    on_ok: OkHook,
+    on_command: CommandHook,
+    on_draw_item: DrawItemHook,
+    on_timer: TimerHook,
     timer_ms: Option<u32>,
 }
 
@@ -217,7 +377,7 @@ impl Default for ModalHooks {
         Self {
             on_ok: Box::new(|_| true),
             on_command: Box::new(|_, _, _| {}),
-            on_draw_item: Box::new(|_| false),
+            on_draw_item: Box::new(|_, _| false),
             on_timer: Box::new(|_| {}),
             timer_ms: None,
         }
@@ -230,7 +390,7 @@ fn run_modal(
     width_dip: f64,
     height_dip: f64,
     has_cancel: bool,
-    build: impl FnOnce(HWND, u32, windows::Win32::Graphics::Gdi::HFONT, HWND) -> windows_core::Result<ModalHooks>,
+    build: impl FnOnce(&mut ModalBuilder) -> windows_core::Result<ModalHooks>,
 ) {
     let Some(owner) = shell.window_handle() else {
         return;
@@ -250,11 +410,9 @@ fn run_modal(
     }
     let dpi = win::dpi_of(owner).unwrap_or(96);
     let font = OwnedFont::new(dpi, 12.0, false);
-    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-    let ex_style = WS_EX_DLGMODALFRAME;
     let client_w = scale(width_dip, dpi);
     let client_h = scale(height_dip - 32.0, dpi);
-    let (win_w, win_h) = winui::adjust_window_size(client_w, client_h, style, ex_style, dpi);
+    let (win_w, win_h) = winui::adjust_window_size(client_w, client_h, MODAL_STYLE, MODAL_EX_STYLE, dpi);
     let (x, y) = winui::center_on(owner, win_w, win_h);
     let module = match winui::instance() {
         Ok(module) => module,
@@ -267,10 +425,10 @@ fn run_modal(
     // SAFETY: `MODAL_CLASS` is registered and `owner` is a live window on this thread.
     let window = match unsafe {
         CreateWindowExW(
-            ex_style,
+            MODAL_EX_STYLE,
             MODAL_CLASS,
             &title_wide,
-            style,
+            MODAL_STYLE,
             x,
             y,
             win_w,
@@ -290,7 +448,15 @@ fn run_modal(
     let _ = win::keep_icon(window);
     let tip = winui::create_tooltip(window).unwrap_or_default();
 
-    let hooks = match build(window, dpi, font.handle(), tip) {
+    let mut builder = ModalBuilder {
+        window,
+        dpi,
+        font: font.handle(),
+        tip,
+        controls: Vec::new(),
+        tips: Vec::new(),
+    };
+    let hooks = match build(&mut builder) {
         Ok(hooks) => hooks,
         Err(error) => {
             // SAFETY: destroys the partially built modal window.
@@ -300,58 +466,55 @@ fn run_modal(
         }
     };
 
-    let button_y = scale(height_dip - 66.0, dpi);
-    let button_w = scale(78.0, dpi);
-    let button_h = scale(23.0, dpi);
-    let ok_x = scale(
-        if has_cancel {
-            width_dip - 174.0
-        } else {
-            width_dip - 90.0
-        },
-        dpi,
-    );
+    let button_y_dip = height_dip - 66.0;
+    let ok_x_dip = if has_cancel {
+        width_dip - 174.0
+    } else {
+        width_dip - 90.0
+    };
     let ok_id = u16::try_from(IDOK.0).unwrap_or(1);
-    let _ = winui::create_control(
-        window,
+    let _ = builder.control(
         w!("BUTTON"),
         "OK",
         WINDOW_STYLE(u32::try_from(BS_DEFPUSHBUTTON).unwrap_or(1)) | WS_TABSTOP | WS_VISIBLE,
         WINDOW_EX_STYLE::default(),
-        ok_x,
-        button_y,
-        button_w,
-        button_h,
+        ok_x_dip,
+        button_y_dip,
+        78.0,
+        23.0,
         ok_id,
-        Some(font.handle()),
     );
     if has_cancel {
         let cancel_id = u16::try_from(IDCANCEL.0).unwrap_or(2);
-        let _ = winui::create_control(
-            window,
+        let _ = builder.control(
             w!("BUTTON"),
             "Cancel",
             WINDOW_STYLE(u32::try_from(BS_PUSHBUTTON).unwrap_or(0)) | WS_TABSTOP | WS_VISIBLE,
             WINDOW_EX_STYLE::default(),
-            scale(width_dip - 90.0, dpi),
-            button_y,
-            button_w,
-            button_h,
+            width_dip - 90.0,
+            button_y_dip,
+            78.0,
+            23.0,
             cancel_id,
-            Some(font.handle()),
         );
     }
 
     let timer_ms = hooks.timer_ms;
-    let state = RefCell::new(ModalState {
+    let state = ModalState {
         bg_brush,
-        _font: font,
-        on_ok: hooks.on_ok,
-        on_command: hooks.on_command,
-        on_draw_item: hooks.on_draw_item,
-        on_timer: hooks.on_timer,
-        closed: false,
-    });
+        font: RefCell::new(font),
+        dpi: Cell::new(dpi),
+        tip,
+        width_dip,
+        height_dip,
+        controls: builder.controls,
+        tips: builder.tips,
+        on_ok: RefCell::new(hooks.on_ok),
+        on_command: RefCell::new(hooks.on_command),
+        on_draw_item: RefCell::new(hooks.on_draw_item),
+        on_timer: RefCell::new(hooks.on_timer),
+        closed: Cell::new(false),
+    };
     let ptr_val = ptr::from_ref(&state).expose_provenance().cast_signed();
     // SAFETY: `state` outlives `window` because we clear user-data and destroy `window` before returning.
     unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, ptr_val) };
@@ -368,7 +531,7 @@ fn run_modal(
 
     let mut msg = MSG::default();
     let mut quit_code: Option<i32> = None;
-    while !state.borrow().closed {
+    while !state.closed.get() {
         // SAFETY: standard thread message pump.
         let status = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
         if status <= 0 {
@@ -393,7 +556,7 @@ fn run_modal(
     }
     // SAFETY: clears user-data before `state` drops.
     unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, 0) };
-    if !state.borrow().closed {
+    if !state.closed.get() {
         // SAFETY: ensures the modal window is destroyed if the loop exited early.
         let _ = unsafe { DestroyWindow(window) };
     }
@@ -415,45 +578,39 @@ pub(crate) fn about(shell: &Rc<Shell>) {
          this window. Next connection: {}.",
         shell.engine.get().label()
     );
-    run_modal(shell, "About", 360.0, 200.0, false, |window, dpi, font, _| {
-        winui::create_control(
-            window,
+    run_modal(shell, "About", 360.0, 200.0, false, |modal| {
+        modal.control(
             w!("STATIC"),
             TITLE,
             WINDOW_STYLE(SS_LEFT.0) | WS_VISIBLE,
             WINDOW_EX_STYLE::default(),
-            scale(16.0, dpi),
-            scale(16.0, dpi),
-            scale(328.0, dpi),
-            scale(18.0, dpi),
+            16.0,
+            16.0,
+            328.0,
+            18.0,
             0,
-            Some(font),
         )?;
-        winui::create_control(
-            window,
+        modal.control(
             w!("STATIC"),
             &version,
             WINDOW_STYLE(SS_LEFT.0) | WS_VISIBLE,
             WINDOW_EX_STYLE::default(),
-            scale(16.0, dpi),
-            scale(38.0, dpi),
-            scale(328.0, dpi),
-            scale(18.0, dpi),
+            16.0,
+            38.0,
+            328.0,
+            18.0,
             0,
-            Some(font),
         )?;
-        winui::create_control(
-            window,
+        modal.control(
             w!("STATIC"),
             &body,
             WINDOW_STYLE(SS_LEFT.0) | WS_VISIBLE,
             WINDOW_EX_STYLE::default(),
-            scale(16.0, dpi),
-            scale(66.0, dpi),
-            scale(328.0, dpi),
-            scale(64.0, dpi),
+            16.0,
+            66.0,
+            328.0,
+            64.0,
             0,
-            Some(font),
         )?;
         Ok(ModalHooks::default())
     });
@@ -482,20 +639,18 @@ pub(crate) fn help(shell: &Rc<Shell>) {
             158.0,
         ),
     ];
-    run_modal(shell, "Help", 400.0, 270.0, false, |window, dpi, font, _| {
+    run_modal(shell, "Help", 400.0, 270.0, false, |modal| {
         for (paragraph, top) in PARAGRAPHS {
-            winui::create_control(
-                window,
+            modal.control(
                 w!("STATIC"),
                 paragraph,
                 WINDOW_STYLE(SS_LEFT.0) | WS_VISIBLE,
                 WINDOW_EX_STYLE::default(),
-                scale(16.0, dpi),
-                scale(top, dpi),
-                scale(368.0, dpi),
-                scale(44.0, dpi),
+                16.0,
+                top,
+                368.0,
+                44.0,
                 0,
-                Some(font),
             )?;
         }
         Ok(ModalHooks::default())
@@ -516,41 +671,32 @@ pub(crate) fn connection_info(shell: &Rc<Shell>, details: String) {
             format!("{details}\n\nLast reported network status:\n{measurements}")
         }
     };
-    run_modal(
-        shell,
-        "Connection information",
-        440.0,
-        300.0,
-        false,
-        |window, dpi, font, _| {
-            let initial = format_text();
-            let label = winui::create_control(
-                window,
-                w!("STATIC"),
-                &initial,
-                WINDOW_STYLE(SS_LEFT.0) | WS_VISIBLE,
-                WINDOW_EX_STYLE::default(),
-                scale(16.0, dpi),
-                scale(16.0, dpi),
-                scale(408.0, dpi),
-                scale(210.0, dpi),
-                0,
-                Some(font),
-            )?;
-            let mut last = initial;
-            Ok(ModalHooks {
-                on_timer: Box::new(move |_| {
-                    let current = format_text();
-                    if current != last {
-                        winui::set_text(label, &current);
-                        last = current;
-                    }
-                }),
-                timer_ms: Some(250),
-                ..ModalHooks::default()
-            })
-        },
-    );
+    run_modal(shell, "Connection information", 440.0, 300.0, false, |modal| {
+        let initial = format_text();
+        let label = modal.control(
+            w!("STATIC"),
+            &initial,
+            WINDOW_STYLE(SS_LEFT.0) | WS_VISIBLE,
+            WINDOW_EX_STYLE::default(),
+            16.0,
+            16.0,
+            408.0,
+            210.0,
+            0,
+        )?;
+        let mut last = initial;
+        Ok(ModalHooks {
+            on_timer: Box::new(move |_| {
+                let current = format_text();
+                if current != last {
+                    winui::set_text(label, &current);
+                    last = current;
+                }
+            }),
+            timer_ms: Some(250),
+            ..ModalHooks::default()
+        })
+    });
 }
 
 pub(crate) fn audio_settings(shell: &Rc<Shell>) {
@@ -566,9 +712,8 @@ pub(crate) fn audio_settings(shell: &Rc<Shell>) {
     let initial_capture = shell.form.audio_capture.get();
     let shell_ok = Rc::clone(shell);
 
-    run_modal(shell, "Remote Audio", 360.0, 220.0, true, |window, dpi, font, _| {
-        let combo = winui::create_control(
-            window,
+    run_modal(shell, "Remote Audio", 360.0, 220.0, true, |modal| {
+        let combo = modal.control(
             w!("COMBOBOX"),
             "",
             WINDOW_STYLE(u32::try_from(CBS_DROPDOWNLIST | CBS_HASSTRINGS | CBS_OWNERDRAWFIXED).unwrap_or(0))
@@ -577,56 +722,49 @@ pub(crate) fn audio_settings(shell: &Rc<Shell>) {
                 | WS_CLIPSIBLINGS
                 | WS_VISIBLE,
             WINDOW_EX_STYLE::default(),
-            scale(16.0, dpi),
-            scale(34.0, dpi),
-            scale(328.0, dpi),
-            scale(120.0, dpi),
+            16.0,
+            34.0,
+            328.0,
+            120.0,
             ID_PLAYBACK,
-            Some(font),
         )?;
         winui::combo_fill_str(combo, &LABELS);
         winui::combo_set_sel(combo, initial_sel);
 
-        let recording = winui::create_control(
-            window,
+        let recording = modal.control(
             w!("BUTTON"),
             "Record from this computer",
             WINDOW_STYLE(u32::try_from(BS_AUTOCHECKBOX).unwrap_or(3)) | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VISIBLE,
             WINDOW_EX_STYLE::default(),
-            scale(16.0, dpi),
-            scale(106.0, dpi),
-            scale(320.0, dpi),
-            scale(20.0, dpi),
+            16.0,
+            106.0,
+            320.0,
+            20.0,
             201,
-            Some(font),
         )?;
         winui::set_checked(recording, initial_capture);
 
-        winui::create_control(
-            window,
+        modal.control(
             w!("BUTTON"),
             "Remote audio playback",
             WINDOW_STYLE(u32::try_from(BS_GROUPBOX).unwrap_or(7)) | WS_CLIPSIBLINGS | WS_VISIBLE,
             WINDOW_EX_STYLE::default(),
-            scale(8.0, dpi),
-            scale(10.0, dpi),
-            scale(344.0, dpi),
-            scale(66.0, dpi),
+            8.0,
+            10.0,
+            344.0,
+            66.0,
             0,
-            Some(font),
         )?;
-        winui::create_control(
-            window,
+        modal.control(
             w!("BUTTON"),
             "Remote audio recording",
             WINDOW_STYLE(u32::try_from(BS_GROUPBOX).unwrap_or(7)) | WS_CLIPSIBLINGS | WS_VISIBLE,
             WINDOW_EX_STYLE::default(),
-            scale(8.0, dpi),
-            scale(86.0, dpi),
-            scale(344.0, dpi),
-            scale(52.0, dpi),
+            8.0,
+            86.0,
+            344.0,
+            52.0,
             0,
-            Some(font),
         )?;
 
         let mut last_valid = initial_sel;
@@ -642,7 +780,7 @@ pub(crate) fn audio_settings(shell: &Rc<Shell>) {
                     }
                 }
             }),
-            on_draw_item: Box::new(move |item| {
+            on_draw_item: Box::new(move |item, dpi| {
                 if item.CtlID != u32::from(ID_PLAYBACK) {
                     return false;
                 }
@@ -703,82 +841,56 @@ pub(crate) fn more_devices(shell: &Rc<Shell>) {
     let init_ports = shell.form.redirect_ports.get();
     let init_drives = shell.form.redirect_drives.get();
 
-    run_modal(
-        shell,
-        "Local Devices and Resources",
-        360.0,
-        250.0,
-        true,
-        |window, dpi, font, tip| {
-            winui::create_control(
-                window,
-                w!("STATIC"),
-                "Share these with the remote session:",
-                WINDOW_STYLE(SS_LEFT.0) | WS_VISIBLE,
+    run_modal(shell, "Local Devices and Resources", 360.0, 250.0, true, |modal| {
+        modal.control(
+            w!("STATIC"),
+            "Share these with the remote session:",
+            WINDOW_STYLE(SS_LEFT.0) | WS_VISIBLE,
+            WINDOW_EX_STYLE::default(),
+            16.0,
+            12.0,
+            328.0,
+            18.0,
+            0,
+        )?;
+        let mut make_check = |label: &str, top: f64, enabled: bool, id: u16| -> windows_core::Result<HWND> {
+            let hwnd = modal.control(
+                w!("BUTTON"),
+                label,
+                WINDOW_STYLE(u32::try_from(BS_AUTOCHECKBOX).unwrap_or(3)) | WS_TABSTOP | WS_VISIBLE,
                 WINDOW_EX_STYLE::default(),
-                scale(16.0, dpi),
-                scale(12.0, dpi),
-                scale(328.0, dpi),
-                scale(18.0, dpi),
-                0,
-                Some(font),
+                24.0,
+                top,
+                312.0,
+                20.0,
+                id,
             )?;
-            let make_check = |label: &str, top: f64, enabled: bool, id: u16| -> windows_core::Result<HWND> {
-                let x = scale(24.0, dpi);
-                let y = scale(top, dpi);
-                let w = scale(312.0, dpi);
-                let h = scale(20.0, dpi);
-                let hwnd = winui::create_control(
-                    window,
-                    w!("BUTTON"),
-                    label,
-                    WINDOW_STYLE(u32::try_from(BS_AUTOCHECKBOX).unwrap_or(3)) | WS_TABSTOP | WS_VISIBLE,
-                    WINDOW_EX_STYLE::default(),
-                    x,
-                    y,
-                    w,
-                    h,
-                    id,
-                    Some(font),
-                )?;
-                if !enabled {
-                    winui::set_enabled(hwnd, false);
-                    winui::tooltip_add_rect(
-                        tip,
-                        window,
-                        usize::from(id),
-                        RECT {
-                            left: x,
-                            top: y,
-                            right: x + w,
-                            bottom: y + h,
-                        },
-                        UNSUPPORTED_TIP,
-                    );
-                }
-                Ok(hwnd)
-            };
-            let smart_cards = make_check("Smart cards", 38.0, true, 300)?;
-            let ports = make_check("Ports", 62.0, true, 301)?;
-            let drives = make_check("Drives", 86.0, true, 302)?;
-            let _ = make_check("Video capture devices", 110.0, false, 303)?;
-            let _ = make_check("Other plug and play devices", 134.0, false, 304)?;
+            if !enabled {
+                winui::set_enabled(hwnd, false);
+                modal.tip_rect(usize::from(id), 24.0, top, 312.0, 20.0, UNSUPPORTED_TIP);
+            }
+            Ok(hwnd)
+        };
+        let smart_cards = make_check("Smart cards", 38.0, true, 300)?;
+        let ports = make_check("Ports", 62.0, true, 301)?;
+        let drives = make_check("Drives", 86.0, true, 302)?;
+        let _ = make_check("Video capture devices", 110.0, false, 303)?;
+        let _ = make_check("Other plug and play devices", 134.0, false, 304)?;
 
-            winui::set_checked(smart_cards, init_smart);
-            winui::set_checked(ports, init_ports);
-            winui::set_checked(drives, init_drives);
+        winui::set_checked(smart_cards, init_smart);
+        winui::set_checked(ports, init_ports);
+        winui::set_checked(drives, init_drives);
 
-            Ok(ModalHooks {
-                on_ok: Box::new(move |_| {
-                    shell_ok.form.redirect_smart_cards.set(winui::is_checked(smart_cards));
-                    shell_ok.form.redirect_ports.set(winui::is_checked(ports));
-                    shell_ok.form.redirect_drives.set(winui::is_checked(drives));
-                    true
-                }),
-                ..ModalHooks::default()
-            })
-        },
-    );
+        Ok(ModalHooks {
+            on_ok: Box::new(move |_| {
+                shell_ok.form.redirect_smart_cards.set(winui::is_checked(smart_cards));
+                shell_ok.form.redirect_ports.set(winui::is_checked(ports));
+                shell_ok.form.redirect_drives.set(winui::is_checked(drives));
+                true
+            }),
+            ..ModalHooks::default()
+        })
+    });
 }
 
 pub(crate) fn gateway_settings(shell: &Rc<Shell>) {
@@ -790,113 +902,83 @@ pub(crate) fn gateway_settings(shell: &Rc<Shell>) {
     let init_enabled = shell.form.gateway_usage.get();
     let init_host = shell.form.gateway_host.borrow().clone();
 
-    run_modal(
-        shell,
-        "Gateway Settings",
-        360.0,
-        200.0,
-        true,
-        |window, dpi, font, tip| {
-            let enable = winui::create_control(
-                window,
-                w!("BUTTON"),
-                "Use a gateway server",
-                WINDOW_STYLE(u32::try_from(BS_AUTOCHECKBOX).unwrap_or(3)) | WS_TABSTOP | WS_VISIBLE,
-                WINDOW_EX_STYLE::default(),
-                scale(16.0, dpi),
-                scale(14.0, dpi),
-                scale(328.0, dpi),
-                scale(20.0, dpi),
-                ID_ENABLE,
-                Some(font),
-            )?;
-            winui::set_checked(enable, init_enabled);
+    run_modal(shell, "Gateway Settings", 360.0, 200.0, true, |modal| {
+        let enable = modal.control(
+            w!("BUTTON"),
+            "Use a gateway server",
+            WINDOW_STYLE(u32::try_from(BS_AUTOCHECKBOX).unwrap_or(3)) | WS_TABSTOP | WS_VISIBLE,
+            WINDOW_EX_STYLE::default(),
+            16.0,
+            14.0,
+            328.0,
+            20.0,
+            ID_ENABLE,
+        )?;
+        winui::set_checked(enable, init_enabled);
 
-            winui::create_control(
-                window,
-                w!("STATIC"),
-                "Server name:",
-                WINDOW_STYLE(SS_LEFT.0) | WS_VISIBLE,
-                WINDOW_EX_STYLE::default(),
-                scale(16.0, dpi),
-                scale(42.0, dpi),
-                scale(328.0, dpi),
-                scale(18.0, dpi),
-                0,
-                Some(font),
-            )?;
-            let host = winui::create_control(
-                window,
-                w!("EDIT"),
-                &init_host,
-                WINDOW_STYLE(u32::try_from(ES_AUTOHSCROLL).unwrap_or(0)) | WS_TABSTOP | WS_VISIBLE,
-                WS_EX_CLIENTEDGE,
-                scale(16.0, dpi),
-                scale(62.0, dpi),
-                scale(328.0, dpi),
-                scale(22.0, dpi),
-                ID_HOST,
-                Some(font),
-            )?;
-            winui::set_enabled(host, init_enabled);
+        modal.control(
+            w!("STATIC"),
+            "Server name:",
+            WINDOW_STYLE(SS_LEFT.0) | WS_VISIBLE,
+            WINDOW_EX_STYLE::default(),
+            16.0,
+            42.0,
+            328.0,
+            18.0,
+            0,
+        )?;
+        let host = modal.control(
+            w!("EDIT"),
+            &init_host,
+            WINDOW_STYLE(u32::try_from(ES_AUTOHSCROLL).unwrap_or(0)) | WS_TABSTOP | WS_VISIBLE,
+            WS_EX_CLIENTEDGE,
+            16.0,
+            62.0,
+            328.0,
+            22.0,
+            ID_HOST,
+        )?;
+        winui::set_enabled(host, init_enabled);
 
-            let ux = scale(16.0, dpi);
-            let uy = scale(94.0, dpi);
-            let uw = scale(328.0, dpi);
-            let uh = scale(20.0, dpi);
-            let unsupported = winui::create_control(
-                window,
-                w!("BUTTON"),
-                "Use the gateway account for the remote computer",
-                WINDOW_STYLE(u32::try_from(BS_AUTOCHECKBOX).unwrap_or(3)) | WS_TABSTOP | WS_VISIBLE,
-                WINDOW_EX_STYLE::default(),
-                ux,
-                uy,
-                uw,
-                uh,
-                ID_UNSUPPORTED,
-                Some(font),
-            )?;
-            winui::set_enabled(unsupported, false);
-            winui::tooltip_add_rect(
-                tip,
-                window,
-                usize::from(ID_UNSUPPORTED),
-                RECT {
-                    left: ux,
-                    top: uy,
-                    right: ux + uw,
-                    bottom: uy + uh,
-                },
-                UNSUPPORTED_TIP,
-            );
+        let unsupported = modal.control(
+            w!("BUTTON"),
+            "Use the gateway account for the remote computer",
+            WINDOW_STYLE(u32::try_from(BS_AUTOCHECKBOX).unwrap_or(3)) | WS_TABSTOP | WS_VISIBLE,
+            WINDOW_EX_STYLE::default(),
+            16.0,
+            94.0,
+            328.0,
+            20.0,
+            ID_UNSUPPORTED,
+        )?;
+        winui::set_enabled(unsupported, false);
+        modal.tip_rect(usize::from(ID_UNSUPPORTED), 16.0, 94.0, 328.0, 20.0, UNSUPPORTED_TIP);
 
-            Ok(ModalHooks {
-                on_command: Box::new(move |_, id, code| {
-                    if id == ID_ENABLE && code == u16::try_from(BN_CLICKED).unwrap_or(0) {
-                        winui::set_enabled(host, winui::is_checked(enable));
-                    }
-                }),
-                on_ok: Box::new(move |modal_hwnd| {
-                    let enabled = winui::is_checked(enable);
-                    let name = winui::get_text(host).unwrap_or_default().trim().to_owned();
-                    if enabled && !is_valid_server_name(&name) {
-                        show_over(
-                            modal_hwnd,
-                            "Type the name or address of the gateway server.",
-                            MB_OK | MB_ICONERROR,
-                        );
-                        winui::set_text(host, &name);
-                        // SAFETY: `host` is a live edit control belonging to this modal.
-                        let _ = unsafe { SetFocus(Some(host)) };
-                        return false;
-                    }
-                    shell_ok.form.gateway_usage.set(enabled);
-                    *shell_ok.form.gateway_host.borrow_mut() = name;
-                    true
-                }),
-                ..ModalHooks::default()
-            })
-        },
-    );
+        Ok(ModalHooks {
+            on_command: Box::new(move |_, id, code| {
+                if id == ID_ENABLE && code == u16::try_from(BN_CLICKED).unwrap_or(0) {
+                    winui::set_enabled(host, winui::is_checked(enable));
+                }
+            }),
+            on_ok: Box::new(move |modal_hwnd| {
+                let enabled = winui::is_checked(enable);
+                let name = winui::get_text(host).unwrap_or_default().trim().to_owned();
+                if enabled && !is_valid_server_name(&name) {
+                    show_over(
+                        modal_hwnd,
+                        "Type the name or address of the gateway server.",
+                        MB_OK | MB_ICONERROR,
+                    );
+                    winui::set_text(host, &name);
+                    // SAFETY: `host` is a live edit control belonging to this modal.
+                    let _ = unsafe { SetFocus(Some(host)) };
+                    return false;
+                }
+                shell_ok.form.gateway_usage.set(enabled);
+                *shell_ok.form.gateway_host.borrow_mut() = name;
+                true
+            }),
+            ..ModalHooks::default()
+        })
+    });
 }

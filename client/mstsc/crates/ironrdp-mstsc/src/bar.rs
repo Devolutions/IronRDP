@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED, WM_MOUSELEAVE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CANCEL, VK_CONTROL, VK_ESCAPE,
-    VK_MENU, VK_PAUSE, VK_SHIFT, VK_TAB,
+    VK_MENU, VK_PAUSE, VK_RETURN, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -43,6 +43,7 @@ const ID_QUALITY: u16 = 2001;
 const ID_MINIMIZE: u16 = 2002;
 const ID_RESTORE: u16 = 2003;
 const ID_CLOSE: u16 = 2004;
+const BUTTON_IDS: [u16; 5] = [ID_PIN, ID_QUALITY, ID_MINIMIZE, ID_RESTORE, ID_CLOSE];
 
 const END_PANEL: i32 = 8;
 const GEOMETRY_PREFERENCE: &str = "ConnectionBarGeometry";
@@ -655,14 +656,15 @@ impl Bar {
                     BarGlyph::Pin
                 },
                 fg_argb,
+                bg_argb,
             ),
             1 => {
                 let level = self.network.get().map_or(0, |status| status.quality);
-                art::draw_quality_glyph(item.hDC, icon_rect, level, fg_argb);
+                art::draw_quality_glyph(item.hDC, icon_rect, level, fg_argb, bg_argb);
             }
-            2 => art::draw_bar_glyph(item.hDC, icon_rect, BarGlyph::Minimize, fg_argb),
-            3 => art::draw_bar_glyph(item.hDC, icon_rect, BarGlyph::Restore, fg_argb),
-            4 => art::draw_bar_glyph(item.hDC, icon_rect, BarGlyph::Close, fg_argb),
+            2 => art::draw_bar_glyph(item.hDC, icon_rect, BarGlyph::Minimize, fg_argb, bg_argb),
+            3 => art::draw_bar_glyph(item.hDC, icon_rect, BarGlyph::Restore, fg_argb, bg_argb),
+            4 => art::draw_bar_glyph(item.hDC, icon_rect, BarGlyph::Close, fg_argb, bg_argb),
             _ => {}
         }
 
@@ -747,6 +749,17 @@ impl Bar {
                 if visible && win::is_enabled(button) {
                     let _ = self.focus_button(index);
                     break;
+                }
+            }
+            return Action::Handled;
+        }
+        if vkey == VK_RETURN.0 {
+            let index = self.current.get();
+            if let (Some(&button), Some(&id)) = (self.buttons.get(index), BUTTON_IDS.get(index)) {
+                // SAFETY: querying visibility of our own live button.
+                let visible = unsafe { IsWindowVisible(button) }.as_bool();
+                if visible && win::is_enabled(button) {
+                    return self.on_command(id, u16::try_from(BN_CLICKED).unwrap_or(0));
                 }
             }
             return Action::Handled;
