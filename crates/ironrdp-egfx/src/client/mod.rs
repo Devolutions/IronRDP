@@ -112,7 +112,9 @@ const MAX_RFX_CLIPPING_WORK: usize = 1 << 20;
 const VERSION_12_FAMILY: core::ops::RangeInclusive<u32> = 0x000C_0000..=0x000C_FFFF;
 
 /// Max capacity to keep for decompressed buffer when cleared.
-const MAX_DECOMPRESSED_BUFFER_CAPACITY: usize = 16384; // 16 KiB
+///
+/// Enough for a full-screen update, which would otherwise spend longer on fresh memory than on decompressing.
+const MAX_DECOMPRESSED_BUFFER_CAPACITY: usize = 8 << 20; // 8 MiB
 
 /// Upper bound on the decoders the client holds from [`GraphicsPipelineClient::with_h264_decoder_factory`].
 /// Each surface sending H.264 costs a decoder, and a server can create surfaces freely.
@@ -459,6 +461,14 @@ pub trait GraphicsPipelineHandler: Send {
     /// This is the primary output path. The `update` contains the
     /// surface ID, destination rectangle, and RGBA pixel data.
     fn on_bitmap_updated(&mut self, _update: &BitmapUpdate) {}
+
+    /// Whether [`Self::on_bitmap_updated`] has to be called for every update.
+    ///
+    /// A handler that only draws the client's output can return `false`. An update can then be decoded
+    /// straight into its surface, which saves a large one the bitmap that this handler ignores.
+    fn needs_bitmap_updates(&self) -> bool {
+        true
+    }
 
     /// Called when a logical frame is complete
     ///
@@ -2496,9 +2506,18 @@ impl GraphicsPipelineClient {
         let dest_width = dest_rect.right - dest_rect.left;
         let dest_height = dest_rect.bottom - dest_rect.top;
 
-        let bgra = self
-            .clearcodec_decoder
-            .get_or_insert_with(ClearCodecDecoder::new)
+        let decoder = self.clearcodec_decoder.get_or_insert_with(ClearCodecDecoder::new);
+        if !self.handler.needs_bitmap_updates()
+            && decoder
+                .decode_in_place(bitmap_data, dest_width, dest_height, || {
+                    self.compositor.paint_in_place(surface_id, dest_rect)
+                })
+                .map_err(|e| pdu_other_err!("ClearCodec decode", source: e))?
+        {
+            return Ok(());
+        }
+
+        let bgra = decoder
             .decode(bitmap_data, dest_width, dest_height)
             .map_err(|e| pdu_other_err!("ClearCodec decode", source: e))?;
 

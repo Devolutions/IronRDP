@@ -1,5 +1,5 @@
-//! RemoteFX (`RDPGFX_CODECID_CAVIDEO`) and Alpha (`RDPGFX_CODECID_ALPHA`) commands through the
-//! client, from encoded PDU to composited output.
+//! RemoteFX (`RDPGFX_CODECID_CAVIDEO`), Alpha (`RDPGFX_CODECID_ALPHA`) and ClearCodec
+//! (`RDPGFX_CODECID_CLEARCODEC`) commands through the client, from encoded PDU to composited output.
 
 use std::sync::{Arc, Mutex};
 
@@ -8,17 +8,20 @@ use ironrdp_dvc::DvcProcessor as _;
 use ironrdp_egfx::client::{BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler};
 use ironrdp_egfx::pdu::{
     CapabilitiesConfirmPdu, CapabilitiesV8Flags, CapabilitySet, Codec1Type, CreateSurfacePdu, EndFramePdu, GfxPdu,
-    MapSurfaceToOutputPdu, PixelFormat, ResetGraphicsPdu, StartFramePdu, Timestamp, WireToSurface1Pdu,
+    MapSurfaceToOutputPdu, PixelFormat, Point, ResetGraphicsPdu, StartFramePdu, SurfaceToSurfacePdu, Timestamp,
+    WireToSurface1Pdu,
 };
 use ironrdp_graphics::color_conversion::to_64x64_ycbcr_tile;
 use ironrdp_graphics::image_processing::PixelFormat as ImagePixelFormat;
 use ironrdp_graphics::rfx_encode_component;
 use ironrdp_graphics::zgfx::wrap_uncompressed;
+use ironrdp_pdu::codecs::clearcodec::{FLAG_CACHE_RESET, FLAG_GLYPH_INDEX, RgbRunSegment, encode_residual_layer};
 use ironrdp_pdu::codecs::rfx::{
     Block, ChannelsPdu, CodecChannel, CodecVersionsPdu, ContextPdu, EntropyAlgorithm, FrameBeginPdu, FrameEndPdu,
     OperatingMode, Quant, RegionPdu, RfxChannel, RfxRectangle, SyncPdu, Tile, TileSetPdu,
 };
 use ironrdp_pdu::geometry::ExclusiveRectangle;
+use proptest::prelude::*;
 
 // ============================================================================
 // Helpers
@@ -65,7 +68,12 @@ fn rect(left: u16, top: u16, right: u16, bottom: u16) -> ExclusiveRectangle {
 /// A client with surface 1 of `width` x `height` mapped at the output origin.
 fn client_with_surface(width: u16, height: u16) -> (GraphicsPipelineClient, Updates) {
     let updates = Updates::default();
-    let mut client = GraphicsPipelineClient::new(Box::new(updates.clone()), None);
+    let client = client_drawing_to(Box::new(updates.clone()), width, height);
+    (client, updates)
+}
+
+fn client_drawing_to(handler: Box<dyn GraphicsPipelineHandler>, width: u16, height: u16) -> GraphicsPipelineClient {
+    let mut client = GraphicsPipelineClient::new(handler, None);
     send(
         &mut client,
         GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&CapabilitySet::V8 {
@@ -97,7 +105,7 @@ fn client_with_surface(width: u16, height: u16) -> (GraphicsPipelineClient, Upda
             output_origin_y: 0,
         }),
     );
-    (client, updates)
+    client
 }
 
 /// Run `commands` inside one frame and return the whole output as RGBA, composed from the
@@ -733,4 +741,233 @@ fn an_alpha_command_with_a_bad_signature_is_dropped() {
 
     assert_eq!(client.dropped_updates(), 1);
     assert_eq!(pixel(&output, 2, 1, 0), [1, 2, 3, 255]);
+}
+
+// ============================================================================
+// ClearCodec
+// ============================================================================
+
+/// Draws the client's output only, so its updates may be decoded straight into the surface.
+struct OutputOnly(Updates);
+
+impl GraphicsPipelineHandler for OutputOnly {
+    fn on_bitmap_updated(&mut self, update: &BitmapUpdate) {
+        self.0.on_bitmap_updated(update);
+    }
+
+    fn needs_bitmap_updates(&self) -> bool {
+        false
+    }
+}
+
+fn clearcodec_stream(flags: u8, glyph_index: Option<u16>, layers: [&[u8]; 3]) -> Vec<u8> {
+    let mut stream = vec![flags, 0];
+    if let Some(index) = glyph_index {
+        stream.extend(index.to_le_bytes());
+    }
+    for layer in layers {
+        stream.extend(u32::try_from(layer.len()).unwrap().to_le_bytes());
+    }
+    stream.extend(layers.concat());
+    stream
+}
+
+/// One band of columns from `x` on, `rows` high from `y` on.
+fn clearcodec_band(x: u16, y: u16, rows: u16, columns: &[Vec<u8>]) -> Vec<u8> {
+    let last = x + u16::try_from(columns.len()).unwrap() - 1;
+    let mut band = Vec::new();
+    for edge in [x, last, y, y + rows - 1] {
+        band.extend(edge.to_le_bytes());
+    }
+    band.extend([10, 20, 30]); // background
+    band.extend(columns.concat());
+    band
+}
+
+fn short_column_hit(index: u16, y_on: u8) -> Vec<u8> {
+    let mut column = (0x4000 | index).to_le_bytes().to_vec();
+    column.push(y_on);
+    column
+}
+
+fn short_column_miss(y_on: u8, pixels: &[[u8; 3]]) -> Vec<u8> {
+    let y_off = y_on + u8::try_from(pixels.len()).unwrap();
+    let mut column = vec![y_on, y_off];
+    column.extend(pixels.concat());
+    column
+}
+
+#[test]
+fn an_invalid_clearcodec_update_changes_nothing_when_decoded_in_place() {
+    // oracle: a dropped update must leave the surface as the update before it left it
+    let updates = Updates::default();
+    let mut client = client_drawing_to(Box::new(OutputOnly(updates.clone())), 8, 8);
+    let run = |run_length| {
+        encode_residual_layer(&[RgbRunSegment {
+            blue: 1,
+            green: 2,
+            red: 3,
+            run_length,
+        }])
+    };
+    let whole = rect(0, 0, 8, 8);
+    let good = clearcodec_stream(0, None, [&run(64), &[], &[]]);
+    let before = render_frame(
+        &mut client,
+        8,
+        8,
+        vec![wire(Codec1Type::ClearCodec, whole.clone(), good)],
+    );
+    assert_eq!(before, [3, 2, 1, 0xFF].repeat(64));
+
+    let truncated_run = [run(10), vec![9, 9, 9, 0xFF]].concat();
+    let past_the_band = clearcodec_band(0, 0, 4, &[short_column_miss(0, &[[7; 3]; 3]), short_column_hit(0, 2)]);
+    let invalid = [
+        clearcodec_stream(0, None, [&truncated_run, &[], &[]]),
+        clearcodec_stream(FLAG_CACHE_RESET, None, [&run(5), &past_the_band, &[]]),
+        clearcodec_stream(0, None, [&run(5), &past_the_band[..14], &[]]),
+        clearcodec_stream(0, None, [&run(5), &[], &[0; 13]]),
+    ];
+    let count = u64::try_from(invalid.len()).unwrap();
+    let commands = invalid.map(|stream| wire(Codec1Type::ClearCodec, whole.clone(), stream));
+    let dropped = render_frame(&mut client, 8, 8, commands.to_vec());
+
+    assert_eq!(client.dropped_updates(), count);
+    assert_eq!(dropped, vec![0; 8 * 8 * 4], "no output for updates that failed");
+    let repainted = render_frame(&mut client, 8, 8, vec![repaint(8, 8)]);
+    assert_eq!(repainted, before);
+    assert!(
+        updates.0.lock().unwrap().is_empty(),
+        "every update was decoded in place"
+    );
+}
+
+/// Marks a surface as changed without changing it, to read it through the output.
+fn repaint(width: u16, height: u16) -> GfxPdu {
+    GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
+        source_surface_id: 1,
+        destination_surface_id: 1,
+        source_rectangle: rect(0, 0, width, height),
+        destination_points: vec![Point { x: 0, y: 0 }],
+    })
+}
+
+/// A ClearCodec column whose references point at the few cache slots these streams fill, and
+/// sometimes start too low for their band.
+fn clearcodec_column() -> impl Strategy<Value = Vec<u8>> {
+    prop_oneof![
+        (0..30u16).prop_map(|index| (0x8000 | index).to_le_bytes().to_vec()),
+        (0..30u16, 0..8u8).prop_map(|(index, y_on)| short_column_hit(index, y_on)),
+        (0..4u8, proptest::collection::vec(any::<[u8; 3]>(), 0..4))
+            .prop_map(|(y_on, pixels)| short_column_miss(y_on, &pixels)),
+    ]
+}
+
+/// A small subcodec region, which some of the rectangles are too small for.
+fn clearcodec_region() -> impl Strategy<Value = Vec<u8>> {
+    let place = (0..12u16, 0..12u16, 1..9u16, 1..9u16);
+    let bytes = proptest::collection::vec(any::<u8>(), 8 * 8 * 3);
+    let runs = proptest::collection::vec((0..3u8, 0..40u8), 1..6);
+    (place, 0..3u8, bytes, runs).prop_map(|((x, y, width, height), codec, bytes, runs)| {
+        let len = usize::from(width) * usize::from(height);
+        let data = match codec {
+            0 => bytes[..len * 3].to_vec(),
+            // NSCodec with planes of one value each: a run, then the last four bytes as they are.
+            // Regions of fewer than 14 pixels take less space raw, so they are rejected.
+            1 => {
+                let run = u8::try_from(len.saturating_sub(6)).unwrap();
+                let encoded = |value: u8| [value, value, run, value, value, value, value];
+                let mut data = [7u32, 7, 7, 0].map(u32::to_le_bytes).concat();
+                data.extend([1, 0, 0, 0]); // no color loss, no chroma subsampling
+                data.extend([bytes[0], bytes[1], bytes[2]].map(encoded).concat());
+                data
+            }
+            // RLEX with three colors, so two bits of stop index and six of suite depth.
+            _ => {
+                let mut data = vec![3];
+                data.extend(&bytes[..9]);
+                for (stop, run) in runs {
+                    data.extend([stop, run]);
+                }
+                data
+            }
+        };
+        let mut region = Vec::new();
+        for field in [x, y, width, height] {
+            region.extend(field.to_le_bytes());
+        }
+        region.extend(u32::try_from(data.len()).unwrap().to_le_bytes());
+        region.push(codec);
+        region.extend(data);
+        region
+    })
+}
+
+fn clearcodec_update() -> impl Strategy<Value = GfxPdu> {
+    let residual = proptest::collection::vec((any::<[u8; 3]>(), 0..700u32), 0..12).prop_map(|runs| {
+        let runs: Vec<_> = runs
+            .into_iter()
+            .map(|([blue, green, red], run_length)| RgbRunSegment {
+                blue,
+                green,
+                red,
+                run_length,
+            })
+            .collect();
+        encode_residual_layer(&runs)
+    });
+    let band = (
+        0..40u16,
+        0..40u16,
+        7..12u16,
+        proptest::collection::vec(clearcodec_column(), 1..12),
+    )
+        .prop_map(|(x, y, rows, columns)| clearcodec_band(x, y, rows, &columns));
+    let bands = proptest::collection::vec(band, 0..4).prop_map(|bands| bands.concat());
+    let subcodecs = proptest::collection::vec(clearcodec_region(), 0..3).prop_map(|regions| regions.concat());
+    let glyph = prop_oneof![4 => Just(None), 1 => (0..4u16).prop_map(Some)];
+    // Partly outside the 48x40 surface.
+    let area = (0..44u16, 0..36u16, 1..48u16, 1..40u16).prop_map(|(x, y, w, h)| rect(x, y, x + w, y + h));
+    let damage = prop_oneof![
+        3 => Just(None),
+        1 => any::<(proptest::sample::Index, Option<u8>)>().prop_map(Some),
+    ];
+    (any::<bool>(), glyph, residual, bands, subcodecs, area, damage).prop_map(
+        |(reset, glyph, residual, bands, subcodecs, area, damage)| {
+            let mut flags = if reset { FLAG_CACHE_RESET } else { 0 };
+            if glyph.is_some() {
+                flags |= FLAG_GLYPH_INDEX;
+            }
+            let mut stream = clearcodec_stream(flags, glyph, [&residual, &bands, &subcodecs]);
+            match damage {
+                Some((at, Some(byte))) => {
+                    let at = at.index(stream.len());
+                    stream[at] = byte;
+                }
+                Some((at, None)) => stream.truncate(at.index(stream.len())),
+                None => {}
+            }
+            wire(Codec1Type::ClearCodec, area, stream)
+        },
+    )
+}
+
+proptest! {
+    /// oracle: differential, against the bitmaps decoded for a handler that needs them
+    #[test]
+    fn clearcodec_decoded_in_place_draws_the_same_pixels(
+        updates in proptest::collection::vec(clearcodec_update(), 1..20),
+    ) {
+        let (mut apart, _) = client_with_surface(48, 40);
+        let mut in_place = client_drawing_to(Box::new(OutputOnly(Updates::default())), 48, 40);
+        for update in updates {
+            let expected = render_frame(&mut apart, 48, 40, vec![update.clone()]);
+            let actual = render_frame(&mut in_place, 48, 40, vec![update]);
+            prop_assert_eq!(actual, expected);
+            prop_assert_eq!(in_place.dropped_updates(), apart.dropped_updates());
+        }
+        let expected = render_frame(&mut apart, 48, 40, vec![repaint(48, 40)]);
+        let actual = render_frame(&mut in_place, 48, 40, vec![repaint(48, 40)]);
+        prop_assert_eq!(actual, expected);
+    }
 }

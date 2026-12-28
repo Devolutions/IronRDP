@@ -3211,7 +3211,11 @@ fn build_connector(
     // and is awaited when the graphics channel opens, so a slow start does not delay
     // connecting.
     struct EgfxHandler;
-    impl GraphicsPipelineHandler for EgfxHandler {}
+    impl GraphicsPipelineHandler for EgfxHandler {
+        fn needs_bitmap_updates(&self) -> bool {
+            false
+        }
+    }
 
     let h264_decoders = config
         .channels

@@ -73,6 +73,11 @@ impl VBarCache {
         // but the cursor reset means new entries overwrite from index 0.
     }
 
+    /// The slot the next short V-bar is stored in.
+    pub(super) fn short_cursor(&self) -> u16 {
+        self.short_vbar_cursor
+    }
+
     /// Get a full V-bar from cache by index.
     pub fn get_vbar(&self, index: u16) -> Option<&FullVBar> {
         self.vbar_storage.get(usize::from(index)).and_then(|slot| slot.as_ref())

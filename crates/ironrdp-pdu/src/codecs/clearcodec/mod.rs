@@ -16,7 +16,7 @@ use ironrdp_core::{DecodeResult, ReadCursor, cast_length, ensure_size, invalid_f
 pub use self::bands::{
     Band, MAX_BAND_HEIGHT, SHORT_VBAR_CACHE_SIZE, ShortVBarCacheMiss, VBAR_CACHE_SIZE, VBar, decode_bands_layer,
 };
-pub use self::residual::{RgbRunSegment, decode_residual_layer, encode_residual_layer};
+pub use self::residual::{RgbRunSegment, decode_residual_layer, encode_residual_layer, visit_residual_layer};
 pub use self::rlex::{MAX_PALETTE_COUNT, RlexData, RlexSegment, decode_rlex};
 pub use self::subcodec::{Subcodec, SubcodecId, decode_subcodec_layer};
 

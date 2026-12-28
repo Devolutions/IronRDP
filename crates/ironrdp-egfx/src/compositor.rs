@@ -682,6 +682,31 @@ impl Compositor {
         self.record_dirty(surface_id, x, y, w, h);
     }
 
+    /// Give out the pixels of a surface sub-rectangle for a decoder to replace all of, instead of a bitmap for
+    /// [`Self::apply_bitmap`]: those from its top left corner on, and how many pixels apart its rows start.
+    ///
+    /// Returns `None`, having changed nothing, when the update needs that bitmap: one that has to leave the
+    /// surface's alpha alone or that does not fit the surface.
+    pub(crate) fn paint_in_place(&mut self, surface_id: u16, dest: &ExclusiveRectangle) -> Option<(&mut [u8], usize)> {
+        let surface = self.surfaces.get(&surface_id)?;
+        if (surface.has_alpha && surface.window.is_some())
+            || dest.right <= dest.left
+            || dest.bottom <= dest.top
+            || surface.width < dest.right
+            || surface.height < dest.bottom
+        {
+            return None;
+        }
+        self.snapshot_committed();
+        let (x, y, w, h) = (dest.left, dest.top, dest.right - dest.left, dest.bottom - dest.top);
+        self.record_dirty(surface_id, x, y, w, h);
+        let surface = self.surfaces.get_mut(&surface_id)?;
+        let stride = usize::from(surface.width);
+        let first = (usize::from(y) * stride + usize::from(x)) * BYTES_PER_PIXEL;
+        let end = usize::from(dest.bottom) * stride * BYTES_PER_PIXEL;
+        Some((&mut surface.data[first..end], stride))
+    }
+
     /// Replace the alpha channel of a surface sub-rectangle with an `ALPHACODEC_BITMAP_STREAM`
     /// (an `RDPGFX_CODECID_ALPHA` `WireToSurface1`), leaving its color channels untouched
     /// (MS-RDPEGFX 3.3.5.1).
