@@ -113,6 +113,14 @@ pub trait RdpdrBackend: AsAny + fmt::Debug + Send {
         self.handle_drive_io_request(ServerDriveIoRequest::DeviceControlRequest(req.request))
     }
 
+    /// Whether [`Self::poll_deferred_messages`] can ever return a completion.
+    ///
+    /// Drivers may stop polling a backend that returns `false`, so only return it when every request is answered
+    /// by the call that delivers it.
+    fn defers_messages(&self) -> bool {
+        true
+    }
+
     /// Drains completions for filesystem IRPs that were deferred by the backend.
     ///
     /// Implementations must return every completion only once.

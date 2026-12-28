@@ -6308,11 +6308,17 @@ async fn active_session(
                 core::future::pending::<Option<RdpInputEvent>>().await
             }
         };
+        #[cfg(feature = "rdpdr")]
+        let rdpdr_defers =
+            crate::svc_transport::with_processor(&mut active_stage, |rdpdr: &mut ironrdp_rdpdr::Rdpdr| {
+                rdpdr.defers_messages()
+            })
+            .is_some_and(|(defers, _)| defers);
+        #[cfg(not(feature = "rdpdr"))]
+        let rdpdr_defers = false;
         let rdpdr_deferred = async {
             #[cfg(feature = "rdpdr")]
             rdpdr_deferred_interval.tick().await;
-            #[cfg(not(feature = "rdpdr"))]
-            core::future::pending::<()>().await;
         };
         let side_tunnel_event = async {
             #[cfg(feature = "nano-side")]
@@ -7014,7 +7020,7 @@ async fn active_session(
                     #[cfg(not(feature = "nano-side"))]
                     match event {}
                 }
-                _ = rdpdr_deferred => {
+                _ = rdpdr_deferred, if rdpdr_defers => {
                     #[cfg(feature = "rdpdr")]
                     let outgoing = poll_deferred_rdpdr_output(&mut active_stage)?;
                     #[cfg(not(feature = "rdpdr"))]
