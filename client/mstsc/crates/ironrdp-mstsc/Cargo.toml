@@ -10,6 +10,10 @@ repository.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "irontsc"
+path = "src/main.rs"
+
 [dependencies]
 ironrdp-activex = { path = "../../../../crates/ironrdp-activex" }
 ironrdp-propertyset = { path = "../../../../crates/ironrdp-propertyset" }

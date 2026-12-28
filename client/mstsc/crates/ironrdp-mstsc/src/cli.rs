@@ -101,7 +101,7 @@ impl fmt::Display for UsageError {
 }
 
 /// The text that explains the switches, shown with every command line error.
-pub(crate) const USAGE: &str = "Usage: ironrdp-mstsc [<file.rdp>] [/v:<computer>[:<port>]] [/g:<gateway>] [/f] \
+pub(crate) const USAGE: &str = "Usage: irontsc [<file.rdp>] [/v:<computer>[:<port>]] [/g:<gateway>] [/f] \
     [/w:<width> /h:<height>] [/multimon] [/noBBar] [/public] [/prompt] [/engine:ironrdp|mstscax] [/edit <file.rdp>]\n\n\
     Giving a file or a computer connects at once, and /edit opens the file in the dialog instead.\n\
     A width without a height (or the reverse) is completed with 800 by 600, and sizes are kept between 200 and 8192.\n\

@@ -21,7 +21,7 @@ The script runs `cargo build --release --locked` and fails unless the executable
 - It delay-loads nothing.
 - It embeds the common controls version 6 manifest.
 
-The result is `target\release\ironrdp-mstsc.exe`.
+The result is `target\release\irontsc.exe`.
 The IronRDP control, every native library it needs and the C runtime are linked into it.
 The Windows control is not: `mstscax.dll` stays a Windows-provided library that the client loads by name at run time.
 
@@ -31,7 +31,7 @@ Legacy background-inverting pointer pixels remain limited by the [control's poin
 
 ## Run
 
-Copy `ironrdp-mstsc.exe` anywhere and start it.
+Copy `irontsc.exe` anywhere and start it.
 The window opens as the connection dialog.
 The **Computer** field starts focused; enter a computer and press **Enter** or select **Connect**.
 Select **Show Options** for the **General**, **Display**, **Local Resources**, **Experience** and **Advanced** tabs.
@@ -246,7 +246,7 @@ cargo clippy --locked --release -p ironrdp-mstsc
 Check initial focus, default Enter and tab navigation against the built executable with PowerShell 7:
 
 ```powershell
-.\tests\dialog-keyboard.ps1 -Executable .\target\release\ironrdp-mstsc.exe
+.\tests\dialog-keyboard.ps1 -Executable .\target\release\irontsc.exe
 ```
 
 The script uses an empty temporary profile and posts keys only to its own window.

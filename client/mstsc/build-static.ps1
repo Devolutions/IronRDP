@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Builds the single statically linked ironrdp-mstsc.exe and checks what it links.
+Builds the single statically linked irontsc.exe and checks what it links.
 
 .DESCRIPTION
 Builds the release executable and fails if it imports anything but Windows system libraries, delay-loads a library, or lacks the common controls manifest.
@@ -19,7 +19,7 @@ try {
 } finally {
     Pop-Location
 }
-$executable = Join-Path $TargetDirectory 'release\ironrdp-mstsc.exe'
+$executable = Join-Path $TargetDirectory 'release\irontsc.exe'
 
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Sort-Object | Select-Object -Last 1
