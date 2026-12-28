@@ -71,6 +71,7 @@ pub(super) struct Capture {
     mirror: Cell<bool>,
     shadow: Mutex<Shadow>,
     recorder: RefCell<recording::Recorder>,
+    wts_plugin: RefCell<Option<IUnknown>>,
 }
 
 #[derive(Default)]
@@ -114,6 +115,10 @@ impl Capture {
         }
         let id = GUID::new()?;
         Ok(*self.id.get_or_init(|| id))
+    }
+
+    pub(super) fn wts_plugin_raw(&self) -> Option<*mut c_void> {
+        self.wts_plugin.borrow().as_ref().map(IUnknown::as_raw)
     }
 
     fn shadow(&self) -> std::sync::MutexGuard<'_, Shadow> {
@@ -219,8 +224,13 @@ impl IMsRdpExInstance_Impl for Control_Impl {
     }
 
     unsafe fn GetTscShellContainerWindow(&self, window: *mut HWND) -> Result<()> {
-        write_out(window, HWND::default())?;
-        unsupported()
+        let container = self.fullscreen_container_window.get();
+        let hwnd = if !container.0.is_null() {
+            container
+        } else {
+            self.native_mstsc_shell_window().unwrap_or_default()
+        };
+        write_out(window, hwnd)
     }
 
     unsafe fn AttachExtendedSettings(&self, _settings: *mut c_void) -> Result<()> {
@@ -228,8 +238,11 @@ impl IMsRdpExInstance_Impl for Control_Impl {
     }
 
     unsafe fn GetExtendedSettings(&self, out: InterfaceOut) -> bool {
-        let _ = write_out(out, ptr::null_mut());
-        false
+        if out.is_null() {
+            return false;
+        }
+        let settings: IMsRdpExtendedSettings = self.to_interface();
+        write_out(out, settings.into_raw()).is_ok()
     }
 
     unsafe fn GetShadowBitmap(
@@ -299,12 +312,21 @@ impl IMsRdpExInstance_Impl for Control_Impl {
     }
 
     unsafe fn GetWTSPluginObject(&self, out: InterfaceOut) -> Result<()> {
-        write_out(out, ptr::null_mut())?;
-        unsupported()
+        // Matches MsRdpEx CMsRdpExInstance::GetWTSPluginObject, which returns a borrowed pointer.
+        write_out(out, self.capture.wts_plugin_raw().unwrap_or(ptr::null_mut()))
     }
 
-    unsafe fn SetWTSPluginObject(&self, _object: *mut c_void) -> Result<()> {
-        unsupported()
+    unsafe fn SetWTSPluginObject(&self, object: *mut c_void) -> Result<()> {
+        // Matches MsRdpEx CMsRdpExInstance::SetWTSPluginObject: on S_OK, the control takes ownership
+        // of the caller's COM reference and releases any replaced plugin outside the borrow.
+        let replacement = if object.is_null() {
+            None
+        } else {
+            Some(unsafe { IUnknown::from_raw(object) })
+        };
+        let previous = self.capture.wts_plugin.replace(replacement);
+        drop(previous);
+        Ok(())
     }
 
     // Cursor shape and visibility come from the RDP pointer stream, not host window hooks.
@@ -471,6 +493,16 @@ fn set_capture_flag(control: &Control, flag: CaptureFlag, enabled: bool) -> Resu
         }
     }
     Ok(())
+}
+
+pub(super) fn set_encoder_recording(control: &Control, recording_path: Option<&str>, enabled: bool) -> Result<()> {
+    if enabled && let Some(path) = recording_path.filter(|path| !path.trim().is_empty()) {
+        let mut value = variant_bstr(path.to_owned());
+        let result = control.capture.recorder.borrow_mut().configure("recordingpath", &value);
+        free_owned_bstr_variant(&mut value);
+        result?;
+    }
+    set_capture_flag(control, CaptureFlag::Video, enabled)
 }
 
 pub(super) fn put_capture_property(control: &Control, name: &str, value: *mut VARIANT) -> Option<Result<()>> {
