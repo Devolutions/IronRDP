@@ -452,7 +452,7 @@ fn a_tile_is_reconstructed_within_a_level_of_the_sample_decoder() {
     let reconstructed = include_bytes!("../../test_data/graphics/rfx_sample/y_reconstructed_12_4.bin");
 
     let mut tile = TileState::new();
-    for (coefficient, dumped) in tile.coefficients[0].iter_mut().zip(ENCODED_DWT) {
+    for (coefficient, dumped) in tile.components[0].coefficients_mut().iter_mut().zip(ENCODED_DWT) {
         *coefficient = dumped / 32;
     }
 
@@ -487,7 +487,7 @@ fn a_reduce_extrapolate_tile_keeps_the_halves_of_the_inverse_dwt() {
     let ll3 = band_layout()[9];
     let mut tile = TileState::new();
     tile.use_reduce_extrapolate = true;
-    tile.coefficients[0][ll3.offset + 4 * ll3.width + 4] = i16::try_from(PEAK).unwrap();
+    tile.components[0].coefficients_mut()[ll3.offset + 4 * ll3.width + 4] = i16::try_from(PEAK).unwrap();
 
     let mut pixels = [0u8; TILE_RGBA_LEN];
     tile.reconstruct_to_rgba(&mut pixels);
@@ -530,7 +530,7 @@ fn a_full_contrast_tile_corner_survives_the_reduce_extrapolate_round_trip() {
 
         let mut tile = TileState::new();
         tile.use_reduce_extrapolate = true;
-        tile.coefficients[0] = decode_reduce_extrapolate(&encoded, &uniform_quant(6));
+        *tile.components[0].coefficients_mut() = decode_reduce_extrapolate(&encoded, &uniform_quant(6));
 
         let mut pixels = [0u8; TILE_RGBA_LEN];
         tile.reconstruct_to_rgba(&mut pixels);
@@ -570,13 +570,14 @@ fn a_coarsely_quantized_tile_corner_saturates_instead_of_wrapping() {
         (3806, 1),
         (4095, 1),
     ] {
-        tile.coefficients[0][index] = coefficient;
+        tile.components[0].coefficients_mut()[index] = coefficient;
     }
 
     let mut pixels = [0u8; TILE_RGBA_LEN];
     tile.reconstruct_to_rgba(&mut pixels);
 
-    let dequantized: Vec<f64> = tile.coefficients[0]
+    let dequantized: Vec<f64> = tile.components[0]
+        .coefficients()
         .iter()
         .map(|&coefficient| f64::from(coefficient) * 512.0)
         .collect();
@@ -674,7 +675,7 @@ fn the_original_dwt_inverse_doesnt_wrap_on_the_worst_tiles_a_search_found() {
                 reason = "the quantized value is a whole number whose magnitude is far below i16::MAX"
             )]
             let stored = quantized as i16;
-            state.coefficients[0][index] = stored;
+            state.components[0].coefficients_mut()[index] = stored;
             dequantized[index] = quantized * step;
         }
         let exact = real_idwt(&dequantized, &ORIGINAL_LEVELS);

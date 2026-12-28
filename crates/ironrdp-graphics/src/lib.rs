@@ -23,6 +23,7 @@ pub mod subband_reconstruction;
 pub mod zgfx;
 
 mod bit_reader;
+mod coefficient_set;
 
 #[cfg(feature = "__test")]
 pub use bit_reader::BitReader;

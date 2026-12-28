@@ -14,17 +14,6 @@ const DN_GR: u32 = 6;
 const UQ_GR: u32 = 3;
 const DQ_GR: u32 = 3;
 
-macro_rules! write_byte {
-    ($output:ident, $value:ident) => {
-        if !$output.is_empty() {
-            $output[0] = $value;
-            $output = &mut $output[1..];
-        } else {
-            break;
-        }
-    };
-}
-
 struct BitStream<'a> {
     bits: &'a mut BitSlice<u8, Msb0>,
     idx: usize,
@@ -241,7 +230,56 @@ fn code_gr(bits: &mut BitStream<'_>, krp: &mut u32, val: u32) {
     }
 }
 
-pub fn decode(mode: EntropyAlgorithm, tile: &[u8], mut output: &mut [i16]) -> Result<(), RlgrError> {
+pub fn decode(mode: EntropyAlgorithm, tile: &[u8], output: &mut [i16]) -> Result<(), RlgrError> {
+    return {
+        let mut rest = RestOfSlice(output);
+        decode_to(mode, tile, &mut rest)?;
+        rest.0.fill(0);
+        Ok(())
+    };
+
+    struct RestOfSlice<'a>(&'a mut [i16]);
+
+    impl CoefficientSink for RestOfSlice<'_> {
+        #[inline]
+        fn is_full(&self) -> bool {
+            self.0.is_empty()
+        }
+
+        #[inline]
+        fn push_zeros(&mut self, count: usize) {
+            if let Some(zeros) = self.0.split_off_mut(..count.min(self.0.len())) {
+                zeros.fill(0);
+            }
+        }
+
+        #[inline]
+        fn push(&mut self, value: i16) {
+            if let Some(coefficient) = self.0.split_off_first_mut() {
+                *coefficient = value;
+            }
+        }
+    }
+}
+
+/// Takes the coefficients of a component in order.
+pub(crate) trait CoefficientSink {
+    /// Whether the component is complete.
+    fn is_full(&self) -> bool;
+
+    /// Adds `count` zeros, or as many as still fit.
+    fn push_zeros(&mut self, count: usize);
+
+    /// Adds one coefficient, unless the component is complete.
+    fn push(&mut self, value: i16);
+}
+
+/// Decodes a component into `output`, leaving out the zeros between the end of the data and that of the component.
+pub(crate) fn decode_to(
+    mode: EntropyAlgorithm,
+    tile: &[u8],
+    output: &mut impl CoefficientSink,
+) -> Result<(), RlgrError> {
     #![expect(
         clippy::as_conversions,
         clippy::cast_possible_truncation,
@@ -259,7 +297,7 @@ pub fn decode(mode: EntropyAlgorithm, tile: &[u8], mut output: &mut [i16]) -> Re
 
     let mut bits = BitReader::new(tile);
 
-    while !bits.is_empty() && !output.is_empty() {
+    while !bits.is_empty() && !output.is_full() {
         match CompressionMode::from(k) {
             CompressionMode::RunLength => {
                 let Some(number_of_zeros) = bits.read_run(false) else {
@@ -292,10 +330,8 @@ pub fn decode(mode: EntropyAlgorithm, tile: &[u8], mut output: &mut [i16]) -> Re
 
                 let magnitude = compute_rl_magnitude(sign_bit, code_remainder)?;
 
-                let size = min(run as usize, output.len());
-                output[..size].fill(0);
-                output = &mut output[size..];
-                write_byte!(output, magnitude);
+                output.push_zeros(run as usize);
+                output.push(magnitude);
             }
             CompressionMode::GolombRice => {
                 let Some(number_of_ones) = bits.read_run(true) else {
@@ -312,7 +348,7 @@ pub fn decode(mode: EntropyAlgorithm, tile: &[u8], mut output: &mut [i16]) -> Re
                 match mode {
                     EntropyAlgorithm::Rlgr1 => {
                         let magnitude = compute_rlgr1_magnitude(code_remainder, &mut k, &mut kp)?;
-                        write_byte!(output, magnitude);
+                        output.push(magnitude);
                     }
                     EntropyAlgorithm::Rlgr3 => {
                         let n_index = compute_n_index(code_remainder);
@@ -332,18 +368,15 @@ pub fn decode(mode: EntropyAlgorithm, tile: &[u8], mut output: &mut [i16]) -> Re
                         }
 
                         let magnitude = compute_rlgr3_magnitude(val1)?;
-                        write_byte!(output, magnitude);
+                        output.push(magnitude);
 
                         let magnitude = compute_rlgr3_magnitude(val2)?;
-                        write_byte!(output, magnitude);
+                        output.push(magnitude);
                     }
                 }
             }
         }
     }
-
-    // Fill remaining buffer with zeros.
-    output.fill(0);
 
     Ok(())
 }
