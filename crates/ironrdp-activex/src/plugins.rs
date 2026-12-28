@@ -401,10 +401,14 @@ mod tests {
     use super::*;
 
     fn fixture() -> PathBuf {
+        use core::sync::atomic::AtomicU64;
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
         // The parser validates file identity, not PE contents.
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests")
-            .join(format!("plugin-registration-{}.dll", std::process::id()))
+            .join(format!("plugin-registration-{}-{seq}.dll", std::process::id()))
     }
 
     #[test]
