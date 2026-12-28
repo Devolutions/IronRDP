@@ -1,3 +1,11 @@
+<a id="compressed-audio"></a>
+## Compressed audio playback
+
+Audio is uncompressed unless the page asks for IMA ADPCM, which trades quality for bandwidth.
+When the page asks for it and the host offers a usable format, the reply lists that format alone, because the host may otherwise pick PCM.
+When the host offers none, the session plays PCM: the page asked for fewer bytes, not for silence.
+The page receives PCM either way, so a player needs no change to use it.
+
 <a id="drive-callback"></a>
 ## Drive request callback
 

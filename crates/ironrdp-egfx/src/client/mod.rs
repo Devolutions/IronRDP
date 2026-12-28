@@ -268,6 +268,81 @@ pub struct BitmapUpdate {
 }
 
 // ============================================================================
+// Surface Commands
+// ============================================================================
+
+/// Codec of a surface command, as the server named it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SurfaceCommandCodec {
+    /// Codec of a `WireToSurface1` command
+    Codec1(Codec1Type),
+    /// Codec of a `WireToSurface2` command
+    Codec2(crate::pdu::Codec2Type),
+}
+
+/// A `WireToSurface1` or `WireToSurface2` command the client is about to decode, or has finished with
+///
+/// Delivered to [`GraphicsPipelineHandler::on_surface_command`] and
+/// [`GraphicsPipelineHandler::on_surface_command_done`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct SurfaceCommand {
+    /// Frame the command belongs to
+    ///
+    /// `None` outside a frame.
+    pub frame_id: Option<u32>,
+    /// Surface the command paints
+    pub surface_id: u16,
+    /// Codec of the command's bitmap data
+    pub codec: SurfaceCommandCodec,
+    /// Destination rectangle of a `WireToSurface1` command (exclusive `right`/`bottom`)
+    ///
+    /// `None` for `WireToSurface2`, whose tiles carry their own positions.
+    pub destination_rectangle: Option<ExclusiveRectangle>,
+    /// Length of the command's bitmap data in bytes
+    pub data_len: usize,
+}
+
+/// What became of a surface command
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SurfaceCommandOutcome {
+    /// The command was decoded and applied.
+    Applied,
+    /// The command could not be decoded and was dropped.
+    Dropped,
+    /// The client left the command undecoded: it has no decoder for the codec, or no pixels of the surface to paint
+    /// on.
+    Skipped,
+    /// The command's H.264 picture is queued and is painted later, when its decoder returns it or the commands held
+    /// back before it are applied.
+    ///
+    /// The handler is not called again for it.
+    /// A picture that fails later is counted as dropped in [`GraphicsPipelineClient::surface_command_stats`] and in
+    /// [`GraphicsPipelineClient::dropped_updates`].
+    Pending,
+    /// The command was passed to [`GraphicsPipelineHandler::on_unhandled_pdu`] undecoded.
+    Unhandled,
+}
+
+/// Counts of the surface commands of one codec
+///
+/// Returned by [`GraphicsPipelineClient::surface_command_stats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SurfaceCommandStats {
+    /// Commands received
+    pub commands: u64,
+    /// Bitmap data of those commands in bytes
+    pub bytes: u64,
+    /// Commands that could not be decoded and were dropped
+    ///
+    /// This includes an H.264 picture reported as [`SurfaceCommandOutcome::Pending`] that failed afterwards.
+    pub dropped: u64,
+}
+
+// ============================================================================
 // Handler Trait
 // ============================================================================
 
@@ -354,6 +429,27 @@ pub trait GraphicsPipelineHandler: Send {
     /// All bitmap updates between the corresponding `StartFrame`
     /// and this notification belong to the same logical frame.
     fn on_frame_complete(&mut self, _frame_id: u32) {}
+
+    /// Called when a logical frame starts
+    ///
+    /// The surface commands up to the matching [`Self::on_frame_complete`] belong to it.
+    /// An H.264 command that goes to an asynchronous decoder ahead of commands held back before it is reported
+    /// earlier, possibly before this call for its frame; [`SurfaceCommand::frame_id`] names the frame it belongs to.
+    fn on_frame_started(&mut self, _frame_id: u32) {}
+
+    /// Called before a `WireToSurface1` or `WireToSurface2` command is decoded
+    ///
+    /// With [`Self::on_surface_command_done`], this brackets the client's work on one command: the decode, the
+    /// painting, and the [`Self::on_bitmap_updated`] calls it makes.
+    /// The client reads no clock.
+    /// A handler that wants the time a command took reads its own clock in both calls.
+    fn on_surface_command(&mut self, _command: &SurfaceCommand) {}
+
+    /// Called when the client is done with a `WireToSurface1` or `WireToSurface2` command
+    ///
+    /// `command` equals the one [`Self::on_surface_command`] got.
+    /// A command that fails the channel is reported as [`SurfaceCommandOutcome::Dropped`] first.
+    fn on_surface_command_done(&mut self, _command: &SurfaceCommand, _outcome: SurfaceCommandOutcome) {}
 
     /// Called when the EGFX channel is closed
     fn on_close(&mut self) {}
@@ -508,6 +604,19 @@ pub struct GraphicsPipelineClient {
     rfx_tiles: RfxTileDecoder,
     /// Lifetime decode failures, used to throttle diagnostics.
     dropped_updates: u64,
+    /// Lifetime counts of the surface commands of each codec seen, at most one entry per codec.
+    surface_command_stats: Vec<(SurfaceCommandCodec, SurfaceCommandStats)>,
+    /// The surface command being decoded queued an H.264 picture.
+    command_pending: bool,
+    /// The surface command being decoded went to the handler undecoded.
+    command_unhandled: bool,
+    /// The surface command being decoded was left undecoded and unpainted.
+    command_skipped: bool,
+    /// An H.264 update is going to its decoder ahead of the commands held back before it.
+    submitting_ahead: bool,
+    /// The frame the server has started and not yet ended, as received.
+    /// It runs ahead of `current_frame_id` while commands are held back.
+    received_frame_id: Option<u32>,
 
     decompressor: zgfx::Decompressor,
     decompressed_buffer: Vec<u8>,
@@ -565,6 +674,12 @@ impl GraphicsPipelineClient {
             rfx_decoder: RfxMessageDecoder::new(),
             rfx_tiles: RfxTileDecoder::new(),
             dropped_updates: 0,
+            surface_command_stats: Vec::new(),
+            command_pending: false,
+            command_unhandled: false,
+            command_skipped: false,
+            submitting_ahead: false,
+            received_frame_id: None,
             decompressor: zgfx::Decompressor::new(),
             decompressed_buffer: Vec::new(),
             state: ClientState::WaitingForConfirm,
@@ -731,6 +846,7 @@ impl GraphicsPipelineClient {
         self.progressive_decoder.clear();
         self.end_h264_streams();
         self.current_frame_id = None;
+        self.received_frame_id = None;
         // Windows restarts its sent-frame count and rejects ACK counts greater than that value.
         self.total_frames_decoded = 0;
     }
@@ -757,6 +873,16 @@ impl GraphicsPipelineClient {
     #[must_use]
     pub fn dropped_updates(&self) -> u64 {
         self.dropped_updates
+    }
+
+    /// Get the lifetime counts of the `WireToSurface1` and `WireToSurface2` commands that named `codec`.
+    #[must_use]
+    pub fn surface_command_stats(&self, codec: SurfaceCommandCodec) -> SurfaceCommandStats {
+        self.surface_command_stats
+            .iter()
+            .find(|(counted, _)| *counted == codec)
+            .map(|(_, stats)| *stats)
+            .unwrap_or_default()
     }
 
     /// Take the output-buffer regions that changed in completed frames.
@@ -845,7 +971,10 @@ impl GraphicsPipelineClient {
     fn hold(&mut self, pdu: GfxPdu) -> PduResult<()> {
         match pdu {
             GfxPdu::WireToSurface1(wire) if self.decodes_h264(wire.codec_id) && !self.held.holds_back_h264() => {
-                self.handle_wire_to_surface1(wire)?;
+                self.submitting_ahead = true;
+                let submitted = self.handle_wire_to_surface1(wire);
+                self.submitting_ahead = false;
+                submitted?;
             }
             pdu => self.held.push_command(pdu),
         }
@@ -871,6 +1000,7 @@ impl GraphicsPipelineClient {
 
     /// Queues a picture behind the held commands, or ahead of them while one of them is applied.
     fn hold_picture(&mut self, picture: HeldPicture) {
+        self.command_pending = true;
         if self.releasing {
             self.held.push_picture_front(picture);
         } else {
@@ -969,6 +1099,9 @@ impl GraphicsPipelineClient {
         };
         if let Err(error) = result {
             self.drop_update(codec_id, picture.surface_id, 0, &error);
+            // Its command was reported as pending, so this is where the per-codec count learns of the drop.
+            let stats = self.surface_command_stats_mut(SurfaceCommandCodec::Codec1(codec_id));
+            stats.dropped = stats.dropped.saturating_add(1);
         }
     }
 
@@ -1043,6 +1176,11 @@ impl GraphicsPipelineClient {
         if self.state == ClientState::Resetting && !matches!(pdu, GfxPdu::CapabilitiesConfirm(_)) {
             return Ok(Vec::new());
         }
+        match &pdu {
+            GfxPdu::StartFrame(start) => self.received_frame_id = Some(start.frame_id),
+            GfxPdu::EndFrame(_) => self.received_frame_id = None,
+            _ => {}
+        }
         if !self.held.is_empty() {
             self.hold(pdu)?;
             return Ok(Vec::new());
@@ -1076,6 +1214,7 @@ impl GraphicsPipelineClient {
                 self.current_frame_id = Some(start.frame_id);
                 self.progressive_decoder.begin_frame();
                 trace!(frame_id = start.frame_id, "StartFrame");
+                self.handler.on_frame_started(start.frame_id);
                 Ok(vec![])
             }
             GfxPdu::WireToSurface1(wire) => {
@@ -1281,6 +1420,7 @@ impl GraphicsPipelineClient {
         // per spec, capabilities are negotiated via CapabilitiesConfirm before
         // ResetGraphics, and a ResetGraphics does not re-negotiate capabilities.
         self.current_frame_id = None;
+        self.received_frame_id = None;
 
         // The Progressive decoder is deliberately NOT reset here either. Its context lifetime
         // is driven by DeleteEncodingContext and DeleteSurface; MS-RDPEGFX 3.3.5.14 only
@@ -1459,6 +1599,83 @@ impl GraphicsPipelineClient {
     }
 
     fn handle_wire_to_surface1(&mut self, pdu: crate::pdu::WireToSurface1Pdu) -> PduResult<()> {
+        let command = SurfaceCommand {
+            frame_id: self.command_frame_id(),
+            surface_id: pdu.surface_id,
+            codec: SurfaceCommandCodec::Codec1(pdu.codec_id),
+            destination_rectangle: Some(pdu.destination_rectangle.clone()),
+            data_len: pdu.bitmap_data.len(),
+        };
+        self.run_surface_command(&command, |client| client.decode_wire_to_surface1(pdu))
+    }
+
+    /// The frame a surface command starting now belongs to.
+    ///
+    /// An H.264 update submitted ahead of held commands belongs to the frame received last, whose `StartFrame`
+    /// may itself still be held.
+    fn command_frame_id(&self) -> Option<u32> {
+        if self.submitting_ahead {
+            self.received_frame_id
+        } else {
+            self.current_frame_id
+        }
+    }
+
+    /// The lifetime counts of the surface commands that named `codec`.
+    fn surface_command_stats_mut(&mut self, codec: SurfaceCommandCodec) -> &mut SurfaceCommandStats {
+        let index = match self
+            .surface_command_stats
+            .iter()
+            .position(|(counted, _)| *counted == codec)
+        {
+            Some(index) => index,
+            None => {
+                self.surface_command_stats.push((codec, SurfaceCommandStats::default()));
+                self.surface_command_stats.len() - 1
+            }
+        };
+        &mut self.surface_command_stats[index].1
+    }
+
+    /// Runs `decode` for `command` between the handler's two calls for it, and counts the command.
+    fn run_surface_command(
+        &mut self,
+        command: &SurfaceCommand,
+        decode: impl FnOnce(&mut Self) -> PduResult<()>,
+    ) -> PduResult<()> {
+        let dropped_before = self.dropped_updates;
+        self.command_pending = false;
+        self.command_unhandled = false;
+        self.command_skipped = false;
+        self.handler.on_surface_command(command);
+
+        let result = decode(self);
+
+        let outcome = if result.is_err() || self.dropped_updates != dropped_before {
+            SurfaceCommandOutcome::Dropped
+        } else if self.command_unhandled {
+            SurfaceCommandOutcome::Unhandled
+        } else if self.command_skipped {
+            SurfaceCommandOutcome::Skipped
+        } else if self.command_pending {
+            SurfaceCommandOutcome::Pending
+        } else {
+            SurfaceCommandOutcome::Applied
+        };
+        let stats = self.surface_command_stats_mut(command.codec);
+        stats.commands = stats.commands.saturating_add(1);
+        stats.bytes = stats
+            .bytes
+            .saturating_add(u64::try_from(command.data_len).unwrap_or(u64::MAX));
+        if outcome == SurfaceCommandOutcome::Dropped {
+            stats.dropped = stats.dropped.saturating_add(1);
+        }
+        self.handler.on_surface_command_done(command, outcome);
+
+        result
+    }
+
+    fn decode_wire_to_surface1(&mut self, pdu: crate::pdu::WireToSurface1Pdu) -> PduResult<()> {
         let surface = self
             .surfaces
             .get(&pdu.surface_id)
@@ -1502,6 +1719,7 @@ impl GraphicsPipelineClient {
             Codec1Type::Avc444 | Codec1Type::Avc444v2 => {
                 if !self.decodes_avc444() {
                     trace!("No H.264 decoder returning YUV planes, forwarding AVC444 to handler");
+                    self.command_unhandled = true;
                     self.handler.on_unhandled_pdu(&GfxPdu::WireToSurface1(pdu));
                     return Ok(());
                 }
@@ -1522,6 +1740,17 @@ impl GraphicsPipelineClient {
     /// Decode RemoteFX Progressive bitmap data, applying each decoded tile to the
     /// persistent surface before delivering the same RGBA update to the handler.
     fn handle_wire_to_surface2(&mut self, pdu: WireToSurface2Pdu) -> PduResult<()> {
+        let command = SurfaceCommand {
+            frame_id: self.command_frame_id(),
+            surface_id: pdu.surface_id,
+            codec: SurfaceCommandCodec::Codec2(pdu.codec_id),
+            destination_rectangle: None,
+            data_len: pdu.bitmap_data.len(),
+        };
+        self.run_surface_command(&command, |client| client.decode_wire_to_surface2(pdu))
+    }
+
+    fn decode_wire_to_surface2(&mut self, pdu: WireToSurface2Pdu) -> PduResult<()> {
         let surface = self
             .surfaces
             .get(&pdu.surface_id)
@@ -1534,6 +1763,7 @@ impl GraphicsPipelineClient {
                 "WireToSurface2 for a surface without pixels -- not decoded"
             );
             self.progressive_decoder.delete_surface(pdu.surface_id);
+            self.command_skipped = true;
             return Ok(());
         }
 
@@ -1647,6 +1877,7 @@ impl GraphicsPipelineClient {
         let mut picture = core::mem::take(&mut self.yuv420_scratch[0]);
         let Some(decoder) = self.surface_h264_decoder(surface_id)? else {
             debug!("No H.264 decoder configured, skipping AVC420 frame");
+            self.command_skipped = true;
             return Ok(());
         };
 
@@ -2229,6 +2460,7 @@ impl GraphicsPipelineClient {
             .map_err(|e| pdu_other_err!("RemoteFX decode", source: e))?;
 
         let Some((surface_width, surface_height)) = self.surfaces.get(&surface_id).map(|s| (s.width, s.height)) else {
+            self.command_skipped = true;
             return Ok(());
         };
         // Nothing is painted outside the command destination or the surface.
