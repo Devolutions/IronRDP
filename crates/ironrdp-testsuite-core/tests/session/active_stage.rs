@@ -251,6 +251,14 @@ fn reset_graphics_preserves_software_pointer_state() {
         .expect("resize with visible pointer");
     assert_eq!(&image.data()[16..19], &[0xFF, 0, 0]);
 
+    // A slightly smaller size keeps the memory, so dragging a window smaller does not allocate at every step.
+    let allocation = image.data().as_ptr();
+    image
+        .reset_preserving_pointer(3, 2)
+        .expect("shrink with visible pointer");
+    assert_eq!(image.data().as_ptr(), allocation);
+    assert_eq!(&image.data()[16..19], &[0xFF, 0, 0]);
+
     image.hide_pointer().expect("hide pointer");
     image
         .reset_preserving_pointer(4, 4)

@@ -206,6 +206,12 @@ impl DecodedImage {
             .checked_mul(usize::from(height))
             .and_then(|pixels| pixels.checked_mul(usize::from(self.pixel_format.bytes_per_pixel())))
             .ok_or_else(|| SessionError::general("reset graphics framebuffer dimensions overflow"))?;
+        // Keep the allocation while a window is dragged smaller, but not a 4K one for a small window.
+        // UNTESTED: that it is freed, which only shows in the memory use of the process.
+        if len < self.data.capacity() / 2 {
+            self.data.clear();
+            self.data.shrink_to(len);
+        }
         let additional = len.saturating_sub(self.data.len());
         self.data
             .try_reserve_exact(additional)
