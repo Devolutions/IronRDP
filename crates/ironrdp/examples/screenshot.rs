@@ -28,7 +28,7 @@ use connector::Credentials;
 use ironrdp::connector;
 use ironrdp::connector::ConnectionResult;
 use ironrdp::pdu::gcc::{ConnectionType, KeyboardType};
-use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
+use ironrdp::pdu::rdp::capability_sets::{MajorPlatformType, MinorPlatformType};
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
@@ -278,6 +278,7 @@ fn build_config(config: &RunConfig, compression_type: Option<CompressionType>) -
         platform: MajorPlatformType::UNIX,
         #[cfg(target_os = "netbsd")]
         platform: MajorPlatformType::UNIX,
+        minor_platform: MinorPlatformType::UNSPECIFIED,
 
         enable_server_pointer: false, // Disable custom pointers (there is no user interaction anyway).
         request_data: None,

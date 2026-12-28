@@ -6,11 +6,11 @@ use super::wrapper::{ZGFX_SEGMENTED_MAXSIZE, wrap_compressed, wrap_multipart, wr
 
 /// Controls whether ZGFX compression is applied.
 ///
-/// The modes apply to PDUs passed to [`compress_and_wrap_egfx()`]. A caller that
-/// knows a PDU is already entropy coded, as the EGFX server does for H.264
-/// surface commands, sends it with [`wrap_uncompressed_recorded()`] instead,
-/// whatever the mode, so `Always` means every PDU the caller leaves to this
-/// module.
+/// The modes apply to PDUs passed to [`compress_and_wrap_egfx()`] and [`compress_and_wrap_egfx_within()`].
+/// The latter sends segments uncompressed in every mode once its budget is used up.
+/// A caller that knows a PDU is already entropy coded, as the EGFX server does for H.264 surface commands, sends it
+/// with [`wrap_uncompressed_recorded()`] instead, whatever the mode, so `Always` means every PDU the caller leaves to
+/// this module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompressionMode {
     /// Send uncompressed (no CPU overhead).
@@ -39,21 +39,66 @@ pub fn compress_and_wrap_egfx(
     compressor: &mut Compressor,
     mode: CompressionMode,
 ) -> Result<Vec<u8>, ZgfxError> {
-    if data.len() > ZGFX_SEGMENTED_MAXSIZE && mode != CompressionMode::Never {
-        return compress_and_wrap_multipart(data, compressor, mode);
-    }
+    let mut unlimited = usize::MAX;
+    compress_and_wrap_egfx_within(data, compressor, mode, &mut unlimited)
+}
 
+/// Compress and wrap like [`compress_and_wrap_egfx()`] until `budget` is used up.
+///
+/// `budget` stands for the work of the compressor.
+/// Each segment lowers it by the bytes the compressor produces, whether or not they are sent, and by a tenth of the
+/// bytes it reads.
+/// The time follows that sum roughly: Data that hardly shrinks takes the longest, and data that shrinks to almost
+/// nothing still has to be read.
+/// It isn't a time limit, since the time for the same sum depends on the data and the machine.
+///
+/// At zero, the segments that follow are sent as [`wrap_uncompressed_recorded()`] sends them, whatever the mode.
+/// They enter the history, as MS-RDPEGFX 3.1.9.1.2 requires, but later data isn't matched against them.
+/// The segment that reaches zero is still compressed whole, so the budget can be exceeded by what one segment uses.
+/// That is about 80,000 for 65,535 bytes that don't shrink, whose compressed form is a little longer than they are.
+///
+/// Pass the same `budget` for every PDU of a batch to limit the work on the batch.
+pub fn compress_and_wrap_egfx_within(
+    data: &[u8],
+    compressor: &mut Compressor,
+    mode: CompressionMode,
+    budget: &mut usize,
+) -> Result<Vec<u8>, ZgfxError> {
     if mode == CompressionMode::Never {
         return Ok(wrap_uncompressed(data));
     }
 
-    let compressed = compressor.compress(data)?;
-
-    if is_usable(&compressed, data, mode) {
-        Ok(wrap_compressed(&compressed))
-    } else {
-        Ok(wrap_uncompressed(data))
+    if ZGFX_SEGMENTED_MAXSIZE < data.len() {
+        return compress_and_wrap_multipart(data, compressor, mode, budget);
     }
+
+    match compress_segment(data, compressor, mode, budget)? {
+        Some(compressed) => Ok(wrap_compressed(&compressed)),
+        None => Ok(wrap_uncompressed(data)),
+    }
+}
+
+/// How many bytes of input cost the compressor about as much as one byte of output.
+const INPUT_BYTES_PER_OUTPUT_BYTE: usize = 10;
+
+/// Compress one segment, or return `None` for one to send uncompressed.
+///
+/// The history holds `segment` afterwards in both cases.
+fn compress_segment(
+    segment: &[u8],
+    compressor: &mut Compressor,
+    mode: CompressionMode,
+    budget: &mut usize,
+) -> Result<Option<Vec<u8>>, ZgfxError> {
+    if *budget == 0 {
+        compressor.record_uncompressed(segment);
+        return Ok(None);
+    }
+
+    let compressed = compressor.compress(segment)?;
+    *budget = budget.saturating_sub(compressed.len() + segment.len() / INPUT_BYTES_PER_OUTPUT_BYTE);
+
+    Ok(is_usable(&compressed, segment, mode).then_some(compressed))
 }
 
 /// Maximum expansion of a segment when compressed (MS-RDPEGFX 3.1.9.1.2, RDP 8.0 compressor limits).
@@ -95,19 +140,18 @@ pub fn wrap_uncompressed_recorded(data: &[u8], compressor: &mut Compressor) -> V
 /// (MS-RDPEGFX 3.1.9.1). The chunks go through the compressor in order, so its
 /// history stays in step with the client, which decompresses segments in order.
 /// Each chunk is sent compressed or raw with the same rules as a single segment
-/// (see `is_usable`).
+/// (see `compress_segment`).
 fn compress_and_wrap_multipart(
     data: &[u8],
     compressor: &mut Compressor,
     mode: CompressionMode,
+    budget: &mut usize,
 ) -> Result<Vec<u8>, ZgfxError> {
     let chunks = data.chunks(ZGFX_SEGMENTED_MAXSIZE);
     let mut compressed_chunks = Vec::with_capacity(chunks.len());
 
     for chunk in chunks.clone() {
-        let compressed = compressor.compress(chunk)?;
-        let usable = is_usable(&compressed, chunk, mode);
-        compressed_chunks.push(usable.then_some(compressed));
+        compressed_chunks.push(compress_segment(chunk, compressor, mode, budget)?);
     }
 
     let segments: Vec<(bool, &[u8])> = chunks

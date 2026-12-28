@@ -85,6 +85,7 @@ async fn open_tunnel(config: &GatewayTunnelConfig, target_host: &str, target_por
         gw_endpoint: config.gateway_endpoint.clone(),
         gw_user: config.username.clone(),
         gw_pass: config.password.clone(),
+        paa_cookie: None,
         smart_card: None,
         sspi_backend: ironrdp_mstsgu::GwSspiBackend::default(),
         send_channel_binding: config.send_channel_binding,

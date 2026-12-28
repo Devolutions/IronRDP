@@ -125,8 +125,12 @@ impl Recorder {
                             self.settings.id = id;
                         }
                     }
-                    "recordingpipename" if !text.contains(['\\', '/', ':']) && text.encode_utf16().count() <= 240 => {
-                        self.settings.pipe = text;
+                    "recordingpipename" => {
+                        let pipe = strip_pipe_prefix(&text);
+                        if pipe.contains(['\\', '/', ':']) || 240 < pipe.encode_utf16().count() {
+                            return Err(Error::from_hresult(E_INVALIDARG));
+                        }
+                        self.settings.pipe = pipe.to_owned();
                     }
                     _ => return Err(Error::from_hresult(E_INVALIDARG)),
                 }
@@ -403,6 +407,14 @@ fn write_bitmap(path: &Path, frame: &Sample) -> io::Result<()> {
     file.write_all(&frame.pixels)
 }
 
+fn strip_pipe_prefix(value: &str) -> &str {
+    const PREFIX: &str = r"\\.\pipe\";
+    value
+        .split_at_checked(PREFIX.len())
+        .filter(|(head, _)| head.eq_ignore_ascii_case(PREFIX))
+        .map_or(value, |(_, tail)| tail)
+}
+
 struct Pipe(File);
 
 impl Pipe {
@@ -453,6 +465,18 @@ mod tests {
     use tokio::net::windows::named_pipe::ServerOptions;
 
     use super::*;
+
+    #[test]
+    fn recording_pipe_name_strips_local_pipe_prefix() {
+        // oracle: reference MsRdpEx accepts either bare pipe names or \\.\pipe\<name>.
+        let mut recorder = Recorder::default();
+        let mut full = variant_bstr(r"\\.\pipe\rdm-recording-1".to_owned());
+        recorder
+            .configure("recordingpipename", &full)
+            .expect("accept prefixed pipe name");
+        free_owned_bstr_variant(&mut full);
+        assert_eq!(recorder.settings.pipe, "rdm-recording-1");
+    }
 
     // oracle: regression https://github.com/Devolutions/IronRDP/pull/2872#issuecomment-7844040574
     #[test]

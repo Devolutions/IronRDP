@@ -1,12 +1,21 @@
 use core::cell::RefCell;
+use core::ffi::c_void;
+use core::mem::transmute;
 use std::collections::BTreeMap;
 
-use windows::Win32::Foundation::{S_FALSE, S_OK};
+use windows::Win32::Foundation::{HWND, S_FALSE, S_OK};
 use windows::Win32::System::Com::IPersistStreamInit;
 use windows::Win32::System::Com::StructuredStorage::{IPropertyBag_Impl, IPropertyBag2_Impl};
-use windows::Win32::System::Ole::{IPersistPropertyBag, IPersistPropertyBag2, IProvideClassInfo2, IQuickActivate};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows::Win32::System::Ole::{
+    IPersistPropertyBag, IPersistPropertyBag2, IProvideClassInfo2, IQuickActivate, OLECLOSE_NOSAVE, OLEIVERB_HIDE,
+    OleInitialize, OleUninitialize,
+};
 use windows::Win32::System::Variant::{VAR_CHANGE_FLAGS, VARIANT_0_0, VariantChangeType};
-use windows_core::{AsImpl as _, BSTR, IUnknown, PCWSTR, implement};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, FindWindowExW, WINDOW_EX_STYLE, WS_POPUP,
+};
+use windows_core::{AsImpl as _, BSTR, IUnknown, PCWSTR, implement, s, w};
 
 use super::*;
 use crate::control::Control;
@@ -231,6 +240,7 @@ fn property_bag_round_trips_non_secret_settings() {
 
 #[test]
 fn property_bag_values_are_coerced_and_validated() {
+    // oracle: reference mstscax.dll put_ColorDepth accepts 8, 15, 16, 24, and 32 bpp and rejects other values.
     let bag = Bag::default();
     bag.0.insert("server", VARIANT::from(BSTR::from("host")));
     bag.0.insert("DESKTOPHEIGHT", VARIANT::from(BSTR::from("900")));
@@ -243,10 +253,16 @@ fn property_bag_values_are_coerced_and_validated() {
     assert_eq!(BSTR::try_from(&get(&target, 1)).expect("Server"), "host");
     assert_eq!(i32::try_from(&get(&target, 13)), Ok(900));
 
+    let color_24 = Bag::default();
+    color_24.0.insert("ColorDepth", VARIANT::from(24i32));
+    let color_24: IPropertyBag = color_24.into();
+    unsafe { persist.Load(&color_24, None) }.expect("24-bit color is accepted");
+    assert_eq!(i32::try_from(&get(&target, 100)), Ok(24));
+
     let invalid = Bag::default();
-    invalid.0.insert("ColorDepth", VARIANT::from(24i32));
+    invalid.0.insert("ColorDepth", VARIANT::from(12i32));
     let invalid: IPropertyBag = invalid.into();
-    let error = unsafe { persist.Load(&invalid, None) }.expect_err("24-bit color is rejected");
+    let error = unsafe { persist.Load(&invalid, None) }.expect_err("12-bit color is rejected");
     assert_eq!(error.code(), E_INVALIDARG);
 
     let malformed = Bag::default();
@@ -353,4 +369,71 @@ fn quick_activate_preserves_the_pointer_policy_of_short_structures() {
     unsafe { activate.QuickActivate(&container, &mut control) }.expect("short QACONTROL");
     assert_ne!(control.dwMiscStatus, 0);
     assert_eq!(control.dwPointerActivationPolicy, 0xA5A5_A5A5);
+}
+
+/// A window for ATL to host a control in, on a thread with OLE initialized.
+struct AtlContainer(HWND);
+
+impl AtlContainer {
+    fn new() -> Self {
+        let window = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                320,
+                240,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("container window");
+        unsafe { OleInitialize(None) }.expect("initialize OLE");
+        Self(window)
+    }
+}
+
+impl Drop for AtlContainer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.0);
+            OleUninitialize();
+        }
+    }
+}
+
+#[test]
+fn control_activates_hides_and_closes_in_an_atl_container() {
+    // oracle: reference atl.dll, the container that ships with Windows, whose OnShowWindow returns E_NOTIMPL.
+    type AtlAxAttachControl = unsafe extern "system" fn(*mut c_void, HWND, *mut *mut c_void) -> HRESULT;
+
+    let atl = unsafe { LoadLibraryExW(w!("atl.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.expect("atl.dll");
+    let attach = unsafe { GetProcAddress(atl, s!("AtlAxAttachControl")) }.expect("AtlAxAttachControl");
+    let attach: AtlAxAttachControl = unsafe { transmute(attach) };
+
+    let container = AtlContainer::new();
+    let control = control();
+    unsafe { attach(control.as_raw(), container.0, ptr::null_mut()) }
+        .ok()
+        .expect("attach");
+
+    let object: IOleObject = control.cast().expect("IOleObject");
+    let site = unsafe { object.GetClientSite() }.expect("client site");
+    assert_eq!(
+        unsafe { site.OnShowWindow(true) }
+            .expect_err("ATL leaves OnShowWindow unimplemented")
+            .code(),
+        E_NOTIMPL
+    );
+
+    let renderer = || unsafe { FindWindowExW(Some(container.0), None, w!("IronRDP.ActiveX.Renderer"), None) };
+    renderer().expect("the control window outlives activation");
+    unsafe { object.DoVerb(OLEIVERB_HIDE.0, ptr::null(), &site, 0, container.0, ptr::null()) }.expect("hide");
+    assert!(renderer().is_err(), "hiding removes the control window");
+    unsafe { object.Close(OLECLOSE_NOSAVE) }.expect("close");
 }

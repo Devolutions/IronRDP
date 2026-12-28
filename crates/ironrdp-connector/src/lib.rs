@@ -378,7 +378,10 @@ pub struct Config {
     /// This must include [`capability_sets::RailSupportLevel::SUPPORTED`] when
     /// [`Self::remote_application_mode`] is enabled.
     pub rail_support_level: capability_sets::RailSupportLevel,
+    /// The major type of the platform the client runs on, sent in the General Capability Set.
     pub platform: capability_sets::MajorPlatformType,
+    /// The minor type that goes with [`Self::platform`], such as `WINDOWS_NT` with `WINDOWS`.
+    pub minor_platform: capability_sets::MinorPlatformType,
     /// Unique identifier for the computer
     ///
     ///  Each 32-bit integer contains client hardware-specific data helping the server uniquely identify the client.

@@ -25,6 +25,22 @@ impl RgbRunSegment {
 
     /// Minimum segment size: 3 bytes color + 1 byte factor1.
     const MIN_SIZE: usize = 4;
+
+    /// Append the segment to `buf` in the form it has in the residual layer.
+    #[inline]
+    pub fn write_to(&self, buf: &mut Vec<u8>) {
+        let factor1 = u8::try_from(self.run_length).unwrap_or(0xFF);
+        buf.extend_from_slice(&[self.blue, self.green, self.red, factor1]);
+
+        if factor1 == 0xFF {
+            let factor2 = u16::try_from(self.run_length).unwrap_or(0xFFFF);
+            buf.extend_from_slice(&factor2.to_le_bytes());
+
+            if factor2 == 0xFFFF {
+                buf.extend_from_slice(&self.run_length.to_le_bytes());
+            }
+        }
+    }
 }
 
 /// Decode all residual run segments from the residual layer data.
@@ -68,34 +84,11 @@ pub fn decode_residual_layer(data: &[u8]) -> DecodeResult<Vec<RgbRunSegment>> {
 /// Encode residual layer data from a sequence of BGR run segments.
 ///
 /// Writes the variable-length encoded run segments into a Vec.
-///
-/// # Panics
-///
-/// Cannot panic. Internal `expect()` calls are guarded by range checks.
 pub fn encode_residual_layer(segments: &[RgbRunSegment]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(segments.len() * 4);
-
-    for seg in segments {
-        buf.push(seg.blue);
-        buf.push(seg.green);
-        buf.push(seg.red);
-
-        if seg.run_length < 0xFF {
-            buf.push(u8::try_from(seg.run_length).expect("guarded by < 0xFF check"));
-        } else if seg.run_length < 0xFFFF {
-            buf.push(0xFF);
-            buf.extend_from_slice(
-                &u16::try_from(seg.run_length)
-                    .expect("guarded by < 0xFFFF check")
-                    .to_le_bytes(),
-            );
-        } else {
-            buf.push(0xFF);
-            buf.extend_from_slice(&0xFFFFu16.to_le_bytes());
-            buf.extend_from_slice(&seg.run_length.to_le_bytes());
-        }
+    let mut buf = Vec::with_capacity(segments.len() * RgbRunSegment::MIN_SIZE);
+    for segment in segments {
+        segment.write_to(&mut buf);
     }
-
     buf
 }
 

@@ -62,7 +62,7 @@ use std::time::Instant;
 use ironrdp_core::{Encode, EncodeResult, WriteCursor, decode, impl_as_any};
 use ironrdp_dvc::{DvcEncode, DvcMessage, DvcProcessor, DvcServerProcessor};
 use ironrdp_graphics::zgfx::{
-    CompressionMode, Compressor, compress_and_wrap_egfx, wrap_uncompressed, wrap_uncompressed_recorded,
+    CompressionMode, Compressor, compress_and_wrap_egfx_within, wrap_uncompressed, wrap_uncompressed_recorded,
 };
 use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
@@ -1497,6 +1497,9 @@ pub struct GraphicsPipelineServer {
     zgfx_compressor: Compressor,
     /// Whether to compress EGFX output with ZGFX
     compression_mode: CompressionMode,
+    /// How much compression one `drain_output()` call may do, in the unit of `set_compression_budget()`.
+    /// `None` means no limit.
+    compression_budget: Option<usize>,
 }
 
 /// Payload for a single tile within a mixed-codec frame.
@@ -1605,6 +1608,7 @@ impl GraphicsPipelineServer {
             channel_id: None,
             zgfx_compressor: Compressor::new(),
             compression_mode: CompressionMode::Never,
+            compression_budget: None,
         }
     }
 
@@ -1639,6 +1643,24 @@ impl GraphicsPipelineServer {
         let mut server = Self::new(handler);
         server.compression_mode = compression_mode;
         server
+    }
+
+    /// Limit how much one `drain_output()` call compresses, or lift the limit with `None`, the default.
+    ///
+    /// Compressing uses up one byte of `budget` for each byte of compressed output and one for each ten bytes of input.
+    /// The time of the call follows that sum roughly, within a factor of about two between common kinds of data.
+    /// The budget isn't a time limit.
+    /// The segment that uses it up is still compressed whole, so a call can exceed the budget by about 80,000.
+    ///
+    /// The rest of the call's data goes out uncompressed.
+    /// That costs bandwidth, and the most for data that would have shrunk the most.
+    /// It also isn't matched against later, so sending the same data again soon doesn't get the saving back.
+    ///
+    /// Every call starts afresh, including the one `process()` makes for each message from the client.
+    ///
+    /// Applies in the `Auto` and `Always` compression modes.
+    pub fn set_compression_budget(&mut self, budget: Option<usize>) {
+        self.compression_budget = budget;
     }
 
     /// Set desktop output dimensions for ResetGraphics.
@@ -3828,6 +3850,8 @@ impl GraphicsPipelineServer {
 
         // `drain_output` runs synchronously on the caller's send path (for example under `GfxServerHandle`'s mutex on
         // the connection task), so slow ZGFX compression delays inbound PDU processing and outbound queuing.
+        // `compression_budget` limits that work.
+        let mut compression_budget = self.compression_budget.unwrap_or(usize::MAX);
         let drain_start = Instant::now();
         let mut total_uncompressed: usize = 0;
         let mut total_compressed: usize = 0;
@@ -3859,11 +3883,16 @@ impl GraphicsPipelineServer {
                         wrap_uncompressed_recorded(&pdu_bytes, &mut self.zgfx_compressor)
                     }
                     CompressionMode::Auto | CompressionMode::Always => {
-                        compress_and_wrap_egfx(&pdu_bytes, &mut self.zgfx_compressor, mode)
-                            // None of the compressor's encoders returns an error today. If one ever did, the
-                            // tokens before it would already be in the history, so recording this PDU again
-                            // here would not bring the peer back in step. Both histories would need a reset.
-                            .unwrap_or_else(|_| wrap_uncompressed(&pdu_bytes))
+                        compress_and_wrap_egfx_within(
+                            &pdu_bytes,
+                            &mut self.zgfx_compressor,
+                            mode,
+                            &mut compression_budget,
+                        )
+                        // None of the compressor's encoders returns an error today. If one ever did, the
+                        // tokens before it would already be in the history, so recording this PDU again
+                        // here would not bring the peer back in step. Both histories would need a reset.
+                        .unwrap_or_else(|_| wrap_uncompressed(&pdu_bytes))
                     }
                 };
                 total_compressed += wrapped.len();

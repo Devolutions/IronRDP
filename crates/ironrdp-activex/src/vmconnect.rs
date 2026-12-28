@@ -27,14 +27,24 @@ impl VmConnectSettings {
             self.pcb.clear();
             return Ok(());
         }
-        let (id, mode) = match value.strip_suffix(";EnhancedMode=1") {
-            Some(id) => (id, VmConnectMode::Enhanced),
+        let (candidate, mode) = match value.split_once(";EnhancedMode=") {
+            Some((id, "1")) => (id, VmConnectMode::Enhanced),
+            Some((id, _)) => {
+                let candidate = id.strip_prefix('{').and_then(|id| id.strip_suffix('}')).unwrap_or(id);
+                if GUID::try_from(candidate).is_ok() {
+                    return Err(Error::from_hresult(E_INVALIDARG));
+                }
+                self.target = None;
+                self.pcb = value.to_owned();
+                return Ok(());
+            }
             None => (value, VmConnectMode::Basic),
         };
-        let id = id.strip_prefix('{').and_then(|id| id.strip_suffix('}')).unwrap_or(id);
-        // The VM selector is a GUID, not an arbitrary preconnection routing payload.
-        GUID::try_from(id).map_err(|_| Error::from_hresult(E_INVALIDARG))?;
-        self.target = Some((id.to_owned(), mode));
+        let id = candidate
+            .strip_prefix('{')
+            .and_then(|id| id.strip_suffix('}'))
+            .unwrap_or(candidate);
+        self.target = GUID::try_from(id).ok().map(|_| (id.to_owned(), mode));
         self.pcb = value.to_owned();
         Ok(())
     }
@@ -69,6 +79,7 @@ impl VmConnectSettings {
                 E_NOTIMPL,
                 "pre-X.224 security and framebuffer redirection require a VMConnect PCB",
             )),
+            None if !self.pcb.is_empty() => Ok(builder.with_preconnection_blob(self.pcb.clone())),
             None => Ok(builder),
         }
     }
@@ -111,6 +122,29 @@ mod tests {
         assert_eq!(config.destination().port(), 2179);
         assert!(config.vmconnect_current_user());
         assert!(!config.vmconnect_framebuffer_redirection());
+    }
+
+    #[test]
+    fn non_guid_pcb_routes_as_generic_preconnection_blob() {
+        // oracle: reference mstscax.dll put_PCB and RDM Devolutions Gateway pass a JWT string in PCB.
+        let mut settings = VmConnectSettings::default();
+        let jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig";
+        settings.set_pcb(jwt).unwrap();
+        assert!(!settings.enabled());
+        assert_eq!(settings.pcb, jwt);
+
+        let builder = ConfigBuilder::new()
+            .with_destination(Destination::from_parts("gw.example.test", 3389))
+            .with_username("user")
+            .with_password("pass")
+            .with_client_build(1)
+            .with_client_name("client")
+            .with_client_dir("C:\\")
+            .with_platform(MajorPlatformType::WINDOWS);
+        let config = settings.apply(builder, false).unwrap().build().unwrap();
+        assert_eq!(config.vm_id(), None);
+        assert_eq!(config.preconnection_blob(), Some(jwt));
+        assert_eq!(config.destination().port(), 3389);
     }
 
     #[test]

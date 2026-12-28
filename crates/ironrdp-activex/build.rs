@@ -73,7 +73,7 @@ END
         let resource_path = out_dir.join("ironrdpax-version.rc");
 
         fs::write(&resource_path, version_resource()).expect("failed to write the Windows version resource");
-        embed_resource::compile(resource_path, embed_resource::NONE)
+        embed_resource::compile_for_cdylib(resource_path, embed_resource::NONE)
             .manifest_required()
             .expect("failed to compile the Windows version resource");
     }
