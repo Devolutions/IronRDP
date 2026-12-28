@@ -14,7 +14,7 @@ use ironrdp_client::config::{
 };
 use ironrdp_client::h264::H264DecoderFactory;
 use ironrdp_pdu::gcc::{ClientMonitorData, Monitor, MonitorFlags};
-use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
+use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, MinorPlatformType, RailSupportLevel};
 use ironrdp_viewer::cli::{PrinterOptions, PrinterSelection, ViewerConfig, parse_config_from};
 use uuid::Uuid;
 
@@ -1120,6 +1120,7 @@ fn generic_builder_options_reach_connector_configuration() {
         .with_client_dir("C:\\Windows\\System32")
         .with_client_name("ironrdp-tests")
         .with_platform(MajorPlatformType::WINDOWS)
+        .with_minor_platform(MinorPlatformType::WINDOWS_NT)
         .with_keyboard_layout(0x0000_0409)
         .with_connection_type(ConnectionType::BroadbandHigh)
         .with_lossy_compression(false)
@@ -1132,6 +1133,8 @@ fn generic_builder_options_reach_connector_configuration() {
         .build()
         .expect("valid generic configuration");
 
+    assert_eq!(config.connector().platform, MajorPlatformType::WINDOWS);
+    assert_eq!(config.connector().minor_platform, MinorPlatformType::WINDOWS_NT);
     assert_eq!(config.connector().keyboard_layout, 0x0000_0409);
     assert_eq!(config.connector().connection_type, ConnectionType::BroadbandHigh);
     assert!(

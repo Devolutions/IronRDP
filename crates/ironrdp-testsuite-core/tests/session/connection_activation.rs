@@ -8,7 +8,7 @@ use ironrdp_connector::{
 use ironrdp_core::{WriteBuf, decode, encode_vec};
 use ironrdp_pdu::gcc;
 use ironrdp_pdu::mcs::{McsMessage, SendDataIndication};
-use ironrdp_pdu::rdp::capability_sets::{CapabilitySet, Codec, MajorPlatformType};
+use ironrdp_pdu::rdp::capability_sets::{CapabilitySet, Codec, MajorPlatformType, MinorPlatformType};
 use ironrdp_pdu::rdp::client_info::CompressionType;
 use ironrdp_pdu::rdp::headers::{
     BasicSecurityHeader, BasicSecurityHeaderFlags, CompressionFlags, ServerDeactivateAll, ShareControlHeader,
@@ -66,6 +66,7 @@ fn test_config() -> ironrdp_connector::Config {
         dig_product_id: String::new(),
         client_dir: String::new(),
         platform: MajorPlatformType::UNIX,
+        minor_platform: MinorPlatformType::UNSPECIFIED,
         hardware_id: None,
         request_data: None,
         autologon: false,

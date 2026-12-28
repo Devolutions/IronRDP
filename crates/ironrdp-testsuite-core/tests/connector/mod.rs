@@ -1,6 +1,6 @@
 use ironrdp_connector::{Credentials, DesktopSize};
 use ironrdp_pdu::gcc;
-use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
+use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, MinorPlatformType, RailSupportLevel};
 
 mod audio_endpoints;
 mod audio_playback;
@@ -57,6 +57,7 @@ fn test_config() -> ironrdp_connector::Config {
         dig_product_id: String::new(),
         client_dir: String::new(),
         platform: MajorPlatformType::UNIX,
+        minor_platform: MinorPlatformType::UNSPECIFIED,
         hardware_id: None,
         request_data: None,
         autologon: false,

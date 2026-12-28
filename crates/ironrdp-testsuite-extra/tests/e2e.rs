@@ -19,7 +19,7 @@ use ironrdp::echo::client::EchoClient;
 use ironrdp::pdu::bitmap::{BitmapData, BitmapUpdateData, Compression};
 use ironrdp::pdu::fast_path::{EncryptionFlags, FastPathHeader, FastPathUpdatePdu, Fragmentation, UpdateCode};
 use ironrdp::pdu::geometry::{InclusiveRectangle, Rectangle as _};
-use ironrdp::pdu::rdp::capability_sets::{GeneralExtraFlags, InputFlags, MajorPlatformType};
+use ironrdp::pdu::rdp::capability_sets::{GeneralExtraFlags, InputFlags, MajorPlatformType, MinorPlatformType};
 use ironrdp::pdu::rdp::client_info::{ClientInfoFlags, CompressionType as PduCompressionType, PerformanceFlags};
 use ironrdp::pdu::rdp::headers::{
     CompressionFlags, ShareControlHeader, ShareControlPdu, ShareDataHeader, ShareDataPdu,
@@ -8753,6 +8753,7 @@ pub(super) fn default_client_config() -> connector::Config {
         platform: MajorPlatformType::UNIX,
         #[cfg(target_os = "netbsd")]
         platform: MajorPlatformType::UNIX,
+        minor_platform: MinorPlatformType::UNSPECIFIED,
         hardware_id: None,
         request_data: None,
         autologon: false,
@@ -10374,7 +10375,7 @@ async fn connection_info_reported_for(
 ///
 /// [2.2.1.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/00f1da4a-ee9c-421a-852f-c19f92343d73
 /// [2.2.7.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/41dc6845-07dc-4af6-bc14-d8281acd4877
-// oracle: spec MS-RDPBCGR §2.2.1.3.2 (clientName, version, clientBuild) and §2.2.7.1.1 (osMajorType)
+// oracle: spec MS-RDPBCGR §2.2.1.3.2 (clientName, version, clientBuild) and §2.2.7.1.1 (osMajorType, osMinorType)
 // oracle: mutant RdpServer leaving the client identity fields at their defaults, or reporting the server's own version
 #[tokio::test]
 async fn connection_info_reports_the_client_identity() {
@@ -10382,7 +10383,8 @@ async fn connection_info_reports_the_client_identity() {
         config.client_name = "KIOSK-7".to_owned();
         config.client_build = 26100;
         config.rdp_version = gcc::RdpVersion::V10_9;
-        config.platform = MajorPlatformType::ANDROID;
+        config.platform = MajorPlatformType::OS2;
+        config.minor_platform = MinorPlatformType::OS2V21;
     }))
     .await;
 
@@ -10392,7 +10394,8 @@ async fn connection_info_reports_the_client_identity() {
     let general = info
         .client_general_capabilities
         .expect("the client sends a General Capability Set");
-    assert_eq!(general.major_platform_type, MajorPlatformType::ANDROID);
+    assert_eq!(general.major_platform_type, MajorPlatformType::OS2);
+    assert_eq!(general.minor_platform_type, MinorPlatformType::OS2V21);
 }
 
 /// The client's `AlternateShell` and `WorkingDir`, MS-RDPBCGR [2.2.1.11.1.1], reach `ConnectionInfo` each in its own

@@ -1334,6 +1334,7 @@ pub struct ConfigBuilder {
     client_dir: Option<String>,
     client_name: Option<String>,
     platform: Option<ironrdp_pdu::rdp::capability_sets::MajorPlatformType>,
+    minor_platform: Option<ironrdp_pdu::rdp::capability_sets::MinorPlatformType>,
     gateway_username: Option<String>,
     gateway_password: Option<String>,
     #[cfg(feature = "gateway")]
@@ -1573,6 +1574,14 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_platform(mut self, platform: ironrdp_pdu::rdp::capability_sets::MajorPlatformType) -> Self {
         self.platform = Some(platform);
+        self
+    }
+
+    /// Sets the minor platform type announced beside the major one.
+    /// Defaults to unspecified.
+    #[must_use]
+    pub fn with_minor_platform(mut self, minor_platform: ironrdp_pdu::rdp::capability_sets::MinorPlatformType) -> Self {
+        self.minor_platform = Some(minor_platform);
         self
     }
 
@@ -3746,6 +3755,9 @@ impl ConfigBuilder {
             platform: self
                 .platform
                 .unwrap_or(ironrdp_pdu::rdp::capability_sets::MajorPlatformType::UNSPECIFIED),
+            minor_platform: self
+                .minor_platform
+                .unwrap_or(ironrdp_pdu::rdp::capability_sets::MinorPlatformType::UNSPECIFIED),
             hardware_id: None,
             license_cache: None,
             enable_server_pointer: self.enable_server_pointer.unwrap_or(true),

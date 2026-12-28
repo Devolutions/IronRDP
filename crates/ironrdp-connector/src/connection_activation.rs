@@ -761,6 +761,7 @@ fn create_client_confirm_active(
     server_capability_sets.extend_from_slice(&[
         CapabilitySet::General(General {
             major_platform_type: config.platform,
+            minor_platform_type: config.minor_platform,
             extra_flags,
             ..Default::default()
         }),
@@ -1312,6 +1313,7 @@ mod tests {
             dig_product_id: String::new(),
             client_dir: String::new(),
             platform: ironrdp_pdu::rdp::capability_sets::MajorPlatformType::UNIX,
+            minor_platform: ironrdp_pdu::rdp::capability_sets::MinorPlatformType::UNSPECIFIED,
             hardware_id: None,
             request_data: None,
             autologon: false,

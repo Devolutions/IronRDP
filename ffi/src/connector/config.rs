@@ -73,7 +73,7 @@ impl From<ffi::KeyboardType> for ironrdp::pdu::gcc::KeyboardType {
 #[diplomat::bridge]
 pub mod ffi {
     use ironrdp::connector::Credentials;
-    use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
+    use ironrdp::pdu::rdp::capability_sets::{MajorPlatformType, MinorPlatformType};
 
     use crate::dvc::direct_channel::ffi::DirectDvcConfig;
     use crate::dvc::ffi::DvcPipeProxyConfig;
@@ -422,6 +422,7 @@ pub mod ffi {
                 platform: MajorPlatformType::UNIX,
                 #[cfg(target_os = "netbsd")]
                 platform: MajorPlatformType::UNIX,
+                minor_platform: MinorPlatformType::UNSPECIFIED,
 
                 enable_server_pointer: self.enable_server_pointer.unwrap_or(false),
                 autologon: self.autologon.unwrap_or(false),
