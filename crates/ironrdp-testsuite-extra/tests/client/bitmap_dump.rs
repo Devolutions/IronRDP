@@ -145,7 +145,7 @@ fn session_id_places_output_in_subdirectory() {
     assert!(expected_dir.join(METADATA_FILE_NAME).is_file());
 }
 
-// oracle: mutant rejects relative base dump directories so dumps never land in an arbitrary working directory.
+// oracle: reference crates/ironrdp-activex/src/recording.rs (rejects relative RecordingPath).
 #[test]
 fn relative_base_directory_is_rejected() {
     let error = BitmapDumpConfig::new(PathBuf::from("relative-dumps"))
@@ -154,7 +154,7 @@ fn relative_base_directory_is_rejected() {
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 }
 
-// oracle: mutant rejects path traversal and multi-segment session ids that could write outside recordingPath.
+// oracle: reference crates/ironrdp-activex/src/recording.rs (rejects traversal/control chars in RecordingSessionId; client accepts non-GUID single components).
 #[rstest]
 #[case::empty("")]
 #[case::dot(".")]
@@ -169,7 +169,7 @@ fn invalid_session_id_is_rejected(#[case] session_id: &str) {
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 }
 
-// oracle: mutant prevents clobbering an existing dump directory's metadata file.
+// oracle: reference crates/ironrdp-activex/src/recording.rs (uses create_new on frame_meta.psv to avoid clobbering existing dumps).
 #[test]
 fn existing_metadata_file_is_not_overwritten() {
     let dir = TempDir::new();
@@ -315,7 +315,6 @@ fn arb_rect() -> impl Strategy<Value = InclusiveRectangle> {
 }
 
 proptest! {
-    // oracle: property commutative (reversing the region slice yields the identical clamped bounding box).
     #[test]
     fn bounding_update_region_is_commutative_and_clamped(
         width in 1u16..150,
@@ -327,8 +326,10 @@ proptest! {
 
         let forward = bounding_update_region(width, height, &regions);
         let backward = bounding_update_region(width, height, &reversed);
+        // oracle: property commutative (reversing the region slice yields the identical clamped bounding box).
         prop_assert_eq!(&forward, &backward);
 
+        // oracle: mutant ensures merged bounds stay within the framebuffer and enclose every valid clamped input.
         if let Some(bounds) = forward {
             prop_assert!(bounds.left <= bounds.right);
             prop_assert!(bounds.top <= bounds.bottom);
@@ -499,4 +500,138 @@ fn generated_session_ids_are_unique_within_same_process() {
         validate_session_id(&id).expect("valid generated session id");
         assert!(ids.insert(id), "duplicate generated session id");
     }
+}
+
+// oracle: property monotonic (first dumped frame anchors FrameTime at 0 ms and subsequent frames are non-decreasing).
+#[test]
+fn dump_rgba_frame_anchors_first_timestamp_at_zero_and_stays_monotonic() {
+    let dir = TempDir::new();
+    let mut dumper = BitmapDumper::new(&BitmapDumpConfig::new(dir.0.clone())).expect("initialize dumper");
+
+    dumper.dump_rgba_frame(1, 1, &[1, 2, 3, 4], None).expect("frame 0");
+    dumper.dump_rgba_frame(1, 1, &[5, 6, 7, 8], None).expect("frame 1");
+    let summary = dumper.finish().expect("finish");
+    assert_eq!(summary.frame_count, 2);
+
+    let metadata = fs::read_to_string(dir.0.join(METADATA_FILE_NAME)).expect("read frame_meta.psv");
+    let rows: Vec<&str> = metadata.lines().collect();
+    assert_eq!(rows.len(), 3);
+    let t0: u64 = rows[1].split('|').next().unwrap().parse().unwrap();
+    let t1: u64 = rows[2].split('|').next().unwrap().parse().unwrap();
+    assert_eq!(t0, 0);
+    assert!(t0 <= t1);
+}
+
+// oracle: mutant verifies byte-budget drop accounting widens the next written frame to full-frame bounds so delta metadata stays consistent.
+#[test]
+fn dropped_frame_widens_next_written_frame_to_full_bounds() {
+    let dir = TempDir::new();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+    let hook = Box::new(move |frame_index: u64| {
+        if frame_index == 0 {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        } else if frame_index == 1 {
+            let _ = done_tx.send(());
+        }
+    });
+
+    // Budget allows only one 2x2 frame (16 bytes) in flight at a time.
+    let mut dumper = BitmapDumper::__test_new_with_limits(&BitmapDumpConfig::new(dir.0.clone()), 4, 16, Some(hook))
+        .expect("initialize dumper");
+
+    let pixels = [0x11; 16];
+    let partial = InclusiveRectangle {
+        left: 1,
+        top: 1,
+        right: 1,
+        bottom: 1,
+    };
+
+    // Frame 0 enters the worker and blocks on `release_rx`.
+    dumper.dump_rgba_frame_at(0, 2, 2, &pixels, None).expect("frame 0");
+    started_rx.recv().expect("worker received frame 0");
+
+    // Frame 1 exceeds the 16-byte budget while frame 0 is still in flight, so it is dropped.
+    dumper
+        .dump_rgba_frame_at(10, 2, 2, &pixels, Some(partial.clone()))
+        .expect("frame 1 drop is nonblocking");
+    assert_eq!(dumper.dropped_frames(), 1);
+
+    // Let frame 0 finish writing and release its budget, then send a partial frame 2.
+    release_tx.send(()).expect("release worker");
+    while dumper.__test_queued_bytes() != 0 {
+        std::thread::yield_now();
+    }
+
+    // Frame 2 is queued with a partial rect, but must widen to full frame (0x0|2x2) after the drop.
+    dumper
+        .dump_rgba_frame_at(20, 2, 2, &pixels, Some(partial))
+        .expect("frame 2");
+    done_rx.recv().expect("worker received frame 2");
+
+    let summary = dumper.finish().expect("finish");
+    assert_eq!(summary.frame_count, 2);
+    assert_eq!(summary.dropped_frames, 1);
+
+    let metadata = fs::read_to_string(dir.0.join(METADATA_FILE_NAME)).expect("read frame_meta.psv");
+    let expected = format!(
+        "{METADATA_HEADER}\n\
+         0|2x2|frame_0000.bmp|0x0|2x2\n\
+         20|2x2|frame_0001.bmp|0x0|2x2\n"
+    );
+    assert_eq!(metadata, expected);
+}
+
+// oracle: mutant verifies worker I/O failure is surfaced via join_worker on subsequent enqueue after disconnect.
+#[test]
+fn worker_write_failure_surfaces_on_subsequent_enqueue() {
+    let dir = TempDir::new();
+    let mut dumper = BitmapDumper::new(&BitmapDumpConfig::new(dir.0.clone())).expect("initialize dumper");
+
+    // Pre-create frame_0000.bmp so the worker fails with AlreadyExists and exits.
+    fs::write(dir.0.join("frame_0000.bmp"), b"existing").expect("create conflicting bmp");
+    dumper
+        .dump_rgba_frame_at(0, 1, 1, &[1, 2, 3, 4], None)
+        .expect("queue frame 0");
+
+    // Retry enqueueing until the worker has exited and disconnected the channel.
+    let mut observed = None;
+    for ts in 1..1000 {
+        match dumper.dump_rgba_frame_at(ts, 1, 1, &[1, 2, 3, 4], None) {
+            Ok(()) => std::thread::sleep(core::time::Duration::from_millis(1)),
+            Err(error) => {
+                observed = Some(error);
+                break;
+            }
+        }
+    }
+    let error = observed.expect("worker failure should surface on enqueue");
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+}
+
+// oracle: mutant ensures with_bitmap_dump(None) clears dumpbitmapupdates without erasing shared recordingpath/recordingsessionid properties.
+#[test]
+fn with_bitmap_dump_none_preserves_shared_recording_properties() {
+    let dir = TempDir::new();
+    let dir_str = dir.0.to_string_lossy().into_owned();
+
+    let mut properties = PropertySet::new();
+    properties.insert("DumpBitmapUpdates", 1i64);
+    properties.insert("RecordingPath", dir_str.as_str());
+    properties.insert("RecordingSessionId", "shared-session");
+
+    let config = minimal_builder()
+        .with_property_set(&properties)
+        .expect("apply properties")
+        .with_bitmap_dump(None)
+        .build()
+        .expect("build config");
+    assert_eq!(config.bitmap_dump(), None);
+    assert_eq!(config.properties().dump_bitmap_updates(), None);
+    assert_eq!(config.properties().recording_path(), Some(dir_str.as_str()));
+    assert_eq!(config.properties().recording_session_id(), Some("shared-session"));
 }

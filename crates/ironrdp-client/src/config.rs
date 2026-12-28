@@ -2282,8 +2282,6 @@ impl ConfigBuilder {
             }
             None => {
                 self.properties.clear_dump_bitmap_updates();
-                self.properties.clear_recording_path();
-                self.properties.clear_recording_session_id();
             }
         }
         self.bitmap_dump = config;

@@ -48,7 +48,6 @@ const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const BMP_INFO_HEADER_SIZE: u32 = 40 /* BITMAPINFOHEADER */;
-const BMP_HEADER_SIZE: usize = 14 /* BITMAPFILEHEADER */ + 40 /* BITMAPINFOHEADER */;
 const BMP_PIXEL_OFFSET: u32 = 14 /* BITMAPFILEHEADER */ + 40 /* BITMAPINFOHEADER */;
 
 /// Configuration for dumping decoded RDP bitmap updates and `frame_meta.psv` metadata.
@@ -291,7 +290,11 @@ pub fn write_bmp_32bpp_top_down(path: &Path, width: u16, height: u16, bgra_pixel
         .checked_add(BMP_PIXEL_OFFSET)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bitmap file exceeds BMP size limit"))?;
 
-    let mut header = [0u8; BMP_HEADER_SIZE];
+    #[expect(
+        clippy::as_conversions,
+        reason = "BMP_PIXEL_OFFSET is 54, which fits in usize on every target"
+    )]
+    let mut header = [0u8; BMP_PIXEL_OFFSET as usize];
     header[0..2].copy_from_slice(b"BM"); // bfType
     header[2..6].copy_from_slice(&file_size.to_le_bytes()); // bfSize
     header[10..14].copy_from_slice(&BMP_PIXEL_OFFSET.to_le_bytes()); // bfOffBits
@@ -311,7 +314,7 @@ pub fn write_bmp_32bpp_top_down(path: &Path, width: u16, height: u16, bgra_pixel
 ///
 /// [MsRdpEx OutputMirror]: https://github.com/Devolutions/MsRdpEx/blob/2f573d3b00e9/dll/OutputMirror.c
 pub fn write_metadata_row(
-    out: &mut impl io::Write,
+    out: &mut dyn io::Write,
     timestamp_ms: u64,
     width: u16,
     height: u16,
@@ -345,8 +348,14 @@ pub struct BitmapDumper {
     worker: Option<JoinHandle<io::Result<u64>>>,
     /// INVARIANT: Tracks the total `rgba_pixels.len()` across all queued and in-flight samples.
     queued_bytes: Arc<AtomicUsize>,
+    max_queued_bytes: usize,
     first_frame_at: Option<Instant>,
     dropped_frames: u64,
+    /// Whether one or more frames were dropped since the last successfully enqueued frame.
+    ///
+    /// INVARIANT: When `true`, the next enqueued frame widens its recorded `UpdatePos|UpdateSize`
+    /// to the full framebuffer so delta-oriented metadata consumers do not miss dropped changes.
+    pending_drop: bool,
 }
 
 struct FrameSample {
@@ -362,6 +371,33 @@ struct FrameSample {
 impl BitmapDumper {
     /// Creates the output directory, initializes `frame_meta.psv`, and starts the background writer thread.
     pub fn new(config: &BitmapDumpConfig) -> io::Result<Self> {
+        Self::new_inner(
+            config,
+            FRAME_QUEUE_CAPACITY,
+            MAX_QUEUED_BYTES,
+            #[cfg(feature = "__test")]
+            None,
+        )
+    }
+
+    /// Creates a dumper with explicit queue limits and an optional per-frame worker hook for integration tests.
+    #[cfg(feature = "__test")]
+    #[doc(hidden)]
+    pub fn __test_new_with_limits(
+        config: &BitmapDumpConfig,
+        queue_capacity: usize,
+        max_queued_bytes: usize,
+        before_write: Option<Box<dyn FnMut(u64) + Send>>,
+    ) -> io::Result<Self> {
+        Self::new_inner(config, queue_capacity, max_queued_bytes, before_write)
+    }
+
+    fn new_inner(
+        config: &BitmapDumpConfig,
+        queue_capacity: usize,
+        max_queued_bytes: usize,
+        #[cfg(feature = "__test")] before_write: Option<Box<dyn FnMut(u64) + Send>>,
+    ) -> io::Result<Self> {
         let directory = config.output_directory()?;
         fs::create_dir_all(&directory)?;
 
@@ -369,21 +405,32 @@ impl BitmapDumper {
         writeln!(metadata, "{METADATA_HEADER}")?;
         metadata.flush()?;
 
-        let (sender, receiver) = mpsc::sync_channel(FRAME_QUEUE_CAPACITY);
+        let (sender, receiver) = mpsc::sync_channel(queue_capacity);
         let queued_bytes = Arc::new(AtomicUsize::new(0));
         let worker_bytes = Arc::clone(&queued_bytes);
         let worker_dir = directory.clone();
         let worker = thread::Builder::new()
             .name("ironrdp-bitmap-dump".to_owned())
-            .spawn(move || run_worker(&worker_dir, metadata, receiver, &worker_bytes))?;
+            .spawn(move || {
+                run_worker(
+                    &worker_dir,
+                    metadata,
+                    receiver,
+                    &worker_bytes,
+                    #[cfg(feature = "__test")]
+                    before_write,
+                )
+            })?;
 
         Ok(Self {
             directory,
             sender: Some(sender),
             worker: Some(worker),
             queued_bytes,
+            max_queued_bytes,
             first_frame_at: None,
             dropped_frames: 0,
+            pending_drop: false,
         })
     }
 
@@ -397,6 +444,14 @@ impl BitmapDumper {
     #[must_use]
     pub fn dropped_frames(&self) -> u64 {
         self.dropped_frames
+    }
+
+    /// Current queued and in-flight pixel bytes, exposed for deterministic integration tests.
+    #[cfg(feature = "__test")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __test_queued_bytes(&self) -> usize {
+        self.queued_bytes.load(Ordering::Acquire)
     }
 
     /// Queues an RGBA8888 framebuffer snapshot with a monotonic timestamp relative to the first frame.
@@ -447,10 +502,16 @@ impl BitmapDumper {
         }
 
         let frame_bytes = rgba_pixels.len();
-        if !try_reserve_queue_bytes(&self.queued_bytes, frame_bytes) {
+        if !try_reserve_queue_bytes(&self.queued_bytes, frame_bytes, self.max_queued_bytes) {
             self.record_drop();
             return Ok(());
         }
+
+        let (update_pos, update_size) = if self.pending_drop {
+            ((0, 0), (width, height))
+        } else {
+            (update_pos, update_size)
+        };
 
         let mut owned_pixels = Vec::new();
         if owned_pixels.try_reserve_exact(frame_bytes).is_err() {
@@ -477,7 +538,10 @@ impl BitmapDumper {
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "bitmap dumper has already finished"))?
             .try_send(sample);
         match send_result {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.pending_drop = false;
+                Ok(())
+            }
             Err(mpsc::TrySendError::Full(_)) => {
                 self.queued_bytes.fetch_sub(frame_bytes, Ordering::AcqRel);
                 self.record_drop();
@@ -510,6 +574,7 @@ impl BitmapDumper {
     }
 
     fn record_drop(&mut self) {
+        self.pending_drop = true;
         self.dropped_frames = self.dropped_frames.saturating_add(1);
         if self.dropped_frames == 1 {
             warn!(
@@ -544,13 +609,13 @@ impl Drop for BitmapDumper {
     }
 }
 
-fn try_reserve_queue_bytes(queued_bytes: &AtomicUsize, frame_bytes: usize) -> bool {
+fn try_reserve_queue_bytes(queued_bytes: &AtomicUsize, frame_bytes: usize, max_queued_bytes: usize) -> bool {
     let mut current = queued_bytes.load(Ordering::Acquire);
     loop {
         let Some(next) = current.checked_add(frame_bytes) else {
             return false;
         };
-        if current != 0 && MAX_QUEUED_BYTES < next {
+        if current != 0 && max_queued_bytes < next {
             return false;
         }
         match queued_bytes.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
@@ -565,10 +630,15 @@ fn run_worker(
     mut metadata: File,
     receiver: mpsc::Receiver<FrameSample>,
     queued_bytes: &AtomicUsize,
+    #[cfg(feature = "__test")] mut before_write: Option<Box<dyn FnMut(u64) + Send>>,
 ) -> io::Result<u64> {
     let mut frame_index: u64 = 0;
 
     while let Ok(mut sample) = receiver.recv() {
+        #[cfg(feature = "__test")]
+        if let Some(hook) = before_write.as_mut() {
+            hook(frame_index);
+        }
         let frame_bytes = sample.rgba_pixels.len();
         let write_result = (|| -> io::Result<()> {
             for pixel in sample.rgba_pixels.chunks_exact_mut(4) {

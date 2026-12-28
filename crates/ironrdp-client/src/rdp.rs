@@ -7340,6 +7340,7 @@ async fn active_session(
             debug!(width, height, "Graphics pipeline output reset completed");
             resize_queue.completed((width, height));
             desktop_update_extent = None;
+            bitmap_dump_tracker.reset();
             if !send_active_output_event(
                 output_event_sender,
                 RdpOutputEvent::DesktopSize(ironrdp_connector::DesktopSize { width, height }),

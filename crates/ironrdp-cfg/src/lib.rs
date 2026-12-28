@@ -1826,13 +1826,9 @@ impl PropertySetExt for PropertySet {
     }
 
     fn dump_bitmap_updates(&self) -> Option<bool> {
-        self.get::<bool>("dumpbitmapupdates")
-            .or_else(|| self.get::<bool>("DumpBitmapUpdates"))
-            .or_else(|| {
-                self.iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case("dumpbitmapupdates"))
-                    .and_then(|(_, val)| val.as_int().map(|v| v != 0))
-            })
+        self.iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("dumpbitmapupdates"))
+            .and_then(|(_, val)| val.as_int().map(|v| v != 0))
     }
 
     fn set_dump_bitmap_updates(&mut self, enabled: bool) {
@@ -1845,13 +1841,9 @@ impl PropertySetExt for PropertySet {
     }
 
     fn recording_path(&self) -> Option<&str> {
-        self.get::<&str>("recordingpath")
-            .or_else(|| self.get::<&str>("RecordingPath"))
-            .or_else(|| {
-                self.iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case("recordingpath"))
-                    .and_then(|(_, val)| val.as_str())
-            })
+        self.iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("recordingpath"))
+            .and_then(|(_, val)| val.as_str())
     }
 
     fn set_recording_path(&mut self, value: impl Into<String>) {
@@ -1864,13 +1856,9 @@ impl PropertySetExt for PropertySet {
     }
 
     fn recording_session_id(&self) -> Option<&str> {
-        self.get::<&str>("recordingsessionid")
-            .or_else(|| self.get::<&str>("RecordingSessionId"))
-            .or_else(|| {
-                self.iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case("recordingsessionid"))
-                    .and_then(|(_, val)| val.as_str())
-            })
+        self.iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("recordingsessionid"))
+            .and_then(|(_, val)| val.as_str())
     }
 
     fn set_recording_session_id(&mut self, value: impl Into<String>) {

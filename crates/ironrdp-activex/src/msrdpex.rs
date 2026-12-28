@@ -393,6 +393,11 @@ pub(super) fn update_capture_position(control: &Control, x: i32, y: i32) {
     }
 }
 
+/// Captures the presentation surface into the shadow bitmap and active recorder/dumper.
+///
+/// Cursor-only captures and initial snapshots pass `update_region = None`, recording full-frame
+/// `0x0|WxH` bounds as the intentional convention because cursor compositing redraws over the
+/// shadow DIB without tracking the prior cursor rectangle across moves.
 pub(super) fn capture_frame(control: &Control, cursor_only: bool, update_region: Option<InclusiveRectangle>) {
     if !control.capture.mirror.get() || (cursor_only && !control.capture.recorder.borrow().settings.cursor) {
         return;
