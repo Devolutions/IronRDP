@@ -1,5 +1,13 @@
 use super::*;
+#[cfg(feature = "extra-channels")]
 use ironrdp_client::config::VmConnectMode;
+
+#[cfg(not(feature = "extra-channels"))]
+#[derive(Clone, Copy, Debug)]
+enum VmConnectMode {
+    Basic,
+    Enhanced,
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct VmConnectSettings {
@@ -62,6 +70,8 @@ impl VmConnectSettings {
     }
 
     pub(super) fn apply(&self, builder: ConfigBuilder, current_user: bool) -> Result<ConfigBuilder> {
+        #[cfg(not(feature = "extra-channels"))]
+        let _ = current_user;
         match &self.target {
             Some((id, mode)) => {
                 if self.negotiate_security_layer {
@@ -70,10 +80,18 @@ impl VmConnectSettings {
                         "VMConnect requires NegotiateSecurityLayer=false",
                     ));
                 }
-                Ok(builder
-                    .with_vmconnect_mode(id.clone(), *mode)
-                    .with_vmconnect_current_user(current_user)
-                    .with_vmconnect_framebuffer_redirection(self.framebuffer_redirection))
+                #[cfg(feature = "extra-channels")]
+                {
+                    Ok(builder
+                        .with_vmconnect_mode(id.clone(), *mode)
+                        .with_vmconnect_current_user(current_user)
+                        .with_vmconnect_framebuffer_redirection(self.framebuffer_redirection))
+                }
+                #[cfg(not(feature = "extra-channels"))]
+                {
+                    let _ = (id, mode, builder);
+                    Err(Error::new(E_NOTIMPL, "VMConnect is not enabled in this build"))
+                }
             }
             None if !self.negotiate_security_layer || self.framebuffer_redirection => Err(Error::new(
                 E_NOTIMPL,

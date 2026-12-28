@@ -355,6 +355,7 @@ pub(super) fn discover_default_addins() -> Vec<PluginRegistration> {
     discovered
 }
 
+#[cfg(feature = "extra-channels")]
 pub(super) fn configure_plugins(
     mut builder: ConfigBuilder,
     plugins: &[PluginRegistration],
@@ -393,6 +394,18 @@ pub(super) fn configure_plugins(
             None => builder.with_dvc_plugin(plugin.path.clone()),
         };
     }
+    builder
+}
+
+#[cfg(not(feature = "extra-channels"))]
+pub(super) fn configure_plugins(
+    builder: ConfigBuilder,
+    _plugins: &[PluginRegistration],
+    _registry_plugins: &[PluginRegistration],
+    _session_id: Option<u128>,
+    _wts_plugin: Option<*mut c_void>,
+    _redirect_webauthn: bool,
+) -> ConfigBuilder {
     builder
 }
 

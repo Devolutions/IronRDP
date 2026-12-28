@@ -15,16 +15,21 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use ironrdp_cfg::{AudioMode, GatewayUsageMethod};
+#[cfg(feature = "extra-channels")]
 use ironrdp_client::camera::{CameraConfig, CameraEncodingQuality};
+#[cfg(feature = "rpc")]
+use ironrdp_client::config::Transport;
 use ironrdp_client::config::{
-    AudioQualityMode, ClipboardType, ConfigBuilder, Destination, RDCleanPathConfig, Transport, TransportKind,
+    AudioQualityMode, ClipboardType, ConfigBuilder, Destination, RDCleanPathConfig, TransportKind,
 };
 use ironrdp_client::egfx_cache::default_cache_path;
 use ironrdp_client::output_channel::output_channel;
 use ironrdp_client::rail::{RailControlEvent, RailInputEvent};
+#[cfg(feature = "extra-channels")]
+use ironrdp_client::rdp::LocationInputError;
 use ironrdp_client::rdp::{
-    AutoReconnectDecision, CliprdrBackendFactory, DesktopUpdate, LocationInputError, RdpClient, RdpInputEvent,
-    RdpInputSender, RdpOutputEvent,
+    AutoReconnectDecision, CliprdrBackendFactory, DesktopUpdate, RdpClient, RdpInputEvent, RdpInputSender,
+    RdpOutputEvent,
 };
 use ironrdp_cliprdr::backend::{ClipboardMessage, ClipboardMessageProxy};
 use ironrdp_cliprdr_format::bitmap::{validate_dib, validate_dibv5};
@@ -58,10 +63,11 @@ use ironrdp_rail::pdu::{
     Rectangle as RailRectangle, SystemCommand, SystemCommandPdu, WindowMovePdu,
 };
 use ironrdp_rdpei::RdpeiInputState;
+#[cfg(feature = "rpc")]
 use ironrdp_rdpei::pdu::{
-    PenContact, PenContactDataFlags, PenContactFlags, PenEventPdu, PenFlags, PenFrame, TouchContact, TouchContactFlags,
-    TouchEventPdu, TouchFrame,
+    PenContact, PenContactDataFlags, PenContactFlags, PenFlags, PenFrame, TouchContact, TouchContactFlags, TouchFrame,
 };
+use ironrdp_rdpei::pdu::{PenEventPdu, TouchEventPdu};
 use ironrdp_session::{GracefulDisconnectReason, SessionError, SessionErrorKind};
 use ironrdp_svc::{SvcClientProcessor, SvcMessage, SvcProcessor, impl_as_any};
 use ironrdp_tls::CertificateValidation;
@@ -226,6 +232,7 @@ use crate::rail_windows::{
     local_move_size_command, local_system_parameters, set_window_cloak,
 };
 use crate::rdp_signature::{SignaturePolicy, prepare_rdp_file};
+#[cfg(feature = "rpc")]
 use crate::rpc::{self, ActiveXRpc, Command as RpcCommand};
 use crate::touch::{TouchContactTracker, TouchSample};
 use crate::trust::{
@@ -234,6 +241,7 @@ use crate::trust::{
 };
 use extended_properties::ExtendedSettings;
 use ironrdp_egfx::compositor::WindowUpdate;
+#[cfg(feature = "rpc")]
 use ironrdp_rpc as ironrdp_agent;
 
 #[path = "session_events.rs"]
@@ -250,8 +258,64 @@ mod msrdpex;
 mod rdp_properties;
 #[path = "recording.rs"]
 mod recording;
+#[cfg(feature = "extra-channels")]
 #[path = "usb_devices.rs"]
 mod usb_devices;
+#[cfg(not(feature = "extra-channels"))]
+mod usb_devices {
+    use super::*;
+    use crate::mstsc::{IMsRdpDeviceCollectionV2, IMsRdpDeviceCollectionV2_Impl};
+
+    #[derive(Default)]
+    pub(super) struct UsbCatalog {}
+
+    #[implement(IMsRdpDeviceCollection, IMsRdpDeviceCollectionV2)]
+    pub(super) struct DeviceCollection;
+
+    impl DeviceCollection {
+        pub(super) fn new(_settings: Rc<RefCell<CompatibilitySettings>>, _state: Rc<Cell<ConnectionState>>) -> Self {
+            Self
+        }
+    }
+
+    impl IMsRdpDeviceCollection_Impl for DeviceCollection_Impl {
+        unsafe fn RescanDevices(&self, _dynamic_redirection: i16) -> Result<()> {
+            Ok(())
+        }
+        unsafe fn get_DeviceByIndex(&self, _index: u32, device: InterfaceOut) -> Result<()> {
+            write_out(device, ptr::null_mut())?;
+            Err(Error::from_hresult(E_INVALIDARG))
+        }
+        unsafe fn get_DeviceById(&self, _instance_id: Bstr, device: InterfaceOut) -> Result<()> {
+            write_out(device, ptr::null_mut())?;
+            Err(Error::from_hresult(E_INVALIDARG))
+        }
+        unsafe fn get_DeviceCount(&self, count: *mut u32) -> Result<()> {
+            write_out(count, 0)
+        }
+    }
+
+    impl IMsRdpDeviceCollectionV2_Impl for DeviceCollection_Impl {
+        unsafe fn AddDeviceByInstanceId(&self, _device_type: i32, _instance_id: Bstr) -> Result<()> {
+            Err(Error::from_hresult(E_NOTIMPL))
+        }
+        unsafe fn RedirectNow(&self, _device_type: i32) -> Result<()> {
+            Err(Error::from_hresult(E_NOTIMPL))
+        }
+    }
+
+    pub(super) unsafe extern "system" fn advanced_put_redirect_devices(_this: *mut c_void, value: i16) -> HRESULT {
+        if value == 0 { S_OK } else { E_NOTIMPL }
+    }
+
+    pub(super) unsafe extern "system" fn advanced_get_redirect_devices(_this: *mut c_void, value: *mut i16) -> HRESULT {
+        if value.is_null() {
+            return E_POINTER;
+        }
+        unsafe { *value = 0 };
+        S_OK
+    }
+}
 #[path = "vmconnect.rs"]
 mod vmconnect;
 #[path = "xmf.rs"]
@@ -833,6 +897,7 @@ const SECURITY_WARNING_CONTINUE_BUTTON: i32 = 101;
 const INFORMATION_DIALOG_CLOSE_BUTTON: i32 = 102;
 const CONNECTION_BAR_DISCONNECT_BUTTON: i32 = 103;
 const CERTIFICATE_WARNING_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(feature = "extra-channels")]
 const LOCATION_DELIVERY_TIMEOUT: Duration = Duration::from_secs(2);
 const DISCONNECT_REASON_BY_SERVER: i32 = 3;
 /// `disconnectReasonConnectionTimedOut` from [`IMsTscAxEvents::OnDisconnected`][on-disconnected].
@@ -2015,7 +2080,15 @@ struct CompatibilitySettings {
     redirect_smart_cards: bool,
     disable_rdpdr: bool,
     drive_catalog: Rc<RefCell<DriveCatalog>>,
+    #[cfg_attr(
+        not(feature = "extra-channels"),
+        expect(dead_code, reason = "only read when extra-channels is enabled")
+    )]
     usb_catalog: Rc<RefCell<UsbCatalog>>,
+    #[cfg_attr(
+        not(feature = "extra-channels"),
+        expect(dead_code, reason = "only read when extra-channels is enabled")
+    )]
     redirect_devices: bool,
     warn_about_sending_credentials: bool,
     warn_about_clipboard_redirection: bool,
@@ -2300,6 +2373,7 @@ impl RDCleanPathSettings {
         }
     }
 
+    #[cfg(feature = "rpc")]
     fn apply_to_client_properties(&self, properties: &mut PropertySet) -> Result<()> {
         if let (Some(url), Some(token)) = (&self.url, &self.token) {
             properties.insert("ironrdp_rdcleanpathurl", url.clone());
@@ -3859,6 +3933,7 @@ fn audio_mode_from_raw(value: i32) -> Result<AudioMode> {
 }
 
 /// Records the connection settings a connect request resolved, as the MSTSC properties report them.
+#[cfg(feature = "rpc")]
 fn apply_rpc_config(
     compatibility: &mut CompatibilitySettings,
     config: &ironrdp_client::config::Config,
@@ -3882,7 +3957,10 @@ fn apply_rpc_config(
         ironrdp_pdu::rdp::client_info::CompressionType::Rdp61 => 3,
     });
     compatibility.redirect_clipboard = matches!(config.channels().clipboard, ClipboardType::Enable);
-    compatibility.redirect_webauthn = config.channels().webauthn;
+    #[cfg(feature = "extra-channels")]
+    {
+        compatibility.redirect_webauthn = config.channels().webauthn;
+    }
     compatibility.performance_flags = connector.performance_flags;
     compatibility.keyboard_type = connector.keyboard_type;
     compatibility.keyboard_subtype = connector.keyboard_subtype;
@@ -4061,6 +4139,7 @@ enum ActiveXTransport {
     },
 }
 
+#[cfg(feature = "rpc")]
 fn active_x_transport_from_client_transport(
     transport: &Transport,
 ) -> core::result::Result<ActiveXTransport, &'static str> {
@@ -4085,6 +4164,7 @@ fn active_x_transport_from_client_transport(
     }
 }
 
+#[cfg(feature = "rpc")]
 fn rdcleanpath_rpc_client_properties(properties: &PropertySet) -> core::result::Result<PropertySet, &'static str> {
     let has_legacy_property = properties
         .iter()
@@ -9295,6 +9375,7 @@ impl CameraRedirConfigCollection {
     }
 
     /// Camera redirection policy for a new connection.
+    #[cfg(feature = "extra-channels")]
     fn camera_config(&self) -> CameraConfig {
         let catalog = self.catalog.borrow();
         let links = |select: fn(&CameraCatalogEntry) -> bool| {
@@ -10080,6 +10161,7 @@ pub(crate) struct Control {
     presentation_layout_generation: Cell<u64>,
     traced_frame_layout_generation: Cell<u64>,
     traced_paint_layout_generation: Cell<u64>,
+    #[cfg(feature = "rpc")]
     rpc: Option<ActiveXRpc>,
     rdcleanpath_settings: RefCell<RDCleanPathSettings>,
     rpc_properties: RefCell<Option<PropertySet>>,
@@ -10134,6 +10216,7 @@ fn performance_counter_now_us() -> u64 {
     performance_count_us(count.unsigned_abs())
 }
 
+#[cfg(feature = "rpc")]
 fn build_rpc_touch_event(
     encode_time: u32,
     frames: Vec<ironrdp_agent::ipc::TouchFrameRequest>,
@@ -10161,6 +10244,7 @@ fn build_rpc_touch_event(
     Ok(TouchEventPdu::new(encode_time, built_frames))
 }
 
+#[cfg(feature = "rpc")]
 fn build_rpc_pen_event(
     encode_time: u32,
     frames: Vec<ironrdp_agent::ipc::PenFrameRequest>,
@@ -10216,6 +10300,7 @@ fn build_rpc_pen_event(
     Ok(PenEventPdu::new(encode_time, built_frames))
 }
 
+#[cfg(feature = "rpc")]
 fn rpc_control_error(error: Error) -> ironrdp_agent::ipc::Response {
     let category = if error.code() == E_INVALIDARG || error.code() == E_NOTIMPL {
         ironrdp_agent::ipc::AgentErrorCategory::InvalidRequest
@@ -10560,6 +10645,7 @@ impl Control {
             presentation_layout_generation: Cell::new(0),
             traced_frame_layout_generation: Cell::new(0),
             traced_paint_layout_generation: Cell::new(0),
+            #[cfg(feature = "rpc")]
             rpc: ActiveXRpc::from_environment(),
             rdcleanpath_settings: RefCell::new(RDCleanPathSettings::default()),
             rpc_properties: RefCell::new(None),
@@ -10966,6 +11052,7 @@ impl Control {
         }
     }
 
+    #[cfg(feature = "rpc")]
     fn replace_rdcleanpath_settings(&self, url: String, token: String) -> Result<()> {
         let mut settings = self.rdcleanpath_settings.borrow_mut();
         let mut replacement = settings.clone();
@@ -10979,6 +11066,7 @@ impl Control {
         self.rdcleanpath_settings.borrow().transport()
     }
 
+    #[cfg(feature = "rpc")]
     fn apply_rdcleanpath_settings_to_client_properties(&self, properties: &mut PropertySet) -> Result<()> {
         self.rdcleanpath_settings
             .borrow()
@@ -10991,6 +11079,7 @@ impl Control {
 
     fn remember_callback_owner(&self, owner: *const Control_Impl) {
         self.callback_owner.set(owner);
+        #[cfg(feature = "rpc")]
         if let Some(rpc) = &self.rpc
             && let Ok(dispatcher) = self.ensure_dispatcher()
             && let Err(error) = rpc.start(dispatcher)
@@ -13576,6 +13665,7 @@ impl Control {
                         self.state.set(ConnectionState::Connected);
                         self.notify_property_changed(DISPID_CONNECTED);
                         msrdpex::start_jiggler(self);
+                        #[cfg(feature = "rpc")]
                         if let Some(rpc) = &self.rpc {
                             rpc.session_connected();
                         }
@@ -13637,6 +13727,7 @@ impl Control {
                     {
                         self.fire_event(DISPID_ON_REMOTE_DESKTOP_SIZE_CHANGE, &[width, height]);
                     }
+                    #[cfg(feature = "rpc")]
                     if let Some(rpc) = &self.rpc {
                         rpc.retain_frame_region(update.width, update.height, update.region.clone(), &update.buffer);
                     }
@@ -13765,6 +13856,7 @@ impl Control {
                 WorkerEvent::RdpeiInputState { state, .. } => self.set_rdpei_input_state(state),
                 WorkerEvent::ServerInputFlags { flags, .. } => input_policy::set_server_input_flags(self, flags),
                 WorkerEvent::FatalError { disconnect, .. } => {
+                    #[cfg(feature = "rpc")]
                     if let Some(rpc) = &self.rpc {
                         rpc.session_failed(disconnect.description.to_owned());
                     }
@@ -13786,6 +13878,7 @@ impl Control {
                     self.show_connection_failure_dialog();
                 }
                 WorkerEvent::Disconnected { disconnect, .. } => {
+                    #[cfg(feature = "rpc")]
                     if let Some(rpc) = &self.rpc {
                         rpc.session_disconnected(disconnect.description.to_owned());
                     }
@@ -13837,6 +13930,7 @@ impl Control {
                     self.udp_transport_connected.set(false);
                     self.native_mstsc_preflight.set(NativeMstscPreflight::Idle);
                     self.compatibility.borrow_mut().connection_settings_sealed = false;
+                    #[cfg(feature = "rpc")]
                     if let Some(rpc) = &self.rpc {
                         rpc.session_stopped();
                     }
@@ -13845,6 +13939,7 @@ impl Control {
         }
     }
 
+    #[cfg(feature = "rpc")]
     fn dispatch_rpc_commands(&self) {
         let Some(rpc) = &self.rpc else {
             return;
@@ -13852,6 +13947,7 @@ impl Control {
         rpc.drain_commands(|command| self.handle_rpc_command(command));
     }
 
+    #[cfg(feature = "rpc")]
     fn handle_rpc_command(&self, command: RpcCommand) {
         match command {
             RpcCommand::Connect {
@@ -13912,6 +14008,7 @@ impl Control {
         }
     }
 
+    #[cfg(feature = "rpc")]
     fn rpc_connect(&self, properties: PropertySet, log_directive: Option<String>) -> ironrdp_agent::ipc::Response {
         if self.state.get() != ConnectionState::Disconnected {
             return ironrdp_agent::ipc::Response::typed_error(
@@ -14085,6 +14182,7 @@ impl Control {
         }
     }
 
+    #[cfg(feature = "rpc")]
     fn rpc_touch(
         &self,
         encode_time: u32,
@@ -14118,6 +14216,7 @@ impl Control {
         }
     }
 
+    #[cfg(feature = "rpc")]
     fn rpc_pen(
         &self,
         encode_time: u32,
@@ -14151,6 +14250,7 @@ impl Control {
         }
     }
 
+    #[cfg(feature = "rpc")]
     fn rpc_dismiss_hovering_touch_contact(&self, contact_id: u8) -> ironrdp_agent::ipc::Response {
         if self.state.get() != ConnectionState::Connected {
             return ironrdp_agent::ipc::Response::typed_error(
@@ -14175,6 +14275,7 @@ impl Control {
             ),
         }
     }
+    #[cfg(feature = "rpc")]
     fn rpc_input(&self, operation: Operation) -> ironrdp_agent::ipc::Response {
         if self.state.get() != ConnectionState::Connected {
             return ironrdp_agent::ipc::Response::typed_error(
@@ -14433,7 +14534,10 @@ impl Control {
         {
             return Err(Error::new(E_NOTIMPL, "UserSpecifiedServerName requires direct TCP"));
         }
+        #[cfg(feature = "extra-channels")]
         let usb_redirection = compatibility.usb_catalog.borrow().configuration();
+        #[cfg(not(feature = "extra-channels"))]
+        let usb_redirection: Option<()> = None;
         // An explicit device scale factor takes effect only alongside a valid desktop scale factor
         // ([MS-RDPBCGR] 2.2.1.3.2), so it implies the default of 100.
         let desktop_scale_factor = desktop_scale_factor.or_else(|| extended.device_scale_factor.map(|_| 100));
@@ -14460,12 +14564,15 @@ impl Control {
         if let Some(execute) = &remote_application_execute {
             validate_rail_execute(execute)?;
         }
+        #[cfg(feature = "extra-channels")]
         let cameras_redirected = {
             // SAFETY: the control creates its camera collection from `CameraRedirConfigCollection`.
             let cameras =
                 unsafe { AsImpl::<CameraRedirConfigCollection>::as_impl(&self.camera_collection) }.camera_config();
             cameras.redirect_all || !cameras.include.is_empty()
         };
+        #[cfg(not(feature = "extra-channels"))]
+        let cameras_redirected = false;
         let redirected_resources = [
             (
                 !initial_drive_ids.is_empty() || redirect_dynamic_drives,
@@ -14590,6 +14697,7 @@ impl Control {
         let channel_events = Arc::clone(&self.events);
         let channel_event_posted = Arc::clone(&self.event_posted);
         let static_channel_dispatcher = hwnd.0 as isize;
+        #[cfg(feature = "rpc")]
         let rpc_now_endpoint = self
             .rpc
             .as_ref()
@@ -14648,7 +14756,6 @@ impl Control {
             .with_use_redirection_server_name(use_redirection_server_name)
             .with_certificate_validation(certificate_validation)
             .with_egfx_persistent_cache(if bitmap_persistence { default_cache_path() } else { None })
-            .with_location_redirection(extended.enable_location_redirection)
             .with_max_touch_contacts(extended.max_touch_contacts)
             .with_audio_output_device(extended_properties::audio_device_selector(
                 &extended.audio_playback_device,
@@ -14661,12 +14768,15 @@ impl Control {
             } else {
                 ClipboardType::Disable
             })
-            .with_webauthn(redirect_webauthn)
-            .with_webauthn_parent_hwnd(hwnd.0 as isize)
             .with_rdpdr(rdpdr_enabled)
             .with_printers(redirect_printers)
             .with_easy_print(redirect_printers)
-            .with_smartcard(redirect_smart_cards)
+            .with_smartcard(redirect_smart_cards);
+        #[cfg(feature = "extra-channels")]
+        let builder = builder
+            .with_location_redirection(extended.enable_location_redirection)
+            .with_webauthn(redirect_webauthn)
+            .with_webauthn_parent_hwnd(hwnd.0 as isize)
             .with_video_playback(video_playback_mode != 0)
             .with_tsmf(extended.enable_media_optimizations)
             .with_multimedia_redirection(extended.enable_media_optimizations)
@@ -14684,6 +14794,8 @@ impl Control {
             .with_cameras(
                 unsafe { AsImpl::<CameraRedirConfigCollection>::as_impl(&self.camera_collection) }.camera_config(),
             );
+        #[cfg(not(feature = "extra-channels"))]
+        let _ = (video_playback_mode, usb_redirection);
         let builder = if let Some(identity) = smart_card_identity {
             builder.with_credentials(Credentials::SmartCard {
                 pin: password,
@@ -14725,15 +14837,16 @@ impl Control {
             builder
         };
         let builder = if remote_program_mode {
-            builder
+            let builder = builder
                 .with_remote_application_mode(true)
-                .with_rail_dvc(true)
-                .with_remoteapp_aux_redirection(true)
                 .with_rail_support_level(RailSupportLevel::SUPPORTED)
                 .with_rail_client_status_flags(
                     ClientStatusPdu::ALLOW_LOCAL_MOVE_SIZE | ClientStatusPdu::BIDIRECTIONAL_CLOAK,
                 )
-                .with_rail_system_parameters(local_system_parameters())
+                .with_rail_system_parameters(local_system_parameters());
+            #[cfg(feature = "extra-channels")]
+            let builder = builder.with_rail_dvc(true).with_remoteapp_aux_redirection(true);
+            builder
         } else {
             builder
         };
@@ -14873,12 +14986,24 @@ impl Control {
             ActiveXTransport::HvSocket { service_id } => builder.with_transport(TransportKind::HvSocket { service_id }),
         };
         let builder = if extended.enable_rds_aad_auth && !is_avd_gateway {
-            let resource = ironrdp_client::entra::RdpResource::HostName(entra_target_host);
-            let configured_username = self.settings.borrow().username.clone();
-            let username_hint = (!configured_username.trim().is_empty()).then_some(configured_username.as_str());
-            let session = ironrdp_client::avd::acquire_direct_entra_session_via_wam_blocking(&resource, username_hint)
-                .map_err(|error| Error::new(E_FAIL, format!("Entra RDS AAD sign-in failed: {error}")))?;
-            builder.with_entra_auth(Arc::new(session))
+            #[cfg(feature = "entra-auth")]
+            {
+                let resource = ironrdp_client::entra::RdpResource::HostName(entra_target_host);
+                let configured_username = self.settings.borrow().username.clone();
+                let username_hint = (!configured_username.trim().is_empty()).then_some(configured_username.as_str());
+                let session =
+                    ironrdp_client::avd::acquire_direct_entra_session_via_wam_blocking(&resource, username_hint)
+                        .map_err(|error| Error::new(E_FAIL, format!("Entra RDS AAD sign-in failed: {error}")))?;
+                builder.with_entra_auth(Arc::new(session))
+            }
+            #[cfg(not(feature = "entra-auth"))]
+            {
+                let _ = entra_target_host;
+                return Err(Error::new(
+                    E_NOTIMPL,
+                    "Entra RDS AAD sign-in is not enabled in this build",
+                ));
+            }
         } else {
             builder
         };
@@ -14887,9 +15012,12 @@ impl Control {
         let probe_rdp_port = self.compatibility.borrow().rdp_port;
         self.using_gateway_transport.set(false);
         self.udp_transport_connected.set(false);
+        #[cfg(feature = "extra-channels")]
         let builder = dvc_plugin_paths
             .into_iter()
             .fold(builder, |builder, path| builder.with_dvc_plugin(path));
+        #[cfg(not(feature = "extra-channels"))]
+        let _ = dvc_plugin_paths;
         let session_id = self.capture.id().ok().map(|id| id.to_u128());
         let wts_plugin = self.capture.wts_plugin_raw();
         let registry_addins = plugins::discover_default_addins();
@@ -14914,6 +15042,7 @@ impl Control {
                 })
                 .collect()
         });
+        #[cfg(feature = "rpc")]
         let builder = if let Some(now_endpoint) = &rpc_now_endpoint {
             builder.with_dvc_pipe_proxy(now_endpoint.dvc_proxy_info())
         } else {
@@ -14969,7 +15098,9 @@ impl Control {
         let events = Arc::clone(&self.events);
         let event_posted = Arc::clone(&self.event_posted);
         let hwnd_raw = hwnd.0 as isize;
+        #[cfg(feature = "rpc")]
         let rpc_log_directive = self.rpc_log_directive.borrow().clone();
+        #[cfg(feature = "rpc")]
         let rpc_dispatch = self
             .rpc
             .as_ref()
@@ -14987,9 +15118,12 @@ impl Control {
 
         let rpc_properties = self.rpc_properties.borrow_mut().take().unwrap_or(direct_rpc_properties);
         self.rpc_log_directive.borrow_mut().take();
+        #[cfg(feature = "rpc")]
         if let (Some(rpc), Some(now_endpoint)) = (&self.rpc, rpc_now_endpoint.as_ref()) {
             rpc.session_started(rpc_destination, rpc_properties, Arc::clone(now_endpoint));
         }
+        #[cfg(not(feature = "rpc"))]
+        let _ = (rpc_destination, rpc_properties);
 
         com::add_worker();
         let spawn = std::thread::Builder::new()
@@ -15009,6 +15143,7 @@ impl Control {
                                 let local = tokio::task::LocalSet::new();
                                 let worker = local.run_until(async move {
                                     let client_task = tokio::task::spawn_local(client.run());
+                                    #[cfg(feature = "rpc")]
                                     let negotiator = rpc_now_endpoint.map(|endpoint| {
                                         tokio::task::spawn_local(async move { endpoint.keep_negotiated().await })
                                     });
@@ -15414,6 +15549,7 @@ impl Control {
                                             _ => {}
                                         }
                                     }
+                                    #[cfg(feature = "rpc")]
                                     if let Some(negotiator) = negotiator {
                                         negotiator.abort();
                                     }
@@ -15442,11 +15578,14 @@ impl Control {
                                         WorkerEvent::Stopped { generation },
                                     );
                                 });
+                                #[cfg(feature = "rpc")]
                                 if let Some(dispatch) = rpc_dispatch {
                                     tracing::dispatcher::with_default(&dispatch, || runtime.block_on(worker));
                                 } else {
                                     runtime.block_on(worker);
                                 }
+                                #[cfg(not(feature = "rpc"))]
+                                runtime.block_on(worker);
                             }
                             Err(error) => {
                                 tracing::error!(?error, "Unable to create RDP worker runtime");
@@ -15493,6 +15632,7 @@ impl Control {
             self.compatibility.borrow_mut().connection_settings_sealed = false;
             self.configured_monitor_topology.borrow_mut().take();
             let message = format!("unable to start RDP worker: {error}");
+            #[cfg(feature = "rpc")]
             if let Some(rpc) = &self.rpc {
                 rpc.session_failed(message.clone());
                 rpc.session_stopped();
@@ -15549,6 +15689,7 @@ impl Control {
         self.last_disconnect.set(DisconnectInfo::api_initiated());
         sender.request_close();
         self.state.set(ConnectionState::Stopping);
+        #[cfg(feature = "rpc")]
         if let Some(rpc) = &self.rpc {
             rpc.session_disconnecting();
         }
@@ -17137,21 +17278,29 @@ impl Control {
         {
             return Err(Error::from_hresult(E_INVALIDARG));
         }
-        let sender = self
-            .input_sender
-            .borrow()
-            .as_ref()
-            .cloned()
-            .ok_or_else(|| Error::from_hresult(E_UNEXPECTED))?;
-        let delivery = sender
-            .try_send_location(latitude, longitude, altitude, LOCATION_DELIVERY_TIMEOUT)
-            .map_err(|_| Error::from_hresult(E_FAIL))?;
-        match delivery.wait() {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(LocationInputError::ChannelUnavailable | LocationInputError::ChannelNotReady)) => {
-                Err(Error::from_hresult(E_POINTER))
+        #[cfg(feature = "extra-channels")]
+        {
+            let sender = self
+                .input_sender
+                .borrow()
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| Error::from_hresult(E_UNEXPECTED))?;
+            let delivery = sender
+                .try_send_location(latitude, longitude, altitude, LOCATION_DELIVERY_TIMEOUT)
+                .map_err(|_| Error::from_hresult(E_FAIL))?;
+            match delivery.wait() {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(LocationInputError::ChannelUnavailable | LocationInputError::ChannelNotReady)) => {
+                    Err(Error::from_hresult(E_POINTER))
+                }
+                Ok(Err(LocationInputError::EncodingFailed)) | Err(_) => Err(Error::from_hresult(E_FAIL)),
             }
-            Ok(Err(LocationInputError::EncodingFailed)) | Err(_) => Err(Error::from_hresult(E_FAIL)),
+        }
+        #[cfg(not(feature = "extra-channels"))]
+        {
+            let _ = (latitude, longitude, altitude);
+            Err(Error::from_hresult(E_NOTIMPL))
         }
     }
 
@@ -17915,6 +18064,7 @@ impl Drop for Control {
         }
         self.events.close();
         self.rail_windows.get_mut().stop();
+        #[cfg(feature = "rpc")]
         if let Some(rpc) = &self.rpc {
             rpc.stop();
         }
@@ -23083,6 +23233,7 @@ unsafe extern "system" fn dispatcher_window_proc(hwnd: HWND, message: u32, _wpar
             }
             LRESULT(0)
         }
+        #[cfg(feature = "rpc")]
         rpc::WM_DISPATCH_RPC => {
             if let Some(owner) = unsafe { control_from_window(hwnd).as_ref() } {
                 let _keep_alive: IUnknown = owner.to_interface();

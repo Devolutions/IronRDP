@@ -15,7 +15,7 @@ name = "irontsc"
 path = "src/main.rs"
 
 [dependencies]
-ironrdp-activex = { path = "../../../../crates/ironrdp-activex" }
+ironrdp-activex = { path = "../../../../crates/ironrdp-activex", default-features = false }
 ironrdp-propertyset = { path = "../../../../crates/ironrdp-propertyset" }
 ironrdp-rdpfile = { path = "../../../../crates/ironrdp-rdpfile" }
 windows = { version = "0.62", features = [
