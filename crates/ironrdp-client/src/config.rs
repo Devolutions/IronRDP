@@ -1579,6 +1579,10 @@ impl ConfigBuilder {
 
     /// Sets the minor platform type announced beside the major one.
     /// Defaults to unspecified.
+    ///
+    /// It is `osMinorType` in the [2.2.7.1.1] General Capability Set (TS_GENERAL_CAPABILITYSET).
+    ///
+    /// [2.2.7.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/41dc6845-07dc-4af6-bc14-d8281acd4877
     #[must_use]
     pub fn with_minor_platform(mut self, minor_platform: ironrdp_pdu::rdp::capability_sets::MinorPlatformType) -> Self {
         self.minor_platform = Some(minor_platform);
