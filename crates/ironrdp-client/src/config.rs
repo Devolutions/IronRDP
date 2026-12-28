@@ -4174,21 +4174,29 @@ impl ConfigBuilder {
                         .map(str::trim)
                         .filter(|id| !id.is_empty())
                         .map(str::to_owned);
-                    let (directory, default_session_id) = match explicit_path {
-                        Some(path) => (path, None),
-                        None => match self.bitmap_dump.as_ref() {
-                            Some(existing) => (existing.directory.clone(), existing.session_id.clone()),
-                            None => (
-                                crate::bitmap_dump::default_dump_directory()
-                                    .context("bitmap dump directory is required when dumpbitmapupdates is enabled")?,
-                                Some(crate::bitmap_dump::generate_session_id()),
-                            ),
-                        },
+                    let directory = match explicit_path {
+                        Some(path) => Some(path),
+                        None => self
+                            .bitmap_dump
+                            .as_ref()
+                            .map(|existing| existing.directory.clone())
+                            .or_else(crate::bitmap_dump::default_dump_directory),
                     };
-                    self.bitmap_dump = Some(
-                        crate::bitmap_dump::BitmapDumpConfig::new(directory)
-                            .with_session_id(explicit_session_id.or(default_session_id)),
-                    );
+                    if let Some(directory) = directory {
+                        // Match MsRdpEx's `<recordingPath>/<sessionId>/` layout so repeated runs
+                        // with the same `RecordingPath` do not collide on `frame_meta.psv`.
+                        let session_id = explicit_session_id.or_else(|| {
+                            self.bitmap_dump
+                                .as_ref()
+                                .and_then(|existing| existing.session_id.clone())
+                                .or_else(|| Some(crate::bitmap_dump::generate_session_id()))
+                        });
+                        self.bitmap_dump =
+                            Some(crate::bitmap_dump::BitmapDumpConfig::new(directory).with_session_id(session_id));
+                    } else {
+                        tracing::warn!("Unable to determine default bitmap dump directory; disabling bitmap dumps");
+                        self.bitmap_dump = None;
+                    }
                 }
                 Some(false) => {
                     self.bitmap_dump = None;

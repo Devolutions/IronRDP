@@ -31984,6 +31984,9 @@ try {
         assert_eq!(pixels, &[0x33, 0x22, 0x11, 0, 0x66, 0x55, 0x44, 0]);
         let bmp = std::fs::read(folder.join("frame_0001.bmp")).unwrap();
         assert_eq!(&bmp[..2], b"BM");
+        assert_eq!(i32::from_le_bytes(bmp[18..22].try_into().unwrap()), 2);
+        assert_eq!(i32::from_le_bytes(bmp[22..26].try_into().unwrap()), -1);
+        assert_eq!(u32::from_le_bytes(bmp[34..38].try_into().unwrap()), pixels.len() as u32);
         assert_eq!(&bmp[54..], pixels);
         assert!(!folder.join("frame_0002.bmp").exists());
         let metadata = std::fs::read_to_string(folder.join("frame_meta.psv")).unwrap();

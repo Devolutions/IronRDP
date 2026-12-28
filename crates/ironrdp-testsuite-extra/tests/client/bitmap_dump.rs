@@ -1,17 +1,19 @@
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 
 use ironrdp_cfg::PropertySetExt as _;
 use ironrdp_client::bitmap_dump::{
-    BitmapDumpConfig, BitmapDumper, METADATA_FILE_NAME, METADATA_HEADER, bounding_update_region, generate_session_id,
-    validate_session_id,
+    BitmapDumpConfig, BitmapDumpTracker, BitmapDumper, METADATA_FILE_NAME, METADATA_HEADER, bounding_update_region,
+    generate_session_id, validate_session_id,
 };
 use ironrdp_client::config::{ConfigBuilder, Destination};
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_propertyset::PropertySet;
 use ironrdp_viewer::cli::ViewerConfig;
+use proptest::prelude::*;
 use rstest::rstest;
 use uuid::Uuid;
 
@@ -48,7 +50,7 @@ fn bmp_header_pixels_and_metadata_match_msrdpex_format() {
     let config = BitmapDumpConfig::new(dir.0.clone());
     let mut dumper = BitmapDumper::new(&config).expect("initialize bitmap dumper");
 
-    // 2x2 RGBA pixels: red, green, blue, white.
+    // 2x2 RGBA pixels.
     let frame0: [u8; 16] = [
         0x11, 0x22, 0x33, 0xFF, // (0, 0)
         0x44, 0x55, 0x66, 0x80, // (1, 0)
@@ -84,6 +86,7 @@ fn bmp_header_pixels_and_metadata_match_msrdpex_format() {
     let summary = dumper.finish().expect("finish bitmap dump");
     assert_eq!(summary.directory, dir.0);
     assert_eq!(summary.frame_count, 3);
+    assert_eq!(summary.dropped_frames, 0);
 
     // Verify 54-byte BMP header and BGRA pixel payload of frame_0000.bmp.
     let bmp0 = fs::read(dir.0.join("frame_0000.bmp")).expect("read frame_0000.bmp");
@@ -142,6 +145,15 @@ fn session_id_places_output_in_subdirectory() {
     assert!(expected_dir.join(METADATA_FILE_NAME).is_file());
 }
 
+// oracle: mutant rejects relative base dump directories so dumps never land in an arbitrary working directory.
+#[test]
+fn relative_base_directory_is_rejected() {
+    let error = BitmapDumpConfig::new(PathBuf::from("relative-dumps"))
+        .output_directory()
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+}
+
 // oracle: mutant rejects path traversal and multi-segment session ids that could write outside recordingPath.
 #[rstest]
 #[case::empty("")]
@@ -169,19 +181,35 @@ fn existing_metadata_file_is_not_overwritten() {
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
 }
 
-// oracle: mutant validates frame geometry and update bounds before queueing work.
+// oracle: mutant rejects zero-sized frames before allocating or queueing work.
 #[test]
-fn dump_rejects_invalid_dimensions_buffer_length_and_update_region() {
+fn dump_rejects_zero_dimensions() {
     let dir = TempDir::new();
     let mut dumper = BitmapDumper::new(&BitmapDumpConfig::new(dir.0.clone())).expect("initialize dumper");
 
-    let zero = dumper.dump_rgba_frame_at(0, 0, 1, &[], None).unwrap_err();
-    assert_eq!(zero.kind(), io::ErrorKind::InvalidInput);
+    let error = dumper.dump_rgba_frame_at(0, 0, 1, &[], None).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(dumper.finish().expect("finish").frame_count, 0);
+}
 
-    let short = dumper.dump_rgba_frame_at(0, 2, 2, &[0; 12], None).unwrap_err();
-    assert_eq!(short.kind(), io::ErrorKind::InvalidInput);
+// oracle: mutant rejects pixel buffers whose byte length does not match width * height * 4.
+#[test]
+fn dump_rejects_mismatched_pixel_buffer_length() {
+    let dir = TempDir::new();
+    let mut dumper = BitmapDumper::new(&BitmapDumpConfig::new(dir.0.clone())).expect("initialize dumper");
 
-    let out_of_bounds = dumper
+    let error = dumper.dump_rgba_frame_at(0, 2, 2, &[0; 12], None).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(dumper.finish().expect("finish").frame_count, 0);
+}
+
+// oracle: mutant rejects update regions that extend outside the framebuffer bounds.
+#[test]
+fn dump_rejects_out_of_bounds_update_region() {
+    let dir = TempDir::new();
+    let mut dumper = BitmapDumper::new(&BitmapDumpConfig::new(dir.0.clone())).expect("initialize dumper");
+
+    let error = dumper
         .dump_rgba_frame_at(
             0,
             2,
@@ -195,59 +223,135 @@ fn dump_rejects_invalid_dimensions_buffer_length_and_update_region() {
             }),
         )
         .unwrap_err();
-    assert_eq!(out_of_bounds.kind(), io::ErrorKind::InvalidInput);
-
-    let summary = dumper.finish().expect("finish empty dumper");
-    assert_eq!(summary.frame_count, 0);
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(dumper.finish().expect("finish").frame_count, 0);
 }
 
-// oracle: property commutative (bounding rectangle of disjoint damage regions is order-independent and clamped).
+// oracle: mutant tracks initial connect, merged dirty bounds, fallback region, resize, and reactivation resets in session dumps.
 #[test]
-fn bounding_update_region_merges_and_clamps_damage_rectangles() {
-    let regions = [
+fn tracker_records_full_frame_on_connect_resize_and_reactivation_and_dirty_bounds_between() {
+    let dir = TempDir::new();
+    let mut dumper = BitmapDumper::new(&BitmapDumpConfig::new(dir.0.clone())).expect("initialize dumper");
+    let mut tracker = BitmapDumpTracker::new();
+    let frame_10x8 = vec![0xAA; 10 * 8 * 4];
+    let fallback = InclusiveRectangle {
+        left: 2,
+        top: 3,
+        right: 5,
+        bottom: 6,
+    };
+
+    // Frame 0: initial extent always records full frame.
+    let r0 = tracker.next_update_region(10, 8, &[], &fallback);
+    dumper.dump_rgba_frame_at(0, 10, 8, &frame_10x8, r0).unwrap();
+
+    // Frame 1: same extent merges multiple damage regions.
+    let damage = [
         InclusiveRectangle {
-            left: 10,
-            top: 20,
-            right: 25,
-            bottom: 30,
+            left: 1,
+            top: 2,
+            right: 3,
+            bottom: 4,
         },
         InclusiveRectangle {
-            left: 5,
-            top: 15,
-            right: 120,
-            bottom: 40,
-        },
-        // Inverted rectangle must be ignored.
-        InclusiveRectangle {
-            left: 50,
-            top: 10,
-            right: 40,
-            bottom: 20,
+            left: 6,
+            top: 1,
+            right: 8,
+            bottom: 5,
         },
     ];
+    let r1 = tracker.next_update_region(10, 8, &damage, &fallback);
+    dumper.dump_rgba_frame_at(10, 10, 8, &frame_10x8, r1).unwrap();
 
-    let merged = bounding_update_region(100, 50, &regions).expect("valid union");
-    assert_eq!(
-        merged,
-        InclusiveRectangle {
-            left: 5,
-            top: 15,
-            right: 99,
-            bottom: 40,
-        }
+    // Frame 2: empty damage falls back to the GraphicsUpdate region.
+    let r2 = tracker.next_update_region(10, 8, &[], &fallback);
+    dumper.dump_rgba_frame_at(20, 10, 8, &frame_10x8, r2).unwrap();
+
+    // Frame 3: reactivation reset at the SAME extent records full frame again.
+    tracker.reset();
+    let r3 = tracker.next_update_region(10, 8, &damage, &fallback);
+    dumper.dump_rgba_frame_at(30, 10, 8, &frame_10x8, r3).unwrap();
+
+    // Frame 4: resize to new extent records full frame at the new size.
+    let frame_6x4 = vec![0xBB; 6 * 4 * 4];
+    let r4 = tracker.next_update_region(6, 4, &damage, &fallback);
+    dumper.dump_rgba_frame_at(40, 6, 4, &frame_6x4, r4).unwrap();
+
+    dumper.finish().expect("finish dump");
+
+    let metadata = fs::read_to_string(dir.0.join(METADATA_FILE_NAME)).expect("read frame_meta.psv");
+    let expected = format!(
+        "{METADATA_HEADER}\n\
+         0|10x8|frame_0000.bmp|0x0|10x8\n\
+         10|10x8|frame_0001.bmp|1x1|8x5\n\
+         20|10x8|frame_0002.bmp|2x3|4x4\n\
+         30|10x8|frame_0003.bmp|0x0|10x8\n\
+         40|6x4|frame_0004.bmp|0x0|6x4\n"
     );
+    assert_eq!(metadata, expected);
+}
 
-    assert_eq!(bounding_update_region(0, 50, &regions), None);
+// oracle: mutant ignores empty inputs, zero-sized framebuffers, and inverted rectangles.
+#[test]
+fn bounding_update_region_ignores_empty_zero_and_inverted_inputs() {
+    let inverted = [InclusiveRectangle {
+        left: 50,
+        top: 10,
+        right: 40,
+        bottom: 20,
+    }];
+    assert_eq!(bounding_update_region(100, 50, &inverted), None);
+    assert_eq!(bounding_update_region(0, 50, &inverted), None);
     assert_eq!(bounding_update_region(100, 50, &[]), None);
+}
+
+fn arb_rect() -> impl Strategy<Value = InclusiveRectangle> {
+    (0u16..200, 0u16..200, 0u16..200, 0u16..200).prop_map(|(left, top, right, bottom)| InclusiveRectangle {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
+proptest! {
+    // oracle: property commutative (reversing the region slice yields the identical clamped bounding box).
+    #[test]
+    fn bounding_update_region_is_commutative_and_clamped(
+        width in 1u16..150,
+        height in 1u16..150,
+        regions in proptest::collection::vec(arb_rect(), 0..16),
+    ) {
+        let mut reversed = regions.clone();
+        reversed.reverse();
+
+        let forward = bounding_update_region(width, height, &regions);
+        let backward = bounding_update_region(width, height, &reversed);
+        prop_assert_eq!(&forward, &backward);
+
+        if let Some(bounds) = forward {
+            prop_assert!(bounds.left <= bounds.right);
+            prop_assert!(bounds.top <= bounds.bottom);
+            prop_assert!(bounds.right < width);
+            prop_assert!(bounds.bottom < height);
+            for rect in &regions {
+                if rect.left <= rect.right && rect.top <= rect.bottom && rect.left < width && rect.top < height {
+                    prop_assert!(bounds.left <= rect.left);
+                    prop_assert!(bounds.top <= rect.top);
+                    prop_assert!(rect.right.min(width - 1) <= bounds.right);
+                    prop_assert!(rect.bottom.min(height - 1) <= bounds.bottom);
+                }
+            }
+        }
+    }
 }
 
 // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/RdpSettings.cpp (DumpBitmapUpdates, RecordingPath, RecordingSessionId properties).
 #[test]
-fn property_set_and_viewer_cli_configure_bitmap_dump() {
+fn property_set_enables_dump_with_case_insensitive_keys() {
     let dir = TempDir::new();
     let dir_str = dir.0.to_string_lossy().into_owned();
 
-    // Case-insensitive .rdp properties matching MsRdpEx.
     let mut properties = PropertySet::new();
     properties.insert("DumpBitmapUpdates", 1i64);
     properties.insert("RecordingPath", dir_str.as_str());
@@ -262,10 +366,15 @@ fn property_set_and_viewer_cli_configure_bitmap_dump() {
         config.bitmap_dump(),
         Some(&BitmapDumpConfig::new(dir.0.clone()).with_session_id(Some("session-abc".to_owned())))
     );
+}
 
-    // Explicitly disabling via DumpBitmapUpdates:i:0 clears bitmap dumping and keeps exported properties consistent.
+// oracle: mutant disabling DumpBitmapUpdates via PascalCase overlay clears both bitmap_dump and exported properties.
+#[test]
+fn property_set_disable_clears_dump_and_exported_properties() {
+    let dir = TempDir::new();
     let mut disable = PropertySet::new();
     disable.insert("DumpBitmapUpdates", 0i64);
+
     let disabled = minimal_builder()
         .with_bitmap_dump(Some(BitmapDumpConfig::new(dir.0.clone())))
         .with_property_set(&disable)
@@ -274,13 +383,20 @@ fn property_set_and_viewer_cli_configure_bitmap_dump() {
         .expect("build disabled config");
     assert_eq!(disabled.bitmap_dump(), None);
     assert_eq!(disabled.properties().dump_bitmap_updates(), Some(false));
+}
 
-    // Layered overlays resolve RecordingPath and RecordingSessionId from merged properties when enabled later.
+// oracle: mutant resolves RecordingPath and RecordingSessionId from merged properties across separate overlays.
+#[test]
+fn layered_property_sets_resolve_recording_path_and_session_id() {
+    let dir = TempDir::new();
+    let dir_str = dir.0.to_string_lossy().into_owned();
+
     let mut path_overlay = PropertySet::new();
     path_overlay.insert("RecordingPath", dir_str.as_str());
     path_overlay.insert("RecordingSessionId", "layered-session");
     let mut enable_overlay = PropertySet::new();
     enable_overlay.insert("DumpBitmapUpdates", 1i64);
+
     let layered = minimal_builder()
         .with_property_set(&path_overlay)
         .expect("apply path overlay")
@@ -295,12 +411,49 @@ fn property_set_and_viewer_cli_configure_bitmap_dump() {
     assert_eq!(layered.properties().dump_bitmap_updates(), Some(true));
     assert_eq!(layered.properties().recording_path(), Some(dir_str.as_str()));
     assert_eq!(layered.properties().recording_session_id(), Some("layered-session"));
+}
 
-    // Invalid RecordingSessionId fails at build time.
+// oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/OutputMirror.c (<recordingPath>/<sessionId>/ avoids collision across repeated runs).
+#[test]
+fn explicit_recording_path_without_session_id_generates_unique_subdirectory() {
+    let dir = TempDir::new();
+    let dir_str = dir.0.to_string_lossy().into_owned();
+
+    let mut properties = PropertySet::new();
+    properties.insert("DumpBitmapUpdates", 1i64);
+    properties.insert("RecordingPath", dir_str.as_str());
+
+    let first = minimal_builder()
+        .with_property_set(&properties)
+        .expect("apply first")
+        .build()
+        .expect("build first");
+    let second = minimal_builder()
+        .with_property_set(&properties)
+        .expect("apply second")
+        .build()
+        .expect("build second");
+
+    let first_dump = first.bitmap_dump().expect("first bitmap dump");
+    let second_dump = second.bitmap_dump().expect("second bitmap dump");
+    assert_eq!(first_dump.directory, dir.0);
+    assert_eq!(second_dump.directory, dir.0);
+    assert!(first_dump.session_id.is_some());
+    assert!(second_dump.session_id.is_some());
+    assert_ne!(first_dump.session_id, second_dump.session_id);
+}
+
+// oracle: mutant rejects path-traversal RecordingSessionId at ConfigBuilder::build time.
+#[test]
+fn invalid_recording_session_id_fails_config_build() {
+    let dir = TempDir::new();
+    let dir_str = dir.0.to_string_lossy().into_owned();
+
     let mut bad = PropertySet::new();
     bad.insert("DumpBitmapUpdates", 1i64);
     bad.insert("RecordingPath", dir_str.as_str());
     bad.insert("RecordingSessionId", "../escape");
+
     assert!(
         minimal_builder()
             .with_property_set(&bad)
@@ -308,8 +461,14 @@ fn property_set_and_viewer_cli_configure_bitmap_dump() {
             .build()
             .is_err()
     );
+}
 
-    // Viewer CLI flags wire into Config::bitmap_dump().
+// oracle: mutant wires viewer CLI bitmap dump flags into Config::bitmap_dump().
+#[test]
+fn viewer_cli_configures_bitmap_dump() {
+    let dir = TempDir::new();
+    let dir_str = dir.0.to_string_lossy().into_owned();
+
     let viewer = ViewerConfig::parse_from([
         "ironrdp-viewer",
         "localhost",
@@ -331,12 +490,13 @@ fn property_set_and_viewer_cli_configure_bitmap_dump() {
     );
 }
 
-// oracle: regression https://github.com/Devolutions/IronRDP/pull/2952#discussion_r5078526448
+// oracle: mutant ensures concurrent default-directory sessions generated within the same millisecond do not collide on frame_meta.psv.
 #[test]
 fn generated_session_ids_are_unique_within_same_process() {
-    let first = generate_session_id();
-    let second = generate_session_id();
-    assert_ne!(first, second);
-    validate_session_id(&first).expect("valid generated session id");
-    validate_session_id(&second).expect("valid generated session id");
+    let mut ids = HashSet::with_capacity(64);
+    for _ in 0..64 {
+        let id = generate_session_id();
+        validate_session_id(&id).expect("valid generated session id");
+        assert!(ids.insert(id), "duplicate generated session id");
+    }
 }

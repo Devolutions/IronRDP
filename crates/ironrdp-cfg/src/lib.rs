@@ -1841,14 +1841,7 @@ impl PropertySetExt for PropertySet {
     }
 
     fn clear_dump_bitmap_updates(&mut self) {
-        let keys: Vec<_> = self
-            .iter()
-            .filter(|(key, _)| key.eq_ignore_ascii_case("dumpbitmapupdates"))
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in keys {
-            self.remove(&key);
-        }
+        clear_keys_ignoring_case(self, "dumpbitmapupdates");
     }
 
     fn recording_path(&self) -> Option<&str> {
@@ -1867,14 +1860,7 @@ impl PropertySetExt for PropertySet {
     }
 
     fn clear_recording_path(&mut self) {
-        let keys: Vec<_> = self
-            .iter()
-            .filter(|(key, _)| key.eq_ignore_ascii_case("recordingpath"))
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in keys {
-            self.remove(&key);
-        }
+        clear_keys_ignoring_case(self, "recordingpath");
     }
 
     fn recording_session_id(&self) -> Option<&str> {
@@ -1893,14 +1879,7 @@ impl PropertySetExt for PropertySet {
     }
 
     fn clear_recording_session_id(&mut self) {
-        let keys: Vec<_> = self
-            .iter()
-            .filter(|(key, _)| key.eq_ignore_ascii_case("recordingsessionid"))
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in keys {
-            self.remove(&key);
-        }
+        clear_keys_ignoring_case(self, "recordingsessionid");
     }
 
     // ── Multi-key helpers ─────────────────────────────────────────────────────
@@ -1933,5 +1912,16 @@ impl PropertySetExt for PropertySet {
     fn clear_rdcleanpath(&mut self) {
         self.remove("ironrdp_rdcleanpathurl");
         self.remove("ironrdp_rdcleanpathtoken");
+    }
+}
+
+fn clear_keys_ignoring_case(properties: &mut PropertySet, target: &str) {
+    let keys: Vec<_> = properties
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(target))
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in keys {
+        properties.remove(&key);
     }
 }

@@ -8,6 +8,9 @@ use std::sync::atomic::AtomicI32;
 use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use ironrdp_client::bitmap_dump::{
+    METADATA_FILE_NAME, METADATA_HEADER, resolve_update_bounds, write_bmp_32bpp_top_down, write_metadata_row,
+};
 use windows::Win32::Foundation::{ERROR_IO_PENDING, ERROR_TIMEOUT, HANDLE, WAIT_TIMEOUT};
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, SECURITY_IDENTIFICATION, WriteFile};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED};
@@ -217,20 +220,8 @@ impl Recorder {
             .try_reserve_exact(pixels.len())
             .map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
         bytes.extend_from_slice(pixels);
-        let (update_pos, update_size) = match update_region {
-            Some(region)
-                if region.left <= region.right
-                    && region.top <= region.bottom
-                    && region.right < width
-                    && region.bottom < height =>
-            {
-                (
-                    (region.left, region.top),
-                    (region.right - region.left + 1, region.bottom - region.top + 1),
-                )
-            }
-            _ => ((0, 0), (width, height)),
-        };
+        let (update_pos, update_size) =
+            resolve_update_bounds(width, height, update_region).map_err(|_| Error::from_hresult(E_INVALIDARG))?;
         let sample = Sample {
             size: (width, height),
             update_pos,
@@ -301,10 +292,11 @@ impl Session {
             PathBuf::new()
         };
         let mut metadata = if settings.dump {
-            let path = dir.join("frame_meta.psv");
+            let path = dir.join(METADATA_FILE_NAME);
             let file = if self.frame_number == 0 {
                 let mut file = File::create_new(path)?;
-                writeln!(file, "FrameTime|FrameSize|FrameFile|UpdatePos|UpdateSize")?;
+                writeln!(file, "{METADATA_HEADER}")?;
+                file.flush()?;
                 file
             } else {
                 File::options().append(true).open(path)?
@@ -320,16 +312,19 @@ impl Session {
                     .time
                     .duration_since(*self.first.get_or_insert(frame.time))
                     .as_millis();
+                let timestamp = u64::try_from(timestamp).unwrap_or(u64::MAX);
                 let name = format!("frame_{:04}.bmp", self.frame_number);
-                write_bitmap(&dir.join(&name), &frame)?;
                 let (width, height) = frame.size;
-                let (update_x, update_y) = frame.update_pos;
-                let (update_width, update_height) = frame.update_size;
-                writeln!(
+                write_bmp_32bpp_top_down(&dir.join(&name), width, height, &frame.pixels)?;
+                write_metadata_row(
                     metadata,
-                    "{timestamp}|{width}x{height}|{name}|{update_x}x{update_y}|{update_width}x{update_height}"
+                    timestamp,
+                    width,
+                    height,
+                    &name,
+                    frame.update_pos,
+                    frame.update_size,
                 )?;
-                metadata.flush()?;
                 self.frame_number += 1;
             }
             if !settings.video {
@@ -413,30 +408,6 @@ fn next_frame(frames: &std_mpsc::Receiver<Sample>, encoder: Option<&mut xmf::Enc
     }
     // Once the pending update is encoded, there is no deadline until another frame arrives.
     Ok(frames.recv().ok())
-}
-
-fn write_bitmap(path: &Path, frame: &Sample) -> io::Result<()> {
-    const INFO_SIZE: u32 = 40; // BITMAPINFOHEADER
-    const PIXEL_OFFSET: u32 = 14 /* BITMAPFILEHEADER */ + INFO_SIZE;
-
-    let (width, height) = frame.size;
-    let image_size = u32::try_from(frame.pixels.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-    let size = image_size
-        .checked_add(PIXEL_OFFSET)
-        .ok_or(io::ErrorKind::InvalidInput)?;
-    let mut header = [0u8; PIXEL_OFFSET as usize];
-    header[..2].copy_from_slice(b"BM"); // bfType
-    header[2..6].copy_from_slice(&size.to_le_bytes()); // bfSize
-    header[10..14].copy_from_slice(&PIXEL_OFFSET.to_le_bytes()); // bfOffBits
-    header[14..18].copy_from_slice(&INFO_SIZE.to_le_bytes()); // biSize
-    header[18..22].copy_from_slice(&i32::from(width).to_le_bytes()); // biWidth
-    header[22..26].copy_from_slice(&(-i32::from(height)).to_le_bytes()); // biHeight (top-down)
-    header[26..28].copy_from_slice(&1u16.to_le_bytes()); // biPlanes
-    header[28..30].copy_from_slice(&32u16.to_le_bytes()); // biBitCount
-    header[34..38].copy_from_slice(&image_size.to_le_bytes()); // biSizeImage
-    let mut file = File::create_new(path)?;
-    file.write_all(&header)?;
-    file.write_all(&frame.pixels)
 }
 
 fn strip_pipe_prefix(value: &str) -> &str {

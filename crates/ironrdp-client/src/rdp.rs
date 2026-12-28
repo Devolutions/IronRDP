@@ -6198,7 +6198,7 @@ async fn active_session(
     let drawing_orders_color_depth = connection_result.drawing_orders_color_depth;
     let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
     let mut desktop_update_extent = None;
-    let mut bitmap_dump_extent: Option<(u16, u16)> = None;
+    let mut bitmap_dump_tracker = crate::bitmap_dump::BitmapDumpTracker::new();
     // The text input area last reported to the front end, or `None` until the first report of this
     // connection, which then also clears an area the previous connection left.
     #[cfg(feature = "text-input")]
@@ -7397,24 +7397,12 @@ async fn active_session(
                     if !frame_dumped {
                         frame_dumped = true;
                         if let Some(dumper) = bitmap_dumper.as_mut() {
-                            let extent = (width.get(), height.get());
-                            let update_region = if bitmap_dump_extent != Some(extent) {
-                                bitmap_dump_extent = Some(extent);
-                                None
-                            } else {
-                                crate::bitmap_dump::bounding_update_region(
-                                    width.get(),
-                                    height.get(),
-                                    &desktop_damage_regions,
-                                )
-                                .or_else(|| {
-                                    crate::bitmap_dump::bounding_update_region(
-                                        width.get(),
-                                        height.get(),
-                                        core::slice::from_ref(&region),
-                                    )
-                                })
-                            };
+                            let update_region = bitmap_dump_tracker.next_update_region(
+                                width.get(),
+                                height.get(),
+                                &desktop_damage_regions,
+                                &region,
+                            );
                             if let Err(error) =
                                 dumper.dump_rgba_frame(width.get(), height.get(), image.data(), update_region)
                             {
@@ -7738,7 +7726,7 @@ async fn active_session(
                             debug!(?desktop_size, "Deactivation-Reactivation Sequence completed");
                             image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
                             desktop_update_extent = None;
-                            bitmap_dump_extent = None;
+                            bitmap_dump_tracker.reset();
                             resize_queue.completed((desktop_size.width, desktop_size.height));
                             if !active_stage.reactivate(
                                 connection_activation.io_channel_id(),

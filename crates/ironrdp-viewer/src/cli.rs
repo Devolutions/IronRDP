@@ -927,6 +927,13 @@ impl ViewerConfig {
             properties.set_dump_bitmap_updates(true);
         }
         if let Some(path) = args.recording_path.take() {
+            let path = if path.is_absolute() {
+                path
+            } else {
+                std::env::current_dir()
+                    .context("resolve relative --recording-path against current directory")?
+                    .join(path)
+            };
             properties.set_recording_path(path.to_string_lossy());
         }
         if let Some(session_id) = args.recording_session_id.take() {
