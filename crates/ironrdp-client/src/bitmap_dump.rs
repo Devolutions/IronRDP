@@ -494,12 +494,12 @@ impl BitmapDumper {
             ));
         }
 
-        if self.sender.is_none() {
+        let Some(sender) = self.sender.as_ref() else {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "bitmap dumper has already finished",
             ));
-        }
+        };
 
         let frame_bytes = rgba_pixels.len();
         if !try_reserve_queue_bytes(&self.queued_bytes, frame_bytes, self.max_queued_bytes) {
@@ -532,12 +532,7 @@ impl BitmapDumper {
             rgba_pixels: owned_pixels,
         };
 
-        let send_result = self
-            .sender
-            .as_ref()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "bitmap dumper has already finished"))?
-            .try_send(sample);
-        match send_result {
+        match sender.try_send(sample) {
             Ok(()) => {
                 self.pending_drop = false;
                 Ok(())

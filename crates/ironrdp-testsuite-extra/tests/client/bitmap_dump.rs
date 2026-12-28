@@ -154,7 +154,7 @@ fn relative_base_directory_is_rejected() {
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 }
 
-// oracle: reference crates/ironrdp-activex/src/recording.rs (rejects traversal/control chars in RecordingSessionId; client accepts non-GUID single components).
+// oracle: mutant rejects empty, traversal, separator, and control-character session ids so output stays inside the base dump directory.
 #[rstest]
 #[case::empty("")]
 #[case::dot(".")]
@@ -414,7 +414,6 @@ fn layered_property_sets_resolve_recording_path_and_session_id() {
     assert_eq!(layered.properties().recording_session_id(), Some("layered-session"));
 }
 
-// oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/OutputMirror.c (<recordingPath>/<sessionId>/ avoids collision across repeated runs).
 #[test]
 fn explicit_recording_path_without_session_id_generates_unique_subdirectory() {
     let dir = TempDir::new();
@@ -437,10 +436,12 @@ fn explicit_recording_path_without_session_id_generates_unique_subdirectory() {
 
     let first_dump = first.bitmap_dump().expect("first bitmap dump");
     let second_dump = second.bitmap_dump().expect("second bitmap dump");
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/OutputMirror.c (<recordingPath>/<sessionId>/ layout).
     assert_eq!(first_dump.directory, dir.0);
     assert_eq!(second_dump.directory, dir.0);
     assert!(first_dump.session_id.is_some());
     assert!(second_dump.session_id.is_some());
+    // oracle: mutant avoids frame_meta.psv collision across repeated runs on the same RecordingPath.
     assert_ne!(first_dump.session_id, second_dump.session_id);
 }
 
@@ -502,7 +503,6 @@ fn generated_session_ids_are_unique_within_same_process() {
     }
 }
 
-// oracle: property monotonic (first dumped frame anchors FrameTime at 0 ms and subsequent frames are non-decreasing).
 #[test]
 fn dump_rgba_frame_anchors_first_timestamp_at_zero_and_stays_monotonic() {
     let dir = TempDir::new();
@@ -518,7 +518,9 @@ fn dump_rgba_frame_anchors_first_timestamp_at_zero_and_stays_monotonic() {
     assert_eq!(rows.len(), 3);
     let t0: u64 = rows[1].split('|').next().unwrap().parse().unwrap();
     let t1: u64 = rows[2].split('|').next().unwrap().parse().unwrap();
+    // oracle: reference Devolutions/MsRdpEx@2f573d3b00e9:dll/OutputMirror.c (first frame anchors FrameTime at 0 ms).
     assert_eq!(t0, 0);
+    // oracle: property monotonic (subsequent FrameTime values are non-decreasing).
     assert!(t0 <= t1);
 }
 

@@ -13988,6 +13988,9 @@ impl Control {
                 .clone()
                 .unwrap_or_else(|| "IronRDP ActiveX".to_owned()),
         )
+        // ActiveX owns bitmap dumping via `msrdpex::Capture`; disable the client-side dumper so
+        // shared `RecordingPath`/`RecordingSessionId` properties do not start a competing writer.
+        .with_bitmap_dump(None)
         .with_platform(MajorPlatformType::WINDOWS)
         .with_certificate_validation(certificate_validation);
         let missing = builder.missing();

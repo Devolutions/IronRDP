@@ -1826,9 +1826,7 @@ impl PropertySetExt for PropertySet {
     }
 
     fn dump_bitmap_updates(&self) -> Option<bool> {
-        self.iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case("dumpbitmapupdates"))
-            .and_then(|(_, val)| val.as_int().map(|v| v != 0))
+        get_ignoring_case(self, "dumpbitmapupdates").and_then(|val| val.as_int().map(|v| v != 0))
     }
 
     fn set_dump_bitmap_updates(&mut self, enabled: bool) {
@@ -1841,9 +1839,7 @@ impl PropertySetExt for PropertySet {
     }
 
     fn recording_path(&self) -> Option<&str> {
-        self.iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case("recordingpath"))
-            .and_then(|(_, val)| val.as_str())
+        get_ignoring_case(self, "recordingpath").and_then(ironrdp_propertyset::Value::as_str)
     }
 
     fn set_recording_path(&mut self, value: impl Into<String>) {
@@ -1856,9 +1852,7 @@ impl PropertySetExt for PropertySet {
     }
 
     fn recording_session_id(&self) -> Option<&str> {
-        self.iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case("recordingsessionid"))
-            .and_then(|(_, val)| val.as_str())
+        get_ignoring_case(self, "recordingsessionid").and_then(ironrdp_propertyset::Value::as_str)
     }
 
     fn set_recording_session_id(&mut self, value: impl Into<String>) {
@@ -1901,6 +1895,13 @@ impl PropertySetExt for PropertySet {
         self.remove("ironrdp_rdcleanpathurl");
         self.remove("ironrdp_rdcleanpathtoken");
     }
+}
+
+fn get_ignoring_case<'a>(properties: &'a PropertySet, target: &str) -> Option<&'a ironrdp_propertyset::Value> {
+    properties
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(target))
+        .map(|(_, val)| val)
 }
 
 fn clear_keys_ignoring_case(properties: &mut PropertySet, target: &str) {
