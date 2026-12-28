@@ -968,6 +968,27 @@ pub trait PropertySetExt {
     /// Removes the `ironrdp_serverpointer` property.
     fn clear_server_pointer(&mut self);
 
+    /// Dump decoded bitmap updates as `frame_NNNN.bmp` files with `frame_meta.psv` (`dumpbitmapupdates`).
+    fn dump_bitmap_updates(&self) -> Option<bool>;
+    /// Sets the `dumpbitmapupdates` property.
+    fn set_dump_bitmap_updates(&mut self, enabled: bool);
+    /// Removes the `dumpbitmapupdates` property.
+    fn clear_dump_bitmap_updates(&mut self);
+
+    /// Output directory for recordings and bitmap dumps (`recordingpath`).
+    fn recording_path(&self) -> Option<&str>;
+    /// Sets the `recordingpath` property.
+    fn set_recording_path(&mut self, value: impl Into<String>);
+    /// Removes the `recordingpath` property.
+    fn clear_recording_path(&mut self);
+
+    /// Optional session subdirectory name under `recordingpath` (`recordingsessionid`).
+    fn recording_session_id(&self) -> Option<&str>;
+    /// Sets the `recordingsessionid` property.
+    fn set_recording_session_id(&mut self, value: impl Into<String>);
+    /// Removes the `recordingsessionid` property.
+    fn clear_recording_session_id(&mut self);
+
     // ── Multi-key helpers ─────────────────────────────────────────────────────
 
     /// Removes every gateway-related key (`gatewayhostname`, `gatewayusagemethod`,
@@ -1802,6 +1823,84 @@ impl PropertySetExt for PropertySet {
 
     fn clear_server_pointer(&mut self) {
         self.remove("ironrdp_serverpointer");
+    }
+
+    fn dump_bitmap_updates(&self) -> Option<bool> {
+        self.get::<bool>("dumpbitmapupdates")
+            .or_else(|| self.get::<bool>("DumpBitmapUpdates"))
+            .or_else(|| {
+                self.iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("dumpbitmapupdates"))
+                    .and_then(|(_, val)| val.as_int().map(|v| v != 0))
+            })
+    }
+
+    fn set_dump_bitmap_updates(&mut self, enabled: bool) {
+        self.clear_dump_bitmap_updates();
+        self.insert("dumpbitmapupdates", enabled);
+    }
+
+    fn clear_dump_bitmap_updates(&mut self) {
+        let keys: Vec<_> = self
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("dumpbitmapupdates"))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            self.remove(&key);
+        }
+    }
+
+    fn recording_path(&self) -> Option<&str> {
+        self.get::<&str>("recordingpath")
+            .or_else(|| self.get::<&str>("RecordingPath"))
+            .or_else(|| {
+                self.iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("recordingpath"))
+                    .and_then(|(_, val)| val.as_str())
+            })
+    }
+
+    fn set_recording_path(&mut self, value: impl Into<String>) {
+        self.clear_recording_path();
+        self.insert("recordingpath", value.into());
+    }
+
+    fn clear_recording_path(&mut self) {
+        let keys: Vec<_> = self
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("recordingpath"))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            self.remove(&key);
+        }
+    }
+
+    fn recording_session_id(&self) -> Option<&str> {
+        self.get::<&str>("recordingsessionid")
+            .or_else(|| self.get::<&str>("RecordingSessionId"))
+            .or_else(|| {
+                self.iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("recordingsessionid"))
+                    .and_then(|(_, val)| val.as_str())
+            })
+    }
+
+    fn set_recording_session_id(&mut self, value: impl Into<String>) {
+        self.clear_recording_session_id();
+        self.insert("recordingsessionid", value.into());
+    }
+
+    fn clear_recording_session_id(&mut self) {
+        let keys: Vec<_> = self
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("recordingsessionid"))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            self.remove(&key);
+        }
     }
 
     // ── Multi-key helpers ─────────────────────────────────────────────────────

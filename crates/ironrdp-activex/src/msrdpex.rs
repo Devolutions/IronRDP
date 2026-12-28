@@ -336,7 +336,7 @@ impl IMsRdpExInstance_Impl for Control_Impl {
     }
     unsafe fn HideCursor(&self) {}
     unsafe fn DumpFrameWithCursor(&self) {
-        capture_frame(self, true);
+        capture_frame(self, true, None);
     }
 }
 
@@ -389,21 +389,21 @@ pub(super) fn jiggle(control: &Control) {
 
 pub(super) fn update_capture_position(control: &Control, x: i32, y: i32) {
     if control.capture.position.replace((x, y)) != (x, y) {
-        capture_frame(control, true);
+        capture_frame(control, true, None);
     }
 }
 
-pub(super) fn capture_frame(control: &Control, cursor_only: bool) {
+pub(super) fn capture_frame(control: &Control, cursor_only: bool, update_region: Option<InclusiveRectangle>) {
     if !control.capture.mirror.get() || (cursor_only && !control.capture.recorder.borrow().settings.cursor) {
         return;
     }
-    if let Err(error) = copy_shadow(control) {
+    if let Err(error) = copy_shadow(control, update_region) {
         tracing::error!(error = error.code().0, "ActiveX output capture failed");
         control.capture.recorder.borrow_mut().fail(error.code());
     }
 }
 
-fn copy_shadow(control: &Control) -> Result<()> {
+fn copy_shadow(control: &Control, update_region: Option<InclusiveRectangle>) -> Result<()> {
     let surface = control.presentation_surface.borrow();
     let Some(surface) = surface.as_ref() else { return Ok(()) };
     let (width, height) = (i32::from(surface.width), i32::from(surface.height));
@@ -430,7 +430,13 @@ fn copy_shadow(control: &Control) -> Result<()> {
     shadow.version = shadow.version.wrapping_add(1);
     if recorder.settings.video || recorder.settings.dump {
         let pixels = unsafe { slice::from_raw_parts(dib.pixels.cast::<u8>(), count * 4) };
-        recorder.submit(control.capture.id()?, surface.width, surface.height, pixels)?;
+        recorder.submit(
+            control.capture.id()?,
+            surface.width,
+            surface.height,
+            update_region,
+            pixels,
+        )?;
     }
     Ok(())
 }
@@ -487,7 +493,7 @@ fn set_capture_flag(control: &Control, flag: CaptureFlag, enabled: bool) -> Resu
     if !capture.mirror.get() {
         capture.shadow().clear();
     } else if enabled || flag == CaptureFlag::Cursor {
-        if let Err(error) = copy_shadow(control) {
+        if let Err(error) = copy_shadow(control, None) {
             capture.recorder.borrow_mut().fail(error.code());
             return Err(error);
         }

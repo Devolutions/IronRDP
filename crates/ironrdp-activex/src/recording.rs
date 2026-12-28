@@ -75,6 +75,8 @@ struct Worker {
 
 struct Sample {
     size: (u16, u16),
+    update_pos: (u16, u16),
+    update_size: (u16, u16),
     pixels: Vec<u8>,
     time: Instant,
 }
@@ -180,7 +182,14 @@ impl Recorder {
         Ok(())
     }
 
-    pub(super) fn submit(&mut self, id: GUID, width: u16, height: u16, pixels: &[u8]) -> Result<()> {
+    pub(super) fn submit(
+        &mut self,
+        id: GUID,
+        width: u16,
+        height: u16,
+        update_region: Option<InclusiveRectangle>,
+        pixels: &[u8],
+    ) -> Result<()> {
         self.error().ok()?;
         if self.worker.is_none() {
             let settings = self.settings.clone();
@@ -208,8 +217,24 @@ impl Recorder {
             .try_reserve_exact(pixels.len())
             .map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
         bytes.extend_from_slice(pixels);
+        let (update_pos, update_size) = match update_region {
+            Some(region)
+                if region.left <= region.right
+                    && region.top <= region.bottom
+                    && region.right < width
+                    && region.bottom < height =>
+            {
+                (
+                    (region.left, region.top),
+                    (region.right - region.left + 1, region.bottom - region.top + 1),
+                )
+            }
+            _ => ((0, 0), (width, height)),
+        };
         let sample = Sample {
             size: (width, height),
+            update_pos,
+            update_size,
             pixels: bytes,
             time: Instant::now(),
         };
@@ -298,7 +323,13 @@ impl Session {
                 let name = format!("frame_{:04}.bmp", self.frame_number);
                 write_bitmap(&dir.join(&name), &frame)?;
                 let (width, height) = frame.size;
-                writeln!(metadata, "{timestamp}|{width}x{height}|{name}|0x0|{width}x{height}")?;
+                let (update_x, update_y) = frame.update_pos;
+                let (update_width, update_height) = frame.update_size;
+                writeln!(
+                    metadata,
+                    "{timestamp}|{width}x{height}|{name}|{update_x}x{update_y}|{update_width}x{update_height}"
+                )?;
+                metadata.flush()?;
                 self.frame_number += 1;
             }
             if !settings.video {
@@ -389,9 +420,9 @@ fn write_bitmap(path: &Path, frame: &Sample) -> io::Result<()> {
     const PIXEL_OFFSET: u32 = 14 /* BITMAPFILEHEADER */ + INFO_SIZE;
 
     let (width, height) = frame.size;
-    let size = u32::try_from(frame.pixels.len())
-        .ok()
-        .and_then(|n| n.checked_add(PIXEL_OFFSET))
+    let image_size = u32::try_from(frame.pixels.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let size = image_size
+        .checked_add(PIXEL_OFFSET)
         .ok_or(io::ErrorKind::InvalidInput)?;
     let mut header = [0u8; PIXEL_OFFSET as usize];
     header[..2].copy_from_slice(b"BM"); // bfType
@@ -402,6 +433,7 @@ fn write_bitmap(path: &Path, frame: &Sample) -> io::Result<()> {
     header[22..26].copy_from_slice(&(-i32::from(height)).to_le_bytes()); // biHeight (top-down)
     header[26..28].copy_from_slice(&1u16.to_le_bytes()); // biPlanes
     header[28..30].copy_from_slice(&32u16.to_le_bytes()); // biBitCount
+    header[34..38].copy_from_slice(&image_size.to_le_bytes()); // biSizeImage
     let mut file = File::create_new(path)?;
     file.write_all(&header)?;
     file.write_all(&frame.pixels)

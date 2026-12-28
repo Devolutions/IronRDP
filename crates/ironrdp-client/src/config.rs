@@ -224,6 +224,9 @@ pub struct Config {
     #[cfg(all(windows, feature = "webauthn"))]
     pub(crate) webauthn_parent_hwnd: Option<isize>,
 
+    /// Live bitmap dump output configuration (`DumpBitmapUpdates`, `RecordingPath`, `RecordingSessionId`).
+    pub(crate) bitmap_dump: Option<crate::bitmap_dump::BitmapDumpConfig>,
+
     /// The merged PropertySet that produced this config, shared (read-only) with channel factories.
     ///
     /// Well-known secret properties are stripped when calling [`ConfigBuilder::build`].
@@ -451,6 +454,11 @@ impl Config {
         self.webauthn_parent_hwnd
     }
 
+    /// Live bitmap dump output configuration, if enabled.
+    pub fn bitmap_dump(&self) -> Option<&crate::bitmap_dump::BitmapDumpConfig> {
+        self.bitmap_dump.as_ref()
+    }
+
     /// Merged `.rdp` PropertySet that produced this config.
     pub fn properties(&self) -> &PropertySet {
         &self.properties
@@ -534,6 +542,7 @@ impl fmt::Debug for Config {
         s.field("dvc_plugin_classes", &self.dvc_plugin_classes);
         #[cfg(all(windows, feature = "webauthn"))]
         s.field("webauthn_parent_hwnd", &self.webauthn_parent_hwnd);
+        s.field("bitmap_dump", &self.bitmap_dump);
         s.field("extensions", &self.extensions);
         s.finish()
     }
@@ -1450,6 +1459,7 @@ pub struct ConfigBuilder {
     dvc_plugin_objects: Vec<ironrdp_dvc_com_plugin::DvcComPluginObject>,
     #[cfg(all(windows, feature = "webauthn"))]
     webauthn_parent_hwnd: Option<isize>,
+    bitmap_dump: Option<crate::bitmap_dump::BitmapDumpConfig>,
     properties: PropertySet,
     extensions: ExtensionRegistry,
 }
@@ -2252,6 +2262,31 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_egfx_persistent_cache(mut self, path: Option<PathBuf>) -> Self {
         self.channels.egfx_persistent_cache = path;
+        self
+    }
+
+    /// Dump decoded bitmap updates as `frame_NNNN.bmp` files with `frame_meta.psv` metadata.
+    ///
+    /// Mirrors MsRdpEx's `DumpBitmapUpdates`, `RecordingPath`, and `RecordingSessionId` `.rdp`
+    /// properties into the builder's [`PropertySet`].
+    #[must_use]
+    pub fn with_bitmap_dump(mut self, config: Option<crate::bitmap_dump::BitmapDumpConfig>) -> Self {
+        match &config {
+            Some(dump) => {
+                self.properties.set_dump_bitmap_updates(true);
+                self.properties.set_recording_path(dump.directory.to_string_lossy());
+                match &dump.session_id {
+                    Some(session_id) => self.properties.set_recording_session_id(session_id.clone()),
+                    None => self.properties.clear_recording_session_id(),
+                }
+            }
+            None => {
+                self.properties.clear_dump_bitmap_updates();
+                self.properties.clear_recording_path();
+                self.properties.clear_recording_session_id();
+            }
+        }
+        self.bitmap_dump = config;
         self
     }
 
@@ -3782,6 +3817,10 @@ impl ConfigBuilder {
         };
 
         // To avoid easily leaking secrets, strip any known secret property before returning the resulting Config.
+        if let Some(dump) = &self.bitmap_dump {
+            dump.output_directory().context("invalid bitmap dump configuration")?;
+        }
+
         let mut properties = self.properties;
         let detected_secrets = properties
             .iter()
@@ -3863,6 +3902,7 @@ impl ConfigBuilder {
             dvc_plugin_objects: self.dvc_plugin_objects,
             #[cfg(all(windows, feature = "webauthn"))]
             webauthn_parent_hwnd: self.webauthn_parent_hwnd,
+            bitmap_dump: self.bitmap_dump,
             properties,
             extensions: self.extensions,
         })
@@ -4109,6 +4149,46 @@ impl ConfigBuilder {
                 self.channels.egfx_persistent_cache = crate::egfx_cache::default_cache_path();
             }
             _ => {}
+        }
+        match ps.dump_bitmap_updates() {
+            Some(false) => self.bitmap_dump = None,
+            Some(true) => {
+                let explicit_path = ps
+                    .recording_path()
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .map(PathBuf::from);
+                let explicit_session_id = ps
+                    .recording_session_id()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
+                let (directory, default_session_id) = match explicit_path {
+                    Some(path) => (path, None),
+                    None => match self.bitmap_dump.as_ref() {
+                        Some(existing) => (existing.directory.clone(), existing.session_id.clone()),
+                        None => (
+                            crate::bitmap_dump::default_dump_directory()
+                                .context("bitmap dump directory is required when dumpbitmapupdates is enabled")?,
+                            Some(crate::bitmap_dump::generate_session_id()),
+                        ),
+                    },
+                };
+                self.bitmap_dump = Some(
+                    crate::bitmap_dump::BitmapDumpConfig::new(directory)
+                        .with_session_id(explicit_session_id.or(default_session_id)),
+                );
+            }
+            None => {
+                if let Some(existing) = self.bitmap_dump.as_mut() {
+                    if let Some(path) = ps.recording_path().map(str::trim).filter(|path| !path.is_empty()) {
+                        existing.directory = PathBuf::from(path);
+                    }
+                    if let Some(id) = ps.recording_session_id().map(str::trim) {
+                        existing.session_id = (!id.is_empty()).then(|| id.to_owned());
+                    }
+                }
+            }
         }
         #[cfg(feature = "video")]
         if ps.get::<i64>("videoplaybackmode") == Some(0) {

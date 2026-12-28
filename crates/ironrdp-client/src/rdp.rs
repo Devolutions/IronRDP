@@ -1730,6 +1730,8 @@ impl RdpClient {
         let mut server_redirections = 0;
         // Whether a Server Redirection PDU set up the next attempt, which then goes to its target.
         let mut just_redirected = false;
+        let mut bitmap_dumper: Option<crate::bitmap_dump::BitmapDumper> = None;
+        let mut bitmap_dump_failed = false;
 
         loop {
             if *self.close_receiver.borrow_and_update() {
@@ -2093,6 +2095,22 @@ impl RdpClient {
                 }
             }
 
+            if bitmap_dumper.is_none()
+                && !bitmap_dump_failed
+                && let Some(dump_config) = self.config.bitmap_dump()
+            {
+                match crate::bitmap_dump::BitmapDumper::new(dump_config) {
+                    Ok(dumper) => {
+                        info!(directory = %dumper.directory().display(), "Bitmap dump capture enabled");
+                        bitmap_dumper = Some(dumper);
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "Unable to initialize bitmap dumper");
+                        bitmap_dump_failed = true;
+                    }
+                }
+            }
+
             let input_keepalive_interval =
                 match (self.config.input_keepalive_interval, self.config.fake_events_interval) {
                     (Some(input_keepalive), Some(fake_events)) => Some(input_keepalive.min(fake_events)),
@@ -2105,6 +2123,7 @@ impl RdpClient {
                 self.config.rail_initial_execute.clone(),
                 &self.output_event_sender,
                 self.desktop_update_enabled,
+                &mut bitmap_dumper,
                 &mut self.input_event_receiver,
                 &mut self.clipboard_event_receiver,
                 &mut self.close_receiver,
@@ -2118,6 +2137,9 @@ impl RdpClient {
                 connection_started,
             ))
             .await;
+            if bitmap_dumper.is_none() && self.config.bitmap_dump().is_some() {
+                bitmap_dump_failed = true;
+            }
             // An iteration that ends the session, by terminating or failing, exits before the session loop delivers
             // the events dynamic channel handlers raised during it. A closed output channel leaves nobody to tell.
             let _ = self.output_event_sender.send_deferred(&mut self.close_receiver).await;
@@ -2242,6 +2264,21 @@ impl RdpClient {
                     }
 
                     break;
+                }
+            }
+        }
+
+        if let Some(dumper) = bitmap_dumper.take() {
+            match dumper.finish() {
+                Ok(summary) => {
+                    info!(
+                        directory = %summary.directory.display(),
+                        frames = summary.frame_count,
+                        "Finished bitmap dump capture",
+                    );
+                }
+                Err(error) => {
+                    tracing::error!(%error, "Unable to finalize bitmap dump capture");
                 }
             }
         }
@@ -6135,6 +6172,7 @@ async fn active_session(
     initial_rail_execute: Option<ExecutePdu>,
     output_event_sender: &crate::output_channel::OutputEventSender,
     desktop_update_enabled: bool,
+    bitmap_dumper: &mut Option<crate::bitmap_dump::BitmapDumper>,
     input_event_receiver: &mut mpsc::Receiver<RdpInputEvent>,
     clipboard_event_receiver: &mut mpsc::UnboundedReceiver<RdpInputEvent>,
     close_receiver: &mut watch::Receiver<bool>,
@@ -6156,6 +6194,7 @@ async fn active_session(
     let drawing_orders_color_depth = connection_result.drawing_orders_color_depth;
     let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
     let mut desktop_update_extent = None;
+    let mut bitmap_dump_extent: Option<(u16, u16)> = None;
     // The text input area last reported to the front end, or `None` until the first report of this
     // connection, which then also clears an area the previous connection left.
     #[cfg(feature = "text-input")]
@@ -7319,6 +7358,7 @@ async fn active_session(
 
         let mut desktop_damage_regions = active_stage.take_damage_regions();
         let mut desktop_damage_delivered = false;
+        let mut frame_dumped = false;
         for out in iteration.outputs {
             match out {
                 ActiveStageOutput::AutoReconnectCookie(cookie) => {
@@ -7350,6 +7390,35 @@ async fn active_session(
                         NonZeroU16::new(image.width()).ok_or_else(|| ironrdp_session::general_err!("width is zero"))?;
                     let height = NonZeroU16::new(image.height())
                         .ok_or_else(|| ironrdp_session::general_err!("height is zero"))?;
+                    if !frame_dumped {
+                        frame_dumped = true;
+                        if let Some(dumper) = bitmap_dumper.as_mut() {
+                            let extent = (width.get(), height.get());
+                            let update_region = if bitmap_dump_extent != Some(extent) {
+                                bitmap_dump_extent = Some(extent);
+                                None
+                            } else {
+                                crate::bitmap_dump::bounding_update_region(
+                                    width.get(),
+                                    height.get(),
+                                    &desktop_damage_regions,
+                                )
+                                .or_else(|| {
+                                    crate::bitmap_dump::bounding_update_region(
+                                        width.get(),
+                                        height.get(),
+                                        core::slice::from_ref(&region),
+                                    )
+                                })
+                            };
+                            if let Err(error) =
+                                dumper.dump_rgba_frame(width.get(), height.get(), image.data(), update_region)
+                            {
+                                tracing::error!(%error, "Disabling bitmap dumper after write failure");
+                                *bitmap_dumper = None;
+                            }
+                        }
+                    }
                     if desktop_update_enabled {
                         if desktop_damage_delivered {
                             continue;
@@ -7663,6 +7732,7 @@ async fn active_session(
                             debug!(?desktop_size, "Deactivation-Reactivation Sequence completed");
                             image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
                             desktop_update_extent = None;
+                            bitmap_dump_extent = None;
                             resize_queue.completed((desktop_size.width, desktop_size.height));
                             if !active_stage.reactivate(
                                 connection_activation.io_channel_id(),
@@ -8100,6 +8170,7 @@ pub async fn __test_active_session(
         transport: Some(udp),
         ..Default::default()
     };
+    let mut bitmap_dumper = None;
     Box::pin(active_session(
         UpgradedFramed::new(Box::new(tcp)),
         connection,
@@ -8107,6 +8178,7 @@ pub async fn __test_active_session(
         None,
         &output,
         false,
+        &mut bitmap_dumper,
         &mut input,
         &mut channel,
         &mut close,

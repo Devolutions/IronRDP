@@ -6,6 +6,7 @@ mod audio_playback;
 mod avd;
 mod avd_directstream;
 mod avd_nano;
+mod bitmap_dump;
 mod cloud;
 mod cloud_pc_policy;
 mod config;
