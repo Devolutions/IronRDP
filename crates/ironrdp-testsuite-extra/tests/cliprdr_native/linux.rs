@@ -234,6 +234,36 @@ fn a_timed_out_request_is_drained_before_another_can_start() {
     assert!(current.recv().unwrap().is_some());
 }
 
+// oracle: PASTE_TIMEOUT bounds a delayed paste even when no other clipboard event arrives.
+#[test]
+fn an_unanswered_paste_is_closed_on_time_without_further_events() {
+    use core::time::Duration;
+
+    let (worker, _, _) = worker();
+    let (commands, receiver) = mpsc::channel();
+    let thread = std::thread::spawn(move || worker.run(&receiver));
+    commands
+        .send(Command::RemoteCopy(vec![ClipboardFormat::new(
+            ClipboardFormatId::CF_UNICODETEXT,
+        )]))
+        .unwrap();
+    let (sender, response) = mpsc::channel();
+    let started = Instant::now();
+    commands
+        .send(Command::Paste(Transfer::new(TEXT.into(), 1, move |data| {
+            sender.send(data).unwrap();
+        })))
+        .unwrap();
+    assert_eq!(
+        response.recv_timeout(PASTE_TIMEOUT + Duration::from_secs(5)).unwrap(),
+        None
+    );
+    assert!(PASTE_TIMEOUT <= started.elapsed());
+
+    commands.send(Command::Shutdown).unwrap();
+    thread.join().unwrap();
+}
+
 #[test]
 fn replaced_remote_selection_discards_the_old_response() {
     let (mut worker, os, recorder) = worker();
@@ -491,6 +521,95 @@ fn x11_clipboard_interoperates_with_xclip_in_both_directions() {
     let _ = writer.kill();
     let _ = writer.wait();
     assert_eq!(result.unwrap(), Some(data));
+}
+
+#[test]
+#[ignore = "requires a dedicated X11 display"]
+fn x11_idle_clipboard_sleeps() {
+    use core::time::Duration;
+
+    use ironrdp_cliprdr_native::linux::x11::X11Clipboard;
+
+    // How often the X11 clipboard threads of this process went to sleep.
+    fn sleeps() -> u64 {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|task| std::fs::read_to_string(task.unwrap().path().join("status")).ok())
+            .filter(|status| status.starts_with("Name:\tcliprdr-x11\n"))
+            .map(|status| {
+                let count = status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"));
+                count.unwrap().trim().parse::<u64>().unwrap()
+            })
+            .sum()
+    }
+
+    let (events, _receiver) = mpsc::channel();
+    let mut clipboard = X11Clipboard::open(events).unwrap();
+    clipboard.offer(&[TEXT.into()], 1).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let before = sleeps();
+    assert!(0 < before);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(sleeps() - before < 10, "the idle clipboard keeps waking up");
+}
+
+#[test]
+#[ignore = "requires a dedicated X11 display and xclip"]
+fn x11_applications_that_stop_reading_give_their_transfers_back() {
+    use core::time::Duration;
+    use std::process::{Child, Command as ProcessCommand, Stdio};
+
+    use ironrdp_cliprdr_native::linux::x11::X11Clipboard;
+
+    fn next_paste(receiver: &mpsc::Receiver<Command>) -> Transfer {
+        loop {
+            if let Command::Paste(transfer) = receiver.recv_timeout(Duration::from_secs(5)).unwrap() {
+                return transfer;
+            }
+        }
+    }
+    let xclip = || -> Child {
+        ProcessCommand::new("xclip")
+            .args(["-selection", "clipboard", "-out"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+
+    let (events, receiver) = mpsc::channel();
+    let mut clipboard = X11Clipboard::open(events).unwrap();
+    clipboard.offer(&[TEXT.into()], 1).unwrap();
+    let data = vec![b'x'; 300_000];
+
+    // The applications stop before the first piece, so every slot is left in the middle of a transfer.
+    let mut stopped = Vec::new();
+    for _ in 0..16 {
+        let reader = xclip();
+        let transfer = next_paste(&receiver);
+        let status = ProcessCommand::new("kill")
+            .args(["-STOP", &reader.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        transfer.finish(Some(data.clone()));
+        stopped.push(reader);
+    }
+    // The read is processed after the last Complete above.
+    assert!(clipboard.read(TEXT).unwrap().is_none());
+    assert!(!xclip().wait_with_output().unwrap().status.success());
+
+    std::thread::sleep(PASTE_TIMEOUT + Duration::from_millis(500));
+    let reader = xclip();
+    next_paste(&receiver).finish(Some(data.clone()));
+    assert_eq!(reader.wait_with_output().unwrap().stdout, data);
+
+    for mut reader in stopped {
+        let _ = reader.kill();
+        let _ = reader.wait();
+    }
 }
 
 #[test]

@@ -75,7 +75,11 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
 
     pub fn run(mut self, receiver: &Receiver<Command>) {
         loop {
-            match receiver.recv_timeout(Duration::from_millis(100)) {
+            let next = match self.next_deadline() {
+                Some(deadline) => receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                None => receiver.recv().map_err(RecvTimeoutError::from),
+            };
+            match next {
                 Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(command) => self.handle(command),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -246,6 +250,15 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
             }
         }
         self.queue.retain(|queued| now < queued.deadline);
+    }
+
+    /// When [`Self::expire`] next has a waiter to give up on.
+    fn next_deadline(&self) -> Option<Instant> {
+        let pending = self.pending.iter().filter(|pending| !pending.expired);
+        pending
+            .map(|pending| pending.deadline)
+            .chain(self.queue.iter().map(|queued| queued.deadline))
+            .min()
     }
 
     fn remote_data(&mut self, data: Option<Vec<u8>>) {
