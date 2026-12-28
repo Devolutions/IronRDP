@@ -754,9 +754,11 @@ fn create_client_confirm_active(
     let enable_surface_commands = bitmap_codecs.as_ref().is_some_and(|codecs| !codecs.0.is_empty());
 
     // Windows Server 2012 completes logon but sends no graphics without LONG_CREDENTIALS_SUPPORTED.
+    // Windows sends the auto-reconnect cookie only to a client that sets AUTORECONNECT_SUPPORTED.
     let mut extra_flags = GeneralExtraFlags::FASTPATH_OUTPUT_SUPPORTED
         | GeneralExtraFlags::NO_BITMAP_COMPRESSION_HDR
-        | GeneralExtraFlags::LONG_CREDENTIALS_SUPPORTED;
+        | GeneralExtraFlags::LONG_CREDENTIALS_SUPPORTED
+        | GeneralExtraFlags::AUTORECONNECT_SUPPORTED;
     extra_flags.set(GeneralExtraFlags::ENC_SALTED_CHECKSUM, salted_checksum);
     server_capability_sets.extend_from_slice(&[
         CapabilitySet::General(General {
