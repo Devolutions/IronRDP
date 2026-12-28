@@ -280,9 +280,9 @@ impl DecodedImage {
     }
 
     fn apply_pointer_layer(&mut self, layer: PointerLayer) -> SessionResult<Option<InclusiveRectangle>> {
-        // Pointer is not hidden, but its texture is not visible on the screen, so we don't
-        // need to render it
-        if layer == PointerLayer::Pointer && !self.pointer_visible_on_screen {
+        // The pointer is not hidden but outside the screen, so there is nothing to draw.
+        // Its background was restored when it left, and updates may have drawn there since.
+        if !self.pointer_visible_on_screen {
             return Ok(None);
         }
 

@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use ironrdp_graphics::image_processing::PixelFormat;
+use ironrdp_graphics::pointer::DecodedPointer;
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_session::image::DecodedImage;
 use proptest::prelude::*;
@@ -142,4 +145,40 @@ proptest! {
         prop_assert_eq!(actual, expected);
         prop_assert_eq!(strided_image.data(), packed_image.data());
     }
+}
+
+// oracle: mutant bringing back what was under a software pointer that has since left the screen
+#[test]
+fn updates_stay_where_the_pointer_left_the_screen() {
+    let mut image = DecodedImage::new(PixelFormat::RgbA32, 16, 4);
+    let pointer = DecodedPointer {
+        width: 4,
+        height: 4,
+        hotspot_x: 0,
+        hotspot_y: 0,
+        bitmap_data: [9, 9, 9, 255].repeat(16),
+    };
+    image.update_pointer(Arc::new(pointer)).expect("shows the pointer");
+    image.move_pointer(16, 0).expect("moves the pointer off the screen");
+    let columns = |left, right| InclusiveRectangle {
+        left,
+        top: 0,
+        right,
+        bottom: 3,
+    };
+
+    image
+        .apply_rgba32(&[1, 1, 1, 255].repeat(8), &columns(0, 1), false)
+        .expect("applies");
+    image
+        .apply_rgba32(&[2, 2, 2, 255].repeat(8), &columns(2, 3), false)
+        .expect("applies");
+    image.hide_pointer().expect("hides the pointer");
+
+    assert_eq!(
+        image.data()[..16],
+        [[1; 3], [1; 3], [2; 3], [2; 3]]
+            .map(|[r, g, b]| [r, g, b, 255])
+            .concat()
+    );
 }
