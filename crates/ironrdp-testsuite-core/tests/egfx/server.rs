@@ -824,17 +824,7 @@ fn zgfx_sends_h264_uncompressed_and_keeps_history_in_step(
     #[values(Codec1Type::Avc420, Codec1Type::Avc444, Codec1Type::Avc444v2)] h264_codec: Codec1Type,
     #[values(8_000, 70_000)] h264_len: usize,
 ) {
-    let handler = Box::new(TestHandler::new());
-    let mut server = GraphicsPipelineServer::with_compression(handler, mode);
-    let client_caps_pdu = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V10 {
-        flags: CapabilitiesV10Flags::SMALL_CACHE,
-    }]));
-    server
-        .process(0, &encode_pdu(&client_caps_pdu))
-        .expect("process capabilities");
-    let surface_id = server.create_surface(64, 64).expect("create surface");
-
-    let mut decompressor = Decompressor::new();
+    let (mut server, surface_id, mut decompressor) = server_with_compression(mode, None);
     let mut decode_all = |server: &mut GraphicsPipelineServer| -> Vec<(bool, GfxPdu)> {
         server
             .drain_output()
@@ -848,7 +838,6 @@ fn zgfx_sends_h264_uncompressed_and_keeps_history_in_step(
             })
             .collect()
     };
-    decode_all(&mut server);
 
     let clearcodec_data = b"lossless tile bytes that repeat ".repeat(64);
     let h264_data: Vec<u8> = (0..=u8::MAX).cycle().skip(3).step_by(7).take(h264_len).collect();
@@ -894,6 +883,144 @@ fn zgfx_sends_h264_uncompressed_and_keeps_history_in_step(
         codecs.push(wire.codec_id);
     }
     assert_eq!(codecs, [Codec1Type::ClearCodec, h264_codec, Codec1Type::ClearCodec]);
+}
+
+/// Whether each ZGFX segment of a wrapped DVC message is compressed.
+fn segments_compressed(wrapped: &[u8]) -> Vec<bool> {
+    if wrapped[0] == 0xE0 {
+        return vec![first_segment_is_compressed(wrapped)];
+    }
+    // The 7 bytes before the first segment are the descriptor, segmentCount and uncompressedSize.
+    let mut rest = &wrapped[7..];
+    let mut compressed = Vec::new();
+    while let Some((size, after_size)) = rest.split_first_chunk::<4>() {
+        let size = usize::try_from(u32::from_le_bytes(*size)).expect("segment size");
+        compressed.push(after_size[0] & 0x20 != 0);
+        rest = &after_size[size..];
+    }
+    compressed
+}
+
+/// Data of which ZGFX removes some, but not most: Every other run of 64 bytes is noise.
+fn half_noise(len: usize) -> Vec<u8> {
+    let mut state = 1u32;
+    (0..len)
+        .map(|index| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            if (index / 64) % 2 == 0 {
+                0x55
+            } else {
+                state.to_le_bytes()[0]
+            }
+        })
+        .collect()
+}
+
+/// How each segment of the ClearCodec PDUs of one `drain_output()` call was sent.
+///
+/// Checks that the receiver decodes `expected` from each of them.
+fn drain_clearcodec(
+    server: &mut GraphicsPipelineServer,
+    decompressor: &mut Decompressor,
+    expected: &[u8],
+) -> Vec<Vec<bool>> {
+    let mut drained = Vec::new();
+    for message in server.drain_output() {
+        let wrapped = encode_vec(message.as_ref()).expect("encode DVC message");
+        let mut decoded = Vec::new();
+        decompressor.decompress(&wrapped, &mut decoded).expect("decompress PDU");
+        let pdu = GfxPdu::decode(&mut ReadCursor::new(&decoded)).expect("decode PDU");
+        if let GfxPdu::WireToSurface1(wire) = pdu {
+            // oracle: spec MS-RDPEGFX §3.1.9.1.2 (uncompressed segments enter the history as well)
+            assert!(wire.bitmap_data == expected, "receiver decoded other data");
+            drained.push(segments_compressed(&wrapped));
+        }
+    }
+    drained
+}
+
+/// A server with one surface, and the decompressor of a client that has received all of its output so far.
+fn server_with_compression(
+    mode: CompressionMode,
+    budget: Option<usize>,
+) -> (GraphicsPipelineServer, u16, Decompressor) {
+    let mut server = GraphicsPipelineServer::with_compression(Box::new(TestHandler::new()), mode);
+    server.set_compression_budget(budget);
+    let client_caps_pdu = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V10 {
+        flags: CapabilitiesV10Flags::SMALL_CACHE,
+    }]));
+    server
+        .process(0, &encode_pdu(&client_caps_pdu))
+        .expect("process capabilities");
+    let surface_id = server.create_surface(64, 64).expect("create surface");
+    let mut decompressor = Decompressor::new();
+    drain_clearcodec(&mut server, &mut decompressor, &[]);
+    (server, surface_id, decompressor)
+}
+
+const BUDGET_TEST_DESTINATION: ExclusiveRectangle = ExclusiveRectangle {
+    left: 0,
+    top: 0,
+    right: 16,
+    bottom: 16,
+};
+
+// oracle: mutant the budget is ignored in one of the modes, or a drain starts with what the one before it left
+#[rstest]
+fn zgfx_budget_leaves_the_rest_of_a_drain_uncompressed_and_starts_afresh_in_the_next(
+    #[values(CompressionMode::Auto, CompressionMode::Always)] mode: CompressionMode,
+) {
+    let (mut server, surface_id, mut decompressor) = server_with_compression(mode, Some(10_000));
+    let data = half_noise(30_000);
+    let queue = |server: &mut GraphicsPipelineServer| {
+        server
+            .send_clearcodec_frame(surface_id, BUDGET_TEST_DESTINATION, data.clone(), 42)
+            .expect("queue ClearCodec frame")
+    };
+
+    queue(&mut server);
+    queue(&mut server);
+    let first = drain_clearcodec(&mut server, &mut decompressor, &data);
+    queue(&mut server);
+    let second = drain_clearcodec(&mut server, &mut decompressor, &data);
+
+    assert_eq!(first, [[true], [false]]);
+    assert_eq!(second, [[true]]);
+}
+
+// oracle: mutant the budget is checked between PDUs only, so one large PDU is compressed whole
+#[test]
+fn zgfx_budget_ends_compression_inside_a_large_pdu() {
+    let (mut server, surface_id, mut decompressor) = server_with_compression(CompressionMode::Auto, Some(10_000));
+    let data = half_noise(200_000);
+
+    server
+        .send_clearcodec_frame(surface_id, BUDGET_TEST_DESTINATION, data.clone(), 42)
+        .expect("queue ClearCodec frame");
+
+    assert_eq!(
+        drain_clearcodec(&mut server, &mut decompressor, &data),
+        [[true, false, false, false]]
+    );
+}
+
+// oracle: mutant only the output counts, so data that shrinks to almost nothing is compressed without a limit
+#[test]
+fn zgfx_budget_counts_the_input_of_data_that_shrinks_to_almost_nothing() {
+    let (mut server, surface_id, mut decompressor) = server_with_compression(CompressionMode::Auto, Some(10_000));
+    let data = vec![0x55; 250_000];
+
+    server
+        .send_clearcodec_frame(surface_id, BUDGET_TEST_DESTINATION, data.clone(), 42)
+        .expect("queue ClearCodec frame");
+
+    // Each full segment takes 6,553 from the budget for its input.
+    assert_eq!(
+        drain_clearcodec(&mut server, &mut decompressor, &data),
+        [[true, true, false, false]]
+    );
 }
 
 // ============================================================================
