@@ -120,19 +120,31 @@ pub fn decode(data: &[u8], width: u16, height: u16) -> DecodeResult<Vec<u8>> {
         Some(decode_plane(&data[cg_end..], pixel_count, "alphaPlaneByteCount")?)
     };
 
-    let mut pixels = Vec::with_capacity(pixel_count * 4);
-    for y in 0..h {
-        for x in 0..w {
-            let luma_index = y * luma_width + x;
-            let chroma_index = if chroma_subsampling == 0 {
-                y * chroma_width + x
-            } else {
-                (y / 2) * chroma_width + x / 2
-            };
-            let (red, green, blue) =
-                ycocg_to_rgb(color_loss_level, luma[luma_index], co[chroma_index], cg[chroma_index]);
+    // Neither dimension is zero, because each plane above holds at least one byte.
+    let mut pixels = vec![0xFF; pixel_count * 4];
+    let mut upsampled = (vec![0; chroma_width * 2], vec![0; chroma_width * 2]);
+    for (y, out) in pixels.chunks_exact_mut(w * 4).enumerate() {
+        let luma = &luma[y * luma_width..][..w];
+        let (co, cg) = if chroma_subsampling == 0 {
+            (&co[y * chroma_width..][..w], &cg[y * chroma_width..][..w])
+        } else {
+            for (plane, row) in [(&co, &mut upsampled.0), (&cg, &mut upsampled.1)] {
+                let samples = &plane[y / 2 * chroma_width..][..chroma_width];
+                for (pair, sample) in row.chunks_exact_mut(2).zip(samples) {
+                    pair.fill(*sample);
+                }
+            }
+            (&upsampled.0[..w], &upsampled.1[..w])
+        };
 
-            pixels.extend_from_slice(&[blue, green, red, alpha.as_ref().map_or(0xFF, |plane| plane[y * w + x])]);
+        for (((pixel, &luma), &co), &cg) in out.chunks_exact_mut(4).zip(luma).zip(co).zip(cg) {
+            let (red, green, blue) = ycocg_to_rgb(color_loss_level, luma, co, cg);
+            pixel.copy_from_slice(&[blue, green, red, 0xFF]);
+        }
+        if let Some(alpha) = &alpha {
+            for (pixel, &alpha) in out.chunks_exact_mut(4).zip(&alpha[y * w..]) {
+                pixel[3] = alpha;
+            }
         }
     }
 
@@ -154,7 +166,8 @@ fn decode_plane(data: &[u8], expected_len: usize, field: &'static str) -> Decode
     }
 
     let segments_end = data.len() - RLE_END_DATA_SIZE;
-    let mut decoded = Vec::with_capacity(expected_len);
+    let mut decoded = vec![0; expected_len];
+    let mut filled = 0;
     let mut offset = 0;
     while offset < segments_end {
         let value = data[offset];
@@ -182,23 +195,29 @@ fn decode_plane(data: &[u8], expected_len: usize, field: &'static str) -> Decode
                 usize::from(factor) + 2
             }
         } else {
-            1
+            // Most segments are single bytes.
+            let Some(slot) = decoded.get_mut(filled) else {
+                return Err(invalid_field_err!(field, "RLE output exceeds plane size"));
+            };
+            *slot = value;
+            filled += 1;
+            continue;
         };
 
-        let new_len = decoded
-            .len()
+        let new_len = filled
             .checked_add(run_len)
             .ok_or_else(|| invalid_field_err!(field, "RLE output length overflow"))?;
         if new_len > expected_len {
             return Err(invalid_field_err!(field, "RLE output exceeds plane size"));
         }
-        decoded.resize(new_len, value);
+        decoded[filled..new_len].fill(value);
+        filled = new_len;
     }
 
-    decoded.extend_from_slice(&data[segments_end..]);
-    if decoded.len() != expected_len {
+    if expected_len - filled != RLE_END_DATA_SIZE {
         return Err(invalid_field_err!(field, "RLE output does not fill plane size"));
     }
+    decoded[filled..].copy_from_slice(&data[segments_end..]);
 
     Ok(decoded)
 }
