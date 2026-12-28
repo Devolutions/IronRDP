@@ -4652,7 +4652,11 @@ impl ClientDriveQueryDirectoryResponse {
                 .iter()
                 .any(|entry| core::mem::discriminant(entry) != core::mem::discriminant(first))
             {
-                return Err(invalid_field_err!(Self::NAME, "entries", "information classes do not match"));
+                return Err(invalid_field_err!(
+                    Self::NAME,
+                    "entries",
+                    "information classes do not match"
+                ));
             }
             if 1 < self.entries.len() && !Self::is_directory_entry(first) {
                 return Err(invalid_field_err!(
@@ -4734,7 +4738,11 @@ impl ClientDriveQueryDirectoryResponse {
                     body.len()
                 } else {
                     if !(next_entry_offset < body.len() && next_entry_offset % 8 == 0) {
-                        return Err(invalid_field_err!(Self::NAME, "NextEntryOffset", "invalid record boundary"));
+                        return Err(invalid_field_err!(
+                            Self::NAME,
+                            "NextEntryOffset",
+                            "invalid record boundary"
+                        ));
                     }
                     next_entry_offset
                 };
@@ -4743,12 +4751,20 @@ impl ClientDriveQueryDirectoryResponse {
                 // Each class header includes the complete FileNameLength field.
                 let name_length = ReadCursor::new(&record.remaining()[name_length_offset..]).read_u32();
                 if name_length % 2 != 0 {
-                    return Err(invalid_field_err!(Self::NAME, "FileNameLength", "odd UTF-16 byte length"));
+                    return Err(invalid_field_err!(
+                        Self::NAME,
+                        "FileNameLength",
+                        "odd UTF-16 byte length"
+                    ));
                 }
                 if file_info_class_lvl == FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION {
                     let short_name_length = record.remaining()[68];
                     if !(short_name_length <= 24 && short_name_length % 2 == 0) {
-                        return Err(invalid_field_err!(Self::NAME, "ShortNameLength", "invalid UTF-16 byte length"));
+                        return Err(invalid_field_err!(
+                            Self::NAME,
+                            "ShortNameLength",
+                            "invalid UTF-16 byte length"
+                        ));
                     }
                 }
                 let entry = FileInformationClass::decode(file_info_class_lvl.clone(), record_length, &mut record)?;
@@ -4769,7 +4785,11 @@ impl ClientDriveQueryDirectoryResponse {
         } else if !body.is_empty() {
             entries.push(FileInformationClass::decode(file_info_class_lvl, length, &mut body)?);
             if !body.is_empty() {
-                return Err(invalid_field_err!(Self::NAME, "Length", "trailing non-directory record data"));
+                return Err(invalid_field_err!(
+                    Self::NAME,
+                    "Length",
+                    "trailing non-directory record data"
+                ));
             }
         }
         // The cursor may also contain a following message, which must not be consumed as padding.
@@ -4795,7 +4815,11 @@ impl ClientDriveQueryDirectoryResponse {
             .enumerate()
             .map(|(index, entry)| {
                 let size = entry.size();
-                size + if index + 1 < self.entries.len() { Self::alignment_padding(size) } else { 0 }
+                size + if index + 1 < self.entries.len() {
+                    Self::alignment_padding(size)
+                } else {
+                    0
+                }
             })
             .sum()
     }

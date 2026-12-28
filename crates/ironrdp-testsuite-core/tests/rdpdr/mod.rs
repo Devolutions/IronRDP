@@ -1791,11 +1791,7 @@ fn directory_response_wire(records: &[u8]) -> Vec<u8> {
     wire
 }
 
-fn assert_directory_chain_wire(
-    class: FileInformationClassLevel,
-    records: &[u8],
-    expected: Vec<FileInformationClass>,
-) {
+fn assert_directory_chain_wire(class: FileInformationClassLevel, records: &[u8], expected: Vec<FileInformationClass>) {
     let wire = directory_response_wire(records);
     let mut src = ReadCursor::new(&wire);
     let mut decoded =
@@ -1847,7 +1843,11 @@ fn directory_chain_preserves_every_name_and_metadata() {
             })
         })
         .collect();
-    assert_directory_chain_wire(FileInformationClassLevel::FILE_DIRECTORY_INFORMATION, &records, expected);
+    assert_directory_chain_wire(
+        FileInformationClassLevel::FILE_DIRECTORY_INFORMATION,
+        &records,
+        expected,
+    );
 }
 
 #[test]
@@ -1875,7 +1875,11 @@ fn full_directory_chain_preserves_every_name_and_metadata() {
             })
         })
         .collect();
-    assert_directory_chain_wire(FileInformationClassLevel::FILE_FULL_DIRECTORY_INFORMATION, &records, expected);
+    assert_directory_chain_wire(
+        FileInformationClassLevel::FILE_FULL_DIRECTORY_INFORMATION,
+        &records,
+        expected,
+    );
 }
 
 #[test]
@@ -1883,7 +1887,9 @@ fn both_directory_chain_preserves_every_name_and_metadata() {
     // oracle: spec MS-RDPEFS §2.2.3.4.10 and MS-FSCC §2.4.8.
     // oracle: reference FreeRDP/FreeRDP@511444a65e7aa2f537c5e531fa68157a50c1bd4d:channels/drive/client/drive_file.c.
     // RDPEFS omits the reserved byte: 93-byte headers plus two-byte names, rounded to 96 between entries.
-    let short_name = [b'S', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let short_name = [
+        b'S', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
     let mut records = directory_metadata_wire(96, 7);
     records.extend_from_slice(&[11, 0, 0, 0, 2]); // EaSize, ShortNameLength
     records.extend_from_slice(&short_name);
@@ -1912,15 +1918,18 @@ fn both_directory_chain_preserves_every_name_and_metadata() {
             })
         })
         .collect();
-    assert_directory_chain_wire(FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION, &records, expected);
+    assert_directory_chain_wire(
+        FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION,
+        &records,
+        expected,
+    );
 }
 
 #[test]
 fn names_chain_preserves_every_name_and_index() {
     // oracle: spec MS-FSCC §2.4.28; a 14-byte record padded to 16, then a 16-byte record.
     let records = [
-        16, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, b'a', 0, 0, 0,
-        0, 0, 0, 0, 9, 0, 0, 0, 4, 0, 0, 0, 0x34, 0xd8, 0x1e, 0xdd,
+        16, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, b'a', 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 4, 0, 0, 0, 0x34, 0xd8, 0x1e, 0xdd,
     ];
     assert_directory_chain_wire(
         FileInformationClassLevel::FILE_NAMES_INFORMATION,
@@ -1944,9 +1953,8 @@ fn names_chain_preserves_every_name_and_index() {
 fn directory_chain_accepts_nonminimal_nonzero_alignment_padding() {
     // oracle: spec MS-FSCC §2.4.28; NextEntryOffset determines the next aligned entry and padding is ignored.
     let records = [
-        24, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, b'a', 0,
-        0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5,
-        0, 0, 0, 0, 9, 0, 0, 0, 2, 0, 0, 0, b'b', 0, 0xa5, 0xa5,
+        24, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, b'a', 0, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0, 0,
+        0, 0, 9, 0, 0, 0, 2, 0, 0, 0, b'b', 0, 0xa5, 0xa5,
     ];
     let wire = directory_response_wire(&records);
     let mut src = ReadCursor::new(&wire);
@@ -2016,8 +2024,7 @@ fn directory_record_does_not_read_name_from_following_message() {
     // oracle: spec MS-RDPEFS §2.2.3.4.10; Length bounds Buffer, even when more channel data follows.
     let wire = [
         12, 0, 0, 0, // Length excludes the name.
-        0, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0,
-        b'a', 0, 0x44, 0x72, // Following message, not part of Buffer.
+        0, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, b'a', 0, 0x44, 0x72, // Following message, not part of Buffer.
     ];
     let mut src = ReadCursor::new(&wire);
     assert!(
@@ -2099,10 +2106,7 @@ fn directory_response_rejects_trailing_non_directory_data() {
 #[case::full_directory(FileInformationClassLevel::FILE_FULL_DIRECTORY_INFORMATION, &[0; 67])]
 #[case::both_directory(FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION, &[0; 92])]
 #[case::names(FileInformationClassLevel::FILE_NAMES_INFORMATION, &[0; 11])]
-fn directory_response_rejects_truncated_class_header(
-    #[case] class: FileInformationClassLevel,
-    #[case] records: &[u8],
-) {
+fn directory_response_rejects_truncated_class_header(#[case] class: FileInformationClassLevel, #[case] records: &[u8]) {
     // oracle: spec MS-FSCC §2.4 directory classes and the RDP header sizes in FreeRDP serialization.
     // oracle: reference FreeRDP/FreeRDP@511444a65e7aa2f537c5e531fa68157a50c1bd4d:channels/drive/client/drive_file.c.
     let wire = directory_response_wire(records);
