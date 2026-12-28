@@ -182,6 +182,10 @@ impl CliprdrBackend for LinuxCliprdrBackend {
         self.send(Command::AdvertiseLocal);
     }
 
+    fn on_format_list_response(&mut self, ok: bool) {
+        self.send(Command::FormatListResponse(ok));
+    }
+
     fn on_process_negotiated_capabilities(&mut self, capabilities: ClipboardGeneralCapabilityFlags) {
         debug!(?capabilities, "CLIPRDR capabilities negotiated");
     }
