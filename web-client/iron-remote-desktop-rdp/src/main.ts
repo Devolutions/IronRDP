@@ -108,9 +108,10 @@ export function audioPlayback(callback: (message: unknown) => void): Extension {
 }
 
 /**
- * Redirects a microphone (MS-RDPEAI). The server asks for it only while a remote application records:
+ * Redirects a microphone (MS-RDPEAI) through the callback described in README.md, Microphone.
  * `callback` receives `{ type: 'open', sampleRate, channels }` when capture should start (or switch format),
- * and `{ type: 'close' }` when it should stop. While open, push the captured audio with `audioInputData`.
+ * and `{ type: 'close' }` when it should stop.
+ * While open, push the captured audio with `audioInputData`.
  */
 export function audioInput(callback: (message: unknown) => void): Extension {
     return new Extension('audio_input', callback);
@@ -118,8 +119,9 @@ export function audioInput(callback: (message: unknown) => void): Extension {
 
 /**
  * Captured audio for the server, as interleaved 16-bit PCM in the format of the last `open` message, for
- * `invokeExtension`. Any length will do: it is sent in the packet size the server asked for. Audio arriving after
- * the server closed the capture is dropped.
+ * `invokeExtension`.
+ * Any length will do: it is sent in the packet size the server asked for.
+ * Audio is dropped while no capture is open, and while the callback has not returned from the last `open` message.
  */
 export function audioInputData(samples: Int16Array | Uint8Array): Extension {
     // The WASM side takes bytes; view an Int16Array's buffer rather than converting it element by element.

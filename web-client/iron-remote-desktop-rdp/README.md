@@ -158,16 +158,24 @@ The embedding application owns the capture.
 
 The callback receives these message shapes.
 
-| Message                                  | Fields                                                                                                      |
-| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `{ type: 'open', sampleRate, channels }` | Capture at this rate and channel count; a second open message without a close between them is a new format. |
-| `{ type: 'close' }`                      | The server closed the device; stop capturing.                                                               |
+| Message                                  | Fields                                                                                                  |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `{ type: 'open', sampleRate, channels }` | Capture at this rate and channel count; a second open message without a close between them replaces it. |
+| `{ type: 'close' }`                      | The capture ended; stop capturing.                                                                      |
 
 The server opens the device when a remote application starts recording, not when the session starts.
+A close message follows when the server closes the device, and when it switches to a format that does not fit its packet size.
+One also comes when the server opens the device again or renegotiates the formats; an open message follows if the new opening succeeds.
 No close message follows the end of the session itself; the session's end is that signal.
 
 After an open message, push interleaved 16-bit little-endian PCM, in pieces of any length, with `session.invokeExtension(audioInputData(samples))`.
 `invokeExtension` returns `false` and drops the samples when no capture is open, or when the callback has not returned from the open message for the current format yet.
+Samples it took, but that do not fill a packet yet, are dropped when the format changes or the capture ends.
+A promise the callback returns is not awaited, so an `async` callback must stop pushing audio in the old format before its first `await`.
+After the callback throws, samples are dropped until it returns from a later open message.
+
+The server is told that the device is open whatever the callback does, and the page cannot report a failure.
+If the user denies access to the microphone, the remote application gets no audio and no error.
 
 [MS-RDPEAI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/
 

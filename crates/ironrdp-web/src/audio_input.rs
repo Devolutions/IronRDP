@@ -1,12 +1,12 @@
 //! Microphone redirection ([MS-RDPEAI] over the `AUDIO_INPUT` dynamic channel).
 //!
-//! Servers open the channel when a remote application starts recording and close it when it stops (Windows
-//! does, and so does GNOME Remote Desktop once something records from its PipeWire source), so a listener hands
-//! out a fresh [`RdpeaiClient`] for every opening. The capture backend lives inside that DVC processor, which
-//! must be `Send`: it only tells the session loop which format the server wants, and the loop hands that to the
-//! JS callback registered with the `audio_input` extension. JS captures the microphone itself and pushes 16-bit
-//! PCM back with the `audio_input_data` extension; [`AudioInputSink::push`] cuts it into Data PDUs for the open
-//! channel.
+//! Windows opens the channel when a remote application starts recording and closes it when it stops, and so does
+//! GNOME Remote Desktop once something records from its PipeWire source.
+//! A listener therefore hands out a fresh [`RdpeaiClient`] for every opening.
+//! The capture backend lives inside that DVC processor, which must be `Send`: it only tells the session loop which
+//! format the server wants, and the loop hands that to the JS callback registered with the `audio_input` extension.
+//! JS captures the microphone itself and pushes 16-bit PCM back with the `audio_input_data` extension;
+//! [`AudioInputSink::push`] cuts it into Data PDUs for the open channel.
 //!
 //! [MS-RDPEAI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/
 
@@ -29,7 +29,7 @@ use crate::session::RdpInputEvent;
 pub(crate) enum AudioInputMessage {
     /// Start capturing (or switch to this format): interleaved 16-bit PCM at this rate and channel count.
     Open { sample_rate: u32, channels: u16 },
-    /// Stop capturing: the server closed the device.
+    /// Stop capturing: the server closed the device, or asked for a format that does not fit its packets.
     Close,
 }
 
@@ -55,10 +55,14 @@ struct OpenCapture {
 #[derive(Default)]
 struct CaptureState {
     open: Option<OpenCapture>,
-    /// [`AudioInputMessage::Open`]s on their way to JS. Until JS has them all, what it pushes is in an older format.
+    /// [`AudioInputMessage::Open`]s on their way to JS.
+    /// Until JS has them all, what it pushes is in an older format.
     untold_opens: usize,
     /// Whether the callback took the last of them, rather than throwing.
     js_has_format: bool,
+    /// Counts openings, so that a backend only touches the capture it opened.
+    /// The latest one gets the audio: a channel opened before it stays silent, even once the later one closes.
+    opening: usize,
 }
 
 /// Where PCM from JS goes: the open channel's packet sink, if the server has the device open.
@@ -71,7 +75,7 @@ impl AudioInputSink {
     /// Queues interleaved 16-bit little-endian PCM in the negotiated format, and sends every full packet.
     ///
     /// Returns false (and drops the data) while the server has no capture open, which is normal right after it
-    /// closed the device, and while JS has yet to hear of the current format.
+    /// closed the device, and while JS has not taken the current format.
     pub(crate) fn push(&self, data: &[u8]) -> bool {
         let Ok(mut guard) = self.0.lock() else {
             return false;
@@ -95,8 +99,18 @@ impl AudioInputSink {
         true
     }
 
+    /// Calls the callback with `message`.
+    /// What it pushes meanwhile is still in the older format.
+    pub(crate) fn tell_js(&self, callback: &js_sys::Function, message: AudioInputMessage) {
+        let result = callback.call1(&JsValue::NULL, &to_js(message));
+        self.told_js(message, result.is_ok());
+        if let Err(error) = result {
+            warn!(?error, "Audio input callback failed");
+        }
+    }
+
     /// Notes that the callback was called with `message`, and whether it `took` it rather than throwing.
-    pub(crate) fn told_js(&self, message: AudioInputMessage, took: bool) {
+    fn told_js(&self, message: AudioInputMessage, took: bool) {
         if matches!(message, AudioInputMessage::Open { .. }) {
             if let Ok(mut guard) = self.0.lock() {
                 guard.untold_opens = guard.untold_opens.saturating_sub(1);
@@ -105,22 +119,29 @@ impl AudioInputSink {
         }
     }
 
-    fn open(&self, sink: AudioPacketSink, packet_size: usize) {
-        if let Ok(mut guard) = self.0.lock() {
-            guard.untold_opens += 1;
-            guard.open = Some(OpenCapture {
-                sink,
-                packet_size,
-                buffer: Vec::with_capacity(packet_size),
-            });
-        }
+    /// Returns the opening, which [`change_format`](Self::change_format) and [`close`](Self::close) take.
+    fn open(&self, sink: AudioPacketSink, packet_size: usize) -> Option<usize> {
+        let mut guard = self.0.lock().ok()?;
+        guard.untold_opens += 1;
+        guard.opening += 1;
+        guard.open = Some(OpenCapture {
+            sink,
+            packet_size,
+            buffer: Vec::with_capacity(packet_size),
+        });
+        Some(guard.opening)
     }
 
     /// Drops the rest of the old format and calls `confirm` before any packet of the new one can be sent.
-    fn change_format(&self, confirm: &mut dyn FnMut() -> PduResult<()>) -> PduResult<bool> {
+    ///
+    /// Returns false, without calling `confirm`, if the capture is no longer the one `opening` started.
+    fn change_format(&self, opening: usize, confirm: &mut dyn FnMut() -> PduResult<()>) -> PduResult<bool> {
         let Ok(mut guard) = self.0.lock() else {
             return Ok(false);
         };
+        if guard.opening != opening {
+            return Ok(false);
+        }
         let Some(open) = guard.open.as_mut() else {
             return Ok(false);
         };
@@ -130,16 +151,17 @@ impl AudioInputSink {
         Ok(true)
     }
 
-    fn close(&self) {
-        if let Ok(mut guard) = self.0.lock() {
-            guard.open = None;
-        }
+    /// Ends the capture if it is still the one `opening` started, and returns whether it did.
+    fn close(&self, opening: usize) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|mut guard| guard.opening == opening && guard.open.take().is_some())
     }
 }
 
 /// Redirects the microphone when `callback` captures for it.
 ///
-/// Servers only open the channel for clients that set INFO_AUDIOCAPTURE, which this asks for in `config`.
+/// Sets INFO_AUDIOCAPTURE in `config` to match, which tells the server that the client can redirect one.
 pub(crate) fn redirect_microphone(
     config: &mut connector::Config,
     callback: Option<&js_sys::Function>,
@@ -153,7 +175,8 @@ pub(crate) struct WasmCaptureBackend {
     tx: mpsc::UnboundedSender<RdpInputEvent>,
     sink: AudioInputSink,
     formats: Vec<AudioFormat>,
-    opened: bool,
+    /// The opening of the shared sink that is this backend's.
+    opened: Option<usize>,
 }
 
 impl WasmCaptureBackend {
@@ -175,7 +198,7 @@ impl WasmCaptureBackend {
                 pcm_format(2, 22_050, 16),
                 pcm_format(1, 16_000, 16),
             ],
-            opened: false,
+            opened: None,
         }
     }
 
@@ -223,8 +246,7 @@ impl RdpeaiCaptureHandler for WasmCaptureBackend {
             );
             return OpenReplyPdu::E_FAIL;
         }
-        self.opened = true;
-        self.sink.open(sink, packet_size);
+        self.opened = self.sink.open(sink, packet_size);
         debug!(
             sample_rate = encode_format.n_samples_per_sec,
             channels = encode_format.n_channels,
@@ -246,13 +268,16 @@ impl RdpeaiCaptureHandler for WasmCaptureBackend {
         packet_size: usize,
         confirm: &mut dyn FnMut() -> PduResult<()>,
     ) -> PduResult<bool> {
-        if Self::can_capture(encode_format, packet_size) && self.sink.change_format(confirm)? {
+        if let Some(opening) = self.opened
+            && Self::can_capture(encode_format, packet_size)
+            && self.sink.change_format(opening, confirm)?
+        {
             self.send_open(encode_format);
         } else {
             // Rejecting the change would end the whole session, so only the capture stops.
             warn!(
                 ?encode_format,
-                packet_size, "Stopping audio capture: unsupported format"
+                packet_size, "Not capturing audio after the format change"
             );
             confirm()?;
             self.close();
@@ -262,8 +287,7 @@ impl RdpeaiCaptureHandler for WasmCaptureBackend {
 
     fn close(&mut self) {
         // The client also closes a backend that never opened (channel closed during negotiation).
-        if core::mem::take(&mut self.opened) {
-            self.sink.close();
+        if self.opened.take().is_some_and(|opening| self.sink.close(opening)) {
             self.send(AudioInputMessage::Close);
         }
     }
@@ -324,8 +348,8 @@ pub(crate) fn to_js(message: AudioInputMessage) -> JsValue {
 
 #[cfg(test)]
 mod tests {
-    use ironrdp_core::encode_vec;
-    use ironrdp_rdpeai::pdu::{FormatsPdu, OpenPdu, RdpeaiPdu, Version, VersionPdu};
+    use ironrdp_core::{decode, encode_vec};
+    use ironrdp_rdpeai::pdu::{DataPdu, FormatChangePdu, FormatsPdu, OpenPdu, RdpeaiPdu, Version, VersionPdu};
 
     use super::*;
 
@@ -362,7 +386,70 @@ mod tests {
         Some(message)
     }
 
-    /// GNOME Remote Desktop's Open: 441 frames of 44.1 kHz stereo, described as WAVE_FORMAT_EXTENSIBLE.
+    /// A channel the server opened, with everything the session loop would take from its queue.
+    struct ServerChannel {
+        processor: Box<dyn DvcClientProcessor>,
+        rx: mpsc::UnboundedReceiver<RdpInputEvent>,
+        sink: AudioInputSink,
+    }
+
+    impl ServerChannel {
+        /// Opens the channel and exchanges versions and formats.
+        fn new(server_formats: Vec<AudioFormat>) -> Self {
+            let (tx, rx) = mpsc::unbounded();
+            let sink = AudioInputSink::default();
+            let mut processor = AudioInputListener { tx, sink: sink.clone() }
+                .create(7)
+                .expect("accepted");
+            processor.start(7).expect("start");
+            let mut channel = Self { processor, rx, sink };
+            channel.receive(&RdpeaiPdu::Version(VersionPdu::new(Version::V2)));
+            channel.receive(&RdpeaiPdu::Formats(FormatsPdu::server(server_formats)));
+            channel
+        }
+
+        fn receive(&mut self, pdu: &RdpeaiPdu) {
+            let replies = self
+                .processor
+                .process(7, &encode_vec(pdu).expect("encode"))
+                .expect("process");
+            assert!(replies.is_empty(), "replies go through the queue");
+        }
+
+        fn receive_open(&mut self, initial_format: u32, frames_per_packet: u32, capture_format: AudioFormat) {
+            self.receive(&RdpeaiPdu::Open(OpenPdu {
+                frames_per_packet,
+                initial_format,
+                capture_format,
+            }));
+        }
+
+        /// Empties the queue: what the server gets, and what the callback is told and takes.
+        fn run_queue(&mut self) -> (Vec<RdpeaiPdu>, Vec<AudioInputMessage>) {
+            let (mut sent, mut told) = (Vec::new(), Vec::new());
+            while let Ok(event) = self.rx.try_recv() {
+                match event {
+                    RdpInputEvent::AudioInput(message) => {
+                        self.sink.told_js(message, true);
+                        told.push(message);
+                    }
+                    // Each PDU follows a two-byte DVC header.
+                    RdpInputEvent::AudioInputUplink(uplink) => {
+                        sent.extend(
+                            uplink
+                                .0
+                                .iter()
+                                .map(|pdu| decode::<RdpeaiPdu>(&pdu[2..]).expect("decode")),
+                        );
+                    }
+                    _ => panic!("unexpected event"),
+                }
+            }
+            (sent, told)
+        }
+    }
+
+    /// The capture format of GNOME Remote Desktop's Open: 44.1 kHz stereo, described as WAVE_FORMAT_EXTENSIBLE.
     fn extensible_capture_format() -> AudioFormat {
         AudioFormat {
             format: WaveFormat::EXTENSIBLE,
@@ -414,7 +501,14 @@ mod tests {
             backend.open(&capture, &pcm_format(1, 48_000, 16), 480 * 4, packet_sink),
             OpenReplyPdu::S_OK
         );
-        let _ = tell_js(&mut rx, &sink);
+        // The data is in the encoding format (initialFormat), so that is what JS captures.
+        assert_eq!(
+            tell_js(&mut rx, &sink),
+            Some(AudioInputMessage::Open {
+                sample_rate: 48_000,
+                channels: 1
+            })
+        );
         sink.push(&[0; 1919]);
         assert!(packets.lock().expect("lock").is_empty());
         sink.push(&[0; 1]);
@@ -456,6 +550,28 @@ mod tests {
         assert!(backend.set_format(&pcm_format(2, 44_100, 16), 960));
         assert!(tell_js(&mut rx, &sink).is_some());
         assert!(sink.push(&[0; 960]));
+
+        // Having taken one format does not make up for throwing on the next.
+        assert!(backend.set_format(&format, 960));
+        sink.told_js(next_message(&mut rx).expect("open"), false);
+        assert!(!sink.push(&[0; 960]));
+    }
+
+    // oracle: intent crates/ironrdp-web/INTENT.md §microphone-format
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_close_the_callback_takes_is_not_the_next_format() {
+        let (mut backend, mut rx, sink) = backend();
+        let format = pcm_format(1, 48_000, 16);
+        backend.open(&format, &format, 960, collecting_sink().0);
+        let _ = tell_js(&mut rx, &sink);
+        backend.close();
+        backend.open(&format, &format, 960, collecting_sink().0);
+
+        assert_eq!(tell_js(&mut rx, &sink), Some(AudioInputMessage::Close));
+        assert!(!sink.push(&[0; 960]));
+        assert!(tell_js(&mut rx, &sink).is_some());
+        assert!(sink.push(&[0; 960]));
     }
 
     // oracle: spec MS-RDPEAI §3.2.5.3.1 (a format change is always confirmed)
@@ -484,53 +600,161 @@ mod tests {
         assert_eq!(next_message(&mut rx), None);
     }
 
-    // oracle: spec MS-RDPEAI §3.2.5.1.7 and §3.1.1 (the confirmation precedes the data in the format it confirms)
+    // oracle: spec MS-RDPEAI §3.2.5.3.2 (all data after a Format Change PDU is in the new format) and §3.2.5.1.7 (that
+    // PDU precedes the Open Reply)
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn replies_to_a_second_open_follow_the_data_already_queued() {
-        let (tx, mut rx) = mpsc::unbounded();
-        let sink = AudioInputSink::default();
-        let mut channel = AudioInputListener { tx, sink: sink.clone() }
-            .create(7)
-            .expect("accepted");
-        channel.start(7).expect("start");
-        let format = pcm_format(1, 48_000, 16);
-        let open = RdpeaiPdu::Open(OpenPdu {
-            frames_per_packet: 10,
-            initial_format: 0,
-            capture_format: format.clone(),
-        });
-        for pdu in [
-            RdpeaiPdu::Version(VersionPdu::new(Version::V2)),
-            RdpeaiPdu::Formats(FormatsPdu::server(vec![format])),
-            open.clone(),
-        ] {
-            let replies = channel.process(7, &encode_vec(&pdu).expect("encode")).expect("process");
-            assert!(replies.is_empty(), "replies go through the queue");
-        }
-        // The message IDs queued for the server, each after a two-byte DVC header.
-        let mut queued = |sink: &AudioInputSink| {
-            let mut ids = Vec::new();
-            while let Ok(event) = rx.try_recv() {
-                match event {
-                    RdpInputEvent::AudioInput(message) => sink.told_js(message, true),
-                    RdpInputEvent::AudioInputUplink(uplink) => ids.extend(uplink.0.iter().map(|pdu| pdu[2])),
-                    _ => panic!("unexpected event"),
-                }
-            }
-            ids
-        };
-        queued(&sink);
-        assert!(sink.push(&[0; 20]));
-        let _ = channel
-            .process(7, &encode_vec(&open).expect("encode"))
-            .expect("process");
+        let mono = pcm_format(1, 48_000, 16);
+        let stereo = pcm_format(2, 44_100, 16);
+        let mut channel = ServerChannel::new(vec![mono.clone(), stereo.clone()]);
+        channel.receive_open(0, 10, mono);
+        channel.run_queue();
 
-        // Incoming Data, Data, then Format Change and Open Reply.
-        assert_eq!(queued(&sink), [5, 6, 7, 4]);
+        assert!(channel.sink.push(&[1; 20]));
+        channel.receive_open(1, 10, stereo);
+
+        assert_eq!(
+            channel.run_queue().0,
+            [
+                RdpeaiPdu::DataIncoming,
+                RdpeaiPdu::Data(DataPdu::new(vec![1; 20])),
+                RdpeaiPdu::FormatChange(FormatChangePdu::new(1)),
+                RdpeaiPdu::OpenReply(OpenReplyPdu::ok()),
+            ]
+        );
+    }
+
+    // oracle: spec MS-RDPEAI §3.2.5.3.1 (a format change is confirmed, and data in the new format follows)
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_format_change_is_confirmed_before_data_in_the_new_format() {
+        let mono = pcm_format(1, 48_000, 16);
+        let mut channel = ServerChannel::new(vec![mono.clone(), pcm_format(2, 44_100, 16)]);
+        channel.receive_open(0, 10, mono);
+        channel.run_queue();
+
+        channel.receive(&RdpeaiPdu::FormatChange(FormatChangePdu::new(1)));
+        let (mut sent, told) = channel.run_queue();
+        assert_eq!(
+            told,
+            [AudioInputMessage::Open {
+                sample_rate: 44_100,
+                channels: 2
+            }]
+        );
+        assert!(channel.sink.push(&[1; 20]));
+        sent.extend(channel.run_queue().0);
+
+        assert_eq!(
+            sent,
+            [
+                RdpeaiPdu::FormatChange(FormatChangePdu::new(1)),
+                RdpeaiPdu::DataIncoming,
+                RdpeaiPdu::Data(DataPdu::new(vec![1; 20])),
+            ]
+        );
+    }
+
+    // oracle: reference GNOME/gnome-remote-desktop@352786374261:src/grd-rdp-dvc-audio-input.c (its formats and Open)
+    // oracle: spec MS-RDPEAI §3.2.5.1.5 (the reply has the formats both sides support)
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn gnome_remote_desktop_finds_a_format_and_opens() {
+        let alaw = AudioFormat {
+            format: WaveFormat::ALAW,
+            n_avg_bytes_per_sec: 88_200,
+            n_block_align: 2,
+            ..pcm_format(2, 44_100, 8)
+        };
+        let pcm = pcm_format(2, 44_100, 16);
+        let mut channel = ServerChannel::new(vec![alaw, pcm.clone()]);
+        let accepted = channel.run_queue().0.into_iter().find_map(|pdu| match pdu {
+            RdpeaiPdu::Formats(formats) => Some(formats.formats),
+            _ => None,
+        });
+        assert_eq!(accepted, Some(vec![pcm]));
+
+        channel.receive_open(0, 441, extensible_capture_format());
+        let (sent, told) = channel.run_queue();
+        assert!(sent.contains(&RdpeaiPdu::OpenReply(OpenReplyPdu::ok())), "{sent:?}");
+        assert_eq!(
+            told,
+            [AudioInputMessage::Open {
+                sample_rate: 44_100,
+                channels: 2
+            }]
+        );
+    }
+
+    /// Two channels open at once, and the packets of the newer one.
+    struct Overlap {
+        older: WasmCaptureBackend,
+        newer: WasmCaptureBackend,
+        rx: mpsc::UnboundedReceiver<RdpInputEvent>,
+        sink: AudioInputSink,
+        packets: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl Overlap {
+        fn new() -> Self {
+            let (mut older, mut rx, sink) = backend();
+            let mut newer = WasmCaptureBackend::new(older.tx.clone(), sink.clone());
+            let (packet_sink, packets) = collecting_sink();
+            let format = pcm_format(1, 48_000, 16);
+            older.open(&format, &format, 960, collecting_sink().0);
+            newer.open(&format, &format, 960, packet_sink);
+            let _ = tell_js(&mut rx, &sink);
+            let _ = tell_js(&mut rx, &sink);
+            Self {
+                older,
+                newer,
+                rx,
+                sink,
+                packets,
+            }
+        }
+    }
+
+    // oracle: mutant a channel's close ending the capture another channel opened since
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn closing_an_older_channel_leaves_the_newer_capture() {
+        let mut overlap = Overlap::new();
+
+        overlap.older.close();
+        assert_eq!(next_message(&mut overlap.rx), None);
+        assert!(overlap.sink.push(&[1; 960]));
+        assert_eq!(*overlap.packets.lock().expect("lock"), [vec![1; 960]]);
+
+        overlap.newer.close();
+        assert_eq!(next_message(&mut overlap.rx), Some(AudioInputMessage::Close));
+    }
+
+    // oracle: mutant a channel's format change reaching the capture another channel opened since
+    // oracle: spec MS-RDPEAI §3.2.5.3.1 (a format change is always confirmed)
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_format_change_on_an_older_channel_leaves_the_newer_capture() {
+        let mut overlap = Overlap::new();
+
+        let mut confirmed = 0;
+        let changed = overlap
+            .older
+            .set_format_ordered(&pcm_format(2, 44_100, 16), 960, &mut || {
+                confirmed += 1;
+                Ok(())
+            });
+        assert!(changed.expect("accepted"));
+        assert_eq!(confirmed, 1);
+        assert_eq!(next_message(&mut overlap.rx), None);
+        assert!(overlap.sink.push(&[1; 960]));
+        assert_eq!(*overlap.packets.lock().expect("lock"), [vec![1; 960]]);
     }
 
     // oracle: intent crates/ironrdp-web/INTENT.md §microphone-format
+    // oracle: spec MS-RDPEAI §3.2.5.3.2 (all data after a Format Change PDU is in the new format) and §2.2.2.3 (the
+    // packet size Open set)
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn format_change_keeps_the_packet_size_and_tells_js() {
@@ -543,11 +767,11 @@ mod tests {
             packet_sink,
         );
         let _ = tell_js(&mut rx, &sink);
-        assert!(sink.push(&[0; 100]));
+        assert!(sink.push(&[1; 100]));
 
         assert!(backend.set_format(&pcm_format(2, 44_100, 16), 480 * 2));
         // JS still captures in the old format.
-        assert!(!sink.push(&[1; 960]));
+        assert!(!sink.push(&[2; 960]));
         assert_eq!(
             tell_js(&mut rx, &sink),
             Some(AudioInputMessage::Open {
@@ -556,9 +780,9 @@ mod tests {
             })
         );
         // What came in the old format was dropped; the packet size stays.
-        sink.push(&[0; 960]);
+        sink.push(&[3; 960]);
         let sent = packets.lock().expect("lock").clone();
-        assert_eq!(sent, [vec![0; 960]]);
+        assert_eq!(sent, [vec![3; 960]]);
     }
 
     // oracle: intent crates/ironrdp-web/INTENT.md §microphone-format
@@ -625,5 +849,63 @@ mod tests {
             OpenReplyPdu::E_FAIL
         );
         assert_eq!(next_message(&mut rx), None);
+    }
+}
+
+#[cfg(all(test, target_arch = "wasm32"))]
+mod wasm_tests {
+    use core::cell::RefCell;
+    use std::rc::Rc;
+
+    use wasm_bindgen::JsCast as _;
+    use wasm_bindgen::closure::Closure;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    use super::*;
+
+    const OPEN: AudioInputMessage = AudioInputMessage::Open {
+        sample_rate: 44_100,
+        channels: 2,
+    };
+
+    fn json(message: AudioInputMessage) -> String {
+        String::from(js_sys::JSON::stringify(&to_js(message)).expect("stringify"))
+    }
+
+    // oracle: mutant renaming a field or a message type, or adding fields
+    #[wasm_bindgen_test]
+    fn callback_contract() {
+        assert_eq!(json(OPEN), r#"{"type":"open","sampleRate":44100,"channels":2}"#);
+        assert_eq!(json(AudioInputMessage::Close), r#"{"type":"close"}"#);
+    }
+
+    fn opened_sink() -> AudioInputSink {
+        let sink = AudioInputSink::default();
+        sink.open(Box::new(|_| ()), 960);
+        sink
+    }
+
+    // oracle: intent crates/ironrdp-web/INTENT.md §microphone-format
+    #[wasm_bindgen_test]
+    fn audio_is_taken_once_the_callback_returns() {
+        let sink = opened_sink();
+        let during = Rc::new(RefCell::new(Vec::new()));
+        let callback = Closure::<dyn FnMut(JsValue)>::new({
+            let (sink, during) = (sink.clone(), Rc::clone(&during));
+            move |_| during.borrow_mut().push(sink.push(&[0; 960]))
+        });
+
+        sink.tell_js(callback.as_ref().unchecked_ref(), OPEN);
+
+        assert_eq!(*during.borrow(), [false]);
+        assert!(sink.push(&[0; 960]));
+    }
+
+    // oracle: intent crates/ironrdp-web/INTENT.md §microphone-format
+    #[wasm_bindgen_test]
+    fn audio_is_dropped_after_the_callback_throws() {
+        let sink = opened_sink();
+        sink.tell_js(&js_sys::Function::new_no_args("throw new Error('no microphone')"), OPEN);
+        assert!(!sink.push(&[0; 960]));
     }
 }

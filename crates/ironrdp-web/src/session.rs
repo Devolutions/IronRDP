@@ -1070,7 +1070,7 @@ pub(crate) enum RdpInputEvent {
     Audio(crate::audio::AudioMessage),
     /// Microphone backend → event loop: start or stop capturing, for the JS callback.
     AudioInput(crate::audio_input::AudioInputMessage),
-    /// Microphone backend → event loop: captured audio for the server.
+    /// Microphone backend → event loop: replies and captured audio for the server, already encoded.
     AudioInputUplink(crate::audio_input::AudioInputUplink),
     /// Camera backend → event loop: a capture request for the JS callback. See [`crate::camera::CameraMessage`].
     Camera(crate::camera::CameraMessage),
@@ -1727,11 +1727,7 @@ impl iron_remote_desktop::Session for Session {
                         }
                         RdpInputEvent::AudioInput(message) => {
                             if let (Some(audio_input), Some(callback)) = (&self.audio_input, &self.audio_input_callback) {
-                                let result = callback.call1(&JsValue::NULL, &crate::audio_input::to_js(message));
-                                audio_input.told_js(message, result.is_ok());
-                                if let Err(error) = result {
-                                    warn!(?error, "Audio input callback failed");
-                                }
+                                audio_input.tell_js(callback, message);
                             }
                             Vec::new()
                         }
@@ -1744,6 +1740,11 @@ impl iron_remote_desktop::Session for Session {
                             Vec::new()
                         }
                         RdpInputEvent::AudioInputUplink(uplink) => {
+                            // UNTESTED: this queue must not hold messages for long.
+                            // What is still queued when the server closes the channel goes out after the Close Response,
+                            // and a server that reuses the channel ID would take it for the new channel's.
+                            // When changing this loop, stop a recording on a server and check that nothing follows the
+                            // Close Response.
                             vec![ActiveStageOutput::ResponseFrame(active_stage.encode_dvc_messages(uplink.into_messages())?)]
                         }
                         RdpInputEvent::CameraUplink(uplink) => {
@@ -3234,6 +3235,8 @@ async fn connect(
     if let Some((enumeration, device)) = camera_channels {
         dynamic_channels = dynamic_channels.with_dynamic_channel(enumeration).with_listener(device);
     }
+    // UNTESTED: no test runs `connect`, and without this listener the server's `AUDIO_INPUT` channel is refused.
+    // When changing how channels are registered, record in a remote application.
     if let Some(listener) = audio_input_listener {
         dynamic_channels = dynamic_channels.with_listener(listener);
     }
@@ -5418,6 +5421,20 @@ mod tests {
 
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen_test::wasm_bindgen_test]
+    fn audio_input_extension_takes_a_callback() {
+        // oracle: mutant the extension not dispatched by its name, or the microphone not turned off
+        use iron_remote_desktop::SessionBuilder as _;
+
+        let callback = js_sys::Function::new_no_args("");
+        let builder = SessionBuilder::create().extension(Extension::create("audio_input".to_owned(), callback.into()));
+        assert!(builder.0.borrow().audio_input_callback.is_some());
+
+        let builder = builder.extension(Extension::create("audio_input".to_owned(), JsValue::NULL));
+        assert!(builder.0.borrow().audio_input_callback.is_none());
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test::wasm_bindgen_test]
     fn enable_compression_extension_selects_mppc_64k() {
         // oracle: reference crates/ironrdp-client/src/config.rs - MPPC 64K is its type when compression is on.
         // oracle: mutant the extension not dispatched by its name, compression on by default, or not turned off.
@@ -5444,6 +5461,10 @@ mod tests {
         assert!(builder.0.borrow().camera_h264);
     }
 }
+
+#[cfg(test)]
+#[path = "audio_input_tests.rs"]
+mod audio_input_tests;
 
 #[cfg(test)]
 #[path = "monitor_layout_tests.rs"]

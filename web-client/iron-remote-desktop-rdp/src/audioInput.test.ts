@@ -27,7 +27,8 @@ describe('audio input extensions', () => {
         expect(audioInput(callback)).toEqual({ ident: 'audio_input', value: callback });
     });
 
-    // oracle: spec MS-RDPEAI §2.2.3.2 (the data is raw PCM; 16-bit samples are little-endian)
+    // oracle: reference crates/ironrdp-web/src/session.rs (`audio_input_data` takes little-endian bytes)
+    // oracle: mutant the samples copied instead of viewed
     it('passes the bytes of an Int16Array, little-endian, without converting samples', () => {
         const samples = new Int16Array([0x0102, -2, 32767]);
         const ext = audioInputData(samples) as unknown as { ident: string; value: Uint8Array };

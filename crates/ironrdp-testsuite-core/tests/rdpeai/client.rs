@@ -858,8 +858,9 @@ fn gnome_remote_desktop_negotiation_and_pushed_data() {
             formats: vec![pcm_format(1, 48_000, 16), pcm_format(1, 44_100, 16), pcm.clone()],
             opened: Arc::clone(&opened),
         }),
-        Box::new(move |channel_id, messages| {
-            uplink_log.lock().unwrap().push((channel_id, messages.len()));
+        Box::new(move |_channel_id, messages| {
+            let encoded = messages.iter().map(|message| message.encode_unframed_pdu().unwrap());
+            uplink_log.lock().unwrap().extend(encoded);
             Ok(())
         }),
     );
@@ -896,8 +897,14 @@ fn gnome_remote_desktop_negotiation_and_pushed_data() {
     assert_eq!(open_encode, pcm);
     assert_eq!(packet_size, 441 * 2 * 2);
 
-    // oracle: mutant a packet sent without Incoming Data, or not split for the channel
-    // Audio pushed later goes out on the channel as Incoming Data, then Data (1765 bytes: two DVC chunks).
+    // oracle: spec MS-RDPEAI §3.2.5.2.1 (Incoming Data immediately before Data)
+    // oracle: spec MS-RDPEDYC §2.2.3.1 and §2.2.3.2 (the headers on channel 3)
     sink(vec![0; packet_size]);
-    assert_eq!(*uplinked.lock().unwrap(), vec![(3, 3)]);
+    let sent = uplinked.lock().unwrap();
+    let headers: Vec<_> = sent.iter().map(|pdu| &pdu[..pdu.len().min(5)]).collect();
+    // The 1765 bytes of the Data PDU take two chunks.
+    assert_eq!(
+        headers,
+        [&[0x30, 3, 5][..], &[0x24, 3, 0xe5, 0x06, 6], &[0x30, 3, 0, 0, 0]]
+    );
 }
