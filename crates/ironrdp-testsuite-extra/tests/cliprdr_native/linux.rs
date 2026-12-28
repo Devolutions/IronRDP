@@ -493,6 +493,57 @@ fn x11_clipboard_interoperates_with_xclip_in_both_directions() {
     assert_eq!(result.unwrap(), Some(data));
 }
 
+fn next_paste(receiver: &mpsc::Receiver<Command>) -> Transfer {
+    loop {
+        if let Command::Paste(transfer) = receiver.recv_timeout(core::time::Duration::from_secs(5)).unwrap() {
+            return transfer;
+        }
+    }
+}
+
+fn xclip() -> std::process::Child {
+    std::process::Command::new("xclip")
+        .args(["-selection", "clipboard", "-out"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+fn signal(process: &std::process::Child, signal: &str) {
+    let status = std::process::Command::new("kill")
+        .args([signal, &process.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+// oracle: mutant that keeps the transfer of a closed window, whose ID the X11 server gives to the next one
+#[test]
+#[ignore = "requires a dedicated X11 display and xclip"]
+fn x11_paste_works_after_an_application_closed_during_its_own() {
+    use ironrdp_cliprdr_native::linux::x11::X11Clipboard;
+
+    let (events, receiver) = mpsc::channel();
+    let mut clipboard = X11Clipboard::open(events).unwrap();
+    clipboard.offer(&[TEXT.into()], 1).unwrap();
+    let data = vec![b'x'; 300_000];
+
+    let mut closed = xclip();
+    let transfer = next_paste(&receiver);
+    signal(&closed, "-STOP");
+    transfer.finish(Some(data.clone()));
+    // The read is processed after the Complete above, so the transfer has started.
+    assert!(clipboard.read(TEXT).unwrap().is_none());
+    closed.kill().unwrap();
+    closed.wait().unwrap();
+
+    // The X11 server gives this application the window ID of the closed one.
+    let reader = xclip();
+    next_paste(&receiver).finish(Some(data.clone()));
+    assert_eq!(reader.wait_with_output().unwrap().stdout, data);
+}
+
 #[test]
 fn queued_local_event_does_not_cancel_an_acknowledged_remote_selection() {
     let (mut worker, os, recorder) = worker();
