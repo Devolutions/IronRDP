@@ -45,6 +45,7 @@ use ironrdp_core::invalid_field_err;
 use ironrdp_pdu::codecs::rfx::EntropyAlgorithm;
 use ironrdp_pdu::codecs::rfx::progressive::{ComponentCodecQuant, ProgressiveCodecQuant, TILE_FLAG_DIFFERENCE};
 use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
+use wide::{CmpGt as _, i16x8};
 
 use crate::bit_reader::BitReader;
 use crate::dwt_extrapolate::BandInfo;
@@ -813,6 +814,74 @@ fn ycbcr_to_rgb(y: i16, cb: i16, cr: i16) -> [u8; 3] {
     [clamp_u8(r), clamp_u8(g), clamp_u8(b)]
 }
 
+/// Converts a tile of samples to opaque RGBA pixels, each one as [`ycbcr_to_rgb`] does.
+#[expect(
+    clippy::incompatible_msrv,
+    reason = "slice::as_chunks is available in the pinned Rust 1.94 toolchain"
+)]
+fn samples_to_rgba(
+    y: &[i16; COEFFICIENTS_PER_COMPONENT],
+    cb: &[i16; COEFFICIENTS_PER_COMPONENT],
+    cr: &[i16; COEFFICIENTS_PER_COMPONENT],
+    pixels: &mut [u8],
+) {
+    let chroma = cb.as_chunks::<8>().0.iter().zip(cr.as_chunks::<8>().0);
+    let samples = y.as_chunks::<8>().0.iter().zip(chroma);
+    for ((y, (cb, cr)), pixels) in samples.zip(pixels.as_chunks_mut::<32>().0) {
+        *pixels = eight_samples_to_rgba(*y, *cb, *cr);
+    }
+}
+
+/// Converts eight samples to opaque RGBA pixels, each one as [`ycbcr_to_rgb`] does.
+#[inline]
+#[expect(clippy::similar_names, reason = "Cb and Cr are standard YCbCr component names")]
+fn eight_samples_to_rgba(y: [i16; 8], cb: [i16; 8], cr: [i16; 8]) -> [u8; 32] {
+    // INVARIANT: No sum below leaves the i16 range while every sample is within -8192..=8191.
+    // The largest are 8191 + 2056 + 2 * 8191 for blue and 8191 + 2056 + 8191 + 3293 for red.
+    const LIMIT: i16 = 8191;
+    const LUMA_OFFSET: i16 = (128 << SAMPLE_FRACTION_BITS) + (1 << (SAMPLE_FRACTION_BITS - 1));
+
+    let [y_lanes, cb_lanes, cr_lanes] = [y, cb, cr].map(i16x8::new);
+    // One's complement folds a negative sample onto the other half of the same range.
+    let folded = |v: i16x8| v ^ (v >> 15);
+    let largest: i16x8 = folded(y_lanes) | folded(cb_lanes) | folded(cr_lanes);
+    if largest.cmp_gt(i16x8::splat(LIMIT)).any() {
+        let mut pixels = [0xFF; 32];
+        for (i, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+            pixel[..3].copy_from_slice(&ycbcr_to_rgb(y[i], cb[i], cr[i]));
+        }
+        return pixels;
+    }
+
+    // The factors of `ycbcr_to_rgb` don't fit an i16, so each is a multiple of 65536 plus a rest that does:
+    // 91881 = 65536 + 26345, 116130 = 2 * 65536 - 14942 and -46802 = -65536 + 18734.
+    // The multiples add whole samples, and of the products with the rests, only the high halves matter to red and blue.
+    let high = |v: i16x8, factor: i16| i16x8::mul_keep_high(v, i16x8::splat(factor));
+    let luma = y_lanes + i16x8::splat(LUMA_OFFSET);
+    let red = luma + cr_lanes + high(cr_lanes, 26345);
+    let blue = luma + cb_lanes + cb_lanes + high(cb_lanes, -14942);
+
+    // Green adds two products, whose low halves can carry into the high ones.
+    // The top bit of the sum is clear where the top bits of the operands made it carry.
+    let (low_cb, low_cr) = (cb_lanes * i16x8::splat(-22554), cr_lanes * i16x8::splat(18734));
+    let carry: i16x8 = ((low_cb & low_cr) | ((low_cb | low_cr) & !(low_cb + low_cr))) >> 15;
+    let green = luma - cr_lanes + high(cb_lanes, -22554) + high(cr_lanes, 18734) - carry;
+
+    let [red, green, blue] = [red, green, blue].map(|v| {
+        let level: i16x8 = v >> i32::from(SAMPLE_FRACTION_BITS);
+        level.max(i16x8::ZERO).min(i16x8::splat(255))
+    });
+    let high_green: i16x8 = green << 8;
+    let red_green = (red | high_green).to_array();
+    let blue_alpha = (blue | i16x8::splat(0xFF00u16.cast_signed())).to_array();
+    let mut pixels = [0; 32];
+    for (i, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+        pixel[..2].copy_from_slice(&red_green[i].to_le_bytes());
+        pixel[2..].copy_from_slice(&blue_alpha[i].to_le_bytes());
+    }
+    pixels
+}
+
 /// Clamp i32 to i16 range.
 #[expect(
     clippy::as_conversions,
@@ -1124,15 +1193,7 @@ impl TileState {
             crate::dwt::decode(&mut cr_buf, &mut dwt_temp);
         }
 
-        // YCbCr to RGBA conversion.
-        for i in 0..64 * 64 {
-            let [r, g, b] = ycbcr_to_rgb(y_buf[i], cb_buf[i], cr_buf[i]);
-            let off = i * 4;
-            pixels[off] = r;
-            pixels[off + 1] = g;
-            pixels[off + 2] = b;
-            pixels[off + 3] = 0xFF;
-        }
+        samples_to_rgba(&y_buf, &cb_buf, &cr_buf, pixels);
     }
 }
 
@@ -2966,6 +3027,76 @@ mod tests {
         ];
         for (y, cb, cr, expected) in cases {
             assert_eq!(ycbcr_to_rgb(y, cb, cr), expected, "y={y} cb={cb} cr={cr}");
+        }
+    }
+
+    // oracle: reference ycbcr_to_rgb
+    #[test]
+    fn samples_convert_eight_at_a_time_as_they_do_one_at_a_time() {
+        let check = |y: [i16; 8], cb: [i16; 8], cr: [i16; 8]| {
+            let pixels = eight_samples_to_rgba(y, cb, cr);
+            for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+                let [r, g, b] = ycbcr_to_rgb(y[i], cb[i], cr[i]);
+                assert_eq!(pixel, [r, g, b, 0xFF], "y={} cb={} cr={}", y[i], cb[i], cr[i]);
+            }
+        };
+
+        // Both sides of the limits of the 16-bit arithmetic, of the color range and of zero.
+        let edges = [
+            i16::MIN,
+            -8193,
+            -8192,
+            -8191,
+            -2057,
+            -2056,
+            -2049,
+            -2048,
+            -17,
+            -16,
+            -9,
+            -8,
+            -1,
+            0,
+            1,
+            7,
+            8,
+            15,
+            16,
+            2023,
+            2024,
+            2047,
+            2048,
+            8190,
+            8191,
+            8192,
+            i16::MAX,
+        ];
+        for y in edges {
+            for cb in edges {
+                for cr in edges {
+                    check([y; 8], [cb; 8], [cr; 8]);
+                    // One sample outside the limits must not disturb its neighbours.
+                    check(
+                        [0, 1, 2, y, 4, 5, 6, 7],
+                        [cb, 9, 9, 9, 9, 9, 9, 9],
+                        [5, 5, 5, 5, 5, 5, 5, cr],
+                    );
+                }
+            }
+        }
+
+        let mut state = 0x9E37_79B9u32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as i16
+        };
+        for shift in [0, 2, 3, 4, 6, 8] {
+            for _ in 0..20_000 {
+                let [y, cb, cr] = core::array::from_fn(|_| core::array::from_fn(|_| next() >> shift));
+                check(y, cb, cr);
+            }
         }
     }
 
