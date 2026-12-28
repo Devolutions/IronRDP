@@ -268,7 +268,8 @@ pub const CLIENT_WINDOW_LIST_CAPABILITY_SET: [u8; 7] = [0x1, 0x0, 0x0, 0x0, 0x3,
 
 pub static SERVER_DEMAND_ACTIVE: LazyLock<ServerDemandActive> = LazyLock::new(|| ServerDemandActive {
     pdu: DemandActive {
-        source_descriptor: String::from("RDP"),
+        // oracle: reference SERVER_DEMAND_ACTIVE_BUFFER
+        source_descriptor: b"RDP\0".to_vec(),
         capability_sets: vec![
             CapabilitySet::Share(SERVER_SHARE_CAPABILITY_SET.to_vec()),
             CapabilitySet::General(decode(SERVER_GENERAL_CAPABILITY_SET.as_ref()).unwrap()),
@@ -297,7 +298,8 @@ pub static CLIENT_DEMAND_ACTIVE_WITH_INCOMPLETE_CAPABILITY_SET: LazyLock<ClientC
     LazyLock::new(|| ClientConfirmActive {
         originator_id: SERVER_CHANNEL_ID,
         pdu: DemandActive {
-            source_descriptor: String::from("MSTSC"),
+            // oracle: reference CLIENT_DEMAND_ACTIVE_WITH_INCOMPLETE_CAPABILITY_SET_BUFFER
+            source_descriptor: b"MSTSC\0".to_vec(),
             capability_sets: vec![
                 CapabilitySet::General(decode(CLIENT_GENERAL_CAPABILITY_SET.as_ref()).unwrap()),
                 CapabilitySet::Bitmap(decode(CLIENT_BITMAP_CAPABILITY_SET_32_BIT.as_ref()).unwrap()),
@@ -334,7 +336,8 @@ pub static CLIENT_DEMAND_ACTIVE_WITH_INCOMPLETE_CAPABILITY_SET: LazyLock<ClientC
 pub static CLIENT_DEMAND_ACTIVE: LazyLock<ClientConfirmActive> = LazyLock::new(|| ClientConfirmActive {
     originator_id: SERVER_CHANNEL_ID,
     pdu: DemandActive {
-        source_descriptor: String::from("MSTSC"),
+        // oracle: reference CLIENT_DEMAND_ACTIVE_BUFFER
+        source_descriptor: b"MSTSC\0".to_vec(),
         capability_sets: vec![
             CapabilitySet::General(decode(CLIENT_GENERAL_CAPABILITY_SET.as_ref()).unwrap()),
             CapabilitySet::Bitmap(decode(CLIENT_BITMAP_CAPABILITY_SET.as_ref()).unwrap()),

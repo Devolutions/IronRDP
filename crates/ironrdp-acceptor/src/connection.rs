@@ -2089,7 +2089,7 @@ impl Sequence for Acceptor {
                     pdu_source: self.io_channel_id,
                     share_control_pdu: ShareControlPdu::ServerDemandActive(rdp::capability_sets::ServerDemandActive {
                         pdu: rdp::capability_sets::DemandActive {
-                            source_descriptor: "RDP".into(),
+                            source_descriptor: b"RDP\0".to_vec(),
                             capability_sets: self
                                 .server_capabilities
                                 .iter()
