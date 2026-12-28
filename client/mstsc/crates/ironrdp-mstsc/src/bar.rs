@@ -3,7 +3,6 @@
 //! The remote desktop is a native child window that covers the application window, so the bar is a topmost owned popup above it.
 
 use core::cell::Cell;
-use core::ffi::c_void;
 use core::ptr;
 use core::time::Duration;
 use std::rc::Rc;
@@ -970,7 +969,6 @@ unsafe extern "system" fn button_subclass(
         }
         _ => {}
     }
-    let _ = ptr::null::<c_void>();
     // SAFETY: forwards unmodified messages to the next procedure.
     unsafe { DefSubclassProc(window, message, wparam, lparam) }
 }

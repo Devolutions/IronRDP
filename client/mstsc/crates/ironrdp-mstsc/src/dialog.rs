@@ -21,10 +21,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_OWNERDRAW, BS_PUSHBUTTON, CBN_DROPDOWN,
     CBN_EDITCHANGE, CBN_KILLFOCUS, CBN_SELCHANGE, CBS_AUTOHSCROLL, CBS_DROPDOWN, CBS_DROPDOWNLIST, CBS_HASSTRINGS,
-    CreateWindowExW, DefWindowProcW, EN_CHANGE, ES_AUTOHSCROLL, GetParent, IDOK, SendMessageW, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND, WM_HSCROLL, WM_NOTIFY,
-    WNDCLASS_STYLES, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    CreateWindowExW, DefWindowProcW, EN_CHANGE, ES_AUTOHSCROLL, GetParent, HWND_BOTTOM, IDOK, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_CTLCOLORBTN,
+    WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND, WM_HSCROLL, WM_NOTIFY, WNDCLASS_STYLES, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows_core::{PCWSTR, Result, w};
 
@@ -46,10 +46,6 @@ const TAB_LEFT: f64 = 6.0;
 const TAB_TOP: f64 = 73.0;
 const TAB_WIDTH: f64 = 420.0;
 const TAB_HEIGHT: f64 = 330.0;
-
-/// Logical DIP origin of a page's interior relative to the dialog, used to convert dialog coordinates into page coordinates.
-const PAGE_ORIGIN_X: f64 = 8.0;
-const PAGE_ORIGIN_Y: f64 = 96.0;
 
 const COLOR_LABELS: [&str; 5] = [
     "Highest Quality (32 bit)",
@@ -159,11 +155,13 @@ struct Placed {
     w: f64,
     h: f64,
     has_font: bool,
+    on_page: bool,
 }
 
 /// All native Win32 child controls of the connection dialog.
 pub(crate) struct DialogView {
     dpi: Cell<u32>,
+    page_origin: Cell<(i32, i32)>,
     syncing: Cell<bool>,
     visible: Cell<bool>,
     show_banner: Cell<bool>,
@@ -274,6 +272,8 @@ impl DialogView {
         let mut placed = Vec::new();
 
         let mut add = |hwnd: HWND, x: f64, y: f64, w: f64, h: f64, has_font: bool| -> HWND {
+            // SAFETY: `hwnd` is a live child window just created above.
+            let on_page = unsafe { GetParent(hwnd) }.is_ok_and(|owner| owner != parent);
             placed.push(Placed {
                 hwnd,
                 x,
@@ -281,6 +281,7 @@ impl DialogView {
                 w,
                 h,
                 has_font,
+                on_page,
             });
             hwnd
         };
@@ -404,7 +405,7 @@ impl DialogView {
                 id,
                 Some(font),
             )?;
-            winui::combo_fill_str(hwnd, labels);
+            winui::combo_fill(hwnd, labels);
             Ok(hwnd)
         };
         let mk_address = |owner: HWND, id: u16, visible: bool| -> Result<HWND> {
@@ -426,7 +427,7 @@ impl DialogView {
                 id,
                 Some(font),
             )?;
-            winui::combo_fill_strings(hwnd, recent);
+            winui::combo_fill(hwnd, recent);
             Ok(hwnd)
         };
         let mk_link = |owner: HWND, id: u16| {
@@ -503,45 +504,27 @@ impl DialogView {
             page_tooltips[index] = winui::create_tooltip(page)?;
         }
 
-        // Helper converts dialog-level DIPs to page-container-relative DIPs.
-        let px = |x: f64| x - PAGE_ORIGIN_X;
-        let py = |y: f64| y - PAGE_ORIGIN_Y;
-
         // 4. Page 0: General (inner controls created BEFORE group boxes so group boxes sit behind them).
         let p0 = pages[0];
-        add(
-            mk_art(p0, ID_ART_GENERAL_MONITOR)?,
-            px(29.0),
-            py(121.0),
-            30.0,
-            30.0,
-            false,
-        );
+        add(mk_art(p0, ID_ART_GENERAL_MONITOR)?, 29.0, 121.0, 30.0, 30.0, false);
         add(
             mk_static(p0, "Enter the name or address of the remote computer.", true)?,
-            px(78.0),
-            py(119.0),
+            78.0,
+            119.0,
             320.0,
             18.0,
             true,
         );
-        add(mk_static(p0, "Computer:", true)?, px(78.0), py(146.0), 72.0, 18.0, true);
+        add(mk_static(p0, "Computer:", true)?, 78.0, 146.0, 72.0, 18.0, true);
         let general_address = add(
             mk_address(p0, ID_GENERAL_ADDRESS, true)?,
-            px(154.0),
-            py(142.0),
+            154.0,
+            142.0,
             232.0,
             160.0,
             true,
         );
-        add(
-            mk_static(p0, "User name:", true)?,
-            px(78.0),
-            py(178.0),
-            72.0,
-            18.0,
-            true,
-        );
+        add(mk_static(p0, "User name:", true)?, 78.0, 178.0, 72.0, 18.0, true);
         let general_user = add(
             winui::create_control(
                 p0,
@@ -556,26 +539,26 @@ impl DialogView {
                 ID_GENERAL_USER,
                 Some(font),
             )?,
-            px(154.0),
-            py(175.0),
+            154.0,
+            175.0,
             232.0,
             22.0,
             true,
         );
-        let general_notice_text = add(mk_static(p0, "", false)?, px(78.0), py(204.0), 320.0, 36.0, true);
-        let general_notice_link = add(mk_link(p0, ID_GENERAL_LINK)?, px(78.0), py(204.0), 320.0, 36.0, true);
+        let general_notice_text = add(mk_static(p0, "", false)?, 78.0, 204.0, 320.0, 36.0, true);
+        let general_notice_link = add(mk_link(p0, ID_GENERAL_LINK)?, 78.0, 204.0, 320.0, 36.0, true);
         let always_prompt = add(
             mk_check(p0, "Always ask for credentials", ID_ALWAYS_PROMPT, false)?,
-            px(78.0),
-            py(246.0),
+            78.0,
+            246.0,
             320.0,
             20.0,
             true,
         );
         let allow_saving = add(
             mk_check(p0, "Allow me to save credentials", ID_ALLOW_SAVING, false)?,
-            px(78.0),
-            py(246.0),
+            78.0,
+            246.0,
             320.0,
             20.0,
             true,
@@ -583,55 +566,41 @@ impl DialogView {
         if form.public {
             winui::set_enabled(allow_saving, false);
         }
-        add(
-            mk_art(p0, ID_ART_GENERAL_FOLDER)?,
-            px(29.0),
-            py(303.0),
-            28.0,
-            28.0,
-            false,
-        );
+        add(mk_art(p0, ID_ART_GENERAL_FOLDER)?, 29.0, 303.0, 28.0, 28.0, false);
         add(
             mk_static(p0, "Save these settings to an RDP file, or open a saved one.", true)?,
-            px(78.0),
-            py(301.0),
+            78.0,
+            301.0,
             320.0,
             28.0,
             true,
         );
         add(
             mk_push(p0, "Save", ID_SAVE, false, true)?,
-            px(79.0),
-            py(335.0),
+            79.0,
+            335.0,
             103.0,
             23.0,
             true,
         );
         add(
             mk_push(p0, "Save As...", ID_SAVE_AS, false, true)?,
-            px(190.0),
-            py(335.0),
+            190.0,
+            335.0,
             102.0,
             23.0,
             true,
         );
         add(
             mk_push(p0, "Open...", ID_OPEN, false, true)?,
-            px(300.0),
-            py(335.0),
+            300.0,
+            335.0,
             102.0,
             23.0,
             true,
         );
-        add(mk_group(p0, "Logon settings")?, px(13.0), py(102.0), 396.0, 175.0, true);
-        add(
-            mk_group(p0, "Connection settings")?,
-            px(13.0),
-            py(285.0),
-            396.0,
-            82.0,
-            true,
-        );
+        add(mk_group(p0, "Logon settings")?, 13.0, 102.0, 396.0, 175.0, true);
+        add(mk_group(p0, "Connection settings")?, 13.0, 285.0, 396.0, 82.0, true);
         winui::tooltip_add_rect(
             page_tooltips[0],
             p0,
@@ -642,27 +611,20 @@ impl DialogView {
 
         // 5. Page 1: Display.
         let p1 = pages[1];
-        add(
-            mk_art(p1, ID_ART_DISPLAY_MONITOR)?,
-            px(29.0),
-            py(121.0),
-            30.0,
-            30.0,
-            false,
-        );
+        add(mk_art(p1, ID_ART_DISPLAY_MONITOR)?, 29.0, 121.0, 30.0, 30.0, false);
         add(
             mk_static(
                 p1,
                 "Pick the size of the remote desktop. Move the slider to the far right to use the whole screen.",
                 true,
             )?,
-            px(78.0),
-            py(119.0),
+            78.0,
+            119.0,
             320.0,
             32.0,
             true,
         );
-        add(mk_static(p1, "Small", true)?, px(78.0), py(156.0), 40.0, 18.0, true);
+        add(mk_static(p1, "Small", true)?, 78.0, 156.0, 40.0, 18.0, true);
         let size_slider = add(
             winui::create_control(
                 p1,
@@ -677,13 +639,13 @@ impl DialogView {
                 ID_SIZE_SLIDER,
                 None,
             )?,
-            px(124.0),
-            py(150.0),
+            124.0,
+            150.0,
             128.0,
             30.0,
             false,
         );
-        add(mk_static(p1, "Large", true)?, px(259.0), py(156.0), 44.0, 18.0, true);
+        add(mk_static(p1, "Large", true)?, 259.0, 156.0, 44.0, 18.0, true);
         let size_label = add(
             winui::create_control(
                 p1,
@@ -698,40 +660,33 @@ impl DialogView {
                 0,
                 Some(font),
             )?,
-            px(112.0),
-            py(184.0),
+            112.0,
+            184.0,
             152.0,
             18.0,
             true,
         );
         let use_multimon = add(
             mk_check(p1, "Use all my monitors for the remote session", ID_USE_MULTIMON, true)?,
-            px(78.0),
-            py(204.0),
+            78.0,
+            204.0,
             320.0,
             20.0,
             true,
         );
-        add(
-            mk_art(p1, ID_ART_DISPLAY_GAUGE)?,
-            px(29.0),
-            py(262.0),
-            30.0,
-            30.0,
-            false,
-        );
+        add(mk_art(p1, ID_ART_DISPLAY_GAUGE)?, 29.0, 262.0, 30.0, 30.0, false);
         add(
             mk_static(p1, "Pick the color depth of the remote session.", true)?,
-            px(78.0),
-            py(259.0),
+            78.0,
+            259.0,
             320.0,
             18.0,
             true,
         );
         let color_combo = add(
             mk_dropdown(p1, &COLOR_LABELS, ID_COLOR_COMBO)?,
-            px(78.0),
-            py(280.0),
+            78.0,
+            280.0,
             181.0,
             140.0,
             true,
@@ -743,105 +698,91 @@ impl DialogView {
                 ID_SHOW_BAR,
                 true,
             )?,
-            px(14.0),
-            py(326.0),
+            14.0,
+            326.0,
             386.0,
             20.0,
             true,
         );
-        add(
-            mk_group(p1, "Display configuration")?,
-            px(13.0),
-            py(102.0),
-            396.0,
-            132.0,
-            true,
-        );
-        add(mk_group(p1, "Colors")?, px(13.0), py(244.0), 396.0, 74.0, true);
+        add(mk_group(p1, "Display configuration")?, 13.0, 102.0, 396.0, 132.0, true);
+        add(mk_group(p1, "Colors")?, 13.0, 244.0, 396.0, 74.0, true);
 
         // 6. Page 2: Local Resources.
         let p2 = pages[2];
-        add(mk_art(p2, ID_ART_RES_SPEAKER)?, px(29.0), py(118.0), 30.0, 30.0, false);
+        add(mk_art(p2, ID_ART_RES_SPEAKER)?, 29.0, 118.0, 30.0, 30.0, false);
         add(
             mk_static(p2, "Choose how sound is played and recorded.", true)?,
-            px(85.0),
-            py(118.0),
+            85.0,
+            118.0,
             310.0,
             18.0,
             true,
         );
         add(
             mk_push(p2, "Settings...", ID_AUDIO_SETTINGS, false, true)?,
-            px(86.0),
-            py(139.0),
+            86.0,
+            139.0,
             102.0,
             23.0,
             true,
         );
-        add(mk_art(p2, ID_ART_RES_KEYBOARD)?, px(29.0), py(205.0), 30.0, 30.0, false);
+        add(mk_art(p2, ID_ART_RES_KEYBOARD)?, 29.0, 205.0, 30.0, 30.0, false);
         add(
             mk_static(p2, "Apply Windows key combinations:", true)?,
-            px(85.0),
-            py(190.0),
+            85.0,
+            190.0,
             310.0,
             18.0,
             true,
         );
         let keyboard_combo = add(
             mk_dropdown(p2, &KEYBOARD_LABELS, ID_KEYBOARD_COMBO)?,
-            px(85.0),
-            py(209.0),
+            85.0,
+            209.0,
             262.0,
             120.0,
             true,
         );
-        add(
-            mk_static(p2, "Example: ALT+TAB", true)?,
-            px(85.0),
-            py(236.0),
-            260.0,
-            18.0,
-            true,
-        );
-        add(mk_art(p2, ID_ART_RES_DEVICES)?, px(29.0), py(285.0), 30.0, 30.0, false);
+        add(mk_static(p2, "Example: ALT+TAB", true)?, 85.0, 236.0, 260.0, 18.0, true);
+        add(mk_art(p2, ID_ART_RES_DEVICES)?, 29.0, 285.0, 30.0, 30.0, false);
         add(
             mk_static(p2, "Choose the devices to share with the remote session.", true)?,
-            px(85.0),
-            py(279.0),
+            85.0,
+            279.0,
             315.0,
             20.0,
             true,
         );
         let printers = add(
             mk_check(p2, "Printers", ID_PRINTERS, true)?,
-            px(85.0),
-            py(304.0),
+            85.0,
+            304.0,
             140.0,
             20.0,
             true,
         );
         let clipboard = add(
             mk_check(p2, "Clipboard", ID_CLIPBOARD, true)?,
-            px(234.0),
-            py(304.0),
+            234.0,
+            304.0,
             140.0,
             20.0,
             true,
         );
         add(
             mk_push(p2, "More...", ID_MORE_DEVICES, false, true)?,
-            px(86.0),
-            py(340.0),
+            86.0,
+            340.0,
             102.0,
             23.0,
             true,
         );
-        add(mk_group(p2, "Remote audio")?, px(13.0), py(102.0), 396.0, 68.0, true);
-        add(mk_group(p2, "Keyboard")?, px(13.0), py(176.0), 396.0, 82.0, true);
+        add(mk_group(p2, "Remote audio")?, 13.0, 102.0, 396.0, 68.0, true);
+        add(mk_group(p2, "Keyboard")?, 13.0, 176.0, 396.0, 82.0, true);
         add(
             mk_group(p2, "Local devices and resources")?,
-            px(13.0),
-            py(264.0),
+            13.0,
+            264.0,
             396.0,
             110.0,
             true,
@@ -849,19 +790,19 @@ impl DialogView {
 
         // 7. Page 3: Experience.
         let p3 = pages[3];
-        add(mk_art(p3, ID_ART_EXP_GAUGE)?, px(29.0), py(128.0), 30.0, 30.0, false);
+        add(mk_art(p3, ID_ART_EXP_GAUGE)?, 29.0, 128.0, 30.0, 30.0, false);
         add(
             mk_static(p3, "Pick the speed of your connection.", true)?,
-            px(78.0),
-            py(119.0),
+            78.0,
+            119.0,
             315.0,
             18.0,
             true,
         );
         let connection_combo = add(
             mk_dropdown(p3, &CONNECTION_LABELS, ID_CONNECTION_COMBO)?,
-            px(78.0),
-            py(138.0),
+            78.0,
+            138.0,
             288.0,
             180.0,
             true,
@@ -870,16 +811,16 @@ impl DialogView {
         let mut experience_manual = Vec::new();
         experience_manual.push(add(
             mk_static(p3, "Allow the following:", true)?,
-            px(78.0),
-            py(169.0),
+            78.0,
+            169.0,
             280.0,
             18.0,
             true,
         ));
         let wallpaper = add(
             mk_check(p3, "Desktop background", ID_WALLPAPER, true)?,
-            px(78.0),
-            py(188.0),
+            78.0,
+            188.0,
             280.0,
             20.0,
             true,
@@ -887,8 +828,8 @@ impl DialogView {
         experience_manual.push(wallpaper);
         let font_smoothing = add(
             mk_check(p3, "Font smoothing", ID_FONT_SMOOTHING, true)?,
-            px(78.0),
-            py(209.0),
+            78.0,
+            209.0,
             280.0,
             20.0,
             true,
@@ -896,8 +837,8 @@ impl DialogView {
         experience_manual.push(font_smoothing);
         let composition = add(
             mk_check(p3, "Desktop composition", ID_COMPOSITION, true)?,
-            px(78.0),
-            py(230.0),
+            78.0,
+            230.0,
             280.0,
             20.0,
             true,
@@ -905,8 +846,8 @@ impl DialogView {
         experience_manual.push(composition);
         let full_window_drag = add(
             mk_check(p3, "Show window contents while dragging", ID_FULL_WINDOW_DRAG, true)?,
-            px(78.0),
-            py(251.0),
+            78.0,
+            251.0,
             300.0,
             20.0,
             true,
@@ -914,8 +855,8 @@ impl DialogView {
         experience_manual.push(full_window_drag);
         let menu_animations = add(
             mk_check(p3, "Menu and window animation", ID_MENU_ANIMATIONS, true)?,
-            px(78.0),
-            py(272.0),
+            78.0,
+            272.0,
             280.0,
             20.0,
             true,
@@ -923,8 +864,8 @@ impl DialogView {
         experience_manual.push(menu_animations);
         let themes = add(
             mk_check(p3, "Visual styles", ID_THEMES, true)?,
-            px(78.0),
-            py(293.0),
+            78.0,
+            293.0,
             280.0,
             20.0,
             true,
@@ -937,8 +878,8 @@ impl DialogView {
                 "The quality of the connection is measured while you are connected, and the visual features follow it.",
                 false,
             )?,
-            px(78.0),
-            py(169.0),
+            78.0,
+            169.0,
             315.0,
             48.0,
             true,
@@ -946,8 +887,8 @@ impl DialogView {
 
         let persistent_cache = add(
             mk_check(p3, "Persistent bitmap caching", ID_PERSISTENT_CACHE, true)?,
-            px(14.0),
-            py(330.0),
+            14.0,
+            330.0,
             360.0,
             20.0,
             true,
@@ -957,13 +898,13 @@ impl DialogView {
         }
         let auto_reconnect = add(
             mk_check(p3, "Reconnect if the connection is dropped", ID_AUTO_RECONNECT, true)?,
-            px(14.0),
-            py(352.0),
+            14.0,
+            352.0,
             360.0,
             20.0,
             true,
         );
-        add(mk_group(p3, "Performance")?, px(13.0), py(102.0), 396.0, 220.0, true);
+        add(mk_group(p3, "Performance")?, 13.0, 102.0, 396.0, 220.0, true);
         winui::tooltip_add_rect(
             page_tooltips[3],
             p3,
@@ -974,7 +915,7 @@ impl DialogView {
 
         // 8. Page 4: Advanced.
         let p4 = pages[4];
-        add(mk_art(p4, ID_ART_ADV_SHIELD1)?, px(29.0), py(122.0), 30.0, 30.0, false);
+        add(mk_art(p4, ID_ART_ADV_SHIELD1)?, 29.0, 122.0, 30.0, 30.0, false);
         add(
             mk_static(
                 p4,
@@ -982,50 +923,50 @@ impl DialogView {
                  Your system's security policy decides how strict it is.",
                 true,
             )?,
-            px(78.0),
-            py(118.0),
+            78.0,
+            118.0,
             318.0,
             46.0,
             true,
         );
         add(
             mk_static(p4, "If server authentication fails:", true)?,
-            px(78.0),
-            py(168.0),
+            78.0,
+            168.0,
             315.0,
             18.0,
             true,
         );
         let auth_combo = add(
             mk_dropdown(p4, &AUTHENTICATION_LABELS, ID_AUTH_COMBO)?,
-            px(78.0),
-            py(188.0),
+            78.0,
+            188.0,
             315.0,
             120.0,
             true,
         );
-        add(mk_art(p4, ID_ART_ADV_NETWORK)?, px(29.0), py(244.0), 30.0, 30.0, false);
+        add(mk_art(p4, ID_ART_ADV_NETWORK)?, 29.0, 244.0, 30.0, 30.0, false);
         add(
             mk_static(
                 p4,
                 "Reach computers behind a firewall through a Remote Desktop Gateway.",
                 true,
             )?,
-            px(78.0),
-            py(242.0),
+            78.0,
+            242.0,
             318.0,
             32.0,
             true,
         );
         add(
             mk_push(p4, "Settings...", ID_GATEWAY_SETTINGS, false, true)?,
-            px(79.0),
-            py(277.0),
+            79.0,
+            277.0,
             103.0,
             23.0,
             true,
         );
-        add(mk_art(p4, ID_ART_ADV_SHIELD2)?, px(29.0), py(335.0), 30.0, 30.0, false);
+        add(mk_art(p4, ID_ART_ADV_SHIELD2)?, 29.0, 335.0, 30.0, 30.0, false);
         let web_auth_unsupported = add(
             mk_check(
                 p4,
@@ -1033,37 +974,16 @@ impl DialogView {
                 ID_WEB_AUTH_UNSUPPORTED,
                 true,
             )?,
-            px(78.0),
-            py(340.0),
+            78.0,
+            340.0,
             318.0,
             24.0,
             true,
         );
         winui::set_enabled(web_auth_unsupported, false);
-        add(
-            mk_group(p4, "Server authentication")?,
-            px(13.0),
-            py(102.0),
-            396.0,
-            118.0,
-            true,
-        );
-        add(
-            mk_group(p4, "Connect from anywhere")?,
-            px(13.0),
-            py(227.0),
-            396.0,
-            82.0,
-            true,
-        );
-        add(
-            mk_group(p4, "User authentication")?,
-            px(13.0),
-            py(317.0),
-            396.0,
-            62.0,
-            true,
-        );
+        add(mk_group(p4, "Server authentication")?, 13.0, 102.0, 396.0, 118.0, true);
+        add(mk_group(p4, "Connect from anywhere")?, 13.0, 227.0, 396.0, 82.0, true);
+        add(mk_group(p4, "User authentication")?, 13.0, 317.0, 396.0, 62.0, true);
         winui::tooltip_add_rect(
             page_tooltips[4],
             p4,
@@ -1090,8 +1010,8 @@ impl DialogView {
         let connect_button = mk_push(parent, "Connect", connect_id, true, false)?;
         let help_button = mk_push(parent, "Help", ID_HELP_BUTTON, false, false)?;
 
-        // 10. TabControl created LAST so it sits at the bottom of Z-order (paints underneath page containers)
-        //     and follows Help in cyclic Tab order (Computer -> ... -> Help -> TabControl -> Computer).
+        // 10. TabControl follows Help in cyclic Tab order (Computer -> ... -> Help -> TabControl -> Computer),
+        //     and `layout()` explicitly pins it to `HWND_BOTTOM` so the tab sheet always paints underneath pages.
         let tab = add(
             winui::create_control(
                 parent,
@@ -1118,6 +1038,7 @@ impl DialogView {
 
         let view = Self {
             dpi: Cell::new(dpi),
+            page_origin: Cell::new((0, 0)),
             syncing: Cell::new(false),
             visible: Cell::new(true),
             show_banner: Cell::new(true),
@@ -1198,7 +1119,7 @@ impl DialogView {
     pub(crate) fn set_recent(&self, recent: &[String], current_address: &str) {
         self.syncing.set(true);
         for combo in [self.collapsed_address, self.general_address] {
-            winui::combo_fill_strings(combo, recent);
+            winui::combo_fill(combo, recent);
             winui::set_text(combo, current_address);
         }
         self.syncing.set(false);
@@ -1206,15 +1127,6 @@ impl DialogView {
 
     pub(crate) fn layout(&self, dpi: u32) {
         self.dpi.set(dpi);
-        for item in &self.placed {
-            winui::set_rect(
-                item.hwnd,
-                scale(item.x, dpi),
-                scale(item.y, dpi),
-                scale(item.w, dpi),
-                scale(item.h, dpi),
-            );
-        }
         let tab_outer = RECT {
             left: scale(TAB_LEFT, dpi),
             top: scale(TAB_TOP, dpi),
@@ -1222,6 +1134,7 @@ impl DialogView {
             bottom: scale(TAB_TOP + TAB_HEIGHT, dpi),
         };
         let display = winui::tab_display_rect(self.tab, tab_outer);
+        self.page_origin.set((display.left, display.top));
         for page in self.pages {
             winui::set_rect(
                 page,
@@ -1231,6 +1144,32 @@ impl DialogView {
                 (display.bottom - display.top).max(1),
             );
         }
+        for item in &self.placed {
+            let (ox, oy) = if item.on_page {
+                (display.left, display.top)
+            } else {
+                (0, 0)
+            };
+            winui::set_rect(
+                item.hwnd,
+                scale(item.x, dpi) - ox,
+                scale(item.y, dpi) - oy,
+                scale(item.w, dpi),
+                scale(item.h, dpi),
+            );
+        }
+        // SAFETY: explicitly pins the tab control beneath the page containers so it never clips page controls.
+        let _ = unsafe {
+            SetWindowPos(
+                self.tab,
+                Some(HWND_BOTTOM),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
         self.layout_bottom_row(dpi);
         self.update_disabled_tooltips();
         // SAFETY: triggers a crisp banner redraw at the new DPI.
@@ -1429,13 +1368,16 @@ impl DialogView {
 
     fn update_disabled_tooltips(&self) {
         let dpi = self.dpi.get();
+        let (ox, oy) = self.page_origin.get();
         let rect_of = |active: bool, x: f64, y: f64, w: f64, h: f64| {
             if active {
+                let left = scale(x, dpi) - ox;
+                let top = scale(y, dpi) - oy;
                 RECT {
-                    left: scale(x - PAGE_ORIGIN_X, dpi),
-                    top: scale(y - PAGE_ORIGIN_Y, dpi),
-                    right: scale(x - PAGE_ORIGIN_X + w, dpi),
-                    bottom: scale(y - PAGE_ORIGIN_Y + h, dpi),
+                    left,
+                    top,
+                    right: left + scale(w, dpi),
+                    bottom: top + scale(h, dpi),
                 }
             } else {
                 RECT::default()
@@ -1524,7 +1466,7 @@ impl DialogView {
             }
             ID_COLOR_COMBO if code == sel_change => {
                 let sel = winui::combo_get_sel(self.color_combo);
-                if sel >= 0 {
+                if 0 <= sel {
                     form.color_index.set(sel);
                 }
                 DialogAction::None
@@ -1535,7 +1477,7 @@ impl DialogView {
             }
             ID_KEYBOARD_COMBO if code == sel_change => {
                 let sel = winui::combo_get_sel(self.keyboard_combo);
-                if sel >= 0 {
+                if 0 <= sel {
                     form.keyboard_index.set(sel);
                 }
                 DialogAction::None
@@ -1550,7 +1492,7 @@ impl DialogView {
             }
             ID_CONNECTION_COMBO if code == sel_change => {
                 let sel = winui::combo_get_sel(self.connection_combo);
-                if sel >= 0 {
+                if 0 <= sel {
                     form.connection_index.set(sel);
                     form.apply_connection_preset();
                     self.syncing.set(true);
@@ -1594,7 +1536,7 @@ impl DialogView {
             }
             ID_AUTH_COMBO if code == sel_change => {
                 let sel = winui::combo_get_sel(self.auth_combo);
-                if sel >= 0 {
+                if 0 <= sel {
                     form.authentication_index.set(sel);
                 }
                 DialogAction::None

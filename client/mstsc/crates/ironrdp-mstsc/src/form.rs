@@ -356,6 +356,7 @@ mod tests {
 
     #[test]
     fn public_mode_keeps_the_bitmap_cache_off_after_a_file_is_opened_or_the_box_is_edited() {
+        // oracle: mstsc.exe /public keeps persistent bitmap caching off even when an opened .rdp file enables it.
         let cached = Profile {
             persistent_cache: true,
             ..Profile::default()

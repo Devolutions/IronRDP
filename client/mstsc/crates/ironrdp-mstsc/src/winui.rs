@@ -13,7 +13,7 @@ use windows::Win32::UI::Controls::{
     BST_CHECKED, BST_UNCHECKED, COMBOBOXINFO, GetComboBoxInfo, ICC_BAR_CLASSES, ICC_LINK_CLASS, ICC_PROGRESS_CLASS,
     ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TBM_SETPOS, TBM_SETRANGEMAX,
     TBM_SETRANGEMIN, TBM_SETTICFREQ, TCIF_TEXT, TCITEMW, TCM_ADJUSTRECT, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL,
-    TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_NEWTOOLRECTW, TTM_SETMAXTIPWIDTH,
+    TOOLTIP_FLAGS, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_NEWTOOLRECTW, TTM_SETMAXTIPWIDTH,
     TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
 };
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
@@ -313,22 +313,11 @@ pub(crate) fn set_rect(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
     let _ = unsafe { MoveWindow(hwnd, x, y, w, h, true) };
 }
 
-pub(crate) fn combo_fill_str(hwnd: HWND, items: &[&str]) {
-    // SAFETY: `hwnd` is a live ComboBox control.
-    unsafe { SendMessageW(hwnd, CB_RESETCONTENT, None, None) };
-    for &item in items {
-        let wide = HSTRING::from(item);
-        let lparam = LPARAM(wide.as_ptr().expose_provenance().cast_signed());
-        // SAFETY: `hwnd` is a live ComboBox and `wide` outlives the synchronous `SendMessageW`.
-        unsafe { SendMessageW(hwnd, CB_ADDSTRING, None, Some(lparam)) };
-    }
-}
-
-pub(crate) fn combo_fill_strings(hwnd: HWND, items: &[String]) {
+pub(crate) fn combo_fill<S: AsRef<str>>(hwnd: HWND, items: &[S]) {
     // SAFETY: `hwnd` is a live ComboBox control.
     unsafe { SendMessageW(hwnd, CB_RESETCONTENT, None, None) };
     for item in items {
-        let wide = HSTRING::from(item.as_str());
+        let wide = HSTRING::from(item.as_ref());
         let lparam = LPARAM(wide.as_ptr().expose_provenance().cast_signed());
         // SAFETY: `hwnd` is a live ComboBox and `wide` outlives the synchronous `SendMessageW`.
         unsafe { SendMessageW(hwnd, CB_ADDSTRING, None, Some(lparam)) };
@@ -473,64 +462,58 @@ pub(crate) fn create_tooltip(owner: HWND) -> Result<HWND> {
     Ok(tip)
 }
 
-pub(crate) fn tooltip_add_control(tip: HWND, owner: HWND, control: HWND, text: &str) {
-    let mut wide: Vec<u16> = text.encode_utf16().chain(core::iter::once(0)).collect();
+fn tooltip_send(tip: HWND, message: u32, owner: HWND, flags: TOOLTIP_FLAGS, id: usize, rect: RECT, text: Option<&str>) {
+    let mut wide: Vec<u16> = text.map_or_else(Vec::new, |s| s.encode_utf16().chain(core::iter::once(0)).collect());
+    let lpsz_text = if text.is_some() {
+        PWSTR(wide.as_mut_ptr())
+    } else {
+        PWSTR::null()
+    };
     let info = TTTOOLINFOW {
         cbSize: TOOLINFO_SIZE,
-        uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+        uFlags: flags,
         hwnd: owner,
-        uId: control.0.expose_provenance(),
-        lpszText: PWSTR(wide.as_mut_ptr()),
+        uId: id,
+        rect,
+        lpszText: lpsz_text,
         ..Default::default()
     };
     let lparam = LPARAM(ptr::from_ref(&info).expose_provenance().cast_signed());
     // SAFETY: `tip` is live and `info` and `wide` outlive the synchronous message.
-    unsafe { SendMessageW(tip, TTM_ADDTOOLW, None, Some(lparam)) };
+    unsafe { SendMessageW(tip, message, None, Some(lparam)) };
+}
+
+pub(crate) fn tooltip_add_control(tip: HWND, owner: HWND, control: HWND, text: &str) {
+    tooltip_send(
+        tip,
+        TTM_ADDTOOLW,
+        owner,
+        TTF_IDISHWND | TTF_SUBCLASS,
+        control.0.expose_provenance(),
+        RECT::default(),
+        Some(text),
+    );
 }
 
 pub(crate) fn tooltip_update_control(tip: HWND, owner: HWND, control: HWND, text: &str) {
-    let mut wide: Vec<u16> = text.encode_utf16().chain(core::iter::once(0)).collect();
-    let info = TTTOOLINFOW {
-        cbSize: TOOLINFO_SIZE,
-        uFlags: TTF_IDISHWND,
-        hwnd: owner,
-        uId: control.0.expose_provenance(),
-        lpszText: PWSTR(wide.as_mut_ptr()),
-        ..Default::default()
-    };
-    let lparam = LPARAM(ptr::from_ref(&info).expose_provenance().cast_signed());
-    // SAFETY: `tip` is live and `info` and `wide` outlive the synchronous message.
-    unsafe { SendMessageW(tip, TTM_UPDATETIPTEXTW, None, Some(lparam)) };
+    tooltip_send(
+        tip,
+        TTM_UPDATETIPTEXTW,
+        owner,
+        TTF_IDISHWND,
+        control.0.expose_provenance(),
+        RECT::default(),
+        Some(text),
+    );
 }
 
 /// Registers a rectangular tooltip region on `owner` so even disabled controls show tooltips.
 pub(crate) fn tooltip_add_rect(tip: HWND, owner: HWND, id: usize, rect: RECT, text: &str) {
-    let mut wide: Vec<u16> = text.encode_utf16().chain(core::iter::once(0)).collect();
-    let info = TTTOOLINFOW {
-        cbSize: TOOLINFO_SIZE,
-        uFlags: TTF_SUBCLASS,
-        hwnd: owner,
-        uId: id,
-        rect,
-        lpszText: PWSTR(wide.as_mut_ptr()),
-        ..Default::default()
-    };
-    let lparam = LPARAM(ptr::from_ref(&info).expose_provenance().cast_signed());
-    // SAFETY: `tip` is live and `info` and `wide` outlive the synchronous message.
-    unsafe { SendMessageW(tip, TTM_ADDTOOLW, None, Some(lparam)) };
+    tooltip_send(tip, TTM_ADDTOOLW, owner, TTF_SUBCLASS, id, rect, Some(text));
 }
 
 pub(crate) fn tooltip_update_rect(tip: HWND, owner: HWND, id: usize, rect: RECT) {
-    let info = TTTOOLINFOW {
-        cbSize: TOOLINFO_SIZE,
-        hwnd: owner,
-        uId: id,
-        rect,
-        ..Default::default()
-    };
-    let lparam = LPARAM(ptr::from_ref(&info).expose_provenance().cast_signed());
-    // SAFETY: `tip` is live and `info` outlives the synchronous message.
-    unsafe { SendMessageW(tip, TTM_NEWTOOLRECTW, None, Some(lparam)) };
+    tooltip_send(tip, TTM_NEWTOOLRECTW, owner, TOOLTIP_FLAGS::default(), id, rect, None);
 }
 
 /// Computes the top-left origin that centres a window of `(width, height)` over `owner`, clamped to its monitor.

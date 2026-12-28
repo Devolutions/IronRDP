@@ -13,19 +13,20 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::SystemServices::SS_LEFT;
 use windows::Win32::UI::Controls::{
-    DRAWITEMSTRUCT, ODS_SELECTED, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TD_WARNING_ICON, TDCBF_CANCEL_BUTTON,
-    TDCBF_OK_BUTTON, TDF_POSITION_RELATIVE_TO_WINDOW, TaskDialogIndirect,
+    DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TD_WARNING_ICON,
+    TDCBF_CANCEL_BUTTON, TDCBF_OK_BUTTON, TDF_POSITION_RELATIVE_TO_WINDOW, TaskDialogIndirect,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST,
-    CBS_HASSTRINGS, CBS_OWNERDRAWFIXED, CreateWindowExW, DC_HASDEFID, DM_GETDEFID, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GetMessageW, GetNextDlgTabItem, GetWindowLongPtrW, IDCANCEL, IDOK,
-    IDYES, IsDialogMessageW, KillTimer, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO, MESSAGEBOX_STYLE, MSG,
-    MessageBoxW, PostQuitMessage, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
-    WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_TIMER, WNDCLASS_STYLES, WS_CAPTION,
-    WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CB_SETITEMHEIGHT, CBN_SELCHANGE,
+    CBS_DROPDOWNLIST, CBS_HASSTRINGS, CBS_OWNERDRAWFIXED, CreateWindowExW, DC_HASDEFID, DM_GETDEFID, DefWindowProcW,
+    DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GetMessageW, GetNextDlgTabItem, GetWindowLongPtrW,
+    IDCANCEL, IDOK, IDYES, IsDialogMessageW, KillTimer, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO,
+    MESSAGEBOX_STYLE, MSG, MessageBoxW, PostQuitMessage, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND,
+    WM_MEASUREITEM, WM_TIMER, WNDCLASS_STYLES, WS_CAPTION, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME,
+    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows_core::{BOOL, HSTRING, PCWSTR, w};
 
@@ -116,6 +117,7 @@ struct DipControl {
     y: f64,
     w: f64,
     h: f64,
+    owner_draw_combo: bool,
 }
 
 struct DipTip {
@@ -165,7 +167,15 @@ impl ModalBuilder {
             id,
             Some(self.font),
         )?;
-        self.controls.push(DipControl { hwnd, x, y, w, h });
+        let owner_draw_combo = style.0 & u32::try_from(CBS_OWNERDRAWFIXED).unwrap_or(0) != 0;
+        self.controls.push(DipControl {
+            hwnd,
+            x,
+            y,
+            w,
+            h,
+            owner_draw_combo,
+        });
         Ok(hwnd)
     }
 
@@ -212,6 +222,22 @@ struct ModalState {
 }
 
 impl ModalState {
+    /// Updates item height for owner-drawn ComboBox controls when created or scaled to a new DPI.
+    fn apply_owner_draw_combo_height(hwnd: HWND, dpi: u32) {
+        let item_height = isize::try_from(scale(18.0, dpi)).unwrap_or(18);
+        // SAFETY: `hwnd` is a live owner-draw ComboBox control; `-1` sets the selection box height and `0` sets list item height.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                CB_SETITEMHEIGHT,
+                Some(WPARAM(usize::MAX)),
+                Some(LPARAM(item_height)),
+            )
+        };
+        // SAFETY: `hwnd` is a live owner-draw ComboBox control.
+        unsafe { SendMessageW(hwnd, CB_SETITEMHEIGHT, Some(WPARAM(0)), Some(LPARAM(item_height))) };
+    }
+
     fn on_dpi_changed(&self, window: HWND, new_dpi: u32, suggested: Option<RECT>) {
         let dpi = new_dpi.max(96);
         self.dpi.set(dpi);
@@ -245,6 +271,9 @@ impl ModalState {
                 scale(control.w, dpi),
                 scale(control.h, dpi),
             );
+            if control.owner_draw_combo {
+                Self::apply_owner_draw_combo_height(control.hwnd, dpi);
+            }
         }
         for tip in &self.tips {
             let px = scale(tip.x, dpi);
@@ -269,6 +298,16 @@ impl ModalState {
 }
 
 unsafe extern "system" fn modal_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Handle `WM_MEASUREITEM` even during `CreateWindowExW` before `GWLP_USERDATA` is attached.
+    if message == WM_MEASUREITEM {
+        let measure_ptr = ptr::with_exposed_provenance_mut::<MEASUREITEMSTRUCT>(lparam.0.cast_unsigned());
+        if !measure_ptr.is_null() {
+            let dpi = win::dpi_of(window).unwrap_or(96);
+            // SAFETY: Windows passes a valid mutable `MEASUREITEMSTRUCT` pointer for `WM_MEASUREITEM`.
+            unsafe { (*measure_ptr).itemHeight = u32::try_from(scale(18.0, dpi)).unwrap_or(18) };
+            return LRESULT(1);
+        }
+    }
     // SAFETY: reads the user-data pointer owned by `run_modal` on the stack while the window is alive.
     let raw = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) };
     let state_ptr = ptr::with_exposed_provenance::<ModalState>(raw.cast_unsigned());
@@ -727,8 +766,9 @@ pub(crate) fn audio_settings(shell: &Rc<Shell>) {
             120.0,
             ID_PLAYBACK,
         )?;
-        winui::combo_fill_str(combo, &LABELS);
+        winui::combo_fill(combo, &LABELS);
         winui::combo_set_sel(combo, initial_sel);
+        ModalState::apply_owner_draw_combo_height(combo, modal.dpi);
 
         let recording = modal.control(
             w!("BUTTON"),
@@ -774,7 +814,7 @@ pub(crate) fn audio_settings(shell: &Rc<Shell>) {
                     // "Play on the remote computer" is disabled and cannot be chosen.
                     if sel == 2 {
                         winui::combo_set_sel(combo, last_valid);
-                    } else if sel >= 0 {
+                    } else if 0 <= sel {
                         last_valid = sel;
                     }
                 }
