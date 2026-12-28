@@ -2,8 +2,10 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
+use ironrdp_cfg::PropertySetExt as _;
 use ironrdp_client::bitmap_dump::{
-    BitmapDumpConfig, BitmapDumper, METADATA_FILE_NAME, METADATA_HEADER, bounding_update_region, validate_session_id,
+    BitmapDumpConfig, BitmapDumper, METADATA_FILE_NAME, METADATA_HEADER, bounding_update_region, generate_session_id,
+    validate_session_id,
 };
 use ironrdp_client::config::{ConfigBuilder, Destination};
 use ironrdp_pdu::geometry::InclusiveRectangle;
@@ -261,7 +263,7 @@ fn property_set_and_viewer_cli_configure_bitmap_dump() {
         Some(&BitmapDumpConfig::new(dir.0.clone()).with_session_id(Some("session-abc".to_owned())))
     );
 
-    // Explicitly disabling via DumpBitmapUpdates:i:0 clears bitmap dumping.
+    // Explicitly disabling via DumpBitmapUpdates:i:0 clears bitmap dumping and keeps exported properties consistent.
     let mut disable = PropertySet::new();
     disable.insert("DumpBitmapUpdates", 0i64);
     let disabled = minimal_builder()
@@ -271,6 +273,28 @@ fn property_set_and_viewer_cli_configure_bitmap_dump() {
         .build()
         .expect("build disabled config");
     assert_eq!(disabled.bitmap_dump(), None);
+    assert_eq!(disabled.properties().dump_bitmap_updates(), Some(false));
+
+    // Layered overlays resolve RecordingPath and RecordingSessionId from merged properties when enabled later.
+    let mut path_overlay = PropertySet::new();
+    path_overlay.insert("RecordingPath", dir_str.as_str());
+    path_overlay.insert("RecordingSessionId", "layered-session");
+    let mut enable_overlay = PropertySet::new();
+    enable_overlay.insert("DumpBitmapUpdates", 1i64);
+    let layered = minimal_builder()
+        .with_property_set(&path_overlay)
+        .expect("apply path overlay")
+        .with_property_set(&enable_overlay)
+        .expect("apply enable overlay")
+        .build()
+        .expect("build layered config");
+    assert_eq!(
+        layered.bitmap_dump(),
+        Some(&BitmapDumpConfig::new(dir.0.clone()).with_session_id(Some("layered-session".to_owned())))
+    );
+    assert_eq!(layered.properties().dump_bitmap_updates(), Some(true));
+    assert_eq!(layered.properties().recording_path(), Some(dir_str.as_str()));
+    assert_eq!(layered.properties().recording_session_id(), Some("layered-session"));
 
     // Invalid RecordingSessionId fails at build time.
     let mut bad = PropertySet::new();
@@ -305,4 +329,14 @@ fn property_set_and_viewer_cli_configure_bitmap_dump() {
         viewer_config.bitmap_dump(),
         Some(&BitmapDumpConfig::new(dir.0.clone()).with_session_id(Some("cli-session".to_owned())))
     );
+}
+
+// oracle: regression https://github.com/Devolutions/IronRDP/pull/2952#discussion_r5078526448
+#[test]
+fn generated_session_ids_are_unique_within_same_process() {
+    let first = generate_session_id();
+    let second = generate_session_id();
+    assert_ne!(first, second);
+    validate_session_id(&first).expect("valid generated session id");
+    validate_session_id(&second).expect("valid generated session id");
 }

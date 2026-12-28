@@ -12,15 +12,16 @@
 //! Pixel conversion and disk I/O run on a dedicated background thread so the RDP session loop does
 //! not block on filesystem writes.
 
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ironrdp_pdu::geometry::InclusiveRectangle;
-use tracing::error;
+use tracing::{error, trace, warn};
 
 /// Header written to the first line of `frame_meta.psv`, matching MsRdpEx's `OutputMirror`.
 pub const METADATA_HEADER: &str = "FrameTime|FrameSize|FrameFile|UpdatePos|UpdateSize";
@@ -28,8 +29,11 @@ pub const METADATA_HEADER: &str = "FrameTime|FrameSize|FrameFile|UpdatePos|Updat
 /// File name of the pipe-separated metadata table in the dump output directory.
 pub const METADATA_FILE_NAME: &str = "frame_meta.psv";
 
-/// Maximum queued frames awaiting background encoding and disk writes before applying backpressure.
+/// Maximum queued frames awaiting background encoding and disk writes before dropping overflows.
 const FRAME_QUEUE_CAPACITY: usize = 16;
+
+/// Process-local monotonic counter ensuring distinct generated session IDs within the same millisecond.
+static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Size of the 14-byte `BITMAPFILEHEADER` plus 40-byte `BITMAPINFOHEADER`.
 const BMP_FILE_HEADER_SIZE: usize = 14;
@@ -135,7 +139,8 @@ pub fn generate_session_id() -> String {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis());
-    format!("session-{timestamp}-{}", std::process::id())
+    let sequence = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("session-{timestamp}-{}-{sequence}", std::process::id())
 }
 
 /// Computes the bounding rectangle of `regions`, clamped to a framebuffer of `width` by `height`.
@@ -185,6 +190,8 @@ pub struct BitmapDumpSummary {
     pub directory: PathBuf,
     /// Total number of frames written to disk.
     pub frame_count: u64,
+    /// Number of frames dropped because the background write queue was full.
+    pub dropped_frames: u64,
 }
 
 /// Background bitmap dump writer that persists `frame_NNNN.bmp` files and `frame_meta.psv`.
@@ -192,7 +199,9 @@ pub struct BitmapDumper {
     directory: PathBuf,
     sender: Option<mpsc::SyncSender<FrameSample>>,
     worker: Option<JoinHandle<io::Result<u64>>>,
+    worker_error: Arc<Mutex<Option<io::Error>>>,
     first_frame_at: Option<Instant>,
+    dropped_frames: u64,
 }
 
 struct FrameSample {
@@ -219,15 +228,27 @@ impl BitmapDumper {
 
         let (sender, receiver) = mpsc::sync_channel(FRAME_QUEUE_CAPACITY);
         let worker_dir = directory.clone();
+        let worker_error = Arc::new(Mutex::new(None));
+        let worker_error_slot = Arc::clone(&worker_error);
         let worker = thread::Builder::new()
             .name("ironrdp-bitmap-dump".to_owned())
-            .spawn(move || run_worker(&worker_dir, metadata, receiver))?;
+            .spawn(move || {
+                let result = run_worker(&worker_dir, metadata, receiver);
+                if let Err(error) = &result
+                    && let Ok(mut slot) = worker_error_slot.lock()
+                {
+                    *slot = Some(io::Error::new(error.kind(), error.to_string()));
+                }
+                result
+            })?;
 
         Ok(Self {
             directory,
             sender: Some(sender),
             worker: Some(worker),
+            worker_error,
             first_frame_at: None,
+            dropped_frames: 0,
         })
     }
 
@@ -235,6 +256,12 @@ impl BitmapDumper {
     #[must_use]
     pub fn directory(&self) -> &Path {
         &self.directory
+    }
+
+    /// Number of frames dropped so far because the background write queue was full.
+    #[must_use]
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped_frames
     }
 
     /// Queues an RGBA8888 framebuffer snapshot with a monotonic timestamp relative to the first frame.
@@ -330,10 +357,28 @@ impl BitmapDumper {
                 "bitmap dumper has already finished",
             ));
         };
-        if sender.send(sample).is_err() {
-            return Err(self.take_worker_error());
+        match sender.try_send(sample) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(_)) => {
+                self.dropped_frames = self.dropped_frames.saturating_add(1);
+                if self.dropped_frames == 1 {
+                    warn!(
+                        directory = %self.directory.display(),
+                        "Bitmap dump queue is full; dropping overflowing frames to avoid stalling the session",
+                    );
+                } else {
+                    trace!(
+                        dropped_frames = self.dropped_frames,
+                        "Dropped bitmap dump frame while writer queue is full",
+                    );
+                }
+                Ok(())
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.sender.take();
+                Err(self.take_recorded_worker_error())
+            }
         }
-        Ok(())
     }
 
     /// Flushes all queued frames, joins the writer thread, and returns the dump summary.
@@ -343,6 +388,7 @@ impl BitmapDumper {
         Ok(BitmapDumpSummary {
             directory: self.directory.clone(),
             frame_count,
+            dropped_frames: self.dropped_frames,
         })
     }
 
@@ -356,12 +402,13 @@ impl BitmapDumper {
         }
     }
 
-    fn take_worker_error(&mut self) -> io::Error {
-        self.sender.take();
-        match self.join_worker() {
-            Err(error) => error,
-            Ok(_) => io::Error::new(io::ErrorKind::BrokenPipe, "bitmap dump writer stopped unexpectedly"),
+    fn take_recorded_worker_error(&self) -> io::Error {
+        if let Ok(mut slot) = self.worker_error.lock()
+            && let Some(error) = slot.take()
+        {
+            return error;
         }
+        io::Error::new(io::ErrorKind::BrokenPipe, "bitmap dump writer stopped unexpectedly")
     }
 }
 

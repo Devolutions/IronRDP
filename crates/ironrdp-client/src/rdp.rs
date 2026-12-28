@@ -2269,16 +2269,20 @@ impl RdpClient {
         }
 
         if let Some(dumper) = bitmap_dumper.take() {
-            match dumper.finish() {
-                Ok(summary) => {
+            match tokio::task::spawn_blocking(move || dumper.finish()).await {
+                Ok(Ok(summary)) => {
                     info!(
                         directory = %summary.directory.display(),
                         frames = summary.frame_count,
+                        dropped_frames = summary.dropped_frames,
                         "Finished bitmap dump capture",
                     );
                 }
-                Err(error) => {
+                Ok(Err(error)) => {
                     tracing::error!(%error, "Unable to finalize bitmap dump capture");
+                }
+                Err(error) => {
+                    tracing::error!(%error, "Bitmap dump finalization task failed");
                 }
             }
         }
@@ -7415,7 +7419,9 @@ async fn active_session(
                                 dumper.dump_rgba_frame(width.get(), height.get(), image.data(), update_region)
                             {
                                 tracing::error!(%error, "Disabling bitmap dumper after write failure");
-                                *bitmap_dumper = None;
+                                if let Some(dumper) = bitmap_dumper.take() {
+                                    drop(tokio::task::spawn_blocking(move || drop(dumper)));
+                                }
                             }
                         }
                     }

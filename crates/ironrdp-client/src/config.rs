@@ -4150,44 +4150,50 @@ impl ConfigBuilder {
             }
             _ => {}
         }
-        match ps.dump_bitmap_updates() {
-            Some(false) => self.bitmap_dump = None,
-            Some(true) => {
-                let explicit_path = ps
-                    .recording_path()
-                    .map(str::trim)
-                    .filter(|path| !path.is_empty())
-                    .map(PathBuf::from);
-                let explicit_session_id = ps
-                    .recording_session_id()
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_owned);
-                let (directory, default_session_id) = match explicit_path {
-                    Some(path) => (path, None),
-                    None => match self.bitmap_dump.as_ref() {
-                        Some(existing) => (existing.directory.clone(), existing.session_id.clone()),
-                        None => (
-                            crate::bitmap_dump::default_dump_directory()
-                                .context("bitmap dump directory is required when dumpbitmapupdates is enabled")?,
-                            Some(crate::bitmap_dump::generate_session_id()),
-                        ),
-                    },
-                };
-                self.bitmap_dump = Some(
-                    crate::bitmap_dump::BitmapDumpConfig::new(directory)
-                        .with_session_id(explicit_session_id.or(default_session_id)),
-                );
-            }
-            None => {
-                if let Some(existing) = self.bitmap_dump.as_mut() {
-                    if let Some(path) = ps.recording_path().map(str::trim).filter(|path| !path.is_empty()) {
-                        existing.directory = PathBuf::from(path);
-                    }
-                    if let Some(id) = ps.recording_session_id().map(str::trim) {
-                        existing.session_id = (!id.is_empty()).then(|| id.to_owned());
-                    }
+        if let Some(enabled) = ps.dump_bitmap_updates() {
+            self.properties.set_dump_bitmap_updates(enabled);
+        }
+        if let Some(path) = ps.recording_path() {
+            self.properties.set_recording_path(path);
+        }
+        if let Some(session_id) = ps.recording_session_id() {
+            self.properties.set_recording_session_id(session_id);
+        }
+        if ps.dump_bitmap_updates().is_some() || ps.recording_path().is_some() || ps.recording_session_id().is_some() {
+            match self.properties.dump_bitmap_updates() {
+                Some(true) => {
+                    let explicit_path = self
+                        .properties
+                        .recording_path()
+                        .map(str::trim)
+                        .filter(|path| !path.is_empty())
+                        .map(PathBuf::from);
+                    let explicit_session_id = self
+                        .properties
+                        .recording_session_id()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned);
+                    let (directory, default_session_id) = match explicit_path {
+                        Some(path) => (path, None),
+                        None => match self.bitmap_dump.as_ref() {
+                            Some(existing) => (existing.directory.clone(), existing.session_id.clone()),
+                            None => (
+                                crate::bitmap_dump::default_dump_directory()
+                                    .context("bitmap dump directory is required when dumpbitmapupdates is enabled")?,
+                                Some(crate::bitmap_dump::generate_session_id()),
+                            ),
+                        },
+                    };
+                    self.bitmap_dump = Some(
+                        crate::bitmap_dump::BitmapDumpConfig::new(directory)
+                            .with_session_id(explicit_session_id.or(default_session_id)),
+                    );
                 }
+                Some(false) => {
+                    self.bitmap_dump = None;
+                }
+                None => {}
             }
         }
         #[cfg(feature = "video")]
