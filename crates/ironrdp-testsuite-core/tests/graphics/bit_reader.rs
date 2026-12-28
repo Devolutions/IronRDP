@@ -28,12 +28,31 @@ impl NaiveReader<'_> {
         Some(value)
     }
 
-    fn skip_leading(&mut self, value: bool) -> usize {
-        let start = self.pos;
-        while self.pos < self.data.len() * 8 && self.bit(self.pos) == value {
+    fn read_run(&mut self, value: bool) -> Option<usize> {
+        let mut run = 0;
+        while self.remaining() != 0 {
             self.pos += 1;
+            if self.bit(self.pos - 1) != value {
+                return Some(run);
+            }
+            run += 1;
         }
-        self.pos - start
+        None
+    }
+
+    /// The next bit, or a zero past the end.
+    fn padded_bit(&mut self) -> bool {
+        let value = self.remaining() != 0 && self.bit(self.pos);
+        self.pos = (self.pos + 1).min(self.data.len() * 8);
+        value
+    }
+
+    fn read_padded(&mut self, n: u32) -> u32 {
+        (0..n).fold(0, |value, _| (value << 1) | u32::from(self.padded_bit()))
+    }
+
+    fn read_zero_run(&mut self, limit: u32) -> u32 {
+        (0..limit).find(|_| self.padded_bit()).unwrap_or(limit)
     }
 }
 
@@ -75,62 +94,52 @@ fn reads_of_32_bits_span_refills() {
 }
 
 #[test]
-fn skip_leading_zeros_leaves_the_terminator() {
-    let mut r = BitReader::new(&[0b0001_0000]);
-    assert_eq!(r.skip_leading(false), 3);
-    assert_eq!(r.read(1), Some(1));
+fn a_run_is_read_with_the_bit_that_ends_it() {
+    let mut r = BitReader::new(&[0b0001_1110, 0b1110_1000]);
+    assert_eq!(r.read_run(false), Some(3));
+    assert_eq!(r.read_run(true), Some(3));
+    assert_eq!(r.read_run(false), Some(0));
+    assert_eq!(r.read_run(true), Some(2));
+    assert_eq!(r.read(4), Some(0b1000));
 }
 
 #[test]
-fn skip_leading_ones_leaves_the_terminator() {
-    let mut r = BitReader::new(&[0b1110_1000]);
-    assert_eq!(r.skip_leading(true), 3);
-    assert_eq!(r.read(1), Some(0));
-    assert_eq!(r.read(3), Some(0b100));
-}
-
-#[test]
-fn skip_leading_with_no_run_consumes_nothing() {
-    let mut r = BitReader::new(&[0b1000_0000]);
-    assert_eq!(r.skip_leading(false), 0);
-    assert_eq!(r.read(1), Some(1));
-}
-
-#[test]
-fn skip_leading_spans_many_refills() {
+fn a_run_spans_many_refills() {
     let mut data = vec![0u8; 20];
-    data.push(0b0010_0000);
+    data.push(0b0011_0000);
     let mut r = BitReader::new(&data);
-    assert_eq!(r.skip_leading(false), 20 * 8 + 2);
+    assert_eq!(r.read_run(false), Some(20 * 8 + 2));
     assert_eq!(r.read(1), Some(1));
 
     let mut data = vec![0xFFu8; 20];
     data.push(0b1111_1011);
     let mut r = BitReader::new(&data);
-    assert_eq!(r.skip_leading(true), 20 * 8 + 5);
-    assert_eq!(r.read(1), Some(0));
-}
-
-#[test]
-fn skip_leading_run_ending_exactly_at_buffer_boundary() {
-    // The first refill buffers 8 bytes (64 bits), so the run ends where the
-    // terminator is the first bit of the next buffer.
-    let mut data = vec![0u8; 8];
-    data.push(0x80);
-    let mut r = BitReader::new(&data);
-    assert_eq!(r.skip_leading(false), 64);
+    assert_eq!(r.read_run(true), Some(20 * 8 + 5));
     assert_eq!(r.read(1), Some(1));
 }
 
 #[test]
-fn skip_leading_stops_at_end_of_input() {
+fn a_run_ends_exactly_at_a_buffer_boundary() {
+    // A refill buffers 7 or 8 bytes, so the bit that ends the run is the first
+    // one of the next buffer.
+    for bytes in [7, 8] {
+        let mut data = vec![0u8; bytes];
+        data.push(0xC0);
+        let mut r = BitReader::new(&data);
+        assert_eq!(r.read_run(false), Some(bytes * 8));
+        assert_eq!(r.read(1), Some(1));
+    }
+}
+
+#[test]
+fn a_run_without_an_end_consumes_the_input() {
     let mut r = BitReader::new(&[0, 0, 0]);
-    assert_eq!(r.skip_leading(false), 24);
+    assert_eq!(r.read_run(false), None);
     assert!(r.is_empty());
     assert_eq!(r.read(1), None);
 
     let mut r = BitReader::new(&[]);
-    assert_eq!(r.skip_leading(true), 0);
+    assert_eq!(r.read_run(true), None);
 }
 
 #[test]
@@ -145,7 +154,7 @@ fn matches_a_bit_at_a_time_reference() {
 
     for len in [0usize, 1, 7, 8, 9, 15, 33, 100] {
         for _ in 0..50 {
-            // Bias towards long runs so `skip_leading` is exercised.
+            // Bias towards long runs so `read_run` is exercised.
             let data: Vec<u8> = core::iter::repeat_with(|| match next() % 4 {
                 0 => 0x00,
                 1 => 0xFF,
@@ -158,17 +167,29 @@ fn matches_a_bit_at_a_time_reference() {
             let mut naive = NaiveReader { data: &data, pos: 0 };
 
             for _ in 0..(len * 8 + 4) {
-                match next() % 3 {
+                match next() % 5 {
                     0 => {
                         let n = next() % 33;
                         assert_eq!(fast.read(n), naive.read(n), "read({n}) on {data:02x?}");
                     }
-                    1 => assert_eq!(
-                        fast.skip_leading(false),
-                        naive.skip_leading(false),
-                        "zeros on {data:02x?}"
-                    ),
-                    _ => assert_eq!(fast.skip_leading(true), naive.skip_leading(true), "ones on {data:02x?}"),
+                    1 => assert_eq!(fast.read_run(false), naive.read_run(false), "zeros on {data:02x?}"),
+                    2 => assert_eq!(fast.read_run(true), naive.read_run(true), "ones on {data:02x?}"),
+                    3 => {
+                        let n = next() % 33;
+                        assert_eq!(
+                            fast.read_padded(n),
+                            naive.read_padded(n),
+                            "read_padded({n}) on {data:02x?}"
+                        );
+                    }
+                    _ => {
+                        let limit = next() % 150;
+                        assert_eq!(
+                            fast.read_zero_run(limit),
+                            naive.read_zero_run(limit),
+                            "read_zero_run({limit}) on {data:02x?}"
+                        );
+                    }
                 }
                 assert_eq!(fast.is_empty(), naive.remaining() == 0, "is_empty on {data:02x?}");
             }

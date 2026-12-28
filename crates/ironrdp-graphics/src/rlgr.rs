@@ -262,10 +262,9 @@ pub fn decode(mode: EntropyAlgorithm, tile: &[u8], mut output: &mut [i16]) -> Re
     while !bits.is_empty() && !output.is_empty() {
         match CompressionMode::from(k) {
             CompressionMode::RunLength => {
-                let number_of_zeros = bits.skip_leading(false);
-                if bits.read(1).is_none() {
+                let Some(number_of_zeros) = bits.read_run(false) else {
                     break;
-                }
+                };
                 // `count_run` advances `k`, and the run's low bits are then read
                 // with the updated `k`. Order matters.
                 let run = count_run(number_of_zeros, &mut k, &mut kp);
@@ -278,10 +277,9 @@ pub fn decode(mode: EntropyAlgorithm, tile: &[u8], mut output: &mut [i16]) -> Re
                     break;
                 };
 
-                let number_of_ones = bits.skip_leading(true);
-                if bits.read(1).is_none() {
+                let Some(number_of_ones) = bits.read_run(true) else {
                     break;
-                }
+                };
 
                 let Some(remainder) = bits.read(kr) else {
                     break;
@@ -300,10 +298,9 @@ pub fn decode(mode: EntropyAlgorithm, tile: &[u8], mut output: &mut [i16]) -> Re
                 write_byte!(output, magnitude);
             }
             CompressionMode::GolombRice => {
-                let number_of_ones = bits.skip_leading(true);
-                if bits.read(1).is_none() {
+                let Some(number_of_ones) = bits.read_run(true) else {
                     break;
-                }
+                };
 
                 let Some(remainder) = bits.read(kr) else {
                     break;

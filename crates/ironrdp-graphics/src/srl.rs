@@ -4,6 +4,8 @@
 //! Its zero runs and adaptive `KP` state continue across DWT bands.
 //! See MS-RDPEGFX sections 3.1.8.1.5 through 3.1.8.1.5.2.
 
+use crate::bit_reader::BitReader;
+
 const INITIAL_KP: u8 = 8;
 const MAX_KP: u8 = 80;
 // This conservative malformed-stream bound includes LL3 entries, although LL3 is raw-coded.
@@ -59,12 +61,17 @@ impl<'a> SrlDecoder<'a> {
     /// Bits past the end read as zeros, as in FreeRDP: Windows ends a stream
     /// at its last code word, without the trailing zero byte or zero bits.
     pub fn new(data: &'a [u8]) -> Result<Self, SrlError> {
-        Ok(Self {
+        Ok(Self::over(data))
+    }
+
+    /// Like [`Self::new`], which can't fail.
+    pub(crate) fn over(data: &'a [u8]) -> Self {
+        Self {
             reader: BitReader::new(data),
             kp: INITIAL_KP,
             zero_run_remaining: 0,
             nonzero_pending: false,
-        })
+        }
     }
 
     /// Decode `num_values` entries for one DWT band.
@@ -74,25 +81,39 @@ impl<'a> SrlDecoder<'a> {
     pub fn decode(&mut self, num_values: usize, num_bits: u8) -> Result<Vec<i16>, SrlError> {
         let mut output = Vec::with_capacity(num_values);
 
-        while output.len() < num_values {
-            if self.zero_run_remaining != 0 {
-                self.zero_run_remaining -= 1;
-                output.push(0);
-                continue;
+        loop {
+            let zeros = self.take_zeros(num_values - output.len());
+            output.resize(output.len() + zeros, 0);
+            if output.len() == num_values {
+                return Ok(output);
             }
+            output.push(self.take_nonzero(max_magnitude(num_bits)?));
+        }
+    }
 
-            if self.nonzero_pending {
-                output.push(self.decode_nonzero(num_bits)?);
-                self.nonzero_pending = false;
-                continue;
+    /// Takes the zero entries that come next, `limit` at most, and returns their number.
+    ///
+    /// Fewer than `limit` means that the entry after them is not zero.
+    /// Take it with [`Self::take_nonzero`].
+    #[inline]
+    pub(crate) fn take_zeros(&mut self, limit: usize) -> usize {
+        let mut taken = 0;
+
+        loop {
+            let zeros = self.zero_run_remaining.min(limit - taken);
+            self.zero_run_remaining -= zeros;
+            taken += zeros;
+            if taken == limit || self.nonzero_pending {
+                return taken;
             }
 
             // A '1' bit and K bits: a run of fewer than 2^K zeros, then a
             // nonzero value. A '0' bit: a run of 2^K zeros.
-            let k = self.kp / 8;
-            if self.reader.read_bit()? {
-                self.zero_run_remaining =
-                    usize::try_from(self.reader.read_bits(k)?).map_err(|_| SrlError::ZeroRunTooLong)?;
+            let k = u32::from(self.kp / 8);
+            if self.reader.read_padded(1) != 0 {
+                #[expect(clippy::as_conversions, reason = "K is at most 10")]
+                let zeros = self.reader.read_padded(k) as usize;
+                self.zero_run_remaining = zeros;
                 self.kp = self.kp.saturating_sub(6);
                 self.nonzero_pending = true;
             } else {
@@ -100,30 +121,17 @@ impl<'a> SrlDecoder<'a> {
                 self.kp = self.kp.saturating_add(4).min(MAX_KP);
             }
         }
-
-        Ok(output)
     }
 
-    fn decode_nonzero(&mut self, num_bits: u8) -> Result<i16, SrlError> {
-        let maximum = max_magnitude(num_bits)?;
-        let sign = self.reader.read_bit()?;
-        let mut zero_count = 0u16;
-
-        while zero_count + 1 < maximum {
-            if self.reader.read_bit()? {
-                break;
-            }
-
-            zero_count += 1;
-        }
-
-        let magnitude = zero_count + 1;
-        let magnitude = i16::try_from(magnitude).map_err(|_| SrlError::MagnitudeOutOfRange {
-            magnitude,
-            max: maximum,
-        })?;
-
-        Ok(if sign { -magnitude } else { magnitude })
+    /// Takes the nonzero entry that [`Self::take_zeros`] stopped at, of magnitude `maximum` at most.
+    #[inline]
+    pub(crate) fn take_nonzero(&mut self, maximum: i16) -> i16 {
+        self.nonzero_pending = false;
+        let negative = self.reader.read_padded(1) != 0;
+        // The unary magnitude ends with a '1' bit, which the maximum omits.
+        let zeros = self.reader.read_zero_run(u32::from(maximum.unsigned_abs()) - 1);
+        let magnitude = i16::try_from(zeros + 1).unwrap_or(maximum);
+        if negative { -magnitude } else { magnitude }
     }
 }
 
@@ -148,7 +156,7 @@ impl SrlEncoder {
     ///
     /// The caller must use one encoder across all bands in a component.
     pub fn encode(&mut self, values: &[i16], num_bits: u8) -> Result<(), SrlError> {
-        let maximum = max_magnitude(num_bits)?;
+        let maximum = max_magnitude(num_bits)?.unsigned_abs();
         for &value in values {
             if value == 0 {
                 let zeros = self.pending_zeros.checked_add(1).ok_or(SrlError::ZeroRunTooLong)?;
@@ -236,51 +244,15 @@ pub fn encode_srl(values: &[i16], num_bits: u8) -> Result<Vec<u8>, SrlError> {
     encoder.finish()
 }
 
-fn max_magnitude(num_bits: u8) -> Result<u16, SrlError> {
+/// The largest magnitude of an SRL value of `num_bits` magnitude bits.
+///
+/// INVARIANT: The result is at least 1.
+pub(crate) fn max_magnitude(num_bits: u8) -> Result<i16, SrlError> {
     if !(1..=15).contains(&num_bits) {
         return Err(SrlError::InvalidBitCount(num_bits));
     }
 
-    Ok((1u16 << num_bits) - 1)
-}
-
-struct BitReader<'a> {
-    data: &'a [u8],
-    byte_idx: usize,
-    bit_idx: u8,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self {
-            data,
-            byte_idx: 0,
-            bit_idx: 0,
-        }
-    }
-
-    fn read_bit(&mut self) -> Result<bool, SrlError> {
-        let Some(&byte) = self.data.get(self.byte_idx) else {
-            return Ok(false);
-        };
-
-        let bit = (byte >> (7 - self.bit_idx)) & 1 != 0;
-        self.bit_idx += 1;
-        if self.bit_idx == 8 {
-            self.bit_idx = 0;
-            self.byte_idx += 1;
-        }
-
-        Ok(bit)
-    }
-
-    fn read_bits(&mut self, count: u8) -> Result<u32, SrlError> {
-        let mut value = 0u32;
-        for _ in 0..count {
-            value = (value << 1) | u32::from(self.read_bit()?);
-        }
-        Ok(value)
-    }
+    Ok(i16::MAX >> (15 - num_bits))
 }
 
 struct BitWriter {

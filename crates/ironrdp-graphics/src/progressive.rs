@@ -46,6 +46,7 @@ use ironrdp_pdu::codecs::rfx::EntropyAlgorithm;
 use ironrdp_pdu::codecs::rfx::progressive::{ComponentCodecQuant, ProgressiveCodecQuant, TILE_FLAG_DIFFERENCE};
 use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 
+use crate::bit_reader::BitReader;
 use crate::dwt_extrapolate::BandInfo;
 use crate::rectangle_processing::{RectangleRuns, Region};
 use crate::rlgr::RlgrError;
@@ -166,8 +167,9 @@ fn decode_first_pass_to_dwtq(
 ///
 /// # Errors
 ///
-/// Returns [`SrlError`] for a band whose SRL magnitude width, the previous
-/// bit position minus the current one, is outside 1 to 15 bits.
+/// Returns [`SrlError`] for a band whose magnitude width, the previous bit
+/// position minus the current one, is over 15 bits.
+/// A width of zero leaves the band as it is.
 /// See MS-RDPEGFX section 3.3.8.2.1.2.
 pub fn decode_upgrade_pass(
     srl_data: &[u8],
@@ -180,6 +182,15 @@ pub fn decode_upgrade_pass(
 ) -> Result<(), SrlError> {
     assert!(coefficients.len() >= COEFFICIENTS_PER_COMPONENT);
     assert!(sign.len() >= COEFFICIENTS_PER_COMPONENT);
+
+    for band_idx in 0..NUM_BANDS {
+        let num_bits = prev_prog_quant
+            .for_band(band_idx)
+            .saturating_sub(curr_prog_quant.for_band(band_idx));
+        if 15 < num_bits {
+            return Err(SrlError::InvalidBitCount(num_bits));
+        }
+    }
 
     let bands = get_band_layout(use_reduce_extrapolate);
     let zero_counts: [usize; NUM_BANDS] = core::array::from_fn(|band_idx| band_zero_count(sign, &bands[band_idx]));
@@ -217,7 +228,10 @@ pub fn decode_upgrade_pass(
         srl_values.push(values);
     }
 
-    let mut raw_reader = RawBitReader::new(raw_data);
+    // Bits past the end of the raw stream read as zeros, so a truncated stream leaves the coefficients it doesn't reach
+    // as they are.
+    // FreeRDP tolerates a short raw stream in this pass too.
+    let mut raw_reader = BitReader::new(raw_data);
     for (band_idx, band) in bands.iter().enumerate() {
         let prev_bit_pos = prev_prog_quant.for_band(band_idx);
         let curr_bit_pos = curr_prog_quant.for_band(band_idx);
@@ -245,7 +259,7 @@ pub fn decode_upgrade_pass(
                 }
             } else {
                 // Non-zero DAS: read raw magnitude bits
-                let raw_mag = raw_reader.read_bits(u32::from(num_bits));
+                let raw_mag = raw_reader.read_padded(u32::from(num_bits));
 
                 if raw_mag != 0 {
                     // raw_mag fits in i32 (at most 2^15 from bit stream)
@@ -823,7 +837,7 @@ fn round_shift_right(value: i16, shift: u8) -> i16 {
 
 /// Writes raw magnitude bits MSB-first to a byte stream.
 ///
-/// Symmetric counterpart of [`RawBitReader`]. Callers are expected to pass
+/// [`BitReader::read_padded`] reads them back. Callers are expected to pass
 /// `count <= 32` to [`write_bits`](Self::write_bits); the upgrade-pass call
 /// site bounds `count` by `prev_bit_pos - curr_bit_pos` which is at most a
 /// few bits in practice. `count > 32` reads beyond `u32` width in the shift
@@ -868,57 +882,6 @@ impl RawBitWriter {
             self.bytes.push(self.current);
         }
         self.bytes
-    }
-}
-
-/// Reads raw magnitude bits MSB-first from a byte stream.
-///
-/// Past-end-of-stream reads return zero bits rather than an error: a
-/// truncated `raw_data` produces zero coefficient magnitudes (no-op upgrade)
-/// for the missing positions, matching the FreeRDP reference implementation's
-/// tolerance for short truncation in this exact upgrade path.
-///
-/// Callers are expected to pass `count <= 32` to [`read_bits`](Self::read_bits);
-/// the upgrade-pass call site bounds `count` by `prev_bit_pos - curr_bit_pos`
-/// which is at most a few bits in practice.
-struct RawBitReader<'a> {
-    data: &'a [u8],
-    byte_idx: usize,
-    bit_idx: u8,
-}
-
-impl<'a> RawBitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self {
-            data,
-            byte_idx: 0,
-            bit_idx: 0,
-        }
-    }
-
-    /// Read `count` bits MSB-first into a `u32`. Bits past the end of the
-    /// underlying stream read as zero.
-    fn read_bits(&mut self, count: u32) -> u32 {
-        let mut value = 0u32;
-        for _ in 0..count {
-            value = (value << 1) | u32::from(self.read_bit());
-        }
-        value
-    }
-
-    /// Read one bit. Returns `false` past end-of-stream by design (see
-    /// type-level docs).
-    fn read_bit(&mut self) -> bool {
-        if self.byte_idx >= self.data.len() {
-            return false;
-        }
-        let bit = (self.data[self.byte_idx] >> (7 - self.bit_idx)) & 1 != 0;
-        self.bit_idx += 1;
-        if self.bit_idx >= 8 {
-            self.bit_idx = 0;
-            self.byte_idx += 1;
-        }
-        bit
     }
 }
 
@@ -2230,15 +2193,6 @@ mod tests {
             // Max error bounded by 2^(bit_pos)
             assert!(err < 32, "index {i}: error {err} too large");
         }
-    }
-
-    #[test]
-    fn raw_bit_reader_basic() {
-        let data = [0b10110000, 0b01010000];
-        let mut reader = RawBitReader::new(&data);
-        assert_eq!(reader.read_bits(4), 0b1011);
-        assert_eq!(reader.read_bits(4), 0b0000);
-        assert_eq!(reader.read_bits(4), 0b0101);
     }
 
     #[test]
