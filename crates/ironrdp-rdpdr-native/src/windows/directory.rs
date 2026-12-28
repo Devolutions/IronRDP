@@ -44,7 +44,7 @@ pub(crate) fn query_information(
     Ok(vec![SvcMessage::from(RdpdrPdu::ClientDriveQueryDirectoryResponse(
         ClientDriveQueryDirectoryResponse {
             device_io_reply: DeviceIoResponse::new(req.device_io_request, status),
-            buffer,
+            entries: buffer.into_iter().collect(),
         },
     ))])
 }

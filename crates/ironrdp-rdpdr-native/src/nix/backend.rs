@@ -1530,7 +1530,7 @@ fn make_query_dir_resp(
         Err(status) => Ok(vec![SvcMessage::from(RdpdrPdu::ClientDriveQueryDirectoryResponse(
             ClientDriveQueryDirectoryResponse {
                 device_io_reply: DeviceIoResponse::new(device_io_request, status),
-                buffer: None,
+                entries: Vec::new(),
             },
         ))]),
         Ok(DirectoryEntry { name, stat }) => {
@@ -1550,7 +1550,7 @@ fn make_query_dir_resp(
                 Ok(vec![SvcMessage::from(RdpdrPdu::ClientDriveQueryDirectoryResponse(
                     ClientDriveQueryDirectoryResponse {
                         device_io_reply: DeviceIoResponse::new(device_io_request, NtStatus::SUCCESS),
-                        buffer: Some(info2),
+                        entries: vec![info2],
                     },
                 ))])
             } else {
@@ -1558,7 +1558,7 @@ fn make_query_dir_resp(
                 Ok(vec![SvcMessage::from(RdpdrPdu::ClientDriveQueryDirectoryResponse(
                     ClientDriveQueryDirectoryResponse {
                         device_io_reply: DeviceIoResponse::new(device_io_request, NtStatus::NOT_SUPPORTED),
-                        buffer: None,
+                        entries: Vec::new(),
                     },
                 ))])
             }

@@ -1598,7 +1598,7 @@ fn client_drive_query_information_response_round_trips_no_buffer() {
 fn client_drive_query_directory_response_round_trips_both_directory_class() {
     let original = ClientDriveQueryDirectoryResponse {
         device_io_reply: some_device_io_response(),
-        buffer: Some(FileInformationClass::BothDirectory(FileBothDirectoryInformation::new(
+        entries: vec![FileInformationClass::BothDirectory(FileBothDirectoryInformation::new(
             10,
             20,
             30,
@@ -1606,7 +1606,7 @@ fn client_drive_query_directory_response_round_trips_both_directory_class() {
             4096,
             FileAttributes::FILE_ATTRIBUTE_ARCHIVE,
             "example.txt".to_owned(),
-        ))),
+        ))],
     };
     let encoded = encode_to_vec(original.size(), |dst| original.encode(dst));
     let decoded = ClientDriveQueryDirectoryResponse::decode_for_class(
@@ -1615,14 +1615,14 @@ fn client_drive_query_directory_response_round_trips_both_directory_class() {
         &mut ReadCursor::new(&encoded[12..]),
     )
     .unwrap();
-    assert_eq!(decoded.buffer, original.buffer);
+    assert_eq!(decoded.entries, original.entries);
 }
 
 #[test]
 fn client_drive_query_directory_response_round_trips_full_directory_class() {
     let original = ClientDriveQueryDirectoryResponse {
         device_io_reply: some_device_io_response(),
-        buffer: Some(FileInformationClass::FullDirectory(FileFullDirectoryInformation::new(
+        entries: vec![FileInformationClass::FullDirectory(FileFullDirectoryInformation::new(
             10,
             20,
             30,
@@ -1630,7 +1630,7 @@ fn client_drive_query_directory_response_round_trips_full_directory_class() {
             4096,
             FileAttributes::FILE_ATTRIBUTE_ARCHIVE,
             "example.txt".to_owned(),
-        ))),
+        ))],
     };
     let encoded = encode_to_vec(original.size(), |dst| original.encode(dst));
     let decoded = ClientDriveQueryDirectoryResponse::decode_for_class(
@@ -1639,14 +1639,14 @@ fn client_drive_query_directory_response_round_trips_full_directory_class() {
         &mut ReadCursor::new(&encoded[12..]),
     )
     .unwrap();
-    assert_eq!(decoded.buffer, original.buffer);
+    assert_eq!(decoded.entries, original.entries);
 }
 
 #[test]
 fn client_drive_query_directory_response_round_trips_directory_class() {
     let original = ClientDriveQueryDirectoryResponse {
         device_io_reply: some_device_io_response(),
-        buffer: Some(FileInformationClass::Directory(FileDirectoryInformation::new(
+        entries: vec![FileInformationClass::Directory(FileDirectoryInformation::new(
             10,
             20,
             30,
@@ -1654,7 +1654,7 @@ fn client_drive_query_directory_response_round_trips_directory_class() {
             4096,
             FileAttributes::FILE_ATTRIBUTE_ARCHIVE,
             "example.txt".to_owned(),
-        ))),
+        ))],
     };
     let encoded = encode_to_vec(original.size(), |dst| original.encode(dst));
     let decoded = ClientDriveQueryDirectoryResponse::decode_for_class(
@@ -1663,16 +1663,16 @@ fn client_drive_query_directory_response_round_trips_directory_class() {
         &mut ReadCursor::new(&encoded[12..]),
     )
     .unwrap();
-    assert_eq!(decoded.buffer, original.buffer);
+    assert_eq!(decoded.entries, original.entries);
 }
 
 #[test]
 fn client_drive_query_directory_response_round_trips_names_class() {
     let original = ClientDriveQueryDirectoryResponse {
         device_io_reply: some_device_io_response(),
-        buffer: Some(FileInformationClass::Names(FileNamesInformation::new(
+        entries: vec![FileInformationClass::Names(FileNamesInformation::new(
             "example.txt".to_owned(),
-        ))),
+        ))],
     };
     let encoded = encode_to_vec(original.size(), |dst| original.encode(dst));
     let decoded = ClientDriveQueryDirectoryResponse::decode_for_class(
@@ -1681,7 +1681,7 @@ fn client_drive_query_directory_response_round_trips_names_class() {
         &mut ReadCursor::new(&encoded[12..]),
     )
     .unwrap();
-    assert_eq!(decoded.buffer, original.buffer);
+    assert_eq!(decoded.entries, original.entries);
 }
 
 #[test]
@@ -1732,13 +1732,13 @@ fn device_close_response_round_trips() {
 fn client_drive_query_directory_response_round_trips_basic_class() {
     let original = ClientDriveQueryDirectoryResponse {
         device_io_reply: some_device_io_response(),
-        buffer: Some(FileInformationClass::Basic(FileBasicInformation {
+        entries: vec![FileInformationClass::Basic(FileBasicInformation {
             creation_time: 10,
             last_access_time: 20,
             last_write_time: 30,
             change_time: 40,
             file_attributes: FileAttributes::empty(),
-        })),
+        })],
     };
     let encoded = encode_to_vec(original.size(), |dst| original.encode(dst));
     let decoded = ClientDriveQueryDirectoryResponse::decode_for_class(
@@ -1747,14 +1747,14 @@ fn client_drive_query_directory_response_round_trips_basic_class() {
         &mut ReadCursor::new(&encoded[12..]),
     )
     .unwrap();
-    assert_eq!(decoded.buffer, original.buffer);
+    assert_eq!(decoded.entries, original.entries);
 }
 
 #[test]
 fn client_drive_query_directory_response_round_trips_empty_buffer() {
     let original = ClientDriveQueryDirectoryResponse {
         device_io_reply: some_device_io_response(),
-        buffer: None,
+        entries: Vec::new(),
     };
     let encoded = encode_to_vec(original.size(), |dst| original.encode(dst));
     let decoded = ClientDriveQueryDirectoryResponse::decode_for_class(
@@ -1763,10 +1763,440 @@ fn client_drive_query_directory_response_round_trips_empty_buffer() {
         &mut ReadCursor::new(&encoded[12..]),
     )
     .unwrap();
-    assert!(decoded.buffer.is_none());
+    assert!(decoded.entries.is_empty());
+}
+
+// oracle: spec MS-FSCC §2.4.10, §2.4.14 and §2.4.8.
+// The header explicitly supplies times 1/2/3/4, size 5, allocation 4096, archive attributes and a two-byte name.
+fn directory_metadata_wire(next_entry_offset: u32, file_index: u32) -> Vec<u8> {
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&next_entry_offset.to_le_bytes());
+    wire.extend_from_slice(&file_index.to_le_bytes());
+    wire.extend_from_slice(&[
+        1, 0, 0, 0, 0, 0, 0, 0, // CreationTime
+        2, 0, 0, 0, 0, 0, 0, 0, // LastAccessTime
+        3, 0, 0, 0, 0, 0, 0, 0, // LastWriteTime
+        4, 0, 0, 0, 0, 0, 0, 0, // ChangeTime
+        5, 0, 0, 0, 0, 0, 0, 0, // EndOfFile
+        0, 16, 0, 0, 0, 0, 0, 0, // AllocationSize
+        32, 0, 0, 0, // FileAttributes
+        2, 0, 0, 0, // FileNameLength
+    ]);
+    wire
+}
+
+fn directory_response_wire(records: &[u8]) -> Vec<u8> {
+    let mut wire = u32::try_from(records.len()).unwrap().to_le_bytes().to_vec();
+    wire.extend_from_slice(records);
+    wire
+}
+
+fn assert_directory_chain_wire(
+    class: FileInformationClassLevel,
+    records: &[u8],
+    expected: Vec<FileInformationClass>,
+) {
+    let wire = directory_response_wire(records);
+    let mut src = ReadCursor::new(&wire);
+    let mut decoded =
+        ClientDriveQueryDirectoryResponse::decode_for_class(class, some_device_io_response(), &mut src).unwrap();
+    assert_eq!(decoded.entries, expected);
+    assert!(src.is_empty());
+
+    // oracle: spec MS-RDPEFS §2.2.3.4.10 and MS-FSCC §2.4 directory chaining.
+    // Caller-supplied offsets must not corrupt the chain or force payload cloning.
+    for entry in &mut decoded.entries {
+        let next_entry_offset = match entry {
+            FileInformationClass::Directory(entry) => &mut entry.next_entry_offset,
+            FileInformationClass::FullDirectory(entry) => &mut entry.next_entry_offset,
+            FileInformationClass::BothDirectory(entry) => &mut entry.next_entry_offset,
+            FileInformationClass::Names(entry) => &mut entry.next_entry_offset,
+            _ => panic!("expected directory record"),
+        };
+        *next_entry_offset = u32::MAX;
+    }
+    let size = decoded.size();
+    let mut encoded = vec![0xa5; size];
+    let mut dst = WriteCursor::new(&mut encoded);
+    decoded.encode(&mut dst).unwrap();
+    assert_eq!(dst.pos(), size);
+    assert_eq!(&encoded[12..], wire);
+}
+
+#[test]
+fn directory_chain_preserves_every_name_and_metadata() {
+    // oracle: spec MS-FSCC §2.4.10; two 66-byte records, first rounded up to 72 bytes.
+    let mut records = directory_metadata_wire(72, 7);
+    records.extend_from_slice(&[b'a', 0, 0, 0, 0, 0, 0, 0]);
+    records.extend_from_slice(&directory_metadata_wire(0, 9));
+    records.extend_from_slice(&[b'b', 0]);
+    let expected = [(72, 7, "a"), (0, 9, "b")]
+        .into_iter()
+        .map(|(next_entry_offset, file_index, name)| {
+            FileInformationClass::Directory(FileDirectoryInformation {
+                next_entry_offset,
+                file_index,
+                creation_time: 1,
+                last_access_time: 2,
+                last_write_time: 3,
+                change_time: 4,
+                end_of_file: 5,
+                allocation_size: 4096,
+                file_attributes: FileAttributes::FILE_ATTRIBUTE_ARCHIVE,
+                file_name: name.to_owned(),
+            })
+        })
+        .collect();
+    assert_directory_chain_wire(FileInformationClassLevel::FILE_DIRECTORY_INFORMATION, &records, expected);
+}
+
+#[test]
+fn full_directory_chain_preserves_every_name_and_metadata() {
+    // oracle: spec MS-FSCC §2.4.14; two 70-byte records, first rounded up to 72 bytes.
+    let mut records = directory_metadata_wire(72, 7);
+    records.extend_from_slice(&[11, 0, 0, 0, b'a', 0, 0, 0]); // EaSize, FileName, Padding
+    records.extend_from_slice(&directory_metadata_wire(0, 9));
+    records.extend_from_slice(&[13, 0, 0, 0, b'b', 0]);
+    let expected = [(72, 7, 11, "a"), (0, 9, 13, "b")]
+        .into_iter()
+        .map(|(next_entry_offset, file_index, ea_size, name)| {
+            FileInformationClass::FullDirectory(FileFullDirectoryInformation {
+                next_entry_offset,
+                file_index,
+                creation_time: 1,
+                last_access_time: 2,
+                last_write_time: 3,
+                change_time: 4,
+                end_of_file: 5,
+                allocation_size: 4096,
+                file_attributes: FileAttributes::FILE_ATTRIBUTE_ARCHIVE,
+                ea_size,
+                file_name: name.to_owned(),
+            })
+        })
+        .collect();
+    assert_directory_chain_wire(FileInformationClassLevel::FILE_FULL_DIRECTORY_INFORMATION, &records, expected);
+}
+
+#[test]
+fn both_directory_chain_preserves_every_name_and_metadata() {
+    // oracle: spec MS-RDPEFS §2.2.3.4.10 and MS-FSCC §2.4.8.
+    // oracle: reference FreeRDP/FreeRDP@511444a65e7aa2f537c5e531fa68157a50c1bd4d:channels/drive/client/drive_file.c.
+    // RDPEFS omits the reserved byte: 93-byte headers plus two-byte names, rounded to 96 between entries.
+    let short_name = [b'S', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut records = directory_metadata_wire(96, 7);
+    records.extend_from_slice(&[11, 0, 0, 0, 2]); // EaSize, ShortNameLength
+    records.extend_from_slice(&short_name);
+    records.extend_from_slice(&[b'a', 0, 0]); // FileName, Padding
+    records.extend_from_slice(&directory_metadata_wire(0, 9));
+    records.extend_from_slice(&[13, 0, 0, 0, 2]);
+    records.extend_from_slice(&short_name);
+    records.extend_from_slice(&[b'b', 0]);
+    let expected = [(96, 7, 11, "a"), (0, 9, 13, "b")]
+        .into_iter()
+        .map(|(next_entry_offset, file_index, ea_size, name)| {
+            FileInformationClass::BothDirectory(FileBothDirectoryInformation {
+                next_entry_offset,
+                file_index,
+                creation_time: 1,
+                last_access_time: 2,
+                last_write_time: 3,
+                change_time: 4,
+                end_of_file: 5,
+                allocation_size: 4096,
+                file_attributes: FileAttributes::FILE_ATTRIBUTE_ARCHIVE,
+                ea_size,
+                short_name_length: 2,
+                short_name,
+                file_name: name.to_owned(),
+            })
+        })
+        .collect();
+    assert_directory_chain_wire(FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION, &records, expected);
+}
+
+#[test]
+fn names_chain_preserves_every_name_and_index() {
+    // oracle: spec MS-FSCC §2.4.28; a 14-byte record padded to 16, then a 16-byte record.
+    let records = [
+        16, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, b'a', 0, 0, 0,
+        0, 0, 0, 0, 9, 0, 0, 0, 4, 0, 0, 0, 0x34, 0xd8, 0x1e, 0xdd,
+    ];
+    assert_directory_chain_wire(
+        FileInformationClassLevel::FILE_NAMES_INFORMATION,
+        &records,
+        vec![
+            FileInformationClass::Names(FileNamesInformation {
+                next_entry_offset: 16,
+                file_index: 7,
+                file_name: "a".to_owned(),
+            }),
+            FileInformationClass::Names(FileNamesInformation {
+                next_entry_offset: 0,
+                file_index: 9,
+                file_name: "𝄞".to_owned(),
+            }),
+        ],
+    );
+}
+
+#[test]
+fn directory_chain_accepts_nonminimal_nonzero_alignment_padding() {
+    // oracle: spec MS-FSCC §2.4.28; NextEntryOffset determines the next aligned entry and padding is ignored.
+    let records = [
+        24, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, b'a', 0,
+        0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5,
+        0, 0, 0, 0, 9, 0, 0, 0, 2, 0, 0, 0, b'b', 0, 0xa5, 0xa5,
+    ];
+    let wire = directory_response_wire(&records);
+    let mut src = ReadCursor::new(&wire);
+    let decoded = ClientDriveQueryDirectoryResponse::decode_for_class(
+        FileInformationClassLevel::FILE_NAMES_INFORMATION,
+        some_device_io_response(),
+        &mut src,
+    )
+    .unwrap();
+    assert_eq!(
+        decoded.entries,
+        vec![
+            FileInformationClass::Names(FileNamesInformation {
+                next_entry_offset: 24,
+                file_index: 7,
+                file_name: "a".to_owned(),
+            }),
+            FileInformationClass::Names(FileNamesInformation {
+                next_entry_offset: 0,
+                file_index: 9,
+                file_name: "b".to_owned(),
+            }),
+        ]
+    );
+    assert!(src.is_empty());
+}
+
+#[rstest]
+#[case::truncated_record_header(&[0, 0, 0, 0, 7, 0, 0, 0])]
+#[case::truncated_name(&[0, 0, 0, 0, 7, 0, 0, 0, 4, 0, 0, 0, b'a', 0])]
+#[case::offset_within_record(&[8, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, b'a', 0])]
+#[case::offset_within_name(&[
+    16, 0, 0, 0, 7, 0, 0, 0, 8, 0, 0, 0, b'a', 0, b'b', 0, b'c', 0, b'd', 0,
+])]
+#[case::offset_outside_buffer(&[32, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, b'a', 0])]
+#[case::offset_at_buffer_end(&[16, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, b'a', 0, 0, 0])]
+#[case::unaligned_offset(&[
+    14, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, b'a', 0,
+    0, 0, 0, 0, 9, 0, 0, 0, 2, 0, 0, 0, b'b', 0,
+])]
+#[case::truncated_second_record(&[
+    16, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, b'a', 0, 0, 0,
+    0, 0, 0, 0, 9, 0, 0, 0,
+])]
+#[case::odd_name_length(&[0, 0, 0, 0, 7, 0, 0, 0, 3, 0, 0, 0, b'a', 0, b'b'])]
+#[case::partial_final_alignment(&[0, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, b'a', 0, 0])]
+#[case::excess_final_data(&[0, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, b'a', 0, 0, 0, 0])]
+#[case::unchained_second_record(&[
+    0, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, b'a', 0, 0, 0,
+    0, 0, 0, 0, 9, 0, 0, 0, 2, 0, 0, 0, b'b', 0,
+])]
+fn directory_chain_rejects_malformed_records(#[case] records: &[u8]) {
+    // oracle: spec MS-FSCC §2.4.28 and MS-RDPEFS §2.2.3.4.10; offsets and complete names must fit Length.
+    let wire = directory_response_wire(records);
+    assert!(
+        ClientDriveQueryDirectoryResponse::decode_for_class(
+            FileInformationClassLevel::FILE_NAMES_INFORMATION,
+            some_device_io_response(),
+            &mut ReadCursor::new(&wire),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn directory_record_does_not_read_name_from_following_message() {
+    // oracle: spec MS-RDPEFS §2.2.3.4.10; Length bounds Buffer, even when more channel data follows.
+    let wire = [
+        12, 0, 0, 0, // Length excludes the name.
+        0, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0,
+        b'a', 0, 0x44, 0x72, // Following message, not part of Buffer.
+    ];
+    let mut src = ReadCursor::new(&wire);
+    assert!(
+        ClientDriveQueryDirectoryResponse::decode_for_class(
+            FileInformationClassLevel::FILE_NAMES_INFORMATION,
+            some_device_io_response(),
+            &mut src,
+        )
+        .is_err()
+    );
+    assert_eq!(src.remaining(), &[b'a', 0, 0x44, 0x72]);
+}
+
+#[rstest]
+#[case::empty_response(&[0, 0, 0, 0])]
+#[case::populated_response(&[14, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, b'a', 0])]
+fn directory_response_leaves_following_message_untouched(#[case] response: &[u8]) {
+    // oracle: spec MS-RDPEFS §2.2.3.4.10; optional padding must not consume a following message.
+    let following = [0x72, 0x44, 0x43, 0x49, 1, 0, 0, 0];
+    let mut wire = response.to_vec();
+    wire.extend_from_slice(&following);
+    let mut src = ReadCursor::new(&wire);
+    ClientDriveQueryDirectoryResponse::decode_for_class(
+        FileInformationClassLevel::FILE_NAMES_INFORMATION,
+        some_device_io_response(),
+        &mut src,
+    )
+    .unwrap();
+    assert_eq!(src.remaining(), &following);
+}
+
+#[rstest]
+#[case::empty_response(&[0, 0, 0, 0, 0xa5])]
+#[case::populated_response(&[14, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, b'a', 0, 0xa5])]
+fn directory_response_ignores_optional_padding_value(#[case] wire: &[u8]) {
+    // oracle: spec MS-RDPEFS §2.2.3.4.10; the optional one-byte field is unused and must be ignored.
+    let mut src = ReadCursor::new(wire);
+    ClientDriveQueryDirectoryResponse::decode_for_class(
+        FileInformationClassLevel::FILE_NAMES_INFORMATION,
+        some_device_io_response(),
+        &mut src,
+    )
+    .unwrap();
+    assert!(src.is_empty());
+}
+
+#[test]
+fn directory_response_rejects_truncated_declared_buffer() {
+    // oracle: spec MS-RDPEFS §2.2.3.4.10; all Length bytes must be available.
+    let wire = [16, 0, 0, 0, 0, 0];
+    assert!(
+        ClientDriveQueryDirectoryResponse::decode_for_class(
+            FileInformationClassLevel::FILE_NAMES_INFORMATION,
+            some_device_io_response(),
+            &mut ReadCursor::new(&wire),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn directory_response_rejects_trailing_non_directory_data() {
+    // oracle: reference FreeRDP/FreeRDP@511444a65e7aa2f537c5e531fa68157a50c1bd4d:channels/drive/client/drive_file.c.
+    // A single RDP FileBasicInformation is 36 bytes, not a chain.
+    let records = [0; 37];
+    let wire = directory_response_wire(&records);
+    assert!(
+        ClientDriveQueryDirectoryResponse::decode_for_class(
+            FileInformationClassLevel::FILE_BASIC_INFORMATION,
+            some_device_io_response(),
+            &mut ReadCursor::new(&wire),
+        )
+        .is_err()
+    );
+}
+
+#[rstest]
+#[case::directory(FileInformationClassLevel::FILE_DIRECTORY_INFORMATION, &[0; 63])]
+#[case::full_directory(FileInformationClassLevel::FILE_FULL_DIRECTORY_INFORMATION, &[0; 67])]
+#[case::both_directory(FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION, &[0; 92])]
+#[case::names(FileInformationClassLevel::FILE_NAMES_INFORMATION, &[0; 11])]
+fn directory_response_rejects_truncated_class_header(
+    #[case] class: FileInformationClassLevel,
+    #[case] records: &[u8],
+) {
+    // oracle: spec MS-FSCC §2.4 directory classes and the RDP header sizes in FreeRDP serialization.
+    // oracle: reference FreeRDP/FreeRDP@511444a65e7aa2f537c5e531fa68157a50c1bd4d:channels/drive/client/drive_file.c.
+    let wire = directory_response_wire(records);
+    assert!(
+        ClientDriveQueryDirectoryResponse::decode_for_class(
+            class,
+            some_device_io_response(),
+            &mut ReadCursor::new(&wire),
+        )
+        .is_err()
+    );
+}
+
+#[rstest]
+#[case::mixed_classes(vec![
+    FileNamesInformation::new("a".to_owned()).into(),
+    FileAllocationInformation { allocation_size: 1 }.into(),
+])]
+#[case::non_directory_chain(vec![
+    FileAllocationInformation { allocation_size: 1 }.into(),
+    FileAllocationInformation { allocation_size: 2 }.into(),
+])]
+fn directory_encoder_rejects_nonhomogeneous_directory_chains(#[case] entries: Vec<FileInformationClass>) {
+    // oracle: spec MS-RDPEFS §2.2.3.4.10 and MS-FSCC §2.4; chained records share one directory class.
+    let response = ClientDriveQueryDirectoryResponse {
+        device_io_reply: some_device_io_response(),
+        entries,
+    };
+    let mut encoded = vec![0; response.size()];
+    assert!(response.encode(&mut WriteCursor::new(&mut encoded)).is_err());
+}
+
+#[rstest]
+#[case::odd(1)]
+#[case::outside_short_name_buffer(26)]
+#[case::negative(255)]
+fn directory_response_rejects_invalid_short_name_lengths(#[case] short_name_length: u8) {
+    // oracle: spec MS-FSCC §2.4.8; ShortNameLength counts UTF-16 bytes in a 24-byte field and is nonnegative.
+    let mut records = directory_metadata_wire(0, 7);
+    records.extend_from_slice(&[0, 0, 0, 0, short_name_length]);
+    records.extend_from_slice(&[0; 24]);
+    records.extend_from_slice(&[b'a', 0]);
+    let wire = directory_response_wire(&records);
+    assert!(
+        ClientDriveQueryDirectoryResponse::decode_for_class(
+            FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION,
+            some_device_io_response(),
+            &mut ReadCursor::new(&wire),
+        )
+        .is_err()
+    );
 }
 
 proptest::proptest! {
+    // oracle: property round-trip.
+    #[test]
+    fn directory_names_round_trip_without_losing_records(
+        names in proptest::collection::vec("[a-zé𝄞]{1,12}", 0..24),
+    ) {
+        let response = ClientDriveQueryDirectoryResponse {
+            device_io_reply: some_device_io_response(),
+            entries: names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| {
+                    FileInformationClass::Names(FileNamesInformation {
+                        next_entry_offset: u32::MAX,
+                        file_index: u32::try_from(index).unwrap(),
+                        file_name: name.clone(),
+                    })
+                })
+                .collect(),
+        };
+        let mut encoded = vec![0xa5; response.size()];
+        let mut dst = WriteCursor::new(&mut encoded);
+        response.encode(&mut dst).unwrap();
+        proptest::prop_assert_eq!(dst.pos(), response.size());
+        let mut src = ReadCursor::new(&encoded[12..]);
+        let decoded = ClientDriveQueryDirectoryResponse::decode_for_class(
+            FileInformationClassLevel::FILE_NAMES_INFORMATION,
+            some_device_io_response(),
+            &mut src,
+        ).unwrap();
+        proptest::prop_assert!(src.is_empty());
+        proptest::prop_assert_eq!(decoded.entries.len(), names.len());
+        for (index, (entry, name)) in decoded.entries.iter().zip(&names).enumerate() {
+            let FileInformationClass::Names(entry) = entry else {
+                return Err(proptest::test_runner::TestCaseError::fail("expected names information"));
+            };
+            proptest::prop_assert_eq!(&entry.file_name, name);
+            proptest::prop_assert_eq!(entry.file_index, u32::try_from(index).unwrap());
+        }
+    }
+
     // oracle: property round-trip
     #[test]
     fn volume_fields_preserve_units(units in proptest::collection::vec(0..=u16::MAX, 0..100)) {
@@ -3200,7 +3630,7 @@ fn drive_query_directory_completion_round_trips() {
     let completion = encode_vec(&RdpdrPdu::ClientDriveQueryDirectoryResponse(
         ClientDriveQueryDirectoryResponse {
             device_io_reply: some_completion(1, completion_id),
-            buffer: None,
+            entries: Vec::new(),
         },
     ))
     .unwrap();

@@ -470,7 +470,7 @@ impl RdpdrBackend for WindowsDownloadSink {
             ServerDriveIoRequest::ServerDriveQueryDirectoryRequest(request) => {
                 RdpdrPdu::ClientDriveQueryDirectoryResponse(ClientDriveQueryDirectoryResponse {
                     device_io_reply: DeviceIoResponse::new(request.device_io_request, NtStatus::ACCESS_DENIED),
-                    buffer: None,
+                    entries: Vec::new(),
                 })
             }
             ServerDriveIoRequest::ServerDriveNotifyChangeDirectoryRequest(request) => {

@@ -1479,7 +1479,7 @@ fn directory_response(
     Ok(vec![SvcMessage::from(RdpdrPdu::ClientDriveQueryDirectoryResponse(
         ClientDriveQueryDirectoryResponse {
             device_io_reply: DeviceIoResponse::new(io, status),
-            buffer,
+            entries: buffer.into_iter().collect(),
         },
     ))])
 }
