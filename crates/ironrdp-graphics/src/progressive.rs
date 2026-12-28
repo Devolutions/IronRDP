@@ -63,7 +63,6 @@ pub const TILE_DIM: u16 = 64;
 /// Bytes per pixel of decoded RGBA tile output.
 pub const TILE_BYTES_PER_PIXEL: usize = 4;
 
-type DecDwtQ = [[i16; COEFFICIENTS_PER_COMPONENT]; 3];
 type SubBandDiffingTileKey = (u16, u16, u16);
 
 /// Number of subbands in a 3-level DWT decomposition.
@@ -1158,6 +1157,8 @@ struct FirstPassOptions {
     quant_idx: [u8; 3],
     quality: u8,
     use_reduce_extrapolate: bool,
+    /// Whether the pass adds to the coefficients the tile has.
+    is_difference: bool,
 }
 
 impl TileState {
@@ -1215,36 +1216,31 @@ impl TileState {
         quality: u8,
         use_reduce_extrapolate: bool,
     ) -> Result<(), RlgrError> {
-        self.decode_first_with_difference(
-            component_data,
+        let values = FirstPassValues::decode(&component_data)?;
+        self.apply_first_pass(
+            &values,
             base_quants,
             prog_quants,
-            None,
             FirstPassOptions {
                 quant_idx,
                 quality,
                 use_reduce_extrapolate,
+                is_difference: false,
             },
-        )
+        );
+        Ok(())
     }
 
-    /// Decode a first pass and add difference-tile deltas to a retained DWT
-    /// reference.
-    fn decode_first_with_difference(
+    fn apply_first_pass(
         &mut self,
-        component_data: [&[u8]; 3],
+        values: &FirstPassValues,
         base_quants: [&ComponentCodecQuant; 3],
         prog_quants: [ComponentCodecQuant; 3],
-        reference: Option<&DecDwtQ>,
         options: FirstPassOptions,
-    ) -> Result<(), RlgrError> {
-        // INVARIANT: Everything that can fail comes before the first change to the tile.
-        let values = FirstPassValues::decode(&component_data)?;
-
+    ) {
         for (c, component) in self.components.iter_mut().enumerate() {
-            match reference {
-                Some(reference) => *component.coefficients_mut() = reference[c],
-                None => component.clear(),
+            if !options.is_difference {
+                component.clear();
             }
             component.apply_first_pass(values.component(c), &prog_quants[c], options.use_reduce_extrapolate);
         }
@@ -1254,10 +1250,8 @@ impl TileState {
         self.quant_idx = options.quant_idx;
         self.base_quant = [*base_quants[0], *base_quants[1], *base_quants[2]];
         self.use_reduce_extrapolate = options.use_reduce_extrapolate;
-        self.is_difference = reference.is_some();
+        self.is_difference = options.is_difference;
         self.prog_quant = prog_quants;
-
-        Ok(())
     }
 
     /// Decode an upgrade-pass tile (TILE_UPGRADE).
@@ -1418,6 +1412,14 @@ impl SurfaceTiles {
         }
     }
 
+    /// The decoded tiles, with the keys that difference tiles find them under.
+    fn into_references(self, surface_id: u16) -> impl Iterator<Item = (SubBandDiffingTileKey, Box<TileState>)> {
+        let keys = (0..self.tiles_high)
+            .flat_map(move |y_idx| (0..self.tiles_wide).map(move |x_idx| (surface_id, x_idx, y_idx)));
+        keys.zip(self.tiles)
+            .filter_map(|(key, tile)| Some((key, tile.filter(|tile| tile.pass != 0)?)))
+    }
+
     fn tile_index(&self, x_idx: u16, y_idx: u16) -> Option<usize> {
         if x_idx >= self.tiles_wide || y_idx >= self.tiles_high {
             return None;
@@ -1574,7 +1576,10 @@ fn charge_region_clipping_work(used: &mut usize, units: usize) -> Result<(), Pro
 /// ```
 pub struct ProgressiveDecoder {
     surfaces: BTreeMap<u16, SurfaceTiles>,
-    references: BTreeMap<SubBandDiffingTileKey, Box<DecDwtQ>>,
+    /// Tiles of discarded tile grids, for the difference tiles that can still refer to them.
+    ///
+    /// INVARIANT: A tile that `surfaces` holds decoded isn't here too, because it is its own reference.
+    references: BTreeMap<SubBandDiffingTileKey, Box<TileState>>,
     frame_tiles: BTreeMap<u16, BTreeSet<(u16, u16)>>,
     frame_active: bool,
     /// Preserves `ProgressiveDecoder`'s public `UnwindSafe` and `RefUnwindSafe` auto-traits for semver compatibility.
@@ -1674,7 +1679,9 @@ impl ProgressiveDecoder {
         let expected_high = surface_height.div_ceil(TILE_DIM);
         let surface_resized = surface.tiles_wide != expected_wide || surface.tiles_high != expected_high;
         if surface_resized {
-            *surface = SurfaceTiles::new(surface_width, surface_height, false)?;
+            let resized = SurfaceTiles::new(surface_width, surface_height, false)?;
+            let discarded = core::mem::replace(surface, resized);
+            references.extend(discarded.into_references(surface_id));
         }
 
         let frame_tiles = all_frame_tiles.entry(surface_id).or_default();
@@ -1908,7 +1915,9 @@ impl ProgressiveDecoder {
 
     /// Reset tile state while retaining surface sub-band references and executor.
     pub fn reset(&mut self) {
-        self.surfaces.clear();
+        for (surface_id, surface) in core::mem::take(&mut self.surfaces) {
+            self.references.extend(surface.into_references(surface_id));
+        }
         self.frame_tiles.clear();
         self.frame_active = false;
     }
@@ -1923,7 +1932,7 @@ impl ProgressiveDecoder {
 /// Restores checked-out tile state and sub-band references if [`TileExecutor::run`] unwinds.
 struct RestoreTileJobs<'a, 'b> {
     surface: &'a mut SurfaceTiles,
-    references: &'a mut BTreeMap<SubBandDiffingTileKey, Box<DecDwtQ>>,
+    references: &'a mut BTreeMap<SubBandDiffingTileKey, Box<TileState>>,
     surface_id: u16,
     jobs: Vec<TileJob<'b>>,
 }
@@ -2038,7 +2047,7 @@ pub struct TileJob<'a> {
     /// Index of the tile in [`SurfaceTiles::tiles`].
     tile_index: usize,
     tile_state: Option<Box<TileState>>,
-    reference: Option<Box<DecDwtQ>>,
+    reference: Option<Box<TileState>>,
     /// The tile blocks of the REGION that name this tile, in wire order.
     passes: Vec<TilePass<'a>>,
     quant_vals: &'a [ComponentCodecQuant],
@@ -2091,15 +2100,10 @@ impl TileJob<'_> {
     }
 }
 
-fn update_reference(reference: &mut Option<Box<DecDwtQ>>, tile_state: &TileState) {
-    let reference = reference.get_or_insert_with(|| Box::new([[0; COEFFICIENTS_PER_COMPONENT]; 3]));
-    for (reference, component) in reference.iter_mut().zip(&tile_state.components) {
-        *reference = component.coefficients;
-    }
-}
-
-/// Decode one tile block into the tile's state and sub-band reference.
+/// Decode one tile block into the tile's state.
 ///
+/// A difference tile adds to the coefficients the tile has, or else to those of `reference_slot`, which becomes the
+/// tile then.
 /// Returns whether the block changed the tile's coefficients.
 #[expect(
     clippy::similar_names,
@@ -2107,7 +2111,7 @@ fn update_reference(reference: &mut Option<Box<DecDwtQ>>, tile_state: &TileState
 )]
 fn decode_tile_block(
     tile_state_slot: &mut Option<Box<TileState>>,
-    reference_slot: &mut Option<Box<DecDwtQ>>,
+    reference_slot: &mut Option<Box<TileState>>,
     tile_block: &ironrdp_pdu::codecs::rfx::progressive::ProgressiveTile<'_>,
     quant_vals: &[ComponentCodecQuant],
     prog_quant_vals: &[ProgressiveCodecQuant],
@@ -2148,21 +2152,15 @@ fn decode_tile_block(
                 [pq.y_quant, pq.cb_quant, pq.cr_quant],
                 tile.quality,
             )?;
-            update_reference(reference_slot, tile_state);
             return Ok(true);
         }
     };
 
     let is_difference = flags & TILE_FLAG_DIFFERENCE != 0;
-    let reference = if is_difference {
-        Some(
-            reference_slot
-                .as_deref()
-                .ok_or(ProgressiveDecodeError::MissingTileReference { x_idx, y_idx })?,
-        )
-    } else {
-        None
-    };
+    let needs_reference = is_difference && tile_state_slot.as_ref().is_none_or(|tile| tile.pass == 0);
+    if needs_reference && reference_slot.is_none() {
+        return Err(ProgressiveDecodeError::MissingTileReference { x_idx, y_idx });
+    }
     let tile_state = tile_state_slot.get_or_insert_with(|| TileState::boxed(use_reduce_extrapolate));
 
     let [q_y, q_cb, q_cr] = quant_idx.map(usize::from);
@@ -2182,18 +2180,24 @@ fn decode_tile_block(
         }
     };
 
-    tile_state.decode_first_with_difference(
-        data,
+    // Everything that can fail comes before the first change to the retained state.
+    let values = FirstPassValues::decode(&data)?;
+    if let Some(reference) = reference_slot.take()
+        && needs_reference
+    {
+        *tile_state = reference;
+    }
+    tile_state.apply_first_pass(
+        &values,
         [&quant_vals[q_y], &quant_vals[q_cb], &quant_vals[q_cr]],
         prog_quants,
-        reference,
         FirstPassOptions {
             quant_idx,
             quality: effective_quality,
             use_reduce_extrapolate,
+            is_difference,
         },
-    )?;
-    update_reference(reference_slot, tile_state);
+    );
     Ok(true)
 }
 
@@ -2212,9 +2216,18 @@ impl Default for ProgressiveDecoder {
 mod tests {
     use super::*;
 
+    type DecDwtQ = [[i16; COEFFICIENTS_PER_COMPONENT]; 3];
+
     /// The coefficients of a tile's three components.
     fn coefficients_of(tile: &TileState) -> DecDwtQ {
         tile.components.each_ref().map(|component| *component.coefficients())
+    }
+
+    /// The coefficients that a difference tile at a position of surface 1 would add to.
+    fn reference_of(decoder: &ProgressiveDecoder, x_idx: u16, y_idx: u16) -> Option<DecDwtQ> {
+        let tile = decoder.surfaces.get(&1).and_then(|surface| surface.get(x_idx, y_idx));
+        let reference = decoder.references.get(&(1, x_idx, y_idx)).map(Box::as_ref);
+        tile.filter(|tile| tile.pass != 0).or(reference).map(coefficients_of)
     }
 
     fn minimal_progressive_stream(include_context: bool) -> Vec<u8> {
@@ -2649,15 +2662,11 @@ mod tests {
         let result = decoder.decode_bitmap(1, 1, 64, 64, &simple_tile_stream(0, [64, -16, 24], true));
         assert!(result.is_ok());
         assert_eq!(decoder.surfaces.len(), 1);
-        assert_eq!(decoder.references.len(), 1);
-        let reference = **decoder
-            .references
-            .get(&(1, 0, 0))
-            .expect("original tile reference should be retained");
+        let reference = reference_of(&decoder, 0, 0).expect("original tile reference should be retained");
 
         decoder.reset();
         assert!(decoder.surfaces.is_empty());
-        assert_eq!(decoder.references.get(&(1, 0, 0)).map(Box::as_ref), Some(&reference));
+        assert_eq!(reference_of(&decoder, 0, 0), Some(reference));
 
         assert!(
             decoder
@@ -3846,10 +3855,16 @@ mod tests {
         encode_progressive_stream(&blocks).expect("synthetic progressive stream should encode")
     }
 
+    #[expect(clippy::similar_names, reason = "Cb and Cr are standard YCbCr component names")]
     fn simple_tile_stream(flags: u8, components: [i16; 3], include_context: bool) -> Vec<u8> {
+        let [y_data, cb_data, cr_data] = components.map(encode_full_quality_component);
+        simple_tile_data_stream(flags, [&y_data, &cb_data, &cr_data], include_context)
+    }
+
+    #[expect(clippy::similar_names, reason = "Cb and Cr are standard YCbCr component names")]
+    fn simple_tile_data_stream(flags: u8, [y_data, cb_data, cr_data]: [&[u8]; 3], include_context: bool) -> Vec<u8> {
         use ironrdp_pdu::codecs::rfx::progressive::{ProgressiveTile, TileSimple};
 
-        let component_data = components.map(encode_full_quality_component);
         progressive_tile_stream(
             include_context,
             vec![ComponentCodecQuant::LOSSLESS],
@@ -3861,9 +3876,9 @@ mod tests {
                 x_idx: 0,
                 y_idx: 0,
                 flags,
-                y_data: &component_data[0],
-                cb_data: &component_data[1],
-                cr_data: &component_data[2],
+                y_data,
+                cb_data,
+                cr_data,
                 tail_data: &[],
             }),
         )
@@ -4093,10 +4108,7 @@ mod tests {
             .expect("summed first-pass tile should decode");
 
         assert_eq!(accumulated[0].pixels, summed[0].pixels);
-        assert_eq!(
-            decoder.references.get(&(1, 0, 0)),
-            summed_decoder.references.get(&(1, 0, 0))
-        );
+        assert_eq!(reference_of(&decoder, 0, 0), reference_of(&summed_decoder, 0, 0));
         assert!(
             decoder
                 .surfaces
@@ -4136,10 +4148,7 @@ mod tests {
             .expect("standalone replacement tile should decode");
 
         assert_eq!(replacement[0].pixels, standalone[0].pixels);
-        assert_eq!(
-            decoder.references.get(&(1, 0, 0)),
-            standalone_decoder.references.get(&(1, 0, 0))
-        );
+        assert_eq!(reference_of(&decoder, 0, 0), reference_of(&standalone_decoder, 0, 0));
         assert!(
             !decoder
                 .surfaces
@@ -4197,10 +4206,7 @@ mod tests {
                 &first_tile_stream(0, &original_data, base_quant, progressive_quant, true),
             )
             .expect("original first-pass tile should decode");
-        let initial_reference = **decoder
-            .references
-            .get(&(1, 0, 0))
-            .expect("original tile should retain a reference");
+        let initial_reference = reference_of(&decoder, 0, 0).expect("original tile should retain a reference");
         let raw_data = [0xFF; 8];
         decoder
             .decode_bitmap(
@@ -4217,10 +4223,7 @@ mod tests {
                 ),
             )
             .expect("upgrade tile should decode");
-        let upgraded_reference = **decoder
-            .references
-            .get(&(1, 0, 0))
-            .expect("upgrade should update the retained reference");
+        let upgraded_reference = reference_of(&decoder, 0, 0).expect("upgrade should update the retained reference");
         assert_ne!(upgraded_reference[0][4032], initial_reference[0][4032]);
 
         decoder
@@ -4238,10 +4241,8 @@ mod tests {
                 ),
             )
             .expect("difference first-pass tile should decode");
-        let updated_reference = decoder
-            .references
-            .get(&(1, 0, 0))
-            .expect("difference tile should update the retained reference");
+        let updated_reference =
+            reference_of(&decoder, 0, 0).expect("difference tile should update the retained reference");
 
         let mut delta = TileState::new();
         delta
@@ -4309,10 +4310,7 @@ mod tests {
                     &first_tile_stream(0, &first_data, base_quant, progressive_quant, true),
                 )
                 .expect("first-pass tile should decode");
-            let first_reference = **decoder
-                .references
-                .get(&(1, 0, 0))
-                .expect("first-pass tile should retain a reference");
+            let first_reference = reference_of(&decoder, 0, 0).expect("first-pass tile should retain a reference");
 
             // Windows opens a new codec context and deletes the old one while the
             // tile is still being refined.
@@ -4370,13 +4368,10 @@ mod tests {
         decoder
             .decode_bitmap(1, 7, 64, 64, &simple_tile_stream(0, original_components, true))
             .expect("original tile should decode");
-        let reference = **decoder
-            .references
-            .get(&(1, 0, 0))
-            .expect("original tile reference should be retained");
+        let reference = reference_of(&decoder, 0, 0).expect("original tile reference should be retained");
 
         decoder.delete_context(1, 7);
-        assert!(decoder.references.contains_key(&(1, 0, 0)));
+        assert!(reference_of(&decoder, 0, 0).is_some());
 
         decoder
             .decode_bitmap(
@@ -4408,10 +4403,10 @@ mod tests {
             }
         }
 
-        assert_eq!(decoder.references.get(&(1, 0, 0)).map(Box::as_ref), Some(&updated));
+        assert_eq!(reference_of(&decoder, 0, 0), Some(updated));
 
         decoder.delete_surface(1);
-        assert!(!decoder.references.contains_key(&(1, 0, 0)));
+        assert!(reference_of(&decoder, 0, 0).is_none());
         assert!(matches!(
             decoder.decode_bitmap(
                 1,
@@ -4434,15 +4429,12 @@ mod tests {
         decoder
             .decode_bitmap(1, 7, 64, 64, &simple_tile_stream(0, original_components, true))
             .expect("original tile should decode");
-        let reference = **decoder
-            .references
-            .get(&(1, 0, 0))
-            .expect("original tile reference should be retained");
+        let reference = reference_of(&decoder, 0, 0).expect("original tile reference should be retained");
 
         decoder
             .decode_bitmap(1, 7, 128, 64, &minimal_progressive_stream(true))
             .expect("resized surface should decode");
-        assert_eq!(decoder.references.get(&(1, 0, 0)).map(Box::as_ref), Some(&reference));
+        assert_eq!(reference_of(&decoder, 0, 0), Some(reference));
 
         decoder
             .decode_bitmap(
@@ -4455,10 +4447,7 @@ mod tests {
             .expect("difference tile should decode after resizing");
 
         let expected_delta = decode_full_quality_components(difference_components);
-        let updated = decoder
-            .references
-            .get(&(1, 0, 0))
-            .expect("difference tile should update the retained reference");
+        let updated = reference_of(&decoder, 0, 0).expect("difference tile should update the retained reference");
         for ((updated_component, reference_component), delta_component) in
             updated.iter().zip(reference.iter()).zip(expected_delta.iter())
         {
@@ -4493,95 +4482,52 @@ mod tests {
 
     #[test]
     fn failed_difference_tile_keeps_retained_state() {
-        let original_data = [64, -16, 24].map(encode_full_quality_component);
+        // oracle: mutant the first components of a tile changed before a later one fails to decode
         let difference_data = [7, -3, 5].map(encode_full_quality_component);
-        let mut state = TileState::new();
-        let base_quants = [&ComponentCodecQuant::LOSSLESS; 3];
-        let prog_quants = [ComponentCodecQuant::LOSSLESS; 3];
-
-        state
-            .decode_first(
-                [&original_data[0], &original_data[1], &original_data[2]],
-                base_quants,
-                prog_quants,
-                [0; 3],
-                0xFF,
+        let difference = |cr_data| {
+            simple_tile_data_stream(
+                TILE_FLAG_DIFFERENCE,
+                [&difference_data[0], &difference_data[1], cr_data],
                 false,
             )
-            .expect("original tile should decode");
+        };
+        let delta = decode_full_quality_components([7, -3, 5]);
 
-        let components = state.components.clone();
-        let coefficients = coefficients_of(&state);
-        let prog_quant = state.prog_quant;
-        let quant_idx = state.quant_idx;
-        let base_quant = state.base_quant;
-        let pass = state.pass;
-        let is_difference = state.is_difference;
-        let quality = state.quality;
-        let use_reduce_extrapolate = state.use_reduce_extrapolate;
+        // The tile adds to its own coefficients, or to those it had before the reset.
+        for reset in [false, true] {
+            let mut decoder = ProgressiveDecoder::new();
+            decoder
+                .decode_bitmap(1, 7, 64, 64, &simple_tile_stream(0, [64, -16, 24], true))
+                .expect("original tile should decode");
+            if reset {
+                decoder.reset();
+            }
+            let retained = reference_of(&decoder, 0, 0).expect("original tile should be retained");
 
-        assert!(
-            state
-                .decode_first_with_difference(
-                    [&difference_data[0], &difference_data[1], &[]],
-                    base_quants,
-                    prog_quants,
-                    Some(&coefficients),
-                    FirstPassOptions {
-                        quant_idx: [0; 3],
-                        quality: 0xFF,
-                        use_reduce_extrapolate: false,
-                    },
-                )
-                .is_err(),
-            "invalid difference payload should fail"
-        );
+            assert!(
+                matches!(
+                    decoder.decode_bitmap(1, 7, 64, 64, &difference(&[])),
+                    Err(ProgressiveDecodeError::Rlgr(RlgrError::EmptyTile))
+                ),
+                "invalid difference payload should fail"
+            );
+            assert_eq!(reference_of(&decoder, 0, 0), Some(retained));
+            let tile = decoder
+                .surfaces
+                .get(&1)
+                .and_then(|surface| surface.get(0, 0))
+                .expect("the surface should have a tile");
+            assert_eq!(tile.pass, u16::from(!reset));
+            assert!(!tile.is_difference);
 
-        assert_eq!(state.components, components);
-        assert_eq!(state.prog_quant, prog_quant);
-        assert_eq!(state.quant_idx, quant_idx);
-        assert_eq!(state.base_quant, base_quant);
-        assert_eq!(state.pass, pass);
-        assert_eq!(state.is_difference, is_difference);
-        assert_eq!(state.quality, quality);
-        assert_eq!(state.use_reduce_extrapolate, use_reduce_extrapolate);
-
-        let mut delta = TileState::new();
-        delta
-            .decode_first(
-                [&difference_data[0], &difference_data[1], &difference_data[2]],
-                base_quants,
-                prog_quants,
-                [0; 3],
-                0xFF,
-                false,
-            )
-            .expect("valid difference payload should decode");
-        state
-            .decode_first_with_difference(
-                [&difference_data[0], &difference_data[1], &difference_data[2]],
-                base_quants,
-                prog_quants,
-                Some(&coefficients),
-                FirstPassOptions {
-                    quant_idx: [0; 3],
-                    quality: 0xFF,
-                    use_reduce_extrapolate: false,
-                },
-            )
-            .expect("difference tile after failed decode should use retained state");
-
-        for ((updated_component, retained_component), delta_component) in coefficients_of(&state)
-            .iter()
-            .zip(coefficients.iter())
-            .zip(coefficients_of(&delta).iter())
-        {
-            for ((updated, retained), delta) in updated_component
-                .iter()
-                .zip(retained_component.iter())
-                .zip(delta_component.iter())
-            {
-                assert_eq!(*updated, retained.saturating_add(*delta));
+            decoder
+                .decode_bitmap(1, 7, 64, 64, &difference(&difference_data[2]))
+                .expect("difference tile after failed decode should use retained state");
+            let updated = reference_of(&decoder, 0, 0).expect("difference tile should be retained");
+            for ((updated, retained), delta) in updated.iter().zip(&retained).zip(&delta) {
+                for ((updated, retained), delta) in updated.iter().zip(retained).zip(delta) {
+                    assert_eq!(*updated, retained.saturating_add(*delta));
+                }
             }
         }
     }
@@ -4638,9 +4584,23 @@ mod tests {
         }
     }
 
+    fn assert_tiles_equal(case: &str, a: &TileState, b: &TileState) {
+        assert_eq!(a.components, b.components, "{case}");
+        assert_eq!(a.prog_quant, b.prog_quant, "{case}");
+        assert_eq!(a.quant_idx, b.quant_idx, "{case}");
+        assert_eq!(a.base_quant, b.base_quant, "{case}");
+        assert_eq!(a.pass, b.pass, "{case}");
+        assert_eq!(a.is_difference, b.is_difference, "{case}");
+        assert_eq!(a.quality, b.quality, "{case}");
+        assert_eq!(a.use_reduce_extrapolate, b.use_reduce_extrapolate, "{case}");
+    }
+
     fn assert_decoders_equal(case: &str, left: &ProgressiveDecoder, right: &ProgressiveDecoder) {
         assert_eq!(left.frame_tiles, right.frame_tiles, "{case}");
-        assert_eq!(left.references, right.references, "{case}");
+        assert!(left.references.keys().eq(right.references.keys()), "{case}");
+        for (a, b) in left.references.values().zip(right.references.values()) {
+            assert_tiles_equal(case, a, b);
+        }
         assert_eq!(left.surfaces.len(), right.surfaces.len(), "{case}");
         for ((id_l, surf_l), (id_r, surf_r)) in left.surfaces.iter().zip(right.surfaces.iter()) {
             assert_eq!(id_l, id_r, "{case}");
@@ -4651,14 +4611,7 @@ mod tests {
                 match (slot_l, slot_r) {
                     (None, None) => {}
                     (Some(a), Some(b)) => {
-                        assert_eq!(a.components, b.components, "{case}");
-                        assert_eq!(a.prog_quant, b.prog_quant, "{case}");
-                        assert_eq!(a.quant_idx, b.quant_idx, "{case}");
-                        assert_eq!(a.base_quant, b.base_quant, "{case}");
-                        assert_eq!(a.pass, b.pass, "{case}");
-                        assert_eq!(a.is_difference, b.is_difference, "{case}");
-                        assert_eq!(a.quality, b.quality, "{case}");
-                        assert_eq!(a.use_reduce_extrapolate, b.use_reduce_extrapolate, "{case}");
+                        assert_tiles_equal(case, a, b);
                     }
                     _ => panic!("{case}: tile state presence mismatch between decoders"),
                 }
@@ -4979,8 +4932,8 @@ mod tests {
         decoder
             .decode_bitmap(1, 0, 256, 64, &frame1)
             .expect("payload should decode");
-        let reference_before = **decoder.references.get(&(1, 0, 0)).expect("tile (0, 0) reference");
-        let reference_after = **decoder.references.get(&(1, 2, 0)).expect("tile (2, 0) reference");
+        let reference_before = reference_of(&decoder, 0, 0).expect("tile (0, 0) reference");
+        let reference_after = reference_of(&decoder, 2, 0).expect("tile (2, 0) reference");
 
         let error = decoder
             .decode_bitmap(1, 0, 256, 64, &frame2_with_errors)
@@ -4992,13 +4945,13 @@ mod tests {
             ProgressiveDecodeError::InvalidQuantIndex { index: 5, table_len: 0 }
         ));
         assert_ne!(
-            decoder.references.get(&(1, 0, 0)).map(Box::as_ref),
-            Some(&reference_before),
+            reference_of(&decoder, 0, 0),
+            Some(reference_before),
             "the tile block before the failing one is decoded"
         );
         assert_eq!(
-            decoder.references.get(&(1, 2, 0)).map(Box::as_ref),
-            Some(&reference_after),
+            reference_of(&decoder, 2, 0),
+            Some(reference_after),
             "the tile block after the failing one is not decoded"
         );
     }
@@ -5014,8 +4967,8 @@ mod tests {
             decoder
                 .decode_bitmap(1, 0, 256, 64, &frame1)
                 .expect("payload should decode");
-            let reference_before = **decoder.references.get(&(1, 0, 0)).expect("tile (0, 0) reference");
-            let reference_after = **decoder.references.get(&(1, 2, 0)).expect("tile (2, 0) reference");
+            let reference_before = reference_of(decoder, 0, 0).expect("tile (0, 0) reference");
+            let reference_after = reference_of(decoder, 2, 0).expect("tile (2, 0) reference");
 
             let error = decoder
                 .decode_bitmap(1, 0, 256, 64, &frame2_with_errors)
@@ -5030,13 +4983,13 @@ mod tests {
                 "{case}"
             );
             assert_ne!(
-                decoder.references.get(&(1, 0, 0)).map(Box::as_ref),
-                Some(&reference_before),
+                reference_of(decoder, 0, 0),
+                Some(reference_before),
                 "{case}: the tile block before the failing ones is decoded"
             );
             assert_ne!(
-                decoder.references.get(&(1, 2, 0)).map(Box::as_ref),
-                Some(&reference_after),
+                reference_of(decoder, 2, 0),
+                Some(reference_after),
                 "{case}: the tile block between the failing ones is decoded"
             );
         }
@@ -5116,8 +5069,8 @@ mod tests {
         // oracle: mutant checked-out tile state or sub-band references dropped when TileExecutor::run unwinds
         assert!(unwind.is_err());
 
-        assert!(decoder.references.contains_key(&(1, 0, 0)));
-        assert!(decoder.references.contains_key(&(1, 2, 0)));
+        assert!(reference_of(&decoder, 0, 0).is_some());
+        assert!(reference_of(&decoder, 2, 0).is_some());
         // oracle: spec MS-RDPEGFX §3.3.1.3 (retained sub-band diffing tile contexts persist across frames)
         assert!(
             decoder.decode_bitmap(1, 0, 256, 64, &frame3).is_ok(),
