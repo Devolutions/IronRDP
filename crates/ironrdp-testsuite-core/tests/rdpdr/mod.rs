@@ -2822,6 +2822,9 @@ struct TrackingServerBackend {
     removed: Vec<u32>,
     reinitialized: Vec<u32>,
     client_name: Option<String>,
+    client_version: Option<(u16, u16)>,
+    client_versions: Vec<(u16, u16)>,
+    device_announce_versions: Vec<Option<(u16, u16)>>,
     set_information: Vec<(DeviceIoResponse, u32)>,
     reads: Vec<(u32, Vec<u8>)>,
     completions: Vec<&'static str>,
@@ -2851,7 +2854,13 @@ impl RdpdrServerBackend for TrackingServerBackend {
         self.max_message_size
     }
 
+    fn on_client_announce(&mut self, version_major: u16, version_minor: u16) {
+        self.client_version = Some((version_major, version_minor));
+        self.client_versions.push((version_major, version_minor));
+    }
+
     fn on_device_announce(&mut self, devices: &[DeviceAnnounceHeader]) -> Vec<(u32, bool)> {
+        self.device_announce_versions.push(self.client_version);
         devices
             .iter()
             .map(|device| {
@@ -2881,6 +2890,7 @@ impl RdpdrServerBackend for TrackingServerBackend {
 
     fn on_reinitialize(&mut self, device_ids: &[u32]) -> PduResult<()> {
         self.try_on_device_remove(device_ids)?;
+        self.client_version = None;
         self.reinitialized.extend_from_slice(device_ids);
         self.record(ChannelEvent::Reinitialized(device_ids.to_vec()));
         Ok(())
@@ -2970,13 +2980,21 @@ impl RdpdrServerBackend for TrackingServerBackend {
 /// Returns the `client_id` the server generated so callers can build further
 /// server-perspective client replies if needed.
 fn handshake_to_capability_exchange(server: &mut RdpdrServer) -> u32 {
+    handshake_to_capability_exchange_with_version(server, 1, VERSION_MINOR_RDP51)
+}
+
+fn handshake_to_capability_exchange_with_version(
+    server: &mut RdpdrServer,
+    version_major: u16,
+    version_minor: u16,
+) -> u32 {
     let started = server.start().unwrap();
     assert_eq!(started.len(), 1);
     let client_id = read_u32(&started[0].encode_unframed_pdu().unwrap()[4..]);
 
     let announce_reply = encode_vec(&RdpdrPdu::VersionAndIdPdu(VersionAndIdPdu {
-        version_major: 1,
-        version_minor: VERSION_MINOR_RDP51,
+        version_major,
+        version_minor,
         client_id,
         kind: VersionAndIdPduKind::ClientAnnounceReply,
     }))
@@ -2994,7 +3012,11 @@ fn handshake_to_capability_exchange(server: &mut RdpdrServer) -> u32 {
 }
 
 fn handshake_to_active(server: &mut RdpdrServer) -> u32 {
-    let client_id = handshake_to_capability_exchange(server);
+    handshake_to_active_with_version(server, 1, VERSION_MINOR_RDP51)
+}
+
+fn handshake_to_active_with_version(server: &mut RdpdrServer, version_major: u16, version_minor: u16) -> u32 {
+    let client_id = handshake_to_capability_exchange_with_version(server, version_major, version_minor);
     let capability_response = encode_vec(&RdpdrPdu::CoreCapability(CoreCapability {
         capabilities: vec![CapabilityMessage::new_general(0), CapabilityMessage::new_drive()],
         kind: CoreCapabilityKind::ClientCoreCapabilityResponse,
@@ -3108,6 +3130,74 @@ fn full_handshake_reaches_active_state() {
             .client_name
             .as_deref(),
         Some("test-client")
+    );
+}
+
+#[test]
+fn server_client_announce_notifies_actual_version_before_devices() {
+    let mut server = RdpdrServer::new(Box::new(TrackingServerBackend::default()));
+    server.start().unwrap();
+    let reply = encode_vec(&RdpdrPdu::VersionAndIdPdu(VersionAndIdPdu {
+        version_major: 2,
+        version_minor: 13,
+        client_id: 17,
+        kind: VersionAndIdPduKind::ClientAnnounceReply,
+    }))
+    .unwrap();
+
+    // Both version fields are present, but the incomplete ClientId makes the announcement invalid.
+    assert!(server.process(&reply[..8]).is_err());
+    let backend = server.downcast_backend::<TrackingServerBackend>().unwrap();
+    assert_eq!(backend.client_version, None);
+    assert!(backend.client_versions.is_empty());
+
+    assert!(server.process(&reply).unwrap().is_empty());
+    let backend = server.downcast_backend::<TrackingServerBackend>().unwrap();
+    assert_eq!(backend.client_version, Some((2, 13)));
+    assert_eq!(backend.client_versions, [(2, 13)]);
+
+    let name_request = encode_vec(&RdpdrPdu::ClientNameRequest(ClientNameRequest::new(
+        "test-client".to_owned(),
+        ClientNameRequestUnicodeFlag::Unicode,
+    )))
+    .unwrap();
+    server.process(&name_request).unwrap();
+    announce_drive(&mut server, 42);
+    let backend = server.downcast_backend::<TrackingServerBackend>().unwrap();
+    assert_eq!(backend.device_announce_versions, [Some((2, 13))]);
+}
+
+#[test]
+fn server_reinitialization_replaces_client_version_after_reset() {
+    let mut server = RdpdrServer::new(Box::new(TrackingServerBackend::default()));
+    handshake_to_active_with_version(&mut server, 1, 13);
+    announce_drive(&mut server, 42);
+    let lower_version = duplicate_announce_reply();
+
+    assert!(server.process(&lower_version[..8]).is_err());
+    let backend = server.downcast_backend::<TrackingServerBackend>().unwrap();
+    assert_eq!(backend.client_version, Some((1, 13)));
+    assert_eq!(backend.client_versions, [(1, 13)]);
+    assert!(backend.reinitialized.is_empty());
+
+    assert!(server.process(&lower_version).unwrap().is_empty());
+    let backend = server.downcast_backend::<TrackingServerBackend>().unwrap();
+    // on_reinitialize clears the version; notifying before that reset would leave None here.
+    assert_eq!(backend.client_version, Some((1, VERSION_MINOR_RDP51)));
+    assert_eq!(backend.client_versions, [(1, 13), (1, VERSION_MINOR_RDP51)]);
+    assert_eq!(backend.reinitialized, [42]);
+
+    let name_request = encode_vec(&RdpdrPdu::ClientNameRequest(ClientNameRequest::new(
+        "test-client".to_owned(),
+        ClientNameRequestUnicodeFlag::Unicode,
+    )))
+    .unwrap();
+    server.process(&name_request).unwrap();
+    announce_drive(&mut server, 43);
+    let backend = server.downcast_backend::<TrackingServerBackend>().unwrap();
+    assert_eq!(
+        backend.device_announce_versions,
+        [Some((1, 13)), Some((1, VERSION_MINOR_RDP51))]
     );
 }
 
@@ -3286,6 +3376,9 @@ fn server_reinitialization_propagates_backend_failure() {
     let duplicate = duplicate_announce_reply();
     assert!(server.process(&duplicate).is_err());
     assert!(server.drive_close(42, 1).is_ok());
+    let backend = server.downcast_backend::<TrackingServerBackend>().unwrap();
+    assert_eq!(backend.client_version, Some((1, VERSION_MINOR_RDP51)));
+    assert_eq!(backend.client_versions, [(1, VERSION_MINOR_RDP51)]);
 
     server
         .downcast_backend_mut::<TrackingServerBackend>()
