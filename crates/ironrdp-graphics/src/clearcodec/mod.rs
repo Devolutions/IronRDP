@@ -13,10 +13,13 @@ pub use self::vbar_cache::{FullVBar, ShortVBar, VBarCache};
 /// Glyph cache size as u16 for index arithmetic. GLYPH_CACHE_SIZE=4000 fits in u16.
 const GLYPH_CACHE_WRAP: u16 = 4_000;
 
+use core::hash::BuildHasher as _;
+use std::collections::hash_map::RandomState;
+
 use ironrdp_core::{DecodeResult, ReadCursor, invalid_field_err};
 use ironrdp_pdu::codecs::clearcodec::{
     ClearCodecBitmapStream, CompositePayload, FLAG_GLYPH_INDEX, MAX_BAND_HEIGHT, RgbRunSegment, SubcodecId, VBar,
-    decode_bands_layer, decode_residual_layer, decode_subcodec_layer, encode_residual_layer,
+    decode_bands_layer, decode_residual_layer, decode_subcodec_layer,
 };
 
 const BGR_BYTES: usize = 3;
@@ -381,7 +384,15 @@ impl Default for ClearCodecDecoder {
 pub struct ClearCodecEncoder {
     seq_number: u8,
     glyph_cache: GlyphCache,
+    /// INVARIANT: `glyph_fingerprints[i]` is the fingerprint of the glyph that `glyph_cache` holds at `i`.
+    /// Only `store_glyph` writes to either of them.
+    /// A wrong fingerprint would only cost a missed match, since `find_glyph_match` compares the pixels.
+    glyph_fingerprints: Vec<u64>,
+    /// Keyed at random for each encoder, so that no picture can be made whose glyphs all have the same fingerprint.
+    fingerprint_key: RandomState,
     next_glyph_index: u16,
+    /// The residual layer of the bitmap being encoded, kept for its allocation.
+    residual: Vec<u8>,
 }
 
 impl ClearCodecEncoder {
@@ -389,7 +400,10 @@ impl ClearCodecEncoder {
         Self {
             seq_number: 0,
             glyph_cache: GlyphCache::new(),
+            glyph_fingerprints: Vec::new(),
+            fingerprint_key: RandomState::new(),
             next_glyph_index: 0,
+            residual: Vec::new(),
         }
     }
 
@@ -408,33 +422,14 @@ impl ClearCodecEncoder {
         let w = usize::from(width);
         let h = usize::from(height);
         let pixel_count = w.saturating_mul(h);
-        let use_glyph = pixel_count <= 1024;
 
-        // Check glyph cache for exact match
-        if use_glyph {
-            if let Some((hit_index, _)) = self.find_glyph_match(bgra, width, height) {
+        // Bitmaps of up to 1024 pixels go into the glyph cache, unless they are in it already.
+        let glyph_index = if pixel_count <= 1024 {
+            let fingerprint = self.fingerprint_key.hash_one((width, height, bgra));
+            if let Some(hit_index) = self.find_glyph_match(fingerprint, bgra, width, height) {
                 return self.encode_glyph_hit(hit_index);
             }
-        }
-
-        // Convert BGRA to BGR run segments
-        let segments = bgra_to_run_segments(bgra, pixel_count);
-        let residual_data = encode_residual_layer(&segments);
-
-        let mut flags = 0u8;
-        let glyph_index = if use_glyph {
-            flags |= FLAG_GLYPH_INDEX;
-            let idx = self.next_glyph_index;
-            self.glyph_cache.store(
-                idx,
-                GlyphEntry {
-                    width,
-                    height,
-                    pixels: bgra.to_vec(),
-                },
-            );
-            self.next_glyph_index = (idx + 1) % GLYPH_CACHE_WRAP;
-            Some(idx)
+            Some(self.store_glyph(fingerprint, bgra, width, height))
         } else {
             None
         };
@@ -442,9 +437,12 @@ impl ClearCodecEncoder {
         let seq = self.seq_number;
         self.seq_number = seq.wrapping_add(1);
 
+        self.residual.clear();
+        encode_runs(bgra, pixel_count, &mut self.residual);
+
         // Build the wire-format bitmap stream
-        let mut out = Vec::with_capacity(2 + 2 + 12 + residual_data.len());
-        out.push(flags);
+        let mut out = Vec::with_capacity(2 + 2 + 12 + self.residual.len());
+        out.push(if glyph_index.is_some() { FLAG_GLYPH_INDEX } else { 0 });
         out.push(seq);
 
         if let Some(idx) = glyph_index {
@@ -454,34 +452,62 @@ impl ClearCodecEncoder {
         // Composite payload: residual only (bands=0, subcodec=0)
         // ClearCodec tiles are bounded by EGFX surface limits, so residual
         // data for a single tile is always well within u32 range.
-        let residual_len = u32::try_from(residual_data.len()).unwrap_or(u32::MAX);
+        let residual_len = u32::try_from(self.residual.len()).unwrap_or(u32::MAX);
         out.extend_from_slice(&residual_len.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes()); // bandsByteCount
         out.extend_from_slice(&0u32.to_le_bytes()); // subcodecByteCount
-        out.extend_from_slice(&residual_data);
+        out.extend_from_slice(&self.residual);
 
         out
     }
 
     /// Encode a cache reset message (FLAG_CACHE_RESET).
+    ///
+    /// It resets the two V-bar storage cursors and nothing else, per [MS-RDPEGFX 2.2.4.1] "CLEARCODEC_BITMAP_STREAM".
+    /// The glyphs stay stored on both sides, so they are kept here as well.
+    ///
+    /// [MS-RDPEGFX 2.2.4.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/f6c8a114-eaba-489f-9626-f41ad27a19b1
     pub fn encode_cache_reset(&mut self) -> Vec<u8> {
         let seq = self.seq_number;
         self.seq_number = seq.wrapping_add(1);
         vec![ironrdp_pdu::codecs::clearcodec::FLAG_CACHE_RESET, seq]
     }
 
-    fn find_glyph_match(&self, bgra: &[u8], width: u16, height: u16) -> Option<(u16, &GlyphEntry)> {
-        // Linear scan of recently used glyph indices.
-        // For small cache usage this is fine; a hash index could be added later.
-        let search_range = GLYPH_CACHE_WRAP;
-        for idx in 0..search_range {
-            if let Some(entry) = self.glyph_cache.get(idx) {
-                if entry.width == width && entry.height == height && entry.pixels == bgra {
-                    return Some((idx, entry));
-                }
+    /// The index of the glyph with these pixels and dimensions.
+    fn find_glyph_match(&self, fingerprint: u64, bgra: &[u8], width: u16, height: u16) -> Option<u16> {
+        for (index, stored) in (0..).zip(&self.glyph_fingerprints) {
+            if *stored == fingerprint
+                && let Some(entry) = self.glyph_cache.get(index)
+                && entry.width == width
+                && entry.height == height
+                && entry.pixels == bgra
+            {
+                return Some(index);
             }
         }
+
         None
+    }
+
+    /// Store a glyph in place of the oldest one and return its index.
+    fn store_glyph(&mut self, fingerprint: u64, bgra: &[u8], width: u16, height: u16) -> u16 {
+        let index = self.next_glyph_index;
+        self.next_glyph_index = (index + 1) % GLYPH_CACHE_WRAP;
+
+        self.glyph_cache.store(
+            index,
+            GlyphEntry {
+                width,
+                height,
+                pixels: bgra.to_vec(),
+            },
+        );
+        match self.glyph_fingerprints.get_mut(usize::from(index)) {
+            Some(stored) => *stored = fingerprint,
+            None => self.glyph_fingerprints.push(fingerprint),
+        }
+
+        index
     }
 
     fn encode_glyph_hit(&mut self, index: u16) -> Vec<u8> {
@@ -503,55 +529,58 @@ impl Default for ClearCodecEncoder {
     }
 }
 
-/// Convert BGRA pixels to BGR run-length segments.
-fn bgra_to_run_segments(bgra: &[u8], pixel_count: usize) -> Vec<RgbRunSegment> {
-    if pixel_count == 0 {
-        return Vec::new();
-    }
+/// Append the runs of the first `pixel_count` pixels, or of all of `bgra` if it holds fewer, as a residual layer.
+///
+/// Alpha is ignored, since ClearCodec is always opaque.
+fn encode_runs(bgra: &[u8], pixel_count: usize, out: &mut Vec<u8>) {
+    /// Pixels compared at once where a run is long.
+    const STEP: usize = 8;
 
-    // Cap to the number of complete pixels actually present in the input
-    let available_pixels = bgra.len() / 4;
-    let pixel_count = pixel_count.min(available_pixels);
+    let mut rest = &bgra[..pixel_count.min(bgra.len() / BGRA_BYTES) * BGRA_BYTES];
 
-    let mut segments = Vec::new();
-    let mut i = 0;
+    while let Some((first, mut after)) = rest.split_first_chunk() {
+        let wanted = color(first);
+        let mut run_length = 1;
 
-    while i < pixel_count {
-        let offset = i * 4;
-        if offset + 2 >= bgra.len() {
-            break;
-        }
-
-        let blue = bgra[offset];
-        let green = bgra[offset + 1];
-        let red = bgra[offset + 2];
-        // Alpha channel is discarded (ClearCodec is always opaque BGR)
-
-        let mut run_length = 1u32;
-        let mut j = i + 1;
-        while j < pixel_count {
-            let jo = j * 4;
-            if jo + 2 >= bgra.len() {
+        while let Some((step, next)) = after.split_first_chunk::<{ STEP * BGRA_BYTES }>() {
+            // Without a branch for each pixel, the compiler turns this into vector instructions.
+            #[expect(
+                clippy::incompatible_msrv,
+                reason = "slice::as_chunks is available in the pinned Rust 1.94 toolchain"
+            )]
+            let (pixels, _) = step.as_chunks::<BGRA_BYTES>();
+            let difference = pixels
+                .iter()
+                .fold(0, |difference, pixel| difference | (color(pixel) ^ wanted));
+            if difference != 0 {
                 break;
             }
-            if bgra[jo] == blue && bgra[jo + 1] == green && bgra[jo + 2] == red {
-                run_length += 1;
-                j += 1;
-            } else {
+            run_length += STEP;
+            after = next;
+        }
+        while let Some((pixel, next)) = after.split_first_chunk() {
+            if color(pixel) != wanted {
                 break;
             }
+            run_length += 1;
+            after = next;
         }
 
-        segments.push(RgbRunSegment {
+        let [blue, green, red, _] = *first;
+        RgbRunSegment {
             blue,
             green,
             red,
-            run_length,
-        });
-        i = j;
+            run_length: u32::try_from(run_length).expect("a bitmap has fewer than 2^32 pixels"),
+        }
+        .write_to(out);
+        rest = after;
     }
+}
 
-    segments
+/// The three color channels of a pixel.
+fn color(bgra: &[u8; BGRA_BYTES]) -> u32 {
+    u32::from_le_bytes(*bgra) & 0x00FF_FFFF
 }
 
 #[cfg(test)]
@@ -838,30 +867,70 @@ mod tests {
         // Just verifies it doesn't error
     }
 
+    // oracle: mutant that takes any glyph with the same fingerprint.
     #[test]
-    fn bgra_to_run_segments_compresses_runs() {
-        // 8 identical pixels should produce 1 segment with run_length=8
-        let bgra: Vec<u8> = (0..8).flat_map(|_| [0xAA, 0xBB, 0xCC, 0xFF]).collect();
-        let segments = bgra_to_run_segments(&bgra, 8);
-        assert_eq!(segments.len(), 1);
-        assert_eq!(segments[0].run_length, 8);
-        assert_eq!(segments[0].blue, 0xAA);
-        assert_eq!(segments[0].green, 0xBB);
-        assert_eq!(segments[0].red, 0xCC);
+    fn glyphs_with_one_fingerprint_are_told_apart() {
+        const FINGERPRINT: u64 = 7;
+        let glyphs = [([1u8; 16], 2, 2), ([2u8; 16], 2, 2), ([1u8; 16], 4, 1)];
+
+        let mut encoder = ClearCodecEncoder::new();
+        for (index, (pixels, width, height)) in (0..).zip(&glyphs) {
+            assert_eq!(encoder.find_glyph_match(FINGERPRINT, pixels, *width, *height), None);
+            assert_eq!(encoder.store_glyph(FINGERPRINT, pixels, *width, *height), index);
+        }
+        for (index, (pixels, width, height)) in (0..).zip(&glyphs) {
+            assert_eq!(
+                encoder.find_glyph_match(FINGERPRINT, pixels, *width, *height),
+                Some(index)
+            );
+        }
     }
 
+    // oracle: mutant with one key for every encoder.
     #[test]
-    fn bgra_to_run_segments_unique_pixels() {
-        // 3 different pixels produce 3 segments
-        let bgra = vec![
-            0x01, 0x02, 0x03, 0xFF, // pixel 1
-            0x04, 0x05, 0x06, 0xFF, // pixel 2
-            0x07, 0x08, 0x09, 0xFF, // pixel 3
-        ];
-        let segments = bgra_to_run_segments(&bgra, 3);
-        assert_eq!(segments.len(), 3);
-        for seg in &segments {
-            assert_eq!(seg.run_length, 1);
+    fn each_encoder_has_a_fingerprint_key_of_its_own() {
+        let fingerprint = || ClearCodecEncoder::new().fingerprint_key.hash_one([1u8; 16]);
+        assert_ne!(fingerprint(), fingerprint());
+    }
+
+    proptest::proptest! {
+        // oracle: reference the runs counted pixel by pixel.
+        #[test]
+        fn runs_agree_with_single_pixels(
+            colors in proptest::collection::vec((0usize..3, 1usize..40), 0..40),
+            alphas in proptest::collection::vec(proptest::num::u8::ANY, 1..7),
+            extra_bytes in 0usize..4,
+            pixel_count in 0usize..1000,
+        ) {
+            // The three colors differ in one channel each.
+            const COLORS: [[u8; 3]; 3] = [[0x10, 0x20, 0x30], [0x10, 0x20, 0x31], [0x11, 0x20, 0x30]];
+            let pixels: Vec<[u8; 3]> = colors
+                .iter()
+                .flat_map(|(color, length)| core::iter::repeat_n(COLORS[*color], *length))
+                .collect();
+            let mut bgra: Vec<u8> = pixels
+                .iter()
+                .zip(alphas.iter().cycle())
+                .flat_map(|([blue, green, red], alpha)| [*blue, *green, *red, *alpha])
+                .collect();
+            bgra.extend(core::iter::repeat_n(0x10, extra_bytes));
+
+            let mut expected: Vec<([u8; 3], u32)> = Vec::new();
+            for pixel in pixels.iter().take(pixel_count) {
+                match expected.last_mut() {
+                    Some((color, length)) if color == pixel => *length += 1,
+                    _ => expected.push((*pixel, 1)),
+                }
+            }
+
+            let mut residual = Vec::new();
+            encode_runs(&bgra, pixel_count, &mut residual);
+            let actual: Vec<([u8; 3], u32)> = decode_residual_layer(&residual)
+                .unwrap()
+                .iter()
+                .map(|run| ([run.blue, run.green, run.red], run.run_length))
+                .collect();
+            proptest::prop_assert_eq!(actual, expected);
         }
     }
 }
