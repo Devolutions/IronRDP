@@ -2585,3 +2585,19 @@ fn surface_command_stats_are_kept_per_codec() {
         SurfaceCommandStats::default()
     );
 }
+
+#[test]
+fn an_hevc420_command_is_reported_as_unhandled() {
+    let (mut client, events) = recording_client(None);
+
+    let pdu = wire_to_surface1(Codec1Type::Hevc420, 16, 16, vec![0u8; 8]);
+    client.process(0, &encode_for_process(&pdu)).expect("command");
+
+    assert_eq!(
+        events.lock().expect("event log")[1..],
+        [
+            CommandEvent::Unhandled,
+            CommandEvent::Done(SurfaceCommandOutcome::Unhandled),
+        ]
+    );
+}
