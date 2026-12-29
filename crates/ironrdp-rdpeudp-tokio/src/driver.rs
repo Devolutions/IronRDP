@@ -326,6 +326,8 @@ impl<S: DatagramIo> Driver<S> {
                     | io::ErrorKind::NetworkDown
                     | io::ErrorKind::AddrNotAvailable
                     // Linux reports this once the socket's own address is gone, until the interface gets it back.
+                    // UNTESTED: that a connection survives this, as the tests cannot take the address of a socket away.
+                    // When changing this list, remove the address of an interface in use and give it back.
                     | io::ErrorKind::InvalidInput
             );
         if lost {
