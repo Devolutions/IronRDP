@@ -501,8 +501,9 @@ fn next_paste(receiver: &mpsc::Receiver<Command>) -> Transfer {
     }
 }
 
-fn xclip() -> std::process::Child {
-    std::process::Command::new("xclip")
+fn spawn_piped(command: &[&str]) -> std::process::Child {
+    std::process::Command::new(command[0])
+        .args(&command[1..])
         .args(["-selection", "clipboard", "-out"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -539,7 +540,7 @@ fn x11_paste_works_after_an_application_closed_during_its_own() {
     clipboard.offer(&[TEXT.into()], 1).unwrap();
     let data = vec![b'x'; 300_000];
 
-    let closed = Killed(xclip());
+    let closed = Killed(spawn_piped(&["xclip"]));
     let transfer = next_paste(&receiver);
     signal(&closed.0, "-STOP");
     transfer.finish(Some(data.clone()));
@@ -548,7 +549,8 @@ fn x11_paste_works_after_an_application_closed_during_its_own() {
     drop(closed);
 
     // The X11 server gives this application the window ID of the closed one.
-    let reader = xclip();
+    // The transfer can stall, which must not block the test.
+    let reader = spawn_piped(&["timeout", "20", "xclip"]);
     next_paste(&receiver).finish(Some(data.clone()));
     assert_eq!(reader.wait_with_output().unwrap().stdout, data);
 }
