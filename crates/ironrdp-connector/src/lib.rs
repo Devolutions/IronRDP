@@ -378,9 +378,18 @@ pub struct Config {
     /// This must include [`capability_sets::RailSupportLevel::SUPPORTED`] when
     /// [`Self::remote_application_mode`] is enabled.
     pub rail_support_level: capability_sets::RailSupportLevel,
-    /// The major type of the platform the client runs on, sent in the General Capability Set.
+    /// The major type of the platform the client runs on.
+    ///
+    /// Sent as `osMajorType` in the [2.2.7.1.1] General Capability Set (TS_GENERAL_CAPABILITYSET).
+    ///
+    /// [2.2.7.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/41dc6845-07dc-4af6-bc14-d8281acd4877
     pub platform: capability_sets::MajorPlatformType,
     /// The minor type that goes with [`Self::platform`], such as `WINDOWS_NT` with `WINDOWS`.
+    ///
+    /// Sent as `osMinorType` in the [2.2.7.1.1] General Capability Set (TS_GENERAL_CAPABILITYSET).
+    /// The connector sends the pair as given and doesn't check that the minor type belongs to the major one.
+    ///
+    /// [2.2.7.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/41dc6845-07dc-4af6-bc14-d8281acd4877
     pub minor_platform: capability_sets::MinorPlatformType,
     /// Unique identifier for the computer
     ///
