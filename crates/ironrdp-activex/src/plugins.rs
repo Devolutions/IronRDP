@@ -503,6 +503,7 @@ mod tests {
         assert_eq!(parsed[0].class_id, None);
     }
 
+    #[cfg(feature = "extra-channels")]
     #[test]
     fn plugin_dlls_config_dispatch_preserves_activation_and_skips_duplicate_webauthn() {
         // oracle: RDM distinguishes bare DLL and DLL:{CLSID}; native WebAuthn owns its channel.
@@ -538,6 +539,7 @@ mod tests {
         assert_eq!(config.dvc_plugin_object_count(), 0);
     }
 
+    #[cfg(feature = "extra-channels")]
     #[test]
     fn plugin_dlls_routes_session_class_to_in_process_wts_plugin() {
         // oracle: RDM pairs SetWTSPluginObject with PluginDlls = "{MsRdpExDllPath}:{sessionId}".

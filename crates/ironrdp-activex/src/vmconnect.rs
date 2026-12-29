@@ -121,6 +121,7 @@ mod tests {
         assert!(!settings.enabled());
     }
 
+    #[cfg(feature = "extra-channels")]
     #[test]
     fn vmconnect_settings_reach_the_client_configuration() {
         // oracle: reference RDM SetRdpHyperV requests pre-X.224 security, the console mode, and port 2179.
@@ -160,6 +161,7 @@ mod tests {
             .with_client_dir("C:\\")
             .with_platform(MajorPlatformType::WINDOWS);
         let config = settings.apply(builder, false).unwrap().build().unwrap();
+        #[cfg(feature = "extra-channels")]
         assert_eq!(config.vm_id(), None);
         assert_eq!(config.preconnection_blob(), Some(jwt));
         assert_eq!(config.destination().port(), 3389);

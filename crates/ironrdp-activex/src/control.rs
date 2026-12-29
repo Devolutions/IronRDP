@@ -279,7 +279,8 @@ mod usb_devices {
     }
 
     impl IMsRdpDeviceCollection_Impl for DeviceCollection_Impl {
-        unsafe fn RescanDevices(&self, _dynamic_redirection: i16) -> Result<()> {
+        unsafe fn RescanDevices(&self, dynamic_redirection: i16) -> Result<()> {
+            let _ = normalize_variant_bool(dynamic_redirection)?;
             Ok(())
         }
         unsafe fn get_DeviceByIndex(&self, _index: u32, device: InterfaceOut) -> Result<()> {
@@ -305,7 +306,11 @@ mod usb_devices {
     }
 
     pub(super) unsafe extern "system" fn advanced_put_redirect_devices(_this: *mut c_void, value: i16) -> HRESULT {
-        if value == 0 { S_OK } else { E_NOTIMPL }
+        match normalize_variant_bool(value) {
+            Ok(v) if v == VARIANT_FALSE.0 => S_OK,
+            Ok(_) => E_NOTIMPL,
+            Err(error) => error.code(),
+        }
     }
 
     pub(super) unsafe extern "system" fn advanced_get_redirect_devices(_this: *mut c_void, value: *mut i16) -> HRESULT {
@@ -14110,7 +14115,11 @@ impl Control {
                 );
             }
         };
-        if config.vm_id().is_some() || config.channels().usb.is_some() {
+        #[cfg(feature = "extra-channels")]
+        let has_usb = config.channels().usb.is_some();
+        #[cfg(not(feature = "extra-channels"))]
+        let has_usb = false;
+        if config.vm_id().is_some() || has_usb {
             return ironrdp_agent::ipc::Response::typed_error(
                 ironrdp_agent::ipc::AgentErrorCategory::InvalidRequest,
                 "VMConnect and USB redirection must be configured through the ActiveX COM interfaces",
@@ -23567,6 +23576,8 @@ mod tests {
         ErrorInfo, ProtocolIndependentCode, ProtocolIndependentConnectionBrokerCode, ProtocolIndependentLicensingCode,
         RdpSpecificCode,
     };
+    #[cfg(not(feature = "rpc"))]
+    use ironrdp_rdpei::pdu::{PenContact, PenContactFlags, PenFrame, TouchContact, TouchContactFlags, TouchFrame};
     use windows::Win32::System::Com::{
         IAdviseSink_Impl, IMoniker, IPersist, STREAM_SEEK_SET, StructuredStorage::CreateStreamOnHGlobal,
     };
@@ -23819,6 +23830,7 @@ mod tests {
         assert_eq!(count, 2);
     }
 
+    #[cfg(feature = "rpc")]
     #[test]
     fn activex_maps_client_rdcleanpath_transport() {
         let config = ConfigBuilder::new()
@@ -23847,6 +23859,7 @@ mod tests {
         assert_eq!(rdcleanpath.auth_token, "test-token");
     }
 
+    #[cfg(feature = "rpc")]
     #[test]
     fn activex_rejects_named_pipe_transport_mapping() {
         let config = ConfigBuilder::new()
@@ -23869,6 +23882,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "rpc")]
     #[test]
     fn activex_rpc_rdcleanpath_configuration_uses_activex_property_names() {
         let mut properties = PropertySet::new();
@@ -28147,6 +28161,7 @@ try {
         );
     }
 
+    #[cfg(feature = "extra-channels")]
     #[test]
     fn location_com_abi_forwards_3d_then_2d_with_cached_altitude() {
         let control = Control::new();
@@ -28223,6 +28238,7 @@ try {
         );
     }
 
+    #[cfg(feature = "extra-channels")]
     #[test]
     fn location_methods_surface_queue_and_channel_failures() {
         let control = Control::new();
@@ -32368,6 +32384,7 @@ try {
     }
 
     // oracle: regression https://github.com/Devolutions/IronRDP/pull/2872#discussion_r4979362310
+    #[cfg(feature = "rpc")]
     #[test]
     fn msrdpex_rpc_mouse_moves_update_the_cursor_only_when_queued() {
         use ironrdp_agent::ipc::Response;
@@ -35764,17 +35781,20 @@ try {
         unsafe { collection.get_EncodingQuality(&mut quality) }.expect("get encoding quality");
         assert_eq!(quality, 2);
 
-        let policy = unsafe { AsImpl::<CameraRedirConfigCollection>::as_impl(&collection) }.camera_config();
-        assert_eq!(
-            policy,
-            CameraConfig {
-                redirect_all: true,
-                include: vec![r"\\?\usb#vid_missing".to_owned()],
-                exclude: vec![r"\\?\usb#vid_0001".to_owned()],
-                encode_video: true,
-                encoding_quality: CameraEncodingQuality::High,
-            }
-        );
+        #[cfg(feature = "extra-channels")]
+        {
+            let policy = unsafe { AsImpl::<CameraRedirConfigCollection>::as_impl(&collection) }.camera_config();
+            assert_eq!(
+                policy,
+                CameraConfig {
+                    redirect_all: true,
+                    include: vec![r"\\?\usb#vid_missing".to_owned()],
+                    exclude: vec![r"\\?\usb#vid_0001".to_owned()],
+                    encode_video: true,
+                    encoding_quality: CameraEncodingQuality::High,
+                }
+            );
+        }
 
         settings.borrow_mut().connection_settings_sealed = true;
         assert_eq!(
@@ -35981,6 +36001,7 @@ try {
 
     // The .rdp audiomode and AudioRedirectionMode share their values, so a connect request reports the value it was given.
     // oracle: spec IMsRdpClientAdvancedSettings5::AudioRedirectionMode (https://learn.microsoft.com/windows/win32/termserv/imsrdpclientadvancedsettings5-audioredirectionmode: 0 plays audio on the local computer, 1 on the remote computer, 2 not at all)
+    #[cfg(feature = "rpc")]
     #[rstest::rstest]
     #[case::client(0)]
     #[case::server(1)]
@@ -36009,6 +36030,7 @@ try {
         assert_eq!(compatibility.audio_redirection_mode, audiomode);
     }
 
+    #[cfg(all(feature = "rpc", feature = "extra-channels"))]
     #[rstest::rstest]
     #[case::negotiate(ironrdp_cfg::RemoteGuardMode::Negotiate)]
     #[case::ntlm(ironrdp_cfg::RemoteGuardMode::Ntlm)]

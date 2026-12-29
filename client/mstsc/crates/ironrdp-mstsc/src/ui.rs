@@ -1093,8 +1093,26 @@ impl Shell {
                 };
                 // SAFETY: repositions and resizes our own window for the new DPI.
                 let _ = unsafe { SetWindowPos(hwnd, None, x, y, w, h, flags) };
+            } else if self.mode.get() == Mode::Session && self.full_screen.get() {
+                let multimon = self.session.borrow().as_ref().is_some_and(|session| session.multimon);
+                if multimon {
+                    let _ = win::span_monitors(hwnd);
+                } else if let Ok(monitor) = win::monitor_bounds(hwnd) {
+                    // SAFETY: refits the borderless fullscreen window to physical monitor bounds after a DPI change.
+                    let _ = unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            None,
+                            monitor.left,
+                            monitor.top,
+                            monitor.right - monitor.left,
+                            monitor.bottom - monitor.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                    };
+                }
             } else if let Some(rect) = suggested {
-                // SAFETY: applies Windows' suggested DPI rect for session windows.
+                // SAFETY: applies Windows' suggested DPI rect for windowed sessions and the connecting panel.
                 let _ = unsafe {
                     SetWindowPos(
                         hwnd,
