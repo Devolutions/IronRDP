@@ -234,7 +234,7 @@ fn a_timed_out_request_is_drained_before_another_can_start() {
     assert!(current.recv().unwrap().is_some());
 }
 
-// oracle: PASTE_TIMEOUT bounds a delayed paste even when no other clipboard event arrives.
+// oracle: mutant that sleeps past the deadline of a paste when no other clipboard event arrives
 #[test]
 fn an_unanswered_paste_is_closed_on_time_without_further_events() {
     use core::time::Duration;
@@ -523,6 +523,7 @@ fn x11_clipboard_interoperates_with_xclip_in_both_directions() {
     assert_eq!(result.unwrap(), Some(data));
 }
 
+// oracle: mutant that looks for work on a timer
 #[test]
 #[ignore = "requires a dedicated X11 display"]
 fn x11_idle_clipboard_sleeps() {
@@ -555,6 +556,7 @@ fn x11_idle_clipboard_sleeps() {
     assert!(sleeps() - before < 10, "the idle clipboard keeps waking up");
 }
 
+// oracle: mutant that sleeps past the deadline of a transfer
 #[test]
 #[ignore = "requires a dedicated X11 display and xclip"]
 fn x11_applications_that_stop_reading_give_their_transfers_back() {
