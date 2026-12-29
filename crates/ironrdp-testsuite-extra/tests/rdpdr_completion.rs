@@ -1,6 +1,6 @@
 use core::any::TypeId;
 use core::net::Ipv4Addr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ironrdp_async::FramedWrite;

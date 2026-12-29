@@ -1943,7 +1943,7 @@ fn names_chain_preserves_every_name_and_index() {
             FileInformationClass::Names(FileNamesInformation {
                 next_entry_offset: 0,
                 file_index: 9,
-                file_name: "𝄞".to_owned(),
+                file_name: "\u{1d11e}".to_owned(),
             }),
         ],
     );
@@ -2164,7 +2164,7 @@ proptest::proptest! {
     // oracle: property round-trip.
     #[test]
     fn directory_names_round_trip_without_losing_records(
-        names in proptest::collection::vec("[a-zé𝄞]{1,12}", 0..24),
+        names in proptest::collection::vec("[a-z\u{e9}\u{1d11e}]{1,12}", 0..24),
     ) {
         let response = ClientDriveQueryDirectoryResponse {
             device_io_reply: some_device_io_response(),
