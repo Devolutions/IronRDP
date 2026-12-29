@@ -18,6 +18,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::Mutex;
 
+use ironrdp::connector::MultitransportResult;
 use ironrdp_async::bytes::BytesMut;
 use ironrdp_async::{Framed, FramedRead, FramedWrite, NetworkClient, StreamWrapper};
 use ironrdp_core::{decode, encode_vec};
@@ -201,8 +202,7 @@ fn leftover_carried_into_a_new_framed_has_no_arrival_time() {
     );
 }
 
-#[test]
-fn multitransport_handler_error_reports_abort_and_preserves_the_error() {
+fn pending_multitransport() -> (ironrdp_async::Upgraded, ironrdp::connector::ClientConnector) {
     let mut connector = ironrdp::connector::ClientConnector::new(
         crate::e2e::default_client_config(),
         "127.0.0.1:3389".parse().unwrap(),
@@ -227,6 +227,12 @@ fn multitransport_handler_error_reports_abort_and_preserves_the_error() {
         requests_seen: 1,
         soft_sync: true,
     };
+    (upgraded, connector)
+}
+
+#[test]
+fn multitransport_handler_error_reports_abort_and_preserves_the_error() {
+    let (upgraded, connector) = pending_multitransport();
     let mut framed = Framed::<ChunkedStream>::new(ChunkedStream::new([]));
     let mut network_client = UnusedNetworkClient;
 
@@ -426,9 +432,7 @@ fn connection_finalization_futures_are_send() {
         Vec::new(),
         None,
         |_request: MultitransportRequestPdu, _soft_sync: bool| async {
-            Ok(ironrdp::connector::MultitransportResult::Failure(
-                MultitransportResponsePdu::E_ABORT,
-            ))
+            Ok(MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT))
         },
     ));
 
@@ -442,9 +446,109 @@ fn connection_finalization_futures_are_send() {
         Vec::new(),
         None,
         |_request: MultitransportRequestPdu, _data: Vec<u8>, _soft_sync: bool| async {
-            Ok(ironrdp::connector::MultitransportResult::Failure(
-                MultitransportResponsePdu::E_ABORT,
-            ))
+            Ok(MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT))
         },
     ));
+
+    let (upgraded, connector) = upgraded_connector();
+    assert_send(ironrdp_async::connect_finalize_with_background_multitransport(
+        upgraded,
+        connector,
+        &mut framed,
+        &mut network_client,
+        ironrdp::connector::ServerName::new("server"),
+        Vec::new(),
+        None,
+        &mut TestSetup::default(),
+    ));
+}
+
+/// A setup that runs until its result is set, and declines every request but the first.
+#[derive(Default)]
+struct TestSetup {
+    requests: Vec<u32>,
+    finished: Option<(u32, MultitransportResult)>,
+}
+
+impl ironrdp_async::MultitransportSetup for TestSetup {
+    fn start(&mut self, request: MultitransportRequestPdu, _: &[u8], _: bool) -> Option<MultitransportResult> {
+        self.requests.push(request.request_id);
+        (self.requests.len() > 1).then_some(MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT))
+    }
+
+    async fn finished(&mut self) -> (u32, MultitransportResult) {
+        match self.finished.take() {
+            Some(finished) => finished,
+            None => core::future::pending().await,
+        }
+    }
+}
+
+/// Runs `setup` with a request pending and the `incoming` frames, until the stream ends, and returns the responses sent.
+#[expect(clippy::panic, reason = "anything but a response fails the test")]
+fn finalize_in_background(setup: &mut TestSetup, incoming: Vec<Vec<u8>>) -> Vec<MultitransportResponsePdu> {
+    let (upgraded, mut connector) = pending_multitransport();
+    connector.message_channel_id = Some(MESSAGE_CHANNEL_ID);
+    let mut framed = Framed::<ChunkedStream>::new(ChunkedStream::new(incoming));
+    let outcome = block_on(ironrdp_async::connect_finalize_with_background_multitransport(
+        upgraded,
+        connector,
+        &mut framed,
+        &mut UnusedNetworkClient,
+        ironrdp::connector::ServerName::new("server"),
+        Vec::new(),
+        None,
+        setup,
+    ));
+    assert!(outcome.is_err(), "the mock closes before the session is ready");
+
+    let (stream, _) = framed.get_inner();
+    let mut writes = stream.writes.as_slice();
+    let mut responses = Vec::new();
+    while !writes.is_empty() {
+        let (frame, rest) = writes.split_at(usize::from(u16::from_be_bytes([writes[2], writes[3]])));
+        let X224(McsMessage::SendDataRequest(request)) = decode(frame).unwrap() else {
+            panic!("expected a multitransport response");
+        };
+        assert_eq!(request.channel_id, MESSAGE_CHANNEL_ID);
+        responses.push(decode(&request.user_data).unwrap());
+        writes = rest;
+    }
+    responses
+}
+
+// oracle: MS-RDPBCGR 3.3.5.15.1 allows a request per transport protocol, and 3.2.5.15.1 asks for a response to each.
+// A setup that never ends must not hold back the response to the other request.
+#[test]
+fn a_second_request_is_answered_while_the_first_setup_runs() {
+    let second = MultitransportRequestPdu {
+        security_header: BasicSecurityHeader {
+            flags: BasicSecurityHeaderFlags::TRANSPORT_REQ,
+        },
+        request_id: 43,
+        requested_protocol: RequestedProtocol::UdpFecL,
+        security_cookie: [1; 16],
+    };
+    let frame = encode_vec(&X224(McsMessage::SendDataIndication(SendDataIndication {
+        initiator_id: USER_CHANNEL_ID,
+        channel_id: MESSAGE_CHANNEL_ID,
+        user_data: encode_vec(&second).unwrap().into(),
+    })))
+    .unwrap();
+
+    let mut setup = TestSetup::default();
+    let responses = finalize_in_background(&mut setup, vec![frame]);
+    assert_eq!(setup.requests, [42, 43]);
+    assert_eq!(responses, [MultitransportResponsePdu::abort(43)]);
+}
+
+// oracle: MS-RDPBCGR 2.2.15.2. A server may wait for the response before it continues the connection sequence.
+#[test]
+fn a_setup_that_finishes_first_is_answered_during_the_connection_sequence() {
+    let mut setup = TestSetup {
+        finished: Some((42, MultitransportResult::Success)),
+        ..Default::default()
+    };
+    let responses = finalize_in_background(&mut setup, Vec::new());
+    assert_eq!(responses, [MultitransportResponsePdu::success(42)]);
 }

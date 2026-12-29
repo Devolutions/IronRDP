@@ -7,7 +7,7 @@ use ironrdp_connector::{
 use ironrdp_core::WriteBuf;
 use tracing::{debug, info, instrument, trace, warn};
 
-use crate::framed::{Framed, FramedRead, FramedWrite};
+use crate::framed::{Framed, FramedRead, FramedWrite, single_sequence_step_read, single_sequence_step_write};
 use crate::{NetworkClient, single_sequence_step};
 
 #[non_exhaustive]
@@ -252,14 +252,166 @@ where
         }
     };
 
-    match &outcome {
+    log_outcome(&outcome);
+
+    Ok(outcome)
+}
+
+/// Sets up multitransport connections beside the connection sequence.
+///
+/// See [`connect_finalize_with_background_multitransport`].
+pub trait MultitransportSetup {
+    /// Starts setting up the transport `request` asks for, without waiting for the network.
+    ///
+    /// `request_data` is the body of the request as it arrived, after its security header.
+    /// Returns `None` once a setup is running, and otherwise the result to report at once.
+    fn start(
+        &mut self,
+        request: ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
+        request_data: &[u8],
+        soft_sync: bool,
+    ) -> Option<ironrdp_connector::MultitransportResult>;
+
+    /// Waits for a running setup and returns the ID of its request with the result.
+    ///
+    /// Stays pending while no setup is running.
+    /// The returned future is dropped and requested again whenever the main connection makes progress, which must not
+    /// disturb a running setup.
+    fn finished(&mut self) -> impl Future<Output = (u32, ironrdp_connector::MultitransportResult)>;
+}
+
+/// Like [`connect_finalize_with_multitransport`], but never waits for a multitransport connection.
+///
+/// A sideband connection is created out of band ([Connection Sequence]), and its setup can take seconds to fail when a
+/// firewall drops UDP.
+/// Each result `setup` reports before the session is ready is sent to the server.
+/// A setup still running at that point stays in `setup`, and the caller sends its [response] during the session.
+///
+/// [Connection Sequence]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/023f1e69-cfe8-4ee6-9ee0-7e759fb4e4ee
+/// [response]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/fbf85772-51e9-4458-931d-c05b1d561e08
+#[expect(
+    clippy::too_many_arguments,
+    reason = "extends the established connection-finalization API with a multitransport setup"
+)]
+#[instrument(skip_all)]
+pub async fn connect_finalize_with_background_multitransport<S, N, M>(
+    _: Upgraded,
+    mut connector: ClientConnector,
+    framed: &mut Framed<S>,
+    network_client: &mut N,
+    server_name: ServerName,
+    server_public_key: Vec<u8>,
+    kerberos_config: Option<KerberosConfig>,
+    setup: &mut M,
+) -> ConnectorResult<ConnectionOutcome>
+where
+    S: FramedRead + FramedWrite,
+    N: NetworkClient,
+    M: MultitransportSetup,
+{
+    let mut buf = WriteBuf::new();
+
+    if connector.should_perform_credssp() {
+        perform_credssp_step(
+            &mut connector,
+            framed,
+            network_client,
+            &mut buf,
+            server_name,
+            server_public_key,
+            kerberos_config,
+        )
+        .await?;
+    }
+
+    let mut replies = Vec::new();
+    let outcome = loop {
+        let result = if connector.should_perform_multitransport() {
+            let request = connector
+                .multitransport_request()
+                .cloned()
+                .ok_or_else(|| general_err!("multitransport is pending without a request"))?;
+            let soft_sync = connector
+                .multitransport_soft_sync_negotiated()
+                .ok_or_else(|| general_err!("multitransport is pending without Soft-Sync state"))?;
+            let request_id = request.request_id;
+            let result = setup.start(
+                request,
+                connector.multitransport_request_data().unwrap_or_default(),
+                soft_sync,
+            );
+            replies.push((request_id, connector.defer_multitransport()?));
+            result.map(|result| (request_id, result))
+        } else {
+            step_or_finished_setup(framed, &mut connector, &mut buf, setup).await?
+        };
+
+        if let Some((request_id, result)) = result
+            && let Some(index) = replies.iter().position(|(id, _)| *id == request_id)
+        {
+            buf.clear();
+            let written = replies.swap_remove(index).1.encode(result, &mut buf)?;
+            single_sequence_step_write(framed, &mut buf, written).await?;
+        }
+
+        if let Some(outcome) = connector.state.take_outcome() {
+            break outcome;
+        }
+    };
+
+    log_outcome(&outcome);
+    debug!(
+        pending_multitransport = replies.len(),
+        "Finished without waiting for multitransport"
+    );
+
+    Ok(outcome)
+}
+
+/// Takes one step of the connection sequence, unless a setup finishes first.
+///
+/// A finished setup only interrupts the cancel-safe read, so its response cannot split a PDU.
+async fn step_or_finished_setup<S>(
+    framed: &mut Framed<S>,
+    connector: &mut ClientConnector,
+    buf: &mut WriteBuf,
+    setup: &mut impl MultitransportSetup,
+) -> ConnectorResult<Option<(u32, ironrdp_connector::MultitransportResult)>>
+where
+    S: FramedRead + FramedWrite,
+{
+    use core::future::poll_fn;
+    use core::ops::ControlFlow;
+    use core::pin::pin;
+    use core::task::Poll;
+
+    let step = {
+        let mut finished = pin!(setup.finished());
+        let mut read = pin!(single_sequence_step_read(framed, connector, buf));
+        poll_fn(|cx| {
+            if let Poll::Ready(result) = finished.as_mut().poll(cx) {
+                return Poll::Ready(ControlFlow::Break(result));
+            }
+            read.as_mut().poll(cx).map(ControlFlow::Continue)
+        })
+        .await
+    };
+    match step {
+        ControlFlow::Break(result) => Ok(Some(result)),
+        ControlFlow::Continue(written) => {
+            single_sequence_step_write(framed, buf, written?).await?;
+            Ok(None)
+        }
+    }
+}
+
+fn log_outcome(outcome: &ConnectionOutcome) {
+    match outcome {
         ConnectionOutcome::Connected(_) => info!("Connected with success"),
         ConnectionOutcome::Redirected(redirection) => {
             info!(session_id = redirection.session_id, "Server redirected the connection");
         }
     }
-
-    Ok(outcome)
 }
 
 /// Sends the response for the connector's pending multitransport request.

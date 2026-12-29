@@ -296,7 +296,7 @@ where
     }
 }
 
-async fn single_sequence_step_write<S>(
+pub(crate) async fn single_sequence_step_write<S>(
     framed: &mut Framed<S>,
     buf: &mut WriteBuf,
     written: Written,
