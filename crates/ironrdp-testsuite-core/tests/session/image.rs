@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use ironrdp_graphics::image_processing::PixelFormat;
-use ironrdp_pdu::geometry::InclusiveRectangle;
+use ironrdp_graphics::pointer::DecodedPointer;
+use ironrdp_pdu::geometry::{InclusiveRectangle, Rectangle as _};
 use ironrdp_session::image::DecodedImage;
 use proptest::prelude::*;
 
@@ -141,5 +144,106 @@ proptest! {
         let actual = strided_image.apply_rgba32_strided(&padded, &region, row_bytes + padding).unwrap();
         prop_assert_eq!(actual, expected);
         prop_assert_eq!(strided_image.data(), packed_image.data());
+    }
+}
+
+fn solid_pointer(width: u16, height: u16, value: u8) -> Arc<DecodedPointer> {
+    Arc::new(DecodedPointer {
+        width,
+        height,
+        hotspot_x: 0,
+        hotspot_y: 0,
+        bitmap_data: [value, value, value, 255].repeat(usize::from(width) * usize::from(height)),
+    })
+}
+
+// oracle: mutant bringing back what was under a software pointer that has since left the screen.
+#[test]
+fn updates_stay_where_the_pointer_left_the_screen() {
+    let mut image = DecodedImage::new(PixelFormat::RgbA32, 16, 4);
+    image.update_pointer(solid_pointer(4, 4, 9)).expect("shows the pointer");
+    image.move_pointer(16, 0).expect("moves the pointer off the screen");
+    for (value, left) in [(1, 0), (2, 2)] {
+        let columns = InclusiveRectangle {
+            left,
+            top: 0,
+            right: left + 1,
+            bottom: 3,
+        };
+        image
+            .apply_rgba32(&[value, value, value, 255].repeat(8), &columns, false)
+            .expect("applies");
+    }
+    image.hide_pointer().expect("hides the pointer");
+
+    for y in 0..4 {
+        for (x, value) in [1, 1, 2, 2].into_iter().enumerate() {
+            assert_eq!(pixel(&image, x, y), [value, value, value, 255], "at ({x}, {y})");
+        }
+    }
+}
+
+const POINTER_TEST_SIZE: u16 = 12;
+
+#[derive(Debug, Clone)]
+enum PointerStep {
+    Draw(InclusiveRectangle, u8),
+    Move(u16, u16),
+    Replace(u16, u16),
+    Show,
+    Hide,
+}
+
+fn pointer_step() -> impl Strategy<Value = PointerStep> {
+    let position = 0..POINTER_TEST_SIZE;
+    prop_oneof![
+        4 => (position.clone(), position.clone(), position.clone(), position, 1..200u8).prop_map(|(x1, y1, x2, y2, value)| {
+            let rectangle = InclusiveRectangle {
+                left: x1.min(x2),
+                top: y1.min(y2),
+                right: x1.max(x2),
+                bottom: y1.max(y2),
+            };
+            PointerStep::Draw(rectangle, value)
+        }),
+        // Half of the positions are off the screen.
+        4 => (0..2 * POINTER_TEST_SIZE, 0..POINTER_TEST_SIZE).prop_map(|(x, y)| PointerStep::Move(x, y)),
+        1 => (1..6u16, 1..6u16).prop_map(|(width, height)| PointerStep::Replace(width, height)),
+        1 => Just(PointerStep::Show),
+        1 => Just(PointerStep::Hide),
+    ]
+}
+
+proptest! {
+    // oracle: mutant that restores an old background over an update, or that leaves pixels of the pointer behind.
+    #[test]
+    fn a_hidden_pointer_leaves_what_the_updates_drew(steps in prop::collection::vec(pointer_step(), 1..40)) {
+        let mut image = DecodedImage::new(PixelFormat::RgbA32, POINTER_TEST_SIZE, POINTER_TEST_SIZE);
+        let mut without_pointer = DecodedImage::new(PixelFormat::RgbA32, POINTER_TEST_SIZE, POINTER_TEST_SIZE);
+        image.update_pointer(solid_pointer(4, 4, 250)).expect("shows the pointer");
+        for step in steps {
+            match step {
+                PointerStep::Draw(rectangle, value) => {
+                    let pixels = usize::from(rectangle.width()) * usize::from(rectangle.height());
+                    let rgba = [value, value, value, 255].repeat(pixels);
+                    image.apply_rgba32(&rgba, &rectangle, false).expect("applies");
+                    without_pointer.apply_rgba32(&rgba, &rectangle, false).expect("applies");
+                }
+                PointerStep::Move(x, y) => {
+                    image.move_pointer(x, y).expect("moves the pointer");
+                }
+                PointerStep::Replace(width, height) => {
+                    image.update_pointer(solid_pointer(width, height, 251)).expect("replaces the pointer");
+                }
+                PointerStep::Show => {
+                    image.show_pointer().expect("shows the pointer");
+                }
+                PointerStep::Hide => {
+                    image.hide_pointer().expect("hides the pointer");
+                }
+            }
+        }
+        image.hide_pointer().expect("hides the pointer");
+        prop_assert_eq!(image.data(), without_pointer.data());
     }
 }
