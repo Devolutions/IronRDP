@@ -96,6 +96,7 @@ struct SessionBuilderInner {
     set_cursor_style_callback_context: Option<JsValue>,
     remote_clipboard_changed_callback: Option<js_sys::Function>,
     force_clipboard_update_callback: Option<js_sys::Function>,
+    canvas_resized_callback: Option<js_sys::Function>,
     // File transfer callbacks
     files_available_callback: Option<js_sys::Function>,
     file_contents_request_callback: Option<js_sys::Function>,
@@ -172,6 +173,7 @@ impl Default for SessionBuilderInner {
             set_cursor_style_callback_context: None,
             remote_clipboard_changed_callback: None,
             force_clipboard_update_callback: None,
+            canvas_resized_callback: None,
             files_available_callback: None,
             file_contents_request_callback: None,
             file_contents_response_callback: None,
@@ -345,8 +347,9 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         self.clone()
     }
 
-    /// Because the server does not resize the framebuffer in the RDP protocol, this feature is unused in IronRDP.
-    fn canvas_resized_callback(&self, _callback: js_sys::Function) -> Self {
+    /// Sets the function to call, without arguments, after a running session has changed the size of the canvas.
+    fn canvas_resized_callback(&self, callback: js_sys::Function) -> Self {
+        self.0.borrow_mut().canvas_resized_callback = Some(callback);
         self.clone()
     }
 
@@ -589,6 +592,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             set_cursor_style_callback_context,
             remote_clipboard_changed_callback,
             force_clipboard_update_callback,
+            canvas_resized_callback,
             files_available_callback,
             file_contents_request_callback,
             file_contents_response_callback,
@@ -635,6 +639,10 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
                 .context("set_cursor_style_callback_context missing")?;
             remote_clipboard_changed_callback = inner.remote_clipboard_changed_callback.clone();
             force_clipboard_update_callback = inner.force_clipboard_update_callback.clone();
+            // UNTESTED: the callback goes from the builder into the session, without which the page keeps
+            // displaying a resized canvas at its old size; no test completes a connection.
+            // Check that a change of the server's desktop size reaches the page when changing this.
+            canvas_resized_callback = inner.canvas_resized_callback.clone();
             files_available_callback = inner.files_available_callback.clone();
             file_contents_request_callback = inner.file_contents_request_callback.clone();
             file_contents_response_callback = inner.file_contents_response_callback.clone();
@@ -936,6 +944,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             drive_request_callback,
             rail_windows_callback,
             rail_execute_result_callback,
+            canvas_resized_callback,
             initial_rail_execute: RefCell::new(initial_rail_execute),
             held_layout,
             stats,
@@ -1110,6 +1119,7 @@ pub(crate) struct Session {
     drive_request_callback: Option<js_sys::Function>,
     rail_windows_callback: Option<js_sys::Function>,
     rail_execute_result_callback: Option<js_sys::Function>,
+    canvas_resized_callback: Option<js_sys::Function>,
     /// The `remote_app` program, queued on the RAIL channel when `run` starts.
     initial_rail_execute: RefCell<Option<ironrdp_rail::pdu::ExecutePdu>>,
     /// A resize asked for before Display Control was ready, which the channel sends once it is.
@@ -1174,6 +1184,22 @@ impl Session {
         if let Err(error) = callback.call1(&JsValue::NULL, &values) {
             warn!(?error, "Monitor layout callback failed");
         }
+    }
+
+    /// Resizes the canvas to match `image`, and tells the page when that changed its size.
+    fn sync_canvas(
+        &self,
+        gui: &mut Canvas,
+        image: &DecodedImage,
+        framebuffer_size: &mut (u16, u16),
+    ) -> anyhow::Result<()> {
+        if sync_canvas(gui, image, framebuffer_size)?
+            && let Some(callback) = &self.canvas_resized_callback
+            && let Err(error) = callback.call0(&JsValue::NULL)
+        {
+            warn!(?error, "Canvas resized callback failed");
+        }
+        Ok(())
     }
 
     fn h_send_inputs(&self, inputs: smallvec::SmallVec<[FastPathInputEvent; 2]>) -> Result<(), IronError> {
@@ -1796,10 +1822,11 @@ impl iron_remote_desktop::Session for Session {
 
             // UNTESTED: HTML canvas dimensions stay synchronized with `image` after an EGFX
             // `ResetGraphics` PDU updates `DecodedImage` without a `DeactivateAll` sequence,
-            // so `gui.draw` never blits post-reset regions onto stale canvas bounds; only the
-            // size decision (`canvas_resize`) is unit-tested, not the loop placement.
+            // so `gui.draw` never blits post-reset regions onto stale canvas bounds, and the page is
+            // told, so it does not display the canvas at its old size; only the size decision
+            // (`canvas_resize`) is unit-tested, not the loop placement.
             // Check dynamic resize against an EGFX-capable server when changing this loop.
-            sync_canvas(&mut gui, &image, &mut framebuffer_size)?;
+            self.sync_canvas(&mut gui, &image, &mut framebuffer_size)?;
 
             let mut drew = false;
             for out in outputs {
@@ -1929,7 +1956,7 @@ impl iron_remote_desktop::Session for Session {
                                 drop(image);
                                 ensure_framebuffer_allocatable(desktop_size)?;
                                 image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
-                                sync_canvas(&mut gui, &image, &mut framebuffer_size)?;
+                                self.sync_canvas(&mut gui, &image, &mut framebuffer_size)?;
                                 if !active_stage.reactivate(
                                     connection_activation.io_channel_id(),
                                     connection_activation.user_channel_id(),
@@ -3514,13 +3541,15 @@ fn canvas_resize(
 
 /// Resizes the canvas to match the `DecodedImage`, keeping the canvas bounds equal to the image
 /// dimensions so `gui.draw` never blits onto a stale backing store.
-fn sync_canvas(gui: &mut Canvas, image: &DecodedImage, framebuffer_size: &mut (u16, u16)) -> anyhow::Result<()> {
+/// Returns whether the size changed.
+fn sync_canvas(gui: &mut Canvas, image: &DecodedImage, framebuffer_size: &mut (u16, u16)) -> anyhow::Result<bool> {
     let output_size = (image.width(), image.height());
-    if let Some((width, height)) = canvas_resize(*framebuffer_size, output_size)? {
-        gui.resize(width, height);
-        *framebuffer_size = output_size;
-    }
-    Ok(())
+    let Some((width, height)) = canvas_resize(*framebuffer_size, output_size)? else {
+        return Ok(false);
+    };
+    gui.resize(width, height);
+    *framebuffer_size = output_size;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -5383,6 +5412,10 @@ mod monitor_layout_tests;
 #[cfg(test)]
 #[path = "remote_app_tests.rs"]
 mod remote_app_tests;
+
+#[cfg(test)]
+#[path = "canvas_resized_tests.rs"]
+mod canvas_resized_tests;
 
 #[cfg(test)]
 #[path = "stats_tests.rs"]
