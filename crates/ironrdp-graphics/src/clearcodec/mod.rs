@@ -27,15 +27,12 @@ const BGR_BYTES: usize = 3;
 const BGRA_BYTES: usize = 4;
 
 // Cap allocation to prevent OOM from adversarial dimensions.
-// MS-RDPEGFX caps surfaces at 32767x32767; the spec does not
-// mandate a separate tile cap. We cap each tile dimension at
-// 8192 (supports 8K displays at 7680x4320 plus headroom). The
-// per-dimension form rather than a per-pixel-count form is
-// important because the original pixel-count cap (8192*8192
-// = 67M) accepted degenerate aspect ratios like 63961x771
-// (49M pixels, under cap) that allocate ~197MB from a few
-// attacker-controlled bytes. Capping each axis directly
-// rejects implausible tile shapes regardless of total area.
+// MS-RDPEGFX caps surfaces at 32767x32767; the spec does not mandate a separate tile cap.
+// We cap each tile dimension at 8192 (supports 8K displays at 7680x4320 plus headroom).
+// The per-dimension form rather than a per-pixel-count form is important because the original pixel-count cap
+// (8192*8192 = 67M) accepted degenerate aspect ratios like 63961x771 (49M pixels, under cap) that allocate ~197MB from
+// a few attacker-controlled bytes.
+// Capping each axis directly rejects implausible tile shapes regardless of total area.
 const MAX_DECODE_DIM: u16 = 8192;
 
 /// ClearCodec decoder maintaining persistent cache state across frames.
@@ -152,19 +149,32 @@ impl ClearCodecDecoder {
         Ok(output)
     }
 
-    /// Decodes a bitmap stream straight into the RGBA pixels it lands on, without a bitmap of its own.
+    /// Decodes a [`CLEARCODEC_BITMAP_STREAM`] straight into the RGBA pixels it lands on, without a bitmap of its own.
     ///
     /// `target` gives the pixels from the bitmap's top left corner on, and how many pixels apart its rows start.
     /// It is only called once the whole stream is known to be valid, so an update that fails leaves them alone.
     ///
     /// Returns `false`, having changed nothing, for a stream that [`Self::decode`] has to handle: one that is
     /// invalid or uses the glyph cache, or for which `target` returns `None`.
+    ///
+    /// [`CLEARCODEC_BITMAP_STREAM`]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/f6c8a114-eaba-489f-9626-f41ad27a19b1
     pub fn decode_in_place<'t>(
         &mut self,
         data: &[u8],
         width: u16,
         height: u16,
         target: impl FnOnce() -> Option<(&'t mut [u8], usize)>,
+    ) -> DecodeResult<bool> {
+        let mut target = Some(target);
+        self.decode_in_place_impl(data, width, height, &mut || target.take()?())
+    }
+
+    fn decode_in_place_impl<'t>(
+        &mut self,
+        data: &[u8],
+        width: u16,
+        height: u16,
+        target: &mut dyn FnMut() -> Option<(&'t mut [u8], usize)>,
     ) -> DecodeResult<bool> {
         if !(1..=MAX_DECODE_DIM).contains(&width) || !(1..=MAX_DECODE_DIM).contains(&height) {
             return Ok(false);
@@ -225,7 +235,7 @@ impl ClearCodecDecoder {
                             let bar = self.vbar_cache.get_short_vbar(*index)?;
                             Some(bar.pixel_count)
                         });
-                        if band_height < u16::from(*y_on) + u16::from(len.unwrap_or(0)) {
+                        if !short_column_fits(band_height, *y_on, len.unwrap_or(0)) {
                             return false;
                         }
                     }
@@ -314,7 +324,7 @@ impl ClearCodecDecoder {
         // An empty short slot is a background-only column. The reference
         // supplies a fresh yOn, independent of the position used on insertion.
         let len = self.vbar_cache.get_short_vbar(index).map_or(0, |bar| bar.pixel_count);
-        if band_height < u16::from(y_on) + u16::from(len) {
+        if !short_column_fits(band_height, y_on, len) {
             return Err(invalid_field_err!(
                 "shortVBarYOn",
                 "y_on + pixel_count exceeds band height"
@@ -324,6 +334,11 @@ impl ClearCodecDecoder {
             .vbar_cache
             .expand_short_column(index, y_on, band_height, background))
     }
+}
+
+/// Whether a short column of `len` pixels that starts at `y_on` ends inside its band.
+fn short_column_fits(band_height: u16, y_on: u8, len: u8) -> bool {
+    u16::from(y_on) + u16::from(len) <= band_height
 }
 
 /// A subcodec region that is valid and fits its bitmap, ready to be painted.
@@ -388,10 +403,16 @@ impl<'a> Region<'a> {
     /// bitmap they are part of. [`ClearCodecDecoder::decode`] holds one at a time.
     fn decode_all(data: &'a [u8], bitmap_width: u16, bitmap_height: u16) -> Option<Vec<Self>> {
         let subcodecs = decode_subcodec_layer(data).ok()?;
-        let mut budget = usize::from(bitmap_width).checked_mul(usize::from(bitmap_height))?;
-        for sub in subcodecs.iter().filter(|sub| sub.codec_id == SubcodecId::NsCodec) {
-            budget = budget.checked_sub(usize::from(sub.width).checked_mul(usize::from(sub.height))?)?;
-        }
+        // Raw regions are only borrowed.
+        // The data of any other is at most a few times larger than its pixels.
+        subcodecs
+            .iter()
+            .filter(|sub| sub.codec_id != SubcodecId::Raw)
+            .map(|sub| usize::from(sub.width) * usize::from(sub.height))
+            .try_fold(
+                usize::from(bitmap_width) * usize::from(bitmap_height),
+                usize::checked_sub,
+            )?;
         subcodecs
             .iter()
             .map(|sub| Self::decode(sub, bitmap_width, bitmap_height).ok())

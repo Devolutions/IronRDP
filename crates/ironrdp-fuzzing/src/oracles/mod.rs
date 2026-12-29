@@ -2998,6 +2998,53 @@ pub fn nscodec_decode(data: &[u8]) {
     }
 }
 
+/// ClearCodec decoder oracle ([MS-RDPEGFX 2.2.4.1] CLEARCODEC_BITMAP_STREAM).
+///
+/// The input holds the width, the height and two streams, so that the second one can use what the first one cached.
+/// Decoding a stream in place must give the pixels of a separate bitmap, and leave everything around them alone.
+/// Without a bitmap to compare with, it must leave all of them alone.
+///
+/// [MS-RDPEGFX 2.2.4.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/f6c8a114-eaba-489f-9626-f41ad27a19b1
+pub fn clearcodec_decode(data: &[u8]) {
+    use ironrdp_graphics::clearcodec::ClearCodecDecoder;
+
+    const MARGIN: usize = 3;
+    const UNTOUCHED: [u8; 4] = [0x5A; 4];
+
+    let [width, height, first_length, streams @ ..] = data else {
+        return;
+    };
+    let (width, height) = (u16::from(*width), u16::from(*height));
+    let (first, second) = streams.split_at(usize::from(*first_length).min(streams.len()));
+    let stride = usize::from(width) + MARGIN;
+    let (mut separate, mut in_place) = (ClearCodecDecoder::new(), ClearCodecDecoder::new());
+    for stream in [first, second] {
+        let mut surface = UNTOUCHED.repeat(stride * usize::from(height));
+        let painted = in_place
+            .decode_in_place(stream, width, height, || Some((surface.as_mut_slice(), stride)))
+            .expect("a stream that was checked can be painted");
+        let expected = separate.decode(stream, width, height);
+        if painted {
+            let bitmap = expected.expect("a stream that is painted is valid");
+            let rows = bitmap.chunks_exact(usize::from(width) * 4);
+            for (row, painted_row) in rows.zip(surface.chunks_exact(stride * 4)) {
+                let (inside, margin) = painted_row.split_at(row.len());
+                assert!(
+                    inside
+                        .chunks_exact(4)
+                        .zip(row.chunks_exact(4))
+                        .all(|(rgba, bgra)| rgba == [bgra[2], bgra[1], bgra[0], bgra[3]])
+                );
+                assert!(margin.chunks_exact(4).all(|pixel| pixel == UNTOUCHED));
+            }
+        } else {
+            assert!(surface.chunks_exact(4).all(|pixel| pixel == UNTOUCHED));
+            // Keep the caches of both decoders the same.
+            let _ = in_place.decode(stream, width, height);
+        }
+    }
+}
+
 /// Multiparty channel oracle ([MS-RDPEMC]).
 ///
 /// Decodes the input as a channel message of packed orders and feeds it to the client and server

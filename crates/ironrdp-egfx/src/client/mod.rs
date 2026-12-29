@@ -112,9 +112,7 @@ const MAX_RFX_CLIPPING_WORK: usize = 1 << 20;
 const VERSION_12_FAMILY: core::ops::RangeInclusive<u32> = 0x000C_0000..=0x000C_FFFF;
 
 /// Max capacity to keep for decompressed buffer when cleared.
-///
-/// Enough for a full-screen update, which would otherwise spend longer on fresh memory than on decompressing.
-const MAX_DECOMPRESSED_BUFFER_CAPACITY: usize = 8 << 20; // 8 MiB
+const MAX_DECOMPRESSED_BUFFER_CAPACITY: usize = 16384; // 16 KiB
 
 /// Upper bound on the decoders the client holds from [`GraphicsPipelineClient::with_h264_decoder_factory`].
 /// Each surface sending H.264 costs a decoder, and a server can create surfaces freely.
@@ -464,8 +462,9 @@ pub trait GraphicsPipelineHandler: Send {
 
     /// Whether [`Self::on_bitmap_updated`] has to be called for every update.
     ///
-    /// A handler that only draws the client's output can return `false`. An update can then be decoded
-    /// straight into its surface, which saves a large one the bitmap that this handler ignores.
+    /// A handler that only draws the client's output can return `false`.
+    /// An update may then be decoded straight into its surface, without the bitmap that such a handler ignores.
+    /// [`Self::on_bitmap_updated`] is still called for the updates that are not.
     fn needs_bitmap_updates(&self) -> bool {
         true
     }
@@ -2508,6 +2507,7 @@ impl GraphicsPipelineClient {
 
         let decoder = self.clearcodec_decoder.get_or_insert_with(ClearCodecDecoder::new);
         if !self.handler.needs_bitmap_updates()
+            && self.compositor.can_paint_in_place(surface_id, dest_rect)
             && decoder
                 .decode_in_place(bitmap_data, dest_width, dest_height, || {
                     self.compositor.paint_in_place(surface_id, dest_rect)

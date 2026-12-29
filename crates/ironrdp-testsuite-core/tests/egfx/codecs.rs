@@ -760,8 +760,8 @@ impl GraphicsPipelineHandler for OutputOnly {
     }
 }
 
-fn clearcodec_stream(flags: u8, glyph_index: Option<u16>, layers: [&[u8]; 3]) -> Vec<u8> {
-    let mut stream = vec![flags, 0];
+fn clearcodec_stream(flags: u8, sequence_number: u8, glyph_index: Option<u16>, layers: [&[u8]; 3]) -> Vec<u8> {
+    let mut stream = vec![flags, sequence_number];
     if let Some(index) = glyph_index {
         stream.extend(index.to_le_bytes());
     }
@@ -797,9 +797,9 @@ fn short_column_miss(y_on: u8, pixels: &[[u8; 3]]) -> Vec<u8> {
     column
 }
 
+// oracle: mutant that paints or marks part of the surface before it finds out that the update is invalid
 #[test]
 fn an_invalid_clearcodec_update_changes_nothing_when_decoded_in_place() {
-    // oracle: a dropped update must leave the surface as the update before it left it
     let updates = Updates::default();
     let mut client = client_drawing_to(Box::new(OutputOnly(updates.clone())), 8, 8);
     let run = |run_length| {
@@ -811,7 +811,7 @@ fn an_invalid_clearcodec_update_changes_nothing_when_decoded_in_place() {
         }])
     };
     let whole = rect(0, 0, 8, 8);
-    let good = clearcodec_stream(0, None, [&run(64), &[], &[]]);
+    let good = clearcodec_stream(0, 0, None, [&run(64), &[], &[]]);
     let before = render_frame(
         &mut client,
         8,
@@ -823,10 +823,10 @@ fn an_invalid_clearcodec_update_changes_nothing_when_decoded_in_place() {
     let truncated_run = [run(10), vec![9, 9, 9, 0xFF]].concat();
     let past_the_band = clearcodec_band(0, 0, 4, &[short_column_miss(0, &[[7; 3]; 3]), short_column_hit(0, 2)]);
     let invalid = [
-        clearcodec_stream(0, None, [&truncated_run, &[], &[]]),
-        clearcodec_stream(FLAG_CACHE_RESET, None, [&run(5), &past_the_band, &[]]),
-        clearcodec_stream(0, None, [&run(5), &past_the_band[..14], &[]]),
-        clearcodec_stream(0, None, [&run(5), &[], &[0; 13]]),
+        clearcodec_stream(0, 1, None, [&truncated_run, &[], &[]]),
+        clearcodec_stream(FLAG_CACHE_RESET, 2, None, [&run(5), &past_the_band, &[]]),
+        clearcodec_stream(0, 3, None, [&run(5), &past_the_band[..14], &[]]),
+        clearcodec_stream(0, 4, None, [&run(5), &[], &[0; 13]]),
     ];
     let count = u64::try_from(invalid.len()).unwrap();
     let commands = invalid.map(|stream| wire(Codec1Type::ClearCodec, whole.clone(), stream));
@@ -840,6 +840,38 @@ fn an_invalid_clearcodec_update_changes_nothing_when_decoded_in_place() {
         updates.0.lock().unwrap().is_empty(),
         "every update was decoded in place"
     );
+}
+
+// oracle: mutant that holds the parsed data of any number of overlapping RLEX regions at once
+#[test]
+fn overlapping_clearcodec_regions_are_decoded_one_at_a_time() {
+    // Two colors and one run over the whole region.
+    let region = |stop_and_depth: u8| {
+        let mut region = [0u16, 0, 8, 8].map(u16::to_le_bytes).concat();
+        let data = [2, 1, 2, 3, 4, 5, 6, stop_and_depth, 63];
+        region.extend(u32::try_from(data.len()).unwrap().to_le_bytes());
+        region.push(2);
+        region.extend(data);
+        region
+    };
+    let updates = Updates::default();
+    let mut client = client_drawing_to(Box::new(OutputOnly(updates.clone())), 8, 8);
+    let mut draw = |sequence_number, regions: Vec<u8>| {
+        let stream = clearcodec_stream(0, sequence_number, None, [&[], &[], &regions]);
+        render_frame(
+            &mut client,
+            8,
+            8,
+            vec![wire(Codec1Type::ClearCodec, rect(0, 0, 8, 8), stream)],
+        )
+    };
+
+    let first = draw(0, region(0));
+    assert_eq!(first, [3, 2, 1, 0xFF].repeat(64));
+    assert!(updates.0.lock().unwrap().is_empty(), "one region is decoded in place");
+    let last = draw(1, [region(0), region(1)].concat());
+    assert_eq!(last, [6, 5, 4, 0xFF].repeat(64));
+    assert_eq!(updates.0.lock().unwrap().len(), 1, "overlapping ones are not");
 }
 
 /// Marks a surface as changed without changing it, to read it through the output.
@@ -938,7 +970,7 @@ fn clearcodec_update() -> impl Strategy<Value = GfxPdu> {
             if glyph.is_some() {
                 flags |= FLAG_GLYPH_INDEX;
             }
-            let mut stream = clearcodec_stream(flags, glyph, [&residual, &bands, &subcodecs]);
+            let mut stream = clearcodec_stream(flags, 0, glyph, [&residual, &bands, &subcodecs]);
             match damage {
                 Some((at, Some(byte))) => {
                     let at = at.index(stream.len());
@@ -953,14 +985,20 @@ fn clearcodec_update() -> impl Strategy<Value = GfxPdu> {
 }
 
 proptest! {
-    /// oracle: differential, against the bitmaps decoded for a handler that needs them
+    // oracle: mutant that decodes in place with other colors, rows or limits than into a bitmap.
+    // Both ways share the code that paints the layers, so this does not decide the colors themselves.
     #[test]
     fn clearcodec_decoded_in_place_draws_the_same_pixels(
         updates in proptest::collection::vec(clearcodec_update(), 1..20),
     ) {
         let (mut apart, _) = client_with_surface(48, 40);
         let mut in_place = client_drawing_to(Box::new(OutputOnly(Updates::default())), 48, 40);
-        for update in updates {
+        for (sequence_number, mut update) in (0u8..).zip(updates) {
+            if let GfxPdu::WireToSurface1(update) = &mut update
+                && let Some(field) = update.bitmap_data.get_mut(1)
+            {
+                *field = sequence_number;
+            }
             let expected = render_frame(&mut apart, 48, 40, vec![update.clone()]);
             let actual = render_frame(&mut in_place, 48, 40, vec![update]);
             prop_assert_eq!(actual, expected);

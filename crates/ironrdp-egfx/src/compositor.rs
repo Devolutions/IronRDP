@@ -682,19 +682,25 @@ impl Compositor {
         self.record_dirty(surface_id, x, y, w, h);
     }
 
+    /// Whether [`Self::paint_in_place`] can give out this surface sub-rectangle.
+    ///
+    /// It cannot for an update that has to leave the surface's alpha alone or that does not fit the surface.
+    pub(crate) fn can_paint_in_place(&self, surface_id: u16, dest: &ExclusiveRectangle) -> bool {
+        self.surfaces.get(&surface_id).is_some_and(|surface| {
+            !(surface.has_alpha && surface.window.is_some())
+                && dest.left < dest.right
+                && dest.top < dest.bottom
+                && dest.right <= surface.width
+                && dest.bottom <= surface.height
+        })
+    }
+
     /// Give out the pixels of a surface sub-rectangle for a decoder to replace all of, instead of a bitmap for
     /// [`Self::apply_bitmap`]: those from its top left corner on, and how many pixels apart its rows start.
     ///
-    /// Returns `None`, having changed nothing, when the update needs that bitmap: one that has to leave the
-    /// surface's alpha alone or that does not fit the surface.
+    /// Returns `None`, having changed nothing, unless [`Self::can_paint_in_place`].
     pub(crate) fn paint_in_place(&mut self, surface_id: u16, dest: &ExclusiveRectangle) -> Option<(&mut [u8], usize)> {
-        let surface = self.surfaces.get(&surface_id)?;
-        if (surface.has_alpha && surface.window.is_some())
-            || dest.right <= dest.left
-            || dest.bottom <= dest.top
-            || surface.width < dest.right
-            || surface.height < dest.bottom
-        {
+        if !self.can_paint_in_place(surface_id, dest) {
             return None;
         }
         self.snapshot_committed();
