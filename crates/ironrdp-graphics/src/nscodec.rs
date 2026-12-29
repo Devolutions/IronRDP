@@ -120,9 +120,10 @@ pub fn decode(data: &[u8], width: u16, height: u16) -> DecodeResult<Vec<u8>> {
         Some(decode_plane(&data[cg_end..], pixel_count, "alphaPlaneByteCount")?)
     };
 
-    // Neither dimension is zero, because each plane above holds at least one byte.
+    // INVARIANT: neither dimension is zero, because each plane above holds at least one byte.
     let mut pixels = vec![0xFF; pixel_count * 4];
-    let mut upsampled = (vec![0; chroma_width * 2], vec![0; chroma_width * 2]);
+    let upsampled_width = if chroma_subsampling == 0 { 0 } else { chroma_width * 2 };
+    let mut upsampled = (vec![0; upsampled_width], vec![0; upsampled_width]);
     for (y, out) in pixels.chunks_exact_mut(w * 4).enumerate() {
         let luma = &luma[y * luma_width..][..w];
         let (co, cg) = if chroma_subsampling == 0 {
@@ -170,6 +171,7 @@ fn decode_plane(data: &[u8], expected_len: usize, field: &'static str) -> Decode
     let mut filled = 0;
     let mut offset = 0;
     while offset < segments_end {
+        // INVARIANT: filled <= expected_len
         let value = data[offset];
         offset += 1;
 
