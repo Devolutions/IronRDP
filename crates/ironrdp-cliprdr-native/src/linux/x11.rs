@@ -10,10 +10,15 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::collections::{HashMap, VecDeque};
+use std::io::{Read as _, Write as _};
+use std::os::fd::AsFd as _;
+use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+use nix::errno::Errno;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
 use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
@@ -52,8 +57,24 @@ enum Request {
     Shutdown,
 }
 
+/// Queues requests for the X11 thread and wakes it, because it sleeps on the X11 connection.
+#[derive(Clone)]
+struct Requests {
+    queue: mpsc::Sender<Request>,
+    wake: Arc<UnixStream>,
+}
+
+impl Requests {
+    fn send(&self, request: Request) -> Result<(), mpsc::SendError<Request>> {
+        self.queue.send(request)?;
+        // A full socket buffer means a wake-up is already pending.
+        let _ = (&*self.wake).write(&[1]);
+        Ok(())
+    }
+}
+
 pub struct X11Clipboard {
-    commands: mpsc::Sender<Request>,
+    commands: Requests,
     mime_types: Arc<Mutex<Vec<String>>>,
     owns: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -61,7 +82,14 @@ pub struct X11Clipboard {
 
 impl X11Clipboard {
     pub fn open(events: mpsc::Sender<Command>) -> Result<Self, String> {
-        let (commands, receiver) = mpsc::channel();
+        let (queue, receiver) = mpsc::channel();
+        let (wake_sender, wake) = UnixStream::pair().map_err(|error| error.to_string())?;
+        wake_sender.set_nonblocking(true).map_err(|error| error.to_string())?;
+        wake.set_nonblocking(true).map_err(|error| error.to_string())?;
+        let commands = Requests {
+            queue,
+            wake: Arc::new(wake_sender),
+        };
         let mime_types = Arc::new(Mutex::new(Vec::new()));
         let owns = Arc::new(AtomicBool::new(false));
         let state = State::connect(events, commands.clone(), Arc::clone(&mime_types), Arc::clone(&owns))
@@ -69,7 +97,7 @@ impl X11Clipboard {
         let thread = std::thread::Builder::new()
             .name("cliprdr-x11".into())
             .spawn(move || {
-                if let Err(error) = state.run(receiver) {
+                if let Err(error) = state.run(&receiver, &wake) {
                     tracing::warn!(%error, "X11 clipboard worker stopped");
                 }
             })
@@ -172,7 +200,7 @@ struct State {
     root: Window,
     atoms: Atoms,
     events: mpsc::Sender<Command>,
-    commands: mpsc::Sender<Request>,
+    commands: Requests,
     mime_types: Arc<Mutex<Vec<String>>>,
     targets: Vec<Atom>,
     owner: Window,
@@ -189,7 +217,7 @@ struct State {
 impl State {
     fn connect(
         events: mpsc::Sender<Command>,
-        commands: mpsc::Sender<Request>,
+        commands: Requests,
         mime_types: Arc<Mutex<Vec<String>>>,
         owns: Arc<AtomicBool>,
     ) -> XResult<Self> {
@@ -249,14 +277,16 @@ impl State {
         Ok(state)
     }
 
-    fn run(mut self, receiver: mpsc::Receiver<Request>) -> XResult<()> {
+    fn run(mut self, receiver: &mpsc::Receiver<Request>, wake: &UnixStream) -> XResult<()> {
         loop {
+            let mut idle = false;
             for _ in 0..64 {
                 let event = match self.deferred.pop_front() {
                     Some(event) => Some(event),
                     None => self.connection.poll_for_event()?,
                 };
                 let Some(event) = event else {
+                    idle = true;
                     break;
                 };
                 // BadWindow from an application that closed mid-paste is local to
@@ -265,14 +295,15 @@ impl State {
                     tracing::debug!(%error, "X11 clipboard event failed");
                 }
             }
-            match receiver.recv_timeout(Duration::from_millis(10)) {
-                Ok(Request::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            match receiver.try_recv() {
+                Ok(Request::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => break,
                 Ok(request) => {
+                    idle = false;
                     if let Err(error) = self.request(request) {
                         tracing::debug!(%error, "X11 clipboard request failed");
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::TryRecvError::Empty) => {}
             }
             let now = Instant::now();
             let expired: Vec<_> = self
@@ -298,8 +329,44 @@ impl State {
             // Keep expired pending slots until Complete is consumed, so cached
             // responses already queued on the channel remain within the budget.
             self.connection.flush()?;
+            if idle {
+                self.wait(wake)?;
+            }
         }
         self.clear()?;
+        Ok(())
+    }
+
+    /// Sleeps until the X11 server sends something, a request is queued, or a transfer or held paste times out.
+    fn wait(&mut self, mut wake: &UnixStream) -> XResult<()> {
+        // Reading a reply or flushing can also read events into the connection, where `poll` cannot see them.
+        if let Some(event) = self.connection.poll_for_event()? {
+            self.deferred.push_back(event);
+            return Ok(());
+        }
+        let pastes = self.pending_pastes.values().filter(|paste| !paste.expired);
+        let deadline = self
+            .incoming
+            .values()
+            .map(|read| read.deadline)
+            .chain(self.outgoing.values().map(|write| write.deadline))
+            .chain(pastes.map(|paste| paste.deadline))
+            .min();
+        let timeout = deadline.map_or(PollTimeout::NONE, |deadline| {
+            // Rounding up keeps the wake-up from landing just before the deadline and spinning.
+            let wait = deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1);
+            PollTimeout::try_from(wait).unwrap_or(PollTimeout::MAX)
+        });
+        let mut fds = [
+            PollFd::new(self.connection.stream().as_fd(), PollFlags::POLLIN),
+            PollFd::new(wake.as_fd(), PollFlags::POLLIN),
+        ];
+        match poll(&mut fds, timeout) {
+            Ok(_) | Err(Errno::EINTR) => {}
+            Err(error) => return Err(error.into()),
+        }
+        // The queue is checked only after this, so a request queued before its wake-up was read is not missed.
+        while matches!(wake.read(&mut [0; 64]), Ok(1..)) {}
         Ok(())
     }
 
