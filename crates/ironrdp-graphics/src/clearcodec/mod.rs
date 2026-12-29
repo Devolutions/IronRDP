@@ -403,11 +403,8 @@ impl<'a> Region<'a> {
     /// bitmap they are part of. [`ClearCodecDecoder::decode`] holds one at a time.
     fn decode_all(data: &'a [u8], bitmap_width: u16, bitmap_height: u16) -> Option<Vec<Self>> {
         let subcodecs = decode_subcodec_layer(data).ok()?;
-        // Raw regions are only borrowed.
-        // The data of any other is at most a few times larger than its pixels.
         subcodecs
             .iter()
-            .filter(|sub| sub.codec_id != SubcodecId::Raw)
             .map(|sub| usize::from(sub.width) * usize::from(sub.height))
             .try_fold(
                 usize::from(bitmap_width) * usize::from(bitmap_height),
