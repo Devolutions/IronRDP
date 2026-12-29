@@ -338,6 +338,94 @@ fn pending_os_pastes_are_bounded() {
     }
 }
 
+fn requested(recorder: &Recorder) -> Vec<ClipboardFormatId> {
+    let messages = recorder.take();
+    let formats: Vec<_> = messages
+        .iter()
+        .filter_map(|message| match message {
+            ClipboardMessage::SendInitiatePaste(format) => Some(*format),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(formats.len(), messages.len(), "not only paste requests: {messages:?}");
+    formats
+}
+
+// oracle: mutant that throws a late reply away, or keeps it for other content
+#[test]
+fn a_reply_after_the_timeout_serves_the_next_paste() {
+    let (mut worker, os, recorder) = worker();
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    let first = paste(&mut worker, &os, TEXT);
+    worker.expire(Instant::now() + PASTE_TIMEOUT);
+    assert_eq!(first.recv().unwrap(), None);
+    text_response(&mut worker, "slow");
+    assert_eq!(paste(&mut worker, &os, TEXT).recv().unwrap(), Some(b"slow".to_vec()));
+    assert_eq!(requested(&recorder), [ClipboardFormatId::CF_UNICODETEXT]);
+
+    // It belongs to that copy only.
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    let next = paste(&mut worker, &os, TEXT);
+    assert_eq!(requested(&recorder), [ClipboardFormatId::CF_UNICODETEXT]);
+    text_response(&mut worker, "new copy");
+    assert_eq!(next.recv().unwrap(), Some(b"new copy".to_vec()));
+}
+
+// oracle: mutant that refuses a paste of a slow reply, or ends it with the first one
+#[test]
+fn pasting_again_waits_for_the_reply_under_way() {
+    let (mut worker, os, recorder) = worker();
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    let first = paste(&mut worker, &os, TEXT);
+    let start = Instant::now();
+    std::thread::sleep(core::time::Duration::from_millis(20));
+    let second = paste(&mut worker, &os, TEXT);
+    // Each paste has the full timeout, whenever the request was made.
+    worker.expire(start + PASTE_TIMEOUT);
+    assert_eq!(first.recv().unwrap(), None);
+    let third = paste(&mut worker, &os, TEXT);
+    text_response(&mut worker, "slow");
+    assert_eq!(second.recv().unwrap(), Some(b"slow".to_vec()));
+    assert_eq!(third.recv().unwrap(), Some(b"slow".to_vec()));
+    assert_eq!(requested(&recorder), [ClipboardFormatId::CF_UNICODETEXT]);
+}
+
+// oracle: mutant that only wakes up for the deadline of the request, which the first paste made
+#[test]
+fn a_paste_that_joined_an_expired_request_is_closed_on_time() {
+    let (mut worker, os, _recorder) = worker();
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    let first = paste(&mut worker, &os, TEXT);
+    worker.expire(Instant::now() + PASTE_TIMEOUT);
+    assert_eq!(first.recv().unwrap(), None);
+
+    let second = paste(&mut worker, &os, TEXT);
+    let (sender, receiver) = mpsc::channel();
+    let thread = std::thread::spawn(move || worker.run(&receiver));
+    let limit = PASTE_TIMEOUT + core::time::Duration::from_secs(5);
+    assert_eq!(second.recv_timeout(limit), Ok(None));
+    sender.send(Command::Shutdown).unwrap();
+    thread.join().unwrap();
+}
+
+// oracle: mutant that serves a late reply after the clipboard changed
+#[test]
+fn a_late_reply_is_dropped_once_the_clipboard_changes() {
+    let (mut worker, os, recorder) = worker();
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    let expired = paste(&mut worker, &os, TEXT);
+    worker.expire(Instant::now() + PASTE_TIMEOUT);
+    assert_eq!(expired.recv().unwrap(), None);
+    worker.handle(Command::LocalChanged);
+    text_response(&mut worker, "stale");
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    recorder.take();
+    let current = paste(&mut worker, &os, TEXT);
+    assert_eq!(requested(&recorder), [ClipboardFormatId::CF_UNICODETEXT]);
+    text_response(&mut worker, "current");
+    assert_eq!(current.recv().unwrap(), Some(b"current".to_vec()));
+}
+
 #[test]
 fn image_dimensions_are_checked_by_the_shared_bitmap_converter() {
     let (mut worker, os, _) = worker();

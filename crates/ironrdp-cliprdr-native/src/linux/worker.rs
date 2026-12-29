@@ -36,10 +36,10 @@ struct Pending {
     generation: u64,
     deadline: Instant,
     expired: bool,
-    waiters: Vec<Transfer>,
+    waiters: Vec<Waiter>,
 }
 
-struct Queued {
+struct Waiter {
     deadline: Instant,
     transfer: Transfer,
 }
@@ -52,7 +52,7 @@ pub struct Worker<O, P> {
     owns_remote: bool,
     generation: u64,
     pending: Option<Pending>,
-    queue: VecDeque<Queued>,
+    queue: VecDeque<Waiter>,
     cache: HashMap<ClipboardFormatId, Vec<u8>>,
     loops: LoopDetector,
 }
@@ -208,30 +208,33 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
             transfer.finish(Some(data.clone()));
             return;
         }
-        if let Some(pending) = &mut self.pending {
-            if pending.expired || MAX_WAITERS <= pending.waiters.len() + self.queue.len() {
-                return;
-            }
-            if pending.generation == self.generation && pending.format == format {
-                pending.waiters.push(transfer);
-            } else {
-                self.queue.push_back(Queued {
-                    deadline: Instant::now() + PASTE_TIMEOUT,
-                    transfer,
-                });
-            }
+        let waiter = Waiter {
+            deadline: Instant::now() + PASTE_TIMEOUT,
+            transfer,
+        };
+        let Some(pending) = &mut self.pending else {
+            self.request(format, vec![waiter]);
+            return;
+        };
+        // The reply to an earlier paste can still be on its way over a slow link, so pasting again waits for it.
+        let joins = pending.generation == self.generation && pending.format == format;
+        if (pending.expired && !joins) || MAX_WAITERS <= pending.waiters.len() + self.queue.len() {
+            return;
+        }
+        if joins {
+            pending.waiters.push(waiter);
         } else {
-            self.start(format, transfer);
+            self.queue.push_back(waiter);
         }
     }
 
-    fn start(&mut self, format: ClipboardFormatId, transfer: Transfer) {
+    fn request(&mut self, format: ClipboardFormatId, waiters: Vec<Waiter>) {
         self.pending = Some(Pending {
             format,
             generation: self.generation,
             deadline: Instant::now() + PASTE_TIMEOUT,
             expired: false,
-            waiters: vec![transfer],
+            waiters,
         });
         self.proxy
             .send_clipboard_message(ClipboardMessage::SendInitiatePaste(format));
@@ -244,20 +247,20 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
     /// [MS-RDPECLIP 2.2.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeclip/28c193b8-4cec-413e-a07b-9235e5e15f6b
     pub fn expire(&mut self, now: Instant) {
         if let Some(pending) = &mut self.pending {
-            if pending.deadline <= now {
-                pending.expired = true;
-                pending.waiters.clear();
-            }
+            pending.expired |= pending.deadline <= now;
+            pending.waiters.retain(|waiter| now < waiter.deadline);
         }
-        self.queue.retain(|queued| now < queued.deadline);
+        self.queue.retain(|waiter| now < waiter.deadline);
     }
 
     /// When [`Self::expire`] next has a waiter to give up on.
     fn next_deadline(&self) -> Option<Instant> {
-        let pending = self.pending.iter().filter(|pending| !pending.expired);
-        pending
+        let request = self.pending.iter().filter(|pending| !pending.expired);
+        // A paste that joined the request has a deadline of its own, which can be later.
+        let joined = self.pending.iter().flat_map(|pending| &pending.waiters);
+        request
             .map(|pending| pending.deadline)
-            .chain(self.queue.iter().map(|queued| queued.deadline))
+            .chain(joined.chain(&self.queue).map(|waiter| waiter.deadline))
             .min()
     }
 
@@ -266,11 +269,8 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
             debug!("Discarding an unsolicited clipboard response");
             return;
         };
-        if !pending.expired
-            && Instant::now() < pending.deadline
-            && pending.generation == self.generation
-            && self.owns_remote
-        {
+        // A late reply has no waiters left, but serves the next paste of the same content.
+        if pending.generation == self.generation && self.owns_remote {
             let decoded = data.filter(|data| data.len() <= MAX_TRANSFER_BYTES).and_then(|data| {
                 let result = match pending.format {
                     ClipboardFormatId::CF_UNICODETEXT => FormatDataResponse::new_data(data.as_slice())
@@ -294,16 +294,16 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
                     .record_content(data, ClipboardSource::Remote, crate::native_now_ms());
                 self.cache.insert(pending.format, data.clone());
             }
-            for transfer in pending.waiters {
-                transfer.finish(decoded.clone());
+            for waiter in pending.waiters {
+                waiter.transfer.finish(decoded.clone());
             }
         }
         while self.pending.is_none() {
-            let Some(queued) = self.queue.pop_front() else {
+            let Some(waiter) = self.queue.pop_front() else {
                 break;
             };
-            if Instant::now() < queued.deadline {
-                self.paste(queued.transfer);
+            if Instant::now() < waiter.deadline {
+                self.paste(waiter.transfer);
             }
         }
     }
