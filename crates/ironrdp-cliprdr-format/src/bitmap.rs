@@ -637,6 +637,8 @@ pub fn validate_png(input: &[u8]) -> Result<(), BitmapError> {
     let (width, height) = reader.info().size();
     ensure(width <= 10_000).ok_or(BitmapError::WidthTooBig)?;
     ensure(height <= 10_000).ok_or(BitmapError::HeightTooBig)?;
+    // UNTESTED: that this never holds the whole picture, which can take 800 MB for a file of a few bytes.
+    // When changing this, watch the memory use for a picture of 10,000 by 10,000 pixels.
     while reader.next_row()?.is_some() {}
     reader.finish()?;
     Ok(())

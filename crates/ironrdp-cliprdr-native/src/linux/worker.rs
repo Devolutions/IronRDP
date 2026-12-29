@@ -33,7 +33,11 @@ fn image_format(formats: &[ClipboardFormat]) -> Option<ClipboardFormatId> {
     let find = |id| formats.iter().map(ClipboardFormat::id).find(|format| *format == id);
     formats
         .iter()
-        .find(|format| format.name() == Some(&PNG_FORMAT_NAME))
+        .find(|format| {
+            // Windows ignores the case of the names of registered formats.
+            let is_png = |name: &ClipboardFormatName| name.value().eq_ignore_ascii_case(PNG_FORMAT_NAME.value());
+            format.id().is_registered() && format.name().is_some_and(is_png)
+        })
         .map(ClipboardFormat::id)
         .or_else(|| find(ClipboardFormatId::CF_DIBV5))
         .or_else(|| find(ClipboardFormatId::CF_DIB))
@@ -305,8 +309,10 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
                 let is_other = |format: &ClipboardFormat| format.id() != pending.format;
                 let others: Vec<_> = self.remote.iter().filter(|format| is_other(format)).cloned().collect();
                 if let Some(format) = image_format(&others) {
-                    // Another format of the same picture may work. Prefer it until the next copy.
-                    // This response completes the previous wire request. Keep its waiters and deadline.
+                    // Another format of the same picture may work.
+                    // Prefer it until the next copy.
+                    // This response completes the previous wire request.
+                    // Keep its waiters and deadline.
                     self.remote = others;
                     pending.format = format;
                     self.pending = Some(pending);

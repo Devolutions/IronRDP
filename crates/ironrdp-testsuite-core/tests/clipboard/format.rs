@@ -327,17 +327,18 @@ fn validate_png_accepts_only_a_complete_picture() {
 }
 
 // oracle: mutant that lets a small file describe a picture larger than the bitmap formats allow.
-#[test]
-fn validate_png_limits_the_dimensions() {
-    for (width, height, valid) in [(10_000, 1, true), (10_001, 1, false), (1, 10_001, false)] {
-        let mut png = Vec::new();
-        let mut encoder = Encoder::new(&mut png, width, height);
-        encoder.set_color(ColorType::Grayscale);
-        let mut writer = encoder.write_header().unwrap();
-        writer
-            .write_image_data(&vec![0; usize::try_from(width * height).unwrap()])
-            .unwrap();
-        writer.finish().unwrap();
-        assert_eq!(validate_png(&png).is_ok(), valid, "{width}x{height}");
-    }
+#[rstest::rstest]
+#[case::widest(10_000, 1, true)]
+#[case::too_wide(10_001, 1, false)]
+#[case::too_high(1, 10_001, false)]
+fn validate_png_limits_the_dimensions(#[case] width: u32, #[case] height: u32, #[case] valid: bool) {
+    let mut png = Vec::new();
+    let mut encoder = Encoder::new(&mut png, width, height);
+    encoder.set_color(ColorType::Grayscale);
+    let mut writer = encoder.write_header().unwrap();
+    writer
+        .write_image_data(&vec![0; usize::try_from(width * height).unwrap()])
+        .unwrap();
+    writer.finish().unwrap();
+    assert_eq!(validate_png(&png).is_ok(), valid);
 }

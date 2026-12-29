@@ -347,30 +347,53 @@ fn a_remote_png_reaches_the_application_unchanged() {
 }
 
 // oracle: mutant that delivers a damaged PNG, or gives up on a picture that a bitmap can still provide
-#[test]
-fn an_unusable_remote_png_falls_back_to_the_bitmaps() {
-    let truncated = png()[..png().len() - 20].to_vec();
-    for unusable in [None, Some(b"not a picture".to_vec()), Some(truncated)] {
-        let (mut worker, os, recorder) = worker();
-        remote_png(&mut worker, &[ClipboardFormatId::CF_DIB, ClipboardFormatId::CF_DIBV5]);
-        let response = paste(&mut worker, &os, PNG);
-        worker.handle(Command::RemoteData(unusable));
-        assert_eq!(requested(&recorder), [REMOTE_PNG, ClipboardFormatId::CF_DIBV5]);
-        worker.handle(Command::RemoteData(None));
-        assert_eq!(requested(&recorder), [ClipboardFormatId::CF_DIB]);
-        let dib = bitmap::png_to_cf_dib(&png()).unwrap();
-        worker.handle(Command::RemoteData(Some(dib.clone())));
-        let pasted = response.recv().unwrap().unwrap();
-        assert_eq!(bitmap::png_to_cf_dib(&pasted).unwrap(), dib);
-    }
+#[rstest::rstest]
+#[case::refused(None)]
+#[case::not_a_png(Some(b"not a picture".to_vec()))]
+#[case::truncated(Some(png()[..png().len() - 20].to_vec()))]
+fn an_unusable_remote_png_falls_back_to_the_bitmaps(#[case] unusable: Option<Vec<u8>>) {
+    let (mut worker, os, recorder) = worker();
+    remote_png(&mut worker, &[ClipboardFormatId::CF_DIB, ClipboardFormatId::CF_DIBV5]);
+    let response = paste(&mut worker, &os, PNG);
+    worker.handle(Command::RemoteData(unusable));
+    assert_eq!(requested(&recorder), [REMOTE_PNG, ClipboardFormatId::CF_DIBV5]);
+    worker.handle(Command::RemoteData(None));
+    assert_eq!(requested(&recorder), [ClipboardFormatId::CF_DIB]);
+    let dib = bitmap::png_to_cf_dib(&png()).unwrap();
+    worker.handle(Command::RemoteData(Some(dib.clone())));
+    let pasted = response.recv().unwrap().unwrap();
+    assert_eq!(bitmap::png_to_cf_dib(&pasted).unwrap(), dib);
+}
 
-    // With no bitmap to fall back to, the paste fails instead of delivering a broken picture.
+// oracle: mutant that delivers a broken picture when there is no bitmap to fall back to
+#[test]
+fn an_unusable_remote_png_without_bitmaps_fails_the_paste() {
     let (mut worker, os, recorder) = worker();
     remote_png(&mut worker, &[]);
     let response = paste(&mut worker, &os, PNG);
     worker.handle(Command::RemoteData(Some(b"not a picture".to_vec())));
     assert_eq!(response.recv().unwrap(), None);
     assert_eq!(requested(&recorder), [REMOTE_PNG]);
+}
+
+// oracle: reference RegisterClipboardFormatW (names are compared without case, and identifiers are in 0xC000 to 0xFFFF)
+#[rstest::rstest]
+#[case::lower_case_name(REMOTE_PNG, "png", REMOTE_PNG)]
+#[case::standard_format(ClipboardFormatId::CF_UNICODETEXT, "PNG", ClipboardFormatId::CF_DIB)]
+fn only_a_registered_format_named_png_is_one(
+    #[case] id: ClipboardFormatId,
+    #[case] name: &'static str,
+    #[case] expected: ClipboardFormatId,
+) {
+    let (mut worker, os, recorder) = worker();
+    worker.handle(Command::RemoteCopy(vec![
+        ClipboardFormat::new(id).with_name(ClipboardFormatName::new_static(name)),
+        ClipboardFormat::new(ClipboardFormatId::CF_DIB),
+    ]));
+    let _response = paste(&mut worker, &os, PNG);
+    assert_eq!(requested(&recorder), [expected]);
+    // This ends the paste, which needs the receiver.
+    drop(worker);
 }
 
 // oracle: mutant that offers a peer without PNG support nothing, or converts the PNG
