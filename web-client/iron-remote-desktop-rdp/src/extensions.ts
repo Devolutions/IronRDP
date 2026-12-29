@@ -5,13 +5,14 @@
  * invoke_extension() / extension() mechanism in ironrdp-web.
  */
 
-import { Extension } from '../../../crates/ironrdp-web/pkg/ironrdp_web';
+import type { Extension } from '../../../crates/ironrdp-web/pkg/ironrdp_web';
+import { extension } from './extension';
 import type { FileInfo } from './FileTransfer';
 
 // Builder-time callback extensions (registered via SessionBuilder.extension())
 
 export function filesAvailableCallback(cb: (files: FileInfo[], clipDataId?: number) => void): Extension {
-    return new Extension('files_available_callback', cb as unknown);
+    return extension('files_available_callback', cb as unknown);
 }
 
 export function fileContentsRequestCallback(
@@ -24,29 +25,29 @@ export function fileContentsRequestCallback(
         dataId?: number;
     }) => void,
 ): Extension {
-    return new Extension('file_contents_request_callback', cb as unknown);
+    return extension('file_contents_request_callback', cb as unknown);
 }
 
 export function fileContentsResponseCallback(
     cb: (response: { streamId: number; isError: boolean; data: Uint8Array }) => void,
 ): Extension {
-    return new Extension('file_contents_response_callback', cb as unknown);
+    return extension('file_contents_response_callback', cb as unknown);
 }
 
 export function lockCallback(cb: (dataId: number) => void): Extension {
-    return new Extension('lock_callback', cb as unknown);
+    return extension('lock_callback', cb as unknown);
 }
 
 export function unlockCallback(cb: (dataId: number) => void): Extension {
-    return new Extension('unlock_callback', cb as unknown);
+    return extension('unlock_callback', cb as unknown);
 }
 
 export function locksExpiredCallback(cb: (clipDataIds: Uint32Array) => void): Extension {
-    return new Extension('locks_expired_callback', cb as unknown);
+    return extension('locks_expired_callback', cb as unknown);
 }
 
 export function formatListResponseCallback(cb: (ok: boolean) => void): Extension {
-    return new Extension('format_list_response_callback', cb as unknown);
+    return extension('format_list_response_callback', cb as unknown);
 }
 
 // Virtual printer (RDPDR) extensions
@@ -97,19 +98,19 @@ export interface RedirectedPrinter {
 }
 
 export function printJobStreamCallbacks(callbacks: PrintJobStreamCallbacks): Extension {
-    return new Extension('print_job_stream_callbacks', callbacks as unknown);
+    return extension('print_job_stream_callbacks', callbacks as unknown);
 }
 
 export function printerName(name: string): Extension {
-    return new Extension('printer_name', name);
+    return extension('printer_name', name);
 }
 
 export function printerDeviceId(id: number): Extension {
-    return new Extension('printer_device_id', id);
+    return extension('printer_device_id', id);
 }
 
 export function printerDriverName(driverName: string): Extension {
-    return new Extension('printer_driver_name', driverName);
+    return extension('printer_driver_name', driverName);
 }
 
 /**
@@ -117,7 +118,7 @@ export function printerDriverName(driverName: string): Extension {
  * list must not be empty, and names and device IDs must be unique.
  */
 export function printers(list: RedirectedPrinter[]): Extension {
-    return new Extension('printers', list as unknown);
+    return extension('printers', list as unknown);
 }
 
 // Drive redirection (RDPDR)
@@ -206,15 +207,15 @@ export interface DriveReply {
 }
 
 export function drives(list: RedirectedDrive[]): Extension {
-    return new Extension('drives', list as unknown);
+    return extension('drives', list as unknown);
 }
 
 export function driveRequestCallback(cb: (request: DriveRequest) => void): Extension {
-    return new Extension('drive_request_callback', cb as unknown);
+    return extension('drive_request_callback', cb as unknown);
 }
 
 export function driveReply(reply: DriveReply): Extension {
-    return new Extension('drive_reply', reply as unknown);
+    return extension('drive_reply', reply as unknown);
 }
 
 /**
@@ -222,12 +223,12 @@ export function driveReply(reply: DriveReply): Extension {
  * arrives as an `announced` request for its `deviceId`. Needs {@link driveRequestCallback} at connect.
  */
 export function addDrive(drive: RedirectedDrive): Extension {
-    return new Extension('add_drive', drive as unknown);
+    return extension('add_drive', drive as unknown);
 }
 
 /** Withdraws a drive announced with {@link drives} or {@link addDrive}, through `Session.invokeExtension`. */
 export function removeDrive(deviceId: number): Extension {
-    return new Extension('remove_drive', { deviceId } as unknown);
+    return extension('remove_drive', { deviceId } as unknown);
 }
 
 // Runtime operation extensions (invoked via Session.invokeExtension())
@@ -240,13 +241,13 @@ export function requestFileContents(params: {
     size: number;
     clip_data_id?: number;
 }): Extension {
-    return new Extension('request_file_contents', params as unknown);
+    return extension('request_file_contents', params as unknown);
 }
 
 export function submitFileContents(params: { stream_id: number; is_error: boolean; data: Uint8Array }): Extension {
-    return new Extension('submit_file_contents', params as unknown);
+    return extension('submit_file_contents', params as unknown);
 }
 
 export function initiateFileCopy(files: FileInfo[]): Extension {
-    return new Extension('initiate_file_copy', files as unknown);
+    return extension('initiate_file_copy', files as unknown);
 }

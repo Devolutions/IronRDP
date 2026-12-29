@@ -76,6 +76,38 @@ builder.extension(offscreenCanvas(canvas));
 
 When both are set, the offscreen canvas is used, in whichever order they were set.
 
+## Running in a worker
+
+By default a session decodes and draws on the page's main thread, so a busy remote desktop delays the page's own work, input included.
+`workerBackend` runs the sessions in a [dedicated worker](https://developer.mozilla.org/docs/Web/API/DedicatedWorkerGlobalScope) instead.
+Give it to the component in place of `Backend`, and do not call `init`: the page itself then loads no WASM.
+A page that also has a component on `Backend` calls `init` for that one as usual.
+
+```ts
+import { workerBackend } from '@devolutions/iron-remote-desktop-rdp';
+
+const backend = workerBackend(
+  () => new Worker(new URL('@devolutions/iron-remote-desktop-rdp/worker.js', import.meta.url), { type: 'module' }),
+  { logLevel: 'INFO' },
+);
+element.module = backend;
+```
+
+The callback starts the package's `worker.js`, which loads `iron-remote-desktop-rdp.js` from its own folder.
+How to name the file depends on the bundler, and a content security policy has to allow it in `worker-src`.
+No shared memory is involved, so the page needs no cross-origin isolation headers.
+
+The configuration, input, resizing, the cursor and the clipboard (text, HTML and images) work as with `Backend`.
+A session in a worker does not support file transfer, drives, printers, audio, the camera and RemoteApp yet: `connect()` fails and names what it does not support.
+`invokeExtension` takes only `displayUpdates` there.
+
+The page hands its canvas over to the worker for good:
+
+- Read the canvas's `width` and `height`, but do not set them.
+- The component can connect again after a session ends, and uses the same worker.
+- When the worker itself fails, the session ends with an error and the component needs to be created again.
+- `backend.dispose()` ends the worker once the component is gone.
+
 ## Standard RDP Security
 
 `enableStandardRdpSecurity(true)` opts into `PROTOCOL_RDP` with
