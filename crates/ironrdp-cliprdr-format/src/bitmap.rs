@@ -629,6 +629,19 @@ pub fn validate_dibv5(input: &[u8]) -> Result<usize, BitmapError> {
     header_size.checked_add(bitmap.len()).ok_or(BitmapError::BufferTooBig)
 }
 
+/// Checks that a PNG decodes completely, a row at a time instead of allocating the whole picture.
+///
+/// The dimensions are limited to the ones of `CF_DIB` and `CF_DIBV5` payloads.
+pub fn validate_png(input: &[u8]) -> Result<(), BitmapError> {
+    let mut reader = png::Decoder::new(Cursor::new(input)).read_info()?;
+    let (width, height) = reader.info().size();
+    ensure(width <= 10_000).ok_or(BitmapError::WidthTooBig)?;
+    ensure(height <= 10_000).ok_or(BitmapError::HeightTooBig)?;
+    while reader.next_row()?.is_some() {}
+    reader.finish()?;
+    Ok(())
+}
+
 fn bgra_to_top_down_rgba(
     header: &BitmapInfoHeader,
     src_bitmap: &[u8],

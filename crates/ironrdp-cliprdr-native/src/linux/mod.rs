@@ -3,8 +3,9 @@
 //! Wayland uses the shared [`crate::data_control`] client. X11/XWayland uses
 //! XFixes selection notifications and selection ownership. Both advertise
 //! remote formats immediately and request data only when an application pastes.
-//! Plain text (`CF_UNICODETEXT`) and PNG images (`CF_DIB`/`CF_DIBV5`) travel in
-//! both directions; file clipboard transfer and HTML are not supported.
+//! Plain text (`CF_UNICODETEXT`) and PNG images (the registered `PNG` format, with
+//! `CF_DIB`/`CF_DIBV5` as fallbacks) travel in both directions; file clipboard
+//! transfer and HTML are not supported.
 
 pub mod os;
 pub mod worker;

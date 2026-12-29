@@ -869,11 +869,12 @@ pub fn rdp6_decode_bitmap_stream_to_rgb24(input: &BitmapInput<'_>) {
 }
 
 pub fn cliprdr_format(input: &[u8]) {
-    use ironrdp_cliprdr_format::bitmap::{dib_to_png, dibv5_to_png, png_to_cf_dib, png_to_cf_dibv5};
+    use ironrdp_cliprdr_format::bitmap::{dib_to_png, dibv5_to_png, png_to_cf_dib, png_to_cf_dibv5, validate_png};
     use ironrdp_cliprdr_format::html::{cf_html_to_plain_html, plain_html_to_cf_html};
 
     let _ = png_to_cf_dib(input);
     let _ = png_to_cf_dibv5(input);
+    let _ = validate_png(input);
 
     let _ = dib_to_png(input);
     let _ = dibv5_to_png(input);

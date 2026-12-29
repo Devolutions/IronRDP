@@ -1,5 +1,5 @@
 use ironrdp_cliprdr_format::bitmap::{
-    BitmapError, dib_to_png, dibv5_to_png, png_to_cf_dib, png_to_cf_dibv5, validate_dib, validate_dibv5,
+    BitmapError, dib_to_png, dibv5_to_png, png_to_cf_dib, png_to_cf_dibv5, validate_dib, validate_dibv5, validate_png,
 };
 use ironrdp_cliprdr_format::html::{cf_html_to_plain_html, plain_html_to_cf_html, validate_cf_html};
 use png::{BitDepth, ColorType, Encoder};
@@ -306,4 +306,38 @@ fn html_rejects_missing_or_ambiguous_required_headers() {
 
     let duplicate_version = format!("Version:1.0\r\n{valid}");
     assert!(validate_cf_html(duplicate_version.as_bytes()).is_err());
+}
+
+// oracle: mutant that only looks at the PNG signature, so that a damaged picture is delivered.
+#[test]
+fn validate_png_accepts_only_a_complete_picture() {
+    let png = encode_test_png(ColorType::Rgba, BitDepth::Eight, &[12, 34, 56, 78]);
+    validate_png(&png).expect("complete picture");
+    for length in [0, 8, png.len() / 2, png.len() - 1] {
+        assert!(validate_png(&png[..length]).is_err(), "{length} bytes");
+    }
+    let mut damaged = png;
+    let data = damaged
+        .windows(4)
+        .position(|name| name == b"IDAT")
+        .expect("picture data")
+        + 4;
+    damaged[data] ^= 0xff;
+    assert!(validate_png(&damaged).is_err());
+}
+
+// oracle: contract of `validate_png`, which has the dimension limit of the bitmap formats.
+#[test]
+fn validate_png_limits_the_dimensions() {
+    for (width, height, valid) in [(10_000, 1, true), (10_001, 1, false), (1, 10_001, false)] {
+        let mut png = Vec::new();
+        let mut encoder = Encoder::new(&mut png, width, height);
+        encoder.set_color(ColorType::Grayscale);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&vec![0; usize::try_from(width * height).unwrap()])
+            .unwrap();
+        writer.finish().unwrap();
+        assert_eq!(validate_png(&png).is_ok(), valid, "{width}x{height}");
+    }
 }
