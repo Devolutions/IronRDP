@@ -93,6 +93,7 @@ use ironrdp_rdpewa_native::{WindowsRdpewaBackend, WindowsRdpewaSessionState};
 
 use crate::config::{Config, RDCleanPathConfig, Transport};
 use crate::rail::{RailClient, RailControlEvent, RailEvent, RailInputEvent, RailSvcMessages};
+use crate::session_writer::SessionWriter;
 use ironrdp_rail::pdu::{ExecutePdu, ExecuteResultPdu};
 
 // ── Public event types ────────────────────────────────────────────────────────
@@ -1356,6 +1357,8 @@ struct TimedResizeRequest {
 struct InFlightResize {
     request: ResizeRequest,
     deadline: tokio::time::Instant,
+    /// Whether the request can still wait behind other data of its channel.
+    unsent: bool,
     /// Desktop size when the request was sent.
     from_size: (u16, u16),
 }
@@ -1417,8 +1420,17 @@ impl ResizeQueue {
         self.in_flight = Some(InFlightResize {
             request,
             deadline: tokio::time::Instant::now() + DISPLAY_CONTROL_READY_TIMEOUT,
+            unsent: true,
             from_size: desktop_size,
         });
+    }
+
+    /// Gives the server the full time to answer once the request no longer waits behind other data.
+    fn track_sending(&mut self, channel_is_queued: bool) {
+        if let Some(sent) = self.in_flight.as_mut().filter(|sent| sent.unsent) {
+            sent.unsent = channel_is_queued;
+            sent.deadline = tokio::time::Instant::now() + DISPLAY_CONTROL_READY_TIMEOUT;
+        }
     }
 
     fn completed(&mut self, desktop_size: (u16, u16)) {
@@ -3976,6 +3988,7 @@ fn build_connector(
 pub(crate) trait AsyncReadWrite: AsyncRead + AsyncWrite {}
 impl<T> AsyncReadWrite for T where T: AsyncRead + AsyncWrite {}
 pub(crate) type UpgradedFramed = ironrdp_tokio::TokioFramed<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>;
+type ActiveWriter = SessionWriter<tokio::io::WriteHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>;
 
 // mstsc's input handler reads this threshold from the `EventsAtOnce` property, whose default is 10.
 const INPUT_BATCH_EVENT_LIMIT: usize = 10;
@@ -6009,7 +6022,7 @@ fn drawing_orders_config(color_depth: Option<u32>) -> Option<ironrdp_session::Dr
 /// The normal close path waits for the server without a deadline; this path caps that wait at 500 ms.
 async fn notify_shutdown_before_reconnect(
     reader: &mut ironrdp_tokio::TokioFramed<tokio::io::ReadHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
-    writer: &mut ironrdp_tokio::TokioFramed<tokio::io::WriteHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
+    writer: &mut ActiveWriter,
     active_stage: &mut ActiveStage,
     image: &mut DecodedImage,
     close_receiver: &mut watch::Receiver<bool>,
@@ -6024,7 +6037,7 @@ async fn notify_shutdown_before_reconnect(
     };
     for output in outputs {
         if let ActiveStageOutput::ResponseFrame(frame) = output {
-            match send_shutdown_frame(writer, &frame, deadline, close_receiver, "shutdown request").await {
+            match send_shutdown_frame(writer, frame, deadline, close_receiver, "shutdown request").await {
                 None => return None,
                 Some(false) => return Some(()),
                 Some(true) => {}
@@ -6066,7 +6079,7 @@ async fn notify_shutdown_before_reconnect(
         }
         if terminating {
             for frame in response_frames {
-                match send_shutdown_frame(writer, &frame, deadline, close_receiver, "shutdown response").await {
+                match send_shutdown_frame(writer, frame, deadline, close_receiver, "shutdown response").await {
                     None => return None,
                     Some(false) => return Some(()),
                     Some(true) => {}
@@ -6078,17 +6091,14 @@ async fn notify_shutdown_before_reconnect(
 }
 
 async fn send_shutdown_frame(
-    writer: &mut ironrdp_tokio::TokioFramed<tokio::io::WriteHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
-    frame: &[u8],
+    writer: &mut ActiveWriter,
+    frame: Vec<u8>,
     deadline: tokio::time::Instant,
     close_receiver: &mut watch::Receiver<bool>,
     description: &'static str,
 ) -> Option<bool> {
-    let write_result = cancelable_operation(
-        tokio::time::timeout_at(deadline, writer.write_all(frame)),
-        close_receiver,
-    )
-    .await?;
+    let write_result =
+        cancelable_operation(tokio::time::timeout_at(deadline, writer.send(frame)), close_receiver).await?;
 
     match write_result {
         Ok(Ok(())) => Some(true),
@@ -6105,7 +6115,7 @@ async fn send_shutdown_frame(
 
 async fn reconnect_after_resize_fallback(
     reader: &mut ironrdp_tokio::TokioFramed<tokio::io::ReadHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
-    writer: &mut ironrdp_tokio::TokioFramed<tokio::io::WriteHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
+    writer: &mut ActiveWriter,
     active_stage: &mut ActiveStage,
     image: &mut DecodedImage,
     close_receiver: &mut watch::Receiver<bool>,
@@ -6146,7 +6156,11 @@ async fn active_session(
     session_status: &SessionStatus,
     #[cfg(feature = "telemetry")] connection_started: Instant,
 ) -> SessionResult<RdpControlFlow> {
-    let (mut reader, mut writer) = split_tokio_framed(framed);
+    let (mut reader, writer) = split_tokio_framed(framed);
+    // Standard RDP security can encrypt frames with a stream cipher.
+    // UNTESTED: that these frames keep their order, without which the server cannot decrypt them.
+    // When changing this, send a large clipboard message and input in a session with standard RDP security.
+    let mut writer = SessionWriter::new(writer, !connection_result.selected_protocol.is_standard_rdp_security());
     let desktop_size = connection_result.desktop_size;
     let multitransport_soft_sync = connection_result.multitransport_soft_sync();
     let mut refresh_rect_support = connection_result.refresh_rect_support;
@@ -6168,6 +6182,12 @@ async fn active_session(
     // The monitor layout last asked for while the monitor configuration channel was closed.
     #[cfg(feature = "rdsext")]
     let mut pending_layout = crate::rdsext::PendingLayout::default();
+
+    let dynamic_channels_id = connection_result
+        .static_channels
+        .get_channel_id_by_type::<ironrdp_dvc::DrdynvcClient>();
+    #[cfg(feature = "udp")]
+    let mut channel_before_tunnel = dynamic_channels_id;
 
     // We retain the factory to drive the Deactivation-Reactivation Sequence locally.
     let activation_factory = connection_result.activation_factory;
@@ -6267,6 +6287,10 @@ async fn active_session(
     let disconnect_reason = 'outer: loop {
         let shutting_down = graceful_shutdown_sent && initial_outputs.is_none();
         let framebuffer_size = (image.width(), image.height());
+        // UNTESTED: that a resize request waiting behind other data of its channel does not time out, which would
+        // reconnect a healthy session.
+        // When changing this, resize during an upload over a dynamic channel that takes longer than the timeout.
+        resize_queue.track_sending(dynamic_channels_id.is_some_and(|id| writer.is_queued(id)));
         let resize_deadline = resize_queue.deadline();
         let input_batch_deadline = input_batcher.deadline();
         #[cfg(feature = "video")]
@@ -6550,6 +6574,15 @@ async fn active_session(
                         }
                     }
                     }
+                }
+                sent = writer.send_bulk(), if writer.has_bulk() && !defer_read && !graceful_shutdown_sent => {
+                    if let Err(error) = sent {
+                        return Ok(RdpControlFlow::TransportFailure(ironrdp_session::custom_err!(
+                            "write virtual channel data",
+                            error
+                        )));
+                    }
+                    ActiveSessionIteration::outputs(Vec::new())
                 }
                 clipboard_event = clipboard_event => {
                     #[cfg(any(feature = "clipboard", feature = "usb", feature = "pnp", feature = "remote-assistance", feature = "teams-webrtc", feature = "teams-slimcore", all(windows, feature = "teams-webview")))]
@@ -7264,6 +7297,20 @@ async fn active_session(
                             "reliable UDP tunnel is unavailable for a Soft-Sync channel"
                         )));
                     };
+                    // What the channel sent before Soft-Sync moved it must arrive first.
+                    if let Some(id) = channel_before_tunnel.take() {
+                        let Some(result) = cancelable_operation(writer.finish_channel(id), close_receiver).await else {
+                            return Ok(RdpControlFlow::TerminatedGracefully(
+                                GracefulDisconnectReason::UserInitiated,
+                            ));
+                        };
+                        if let Err(error) = result {
+                            return Ok(RdpControlFlow::TransportFailure(ironrdp_session::custom_err!(
+                                "write dynamic channel data",
+                                error
+                            )));
+                        }
+                    }
                     for message in messages {
                         let payload = message
                             .encode_unframed_pdu()
@@ -7319,7 +7366,7 @@ async fn active_session(
 
         let mut desktop_damage_regions = active_stage.take_damage_regions();
         let mut desktop_damage_delivered = false;
-        for out in iteration.outputs {
+        for (index, out) in iteration.outputs.into_iter().enumerate() {
             match out {
                 ActiveStageOutput::AutoReconnectCookie(cookie) => {
                     *auto_reconnect_cookie = Some(cookie);
@@ -7333,7 +7380,19 @@ async fn active_session(
                     return Ok(RdpControlFlow::ServerRedirection(redirection));
                 }
                 ActiveStageOutput::ResponseFrame(frame) => {
-                    let Some(result) = cancelable_operation(writer.write_all(&frame), close_receiver).await else {
+                    let send = async {
+                        // The dynamic channel frames come first, and what follows them can depend on them.
+                        // UNTESTED: that a RAIL update does not overtake the resize it belongs to.
+                        // When changing this, resize a RemoteApp session during an upload over a dynamic channel.
+                        if 0 < dvc_frames
+                            && dvc_frames <= index
+                            && let Some(id) = dynamic_channels_id
+                        {
+                            writer.finish_channel(id).await?;
+                        }
+                        writer.send(frame).await
+                    };
+                    let Some(result) = cancelable_operation(send, close_receiver).await else {
                         return Ok(RdpControlFlow::TerminatedGracefully(
                             GracefulDisconnectReason::UserInitiated,
                         ));
@@ -7522,8 +7581,7 @@ async fn active_session(
                         let redraw_requested = !redraw_frames.is_empty();
 
                         for frame in redraw_frames {
-                            let Some(result) = cancelable_operation(writer.write_all(&frame), close_receiver).await
-                            else {
+                            let Some(result) = cancelable_operation(writer.send(frame), close_receiver).await else {
                                 return Ok(RdpControlFlow::TerminatedGracefully(
                                     GracefulDisconnectReason::UserInitiated,
                                 ));
@@ -7627,7 +7685,7 @@ async fn active_session(
                         };
                         if written.size().is_some() {
                             let Some(result) =
-                                cancelable_operation(writer.write_all(buf.filled()), close_receiver).await
+                                cancelable_operation(writer.send(buf.filled().to_vec()), close_receiver).await
                             else {
                                 return Ok(RdpControlFlow::TerminatedGracefully(
                                     GracefulDisconnectReason::UserInitiated,
@@ -7727,8 +7785,7 @@ async fn active_session(
                                     None => Vec::new(),
                                 };
                                 if !frame.is_empty() {
-                                    let Some(result) =
-                                        cancelable_operation(writer.write_all(&frame), close_receiver).await
+                                    let Some(result) = cancelable_operation(writer.send(frame), close_receiver).await
                                     else {
                                         return Ok(RdpControlFlow::TerminatedGracefully(
                                             GracefulDisconnectReason::UserInitiated,
@@ -7820,7 +7877,7 @@ async fn active_session(
                         && let Some(response) = outcome.response_pdu(request.request_id, multitransport_soft_sync)
                     {
                         let frame = active_stage.encode_multitransport_response(&response)?;
-                        let Some(result) = cancelable_operation(writer.write_all(&frame), close_receiver).await else {
+                        let Some(result) = cancelable_operation(writer.send(frame), close_receiver).await else {
                             return Ok(RdpControlFlow::TerminatedGracefully(
                                 GracefulDisconnectReason::UserInitiated,
                             ));
