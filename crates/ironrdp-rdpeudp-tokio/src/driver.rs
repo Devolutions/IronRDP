@@ -26,6 +26,7 @@ use tracing::{debug, info, trace};
 use crate::error::{DriverError, DriverErrorExt as _, DriverErrorKind};
 use crate::stream::SharedIo;
 
+#[cfg_attr(feature = "__test", visibility::make(pub))]
 pub(crate) trait DatagramIo: Send + Sync + 'static {
     fn local_addr(&self) -> Option<SocketAddr>;
     fn peer_addr(&self) -> Option<SocketAddr>;
@@ -33,9 +34,7 @@ pub(crate) trait DatagramIo: Send + Sync + 'static {
     fn recv<'a>(&'a self, buf: &'a mut [u8]) -> impl Future<Output = io::Result<usize>> + Send + 'a;
 
     /// Receive a datagram that is already waiting, or fail with [`io::ErrorKind::WouldBlock`].
-    fn try_recv(&self, _buf: &mut [u8]) -> io::Result<usize> {
-        Err(io::ErrorKind::WouldBlock.into())
-    }
+    fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize>;
 }
 
 #[expect(
@@ -73,6 +72,7 @@ const RECV_BUF_SIZE: usize = 9000;
 ///
 /// One acknowledgment then covers everything a burst left waiting.
 /// The limit keeps writes and timers from waiting behind a steady stream.
+/// Room in `SharedIo::read_buf` is only checked before a batch, so one can exceed [`READ_BUF_HIGH_WATER`] by its size.
 const RECV_BATCH: usize = 32;
 
 /// How many undelivered bytes may pile up in `SharedIo::read_buf` before the
@@ -610,11 +610,6 @@ mod tests {
     /// aren't importable from another crate's inline unit tests. If the
     /// handshake sequence changes there, update it here too.
     fn established_client_connection() -> RdpeudpConnection {
-        established_connections().0
-    }
-
-    /// The client of [`established_client_connection`] and the server it finished the handshake with.
-    fn established_connections() -> (RdpeudpConnection, RdpeudpConnection) {
         let t = ironrdp_rdpeudp::MonotonicInstant::from_millis(0);
 
         let mut client = RdpeudpConnection::connect(test_connection_config(), t).expect("connect");
@@ -632,13 +627,7 @@ mod tests {
         while client.poll_event().is_some() {}
 
         assert!(client.is_established(), "test setup: client should be established");
-
-        let mut final_ack = client.poll_transmit(handshake_rtt).expect("final ACK").contents;
-        server
-            .handle_datagram(&mut final_ack, handshake_rtt)
-            .expect("handle final ACK");
-        while server.poll_event().is_some() {}
-        (client, server)
+        client
     }
 
     /// Bind two UDP sockets on localhost and connect them to each other, for
@@ -659,92 +648,6 @@ mod tests {
     use ironrdp_rdpeudp::RdpeudpErrorExt as _;
 
     use super::*;
-
-    /// A link on which a burst of datagrams is already waiting when the driver first reads.
-    struct BurstLink {
-        waiting: Mutex<std::collections::VecDeque<Vec<u8>>>,
-        /// What a read finds once the burst is taken.
-        after: io::ErrorKind,
-        sent: Arc<core::sync::atomic::AtomicUsize>,
-    }
-
-    impl DatagramIo for BurstLink {
-        fn local_addr(&self) -> Option<SocketAddr> {
-            None
-        }
-
-        fn peer_addr(&self) -> Option<SocketAddr> {
-            None
-        }
-
-        async fn send(&self, buf: &[u8]) -> io::Result<usize> {
-            self.sent.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            Ok(buf.len())
-        }
-
-        async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-            match self.try_recv(buf) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => core::future::pending().await,
-                result => result,
-            }
-        }
-
-        fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-            let datagram = self.waiting.lock().unwrap().pop_front().ok_or(self.after)?;
-            buf[..datagram.len()].copy_from_slice(&datagram);
-            Ok(datagram.len())
-        }
-    }
-
-    /// A driver past its handshake with `packets` data packets waiting, and its count of sent datagrams.
-    fn driver_with_burst(
-        packets: u8,
-        after: io::ErrorKind,
-    ) -> (Driver<BurstLink>, Arc<core::sync::atomic::AtomicUsize>) {
-        let now = ironrdp_rdpeudp::MonotonicInstant::from_millis(50);
-        let (client, mut server) = established_connections();
-        for packet in 0..packets {
-            server.send(vec![packet]).expect("queue data");
-        }
-        let waiting = core::iter::from_fn(|| server.poll_transmit(now))
-            .map(|transmit| transmit.contents)
-            .collect();
-        let sent = Arc::new(core::sync::atomic::AtomicUsize::new(0));
-        let link = BurstLink {
-            waiting: Mutex::new(waiting),
-            after,
-            sent: Arc::clone(&sent),
-        };
-        let mut driver = Driver::new(
-            link,
-            client,
-            Arc::new(Mutex::new(SharedIo::new())),
-            Arc::new(Notify::new()),
-        );
-        driver.connected_signaled = true;
-        (driver, sent)
-    }
-
-    #[tokio::test]
-    async fn a_waiting_burst_is_delivered_in_order_with_one_acknowledgment() {
-        let (mut driver, sent) = driver_with_burst(8, io::ErrorKind::WouldBlock);
-        let shared = Arc::clone(&driver.shared);
-        tokio::time::timeout(Duration::from_millis(200), driver.run_to_completion())
-            .await
-            .expect_err("the connection stays open");
-        assert_eq!(*shared.lock().unwrap().read_buf, [0, 1, 2, 3, 4, 5, 6, 7]);
-        assert_eq!(sent.load(core::sync::atomic::Ordering::Relaxed), 1);
-    }
-
-    // oracle: the socket reports an ICMP error to one read only, so one met while taking a burst must not be lost.
-    #[tokio::test]
-    async fn a_broken_path_is_noticed_while_taking_a_burst() {
-        let (mut driver, _) = driver_with_burst(2, io::ErrorKind::ConnectionRefused);
-        tokio::time::timeout(Duration::from_secs(5), driver.run_to_completion())
-            .await
-            .expect("the driver must not wait for another datagram")
-            .expect_err("the error ends the connection, as outside of a burst");
-    }
 
     #[tokio::test]
     async fn driver_sends_initial_syn() {
