@@ -14,14 +14,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, SetActiveWindow, SetFocus, VK_CONTROL, VK_F1, VK_NEXT, VK_PRIOR, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BN_CLICKED, CreateWindowExW, DC_HASDEFID, DM_GETDEFID, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE,
-    GetMessageW, GetNextDlgTabItem, GetWindowLongPtrW, IDCANCEL, IDOK, IsChild, IsDialogMessageW, IsWindow,
-    IsWindowVisible, MSG, PostMessageW, PostQuitMessage, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_HSCROLL, WM_KEYDOWN, WM_KEYUP,
-    WM_NOTIFY, WM_SIZE, WNDCLASS_STYLES, WS_CAPTION, WS_CLIPCHILDREN, WS_DISABLED, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    CreateWindowExW, DM_GETDEFID, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE, GetMessageW,
+    GetNextDlgTabItem, GetWindowLongPtrW, IsChild, IsDialogMessageW, IsWindow, IsWindowVisible, MSG, PostMessageW,
+    PostQuitMessage, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
+    WM_DRAWITEM, WM_ERASEBKGND, WM_HSCROLL, WM_KEYDOWN, WM_KEYUP, WM_NOTIFY, WM_SIZE, WNDCLASS_STYLES, WS_CAPTION,
+    WS_CLIPCHILDREN, WS_DISABLED, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows_core::{HSTRING, PCWSTR, Result, w};
 
@@ -239,13 +238,7 @@ pub(crate) fn run(command: cli::Command) -> Result<()> {
     let module = winui::instance()?;
     let title = HSTRING::from(TITLE);
     let screen = win::primary_screen();
-    let (init_w, init_h) = winui::adjust_window_size(
-        scale(dialog::WIDTH, 96),
-        scale(dialog::COLLAPSED_HEIGHT, 96),
-        DIALOG_STYLE,
-        WINDOW_EX_STYLE::default(),
-        96,
-    );
+    let (init_w, init_h) = Shell::dialog_window_size_at(dialog::COLLAPSED_HEIGHT, 96);
     let init_x = ((screen.0 - init_w) / 2).max(0);
     let init_y = ((screen.1 - init_h) / 2).max(0);
 
@@ -528,6 +521,12 @@ impl Shell {
         let count = i32::try_from(dialog::TABS.len()).unwrap_or(1);
         let next = (self.form.tab.get() + step).rem_euclid(count);
         self.select_tab(next);
+        if self.form.tab.get() == next
+            && let Some(dialog) = self.dialog.borrow().as_ref()
+        {
+            // SAFETY: `tab_hwnd` is a live visible child control of our dialog window.
+            let _ = unsafe { SetFocus(Some(dialog.tab_hwnd())) };
+        }
         true
     }
 
@@ -587,18 +586,25 @@ impl Shell {
         }
     }
 
+    fn dialog_window_size_at(height_dip: f64, dpi: u32) -> (i32, i32) {
+        winui::adjust_window_size(
+            scale(dialog::WIDTH, dpi),
+            scale(height_dip, dpi),
+            DIALOG_STYLE,
+            WINDOW_EX_STYLE::default(),
+            dpi,
+        )
+    }
+
+    fn dialog_window_size(&self, height_dip: f64) -> (i32, i32) {
+        Self::dialog_window_size_at(height_dip, self.dpi.get())
+    }
+
     fn size_dialog_window(&self) {
         let Some(hwnd) = self.window_handle() else {
             return;
         };
-        let dpi = self.dpi.get();
-        let (w, h) = winui::adjust_window_size(
-            scale(dialog::WIDTH, dpi),
-            scale(self.dialog_height(), dpi),
-            DIALOG_STYLE,
-            WINDOW_EX_STYLE::default(),
-            dpi,
-        );
+        let (w, h) = self.dialog_window_size(self.dialog_height());
         // SAFETY: resizes our own live dialog window.
         let _ = unsafe { SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) };
     }
@@ -607,14 +613,7 @@ impl Shell {
         let Some(hwnd) = self.window_handle() else {
             return;
         };
-        let dpi = self.dpi.get();
-        let (w, h) = winui::adjust_window_size(
-            scale(dialog::WIDTH, dpi),
-            scale(self.dialog_height(), dpi),
-            DIALOG_STYLE,
-            WINDOW_EX_STYLE::default(),
-            dpi,
-        );
+        let (w, h) = self.dialog_window_size(self.dialog_height());
         let monitor = win::monitor_bounds(hwnd).unwrap_or_else(|_| {
             let screen = win::primary_screen();
             RECT {
@@ -777,14 +776,7 @@ impl Shell {
                     errors: Vec::new(),
                 });
                 self.set_mode(Mode::Connecting);
-                let dpi = self.dpi.get();
-                let (w, h) = winui::adjust_window_size(
-                    scale(dialog::WIDTH, dpi),
-                    scale(dialog::COLLAPSED_HEIGHT, dpi),
-                    DIALOG_STYLE,
-                    WINDOW_EX_STYLE::default(),
-                    dpi,
-                );
+                let (w, h) = self.dialog_window_size(dialog::COLLAPSED_HEIGHT);
                 // SAFETY: sizes the window to fit the connecting panel.
                 let _ = unsafe { SetWindowPos(parent, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) };
             }
@@ -1078,13 +1070,7 @@ impl Shell {
         if let Some(hwnd) = self.window_handle() {
             let _ = win::keep_icon(hwnd);
             if self.mode.get() == Mode::Dialog {
-                let (w, h) = winui::adjust_window_size(
-                    scale(dialog::WIDTH, dpi),
-                    scale(self.dialog_height(), dpi),
-                    DIALOG_STYLE,
-                    WINDOW_EX_STYLE::default(),
-                    dpi,
-                );
+                let (w, h) = self.dialog_window_size(self.dialog_height());
                 let (x, y) = suggested.map_or((0, 0), |r| (r.left, r.top));
                 let flags = if suggested.is_some() {
                     SWP_NOZORDER | SWP_NOACTIVATE
@@ -1925,9 +1911,7 @@ unsafe extern "system" fn main_proc(window: HWND, message: u32, wparam: WPARAM, 
             }
             DM_GETDEFID => {
                 if shell.mode.get() == Mode::Dialog {
-                    let value =
-                        (usize::try_from(DC_HASDEFID).unwrap_or(0) << 16) | usize::try_from(IDOK.0).unwrap_or(1);
-                    return LRESULT(value.cast_signed());
+                    return winui::DEFAULT_OK_RESULT;
                 }
             }
             WM_ERASEBKGND => {
@@ -1967,7 +1951,7 @@ unsafe extern "system" fn main_proc(window: HWND, message: u32, wparam: WPARAM, 
                 let id = u16::try_from(wparam.0 & 0xFFFF).unwrap_or(0);
                 let code = u16::try_from((wparam.0 >> 16) & 0xFFFF).unwrap_or(0);
                 if shell.mode.get() == Mode::Connecting {
-                    if id == u16::try_from(IDCANCEL.0).unwrap_or(2) && code == u16::try_from(BN_CLICKED).unwrap_or(0) {
+                    if id == winui::ID_CANCEL && code == winui::NOTIFY_CLICKED {
                         shell.disconnect();
                     }
                     return LRESULT(0);
@@ -2030,10 +2014,7 @@ unsafe extern "system" fn main_proc(window: HWND, message: u32, wparam: WPARAM, 
                 return LRESULT(0);
             }
             WM_DPICHANGED => {
-                let new_dpi = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(96);
-                let rect_ptr = ptr::with_exposed_provenance::<RECT>(lparam.0.cast_unsigned());
-                // SAFETY: Windows passes a valid suggested `RECT` pointer for `WM_DPICHANGED`.
-                let suggested = (!rect_ptr.is_null()).then(|| unsafe { *rect_ptr });
+                let (new_dpi, suggested) = winui::decode_dpi_changed(wparam, lparam);
                 shell.on_dpi_changed(new_dpi, suggested);
                 return LRESULT(0);
             }

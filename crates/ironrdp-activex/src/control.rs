@@ -3962,7 +3962,7 @@ fn apply_rpc_config(
         ironrdp_pdu::rdp::client_info::CompressionType::Rdp61 => 3,
     });
     compatibility.redirect_clipboard = matches!(config.channels().clipboard, ClipboardType::Enable);
-    #[cfg(feature = "extra-channels")]
+    #[cfg(any(feature = "extra-channels", feature = "rpc"))]
     {
         compatibility.redirect_webauthn = config.channels().webauthn;
     }
@@ -14781,11 +14781,13 @@ impl Control {
             .with_printers(redirect_printers)
             .with_easy_print(redirect_printers)
             .with_smartcard(redirect_smart_cards);
+        #[cfg(any(feature = "extra-channels", feature = "rpc"))]
+        let builder = builder
+            .with_webauthn(redirect_webauthn)
+            .with_webauthn_parent_hwnd(hwnd.0 as isize);
         #[cfg(feature = "extra-channels")]
         let builder = builder
             .with_location_redirection(extended.enable_location_redirection)
-            .with_webauthn(redirect_webauthn)
-            .with_webauthn_parent_hwnd(hwnd.0 as isize)
             .with_video_playback(video_playback_mode != 0)
             .with_tsmf(extended.enable_media_optimizations)
             .with_multimedia_redirection(extended.enable_media_optimizations)

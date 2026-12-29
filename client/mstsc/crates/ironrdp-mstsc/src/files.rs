@@ -9,10 +9,10 @@ use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FileOpenDialog, FileSaveDialog,
-    IFileDialog, IFileOpenDialog, IFileSaveDialog, SIGDN_FILESYSPATH,
+    FILEOPENDIALOGOPTIONS, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
+    FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog, SIGDN_FILESYSPATH,
 };
-use windows_core::{HRESULT, Result, w};
+use windows_core::{HRESULT, PCWSTR, Result, w};
 
 use crate::dialogs;
 use crate::store;
@@ -42,38 +42,46 @@ fn pick_path(dialog: &IFileDialog, owner: HWND) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
-fn pick_save(owner: HWND) -> Result<Option<PathBuf>> {
-    // SAFETY: COM is initialized on the UI thread; `FileSaveDialog` is an in-process system class.
-    let dialog: IFileSaveDialog = unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)? };
+fn configure_and_pick(
+    dialog: &IFileDialog,
+    owner: HWND,
+    extra_options: FILEOPENDIALOGOPTIONS,
+    title: PCWSTR,
+    file_name: Option<PCWSTR>,
+) -> Result<Option<PathBuf>> {
     // SAFETY: `dialog` is live.
     let options = unsafe { dialog.GetOptions()? };
     // SAFETY: `dialog` is live.
-    unsafe { dialog.SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT)? };
-    // SAFETY: `dialog` is live and title is a static literal.
-    unsafe { dialog.SetTitle(w!("Save As"))? };
+    unsafe { dialog.SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | extra_options)? };
+    // SAFETY: `dialog` is live and `title` is a static literal.
+    unsafe { dialog.SetTitle(title)? };
     // SAFETY: `dialog` is live and `FILTER` is static.
     unsafe { dialog.SetFileTypes(&FILTER)? };
     // SAFETY: `dialog` is live and extension is a static literal.
     unsafe { dialog.SetDefaultExtension(w!("rdp"))? };
-    // SAFETY: `dialog` is live and file name is a static literal.
-    unsafe { dialog.SetFileName(w!("Default.rdp"))? };
-    pick_path(&dialog.into(), owner)
+    if let Some(name) = file_name {
+        // SAFETY: `dialog` is live and `name` is a static literal.
+        unsafe { dialog.SetFileName(name)? };
+    }
+    pick_path(dialog, owner)
+}
+
+fn pick_save(owner: HWND) -> Result<Option<PathBuf>> {
+    // SAFETY: COM is initialized on the UI thread; `FileSaveDialog` is an in-process system class.
+    let dialog: IFileSaveDialog = unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)? };
+    configure_and_pick(
+        &dialog.into(),
+        owner,
+        FOS_OVERWRITEPROMPT,
+        w!("Save As"),
+        Some(w!("Default.rdp")),
+    )
 }
 
 fn pick_open(owner: HWND) -> Result<Option<PathBuf>> {
     // SAFETY: COM is initialized on the UI thread; `FileOpenDialog` is an in-process system class.
     let dialog: IFileOpenDialog = unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)? };
-    // SAFETY: `dialog` is live.
-    let options = unsafe { dialog.GetOptions()? };
-    // SAFETY: `dialog` is live.
-    unsafe { dialog.SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST)? };
-    // SAFETY: `dialog` is live and title is a static literal.
-    unsafe { dialog.SetTitle(w!("Open"))? };
-    // SAFETY: `dialog` is live and `FILTER` is static.
-    unsafe { dialog.SetFileTypes(&FILTER)? };
-    // SAFETY: `dialog` is live and extension is a static literal.
-    unsafe { dialog.SetDefaultExtension(w!("rdp"))? };
-    pick_path(&dialog.into(), owner)
+    configure_and_pick(&dialog.into(), owner, FOS_FILEMUSTEXIST, w!("Open"), None)
 }
 
 /// Writes the dialog's settings to the file they were last saved to, or to `Default.rdp` when they came from it, as `mstsc` does.

@@ -19,12 +19,12 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_OWNERDRAW, BS_PUSHBUTTON, CBN_DROPDOWN,
-    CBN_EDITCHANGE, CBN_KILLFOCUS, CBN_SELCHANGE, CBS_AUTOHSCROLL, CBS_DROPDOWN, CBS_DROPDOWNLIST, CBS_HASSTRINGS,
-    CreateWindowExW, DefWindowProcW, EN_CHANGE, ES_AUTOHSCROLL, GetParent, HWND_BOTTOM, IDOK, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_CTLCOLORBTN,
-    WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND, WM_HSCROLL, WM_NOTIFY, WNDCLASS_STYLES, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_OWNERDRAW, BS_PUSHBUTTON, CBN_DROPDOWN, CBN_EDITCHANGE,
+    CBN_KILLFOCUS, CBN_SELCHANGE, CBS_AUTOHSCROLL, CBS_DROPDOWN, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CreateWindowExW,
+    DefWindowProcW, EN_CHANGE, ES_AUTOHSCROLL, GetParent, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SendMessageW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC,
+    WM_DRAWITEM, WM_ERASEBKGND, WM_HSCROLL, WM_NOTIFY, WNDCLASS_STYLES, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE,
+    WS_EX_CONTROLPARENT, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows_core::{PCWSTR, Result, w};
 
@@ -344,7 +344,7 @@ impl DialogView {
                 owner,
                 w!("BUTTON"),
                 title,
-                WINDOW_STYLE(u32::try_from(BS_GROUPBOX).unwrap_or(7)) | WS_CLIPSIBLINGS | WS_VISIBLE,
+                winui::style(BS_GROUPBOX) | WS_CLIPSIBLINGS | WS_VISIBLE,
                 WINDOW_EX_STYLE::default(),
                 0,
                 0,
@@ -361,7 +361,7 @@ impl DialogView {
                 owner,
                 w!("BUTTON"),
                 label,
-                WINDOW_STYLE(u32::try_from(bs).unwrap_or(0)) | WS_TABSTOP | WS_CLIPSIBLINGS | vis,
+                winui::style(bs) | WS_TABSTOP | WS_CLIPSIBLINGS | vis,
                 WINDOW_EX_STYLE::default(),
                 0,
                 0,
@@ -377,7 +377,7 @@ impl DialogView {
                 owner,
                 w!("BUTTON"),
                 label,
-                WINDOW_STYLE(u32::try_from(BS_AUTOCHECKBOX).unwrap_or(3)) | WS_TABSTOP | WS_CLIPSIBLINGS | vis,
+                winui::style(BS_AUTOCHECKBOX) | WS_TABSTOP | WS_CLIPSIBLINGS | vis,
                 WINDOW_EX_STYLE::default(),
                 0,
                 0,
@@ -392,7 +392,7 @@ impl DialogView {
                 owner,
                 w!("COMBOBOX"),
                 "",
-                WINDOW_STYLE(u32::try_from(CBS_DROPDOWNLIST | CBS_HASSTRINGS).unwrap_or(0))
+                winui::style(CBS_DROPDOWNLIST | CBS_HASSTRINGS)
                     | WS_VSCROLL
                     | WS_TABSTOP
                     | WS_CLIPSIBLINGS
@@ -408,13 +408,14 @@ impl DialogView {
             winui::combo_fill(hwnd, labels);
             Ok(hwnd)
         };
+        let recent_refs: Vec<&str> = recent.iter().map(String::as_str).collect();
         let mk_address = |owner: HWND, id: u16, visible: bool| -> Result<HWND> {
             let vis = if visible { WS_VISIBLE } else { WINDOW_STYLE(0) };
             let hwnd = winui::create_control(
                 owner,
                 w!("COMBOBOX"),
                 "",
-                WINDOW_STYLE(u32::try_from(CBS_DROPDOWN | CBS_AUTOHSCROLL | CBS_HASSTRINGS).unwrap_or(0))
+                winui::style(CBS_DROPDOWN | CBS_AUTOHSCROLL | CBS_HASSTRINGS)
                     | WS_VSCROLL
                     | WS_TABSTOP
                     | WS_CLIPSIBLINGS
@@ -427,7 +428,7 @@ impl DialogView {
                 id,
                 Some(font),
             )?;
-            winui::combo_fill(hwnd, recent);
+            winui::combo_fill(hwnd, &recent_refs);
             Ok(hwnd)
         };
         let mk_link = |owner: HWND, id: u16| {
@@ -530,7 +531,7 @@ impl DialogView {
                 p0,
                 w!("EDIT"),
                 "",
-                WINDOW_STYLE(u32::try_from(ES_AUTOHSCROLL).unwrap_or(0)) | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VISIBLE,
+                winui::style(ES_AUTOHSCROLL) | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VISIBLE,
                 WS_EX_CLIENTEDGE,
                 0,
                 0,
@@ -997,7 +998,7 @@ impl DialogView {
             parent,
             w!("BUTTON"),
             "Show Options",
-            WINDOW_STYLE(u32::try_from(BS_OWNERDRAW).unwrap_or(0xB)) | WS_TABSTOP | WS_CLIPSIBLINGS,
+            winui::style(BS_OWNERDRAW) | WS_TABSTOP | WS_CLIPSIBLINGS,
             WINDOW_EX_STYLE::default(),
             0,
             0,
@@ -1006,8 +1007,7 @@ impl DialogView {
             ID_OPTIONS_BUTTON,
             Some(font),
         )?;
-        let connect_id = u16::try_from(IDOK.0).unwrap_or(1);
-        let connect_button = mk_push(parent, "Connect", connect_id, true, false)?;
+        let connect_button = mk_push(parent, "Connect", winui::ID_OK, true, false)?;
         let help_button = mk_push(parent, "Help", ID_HELP_BUTTON, false, false)?;
 
         // 10. TabControl follows Help in cyclic Tab order (Computer -> ... -> Help -> TabControl -> Computer),
@@ -1118,8 +1118,9 @@ impl DialogView {
 
     pub(crate) fn set_recent(&self, recent: &[String], current_address: &str) {
         self.syncing.set(true);
+        let recent_refs: Vec<&str> = recent.iter().map(String::as_str).collect();
         for combo in [self.collapsed_address, self.general_address] {
-            winui::combo_fill(combo, recent);
+            winui::combo_fill(combo, &recent_refs);
             winui::set_text(combo, current_address);
         }
         self.syncing.set(false);
@@ -1412,23 +1413,23 @@ impl DialogView {
         if self.syncing.get() {
             return DialogAction::None;
         }
-        let clicked = u16::try_from(BN_CLICKED).unwrap_or(0);
-        let sel_change = u16::try_from(CBN_SELCHANGE).unwrap_or(1);
-        let edit_change = u16::try_from(CBN_EDITCHANGE).unwrap_or(5);
-        let dropdown = u16::try_from(CBN_DROPDOWN).unwrap_or(7);
-        let kill_focus = u16::try_from(CBN_KILLFOCUS).unwrap_or(4);
-        let en_change = u16::try_from(EN_CHANGE).unwrap_or(0x0300);
+        const CLICKED: u16 = winui::NOTIFY_CLICKED;
+        const SEL_CHANGE: u16 = winui::u16_const(CBN_SELCHANGE);
+        const EDIT_CHANGE: u16 = winui::u16_const(CBN_EDITCHANGE);
+        const DROPDOWN: u16 = winui::u16_const(CBN_DROPDOWN);
+        const KILL_FOCUS: u16 = winui::u16_const(CBN_KILLFOCUS);
+        const EN_CHANGE_CODE: u16 = winui::u16_const(EN_CHANGE);
 
         match id {
-            ID_OPTIONS_BUTTON if code == clicked => DialogAction::ToggleOptions,
-            id if id == u16::try_from(IDOK.0).unwrap_or(1) && code == clicked => DialogAction::Connect,
-            ID_HELP_BUTTON if code == clicked => DialogAction::Help,
-            ID_SAVE if code == clicked => DialogAction::Save,
-            ID_SAVE_AS if code == clicked => DialogAction::SaveAs,
-            ID_OPEN if code == clicked => DialogAction::Open,
-            ID_AUDIO_SETTINGS if code == clicked => DialogAction::AudioSettings,
-            ID_MORE_DEVICES if code == clicked => DialogAction::MoreDevices,
-            ID_GATEWAY_SETTINGS if code == clicked => DialogAction::GatewaySettings,
+            ID_OPTIONS_BUTTON if code == CLICKED => DialogAction::ToggleOptions,
+            winui::ID_OK if code == CLICKED => DialogAction::Connect,
+            ID_HELP_BUTTON if code == CLICKED => DialogAction::Help,
+            ID_SAVE if code == CLICKED => DialogAction::Save,
+            ID_SAVE_AS if code == CLICKED => DialogAction::SaveAs,
+            ID_OPEN if code == CLICKED => DialogAction::Open,
+            ID_AUDIO_SETTINGS if code == CLICKED => DialogAction::AudioSettings,
+            ID_MORE_DEVICES if code == CLICKED => DialogAction::MoreDevices,
+            ID_GATEWAY_SETTINGS if code == CLICKED => DialogAction::GatewaySettings,
 
             ID_COLLAPSED_ADDRESS | ID_GENERAL_ADDRESS => {
                 let combo = if id == ID_COLLAPSED_ADDRESS {
@@ -1436,61 +1437,61 @@ impl DialogView {
                 } else {
                     self.general_address
                 };
-                if code == dropdown {
+                if code == DROPDOWN {
                     winui::combo_highlight_matching_item(combo);
                     DialogAction::None
-                } else if code == edit_change || code == sel_change || code == kill_focus {
+                } else if code == EDIT_CHANGE || code == SEL_CHANGE || code == KILL_FOCUS {
                     DialogAction::AddressEdited
                 } else {
                     DialogAction::None
                 }
             }
-            ID_GENERAL_USER if code == en_change => {
+            ID_GENERAL_USER if code == EN_CHANGE_CODE => {
                 if let Ok(text) = winui::get_text(self.general_user) {
                     *form.user_name.borrow_mut() = text;
                 }
                 DialogAction::None
             }
-            ID_ALWAYS_PROMPT if code == clicked => {
+            ID_ALWAYS_PROMPT if code == CLICKED => {
                 form.always_prompt.set(winui::is_checked(self.always_prompt));
                 self.sync_credentials_section(form);
                 DialogAction::None
             }
-            ID_ALLOW_SAVING if code == clicked => {
+            ID_ALLOW_SAVING if code == CLICKED => {
                 form.allow_saving.set(winui::is_checked(self.allow_saving));
                 DialogAction::None
             }
-            ID_USE_MULTIMON if code == clicked => {
+            ID_USE_MULTIMON if code == CLICKED => {
                 form.use_multimon.set(winui::is_checked(self.use_multimon));
                 DialogAction::None
             }
-            ID_COLOR_COMBO if code == sel_change => {
+            ID_COLOR_COMBO if code == SEL_CHANGE => {
                 let sel = winui::combo_get_sel(self.color_combo);
                 if 0 <= sel {
                     form.color_index.set(sel);
                 }
                 DialogAction::None
             }
-            ID_SHOW_BAR if code == clicked => {
+            ID_SHOW_BAR if code == CLICKED => {
                 form.show_connection_bar.set(winui::is_checked(self.show_bar));
                 DialogAction::None
             }
-            ID_KEYBOARD_COMBO if code == sel_change => {
+            ID_KEYBOARD_COMBO if code == SEL_CHANGE => {
                 let sel = winui::combo_get_sel(self.keyboard_combo);
                 if 0 <= sel {
                     form.keyboard_index.set(sel);
                 }
                 DialogAction::None
             }
-            ID_PRINTERS if code == clicked => {
+            ID_PRINTERS if code == CLICKED => {
                 form.redirect_printers.set(winui::is_checked(self.printers));
                 DialogAction::None
             }
-            ID_CLIPBOARD if code == clicked => {
+            ID_CLIPBOARD if code == CLICKED => {
                 form.redirect_clipboard.set(winui::is_checked(self.clipboard));
                 DialogAction::None
             }
-            ID_CONNECTION_COMBO if code == sel_change => {
+            ID_CONNECTION_COMBO if code == SEL_CHANGE => {
                 let sel = winui::combo_get_sel(self.connection_combo);
                 if 0 <= sel {
                     form.connection_index.set(sel);
@@ -1502,39 +1503,39 @@ impl DialogView {
                 }
                 DialogAction::None
             }
-            ID_WALLPAPER if code == clicked => {
+            ID_WALLPAPER if code == CLICKED => {
                 form.wallpaper.set(winui::is_checked(self.wallpaper));
                 DialogAction::None
             }
-            ID_FONT_SMOOTHING if code == clicked => {
+            ID_FONT_SMOOTHING if code == CLICKED => {
                 form.font_smoothing.set(winui::is_checked(self.font_smoothing));
                 DialogAction::None
             }
-            ID_COMPOSITION if code == clicked => {
+            ID_COMPOSITION if code == CLICKED => {
                 form.composition.set(winui::is_checked(self.composition));
                 DialogAction::None
             }
-            ID_FULL_WINDOW_DRAG if code == clicked => {
+            ID_FULL_WINDOW_DRAG if code == CLICKED => {
                 form.full_window_drag.set(winui::is_checked(self.full_window_drag));
                 DialogAction::None
             }
-            ID_MENU_ANIMATIONS if code == clicked => {
+            ID_MENU_ANIMATIONS if code == CLICKED => {
                 form.menu_animations.set(winui::is_checked(self.menu_animations));
                 DialogAction::None
             }
-            ID_THEMES if code == clicked => {
+            ID_THEMES if code == CLICKED => {
                 form.themes.set(winui::is_checked(self.themes));
                 DialogAction::None
             }
-            ID_PERSISTENT_CACHE if code == clicked => {
+            ID_PERSISTENT_CACHE if code == CLICKED => {
                 form.persistent_cache.set(winui::is_checked(self.persistent_cache));
                 DialogAction::None
             }
-            ID_AUTO_RECONNECT if code == clicked => {
+            ID_AUTO_RECONNECT if code == CLICKED => {
                 form.auto_reconnect.set(winui::is_checked(self.auto_reconnect));
                 DialogAction::None
             }
-            ID_AUTH_COMBO if code == sel_change => {
+            ID_AUTH_COMBO if code == SEL_CHANGE => {
                 let sel = winui::combo_get_sel(self.auth_combo);
                 if 0 <= sel {
                     form.authentication_index.set(sel);

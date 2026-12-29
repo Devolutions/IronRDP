@@ -16,17 +16,17 @@ use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TD_WARNING_ICON,
     TDCBF_CANCEL_BUTTON, TDCBF_OK_BUTTON, TDF_POSITION_RELATIVE_TO_WINDOW, TaskDialogIndirect,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetActiveWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CB_SETITEMHEIGHT, CBN_SELCHANGE,
-    CBS_DROPDOWNLIST, CBS_HASSTRINGS, CBS_OWNERDRAWFIXED, CreateWindowExW, DC_HASDEFID, DM_GETDEFID, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GetMessageW, GetNextDlgTabItem, GetWindowLongPtrW,
-    IDCANCEL, IDOK, IDYES, IsDialogMessageW, KillTimer, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO,
+    BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CB_SETITEMHEIGHT, CBN_SELCHANGE, CBS_DROPDOWNLIST,
+    CBS_HASSTRINGS, CBS_OWNERDRAWFIXED, CreateWindowExW, DM_GETDEFID, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    ES_AUTOHSCROLL, GWLP_USERDATA, GetMessageW, GetNextDlgTabItem, GetWindowLongPtrW, IDOK, IDYES, IsChild,
+    IsDialogMessageW, IsWindow, IsWindowVisible, KillTimer, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO,
     MESSAGEBOX_STYLE, MSG, MessageBoxW, PostQuitMessage, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
     SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND,
-    WM_MEASUREITEM, WM_TIMER, WNDCLASS_STYLES, WS_CAPTION, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME,
-    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_DRAWITEM,
+    WM_ERASEBKGND, WM_MEASUREITEM, WM_TIMER, WNDCLASS_STYLES, WS_CAPTION, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE,
+    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows_core::{BOOL, HSTRING, PCWSTR, w};
 
@@ -167,7 +167,7 @@ impl ModalBuilder {
             id,
             Some(self.font),
         )?;
-        let owner_draw_combo = style.0 & u32::try_from(CBS_OWNERDRAWFIXED).unwrap_or(0) != 0;
+        let owner_draw_combo = style.0 & winui::style(CBS_OWNERDRAWFIXED).0 != 0;
         self.controls.push(DipControl {
             hwnd,
             x,
@@ -218,6 +218,7 @@ struct ModalState {
     on_command: RefCell<CommandHook>,
     on_draw_item: RefCell<DrawItemHook>,
     on_timer: RefCell<TimerHook>,
+    saved_focus: Cell<HWND>,
     closed: Cell<bool>,
 }
 
@@ -316,8 +317,7 @@ unsafe extern "system" fn modal_proc(window: HWND, message: u32, wparam: WPARAM,
         let state = unsafe { &*state_ptr };
         match message {
             DM_GETDEFID => {
-                let value = (usize::try_from(DC_HASDEFID).unwrap_or(0) << 16) | usize::try_from(IDOK.0).unwrap_or(1);
-                return LRESULT(value.cast_signed());
+                return winui::DEFAULT_OK_RESULT;
             }
             WM_ERASEBKGND => {
                 let hdc = HDC(ptr::with_exposed_provenance_mut::<c_void>(wparam.0));
@@ -336,10 +336,7 @@ unsafe extern "system" fn modal_proc(window: HWND, message: u32, wparam: WPARAM,
                 return LRESULT(brush.0.expose_provenance().cast_signed());
             }
             WM_DPICHANGED => {
-                let new_dpi = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(96);
-                let rect_ptr = ptr::with_exposed_provenance::<RECT>(lparam.0.cast_unsigned());
-                // SAFETY: Windows passes a valid suggested `RECT` pointer for `WM_DPICHANGED`.
-                let suggested = (!rect_ptr.is_null()).then(|| unsafe { *rect_ptr });
+                let (new_dpi, suggested) = winui::decode_dpi_changed(wparam, lparam);
                 state.on_dpi_changed(window, new_dpi, suggested);
                 return LRESULT(0);
             }
@@ -365,7 +362,7 @@ unsafe extern "system" fn modal_proc(window: HWND, message: u32, wparam: WPARAM,
             WM_COMMAND => {
                 let id = u16::try_from(wparam.0 & 0xFFFF).unwrap_or(0);
                 let code = u16::try_from((wparam.0 >> 16) & 0xFFFF).unwrap_or(0);
-                if id == u16::try_from(IDOK.0).unwrap_or(1) && code == u16::try_from(BN_CLICKED).unwrap_or(0) {
+                if id == winui::ID_OK && code == winui::NOTIFY_CLICKED {
                     let close = {
                         let Ok(mut on_ok) = state.on_ok.try_borrow_mut() else {
                             return LRESULT(0);
@@ -377,12 +374,39 @@ unsafe extern "system" fn modal_proc(window: HWND, message: u32, wparam: WPARAM,
                     }
                     return LRESULT(0);
                 }
-                if id == u16::try_from(IDCANCEL.0).unwrap_or(2) && code == u16::try_from(BN_CLICKED).unwrap_or(0) {
+                if id == winui::ID_CANCEL && code == winui::NOTIFY_CLICKED {
                     state.closed.set(true);
                     return LRESULT(0);
                 }
                 if let Ok(mut on_command) = state.on_command.try_borrow_mut() {
                     (on_command)(window, id, code);
+                }
+                return LRESULT(0);
+            }
+            WM_ACTIVATE => {
+                if (wparam.0 & 0xFFFF) == 0 {
+                    // SAFETY: querying current keyboard focus has no preconditions.
+                    let focused = unsafe { GetFocus() };
+                    // SAFETY: `window` is live; checking parent-child relation is safe.
+                    if !focused.is_invalid() && unsafe { IsChild(window, focused) }.as_bool() {
+                        state.saved_focus.set(focused);
+                    }
+                } else {
+                    let saved = state.saved_focus.get();
+                    // SAFETY: validates `saved` is a live, visible, enabled child of `window` before restoring focus.
+                    let target = if !saved.is_invalid()
+                        && unsafe { IsWindow(Some(saved)) }.as_bool()
+                        && unsafe { IsChild(window, saved) }.as_bool()
+                        && unsafe { IsWindowVisible(saved) }.as_bool()
+                        && win::is_enabled(saved)
+                    {
+                        saved
+                    } else {
+                        // SAFETY: asks Windows for the first enabled tab-stop child of `window`.
+                        unsafe { GetNextDlgTabItem(window, None, false) }.unwrap_or(window)
+                    };
+                    // SAFETY: `target` is a live window on this thread.
+                    let _ = unsafe { SetFocus(Some(target)) };
                 }
                 return LRESULT(0);
             }
@@ -424,6 +448,20 @@ fn run_modal(
     height_dip: f64,
     has_cancel: bool,
     build: impl FnOnce(&mut ModalBuilder) -> windows_core::Result<ModalHooks>,
+) {
+    let mut build = Some(build);
+    run_modal_impl(shell, title, width_dip, height_dip, has_cancel, &mut |builder| {
+        build.take().expect("modal builder runs once")(builder)
+    });
+}
+
+fn run_modal_impl(
+    shell: &Shell,
+    title: &str,
+    width_dip: f64,
+    height_dip: f64,
+    has_cancel: bool,
+    build: &mut dyn FnMut(&mut ModalBuilder) -> windows_core::Result<ModalHooks>,
 ) {
     let Some(owner) = shell.window_handle() else {
         return;
@@ -505,30 +543,28 @@ fn run_modal(
     } else {
         width_dip - 90.0
     };
-    let ok_id = u16::try_from(IDOK.0).unwrap_or(1);
     let _ = builder.control(
         w!("BUTTON"),
         "OK",
-        WINDOW_STYLE(u32::try_from(BS_DEFPUSHBUTTON).unwrap_or(1)) | WS_TABSTOP | WS_VISIBLE,
+        winui::style(BS_DEFPUSHBUTTON) | WS_TABSTOP | WS_VISIBLE,
         WINDOW_EX_STYLE::default(),
         ok_x_dip,
         button_y_dip,
         78.0,
         23.0,
-        ok_id,
+        winui::ID_OK,
     );
     if has_cancel {
-        let cancel_id = u16::try_from(IDCANCEL.0).unwrap_or(2);
         let _ = builder.control(
             w!("BUTTON"),
             "Cancel",
-            WINDOW_STYLE(u32::try_from(BS_PUSHBUTTON).unwrap_or(0)) | WS_TABSTOP | WS_VISIBLE,
+            winui::style(BS_PUSHBUTTON) | WS_TABSTOP | WS_VISIBLE,
             WINDOW_EX_STYLE::default(),
             width_dip - 90.0,
             button_y_dip,
             78.0,
             23.0,
-            cancel_id,
+            winui::ID_CANCEL,
         );
     }
 
@@ -546,6 +582,7 @@ fn run_modal(
         on_command: RefCell::new(hooks.on_command),
         on_draw_item: RefCell::new(hooks.on_draw_item),
         on_timer: RefCell::new(hooks.on_timer),
+        saved_focus: Cell::new(HWND::default()),
         closed: Cell::new(false),
     };
     let ptr_val = ptr::from_ref(&state).expose_provenance().cast_signed();
@@ -754,7 +791,7 @@ pub(crate) fn audio_settings(shell: &Rc<Shell>) {
         let combo = modal.control(
             w!("COMBOBOX"),
             "",
-            WINDOW_STYLE(u32::try_from(CBS_DROPDOWNLIST | CBS_HASSTRINGS | CBS_OWNERDRAWFIXED).unwrap_or(0))
+            winui::style(CBS_DROPDOWNLIST | CBS_HASSTRINGS | CBS_OWNERDRAWFIXED)
                 | WS_VSCROLL
                 | WS_TABSTOP
                 | WS_CLIPSIBLINGS
@@ -773,7 +810,7 @@ pub(crate) fn audio_settings(shell: &Rc<Shell>) {
         let recording = modal.control(
             w!("BUTTON"),
             "Record from this computer",
-            WINDOW_STYLE(u32::try_from(BS_AUTOCHECKBOX).unwrap_or(3)) | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VISIBLE,
+            winui::style(BS_AUTOCHECKBOX) | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VISIBLE,
             WINDOW_EX_STYLE::default(),
             16.0,
             106.0,
@@ -786,7 +823,7 @@ pub(crate) fn audio_settings(shell: &Rc<Shell>) {
         modal.control(
             w!("BUTTON"),
             "Remote audio playback",
-            WINDOW_STYLE(u32::try_from(BS_GROUPBOX).unwrap_or(7)) | WS_CLIPSIBLINGS | WS_VISIBLE,
+            winui::style(BS_GROUPBOX) | WS_CLIPSIBLINGS | WS_VISIBLE,
             WINDOW_EX_STYLE::default(),
             8.0,
             10.0,
@@ -797,7 +834,7 @@ pub(crate) fn audio_settings(shell: &Rc<Shell>) {
         modal.control(
             w!("BUTTON"),
             "Remote audio recording",
-            WINDOW_STYLE(u32::try_from(BS_GROUPBOX).unwrap_or(7)) | WS_CLIPSIBLINGS | WS_VISIBLE,
+            winui::style(BS_GROUPBOX) | WS_CLIPSIBLINGS | WS_VISIBLE,
             WINDOW_EX_STYLE::default(),
             8.0,
             86.0,
@@ -809,7 +846,7 @@ pub(crate) fn audio_settings(shell: &Rc<Shell>) {
         let mut last_valid = initial_sel;
         Ok(ModalHooks {
             on_command: Box::new(move |_, id, code| {
-                if id == ID_PLAYBACK && code == u16::try_from(CBN_SELCHANGE).unwrap_or(1) {
+                if id == ID_PLAYBACK && code == winui::u16_const(CBN_SELCHANGE) {
                     let sel = winui::combo_get_sel(combo);
                     // "Play on the remote computer" is disabled and cannot be chosen.
                     if sel == 2 {
@@ -896,7 +933,7 @@ pub(crate) fn more_devices(shell: &Rc<Shell>) {
             let hwnd = modal.control(
                 w!("BUTTON"),
                 label,
-                WINDOW_STYLE(u32::try_from(BS_AUTOCHECKBOX).unwrap_or(3)) | WS_TABSTOP | WS_VISIBLE,
+                winui::style(BS_AUTOCHECKBOX) | WS_TABSTOP | WS_VISIBLE,
                 WINDOW_EX_STYLE::default(),
                 24.0,
                 top,
@@ -945,7 +982,7 @@ pub(crate) fn gateway_settings(shell: &Rc<Shell>) {
         let enable = modal.control(
             w!("BUTTON"),
             "Use a gateway server",
-            WINDOW_STYLE(u32::try_from(BS_AUTOCHECKBOX).unwrap_or(3)) | WS_TABSTOP | WS_VISIBLE,
+            winui::style(BS_AUTOCHECKBOX) | WS_TABSTOP | WS_VISIBLE,
             WINDOW_EX_STYLE::default(),
             16.0,
             14.0,
@@ -969,7 +1006,7 @@ pub(crate) fn gateway_settings(shell: &Rc<Shell>) {
         let host = modal.control(
             w!("EDIT"),
             &init_host,
-            WINDOW_STYLE(u32::try_from(ES_AUTOHSCROLL).unwrap_or(0)) | WS_TABSTOP | WS_VISIBLE,
+            winui::style(ES_AUTOHSCROLL) | WS_TABSTOP | WS_VISIBLE,
             WS_EX_CLIENTEDGE,
             16.0,
             62.0,
@@ -982,7 +1019,7 @@ pub(crate) fn gateway_settings(shell: &Rc<Shell>) {
         let unsupported = modal.control(
             w!("BUTTON"),
             "Use the gateway account for the remote computer",
-            WINDOW_STYLE(u32::try_from(BS_AUTOCHECKBOX).unwrap_or(3)) | WS_TABSTOP | WS_VISIBLE,
+            winui::style(BS_AUTOCHECKBOX) | WS_TABSTOP | WS_VISIBLE,
             WINDOW_EX_STYLE::default(),
             16.0,
             94.0,
@@ -995,7 +1032,7 @@ pub(crate) fn gateway_settings(shell: &Rc<Shell>) {
 
         Ok(ModalHooks {
             on_command: Box::new(move |_, id, code| {
-                if id == ID_ENABLE && code == u16::try_from(BN_CLICKED).unwrap_or(0) {
+                if id == ID_ENABLE && code == winui::NOTIFY_CLICKED {
                     winui::set_enabled(host, winui::is_checked(enable));
                 }
             }),

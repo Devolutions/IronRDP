@@ -3,7 +3,9 @@
 use core::ffi::c_void;
 use core::ptr;
 
-use windows::Win32::Foundation::{COLORREF, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
     DeleteObject, FF_DONTCARE, FW_BOLD, FW_NORMAL, HBRUSH, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
@@ -19,10 +21,11 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, CB_ADDSTRING, CB_FINDSTRINGEXACT, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL,
-    CreateWindowExW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, LB_SETCURSEL, LoadCursorW,
-    MoveWindow, RegisterClassExW, SW_HIDE, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_SETFONT, WM_USER, WNDCLASS_STYLES, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_POPUP,
+    BM_GETCHECK, BM_SETCHECK, BN_CLICKED, CB_ADDSTRING, CB_FINDSTRINGEXACT, CB_GETCURSEL, CB_RESETCONTENT,
+    CB_SETCURSEL, CreateWindowExW, DC_HASDEFID, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW,
+    IDCANCEL, IDOK, LB_SETCURSEL, LoadCursorW, MESSAGEBOX_RESULT, MoveWindow, RegisterClassExW, SW_HIDE, SW_SHOW,
+    SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WM_USER, WNDCLASS_STYLES,
+    WNDCLASSEXW, WNDPROC, WS_CHILD, WS_POPUP,
 };
 use windows_core::{Error, HRESULT, HSTRING, PCWSTR, PWSTR, Result, w};
 
@@ -33,6 +36,55 @@ pub(crate) const DIALOG_BG: COLORREF = COLORREF(0x00F0_F0F0);
 
 /// Tab page background (`#FFFFFF`), matching Common Controls v6 tab sheets.
 pub(crate) const PAGE_BG: COLORREF = COLORREF(0x00FF_FFFF);
+
+/// Standard dialog `OK` control identifier.
+pub(crate) const ID_OK: u16 = dialog_id(IDOK);
+
+/// Standard dialog `Cancel` control identifier.
+pub(crate) const ID_CANCEL: u16 = dialog_id(IDCANCEL);
+
+/// Standard button click notification code (`BN_CLICKED`).
+pub(crate) const NOTIFY_CLICKED: u16 = u16_const(BN_CLICKED);
+
+/// `DM_GETDEFID` response declaring `IDOK` as the default dialog push button.
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_wrap,
+    reason = "packs DC_HASDEFID (0x534B) in the high word and IDOK (1) in the low word of LRESULT"
+)]
+pub(crate) const DEFAULT_OK_RESULT: LRESULT = LRESULT(((DC_HASDEFID << 16) | (ID_OK as u32)) as isize);
+
+/// Converts a non-negative Win32 style constant into a [`WINDOW_STYLE`].
+pub(crate) const fn style(bits: i32) -> WINDOW_STYLE {
+    assert!(0 <= bits);
+    WINDOW_STYLE(bits.cast_unsigned())
+}
+
+/// Converts a Win32 control notification constant into a `u16`.
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "asserts that the Win32 notification constant fits in u16"
+)]
+pub(crate) const fn u16_const(value: u32) -> u16 {
+    assert!(value <= u16::MAX as u32);
+    value as u16
+}
+
+/// Converts a Win32 dialog button identifier (`IDOK`, `IDCANCEL`) into a `u16`.
+pub(crate) const fn dialog_id(id: MESSAGEBOX_RESULT) -> u16 {
+    assert!(0 <= id.0);
+    u16_const(id.0.cast_unsigned())
+}
+
+/// Decodes the new DPI and optional suggested window rectangle from a `WM_DPICHANGED` message.
+pub(crate) fn decode_dpi_changed(wparam: WPARAM, lparam: LPARAM) -> (u32, Option<RECT>) {
+    let new_dpi = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(96);
+    let rect_ptr = ptr::with_exposed_provenance::<RECT>(lparam.0.cast_unsigned());
+    // SAFETY: Windows passes a valid suggested `RECT` pointer for `WM_DPICHANGED`.
+    let suggested = (!rect_ptr.is_null()).then(|| unsafe { *rect_ptr });
+    (new_dpi, suggested)
+}
 
 #[expect(
     clippy::as_conversions,
@@ -313,11 +365,11 @@ pub(crate) fn set_rect(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
     let _ = unsafe { MoveWindow(hwnd, x, y, w, h, true) };
 }
 
-pub(crate) fn combo_fill<S: AsRef<str>>(hwnd: HWND, items: &[S]) {
+pub(crate) fn combo_fill(hwnd: HWND, items: &[&str]) {
     // SAFETY: `hwnd` is a live ComboBox control.
     unsafe { SendMessageW(hwnd, CB_RESETCONTENT, None, None) };
-    for item in items {
-        let wide = HSTRING::from(item.as_ref());
+    for &item in items {
+        let wide = HSTRING::from(item);
         let lparam = LPARAM(wide.as_ptr().expose_provenance().cast_signed());
         // SAFETY: `hwnd` is a live ComboBox and `wide` outlives the synchronous `SendMessageW`.
         unsafe { SendMessageW(hwnd, CB_ADDSTRING, None, Some(lparam)) };

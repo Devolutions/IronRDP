@@ -4,9 +4,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::SystemServices::SS_LEFT;
 use windows::Win32::UI::Controls::{PBM_SETMARQUEE, PBS_MARQUEE, PROGRESS_CLASSW};
-use windows::Win32::UI::WindowsAndMessaging::{
-    BS_PUSHBUTTON, IDCANCEL, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_TABSTOP,
-};
+use windows::Win32::UI::WindowsAndMessaging::{BS_PUSHBUTTON, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_TABSTOP};
 use windows_core::{Result, w};
 
 use crate::dialog::WIDTH;
@@ -75,18 +73,17 @@ impl ConnectingView {
             0,
             None,
         )?;
-        let cancel_id = u16::try_from(IDCANCEL.0).expect("IDCANCEL fits u16");
         let cancel = winui::create_control(
             parent,
             w!("BUTTON"),
             "Cancel",
-            WINDOW_STYLE(u32::try_from(BS_PUSHBUTTON).unwrap_or(0)) | WS_TABSTOP,
+            winui::style(BS_PUSHBUTTON) | WS_TABSTOP,
             WINDOW_EX_STYLE::default(),
             0,
             0,
             0,
             0,
-            cancel_id,
+            winui::ID_CANCEL,
             Some(font),
         )?;
         let view = Self {

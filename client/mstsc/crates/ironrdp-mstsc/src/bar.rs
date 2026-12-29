@@ -21,10 +21,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BN_CLICKED, BS_OWNERDRAW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST,
-    IsWindowVisible, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_COMMAND, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_MOUSEMOVE, WM_NCDESTROY,
-    WM_PAINT, WM_SETFOCUS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP,
+    BS_OWNERDRAW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IsWindowVisible, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_COMMAND, WM_DRAWITEM,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP,
 };
 use windows_core::{PCWSTR, Result, w};
 
@@ -327,7 +327,7 @@ impl Bar {
                 handle,
                 w!("BUTTON"),
                 name,
-                WINDOW_STYLE(u32::try_from(BS_OWNERDRAW).unwrap_or(0xB)) | WS_TABSTOP,
+                winui::style(BS_OWNERDRAW) | WS_TABSTOP,
                 WINDOW_EX_STYLE::default(),
                 0,
                 0,
@@ -413,6 +413,23 @@ impl Bar {
         self.invalidate();
     }
 
+    fn apply_geometry(&self) -> Result<()> {
+        let pos = self.autohide.position.get();
+        let size = self.autohide.size.get();
+        // SAFETY: `self.handle` is a live topmost popup window owned by this thread.
+        unsafe {
+            SetWindowPos(
+                self.handle,
+                Some(HWND_TOPMOST),
+                pos.0,
+                pos.1,
+                size.0,
+                size.1,
+                SWP_NOACTIVATE,
+            )
+        }
+    }
+
     pub(crate) fn place(&self, monitor: RECT, scale: f64) -> Result<()> {
         if monitor == self.autohide.monitor.get() && (scale - self.scale.get()).abs() < f64::EPSILON {
             return Ok(());
@@ -424,18 +441,7 @@ impl Bar {
         size.1 += self.border;
         self.scale.set(scale);
         self.autohide.relocated(monitor, position, size, Instant::now());
-        // SAFETY: `self.handle` is a live popup window owned by this thread.
-        unsafe {
-            SetWindowPos(
-                self.handle,
-                Some(HWND_TOPMOST),
-                position.0,
-                position.1,
-                size.0,
-                size.1,
-                SWP_NOACTIVATE,
-            )?;
-        }
+        self.apply_geometry()?;
         self.layout_buttons();
         self.invalidate();
         Ok(())
@@ -443,20 +449,7 @@ impl Bar {
 
     /// Shows the bar above the other windows without taking the keyboard focus from the session.
     pub(crate) fn reveal(&self, owner: HWND) -> Result<()> {
-        let pos = self.autohide.position.get();
-        let size = self.autohide.size.get();
-        // SAFETY: `self.handle` is a live topmost popup window.
-        unsafe {
-            SetWindowPos(
-                self.handle,
-                Some(HWND_TOPMOST),
-                pos.0,
-                pos.1,
-                size.0,
-                size.1,
-                SWP_NOACTIVATE,
-            )?;
-        }
+        self.apply_geometry()?;
         if self.border == 0 {
             win::round_bar(self.handle)?;
         }
@@ -676,7 +669,7 @@ impl Bar {
     }
 
     pub(crate) fn on_command(&self, id: u16, code: u16) -> Action {
-        if code != u16::try_from(BN_CLICKED).unwrap_or(0) {
+        if code != winui::NOTIFY_CLICKED {
             return Action::Pass;
         }
         match id {
@@ -758,7 +751,7 @@ impl Bar {
                 // SAFETY: querying visibility of our own live button.
                 let visible = unsafe { IsWindowVisible(button) }.as_bool();
                 if visible && win::is_enabled(button) {
-                    return self.on_command(id, u16::try_from(BN_CLICKED).unwrap_or(0));
+                    return self.on_command(id, winui::NOTIFY_CLICKED);
                 }
             }
             return Action::Handled;
@@ -824,19 +817,7 @@ impl Bar {
                 let position = (left, monitor.top);
                 let size = (width, height);
                 self.autohide.relocated(monitor, position, size, Instant::now());
-                // SAFETY: moves and resizes our own bar window without activating it.
-                unsafe {
-                    SetWindowPos(
-                        self.handle,
-                        Some(HWND_TOPMOST),
-                        position.0,
-                        position.1,
-                        size.0,
-                        size.1,
-                        SWP_NOACTIVATE,
-                    )
-                    .map_err(|error| error.message())?;
-                }
+                self.apply_geometry().map_err(|error| error.message())?;
                 self.layout_buttons();
                 self.invalidate();
                 Ok(Action::Handled)
