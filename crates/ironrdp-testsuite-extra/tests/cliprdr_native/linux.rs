@@ -556,6 +556,16 @@ fn x11_idle_clipboard_sleeps() {
     assert!(sleeps() - before < 10, "the idle clipboard keeps waking up");
 }
 
+/// Kills a process that a test stopped, also when the test fails.
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 // oracle: mutant that sleeps past the deadline of a transfer
 #[test]
 #[ignore = "requires a dedicated X11 display and xclip"]
@@ -589,10 +599,10 @@ fn x11_applications_that_stop_reading_give_their_transfers_back() {
     // The applications stop before the first piece, so every slot is left in the middle of a transfer.
     let mut stopped = Vec::new();
     for _ in 0..16 {
-        let reader = xclip();
+        let reader = Killed(xclip());
         let transfer = next_paste(&receiver);
         let status = ProcessCommand::new("kill")
-            .args(["-STOP", &reader.id().to_string()])
+            .args(["-STOP", &reader.0.id().to_string()])
             .status()
             .unwrap();
         assert!(status.success());
@@ -607,11 +617,7 @@ fn x11_applications_that_stop_reading_give_their_transfers_back() {
     let reader = xclip();
     next_paste(&receiver).finish(Some(data.clone()));
     assert_eq!(reader.wait_with_output().unwrap().stdout, data);
-
-    for mut reader in stopped {
-        let _ = reader.kill();
-        let _ = reader.wait();
-    }
+    drop(stopped);
 }
 
 #[test]
