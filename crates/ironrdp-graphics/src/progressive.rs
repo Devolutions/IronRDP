@@ -8,8 +8,8 @@
 //! # Architecture
 //!
 //! ## Decode pipeline (client)
-//! - [`decode_first_pass`]: RLGR1 → LL3 delta decode → base dequantization →
-//!   progressive dequantization → DAS sign capture
+//! - [`decode_first_pass`]: RLGR1 → LL3 delta decode → progressive dequantization →
+//!   DAS sign capture → base dequantization
 //! - [`decode_upgrade_pass`]: SRL/raw routing by DAS sign state → coefficient
 //!   accumulation
 //!
@@ -20,7 +20,7 @@
 //! - [`rgba_to_ycbcr`]: ITU-R BT.601 color space conversion
 //!
 //! ## State management
-//! - [`TileState`]: per-tile coefficient and DAS sign storage (~37 KB per tile)
+//! - [`TileState`]: per-tile coefficient and DAS sign storage (~29 KB per tile)
 //! - [`SurfaceTiles`]: lazily-allocated tile grid for a surface, shared by every
 //!   codec context on it and kept until the surface is deleted or its tile grid
 //!   is resized
@@ -45,11 +45,14 @@ use ironrdp_core::invalid_field_err;
 use ironrdp_pdu::codecs::rfx::EntropyAlgorithm;
 use ironrdp_pdu::codecs::rfx::progressive::{ComponentCodecQuant, ProgressiveCodecQuant, TILE_FLAG_DIFFERENCE};
 use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
+use wide::{CmpGt as _, i16x8};
 
+use crate::bit_reader::BitReader;
+use crate::coefficient_set::{self, CoefficientSet};
 use crate::dwt_extrapolate::BandInfo;
 use crate::rectangle_processing::{RectangleRuns, Region};
-use crate::rlgr::RlgrError;
-use crate::srl::{self, SrlError};
+use crate::rlgr::{CoefficientSink, RlgrError};
+use crate::srl::{self, SrlDecoder, SrlError};
 
 /// Number of DWT coefficients per component in a 64x64 tile.
 pub const COEFFICIENTS_PER_COMPONENT: usize = 4096;
@@ -60,7 +63,6 @@ pub const TILE_DIM: u16 = 64;
 /// Bytes per pixel of decoded RGBA tile output.
 pub const TILE_BYTES_PER_PIXEL: usize = 4;
 
-type DecDwtQ = [[i16; COEFFICIENTS_PER_COMPONENT]; 3];
 type SubBandDiffingTileKey = (u16, u16, u16);
 
 /// Number of subbands in a 3-level DWT decomposition.
@@ -110,37 +112,13 @@ pub fn decode_first_pass(
     assert!(coefficients.len() >= COEFFICIENTS_PER_COMPONENT);
     assert!(sign.len() >= COEFFICIENTS_PER_COMPONENT);
 
-    decode_first_pass_to_dwtq(data, prog_quant, use_reduce_extrapolate, coefficients, sign)?;
+    let values = FirstPassValues::decode(&[data])?;
+    let mut component = TileComponent::new();
+    component.apply_first_pass(values.component(0), prog_quant, use_reduce_extrapolate);
+    component.write_to(coefficients, sign);
 
     // Apply base dequantization only after the progressive reconstruction.
     dequantize_component_ccq(coefficients, base_quant, use_reduce_extrapolate, 0);
-
-    Ok(())
-}
-
-/// Decode a first progressive pass into the base-quantized DWT domain.
-///
-/// The resulting coefficients are `DecDwtQ` as specified by MS-RDPEGFX
-/// section 3.3.8.2.1.1. They must retain their base quantization while
-/// upgrade passes are accumulated.
-fn decode_first_pass_to_dwtq(
-    data: &[u8],
-    prog_quant: &ComponentCodecQuant,
-    use_reduce_extrapolate: bool,
-    coefficients: &mut [i16],
-    sign: &mut [i8],
-) -> Result<(), RlgrError> {
-    // Step 1: RLGR1 decode into coefficient buffer.
-    crate::rlgr::decode(EntropyAlgorithm::Rlgr1, data, coefficients)?;
-
-    // Step 2: LL3 differential decoding (reverse delta encoding on last subband).
-    crate::subband_reconstruction::decode(&mut coefficients[ll3_offset(use_reduce_extrapolate)..]);
-
-    // Step 3: Reconstruct DecDwtQ by multiplying by the progressive quantization factor.
-    progressive_dequantize(coefficients, prog_quant, use_reduce_extrapolate);
-
-    // Step 4: Capture sign state for subsequent upgrade passes.
-    capture_sign(coefficients, sign);
 
     Ok(())
 }
@@ -166,8 +144,9 @@ fn decode_first_pass_to_dwtq(
 ///
 /// # Errors
 ///
-/// Returns [`SrlError`] for a band whose SRL magnitude width, the previous
-/// bit position minus the current one, is outside 1 to 15 bits.
+/// Returns [`SrlError`] for a band whose magnitude width, the previous bit
+/// position minus the current one, is over 15 bits.
+/// A width of zero leaves the band as it is.
 /// See MS-RDPEGFX section 3.3.8.2.1.2.
 pub fn decode_upgrade_pass(
     srl_data: &[u8],
@@ -181,134 +160,54 @@ pub fn decode_upgrade_pass(
     assert!(coefficients.len() >= COEFFICIENTS_PER_COMPONENT);
     assert!(sign.len() >= COEFFICIENTS_PER_COMPONENT);
 
-    let bands = get_band_layout(use_reduce_extrapolate);
-    let zero_counts: [usize; NUM_BANDS] = core::array::from_fn(|band_idx| band_zero_count(sign, &bands[band_idx]));
-    let has_srl_values = bands.iter().enumerate().any(|(band_idx, _)| {
-        let num_bits = prev_prog_quant
-            .for_band(band_idx)
-            .saturating_sub(curr_prog_quant.for_band(band_idx));
-        band_idx != NUM_BANDS - 1 && num_bits != 0 && zero_counts[band_idx] != 0
-    });
-    let mut srl_decoder = has_srl_values.then(|| srl::SrlDecoder::new(srl_data)).transpose()?;
-    let mut srl_values = Vec::with_capacity(NUM_BANDS);
-
-    for (band_idx, _) in bands.iter().enumerate() {
-        let prev_bit_pos = prev_prog_quant.for_band(band_idx);
-        let curr_bit_pos = curr_prog_quant.for_band(band_idx);
-
-        // Number of raw bits per coefficient in this band
-        let num_bits = prev_bit_pos.saturating_sub(curr_bit_pos);
-        if num_bits == 0 {
-            srl_values.push(Vec::new());
-            continue;
-        }
-
-        if band_idx == NUM_BANDS - 1 {
-            // LL3 entries are always decoded from the raw stream.
-            srl_values.push(Vec::new());
-            continue;
-        }
-
-        let zero_count = zero_counts[band_idx];
-        let values = match srl_decoder.as_mut() {
-            Some(decoder) => decoder.decode(zero_count, num_bits)?,
-            None => Vec::new(),
-        };
-        srl_values.push(values);
-    }
-
-    let mut raw_reader = RawBitReader::new(raw_data);
-    for (band_idx, band) in bands.iter().enumerate() {
-        let prev_bit_pos = prev_prog_quant.for_band(band_idx);
-        let curr_bit_pos = curr_prog_quant.for_band(band_idx);
-        let num_bits = prev_bit_pos.saturating_sub(curr_bit_pos);
-        if num_bits == 0 {
-            continue;
-        }
-
-        let is_ll3 = band_idx == NUM_BANDS - 1;
-        let mut srl_idx = 0;
-
-        for i in 0..band.count() {
-            let coeff_idx = band.offset + i;
-
-            if !is_ll3 && sign[coeff_idx] == SIGN_ZERO {
-                // Zero-DAS: get value from SRL stream
-                let value = srl_values[band_idx][srl_idx];
-                srl_idx += 1;
-
-                if value != 0 {
-                    // Coefficient transitions from zero to non-zero
-                    let shifted = i32::from(value) << i32::from(curr_bit_pos);
-                    coefficients[coeff_idx] = clamp_i16(i32::from(coefficients[coeff_idx]) + shifted);
-                    sign[coeff_idx] = if value > 0 { SIGN_POSITIVE } else { SIGN_NEGATIVE };
-                }
-            } else {
-                // Non-zero DAS: read raw magnitude bits
-                let raw_mag = raw_reader.read_bits(u32::from(num_bits));
-
-                if raw_mag != 0 {
-                    // raw_mag fits in i32 (at most 2^15 from bit stream)
-                    let mag_i32 = i32::try_from(raw_mag).unwrap_or(i32::MAX);
-                    let shifted = mag_i32 << i32::from(curr_bit_pos);
-                    if is_ll3 || sign[coeff_idx] == SIGN_POSITIVE {
-                        // LL3 is always positive; positive DAS adds
-                        coefficients[coeff_idx] = clamp_i16(i32::from(coefficients[coeff_idx]) + shifted);
-                    } else {
-                        // Negative DAS subtracts
-                        coefficients[coeff_idx] = clamp_i16(i32::from(coefficients[coeff_idx]) - shifted);
-                    }
-                }
-            }
-        }
-    }
+    let steps = upgrade_steps(prev_prog_quant, curr_prog_quant)?;
+    let mut component = TileComponent::read_from(coefficients, sign);
+    component.apply_upgrade_pass(srl_data, raw_data, &steps, use_reduce_extrapolate);
+    component.write_to(coefficients, sign);
 
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Progressive (de)quantization
-// ---------------------------------------------------------------------------
+/// What an upgrade pass adds to the coefficients of a band.
+#[derive(Clone, Copy)]
+struct UpgradeStep {
+    /// Magnitude bits of each value.
+    num_bits: u32,
+    /// The largest magnitude `num_bits` bits hold.
+    max_magnitude: i16,
+    /// BitPos of the lowest bit.
+    bit_pos: u32,
+}
 
-/// Apply progressive dequantization: left-shift each band by its BitPos value.
+/// The step from one progressive quantization to the next for each band, or `None` for a band it leaves as it is.
 ///
-/// For non-LL3 bands, this shifts the absolute value (preserving sign).
-/// For LL3, this is a simple left shift (floor toward negative infinity).
-fn progressive_dequantize(coefficients: &mut [i16], prog_quant: &ComponentCodecQuant, use_reduce_extrapolate: bool) {
-    let bands = get_band_layout(use_reduce_extrapolate);
-
-    for (band_idx, band) in bands.iter().enumerate() {
-        let bit_pos = prog_quant.for_band(band_idx);
-        if bit_pos == 0 {
-            continue;
-        }
-
-        let is_ll3 = band_idx == 9;
-        let start = band.offset;
-        let end = start + band.count();
-
-        if is_ll3 {
-            // LL3: simple left shift (floor toward negative infinity)
-            for coeff in &mut coefficients[start..end] {
-                *coeff = clamp_i16(i32::from(*coeff) << i32::from(bit_pos));
-            }
-        } else {
-            // Other bands: shift absolute value, preserve sign
-            for coeff in &mut coefficients[start..end] {
-                let val = i32::from(*coeff);
-                if val >= 0 {
-                    *coeff = clamp_i16(val << i32::from(bit_pos));
-                } else {
-                    *coeff = clamp_i16(-((-val) << i32::from(bit_pos)));
-                }
-            }
+/// This is the only check an upgrade pass needs, because bits past the end of its streams read as zeros.
+fn upgrade_steps(
+    prev_prog_quant: &ComponentCodecQuant,
+    curr_prog_quant: &ComponentCodecQuant,
+) -> Result<[Option<UpgradeStep>; NUM_BANDS], SrlError> {
+    let mut steps = [None; NUM_BANDS];
+    for (band_idx, step) in steps.iter_mut().enumerate() {
+        let bit_pos = curr_prog_quant.for_band(band_idx);
+        let num_bits = prev_prog_quant.for_band(band_idx).saturating_sub(bit_pos);
+        if num_bits != 0 {
+            *step = Some(UpgradeStep {
+                num_bits: u32::from(num_bits),
+                max_magnitude: srl::max_magnitude(num_bits)?,
+                bit_pos: u32::from(bit_pos),
+            });
         }
     }
+    Ok(steps)
 }
+
+// ---------------------------------------------------------------------------
+// Progressive quantization
+// ---------------------------------------------------------------------------
 
 /// Apply progressive quantization: right-shift each band by its BitPos value.
 ///
-/// Inverse of `progressive_dequantize`.
+/// The first pass of the decoder shifts them back.
 pub fn progressive_quantize(coefficients: &mut [i16], prog_quant: &ComponentCodecQuant, use_reduce_extrapolate: bool) {
     let bands = get_band_layout(use_reduce_extrapolate);
 
@@ -692,21 +591,6 @@ fn dequantize_component_ccq(
 }
 
 // ---------------------------------------------------------------------------
-// Sign capture
-// ---------------------------------------------------------------------------
-
-/// Capture the tri-state sign of each coefficient into the DAS array.
-fn capture_sign(coefficients: &[i16], sign: &mut [i8]) {
-    for (s, &c) in sign.iter_mut().zip(coefficients.iter()) {
-        *s = match c.cmp(&0) {
-            core::cmp::Ordering::Greater => SIGN_POSITIVE,
-            core::cmp::Ordering::Less => SIGN_NEGATIVE,
-            core::cmp::Ordering::Equal => SIGN_ZERO,
-        };
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -756,13 +640,6 @@ fn ll3_offset(use_reduce_extrapolate: bool) -> usize {
     }
 }
 
-/// Count zero-DAS positions within a band.
-fn band_zero_count(sign: &[i8], band: &BandInfo) -> usize {
-    let start = band.offset;
-    let end = start + band.count();
-    sign[start..end].iter().filter(|&&s| s == SIGN_ZERO).count()
-}
-
 /// Clamp to u8 range (0-255).
 #[expect(
     clippy::as_conversions,
@@ -784,6 +661,7 @@ fn clamp_u8(value: i64) -> u8 {
 /// the fixed-point products overflow i32. Widening keeps the arithmetic
 /// exact for every input a tile can hold, and `clamp_u8` still bounds the
 /// result.
+#[cfg_attr(feature = "__test", visibility::make(pub))]
 fn ycbcr_to_rgb(y: i16, cb: i16, cr: i16) -> [u8; 3] {
     let shift = 16 + u32::from(SAMPLE_FRACTION_BITS);
     let half = 1i64 << (shift - 1);
@@ -797,6 +675,75 @@ fn ycbcr_to_rgb(y: i16, cb: i16, cr: i16) -> [u8; 3] {
     let b = (y + cb * 116130 + half) >> shift;
 
     [clamp_u8(r), clamp_u8(g), clamp_u8(b)]
+}
+
+/// Converts a tile of samples to opaque RGBA pixels, each one as [`ycbcr_to_rgb`] does.
+#[expect(
+    clippy::incompatible_msrv,
+    reason = "slice::as_chunks is available in the pinned Rust 1.94 toolchain"
+)]
+fn samples_to_rgba(
+    y: &[i16; COEFFICIENTS_PER_COMPONENT],
+    cb: &[i16; COEFFICIENTS_PER_COMPONENT],
+    cr: &[i16; COEFFICIENTS_PER_COMPONENT],
+    pixels: &mut [u8],
+) {
+    let chroma = cb.as_chunks::<8>().0.iter().zip(cr.as_chunks::<8>().0);
+    let samples = y.as_chunks::<8>().0.iter().zip(chroma);
+    for ((y, (cb, cr)), pixels) in samples.zip(pixels.as_chunks_mut::<32>().0) {
+        *pixels = eight_samples_to_rgba(*y, *cb, *cr);
+    }
+}
+
+/// Converts eight samples to opaque RGBA pixels, each one as [`ycbcr_to_rgb`] does.
+#[inline]
+#[expect(clippy::similar_names, reason = "Cb and Cr are standard YCbCr component names")]
+#[cfg_attr(feature = "__test", visibility::make(pub))]
+fn eight_samples_to_rgba(y: [i16; 8], cb: [i16; 8], cr: [i16; 8]) -> [u8; 32] {
+    // INVARIANT: No sum below leaves the i16 range while every sample is within -8192..=8191.
+    // The largest are 8191 + 2056 + 2 * 8191 for blue and 8191 + 2056 + 8191 + 3293 for red.
+    const LIMIT: i16 = 8191;
+    const LUMA_OFFSET: i16 = (128 << SAMPLE_FRACTION_BITS) + (1 << (SAMPLE_FRACTION_BITS - 1));
+
+    let [y_lanes, cb_lanes, cr_lanes] = [y, cb, cr].map(i16x8::new);
+    // One's complement folds a negative sample onto the other half of the same range.
+    let folded = |v: i16x8| v ^ (v >> 15);
+    let largest: i16x8 = folded(y_lanes) | folded(cb_lanes) | folded(cr_lanes);
+    if largest.cmp_gt(i16x8::splat(LIMIT)).any() {
+        let mut pixels = [0xFF; 32];
+        for (i, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+            pixel[..3].copy_from_slice(&ycbcr_to_rgb(y[i], cb[i], cr[i]));
+        }
+        return pixels;
+    }
+
+    // The factors of `ycbcr_to_rgb` don't fit an i16, so each is a multiple of 65536 plus a rest that does:
+    // 91881 = 65536 + 26345, 116130 = 2 * 65536 - 14942 and -46802 = -65536 + 18734.
+    // The multiples add whole samples, and of the products with the rests, only the high halves matter to red and blue.
+    let high = |v: i16x8, factor: i16| i16x8::mul_keep_high(v, i16x8::splat(factor));
+    let luma = y_lanes + i16x8::splat(LUMA_OFFSET);
+    let red = luma + cr_lanes + high(cr_lanes, 26345);
+    let blue = luma + cb_lanes + cb_lanes + high(cb_lanes, -14942);
+
+    // Green adds two products, whose low halves can carry into the high ones.
+    // The top bit of the sum is clear where the top bits of the operands made it carry.
+    let (low_cb, low_cr) = (cb_lanes * i16x8::splat(-22554), cr_lanes * i16x8::splat(18734));
+    let carry: i16x8 = ((low_cb & low_cr) | ((low_cb | low_cr) & !(low_cb + low_cr))) >> 15;
+    let green = luma - cr_lanes + high(cb_lanes, -22554) + high(cr_lanes, 18734) - carry;
+
+    let [red, green, blue] = [red, green, blue].map(|v| {
+        let level: i16x8 = v >> i32::from(SAMPLE_FRACTION_BITS);
+        level.max(i16x8::ZERO).min(i16x8::splat(255))
+    });
+    let high_green: i16x8 = green << 8;
+    let red_green = (red | high_green).to_array();
+    let blue_alpha = (blue | i16x8::splat(0xFF00u16.cast_signed())).to_array();
+    let mut pixels = [0; 32];
+    for (i, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+        pixel[..2].copy_from_slice(&red_green[i].to_le_bytes());
+        pixel[2..].copy_from_slice(&blue_alpha[i].to_le_bytes());
+    }
+    pixels
 }
 
 /// Clamp i32 to i16 range.
@@ -823,7 +770,7 @@ fn round_shift_right(value: i16, shift: u8) -> i16 {
 
 /// Writes raw magnitude bits MSB-first to a byte stream.
 ///
-/// Symmetric counterpart of [`RawBitReader`]. Callers are expected to pass
+/// [`BitReader::read_padded`] reads them back. Callers are expected to pass
 /// `count <= 32` to [`write_bits`](Self::write_bits); the upgrade-pass call
 /// site bounds `count` by `prev_bit_pos - curr_bit_pos` which is at most a
 /// few bits in practice. `count > 32` reads beyond `u32` width in the shift
@@ -871,60 +818,315 @@ impl RawBitWriter {
     }
 }
 
-/// Reads raw magnitude bits MSB-first from a byte stream.
-///
-/// Past-end-of-stream reads return zero bits rather than an error: a
-/// truncated `raw_data` produces zero coefficient magnitudes (no-op upgrade)
-/// for the missing positions, matching the FreeRDP reference implementation's
-/// tolerance for short truncation in this exact upgrade path.
-///
-/// Callers are expected to pass `count <= 32` to [`read_bits`](Self::read_bits);
-/// the upgrade-pass call site bounds `count` by `prev_bit_pos - curr_bit_pos`
-/// which is at most a few bits in practice.
-struct RawBitReader<'a> {
-    data: &'a [u8],
-    byte_idx: usize,
-    bit_idx: u8,
-}
-
-impl<'a> RawBitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self {
-            data,
-            byte_idx: 0,
-            bit_idx: 0,
-        }
-    }
-
-    /// Read `count` bits MSB-first into a `u32`. Bits past the end of the
-    /// underlying stream read as zero.
-    fn read_bits(&mut self, count: u32) -> u32 {
-        let mut value = 0u32;
-        for _ in 0..count {
-            value = (value << 1) | u32::from(self.read_bit());
-        }
-        value
-    }
-
-    /// Read one bit. Returns `false` past end-of-stream by design (see
-    /// type-level docs).
-    fn read_bit(&mut self) -> bool {
-        if self.byte_idx >= self.data.len() {
-            return false;
-        }
-        let bit = (self.data[self.byte_idx] >> (7 - self.bit_idx)) & 1 != 0;
-        self.bit_idx += 1;
-        if self.bit_idx >= 8 {
-            self.bit_idx = 0;
-            self.byte_idx += 1;
-        }
-        bit
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Tile state machine
 // ---------------------------------------------------------------------------
+
+/// The nonzero coefficients of up to three components of a first pass, as the wire holds them.
+struct FirstPassValues {
+    /// Positions and values in ascending order, one component after the other.
+    values: Vec<(u16, i16)>,
+    /// Where each component ends in `values`.
+    ends: [usize; 3],
+    /// Position of the next coefficient of the component being decoded.
+    position: usize,
+}
+
+impl FirstPassValues {
+    fn decode(component_data: &[&[u8]]) -> Result<Self, RlgrError> {
+        let mut this = Self {
+            values: Vec::with_capacity(component_data.len() * COEFFICIENTS_PER_COMPONENT),
+            ends: [0; 3],
+            position: 0,
+        };
+        for (c, data) in component_data.iter().enumerate() {
+            this.position = 0;
+            crate::rlgr::decode_to(EntropyAlgorithm::Rlgr1, data, &mut this)?;
+            this.ends[c] = this.values.len();
+        }
+        Ok(this)
+    }
+
+    fn component(&self, c: usize) -> &[(u16, i16)] {
+        let start = if c == 0 { 0 } else { self.ends[c - 1] };
+        &self.values[start..self.ends[c]]
+    }
+}
+
+impl CoefficientSink for FirstPassValues {
+    #[inline]
+    fn is_full(&self) -> bool {
+        COEFFICIENTS_PER_COMPONENT <= self.position
+    }
+
+    #[inline]
+    fn push_zeros(&mut self, count: usize) {
+        self.position = self.position.saturating_add(count).min(COEFFICIENTS_PER_COMPONENT);
+    }
+
+    #[inline]
+    fn push(&mut self, value: i16) {
+        if !self.is_full() {
+            if value != 0 {
+                #[expect(
+                    clippy::as_conversions,
+                    clippy::cast_possible_truncation,
+                    reason = "a component has 4096 positions"
+                )]
+                self.values.push((self.position as u16, value));
+            }
+            self.position += 1;
+        }
+    }
+}
+
+/// Decoded state of one component (Y, Cb or Cr) of a tile.
+///
+/// Most coefficients of a tile are zeros, so sets of the others tell what a pass and the reconstruction can leave out.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TileComponent {
+    /// Accumulated base-quantized DWT coefficients (`DecDwtQ`).
+    coefficients: [i16; COEFFICIENTS_PER_COMPONENT],
+    /// Coefficients whose DAS state is [`SIGN_POSITIVE`] or [`SIGN_NEGATIVE`].
+    signed: CoefficientSet,
+    /// Coefficients whose DAS state is [`SIGN_NEGATIVE`].
+    negative: CoefficientSet,
+    /// INVARIANT: Every coefficient outside this set is zero.
+    occupied: CoefficientSet,
+}
+
+impl TileComponent {
+    const fn new() -> Self {
+        Self {
+            coefficients: [0; COEFFICIENTS_PER_COMPONENT],
+            signed: CoefficientSet::EMPTY,
+            negative: CoefficientSet::EMPTY,
+            occupied: CoefficientSet::EMPTY,
+        }
+    }
+
+    /// Accumulated base-quantized DWT coefficients (`DecDwtQ`), band by band.
+    pub fn coefficients(&self) -> &[i16; COEFFICIENTS_PER_COMPONENT] {
+        &self.coefficients
+    }
+
+    /// The coefficients of [`Self::coefficients`], to be changed. The signs stay as they are.
+    pub fn coefficients_mut(&mut self) -> &mut [i16; COEFFICIENTS_PER_COMPONENT] {
+        self.occupied = CoefficientSet::ALL;
+        &mut self.coefficients
+    }
+
+    /// Tri-state sign of each coefficient (DAS array).
+    pub fn sign(&self) -> [i8; COEFFICIENTS_PER_COMPONENT] {
+        core::array::from_fn(|index| {
+            if !self.signed.contains(index) {
+                SIGN_ZERO
+            } else if self.negative.contains(index) {
+                SIGN_NEGATIVE
+            } else {
+                SIGN_POSITIVE
+            }
+        })
+    }
+
+    fn read_from(coefficients: &[i16], sign: &[i8]) -> Self {
+        let mut component = Self::new();
+        component
+            .coefficients_mut()
+            .copy_from_slice(&coefficients[..COEFFICIENTS_PER_COMPONENT]);
+        for (index, &sign) in sign[..COEFFICIENTS_PER_COMPONENT].iter().enumerate() {
+            component.signed.insert_if(index, sign != SIGN_ZERO);
+            component.negative.insert_if(index, sign < SIGN_ZERO);
+        }
+        component
+    }
+
+    fn write_to(&self, coefficients: &mut [i16], sign: &mut [i8]) {
+        coefficients[..COEFFICIENTS_PER_COMPONENT].copy_from_slice(&self.coefficients);
+        sign[..COEFFICIENTS_PER_COMPONENT].copy_from_slice(&self.sign());
+    }
+
+    /// Clears the coefficients, for a first pass that doesn't add to them.
+    fn clear(&mut self) {
+        self.coefficients.fill(0);
+        self.occupied = CoefficientSet::EMPTY;
+    }
+
+    /// Adds a first pass to the coefficients and takes over its signs.
+    ///
+    /// Performs the LL3 delta decode, the progressive dequantization (a left shift of each band by its BitPos value)
+    /// and the sign capture.
+    /// `values` holds the positions and values of the nonzero coefficients in ascending order.
+    fn apply_first_pass(
+        &mut self,
+        values: &[(u16, i16)],
+        prog_quant: &ComponentCodecQuant,
+        use_reduce_extrapolate: bool,
+    ) {
+        self.signed = CoefficientSet::EMPTY;
+        self.negative = CoefficientSet::EMPTY;
+        let mut add = |index: usize, value: i16, bit_pos: u8| {
+            let value = clamp_i16(i32::from(value) << i32::from(bit_pos));
+            self.coefficients[index] = self.coefficients[index].saturating_add(value);
+            value < 0
+        };
+
+        let bands = get_band_layout(use_reduce_extrapolate);
+        let ll3 = bands[NUM_BANDS - 1];
+        let (values, ll3_values) =
+            values.split_at(values.partition_point(|&(index, _)| usize::from(index) < ll3.offset));
+
+        let mut band_idx = 0;
+        let mut band_end = bands[0].count();
+        let mut bit_pos = prog_quant.for_band(0);
+        // The signs of a word collect here first, which saves a dense tile two updates in memory for each value.
+        let (mut word, mut signed, mut negative) = (0, 0, 0);
+        for &(index, value) in values {
+            let index = usize::from(index);
+            while band_end <= index {
+                band_idx += 1;
+                band_end += bands[band_idx].count();
+                bit_pos = prog_quant.for_band(band_idx);
+            }
+            if index / 64 != word {
+                self.signed.insert_word(word, signed);
+                self.negative.insert_word(word, negative);
+                (word, signed, negative) = (index / 64, 0, 0);
+            }
+            signed |= 1 << (index % 64);
+            negative |= u64::from(add(index, value, bit_pos)) << (index % 64);
+        }
+        self.signed.insert_word(word, signed);
+        self.negative.insert_word(word, negative);
+
+        // Each LL3 value is the difference to the coefficient before it.
+        let bit_pos = prog_quant.for_band(NUM_BANDS - 1);
+        let mut differences = ll3_values.iter().peekable();
+        let mut value = 0i16;
+        for index in ll3.offset..COEFFICIENTS_PER_COMPONENT {
+            if let Some((_, difference)) = differences.next_if(|(next, _)| usize::from(*next) == index) {
+                value = value.wrapping_add(*difference);
+            }
+            if value != 0 {
+                self.signed.insert(index);
+                self.negative.insert_if(index, add(index, value, bit_pos));
+            }
+        }
+
+        self.occupied.extend(&self.signed);
+    }
+
+    /// Writes the nonzero coefficients to `output`, which holds zeros, with their base dequantization applied.
+    ///
+    /// Does what [`dequantize_component_ccq`] does to a copy of the coefficients, with [`SAMPLE_FRACTION_BITS`]
+    /// fractional bits.
+    fn dequantize(
+        &self,
+        base_quant: &ComponentCodecQuant,
+        use_reduce_extrapolate: bool,
+        output: &mut [i16; COEFFICIENTS_PER_COMPONENT],
+    ) {
+        for (band_idx, band) in get_band_layout(use_reduce_extrapolate).iter().enumerate() {
+            let factor = base_quant.for_band(band_idx) + SAMPLE_FRACTION_BITS;
+            let (left, right) = (factor.saturating_sub(6), 6u8.saturating_sub(factor));
+            // Half of the divisor, or zero without a division.
+            let half = (1i32 << right) >> 1;
+            let dequantize = |value: i16| clamp_i16(((i32::from(value) + half) >> right) << left);
+
+            for (word, mask) in coefficient_set::words(band.offset, band.offset + band.count()) {
+                let occupied = self.occupied.word(word) & mask;
+                // A loop over all 64 compiles to vector code, which is faster from about this many on.
+                if mask == u64::MAX && 12 < occupied.count_ones() {
+                    let range = word * 64..(word + 1) * 64;
+                    for (output, &value) in output[range.clone()].iter_mut().zip(&self.coefficients[range]) {
+                        *output = dequantize(value);
+                    }
+                } else {
+                    for bit in coefficient_set::set_bits(occupied) {
+                        output[word * 64 + bit] = dequantize(self.coefficients[word * 64 + bit]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Adds an upgrade pass to the coefficients.
+    ///
+    /// The SRL stream holds the coefficients without a sign, and gives one to those it makes nonzero.
+    /// The raw stream holds the magnitudes to add to the others, and to every LL3 coefficient.
+    fn apply_upgrade_pass(
+        &mut self,
+        srl_data: &[u8],
+        raw_data: &[u8],
+        steps: &[Option<UpgradeStep>; NUM_BANDS],
+        use_reduce_extrapolate: bool,
+    ) {
+        let mut srl_values = SrlDecoder::over(srl_data);
+        // Bits past the end of the raw stream read as zeros, so a truncated stream leaves the coefficients it doesn't
+        // reach as they are.
+        // FreeRDP tolerates a short raw stream in this pass too.
+        let mut raw_values = BitReader::new(raw_data);
+        let mut raw_value = |step: UpgradeStep| raw_values.read_padded(step.num_bits).cast_signed() << step.bit_pos;
+
+        let bands = get_band_layout(use_reduce_extrapolate);
+        for (band_idx, (band, &step)) in bands.iter().zip(steps).enumerate() {
+            let Some(step) = step else {
+                continue;
+            };
+            let end = band.offset + band.count();
+
+            if band_idx == NUM_BANDS - 1 {
+                // The first pass rounded LL3 toward negative infinity, so its upgrades only add.
+                for index in band.offset..end {
+                    let value = raw_value(step);
+                    if value != 0 {
+                        self.coefficients[index] = clamp_i16(i32::from(self.coefficients[index]) + value);
+                        self.occupied.insert(index);
+                    }
+                }
+                continue;
+            }
+
+            for (word, mask) in coefficient_set::words(band.offset, end) {
+                let signed = self.signed.word(word) & mask;
+                let mut unsigned = !signed & mask;
+
+                for bit in coefficient_set::set_bits(signed) {
+                    let index = word * 64 + bit;
+                    let magnitude = raw_value(step);
+                    let value = if self.negative.contains(index) {
+                        -magnitude
+                    } else {
+                        magnitude
+                    };
+                    self.coefficients[index] = clamp_i16(i32::from(self.coefficients[index]) + value);
+                }
+
+                while unsigned != 0 {
+                    #[expect(clippy::as_conversions, reason = "at most 64")]
+                    let left = unsigned.count_ones() as usize;
+                    let zeros = srl_values.take_zeros(left);
+                    if zeros == left {
+                        break;
+                    }
+                    for _ in 0..zeros {
+                        unsigned &= unsigned - 1;
+                    }
+
+                    #[expect(clippy::as_conversions, reason = "less than 64")]
+                    let index = word * 64 + unsigned.trailing_zeros() as usize;
+                    unsigned &= unsigned - 1;
+                    let value = srl_values.take_nonzero(step.max_magnitude);
+                    self.coefficients[index] =
+                        clamp_i16(i32::from(self.coefficients[index]) + (i32::from(value) << step.bit_pos));
+                    self.signed.insert(index);
+                    self.negative.insert_if(index, value < 0);
+                    self.occupied.insert(index);
+                }
+            }
+        }
+    }
+}
 
 /// Per-tile progressive state: coefficients, signs, and quality tracking.
 ///
@@ -933,12 +1135,10 @@ impl<'a> RawBitReader<'a> {
 /// coefficients and signs; subsequent upgrade passes (TILE_UPGRADE)
 /// accumulate refinement data.
 ///
-/// Memory per tile: ~37 KB (24 KB coefficients + 12 KB signs + metadata).
+/// Memory per tile: ~29 KB (24 KB coefficients + 3 KB signs + 1.5 KB occupied positions + metadata).
 pub struct TileState {
-    /// Accumulated base-quantized DWT coefficients (`DecDwtQ`) per component (Y, Cb, Cr).
-    pub coefficients: DecDwtQ,
-    /// Tri-state sign tracking per component (DAS array).
-    pub sign: [[i8; COEFFICIENTS_PER_COMPONENT]; 3],
+    /// Coefficients and signs per component (Y, Cb, Cr).
+    pub components: [TileComponent; 3],
     /// Progressive quantization BitPos from the last applied pass.
     pub prog_quant: [ComponentCodecQuant; 3],
     /// Base quantization indices (Y, Cb, Cr) into the region's quant table.
@@ -959,6 +1159,8 @@ struct FirstPassOptions {
     quant_idx: [u8; 3],
     quality: u8,
     use_reduce_extrapolate: bool,
+    /// Whether the pass adds to the coefficients the tile has.
+    is_difference: bool,
 }
 
 impl TileState {
@@ -971,8 +1173,7 @@ impl TileState {
     /// Create a new tile with zeroed state.
     pub fn new() -> Self {
         Self {
-            coefficients: [[0; COEFFICIENTS_PER_COMPONENT]; 3],
-            sign: [[0; COEFFICIENTS_PER_COMPONENT]; 3],
+            components: [const { TileComponent::new() }; 3],
             prog_quant: [ComponentCodecQuant::LOSSLESS; 3],
             quant_idx: [0; 3],
             base_quant: [ComponentCodecQuant {
@@ -1017,61 +1218,42 @@ impl TileState {
         quality: u8,
         use_reduce_extrapolate: bool,
     ) -> Result<(), RlgrError> {
-        self.decode_first_with_difference(
-            component_data,
+        let values = FirstPassValues::decode(&component_data)?;
+        self.apply_first_pass(
+            &values,
             base_quants,
             prog_quants,
-            None,
             FirstPassOptions {
                 quant_idx,
                 quality,
                 use_reduce_extrapolate,
+                is_difference: false,
             },
-        )
+        );
+        Ok(())
     }
 
-    /// Decode a first pass and add difference-tile deltas to a retained DWT
-    /// reference.
-    fn decode_first_with_difference(
+    fn apply_first_pass(
         &mut self,
-        component_data: [&[u8]; 3],
+        values: &FirstPassValues,
         base_quants: [&ComponentCodecQuant; 3],
         prog_quants: [ComponentCodecQuant; 3],
-        reference: Option<&DecDwtQ>,
         options: FirstPassOptions,
-    ) -> Result<(), RlgrError> {
-        let mut coefficients = [[0; COEFFICIENTS_PER_COMPONENT]; 3];
-        let mut sign = [[SIGN_ZERO; COEFFICIENTS_PER_COMPONENT]; 3];
-
-        for c in 0..3 {
-            decode_first_pass_to_dwtq(
-                component_data[c],
-                &prog_quants[c],
-                options.use_reduce_extrapolate,
-                &mut coefficients[c],
-                &mut sign[c],
-            )?;
-        }
-
-        if let Some(reference) = reference {
-            for (component, reference_component) in coefficients.iter_mut().zip(reference.iter()) {
-                for (coefficient, reference_coefficient) in component.iter_mut().zip(reference_component.iter()) {
-                    *coefficient = coefficient.saturating_add(*reference_coefficient);
-                }
+    ) {
+        for (c, component) in self.components.iter_mut().enumerate() {
+            if !options.is_difference {
+                component.clear();
             }
+            component.apply_first_pass(values.component(c), &prog_quants[c], options.use_reduce_extrapolate);
         }
 
-        self.coefficients = coefficients;
-        self.sign = sign;
         self.pass = 1;
         self.quality = options.quality;
         self.quant_idx = options.quant_idx;
         self.base_quant = [*base_quants[0], *base_quants[1], *base_quants[2]];
         self.use_reduce_extrapolate = options.use_reduce_extrapolate;
-        self.is_difference = reference.is_some();
+        self.is_difference = options.is_difference;
         self.prog_quant = prog_quants;
-
-        Ok(())
     }
 
     /// Decode an upgrade-pass tile (TILE_UPGRADE).
@@ -1091,24 +1273,17 @@ impl TileState {
         prog_quants: [ComponentCodecQuant; 3],
         quality: u8,
     ) -> Result<(), SrlError> {
-        let prev_prog_quant = self.prog_quant;
-        let mut coefficients = self.coefficients;
-        let mut sign = self.sign;
+        // INVARIANT: Everything that can fail comes before the first change to the tile.
+        let steps = [
+            upgrade_steps(&self.prog_quant[0], &prog_quants[0])?,
+            upgrade_steps(&self.prog_quant[1], &prog_quants[1])?,
+            upgrade_steps(&self.prog_quant[2], &prog_quants[2])?,
+        ];
 
-        for c in 0..3 {
-            decode_upgrade_pass(
-                srl_data[c],
-                raw_data[c],
-                &prev_prog_quant[c],
-                &prog_quants[c],
-                self.use_reduce_extrapolate,
-                &mut coefficients[c],
-                &mut sign[c],
-            )?;
+        for (c, steps) in steps.iter().enumerate() {
+            self.components[c].apply_upgrade_pass(srl_data[c], raw_data[c], steps, self.use_reduce_extrapolate);
         }
 
-        self.coefficients = coefficients;
-        self.sign = sign;
         self.prog_quant = prog_quants;
         self.quality = quality;
         self.pass = self.pass.saturating_add(1);
@@ -1125,51 +1300,35 @@ impl TileState {
     /// # Panics
     ///
     /// Panics if `pixels` has fewer than 64 * 64 * 4 = 16384 bytes.
-    #[expect(clippy::similar_names, reason = "y/cb/cr are standard YCbCr component names")]
     pub fn reconstruct_to_rgba(&self, pixels: &mut [u8]) {
         assert!(pixels.len() >= 64 * 64 * 4, "pixel buffer too small");
 
-        // Copy coefficients to scratch buffers for in-place DWT
-        let mut y_buf = self.coefficients[0];
-        let mut cb_buf = self.coefficients[1];
-        let mut cr_buf = self.coefficients[2];
+        let [mut y, mut cb, mut cr] = [[0i16; COEFFICIENTS_PER_COMPONENT]; 3];
         let mut temp = [0i16; COEFFICIENTS_PER_COMPONENT];
-
-        // The progressive state remains in DecDwtQ form until all refinements are applied.
-        for (buffer, quant) in [&mut y_buf, &mut cb_buf, &mut cr_buf].into_iter().zip(&self.base_quant) {
-            dequantize_component_ccq(buffer, quant, self.use_reduce_extrapolate, SAMPLE_FRACTION_BITS);
+        let components = self.components.iter().zip(&self.base_quant);
+        for ((component, base_quant), samples) in components.zip([&mut y, &mut cb, &mut cr]) {
+            // The samples of an empty component are the zeros they start as.
+            if !component.occupied.is_empty() {
+                // The progressive state remains in DecDwtQ form until all refinements are applied.
+                component.dequantize(base_quant, self.use_reduce_extrapolate, samples);
+                if self.use_reduce_extrapolate {
+                    crate::dwt_extrapolate::decode_occupied(samples, &component.occupied, &mut temp);
+                } else {
+                    // This inverse wraps rather than saturates, so at 12.4 every value it stores must fit an i16.
+                    // That's bounded, not tested, for factors up to 13 on every band: Every stored value is the exact
+                    // inverse of a tile of 8-bit samples plus each coefficient's quantization error times its weight,
+                    // and that stays under the 2047 levels an i16 holds at 12.4.
+                    // At 14 and 15 a search backs it, and the test
+                    // the_original_dwt_inverse_doesnt_wrap_on_the_worst_tiles_a_search_found
+                    // keeps the two worst tiles it found.
+                    // UNTESTED: apart from those two tiles and the sample tile, no test covers it, so check it again
+                    // before carrying more fractional bits or quantizing this path harder.
+                    crate::dwt::decode(samples, &mut temp);
+                }
+            }
         }
 
-        // Inverse DWT.
-        if self.use_reduce_extrapolate {
-            crate::dwt_extrapolate::decode(&mut y_buf, &mut temp);
-            crate::dwt_extrapolate::decode(&mut cb_buf, &mut temp);
-            crate::dwt_extrapolate::decode(&mut cr_buf, &mut temp);
-        } else {
-            // This inverse wraps rather than saturates, so at 12.4 every value it stores must fit an i16.
-            // That's bounded, not tested, for factors up to 13 on every band: Every stored value is the exact inverse
-            // of a tile of 8-bit samples plus each coefficient's quantization error times its weight, and that stays
-            // under the 2047 levels an i16 holds at 12.4.
-            // At 14 and 15 a search backs it, and the test
-            // the_original_dwt_inverse_doesnt_wrap_on_the_worst_tiles_a_search_found
-            // keeps the two worst tiles it found.
-            // UNTESTED: apart from those two tiles and the sample tile, no test covers it, so check it again before
-            // carrying more fractional bits or quantizing this path harder.
-            let mut dwt_temp = [0i16; COEFFICIENTS_PER_COMPONENT];
-            crate::dwt::decode(&mut y_buf, &mut dwt_temp);
-            crate::dwt::decode(&mut cb_buf, &mut dwt_temp);
-            crate::dwt::decode(&mut cr_buf, &mut dwt_temp);
-        }
-
-        // YCbCr to RGBA conversion.
-        for i in 0..64 * 64 {
-            let [r, g, b] = ycbcr_to_rgb(y_buf[i], cb_buf[i], cr_buf[i]);
-            let off = i * 4;
-            pixels[off] = r;
-            pixels[off + 1] = g;
-            pixels[off + 2] = b;
-            pixels[off + 3] = 0xFF;
-        }
+        samples_to_rgba(&y, &cb, &cr, pixels);
     }
 }
 
@@ -1253,6 +1412,14 @@ impl SurfaceTiles {
         for tile in &mut self.tiles {
             *tile = None;
         }
+    }
+
+    /// The decoded tiles, with the keys that difference tiles find them under.
+    fn into_references(self, surface_id: u16) -> impl Iterator<Item = (SubBandDiffingTileKey, Box<TileState>)> {
+        let keys = (0..self.tiles_high)
+            .flat_map(move |y_idx| (0..self.tiles_wide).map(move |x_idx| (surface_id, x_idx, y_idx)));
+        keys.zip(self.tiles)
+            .filter_map(|(key, tile)| Some((key, tile.filter(|tile| tile.pass != 0)?)))
     }
 
     fn tile_index(&self, x_idx: u16, y_idx: u16) -> Option<usize> {
@@ -1411,7 +1578,10 @@ fn charge_region_clipping_work(used: &mut usize, units: usize) -> Result<(), Pro
 /// ```
 pub struct ProgressiveDecoder {
     surfaces: BTreeMap<u16, SurfaceTiles>,
-    references: BTreeMap<SubBandDiffingTileKey, Box<DecDwtQ>>,
+    /// Tiles of discarded tile grids, for the difference tiles that can still refer to them.
+    ///
+    /// INVARIANT: A tile that `surfaces` holds decoded isn't here too, because it is its own reference.
+    references: BTreeMap<SubBandDiffingTileKey, Box<TileState>>,
     frame_tiles: BTreeMap<u16, BTreeSet<(u16, u16)>>,
     frame_active: bool,
     /// Preserves `ProgressiveDecoder`'s public `UnwindSafe` and `RefUnwindSafe` auto-traits for semver compatibility.
@@ -1511,7 +1681,9 @@ impl ProgressiveDecoder {
         let expected_high = surface_height.div_ceil(TILE_DIM);
         let surface_resized = surface.tiles_wide != expected_wide || surface.tiles_high != expected_high;
         if surface_resized {
-            *surface = SurfaceTiles::new(surface_width, surface_height, false)?;
+            let resized = SurfaceTiles::new(surface_width, surface_height, false)?;
+            let discarded = core::mem::replace(surface, resized);
+            references.extend(discarded.into_references(surface_id));
         }
 
         let frame_tiles = all_frame_tiles.entry(surface_id).or_default();
@@ -1745,7 +1917,9 @@ impl ProgressiveDecoder {
 
     /// Reset tile state while retaining surface sub-band references and executor.
     pub fn reset(&mut self) {
-        self.surfaces.clear();
+        for (surface_id, surface) in core::mem::take(&mut self.surfaces) {
+            self.references.extend(surface.into_references(surface_id));
+        }
         self.frame_tiles.clear();
         self.frame_active = false;
     }
@@ -1760,7 +1934,7 @@ impl ProgressiveDecoder {
 /// Restores checked-out tile state and sub-band references if [`TileExecutor::run`] unwinds.
 struct RestoreTileJobs<'a, 'b> {
     surface: &'a mut SurfaceTiles,
-    references: &'a mut BTreeMap<SubBandDiffingTileKey, Box<DecDwtQ>>,
+    references: &'a mut BTreeMap<SubBandDiffingTileKey, Box<TileState>>,
     surface_id: u16,
     jobs: Vec<TileJob<'b>>,
 }
@@ -1875,7 +2049,7 @@ pub struct TileJob<'a> {
     /// Index of the tile in [`SurfaceTiles::tiles`].
     tile_index: usize,
     tile_state: Option<Box<TileState>>,
-    reference: Option<Box<DecDwtQ>>,
+    reference: Option<Box<TileState>>,
     /// The tile blocks of the REGION that name this tile, in wire order.
     passes: Vec<TilePass<'a>>,
     quant_vals: &'a [ComponentCodecQuant],
@@ -1928,15 +2102,10 @@ impl TileJob<'_> {
     }
 }
 
-fn update_reference(reference: &mut Option<Box<DecDwtQ>>, coefficients: &DecDwtQ) {
-    match reference {
-        Some(existing) => **existing = *coefficients,
-        None => *reference = Some(Box::new(*coefficients)),
-    }
-}
-
-/// Decode one tile block into the tile's state and sub-band reference.
+/// Decode one tile block into the tile's state.
 ///
+/// A difference tile adds to the coefficients the tile has, or else to those of `reference_slot`, which becomes the
+/// tile then.
 /// Returns whether the block changed the tile's coefficients.
 #[expect(
     clippy::similar_names,
@@ -1944,7 +2113,7 @@ fn update_reference(reference: &mut Option<Box<DecDwtQ>>, coefficients: &DecDwtQ
 )]
 fn decode_tile_block(
     tile_state_slot: &mut Option<Box<TileState>>,
-    reference_slot: &mut Option<Box<DecDwtQ>>,
+    reference_slot: &mut Option<Box<TileState>>,
     tile_block: &ironrdp_pdu::codecs::rfx::progressive::ProgressiveTile<'_>,
     quant_vals: &[ComponentCodecQuant],
     prog_quant_vals: &[ProgressiveCodecQuant],
@@ -1985,21 +2154,15 @@ fn decode_tile_block(
                 [pq.y_quant, pq.cb_quant, pq.cr_quant],
                 tile.quality,
             )?;
-            update_reference(reference_slot, &tile_state.coefficients);
             return Ok(true);
         }
     };
 
     let is_difference = flags & TILE_FLAG_DIFFERENCE != 0;
-    let reference = if is_difference {
-        Some(
-            reference_slot
-                .as_deref()
-                .ok_or(ProgressiveDecodeError::MissingTileReference { x_idx, y_idx })?,
-        )
-    } else {
-        None
-    };
+    let needs_reference = is_difference && tile_state_slot.as_ref().is_none_or(|tile| tile.pass == 0);
+    if needs_reference && reference_slot.is_none() {
+        return Err(ProgressiveDecodeError::MissingTileReference { x_idx, y_idx });
+    }
     let tile_state = tile_state_slot.get_or_insert_with(|| TileState::boxed(use_reduce_extrapolate));
 
     let [q_y, q_cb, q_cr] = quant_idx.map(usize::from);
@@ -2019,18 +2182,24 @@ fn decode_tile_block(
         }
     };
 
-    tile_state.decode_first_with_difference(
-        data,
+    // Everything that can fail comes before the first change to the retained state.
+    let values = FirstPassValues::decode(&data)?;
+    if let Some(reference) = reference_slot.take()
+        && needs_reference
+    {
+        *tile_state = reference;
+    }
+    tile_state.apply_first_pass(
+        &values,
         [&quant_vals[q_y], &quant_vals[q_cb], &quant_vals[q_cr]],
         prog_quants,
-        reference,
         FirstPassOptions {
             quant_idx,
             quality: effective_quality,
             use_reduce_extrapolate,
+            is_difference,
         },
-    )?;
-    update_reference(reference_slot, &tile_state.coefficients);
+    );
     Ok(true)
 }
 
@@ -2048,6 +2217,20 @@ impl Default for ProgressiveDecoder {
 #[expect(clippy::as_conversions, clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 mod tests {
     use super::*;
+
+    type DecDwtQ = [[i16; COEFFICIENTS_PER_COMPONENT]; 3];
+
+    /// The coefficients of a tile's three components.
+    fn coefficients_of(tile: &TileState) -> DecDwtQ {
+        tile.components.each_ref().map(|component| *component.coefficients())
+    }
+
+    /// The coefficients that a difference tile at a position of surface 1 would add to.
+    fn reference_of(decoder: &ProgressiveDecoder, x_idx: u16, y_idx: u16) -> Option<DecDwtQ> {
+        let tile = decoder.surfaces.get(&1).and_then(|surface| surface.get(x_idx, y_idx));
+        let reference = decoder.references.get(&(1, x_idx, y_idx)).map(Box::as_ref);
+        tile.filter(|tile| tile.pass != 0).or(reference).map(coefficients_of)
+    }
 
     fn minimal_progressive_stream(include_context: bool) -> Vec<u8> {
         use ironrdp_pdu::codecs::rfx::RfxRectangle;
@@ -2138,128 +2321,11 @@ mod tests {
     }
 
     #[test]
-    fn sign_capture_tri_state() {
-        let coefficients = [10i16, -5, 0, 100, -1, 0];
-        let mut sign = [0i8; 6];
-        capture_sign(&coefficients, &mut sign);
-        assert_eq!(sign, [1, -1, 0, 1, -1, 0]);
-    }
-
-    #[test]
-    fn progressive_dequantize_ll3_shift() {
-        // LL3 is band index 9, at offset 4032 for standard layout
-        let mut coefficients = vec![0i16; 4096];
-        coefficients[4032] = 5;
-        coefficients[4033] = -3;
-
-        let prog_quant = ComponentCodecQuant {
-            ll3: 2,
-            hl3: 0,
-            lh3: 0,
-            hh3: 0,
-            hl2: 0,
-            lh2: 0,
-            hh2: 0,
-            hl1: 0,
-            lh1: 0,
-            hh1: 0,
-        };
-
-        progressive_dequantize(&mut coefficients, &prog_quant, false);
-
-        // LL3 uses floor shift: 5 << 2 = 20, -3 << 2 = -12
-        assert_eq!(coefficients[4032], 20);
-        assert_eq!(coefficients[4033], -12);
-    }
-
-    #[test]
-    fn progressive_dequantize_non_ll3_preserves_sign() {
-        // HL1 is band index 0, at offset 0 for standard layout
-        let mut coefficients = vec![0i16; 4096];
-        coefficients[0] = 5;
-        coefficients[1] = -5;
-
-        let prog_quant = ComponentCodecQuant {
-            ll3: 0,
-            hl3: 0,
-            lh3: 0,
-            hh3: 0,
-            hl2: 0,
-            lh2: 0,
-            hh2: 0,
-            hl1: 2,
-            lh1: 0,
-            hh1: 0,
-        };
-
-        progressive_dequantize(&mut coefficients, &prog_quant, false);
-
-        // Non-LL3: shift absolute value, preserve sign
-        assert_eq!(coefficients[0], 20); // 5 << 2
-        assert_eq!(coefficients[1], -20); // -(5 << 2)
-    }
-
-    #[test]
-    fn progressive_quantize_round_trip() {
-        let mut coefficients = vec![0i16; 4096];
-        for (i, c) in coefficients.iter_mut().enumerate() {
-            *c = (i as i16).wrapping_mul(7);
-        }
-        let original = coefficients.clone();
-
-        let prog_quant = ComponentCodecQuant {
-            ll3: 2,
-            hl3: 3,
-            lh3: 3,
-            hh3: 4,
-            hl2: 3,
-            lh2: 3,
-            hh2: 4,
-            hl1: 2,
-            lh1: 2,
-            hh1: 3,
-        };
-
-        progressive_quantize(&mut coefficients, &prog_quant, false);
-        progressive_dequantize(&mut coefficients, &prog_quant, false);
-
-        // After quantize->dequantize, values lose precision from truncation
-        // but should be in the right ballpark
-        for (i, (&a, &b)) in coefficients.iter().zip(original.iter()).enumerate() {
-            let err = (i32::from(a) - i32::from(b)).unsigned_abs();
-            // Max error bounded by 2^(bit_pos)
-            assert!(err < 32, "index {i}: error {err} too large");
-        }
-    }
-
-    #[test]
-    fn raw_bit_reader_basic() {
-        let data = [0b10110000, 0b01010000];
-        let mut reader = RawBitReader::new(&data);
-        assert_eq!(reader.read_bits(4), 0b1011);
-        assert_eq!(reader.read_bits(4), 0b0000);
-        assert_eq!(reader.read_bits(4), 0b0101);
-    }
-
-    #[test]
     fn clamp_i16_limits() {
         assert_eq!(clamp_i16(40000), i16::MAX);
         assert_eq!(clamp_i16(-40000), i16::MIN);
         assert_eq!(clamp_i16(100), 100);
         assert_eq!(clamp_i16(-100), -100);
-    }
-
-    #[test]
-    fn band_zero_count_counts_correctly() {
-        let mut sign = [0i8; 4096];
-        // Band 0 (HL1): offset 0, count 1024
-        sign[0] = SIGN_POSITIVE;
-        sign[1] = SIGN_NEGATIVE;
-        sign[2] = SIGN_ZERO;
-        // Rest are SIGN_ZERO by default
-
-        let bands = standard_band_layout();
-        assert_eq!(band_zero_count(&sign, &bands[0]), 1022); // 1024 - 2 non-zero
     }
 
     #[test]
@@ -2389,11 +2455,8 @@ mod tests {
         tile.prog_quant = prog_quant;
         tile.pass = 1;
         tile.quality = 50;
-        tile.sign[0][0] = SIGN_ZERO;
-        tile.sign[1][0] = SIGN_ZERO;
 
-        let coefficients = tile.coefficients;
-        let sign = tile.sign;
+        let components = tile.components.clone();
 
         assert_eq!(
             tile.decode_upgrade(
@@ -2405,8 +2468,7 @@ mod tests {
             Err(SrlError::InvalidBitCount(16))
         );
 
-        assert_eq!(tile.coefficients, coefficients);
-        assert_eq!(tile.sign, sign);
+        assert_eq!(tile.components, components);
         assert_eq!(tile.prog_quant, prog_quant);
         assert_eq!(tile.pass, 1);
         assert_eq!(tile.quality, 50);
@@ -2418,8 +2480,8 @@ mod tests {
         assert_eq!(tile.pass, 0);
         assert_eq!(tile.quality, 0);
         assert!(!tile.use_reduce_extrapolate);
-        assert!(tile.coefficients[0].iter().all(|&v| v == 0));
-        assert!(tile.sign[0].iter().all(|&v| v == 0));
+        assert!(tile.components[0].coefficients().iter().all(|&v| v == 0));
+        assert!(tile.components[0].sign().iter().all(|&v| v == 0));
     }
 
     #[test]
@@ -2487,15 +2549,11 @@ mod tests {
         let result = decoder.decode_bitmap(1, 1, 64, 64, &simple_tile_stream(0, [64, -16, 24], true));
         assert!(result.is_ok());
         assert_eq!(decoder.surfaces.len(), 1);
-        assert_eq!(decoder.references.len(), 1);
-        let reference = **decoder
-            .references
-            .get(&(1, 0, 0))
-            .expect("original tile reference should be retained");
+        let reference = reference_of(&decoder, 0, 0).expect("original tile reference should be retained");
 
         decoder.reset();
         assert!(decoder.surfaces.is_empty());
-        assert_eq!(decoder.references.get(&(1, 0, 0)).map(Box::as_ref), Some(&reference));
+        assert_eq!(reference_of(&decoder, 0, 0), Some(reference));
 
         assert!(
             decoder
@@ -2894,8 +2952,8 @@ mod tests {
 
         // MS-RDPEGFX 3.3.8.2.1.1 requires DecDwtQ to be reconstructed with
         // only the progressive factor while upgrade data is accumulated.
-        assert_eq!(tile.coefficients[0][0], 14);
-        assert_eq!(tile.coefficients[0][1], -14);
+        assert_eq!(tile.components[0].coefficients()[0], 14);
+        assert_eq!(tile.components[0].coefficients()[1], -14);
 
         let mut coefficients = [0i16; COEFFICIENTS_PER_COMPONENT];
         let mut sign = [SIGN_ZERO; COEFFICIENTS_PER_COMPONENT];
@@ -3062,7 +3120,9 @@ mod tests {
             dequantize_component_ccq(&mut cr, &base_quant, false, 0);
 
             let mut tile = TileState::new();
-            tile.coefficients = [y, cb, cr];
+            for (component, coefficients) in tile.components.iter_mut().zip([y, cb, cr]) {
+                *component.coefficients_mut() = coefficients;
+            }
 
             let mut actual = vec![0u8; 64 * 64 * 4];
             tile.reconstruct_to_rgba(&mut actual);
@@ -3612,10 +3672,16 @@ mod tests {
         encode_progressive_stream(&blocks).expect("synthetic progressive stream should encode")
     }
 
+    #[expect(clippy::similar_names, reason = "Cb and Cr are standard YCbCr component names")]
     fn simple_tile_stream(flags: u8, components: [i16; 3], include_context: bool) -> Vec<u8> {
+        let [y_data, cb_data, cr_data] = components.map(encode_full_quality_component);
+        simple_tile_data_stream(flags, [&y_data, &cb_data, &cr_data], include_context)
+    }
+
+    #[expect(clippy::similar_names, reason = "Cb and Cr are standard YCbCr component names")]
+    fn simple_tile_data_stream(flags: u8, [y_data, cb_data, cr_data]: [&[u8]; 3], include_context: bool) -> Vec<u8> {
         use ironrdp_pdu::codecs::rfx::progressive::{ProgressiveTile, TileSimple};
 
-        let component_data = components.map(encode_full_quality_component);
         progressive_tile_stream(
             include_context,
             vec![ComponentCodecQuant::LOSSLESS],
@@ -3627,9 +3693,9 @@ mod tests {
                 x_idx: 0,
                 y_idx: 0,
                 flags,
-                y_data: &component_data[0],
-                cb_data: &component_data[1],
-                cr_data: &component_data[2],
+                y_data,
+                cb_data,
+                cr_data,
                 tail_data: &[],
             }),
         )
@@ -3725,7 +3791,7 @@ mod tests {
                 false,
             )
             .expect("full-quality components should decode");
-        state.coefficients
+        coefficients_of(&state)
     }
 
     #[test]
@@ -3741,22 +3807,24 @@ mod tests {
             .pop()
             .expect("original tile should produce an update")
             .pixels;
-        let reference = decoder
-            .surfaces
-            .get(&1)
-            .and_then(|surface| surface.get(0, 0))
-            .expect("original tile state should be retained")
-            .coefficients;
+        let reference = coefficients_of(
+            decoder
+                .surfaces
+                .get(&1)
+                .and_then(|surface| surface.get(0, 0))
+                .expect("original tile state should be retained"),
+        );
 
         decoder
             .decode_bitmap(2, 8, 64, 64, &simple_tile_stream(0, other_surface_components, true))
             .expect("other surface tile should decode");
-        let other_reference = decoder
-            .surfaces
-            .get(&2)
-            .and_then(|surface| surface.get(0, 0))
-            .expect("other surface tile state should be retained")
-            .coefficients;
+        let other_reference = coefficients_of(
+            decoder
+                .surfaces
+                .get(&2)
+                .and_then(|surface| surface.get(0, 0))
+                .expect("other surface tile state should be retained"),
+        );
 
         let expected_delta = decode_full_quality_components(difference_components);
 
@@ -3780,8 +3848,7 @@ mod tests {
             .and_then(|surface| surface.get(0, 0))
             .expect("difference tile state should be retained");
         assert!(updated_tile.is_difference);
-        for ((updated_component, reference_component), delta_component) in updated_tile
-            .coefficients
+        for ((updated_component, reference_component), delta_component) in coefficients_of(updated_tile)
             .iter()
             .zip(reference.iter())
             .zip(expected_delta.iter())
@@ -3796,12 +3863,13 @@ mod tests {
         }
 
         assert_eq!(
-            decoder
-                .surfaces
-                .get(&2)
-                .and_then(|surface| surface.get(0, 0))
-                .expect("other surface tile state should remain retained")
-                .coefficients,
+            coefficients_of(
+                decoder
+                    .surfaces
+                    .get(&2)
+                    .and_then(|surface| surface.get(0, 0))
+                    .expect("other surface tile state should remain retained")
+            ),
             other_reference
         );
     }
@@ -3857,10 +3925,7 @@ mod tests {
             .expect("summed first-pass tile should decode");
 
         assert_eq!(accumulated[0].pixels, summed[0].pixels);
-        assert_eq!(
-            decoder.references.get(&(1, 0, 0)),
-            summed_decoder.references.get(&(1, 0, 0))
-        );
+        assert_eq!(reference_of(&decoder, 0, 0), reference_of(&summed_decoder, 0, 0));
         assert!(
             decoder
                 .surfaces
@@ -3900,10 +3965,7 @@ mod tests {
             .expect("standalone replacement tile should decode");
 
         assert_eq!(replacement[0].pixels, standalone[0].pixels);
-        assert_eq!(
-            decoder.references.get(&(1, 0, 0)),
-            standalone_decoder.references.get(&(1, 0, 0))
-        );
+        assert_eq!(reference_of(&decoder, 0, 0), reference_of(&standalone_decoder, 0, 0));
         assert!(
             !decoder
                 .surfaces
@@ -3961,10 +4023,7 @@ mod tests {
                 &first_tile_stream(0, &original_data, base_quant, progressive_quant, true),
             )
             .expect("original first-pass tile should decode");
-        let initial_reference = **decoder
-            .references
-            .get(&(1, 0, 0))
-            .expect("original tile should retain a reference");
+        let initial_reference = reference_of(&decoder, 0, 0).expect("original tile should retain a reference");
         let raw_data = [0xFF; 8];
         decoder
             .decode_bitmap(
@@ -3981,10 +4040,7 @@ mod tests {
                 ),
             )
             .expect("upgrade tile should decode");
-        let upgraded_reference = **decoder
-            .references
-            .get(&(1, 0, 0))
-            .expect("upgrade should update the retained reference");
+        let upgraded_reference = reference_of(&decoder, 0, 0).expect("upgrade should update the retained reference");
         assert_ne!(upgraded_reference[0][4032], initial_reference[0][4032]);
 
         decoder
@@ -4002,10 +4058,8 @@ mod tests {
                 ),
             )
             .expect("difference first-pass tile should decode");
-        let updated_reference = decoder
-            .references
-            .get(&(1, 0, 0))
-            .expect("difference tile should update the retained reference");
+        let updated_reference =
+            reference_of(&decoder, 0, 0).expect("difference tile should update the retained reference");
 
         let mut delta = TileState::new();
         delta
@@ -4022,7 +4076,7 @@ mod tests {
         for ((updated_component, upgraded_component), delta_component) in updated_reference
             .iter()
             .zip(upgraded_reference.iter())
-            .zip(delta.coefficients.iter())
+            .zip(coefficients_of(&delta).iter())
         {
             for ((updated, upgraded), delta) in updated_component
                 .iter()
@@ -4073,10 +4127,7 @@ mod tests {
                     &first_tile_stream(0, &first_data, base_quant, progressive_quant, true),
                 )
                 .expect("first-pass tile should decode");
-            let first_reference = **decoder
-                .references
-                .get(&(1, 0, 0))
-                .expect("first-pass tile should retain a reference");
+            let first_reference = reference_of(&decoder, 0, 0).expect("first-pass tile should retain a reference");
 
             // Windows opens a new codec context and deletes the old one while the
             // tile is still being refined.
@@ -4106,7 +4157,7 @@ mod tests {
             (
                 first_reference,
                 tiles.into_iter().map(|tile| tile.pixels).collect::<Vec<_>>(),
-                tile_state.coefficients,
+                coefficients_of(tile_state),
                 tile_state.pass,
             )
         };
@@ -4134,13 +4185,10 @@ mod tests {
         decoder
             .decode_bitmap(1, 7, 64, 64, &simple_tile_stream(0, original_components, true))
             .expect("original tile should decode");
-        let reference = **decoder
-            .references
-            .get(&(1, 0, 0))
-            .expect("original tile reference should be retained");
+        let reference = reference_of(&decoder, 0, 0).expect("original tile reference should be retained");
 
         decoder.delete_context(1, 7);
-        assert!(decoder.references.contains_key(&(1, 0, 0)));
+        assert!(reference_of(&decoder, 0, 0).is_some());
 
         decoder
             .decode_bitmap(
@@ -4152,12 +4200,13 @@ mod tests {
             )
             .expect("difference tile should decode with the surface reference");
         let expected_delta = decode_full_quality_components(difference_components);
-        let updated = decoder
-            .surfaces
-            .get(&1)
-            .and_then(|surface| surface.get(0, 0))
-            .expect("difference tile state should be retained")
-            .coefficients;
+        let updated = coefficients_of(
+            decoder
+                .surfaces
+                .get(&1)
+                .and_then(|surface| surface.get(0, 0))
+                .expect("difference tile state should be retained"),
+        );
 
         for ((updated_component, reference_component), delta_component) in
             updated.iter().zip(reference.iter()).zip(expected_delta.iter())
@@ -4171,10 +4220,10 @@ mod tests {
             }
         }
 
-        assert_eq!(decoder.references.get(&(1, 0, 0)).map(Box::as_ref), Some(&updated));
+        assert_eq!(reference_of(&decoder, 0, 0), Some(updated));
 
         decoder.delete_surface(1);
-        assert!(!decoder.references.contains_key(&(1, 0, 0)));
+        assert!(reference_of(&decoder, 0, 0).is_none());
         assert!(matches!(
             decoder.decode_bitmap(
                 1,
@@ -4197,15 +4246,12 @@ mod tests {
         decoder
             .decode_bitmap(1, 7, 64, 64, &simple_tile_stream(0, original_components, true))
             .expect("original tile should decode");
-        let reference = **decoder
-            .references
-            .get(&(1, 0, 0))
-            .expect("original tile reference should be retained");
+        let reference = reference_of(&decoder, 0, 0).expect("original tile reference should be retained");
 
         decoder
             .decode_bitmap(1, 7, 128, 64, &minimal_progressive_stream(true))
             .expect("resized surface should decode");
-        assert_eq!(decoder.references.get(&(1, 0, 0)).map(Box::as_ref), Some(&reference));
+        assert_eq!(reference_of(&decoder, 0, 0), Some(reference));
 
         decoder
             .decode_bitmap(
@@ -4218,10 +4264,7 @@ mod tests {
             .expect("difference tile should decode after resizing");
 
         let expected_delta = decode_full_quality_components(difference_components);
-        let updated = decoder
-            .references
-            .get(&(1, 0, 0))
-            .expect("difference tile should update the retained reference");
+        let updated = reference_of(&decoder, 0, 0).expect("difference tile should update the retained reference");
         for ((updated_component, reference_component), delta_component) in
             updated.iter().zip(reference.iter()).zip(expected_delta.iter())
         {
@@ -4256,97 +4299,52 @@ mod tests {
 
     #[test]
     fn failed_difference_tile_keeps_retained_state() {
-        let original_data = [64, -16, 24].map(encode_full_quality_component);
+        // oracle: mutant the first components of a tile changed before a later one fails to decode
         let difference_data = [7, -3, 5].map(encode_full_quality_component);
-        let mut state = TileState::new();
-        let base_quants = [&ComponentCodecQuant::LOSSLESS; 3];
-        let prog_quants = [ComponentCodecQuant::LOSSLESS; 3];
-
-        state
-            .decode_first(
-                [&original_data[0], &original_data[1], &original_data[2]],
-                base_quants,
-                prog_quants,
-                [0; 3],
-                0xFF,
+        let difference = |cr_data| {
+            simple_tile_data_stream(
+                TILE_FLAG_DIFFERENCE,
+                [&difference_data[0], &difference_data[1], cr_data],
                 false,
             )
-            .expect("original tile should decode");
+        };
+        let delta = decode_full_quality_components([7, -3, 5]);
 
-        let coefficients = state.coefficients;
-        let sign = state.sign;
-        let prog_quant = state.prog_quant;
-        let quant_idx = state.quant_idx;
-        let base_quant = state.base_quant;
-        let pass = state.pass;
-        let is_difference = state.is_difference;
-        let quality = state.quality;
-        let use_reduce_extrapolate = state.use_reduce_extrapolate;
+        // The tile adds to its own coefficients, or to those it had before the reset.
+        for reset in [false, true] {
+            let mut decoder = ProgressiveDecoder::new();
+            decoder
+                .decode_bitmap(1, 7, 64, 64, &simple_tile_stream(0, [64, -16, 24], true))
+                .expect("original tile should decode");
+            if reset {
+                decoder.reset();
+            }
+            let retained = reference_of(&decoder, 0, 0).expect("original tile should be retained");
 
-        assert!(
-            state
-                .decode_first_with_difference(
-                    [&difference_data[0], &difference_data[1], &[]],
-                    base_quants,
-                    prog_quants,
-                    Some(&coefficients),
-                    FirstPassOptions {
-                        quant_idx: [0; 3],
-                        quality: 0xFF,
-                        use_reduce_extrapolate: false,
-                    },
-                )
-                .is_err(),
-            "invalid difference payload should fail"
-        );
+            assert!(
+                matches!(
+                    decoder.decode_bitmap(1, 7, 64, 64, &difference(&[])),
+                    Err(ProgressiveDecodeError::Rlgr(RlgrError::EmptyTile))
+                ),
+                "invalid difference payload should fail"
+            );
+            assert_eq!(reference_of(&decoder, 0, 0), Some(retained));
+            let tile = decoder
+                .surfaces
+                .get(&1)
+                .and_then(|surface| surface.get(0, 0))
+                .expect("the surface should have a tile");
+            assert_eq!(tile.pass, u16::from(!reset));
+            assert!(!tile.is_difference);
 
-        assert_eq!(state.coefficients, coefficients);
-        assert_eq!(state.sign, sign);
-        assert_eq!(state.prog_quant, prog_quant);
-        assert_eq!(state.quant_idx, quant_idx);
-        assert_eq!(state.base_quant, base_quant);
-        assert_eq!(state.pass, pass);
-        assert_eq!(state.is_difference, is_difference);
-        assert_eq!(state.quality, quality);
-        assert_eq!(state.use_reduce_extrapolate, use_reduce_extrapolate);
-
-        let mut delta = TileState::new();
-        delta
-            .decode_first(
-                [&difference_data[0], &difference_data[1], &difference_data[2]],
-                base_quants,
-                prog_quants,
-                [0; 3],
-                0xFF,
-                false,
-            )
-            .expect("valid difference payload should decode");
-        state
-            .decode_first_with_difference(
-                [&difference_data[0], &difference_data[1], &difference_data[2]],
-                base_quants,
-                prog_quants,
-                Some(&coefficients),
-                FirstPassOptions {
-                    quant_idx: [0; 3],
-                    quality: 0xFF,
-                    use_reduce_extrapolate: false,
-                },
-            )
-            .expect("difference tile after failed decode should use retained state");
-
-        for ((updated_component, retained_component), delta_component) in state
-            .coefficients
-            .iter()
-            .zip(coefficients.iter())
-            .zip(delta.coefficients.iter())
-        {
-            for ((updated, retained), delta) in updated_component
-                .iter()
-                .zip(retained_component.iter())
-                .zip(delta_component.iter())
-            {
-                assert_eq!(*updated, retained.saturating_add(*delta));
+            decoder
+                .decode_bitmap(1, 7, 64, 64, &difference(&difference_data[2]))
+                .expect("difference tile after failed decode should use retained state");
+            let updated = reference_of(&decoder, 0, 0).expect("difference tile should be retained");
+            for ((updated, retained), delta) in updated.iter().zip(&retained).zip(&delta) {
+                for ((updated, retained), delta) in updated.iter().zip(retained).zip(delta) {
+                    assert_eq!(*updated, retained.saturating_add(*delta));
+                }
             }
         }
     }
@@ -4403,9 +4401,23 @@ mod tests {
         }
     }
 
+    fn assert_tiles_equal(case: &str, a: &TileState, b: &TileState) {
+        assert_eq!(a.components, b.components, "{case}");
+        assert_eq!(a.prog_quant, b.prog_quant, "{case}");
+        assert_eq!(a.quant_idx, b.quant_idx, "{case}");
+        assert_eq!(a.base_quant, b.base_quant, "{case}");
+        assert_eq!(a.pass, b.pass, "{case}");
+        assert_eq!(a.is_difference, b.is_difference, "{case}");
+        assert_eq!(a.quality, b.quality, "{case}");
+        assert_eq!(a.use_reduce_extrapolate, b.use_reduce_extrapolate, "{case}");
+    }
+
     fn assert_decoders_equal(case: &str, left: &ProgressiveDecoder, right: &ProgressiveDecoder) {
         assert_eq!(left.frame_tiles, right.frame_tiles, "{case}");
-        assert_eq!(left.references, right.references, "{case}");
+        assert!(left.references.keys().eq(right.references.keys()), "{case}");
+        for (a, b) in left.references.values().zip(right.references.values()) {
+            assert_tiles_equal(case, a, b);
+        }
         assert_eq!(left.surfaces.len(), right.surfaces.len(), "{case}");
         for ((id_l, surf_l), (id_r, surf_r)) in left.surfaces.iter().zip(right.surfaces.iter()) {
             assert_eq!(id_l, id_r, "{case}");
@@ -4416,15 +4428,7 @@ mod tests {
                 match (slot_l, slot_r) {
                     (None, None) => {}
                     (Some(a), Some(b)) => {
-                        assert_eq!(a.coefficients, b.coefficients, "{case}");
-                        assert_eq!(a.sign, b.sign, "{case}");
-                        assert_eq!(a.prog_quant, b.prog_quant, "{case}");
-                        assert_eq!(a.quant_idx, b.quant_idx, "{case}");
-                        assert_eq!(a.base_quant, b.base_quant, "{case}");
-                        assert_eq!(a.pass, b.pass, "{case}");
-                        assert_eq!(a.is_difference, b.is_difference, "{case}");
-                        assert_eq!(a.quality, b.quality, "{case}");
-                        assert_eq!(a.use_reduce_extrapolate, b.use_reduce_extrapolate, "{case}");
+                        assert_tiles_equal(case, a, b);
                     }
                     _ => panic!("{case}: tile state presence mismatch between decoders"),
                 }
@@ -4745,8 +4749,8 @@ mod tests {
         decoder
             .decode_bitmap(1, 0, 256, 64, &frame1)
             .expect("payload should decode");
-        let reference_before = **decoder.references.get(&(1, 0, 0)).expect("tile (0, 0) reference");
-        let reference_after = **decoder.references.get(&(1, 2, 0)).expect("tile (2, 0) reference");
+        let reference_before = reference_of(&decoder, 0, 0).expect("tile (0, 0) reference");
+        let reference_after = reference_of(&decoder, 2, 0).expect("tile (2, 0) reference");
 
         let error = decoder
             .decode_bitmap(1, 0, 256, 64, &frame2_with_errors)
@@ -4758,13 +4762,13 @@ mod tests {
             ProgressiveDecodeError::InvalidQuantIndex { index: 5, table_len: 0 }
         ));
         assert_ne!(
-            decoder.references.get(&(1, 0, 0)).map(Box::as_ref),
-            Some(&reference_before),
+            reference_of(&decoder, 0, 0),
+            Some(reference_before),
             "the tile block before the failing one is decoded"
         );
         assert_eq!(
-            decoder.references.get(&(1, 2, 0)).map(Box::as_ref),
-            Some(&reference_after),
+            reference_of(&decoder, 2, 0),
+            Some(reference_after),
             "the tile block after the failing one is not decoded"
         );
     }
@@ -4780,8 +4784,8 @@ mod tests {
             decoder
                 .decode_bitmap(1, 0, 256, 64, &frame1)
                 .expect("payload should decode");
-            let reference_before = **decoder.references.get(&(1, 0, 0)).expect("tile (0, 0) reference");
-            let reference_after = **decoder.references.get(&(1, 2, 0)).expect("tile (2, 0) reference");
+            let reference_before = reference_of(decoder, 0, 0).expect("tile (0, 0) reference");
+            let reference_after = reference_of(decoder, 2, 0).expect("tile (2, 0) reference");
 
             let error = decoder
                 .decode_bitmap(1, 0, 256, 64, &frame2_with_errors)
@@ -4796,13 +4800,13 @@ mod tests {
                 "{case}"
             );
             assert_ne!(
-                decoder.references.get(&(1, 0, 0)).map(Box::as_ref),
-                Some(&reference_before),
+                reference_of(decoder, 0, 0),
+                Some(reference_before),
                 "{case}: the tile block before the failing ones is decoded"
             );
             assert_ne!(
-                decoder.references.get(&(1, 2, 0)).map(Box::as_ref),
-                Some(&reference_after),
+                reference_of(decoder, 2, 0),
+                Some(reference_after),
                 "{case}: the tile block between the failing ones is decoded"
             );
         }
@@ -4882,8 +4886,8 @@ mod tests {
         // oracle: mutant checked-out tile state or sub-band references dropped when TileExecutor::run unwinds
         assert!(unwind.is_err());
 
-        assert!(decoder.references.contains_key(&(1, 0, 0)));
-        assert!(decoder.references.contains_key(&(1, 2, 0)));
+        assert!(reference_of(&decoder, 0, 0).is_some());
+        assert!(reference_of(&decoder, 2, 0).is_some());
         // oracle: spec MS-RDPEGFX §3.3.1.3 (retained sub-band diffing tile contexts persist across frames)
         assert!(
             decoder.decode_bitmap(1, 0, 256, 64, &frame3).is_ok(),

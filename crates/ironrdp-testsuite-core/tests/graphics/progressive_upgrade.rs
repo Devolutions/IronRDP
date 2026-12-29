@@ -397,11 +397,11 @@ fn tile_sent_progressively_matches_tile_sent_in_one_pass(
     for (target, quality) in ladder[1..].iter().zip(1u8..) {
         let passes: [(Vec<u8>, Vec<u8>); 3] = core::array::from_fn(|component| {
             encode_upgrade_pass(
-                &single_pass.coefficients[component],
-                &progressive.coefficients[component],
+                single_pass.components[component].coefficients(),
+                progressive.components[component].coefficients(),
                 &progressive.prog_quant[component],
                 target,
-                &progressive.sign[component],
+                &progressive.components[component].sign(),
                 use_reduce_extrapolate,
             )
             .expect("upgrade pass encode")
@@ -417,5 +417,7 @@ fn tile_sent_progressively_matches_tile_sent_in_one_pass(
             .expect("upgrade pass decode");
     }
 
-    assert_eq!(progressive.coefficients, single_pass.coefficients);
+    for (progressive, single_pass) in progressive.components.iter().zip(&single_pass.components) {
+        assert_eq!(progressive.coefficients(), single_pass.coefficients());
+    }
 }

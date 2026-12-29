@@ -1,8 +1,11 @@
 use ironrdp_graphics::dwt_extrapolate::band_layout;
 use ironrdp_graphics::progressive::{
-    TileState, decode_first_pass, encode_first_pass, rgba_to_ycbcr, samples_to_fixed_point,
+    COEFFICIENTS_PER_COMPONENT, TileState, decode_first_pass, eight_samples_to_rgba, encode_first_pass, rgba_to_ycbcr,
+    samples_to_fixed_point, ycbcr_to_rgb,
 };
+use ironrdp_pdu::codecs::rfx::EntropyAlgorithm;
 use ironrdp_pdu::codecs::rfx::progressive::ComponentCodecQuant;
+use proptest::prelude::*;
 
 use super::dwt::ENCODED_DWT;
 
@@ -452,7 +455,7 @@ fn a_tile_is_reconstructed_within_a_level_of_the_sample_decoder() {
     let reconstructed = include_bytes!("../../test_data/graphics/rfx_sample/y_reconstructed_12_4.bin");
 
     let mut tile = TileState::new();
-    for (coefficient, dumped) in tile.coefficients[0].iter_mut().zip(ENCODED_DWT) {
+    for (coefficient, dumped) in tile.components[0].coefficients_mut().iter_mut().zip(ENCODED_DWT) {
         *coefficient = dumped / 32;
     }
 
@@ -487,7 +490,7 @@ fn a_reduce_extrapolate_tile_keeps_the_halves_of_the_inverse_dwt() {
     let ll3 = band_layout()[9];
     let mut tile = TileState::new();
     tile.use_reduce_extrapolate = true;
-    tile.coefficients[0][ll3.offset + 4 * ll3.width + 4] = i16::try_from(PEAK).unwrap();
+    tile.components[0].coefficients_mut()[ll3.offset + 4 * ll3.width + 4] = i16::try_from(PEAK).unwrap();
 
     let mut pixels = [0u8; TILE_RGBA_LEN];
     tile.reconstruct_to_rgba(&mut pixels);
@@ -530,7 +533,7 @@ fn a_full_contrast_tile_corner_survives_the_reduce_extrapolate_round_trip() {
 
         let mut tile = TileState::new();
         tile.use_reduce_extrapolate = true;
-        tile.coefficients[0] = decode_reduce_extrapolate(&encoded, &uniform_quant(6));
+        *tile.components[0].coefficients_mut() = decode_reduce_extrapolate(&encoded, &uniform_quant(6));
 
         let mut pixels = [0u8; TILE_RGBA_LEN];
         tile.reconstruct_to_rgba(&mut pixels);
@@ -570,13 +573,14 @@ fn a_coarsely_quantized_tile_corner_saturates_instead_of_wrapping() {
         (3806, 1),
         (4095, 1),
     ] {
-        tile.coefficients[0][index] = coefficient;
+        tile.components[0].coefficients_mut()[index] = coefficient;
     }
 
     let mut pixels = [0u8; TILE_RGBA_LEN];
     tile.reconstruct_to_rgba(&mut pixels);
 
-    let dequantized: Vec<f64> = tile.coefficients[0]
+    let dequantized: Vec<f64> = tile.components[0]
+        .coefficients()
         .iter()
         .map(|&coefficient| f64::from(coefficient) * 512.0)
         .collect();
@@ -674,7 +678,7 @@ fn the_original_dwt_inverse_doesnt_wrap_on_the_worst_tiles_a_search_found() {
                 reason = "the quantized value is a whole number whose magnitude is far below i16::MAX"
             )]
             let stored = quantized as i16;
-            state.coefficients[0][index] = stored;
+            state.components[0].coefficients_mut()[index] = stored;
             dequantized[index] = quantized * step;
         }
         let exact = real_idwt(&dequantized, &ORIGINAL_LEVELS);
@@ -696,5 +700,201 @@ fn the_original_dwt_inverse_doesnt_wrap_on_the_worst_tiles_a_search_found() {
                 );
             }
         }
+    }
+}
+
+/// Where the coefficients of each sub-band are, in the order of [`band_layout`].
+fn band_ranges(use_reduce_extrapolate: bool) -> Vec<core::ops::Range<usize>> {
+    let levels = if use_reduce_extrapolate {
+        reduce_extrapolate_levels()
+    } else {
+        ORIGINAL_LEVELS
+    };
+    let mut start = 0;
+    let lengths = levels
+        .iter()
+        .flat_map(|&(low, high, _)| [high * low, low * high, high * high])
+        .chain([levels[2].0 * levels[2].0]);
+    lengths
+        .map(|length| {
+            start += length;
+            start - length..start
+        })
+        .collect()
+}
+
+// oracle: spec MS-RDPEGFX §3.3.8.2.1.1 (DecDwtQ is the wire value times two to the BitPos of its band, after the
+// differences in LL3 are summed up)
+#[test]
+fn a_first_pass_scales_each_band_by_its_bit_position_and_captures_the_signs() {
+    let bit_positions = ComponentCodecQuant {
+        hl1: 1,
+        lh1: 2,
+        hh1: 3,
+        hl2: 4,
+        lh2: 5,
+        hh2: 6,
+        hl3: 7,
+        lh3: 8,
+        hh3: 9,
+        ll3: 10,
+    };
+
+    for use_reduce_extrapolate in [false, true] {
+        let mut wire = [0i16; COEFFICIENTS_PER_COMPONENT];
+        let mut expected = [0i16; COEFFICIENTS_PER_COMPONENT];
+        let bands = band_ranges(use_reduce_extrapolate);
+        for (band, shift) in bands[..9].iter().zip(1..) {
+            let last = band.end - 1;
+            (wire[band.start], expected[band.start]) = (5, 5 << shift);
+            (wire[last], expected[last]) = (-7, -7 << shift);
+        }
+        // 32 << 10 is one past the largest i16.
+        let ll3 = bands[9].start;
+        wire[ll3..ll3 + 5].copy_from_slice(&[3, 0, -4, 1, 32]);
+        expected[ll3..ll3 + 4].copy_from_slice(&[3 << 10, 3 << 10, -1 << 10, 0]);
+        expected[ll3 + 4..].fill(i16::MAX);
+
+        let mut encoded = vec![0; 1 << 15];
+        let len = ironrdp_graphics::rlgr::encode(EntropyAlgorithm::Rlgr1, &wire, &mut encoded).unwrap();
+        let mut tile = TileState::new();
+        tile.decode_first(
+            [&encoded[..len]; 3],
+            [&bit_positions; 3],
+            [bit_positions; 3],
+            [0; 3],
+            0,
+            use_reduce_extrapolate,
+        )
+        .unwrap();
+
+        for component in &tile.components {
+            assert_eq!(component.coefficients(), &expected);
+            assert_eq!(
+                component.sign(),
+                expected.map(|value| i8::try_from(value.signum()).unwrap())
+            );
+        }
+    }
+}
+
+/// The coefficients of a component, most of which are zeros, as in a real tile.
+fn sparse_component() -> impl Strategy<Value = Vec<u8>> {
+    let value = prop_oneof![-2..=2i16, -40..=40i16, -i16::MAX..=i16::MAX];
+    let position = 0..COEFFICIENTS_PER_COMPONENT;
+    prop_oneof![Just(0..1), Just(1..60), Just(700..6000)]
+        .prop_flat_map(move |count| proptest::collection::vec((position.clone(), value.clone()), count))
+        .prop_map(|nonzero| {
+            let mut wire = [0i16; COEFFICIENTS_PER_COMPONENT];
+            for (position, value) in nonzero {
+                wire[position] = value;
+            }
+            let mut encoded = vec![0; 1 << 16];
+            let len = ironrdp_graphics::rlgr::encode(EntropyAlgorithm::Rlgr1, &wire, &mut encoded).unwrap();
+            encoded.truncate(len);
+            encoded
+        })
+}
+
+proptest! {
+    // oracle: mutant that skips a row or column holding a nonzero coefficient
+    #[test]
+    fn leaving_zeros_out_of_the_reconstruction_does_not_change_the_pixels(
+        [y, cb, cr] in proptest::array::uniform3(sparse_component()),
+        [ll3, hl3, lh3, hh3, hl2, lh2, hh2, hl1, lh1, hh1] in proptest::array::uniform10(0..16u8),
+        use_reduce_extrapolate: bool,
+    ) {
+        let base_quant = ComponentCodecQuant { ll3, hl3, lh3, hh3, hl2, lh2, hh2, hl1, lh1, hh1 };
+        let mut tile = TileState::new();
+        tile.decode_first(
+            [&y, &cb, &cr],
+            [&base_quant; 3],
+            [ComponentCodecQuant::LOSSLESS; 3],
+            [0; 3],
+            0,
+            use_reduce_extrapolate,
+        )
+        .unwrap();
+        let mut pixels = vec![0; 64 * 64 * 4];
+        tile.reconstruct_to_rgba(&mut pixels);
+
+        // Any coefficient counts as a nonzero one once it was handed out.
+        for component in &mut tile.components {
+            component.coefficients_mut();
+        }
+        let mut expected = vec![0; 64 * 64 * 4];
+        tile.reconstruct_to_rgba(&mut expected);
+        prop_assert!(pixels == expected);
+    }
+}
+
+/// Checks that eight samples converted together have the colors of [`ycbcr_to_rgb`].
+fn check_eight_samples(y: [i16; 8], cb: [i16; 8], cr: [i16; 8]) {
+    let pixels = eight_samples_to_rgba(y, cb, cr);
+    for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+        let [r, g, b] = ycbcr_to_rgb(y[i], cb[i], cr[i]);
+        assert_eq!(pixel, [r, g, b, 0xFF], "y={} cb={} cr={}", y[i], cb[i], cr[i]);
+    }
+}
+
+// oracle: mutant whose 16-bit arithmetic overflows or rounds unlike the wide one, or whose lanes affect each other
+#[test]
+fn samples_convert_eight_at_a_time_as_they_do_one_at_a_time() {
+    // Both sides of the limits of the 16-bit arithmetic, of the color range and of zero.
+    let edges = [
+        i16::MIN,
+        -8193,
+        -8192,
+        -8191,
+        -2057,
+        -2056,
+        -2049,
+        -2048,
+        -17,
+        -16,
+        -9,
+        -8,
+        -1,
+        0,
+        1,
+        7,
+        8,
+        15,
+        16,
+        2023,
+        2024,
+        2047,
+        2048,
+        8190,
+        8191,
+        8192,
+        i16::MAX,
+    ];
+    for y in edges {
+        for cb in edges {
+            for cr in edges {
+                check_eight_samples([y; 8], [cb; 8], [cr; 8]);
+                // One sample outside the limits must not disturb its neighbours.
+                check_eight_samples(
+                    [0, 1, 2, y, 4, 5, 6, 7],
+                    [cb, 9, 9, 9, 9, 9, 9, 9],
+                    [5, 5, 5, 5, 5, 5, 5, cr],
+                );
+            }
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(20_000))]
+
+    // oracle: mutant whose 16-bit arithmetic rounds or carries unlike the wide one
+    #[test]
+    fn random_samples_convert_eight_at_a_time_as_they_do_one_at_a_time(
+        samples in proptest::array::uniform3(proptest::array::uniform8(any::<i16>())),
+        shift in 0..9u32,
+    ) {
+        let [y, cb, cr] = samples.map(|samples| samples.map(|sample| sample >> shift));
+        check_eight_samples(y, cb, cr);
     }
 }
