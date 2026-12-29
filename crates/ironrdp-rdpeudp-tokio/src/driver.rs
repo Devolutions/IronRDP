@@ -197,7 +197,11 @@ impl<S: DatagramIo> Driver<S> {
 
                 // Branch 1: Incoming UDP datagram (highest priority)
                 result = self.socket.recv(&mut self.recv_buf), if has_room => {
-                    let n = result.map_err(|error| DriverError::socket("receive datagram", error))?;
+                    let n = match result {
+                        Ok(n) => n,
+                        Err(error) if self.lost_on_the_path(&error) => continue,
+                        Err(error) => return Err(DriverError::socket("receive datagram", error)),
+                    };
                     trace!(len = n, "Received datagram");
                     let now = self.clock.now();
 
@@ -303,6 +307,30 @@ impl<S: DatagramIo> Driver<S> {
             .map_or(true, |shared| shared.read_buf.len() < READ_BUF_HIGH_WATER)
     }
 
+    /// Whether `error` says that a datagram found no route, as while Wi-Fi is down or roaming.
+    ///
+    /// These errors are transient ([RFC 1122] section 4.2.3.9, "ICMP Messages") and say nothing about the peer, so an
+    /// established connection treats the datagram as lost.
+    /// Its retransmission timer sends the data again, and its idle timeout ends a path that stays down.
+    ///
+    /// [RFC 1122]: https://www.rfc-editor.org/rfc/rfc1122#section-4.2.3.9
+    fn lost_on_the_path(&self, error: &io::Error) -> bool {
+        let lost = self.conn.is_established()
+            && matches!(
+                error.kind(),
+                io::ErrorKind::NetworkUnreachable
+                    | io::ErrorKind::HostUnreachable
+                    | io::ErrorKind::NetworkDown
+                    | io::ErrorKind::AddrNotAvailable
+                    // Linux reports this once the socket's own address is gone, until the interface gets it back.
+                    | io::ErrorKind::InvalidInput
+            );
+        if lost {
+            trace!(%error, "Datagram lost without a route");
+        }
+        lost
+    }
+
     /// Send all pending transmits to the UDP socket.
     async fn drain_transmits(&mut self) -> Result<(), DriverError> {
         let now = self.clock.now();
@@ -316,11 +344,11 @@ impl<S: DatagramIo> Driver<S> {
                 pad_handshake_datagram(transmit.contents)
             };
 
-            self.socket
-                .send(&bytes)
-                .await
-                .map_err(|error| DriverError::socket("send datagram", error))?;
-            trace!(len = bytes.len(), "Sent datagram");
+            match self.socket.send(&bytes).await {
+                Ok(_) => trace!(len = bytes.len(), "Sent datagram"),
+                Err(error) if self.lost_on_the_path(&error) => {}
+                Err(error) => return Err(DriverError::socket("send datagram", error)),
+            }
         }
         Ok(())
     }
@@ -607,6 +635,72 @@ mod tests {
     use ironrdp_rdpeudp::RdpeudpErrorExt as _;
 
     use super::*;
+
+    /// A link without a route for its first three sends, whose pending socket error the first read reports.
+    #[derive(Default)]
+    struct NoRoute {
+        writes: core::sync::atomic::AtomicUsize,
+        reads: core::sync::atomic::AtomicUsize,
+        sent: Notify,
+    }
+
+    impl DatagramIo for Arc<NoRoute> {
+        fn local_addr(&self) -> Option<SocketAddr> {
+            None
+        }
+
+        fn peer_addr(&self) -> Option<SocketAddr> {
+            None
+        }
+
+        async fn send(&self, buf: &[u8]) -> io::Result<usize> {
+            if self.writes.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 3 {
+                return Err(io::ErrorKind::NetworkUnreachable.into());
+            }
+            self.sent.notify_one();
+            Ok(buf.len())
+        }
+
+        async fn recv(&self, _: &mut [u8]) -> io::Result<usize> {
+            match self.reads.fetch_add(1, core::sync::atomic::Ordering::Relaxed) {
+                0 => Err(io::ErrorKind::HostUnreachable.into()),
+                _ => core::future::pending().await,
+            }
+        }
+    }
+
+    // oracle: spec RFC 1122 section 4.2.3.9 (an unreachable network or host must not end an established connection)
+    #[tokio::test]
+    async fn an_outage_of_the_local_network_only_loses_datagrams() {
+        let make_driver = |link, conn| {
+            Driver::new(
+                link,
+                conn,
+                Arc::new(Mutex::new(SharedIo::new())),
+                Arc::new(Notify::new()),
+            )
+        };
+
+        // Falling back to TCP must not wait for a handshake that cannot leave this computer.
+        let syn = RdpeudpConnection::connect(test_connection_config(), Clock::new().now()).unwrap();
+        make_driver(Arc::new(NoRoute::default()), syn)
+            .drain_transmits()
+            .await
+            .expect_err("fail fast on the SYN");
+
+        let link = Arc::new(NoRoute::default());
+        let mut established = make_driver(Arc::clone(&link), established_client_connection());
+        established.queue_write(vec![7; 128]).unwrap();
+        // The retransmission timer sends the data again until it leaves this computer.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::select! {
+                result = established.run_to_completion() => panic!("the outage ended the connection: {result:?}"),
+                () = link.sent.notified() => {}
+            }
+        })
+        .await
+        .expect("the data was sent again");
+    }
 
     #[tokio::test]
     async fn driver_sends_initial_syn() {
