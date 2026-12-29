@@ -661,6 +661,7 @@ fn clamp_u8(value: i64) -> u8 {
 /// the fixed-point products overflow i32. Widening keeps the arithmetic
 /// exact for every input a tile can hold, and `clamp_u8` still bounds the
 /// result.
+#[cfg_attr(feature = "__test", visibility::make(pub))]
 fn ycbcr_to_rgb(y: i16, cb: i16, cr: i16) -> [u8; 3] {
     let shift = 16 + u32::from(SAMPLE_FRACTION_BITS);
     let half = 1i64 << (shift - 1);
@@ -697,6 +698,7 @@ fn samples_to_rgba(
 /// Converts eight samples to opaque RGBA pixels, each one as [`ycbcr_to_rgb`] does.
 #[inline]
 #[expect(clippy::similar_names, reason = "Cb and Cr are standard YCbCr component names")]
+#[cfg_attr(feature = "__test", visibility::make(pub))]
 fn eight_samples_to_rgba(y: [i16; 8], cb: [i16; 8], cr: [i16; 8]) -> [u8; 32] {
     // INVARIANT: No sum below leaves the i16 range while every sample is within -8192..=8191.
     // The largest are 8191 + 2056 + 2 * 8191 for blue and 8191 + 2056 + 8191 + 3293 for red.
@@ -2319,121 +2321,6 @@ mod tests {
     }
 
     #[test]
-    fn a_first_pass_scales_each_band_by_its_bit_position_and_captures_the_signs() {
-        // oracle: spec MS-RDPEGFX §3.3.8.2.1.1 (DecDwtQ is the wire value times two to the BitPos of its band, after the
-        // differences in LL3 are summed up)
-        let bit_positions = ComponentCodecQuant {
-            hl1: 1,
-            lh1: 2,
-            hh1: 3,
-            hl2: 4,
-            lh2: 5,
-            hh2: 6,
-            hl3: 7,
-            lh3: 8,
-            hh3: 9,
-            ll3: 10,
-        };
-
-        for use_reduce_extrapolate in [false, true] {
-            let mut wire = [0i16; COEFFICIENTS_PER_COMPONENT];
-            let mut expected = [0i16; COEFFICIENTS_PER_COMPONENT];
-            let bands = get_band_layout(use_reduce_extrapolate);
-            for (band, shift) in bands[..9].iter().zip(1..) {
-                let last = band.offset + band.count() - 1;
-                (wire[band.offset], expected[band.offset]) = (5, 5 << shift);
-                (wire[last], expected[last]) = (-7, -7 << shift);
-            }
-            // 32 << 10 is one past the largest i16.
-            let ll3 = bands[9].offset;
-            wire[ll3..ll3 + 5].copy_from_slice(&[3, 0, -4, 1, 32]);
-            expected[ll3..ll3 + 4].copy_from_slice(&[3 << 10, 3 << 10, -1 << 10, 0]);
-            expected[ll3 + 4..].fill(i16::MAX);
-
-            let mut encoded = vec![0; 1 << 15];
-            let len = crate::rlgr::encode(EntropyAlgorithm::Rlgr1, &wire, &mut encoded).unwrap();
-            let mut tile = TileState::new();
-            tile.decode_first(
-                [&encoded[..len]; 3],
-                [&bit_positions; 3],
-                [bit_positions; 3],
-                [0; 3],
-                0,
-                use_reduce_extrapolate,
-            )
-            .unwrap();
-
-            for component in &tile.components {
-                assert_eq!(component.coefficients(), &expected);
-                assert_eq!(component.sign(), expected.map(|value| value.signum() as i8));
-            }
-        }
-    }
-
-    // oracle: reference the reconstruction of the same tile with every coefficient treated as a nonzero one
-    #[test]
-    fn leaving_zeros_out_of_the_reconstruction_does_not_change_the_pixels() {
-        let mut state = 0x9E37_79B9u32;
-        let mut next = move |bound: u32| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            (state >> 3) % bound
-        };
-
-        for round in 0..60 {
-            let mut tile = TileState::new();
-            let nonzero = [0, 1, 5, 60, 700, 6000][next(6) as usize];
-            let magnitude = [2, 40, 32767][next(3) as usize];
-            let streams: [Vec<u8>; 3] = core::array::from_fn(|_| {
-                let mut wire = [0i16; COEFFICIENTS_PER_COMPONENT];
-                for _ in 0..nonzero {
-                    let value = next(2 * magnitude + 1) as i32 - magnitude as i32;
-                    wire[next(4096) as usize] = value as i16;
-                }
-                let mut encoded = vec![0; 1 << 16];
-                let len = crate::rlgr::encode(EntropyAlgorithm::Rlgr1, &wire, &mut encoded).unwrap();
-                encoded.truncate(len);
-                encoded
-            });
-            let mut factors = || {
-                let mut factor = || next(16) as u8;
-                ComponentCodecQuant {
-                    ll3: factor(),
-                    hl3: factor(),
-                    lh3: factor(),
-                    hh3: factor(),
-                    hl2: factor(),
-                    lh2: factor(),
-                    hh2: factor(),
-                    hl1: factor(),
-                    lh1: factor(),
-                    hh1: factor(),
-                }
-            };
-            let base_quant = factors();
-            tile.decode_first(
-                [&streams[0], &streams[1], &streams[2]],
-                [&base_quant; 3],
-                [ComponentCodecQuant::LOSSLESS; 3],
-                [0; 3],
-                0,
-                round % 3 != 0,
-            )
-            .unwrap();
-            let mut pixels = vec![0; 64 * 64 * 4];
-            tile.reconstruct_to_rgba(&mut pixels);
-
-            for component in &mut tile.components {
-                component.coefficients_mut();
-            }
-            let mut expected = vec![0; 64 * 64 * 4];
-            tile.reconstruct_to_rgba(&mut expected);
-            assert!(pixels == expected, "round {round}");
-        }
-    }
-
-    #[test]
     fn clamp_i16_limits() {
         assert_eq!(clamp_i16(40000), i16::MAX);
         assert_eq!(clamp_i16(-40000), i16::MIN);
@@ -3183,76 +3070,6 @@ mod tests {
         ];
         for (y, cb, cr, expected) in cases {
             assert_eq!(ycbcr_to_rgb(y, cb, cr), expected, "y={y} cb={cb} cr={cr}");
-        }
-    }
-
-    // oracle: reference ycbcr_to_rgb
-    #[test]
-    fn samples_convert_eight_at_a_time_as_they_do_one_at_a_time() {
-        let check = |y: [i16; 8], cb: [i16; 8], cr: [i16; 8]| {
-            let pixels = eight_samples_to_rgba(y, cb, cr);
-            for (i, pixel) in pixels.chunks_exact(4).enumerate() {
-                let [r, g, b] = ycbcr_to_rgb(y[i], cb[i], cr[i]);
-                assert_eq!(pixel, [r, g, b, 0xFF], "y={} cb={} cr={}", y[i], cb[i], cr[i]);
-            }
-        };
-
-        // Both sides of the limits of the 16-bit arithmetic, of the color range and of zero.
-        let edges = [
-            i16::MIN,
-            -8193,
-            -8192,
-            -8191,
-            -2057,
-            -2056,
-            -2049,
-            -2048,
-            -17,
-            -16,
-            -9,
-            -8,
-            -1,
-            0,
-            1,
-            7,
-            8,
-            15,
-            16,
-            2023,
-            2024,
-            2047,
-            2048,
-            8190,
-            8191,
-            8192,
-            i16::MAX,
-        ];
-        for y in edges {
-            for cb in edges {
-                for cr in edges {
-                    check([y; 8], [cb; 8], [cr; 8]);
-                    // One sample outside the limits must not disturb its neighbours.
-                    check(
-                        [0, 1, 2, y, 4, 5, 6, 7],
-                        [cb, 9, 9, 9, 9, 9, 9, 9],
-                        [5, 5, 5, 5, 5, 5, 5, cr],
-                    );
-                }
-            }
-        }
-
-        let mut state = 0x9E37_79B9u32;
-        let mut next = || {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as i16
-        };
-        for shift in [0, 2, 3, 4, 6, 8] {
-            for _ in 0..20_000 {
-                let [y, cb, cr] = core::array::from_fn(|_| core::array::from_fn(|_| next() >> shift));
-                check(y, cb, cr);
-            }
         }
     }
 

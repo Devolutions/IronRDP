@@ -1,6 +1,7 @@
 mod alpha;
 mod bit_reader;
 mod clearcodec;
+mod coefficient_set;
 mod color_conversion;
 mod dwt;
 mod dwt_extrapolate;
