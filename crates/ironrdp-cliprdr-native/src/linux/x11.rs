@@ -379,7 +379,8 @@ impl State {
                         self.connection
                             .change_window_attributes(
                                 request.requestor,
-                                &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+                                &ChangeWindowAttributesAux::new()
+                                    .event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY),
                             )?
                             .check()?;
                         let length = u32::try_from(data.len())?;
@@ -569,6 +570,9 @@ impl State {
                     }
                 }
             }
+            // The server can give the next application the same window ID, whose paste must not be
+            // mistaken for the one that ended here.
+            Event::DestroyNotify(event) => self.outgoing.retain(|(window, _), _| *window != event.window),
             Event::SelectionRequest(request) => self.selection_request(request)?,
             Event::SelectionClear(event) if event.selection == self.atoms.CLIPBOARD => {
                 // A clear from an earlier owner can be queued while Offer is
