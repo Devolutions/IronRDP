@@ -215,6 +215,8 @@ impl DecodedImage {
         if len < self.data.capacity() / 2 {
             let mut smaller = Vec::new();
             // The large allocation still serves if there is no memory for a smaller one.
+            // UNTESTED: that the reset then succeeds, which matters because the client is short of memory already.
+            // When changing this, check that a failed reservation neither returns an error nor aborts.
             if smaller.try_reserve_exact(len).is_ok() {
                 self.data = smaller;
             }
