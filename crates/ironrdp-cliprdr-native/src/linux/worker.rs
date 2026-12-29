@@ -23,7 +23,9 @@ const MAX_WAITERS: usize = 16;
 ///
 /// It carries the same bytes as `image/png`, which are far fewer than those of a bitmap.
 const PNG_FORMAT_NAME: ClipboardFormatName = ClipboardFormatName::new_static("PNG");
-/// The identifier announced for [`PNG_FORMAT_NAME`]. The peer maps it by name, so any registered format's would do.
+/// The identifier announced for [`PNG_FORMAT_NAME`].
+///
+/// It is arbitrary, because the peer maps a registered format by its name.
 const LOCAL_PNG: ClipboardFormatId = ClipboardFormatId(0xC0A7);
 
 /// The best format to request a picture in: the smallest one, then the ones that keep transparency.

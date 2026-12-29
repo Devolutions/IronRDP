@@ -326,7 +326,7 @@ fn validate_png_accepts_only_a_complete_picture() {
     assert!(validate_png(&damaged).is_err());
 }
 
-// oracle: contract of `validate_png`, which has the dimension limit of the bitmap formats.
+// oracle: mutant that lets a small file describe a picture larger than the bitmap formats allow.
 #[test]
 fn validate_png_limits_the_dimensions() {
     for (width, height, valid) in [(10_000, 1, true), (10_001, 1, false), (1, 10_001, false)] {
