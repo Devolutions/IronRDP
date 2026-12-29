@@ -1008,11 +1008,11 @@ impl CliprdrBackend for WasmClipboardBackend {
         // Prefer Performance.now() for a monotonic clock that won't jump
         // backwards on NTP adjustments. Fall back to Date.now() if the
         // Performance API is unavailable (e.g. in non-browser WASM runtimes).
+        // UNTESTED: A worker has to get the monotonic clock too, because the fallback jumps with the system time.
+        // Check that this does not go through `window`, which a worker does not have.
         #[expect(clippy::cast_sign_loss, clippy::cast_possible_truncation, clippy::as_conversions)]
         {
-            web_sys::window()
-                .and_then(|w| w.performance())
-                .map_or_else(|| js_sys::Date::now() as u64, |p| p.now() as u64)
+            crate::browser::performance_now().unwrap_or_else(js_sys::Date::now) as u64
         }
     }
 
