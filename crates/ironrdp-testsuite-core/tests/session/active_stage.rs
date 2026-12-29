@@ -251,14 +251,6 @@ fn reset_graphics_preserves_software_pointer_state() {
         .expect("resize with visible pointer");
     assert_eq!(&image.data()[16..19], &[0xFF, 0, 0]);
 
-    // A slightly smaller size keeps the memory, so dragging a window smaller does not allocate at every step.
-    let allocation = image.data().as_ptr();
-    image
-        .reset_preserving_pointer(3, 2)
-        .expect("shrink with visible pointer");
-    assert_eq!(image.data().as_ptr(), allocation);
-    assert_eq!(&image.data()[16..19], &[0xFF, 0, 0]);
-
     image.hide_pointer().expect("hide pointer");
     image
         .reset_preserving_pointer(4, 4)
@@ -266,6 +258,26 @@ fn reset_graphics_preserves_software_pointer_state() {
     assert_eq!(&image.data()[20..23], &[0, 0, 0]);
     image.show_pointer().expect("show retained pointer");
     assert_eq!(&image.data()[20..23], &[0xFF, 0, 0]);
+}
+
+// oracle: mutant that allocates for each step of a window dragged smaller, or that keeps the memory of a large desktop
+#[test]
+fn reset_graphics_releases_memory_only_when_most_of_it_is_unused() {
+    let mut image = DecodedImage::new(PixelFormat::RgbA32, 100, 100);
+    let allocation = image.data().as_ptr();
+    for (width, height) in [(90, 90), (80, 80), (100, 50)] {
+        image
+            .reset_preserving_pointer(width, height)
+            .expect("make the desktop smaller");
+        assert_eq!(image.data().as_ptr(), allocation, "{width}x{height}");
+        assert_eq!(image.data(), vec![0; usize::from(width) * usize::from(height) * 4]);
+    }
+
+    image
+        .reset_preserving_pointer(70, 70)
+        .expect("make the desktop less than half as large");
+    assert_eq!(image.allocated_bytes(), 70 * 70 * 4);
+    assert_eq!(image.data(), [0; 70 * 70 * 4]);
 }
 
 #[test]
