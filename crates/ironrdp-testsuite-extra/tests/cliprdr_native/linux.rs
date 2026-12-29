@@ -510,6 +510,16 @@ fn xclip() -> std::process::Child {
         .unwrap()
 }
 
+/// Kills a process that a test stopped, also when the test fails.
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn signal(process: &std::process::Child, signal: &str) {
     let status = std::process::Command::new("kill")
         .args([signal, &process.id().to_string()])
@@ -529,14 +539,13 @@ fn x11_paste_works_after_an_application_closed_during_its_own() {
     clipboard.offer(&[TEXT.into()], 1).unwrap();
     let data = vec![b'x'; 300_000];
 
-    let mut closed = xclip();
+    let closed = Killed(xclip());
     let transfer = next_paste(&receiver);
-    signal(&closed, "-STOP");
+    signal(&closed.0, "-STOP");
     transfer.finish(Some(data.clone()));
     // The read is processed after the Complete above, so the transfer has started.
     assert!(clipboard.read(TEXT).unwrap().is_none());
-    closed.kill().unwrap();
-    closed.wait().unwrap();
+    drop(closed);
 
     // The X11 server gives this application the window ID of the closed one.
     let reader = xclip();
