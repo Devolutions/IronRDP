@@ -4750,7 +4750,7 @@ impl ClientDriveQueryDirectoryResponse {
                 ensure_size!(ctx: Self::NAME, in: record, size: fixed_size);
                 // Each class header includes the complete FileNameLength field.
                 let name_length = ReadCursor::new(&record.remaining()[name_length_offset..]).read_u32();
-                if name_length % 2 != 0 {
+                if !name_length.is_multiple_of(2) {
                     return Err(invalid_field_err!(
                         Self::NAME,
                         "FileNameLength",
@@ -4759,7 +4759,7 @@ impl ClientDriveQueryDirectoryResponse {
                 }
                 if file_info_class_lvl == FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION {
                     let short_name_length = record.remaining()[68];
-                    if !(short_name_length <= 24 && short_name_length % 2 == 0) {
+                    if !(short_name_length <= 24 && short_name_length.is_multiple_of(2)) {
                         return Err(invalid_field_err!(
                             Self::NAME,
                             "ShortNameLength",
