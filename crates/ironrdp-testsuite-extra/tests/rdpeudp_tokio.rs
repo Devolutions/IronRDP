@@ -833,7 +833,7 @@ async fn a_handshake_without_a_route_fails_at_once(#[case] sends: usize) {
         .await
         .expect("well before the handshake and TLS timeouts");
     server.abort();
-    let error = client.err().expect("the connection cannot be set up");
+    let error = client.expect_err("the connection cannot be set up");
     assert!(
         matches!(error.kind(), ironrdp_rdpeudp_tokio::UdpTransportErrorKind::Handshake(_)),
         "{error}"
