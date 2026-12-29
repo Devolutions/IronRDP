@@ -174,7 +174,7 @@ async fn run_remote_app_session(frames: Vec<Vec<u8>>, launch: Option<ExecutePdu>
         input_database: RefCell::new(ironrdp::input::Database::new()),
         writer_tx,
         input_events_tx,
-        render_canvas: canvas,
+        render_canvas: RenderCanvas::Element(canvas),
         set_cursor_style_callback: js_sys::Function::new_no_args(""),
         set_cursor_style_callback_context: JsValue::NULL,
         audio_playback_callback: None,

@@ -191,6 +191,15 @@ export function legacyGraphics(enable: boolean): Extension {
 }
 
 /**
+ * Draw on `canvas` instead of the element given to `renderCanvas`, which a session in a worker cannot have.
+ * When both are set, the offscreen canvas is used, in whichever order they were set.
+ * The page gets one with `transferControlToOffscreen()` and posts it to the worker.
+ */
+export function offscreenCanvas(canvas: OffscreenCanvas): Extension {
+    return new Extension('offscreen_canvas', canvas);
+}
+
+/**
  * Offer H.264 (AVC420) on the graphics pipeline, decoded by the browser's WebCodecs `VideoDecoder`.
  * It is offered only when `VideoDecoder.isConfigSupported` accepts Constrained Baseline H.264, and never with
  * `legacyGraphics`.
