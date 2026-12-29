@@ -968,6 +968,27 @@ pub trait PropertySetExt {
     /// Removes the `ironrdp_serverpointer` property.
     fn clear_server_pointer(&mut self);
 
+    /// Dump decoded bitmap updates as `frame_NNNN.bmp` files with `frame_meta.psv` (`dumpbitmapupdates`).
+    fn dump_bitmap_updates(&self) -> Option<bool>;
+    /// Sets the `dumpbitmapupdates` property.
+    fn set_dump_bitmap_updates(&mut self, enabled: bool);
+    /// Removes the `dumpbitmapupdates` property.
+    fn clear_dump_bitmap_updates(&mut self);
+
+    /// Output directory for recordings and bitmap dumps (`recordingpath`).
+    fn recording_path(&self) -> Option<&str>;
+    /// Sets the `recordingpath` property.
+    fn set_recording_path(&mut self, value: impl Into<String>);
+    /// Removes the `recordingpath` property.
+    fn clear_recording_path(&mut self);
+
+    /// Optional session subdirectory name under `recordingpath` (`recordingsessionid`).
+    fn recording_session_id(&self) -> Option<&str>;
+    /// Sets the `recordingsessionid` property.
+    fn set_recording_session_id(&mut self, value: impl Into<String>);
+    /// Removes the `recordingsessionid` property.
+    fn clear_recording_session_id(&mut self);
+
     // ── Multi-key helpers ─────────────────────────────────────────────────────
 
     /// Removes every gateway-related key (`gatewayhostname`, `gatewayusagemethod`,
@@ -1804,6 +1825,45 @@ impl PropertySetExt for PropertySet {
         self.remove("ironrdp_serverpointer");
     }
 
+    fn dump_bitmap_updates(&self) -> Option<bool> {
+        get_ignoring_case(self, "dumpbitmapupdates").and_then(|val| val.as_int().map(|v| v != 0))
+    }
+
+    fn set_dump_bitmap_updates(&mut self, enabled: bool) {
+        self.clear_dump_bitmap_updates();
+        self.insert("dumpbitmapupdates", enabled);
+    }
+
+    fn clear_dump_bitmap_updates(&mut self) {
+        clear_keys_ignoring_case(self, "dumpbitmapupdates");
+    }
+
+    fn recording_path(&self) -> Option<&str> {
+        get_ignoring_case(self, "recordingpath").and_then(ironrdp_propertyset::Value::as_str)
+    }
+
+    fn set_recording_path(&mut self, value: impl Into<String>) {
+        self.clear_recording_path();
+        self.insert("recordingpath", value.into());
+    }
+
+    fn clear_recording_path(&mut self) {
+        clear_keys_ignoring_case(self, "recordingpath");
+    }
+
+    fn recording_session_id(&self) -> Option<&str> {
+        get_ignoring_case(self, "recordingsessionid").and_then(ironrdp_propertyset::Value::as_str)
+    }
+
+    fn set_recording_session_id(&mut self, value: impl Into<String>) {
+        self.clear_recording_session_id();
+        self.insert("recordingsessionid", value.into());
+    }
+
+    fn clear_recording_session_id(&mut self) {
+        clear_keys_ignoring_case(self, "recordingsessionid");
+    }
+
     // ── Multi-key helpers ─────────────────────────────────────────────────────
 
     fn clear_gateway(&mut self) {
@@ -1834,5 +1894,23 @@ impl PropertySetExt for PropertySet {
     fn clear_rdcleanpath(&mut self) {
         self.remove("ironrdp_rdcleanpathurl");
         self.remove("ironrdp_rdcleanpathtoken");
+    }
+}
+
+fn get_ignoring_case<'a>(properties: &'a PropertySet, target: &str) -> Option<&'a ironrdp_propertyset::Value> {
+    properties
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(target))
+        .map(|(_, val)| val)
+}
+
+fn clear_keys_ignoring_case(properties: &mut PropertySet, target: &str) {
+    let keys: Vec<_> = properties
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(target))
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in keys {
+        properties.remove(&key);
     }
 }

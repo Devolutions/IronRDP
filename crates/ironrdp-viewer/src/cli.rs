@@ -226,6 +226,22 @@ struct Args {
     #[clap(long, value_name = "PATH")]
     egfx_cache: Option<PathBuf>,
 
+    /// Dump decoded bitmap updates as top-down 32bpp BMP files (`frame_NNNN.bmp`) with
+    /// MsRdpEx-compatible `frame_meta.psv` metadata (`dumpbitmapupdates:i:1`).
+    #[clap(long)]
+    dump_bitmap_updates: bool,
+
+    /// Output directory for bitmap dumps (`recordingpath:s:DIRECTORY`).
+    ///
+    /// Defaults to a new session subdirectory under the user's local IronRDP recordings directory
+    /// when `--dump-bitmap-updates` is set without a path.
+    #[clap(long, env = "MSRDPEX_RECORDING_PATH", value_name = "DIRECTORY")]
+    recording_path: Option<PathBuf>,
+
+    /// Optional session subdirectory name under `--recording-path` (`recordingsessionid:s:ID`).
+    #[clap(long, value_name = "ID")]
+    recording_session_id: Option<String>,
+
     /// Carry the clipboard on the CLIPRDR_DVC dynamic channel instead of the cliprdr static channel,
     /// like Windows App's EnableClipboardDVC.
     #[clap(long)]
@@ -906,6 +922,22 @@ impl ViewerConfig {
         #[cfg(windows)]
         if let Some(directory) = args.wslg_shared_memory_path.take() {
             properties.set_wslg_shared_memory_path(directory);
+        }
+        if args.dump_bitmap_updates {
+            properties.set_dump_bitmap_updates(true);
+        }
+        if let Some(path) = args.recording_path.take() {
+            let path = if path.is_absolute() {
+                path
+            } else {
+                std::env::current_dir()
+                    .context("resolve relative --recording-path against current directory")?
+                    .join(path)
+            };
+            properties.set_recording_path(path.to_string_lossy());
+        }
+        if let Some(session_id) = args.recording_session_id.take() {
+            properties.set_recording_session_id(session_id);
         }
 
         // The library overlays everything expressible as a `.rdp` property: destination, credentials,

@@ -13988,6 +13988,9 @@ impl Control {
                 .clone()
                 .unwrap_or_else(|| "IronRDP ActiveX".to_owned()),
         )
+        // ActiveX owns bitmap dumping via `msrdpex::Capture`; disable the client-side dumper so
+        // shared `RecordingPath`/`RecordingSessionId` properties do not start a competing writer.
+        .with_bitmap_dump(None)
         .with_platform(MajorPlatformType::WINDOWS)
         .with_certificate_validation(certificate_validation);
         let missing = builder.missing();
@@ -16275,7 +16278,7 @@ impl Control {
         self.next_frame_sequence.set(sequence);
         let dirty_region = update.region.clone();
         *self.frame.borrow_mut() = Some(frame);
-        msrdpex::capture_frame(self, false);
+        msrdpex::capture_frame(self, false, (!full_repaint).then(|| dirty_region.clone()));
         self.refresh_pointer();
         let layout_generation = self.presentation_layout_generation.get();
         if layout_generation != 0 && self.traced_frame_layout_generation.replace(layout_generation) != layout_generation
@@ -17199,7 +17202,7 @@ impl Control {
     fn replace_pointer(&self, pointer: crate::cursor::Pointer) {
         let previous = self.pointer.replace(pointer);
         self.refresh_pointer();
-        msrdpex::capture_frame(self, true);
+        msrdpex::capture_frame(self, true, None);
         drop(previous);
     }
 
@@ -31984,15 +31987,17 @@ try {
         assert_eq!(pixels, &[0x33, 0x22, 0x11, 0, 0x66, 0x55, 0x44, 0]);
         let bmp = std::fs::read(folder.join("frame_0001.bmp")).unwrap();
         assert_eq!(&bmp[..2], b"BM");
+        assert_eq!(i32::from_le_bytes(bmp[18..22].try_into().unwrap()), 2);
+        assert_eq!(i32::from_le_bytes(bmp[22..26].try_into().unwrap()), -1);
+        assert_eq!(u32::from_le_bytes(bmp[34..38].try_into().unwrap()), pixels.len() as u32);
         assert_eq!(&bmp[54..], pixels);
         assert!(!folder.join("frame_0002.bmp").exists());
-        assert_eq!(
-            std::fs::read_to_string(folder.join("frame_meta.psv"))
-                .unwrap()
-                .lines()
-                .count(),
-            3
-        );
+        let metadata = std::fs::read_to_string(folder.join("frame_meta.psv")).unwrap();
+        let rows: Vec<&str> = metadata.lines().collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], "FrameTime|FrameSize|FrameFile|UpdatePos|UpdateSize");
+        assert!(rows[1].ends_with("|2x1|frame_0000.bmp|0x0|2x1"), "row 1: {}", rows[1]);
+        assert!(rows[2].ends_with("|2x1|frame_0001.bmp|1x0|1x1"), "row 2: {}", rows[2]);
         std::fs::remove_dir_all(folder).unwrap();
     }
 
