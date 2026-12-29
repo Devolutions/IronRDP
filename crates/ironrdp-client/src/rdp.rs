@@ -6260,6 +6260,9 @@ async fn active_session(
     let mut cleanup_interval = tokio::time::interval(Duration::from_secs(5));
     #[cfg(feature = "rdpdr")]
     let mut rdpdr_deferred_interval = tokio::time::interval(Duration::from_millis(50));
+    // The ticks missed while nothing was polled must not follow all at once.
+    #[cfg(feature = "rdpdr")]
+    rdpdr_deferred_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     // Anti-idle: track the time of the last real input and the last known mouse position so we can
     // synthesize a no-op mouse move when the session has been idle for too long. Default to the
@@ -6351,11 +6354,17 @@ async fn active_session(
                 core::future::pending::<Option<RdpInputEvent>>().await
             }
         };
+        #[cfg(feature = "rdpdr")]
+        let rdpdr_defers =
+            crate::svc_transport::with_processor(&mut active_stage, |rdpdr: &mut ironrdp_rdpdr::Rdpdr| {
+                rdpdr.defers_messages()
+            })
+            .is_some_and(|(defers, _)| defers);
+        #[cfg(not(feature = "rdpdr"))]
+        let rdpdr_defers = false;
         let rdpdr_deferred = async {
             #[cfg(feature = "rdpdr")]
             rdpdr_deferred_interval.tick().await;
-            #[cfg(not(feature = "rdpdr"))]
-            core::future::pending::<()>().await;
         };
         let side_tunnel_event = async {
             #[cfg(feature = "nano-side")]
@@ -7057,7 +7066,10 @@ async fn active_session(
                     #[cfg(not(feature = "nano-side"))]
                     match event {}
                 }
-                _ = rdpdr_deferred => {
+                // UNTESTED: that a backend that never defers does not wake an idle session, and that one that does is polled
+                // while the server is silent.
+                // When changing this, count the wake-ups of an idle session, and complete a request with no other traffic.
+                _ = rdpdr_deferred, if rdpdr_defers => {
                     #[cfg(feature = "rdpdr")]
                     let outgoing = poll_deferred_rdpdr_output(&mut active_stage)?;
                     #[cfg(not(feature = "rdpdr"))]
