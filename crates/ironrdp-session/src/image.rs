@@ -32,6 +32,8 @@ pub struct DecodedImage {
     /// Whether to show pointer or not
     show_pointer: bool,
     /// Whether pointer is visible on the screen or its sprite is currently out of bounds
+    ///
+    /// INVARIANT: while this is `false`, the image holds no pixel of the pointer.
     pointer_visible_on_screen: bool,
 
     width: u16,
@@ -280,8 +282,8 @@ impl DecodedImage {
     }
 
     fn apply_pointer_layer(&mut self, layer: PointerLayer) -> SessionResult<Option<InclusiveRectangle>> {
-        // The pointer is not hidden but outside the screen, so there is nothing to draw.
-        // Its background was restored when it left, and updates may have drawn there since.
+        // There is nothing to draw for a pointer outside the screen, and nothing to restore: the image holds none of it,
+        // and updates may have drawn where it left.
         if !self.pointer_visible_on_screen {
             return Ok(None);
         }
