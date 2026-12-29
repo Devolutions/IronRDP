@@ -58,8 +58,7 @@ fn push(session: &Session, samples: &[u8]) -> Option<bool> {
 
 // oracle: spec MS-RDPEAI §3.2.5.1 and §3.2.5.2 (the client's messages and their order)
 // oracle: reference web-client/iron-remote-desktop-rdp/src/main.ts (the name `audio_input_data`)
-// oracle: reference web-client/iron-remote-desktop-rdp/README.md, Microphone (`false` once no capture is open)
-// oracle: mutant the callback not called, or called without its message
+// oracle: mutant the callback not called, or called without its message, or audio taken once no capture is open
 #[wasm_bindgen_test]
 async fn audio_goes_from_the_page_to_a_server_that_opens_the_microphone() {
     let fixture = BrowserFixture::new();

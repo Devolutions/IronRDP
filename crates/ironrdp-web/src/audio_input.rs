@@ -49,7 +49,10 @@ impl AudioInputUplink {
 struct OpenCapture {
     sink: AudioPacketSink,
     packet_size: usize,
+    /// INVARIANT: `buffer.len() < packet_size` whenever the lock is free
     buffer: Vec<u8>,
+    /// The server switched to a format that does not fit the packets, and may switch back to one that does.
+    paused: bool,
 }
 
 #[derive(Default)]
@@ -75,7 +78,7 @@ impl AudioInputSink {
     /// Queues interleaved 16-bit little-endian PCM in the negotiated format, and sends every full packet.
     ///
     /// Returns false (and drops the data) while the server has no capture open, which is normal right after it
-    /// closed the device, and while JS has not taken the current format.
+    /// closed the device, while the format does not fit its packets, and while JS has not taken the current format.
     pub(crate) fn push(&self, data: &[u8]) -> bool {
         let Ok(mut guard) = self.0.lock() else {
             return false;
@@ -83,11 +86,12 @@ impl AudioInputSink {
         if 0 < guard.untold_opens || !guard.js_has_format {
             return false;
         }
-        let Some(open) = guard.open.as_mut() else {
+        let Some(open) = guard.open.as_mut().filter(|open| !open.paused) else {
             return false;
         };
         let mut data = data;
         while !data.is_empty() {
+            // INVARIANT: open.buffer.len() < open.packet_size
             let (head, rest) = data.split_at(data.len().min(open.packet_size - open.buffer.len()));
             open.buffer.extend_from_slice(head);
             data = rest;
@@ -128,6 +132,7 @@ impl AudioInputSink {
             sink,
             packet_size,
             buffer: Vec::with_capacity(packet_size),
+            paused: false,
         });
         Some(guard.opening)
     }
@@ -147,15 +152,28 @@ impl AudioInputSink {
         };
         open.buffer.clear();
         confirm()?;
+        open.paused = false;
         guard.untold_opens += 1;
         Ok(true)
     }
 
-    /// Ends the capture if it is still the one `opening` started, and returns whether it did.
+    /// Stops the capture until the next [`change_format`](Self::change_format) if it is still the one `opening`
+    /// started, and returns whether it was running.
+    fn pause(&self, opening: usize) -> bool {
+        self.0.lock().is_ok_and(|mut guard| {
+            guard.opening == opening
+                && guard
+                    .open
+                    .as_mut()
+                    .is_some_and(|open| !core::mem::replace(&mut open.paused, true))
+        })
+    }
+
+    /// Ends the capture if it is still the one `opening` started, and returns whether it was running.
     fn close(&self, opening: usize) -> bool {
         self.0
             .lock()
-            .is_ok_and(|mut guard| guard.opening == opening && guard.open.take().is_some())
+            .is_ok_and(|mut guard| guard.opening == opening && guard.open.take().is_some_and(|open| !open.paused))
     }
 }
 
@@ -274,13 +292,16 @@ impl RdpeaiCaptureHandler for WasmCaptureBackend {
         {
             self.send_open(encode_format);
         } else {
-            // Rejecting the change would end the whole session, so only the capture stops.
+            // Rejecting the change would end the whole session, so it is confirmed all the same.
+            // A format that does not fit pauses the capture until one does; a newer channel's capture goes on.
             warn!(
                 ?encode_format,
                 packet_size, "Not capturing audio after the format change"
             );
             confirm()?;
-            self.close();
+            if self.opened.is_some_and(|opening| self.sink.pause(opening)) {
+                self.send(AudioInputMessage::Close);
+            }
         }
         Ok(true)
     }
@@ -574,30 +595,62 @@ mod tests {
         assert!(sink.push(&[0; 960]));
     }
 
-    // oracle: spec MS-RDPEAI §3.2.5.3.1 (a format change is always confirmed)
-    // oracle: mutant the change rejected, which ends the session
+    /// A channel capturing 44.1 kHz mono in packets of 441 frames, which are not whole frames of its other two formats.
+    fn mono_channel() -> ServerChannel {
+        let mono = pcm_format(1, 44_100, 16);
+        let mut channel = ServerChannel::new(vec![mono.clone(), pcm_format(2, 44_100, 16), pcm_format(2, 22_050, 16)]);
+        channel.receive_open(0, 441, mono);
+        channel.run_queue();
+        channel
+    }
+
+    // oracle: spec MS-RDPEAI §3.2.5.3.1 (a format change is always confirmed, and data in the new format follows)
+    // oracle: mutant the change rejected, which ends the session, or the capture not resumed
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
-    fn a_format_that_does_not_fit_the_packets_stops_only_the_capture() {
-        let (mut backend, mut rx, sink) = backend();
-        let (packet_sink, _packets) = collecting_sink();
-        let mono = pcm_format(1, 44_100, 16);
-        backend.open(&mono, &mono, 441 * 2, packet_sink);
-        let _ = tell_js(&mut rx, &sink);
+    fn a_format_that_does_not_fit_the_packets_stops_the_capture_until_one_does() {
+        let mut channel = mono_channel();
+        assert!(channel.sink.push(&[1; 100]));
 
-        // 882 bytes are not a whole number of stereo frames. The way back then finds the capture closed.
-        for format in [pcm_format(2, 44_100, 16), mono] {
-            let mut confirmed = 0;
-            let changed = backend.set_format_ordered(&format, 441 * 2, &mut || {
-                confirmed += 1;
-                Ok(())
-            });
-            assert!(changed.expect("accepted"));
-            assert_eq!(confirmed, 1);
-            assert!(!sink.push(&[0; 882]));
+        for (format, expected) in [(1, vec![AudioInputMessage::Close]), (2, vec![])] {
+            channel.receive(&RdpeaiPdu::FormatChange(FormatChangePdu::new(format)));
+            assert_eq!(
+                channel.run_queue(),
+                (vec![RdpeaiPdu::FormatChange(FormatChangePdu::new(format))], expected)
+            );
+            assert!(!channel.sink.push(&[2; 882]));
         }
-        assert_eq!(next_message(&mut rx), Some(AudioInputMessage::Close));
-        assert_eq!(next_message(&mut rx), None);
+
+        channel.receive(&RdpeaiPdu::FormatChange(FormatChangePdu::new(0)));
+        assert!(!channel.sink.push(&[3; 882]));
+        assert_eq!(
+            channel.run_queue(),
+            (
+                vec![RdpeaiPdu::FormatChange(FormatChangePdu::new(0))],
+                vec![AudioInputMessage::Open {
+                    sample_rate: 44_100,
+                    channels: 1
+                }]
+            )
+        );
+        assert!(channel.sink.push(&[4; 882]));
+        assert_eq!(
+            channel.run_queue().0,
+            [RdpeaiPdu::DataIncoming, RdpeaiPdu::Data(DataPdu::new(vec![4; 882]))]
+        );
+    }
+
+    // oracle: mutant a second close reported for a capture a format change had stopped, or the capture resumed
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn closing_a_stopped_capture_says_nothing_more() {
+        let mut channel = mono_channel();
+        channel.receive(&RdpeaiPdu::FormatChange(FormatChangePdu::new(1)));
+        assert_eq!(channel.run_queue().1, [AudioInputMessage::Close]);
+
+        channel.processor.close(7);
+        assert_eq!(channel.run_queue(), (vec![], vec![]));
+        assert!(!channel.sink.push(&[0; 882]));
     }
 
     // oracle: spec MS-RDPEAI §3.2.5.3.2 (all data after a Format Change PDU is in the new format) and §3.2.5.1.7 (that

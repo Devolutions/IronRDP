@@ -164,8 +164,9 @@ The callback receives these message shapes.
 | `{ type: 'close' }`                      | The capture ended; stop capturing.                                                                      |
 
 The server opens the device when a remote application starts recording, not when the session starts.
-A close message follows when the server closes the device, and when it switches to a format that does not fit its packet size.
+A close message follows when the server closes the device, and when it switches to a format that does not fit its packet size; an open message follows if it then switches to one that does.
 One also comes when the server opens the device again or renegotiates the formats; an open message follows if the new opening succeeds.
+A capture that has already stopped gets no second close message.
 No close message follows the end of the session itself; the session's end is that signal.
 
 After an open message, push interleaved 16-bit little-endian PCM, in pieces of any length, with `session.invokeExtension(audioInputData(samples))`.
