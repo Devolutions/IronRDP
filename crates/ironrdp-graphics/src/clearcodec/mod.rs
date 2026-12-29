@@ -438,6 +438,9 @@ impl<'a> Region<'a> {
                     Some(opaque::<RGBA>(blue, green, red))
                 };
                 for segment in &rlex.segments {
+                    if rows.is_full() {
+                        break;
+                    }
                     // Run: repeat start_index color for run_length pixels
                     if let Some(color) = color(segment.start_index) {
                         rows.fill(segment.run_length, color);
@@ -479,6 +482,11 @@ impl<'a> Rows<'a> {
             width: usize::from(width),
             rest: &mut [],
         }
+    }
+
+    /// Whether nothing is left to paint.
+    fn is_full(&self) -> bool {
+        self.rest.is_empty() && self.rows.len() == 0
     }
 
     /// Paints the next `count` pixels, or as many as are left.

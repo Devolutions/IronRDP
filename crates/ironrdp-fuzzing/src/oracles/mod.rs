@@ -3008,6 +3008,9 @@ pub fn nscodec_decode(data: &[u8]) {
 pub fn clearcodec_decode(data: &[u8]) {
     use ironrdp_graphics::clearcodec::ClearCodecDecoder;
 
+    // oracle: mutant that decodes in place with other colors, rows or limits than into a bitmap, or that writes outside
+    // the target.
+    // Both ways share the code that paints the layers, so this does not decide the colors themselves.
     const MARGIN: usize = 3;
     const UNTOUCHED: [u8; 4] = [0x5A; 4];
 
