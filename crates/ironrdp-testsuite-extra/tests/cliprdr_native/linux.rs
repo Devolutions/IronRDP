@@ -582,14 +582,18 @@ fn x11_applications_that_stop_reading_give_their_transfers_back() {
             }
         }
     }
-    let xclip = || -> Child {
-        ProcessCommand::new("xclip")
+    let spawn = |command: &[&str]| -> Child {
+        ProcessCommand::new(command[0])
+            .args(&command[1..])
             .args(["-selection", "clipboard", "-out"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .unwrap()
     };
+    let xclip = || spawn(&["xclip"]);
+    // Its output can be waited for, even when the transfer stalls.
+    let bounded_xclip = || spawn(&["timeout", "20", "xclip"]);
 
     let (events, receiver) = mpsc::channel();
     let mut clipboard = X11Clipboard::open(events).unwrap();
@@ -611,10 +615,10 @@ fn x11_applications_that_stop_reading_give_their_transfers_back() {
     }
     // The read is processed after the last Complete above.
     assert!(clipboard.read(TEXT).unwrap().is_none());
-    assert!(!xclip().wait_with_output().unwrap().status.success());
+    assert!(!bounded_xclip().wait_with_output().unwrap().status.success());
 
     std::thread::sleep(PASTE_TIMEOUT + Duration::from_millis(500));
-    let reader = xclip();
+    let reader = bounded_xclip();
     next_paste(&receiver).finish(Some(data.clone()));
     assert_eq!(reader.wait_with_output().unwrap().stdout, data);
     drop(stopped);
