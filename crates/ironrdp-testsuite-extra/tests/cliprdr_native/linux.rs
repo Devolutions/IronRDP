@@ -493,6 +493,68 @@ fn x11_clipboard_interoperates_with_xclip_in_both_directions() {
     assert_eq!(result.unwrap(), Some(data));
 }
 
+fn next_paste(receiver: &mpsc::Receiver<Command>) -> Transfer {
+    loop {
+        if let Command::Paste(transfer) = receiver.recv_timeout(core::time::Duration::from_secs(5)).unwrap() {
+            return transfer;
+        }
+    }
+}
+
+fn spawn_piped(command: &[&str]) -> std::process::Child {
+    std::process::Command::new(command[0])
+        .args(&command[1..])
+        .args(["-selection", "clipboard", "-out"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// Kills a process that a test stopped, also when the test fails.
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn signal(process: &std::process::Child, signal: &str) {
+    let status = std::process::Command::new("kill")
+        .args([signal, &process.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+// oracle: mutant that keeps the transfer of a closed window, whose ID the X11 server gives to the next one
+#[test]
+#[ignore = "requires a dedicated X11 display and xclip"]
+fn x11_paste_works_after_an_application_closed_during_its_own() {
+    use ironrdp_cliprdr_native::linux::x11::X11Clipboard;
+
+    let (events, receiver) = mpsc::channel();
+    let mut clipboard = X11Clipboard::open(events).unwrap();
+    clipboard.offer(&[TEXT.into()], 1).unwrap();
+    let data = vec![b'x'; 300_000];
+
+    let closed = Killed(spawn_piped(&["xclip"]));
+    let transfer = next_paste(&receiver);
+    signal(&closed.0, "-STOP");
+    transfer.finish(Some(data.clone()));
+    // The read is processed after the Complete above, so the transfer has started.
+    assert!(clipboard.read(TEXT).unwrap().is_none());
+    drop(closed);
+
+    // The X11 server gives this application the window ID of the closed one.
+    // The transfer can stall, which must not block the test.
+    let reader = spawn_piped(&["timeout", "20", "xclip"]);
+    next_paste(&receiver).finish(Some(data.clone()));
+    assert_eq!(reader.wait_with_output().unwrap().stdout, data);
+}
+
 #[test]
 fn queued_local_event_does_not_cancel_an_acknowledged_remote_selection() {
     let (mut worker, os, recorder) = worker();

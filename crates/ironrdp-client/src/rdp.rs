@@ -1730,6 +1730,8 @@ impl RdpClient {
         let mut server_redirections = 0;
         // Whether a Server Redirection PDU set up the next attempt, which then goes to its target.
         let mut just_redirected = false;
+        let mut bitmap_dumper: Option<crate::bitmap_dump::BitmapDumper> = None;
+        let mut bitmap_dump_failed = false;
 
         loop {
             if *self.close_receiver.borrow_and_update() {
@@ -2093,6 +2095,22 @@ impl RdpClient {
                 }
             }
 
+            if bitmap_dumper.is_none()
+                && !bitmap_dump_failed
+                && let Some(dump_config) = self.config.bitmap_dump()
+            {
+                match crate::bitmap_dump::BitmapDumper::new(dump_config) {
+                    Ok(dumper) => {
+                        info!(directory = %dumper.directory().display(), "Bitmap dump capture enabled");
+                        bitmap_dumper = Some(dumper);
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "Unable to initialize bitmap dumper");
+                        bitmap_dump_failed = true;
+                    }
+                }
+            }
+
             let input_keepalive_interval =
                 match (self.config.input_keepalive_interval, self.config.fake_events_interval) {
                     (Some(input_keepalive), Some(fake_events)) => Some(input_keepalive.min(fake_events)),
@@ -2105,6 +2123,7 @@ impl RdpClient {
                 self.config.rail_initial_execute.clone(),
                 &self.output_event_sender,
                 self.desktop_update_enabled,
+                &mut bitmap_dumper,
                 &mut self.input_event_receiver,
                 &mut self.clipboard_event_receiver,
                 &mut self.close_receiver,
@@ -2118,6 +2137,9 @@ impl RdpClient {
                 connection_started,
             ))
             .await;
+            if bitmap_dumper.is_none() && self.config.bitmap_dump().is_some() {
+                bitmap_dump_failed = true;
+            }
             // An iteration that ends the session, by terminating or failing, exits before the session loop delivers
             // the events dynamic channel handlers raised during it. A closed output channel leaves nobody to tell.
             let _ = self.output_event_sender.send_deferred(&mut self.close_receiver).await;
@@ -2242,6 +2264,25 @@ impl RdpClient {
                     }
 
                     break;
+                }
+            }
+        }
+
+        if let Some(dumper) = bitmap_dumper.take() {
+            match tokio::task::spawn_blocking(move || dumper.finish()).await {
+                Ok(Ok(summary)) => {
+                    info!(
+                        directory = %summary.directory.display(),
+                        frames = summary.frame_count,
+                        dropped_frames = summary.dropped_frames,
+                        "Finished bitmap dump capture",
+                    );
+                }
+                Ok(Err(error)) => {
+                    tracing::error!(%error, "Unable to finalize bitmap dump capture");
+                }
+                Err(error) => {
+                    tracing::error!(%error, "Bitmap dump finalization task failed");
                 }
             }
         }
@@ -6135,6 +6176,7 @@ async fn active_session(
     initial_rail_execute: Option<ExecutePdu>,
     output_event_sender: &crate::output_channel::OutputEventSender,
     desktop_update_enabled: bool,
+    bitmap_dumper: &mut Option<crate::bitmap_dump::BitmapDumper>,
     input_event_receiver: &mut mpsc::Receiver<RdpInputEvent>,
     clipboard_event_receiver: &mut mpsc::UnboundedReceiver<RdpInputEvent>,
     close_receiver: &mut watch::Receiver<bool>,
@@ -6156,6 +6198,7 @@ async fn active_session(
     let drawing_orders_color_depth = connection_result.drawing_orders_color_depth;
     let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
     let mut desktop_update_extent = None;
+    let mut bitmap_dump_tracker = crate::bitmap_dump::BitmapDumpTracker::new();
     // The text input area last reported to the front end, or `None` until the first report of this
     // connection, which then also clears an area the previous connection left.
     #[cfg(feature = "text-input")]
@@ -6217,6 +6260,9 @@ async fn active_session(
     let mut cleanup_interval = tokio::time::interval(Duration::from_secs(5));
     #[cfg(feature = "rdpdr")]
     let mut rdpdr_deferred_interval = tokio::time::interval(Duration::from_millis(50));
+    // The ticks missed while nothing was polled must not follow all at once.
+    #[cfg(feature = "rdpdr")]
+    rdpdr_deferred_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     // Anti-idle: track the time of the last real input and the last known mouse position so we can
     // synthesize a no-op mouse move when the session has been idle for too long. Default to the
@@ -6308,11 +6354,17 @@ async fn active_session(
                 core::future::pending::<Option<RdpInputEvent>>().await
             }
         };
+        #[cfg(feature = "rdpdr")]
+        let rdpdr_defers =
+            crate::svc_transport::with_processor(&mut active_stage, |rdpdr: &mut ironrdp_rdpdr::Rdpdr| {
+                rdpdr.defers_messages()
+            })
+            .is_some_and(|(defers, _)| defers);
+        #[cfg(not(feature = "rdpdr"))]
+        let rdpdr_defers = false;
         let rdpdr_deferred = async {
             #[cfg(feature = "rdpdr")]
             rdpdr_deferred_interval.tick().await;
-            #[cfg(not(feature = "rdpdr"))]
-            core::future::pending::<()>().await;
         };
         let side_tunnel_event = async {
             #[cfg(feature = "nano-side")]
@@ -7014,7 +7066,10 @@ async fn active_session(
                     #[cfg(not(feature = "nano-side"))]
                     match event {}
                 }
-                _ = rdpdr_deferred => {
+                // UNTESTED: that a backend that never defers does not wake an idle session, and that one that does is polled
+                // while the server is silent.
+                // When changing this, count the wake-ups of an idle session, and complete a request with no other traffic.
+                _ = rdpdr_deferred, if rdpdr_defers => {
                     #[cfg(feature = "rdpdr")]
                     let outgoing = poll_deferred_rdpdr_output(&mut active_stage)?;
                     #[cfg(not(feature = "rdpdr"))]
@@ -7297,6 +7352,7 @@ async fn active_session(
             debug!(width, height, "Graphics pipeline output reset completed");
             resize_queue.completed((width, height));
             desktop_update_extent = None;
+            bitmap_dump_tracker.reset();
             if !send_active_output_event(
                 output_event_sender,
                 RdpOutputEvent::DesktopSize(ironrdp_connector::DesktopSize { width, height }),
@@ -7319,6 +7375,7 @@ async fn active_session(
 
         let mut desktop_damage_regions = active_stage.take_damage_regions();
         let mut desktop_damage_delivered = false;
+        let mut frame_dumped = false;
         for out in iteration.outputs {
             match out {
                 ActiveStageOutput::AutoReconnectCookie(cookie) => {
@@ -7350,6 +7407,25 @@ async fn active_session(
                         NonZeroU16::new(image.width()).ok_or_else(|| ironrdp_session::general_err!("width is zero"))?;
                     let height = NonZeroU16::new(image.height())
                         .ok_or_else(|| ironrdp_session::general_err!("height is zero"))?;
+                    if !frame_dumped {
+                        frame_dumped = true;
+                        if let Some(dumper) = bitmap_dumper.as_mut() {
+                            let update_region = bitmap_dump_tracker.next_update_region(
+                                width.get(),
+                                height.get(),
+                                &desktop_damage_regions,
+                                &region,
+                            );
+                            if let Err(error) =
+                                dumper.dump_rgba_frame(width.get(), height.get(), image.data(), update_region)
+                            {
+                                tracing::error!(%error, "Disabling bitmap dumper after write failure");
+                                if let Some(dumper) = bitmap_dumper.take() {
+                                    drop(tokio::task::spawn_blocking(move || drop(dumper)));
+                                }
+                            }
+                        }
+                    }
                     if desktop_update_enabled {
                         if desktop_damage_delivered {
                             continue;
@@ -7663,6 +7739,7 @@ async fn active_session(
                             debug!(?desktop_size, "Deactivation-Reactivation Sequence completed");
                             image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
                             desktop_update_extent = None;
+                            bitmap_dump_tracker.reset();
                             resize_queue.completed((desktop_size.width, desktop_size.height));
                             if !active_stage.reactivate(
                                 connection_activation.io_channel_id(),
@@ -8100,6 +8177,7 @@ pub async fn __test_active_session(
         transport: Some(udp),
         ..Default::default()
     };
+    let mut bitmap_dumper = None;
     Box::pin(active_session(
         UpgradedFramed::new(Box::new(tcp)),
         connection,
@@ -8107,6 +8185,7 @@ pub async fn __test_active_session(
         None,
         &output,
         false,
+        &mut bitmap_dumper,
         &mut input,
         &mut channel,
         &mut close,

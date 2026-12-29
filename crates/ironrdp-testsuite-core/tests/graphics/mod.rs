@@ -5,6 +5,7 @@ mod color_conversion;
 mod dwt;
 mod dwt_extrapolate;
 mod image_processing;
+mod nscodec;
 mod progressive;
 mod progressive_upgrade;
 mod rdp6;

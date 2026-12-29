@@ -186,6 +186,7 @@ async fn run_remote_app_session(frames: Vec<Vec<u8>>, launch: Option<ExecutePdu>
         monitor_layout_callback: None,
         rail_windows_callback: Some(callback),
         rail_execute_result_callback: None,
+        canvas_resized_callback: None,
         initial_rail_execute: RefCell::new(launch),
         held_layout: HeldLayout::default(),
         stats: Rc::new(crate::stats::SessionStats::default()),

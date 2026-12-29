@@ -1106,6 +1106,7 @@ fn desktop_dimensions_are_parsed_from_rdp_file() {
     assert_eq!(config.connector().desktop_scale_factor, 125);
 }
 
+// oracle: mutant ConfigBuilder::build dropping a generic option on its way to the built Config.
 #[test]
 fn generic_builder_options_reach_connector_configuration() {
     use ironrdp::pdu::gcc::ConnectionType;
@@ -1225,6 +1226,14 @@ fn out_of_range_desktop_dimensions_fall_back_to_defaults() {
         invalid_config.connector().desktop_size.height,
         default_config.connector().desktop_size.height
     );
+}
+
+// oracle: mutant ConfigBuilder::build giving the minor platform type a default other than UNSPECIFIED.
+#[test]
+fn minor_platform_defaults_to_unspecified() {
+    let config = complete_builder().build().expect("valid configuration");
+
+    assert_eq!(config.connector().minor_platform, MinorPlatformType::UNSPECIFIED);
 }
 
 fn complete_builder() -> ConfigBuilder {

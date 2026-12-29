@@ -822,6 +822,11 @@ impl Rdpdr {
         Ok(messages)
     }
 
+    /// Whether the backend can complete requests later, so that [`Self::poll_deferred_messages`] has to be polled.
+    pub fn defers_messages(&self) -> bool {
+        self.backend.as_ref().is_some_and(|backend| backend.defers_messages())
+    }
+
     /// Drains filesystem IRP completions produced by the backend.
     pub fn poll_deferred_messages(&mut self) -> PduResult<Vec<SvcMessage>> {
         self.backend

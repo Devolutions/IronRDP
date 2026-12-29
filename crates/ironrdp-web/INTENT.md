@@ -51,6 +51,14 @@ The accepted cost is a lock on the host's clipboard for each file list that such
 
 A host's request for file contents fails at once when the page does not serve files or its callback throws, because a paste on the host waits for the answer.
 
+<a id="canvas-resized"></a>
+## Telling the page that the canvas was resized
+
+When a running session changes the size of the canvas, it calls the function given to `canvasResizedCallback`, after the canvas has its new size, because the page lays the canvas out from that size.
+When the host sets the desktop up again at the size it already has, the session does not call it.
+The session calls it whether the host or the page asked for the new size, because a resize the page asked for changes the canvas only once the host has applied it, at a size the host decides.
+When the callback throws, the session logs the error and goes on, because only the layout on the page is stale, not the picture.
+
 <a id="microphone"></a>
 ## Microphone redirection
 

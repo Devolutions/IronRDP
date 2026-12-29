@@ -238,6 +238,7 @@ pub(super) fn test_session(
         monitor_layout_callback,
         rail_windows_callback: None,
         rail_execute_result_callback: None,
+        canvas_resized_callback: None,
         initial_rail_execute: RefCell::new(None),
         held_layout: HeldLayout::default(),
         stats: Rc::new(crate::stats::SessionStats::default()),
