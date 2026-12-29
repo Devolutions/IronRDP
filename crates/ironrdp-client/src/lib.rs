@@ -307,6 +307,17 @@ pub fn __test_build_connector(
     rdp::__test_build_connector(config, auto_reconnect_cookie)
 }
 
+/// Builds the session's shared playback backend and returns its effective volume mode and control handle.
+#[cfg(all(feature = "__test", feature = "sound"))]
+#[doc(hidden)]
+pub fn __test_shared_playback_state(
+    config: &config::Config,
+    input_sender: &rdp::RdpInputSender,
+) -> (audio::VolumeMode, audio::PlaybackControl) {
+    let playback = audio::SharedPlayback::new(&config.channels.audio, input_sender.audio_control().clone());
+    (playback.volume_mode(), playback.control())
+}
+
 /// Builds the connector as [`__test_build_connector`] does, with `rdpdr_factory` building the RDPDR backends.
 #[cfg(all(feature = "__test", feature = "rdpdr"))]
 #[doc(hidden)]

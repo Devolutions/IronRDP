@@ -1,6 +1,9 @@
 use ironrdp_cfg::AudioMode;
-use ironrdp_client::__test_build_connector;
+use ironrdp_client::audio::VolumeMode;
 use ironrdp_client::config::{ConfigBuilder, Destination};
+use ironrdp_client::output_channel::output_channel;
+use ironrdp_client::rdp::RdpClient;
+use ironrdp_client::{__test_build_connector, __test_shared_playback_state};
 use ironrdp_connector::{AudioPlaybackMode, ClientConnector};
 use ironrdp_pdu::gcc::ChannelName;
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
@@ -98,4 +101,43 @@ fn sound_off_keeps_server_playback() {
     let (connector, _) = connector_without_sound(complete_builder(), AudioMode::PlayOnServer);
 
     assert_eq!(connector.config.audio_playback_mode(), AudioPlaybackMode::Server);
+}
+
+// oracle: mutant software volume mode dropped during config build or pre-run mute lost across reconnects
+#[test]
+fn software_volume_mode_and_pre_run_mute_persist_across_playback_rebuilds() {
+    let default_config = complete_builder().build().expect("valid default configuration");
+    assert_eq!(default_config.channels().audio.volume_mode, VolumeMode::Session);
+
+    let config = complete_builder()
+        .with_audio_volume_mode(VolumeMode::Software)
+        .build()
+        .expect("valid software-volume configuration");
+    assert_eq!(config.channels().audio.volume_mode, VolumeMode::Software);
+
+    let (output_tx, _output_rx) = output_channel(1);
+    let client = RdpClient::new(config.clone(), output_tx);
+    let sender = client.input_sender();
+
+    // Configure mute and gain before any connection starts (e.g. a background tab).
+    sender.set_audio_muted(true);
+    sender.set_audio_gain(0.25);
+    assert!(sender.is_audio_muted());
+    assert!((sender.audio_gain() - 0.25).abs() < 0.001);
+
+    let (first_mode, first_control) = __test_shared_playback_state(&config, &sender);
+    assert_eq!(first_mode, VolumeMode::Software);
+    assert!(first_control.is_muted());
+    assert!((first_control.gain() - 0.25).abs() < 0.001);
+
+    // Live updates reach the active backend and carry over to a rebuilt backend after reconnect.
+    sender.set_audio_muted(false);
+    sender.set_audio_gain(0.75);
+    assert!(!first_control.is_muted());
+    assert!((first_control.gain() - 0.75).abs() < 0.001);
+
+    let (rebuilt_mode, rebuilt_control) = __test_shared_playback_state(&config, &sender);
+    assert_eq!(rebuilt_mode, VolumeMode::Software);
+    assert!(!rebuilt_control.is_muted());
+    assert!((rebuilt_control.gain() - 0.75).abs() < 0.001);
 }

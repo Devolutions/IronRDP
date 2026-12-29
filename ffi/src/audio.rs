@@ -208,6 +208,7 @@ mod native {
                 let config = PlaybackConfig {
                     device: self.output_device.clone(),
                     latency: self.latency,
+                    ..PlaybackConfig::default()
                 };
                 let playback = SharedPlayback::new(self, Box::new(RdpsndBackend::with_config(config)));
                 connector.attach_static_channel(rdpsnd_with_clock(Box::new(playback.clone())));

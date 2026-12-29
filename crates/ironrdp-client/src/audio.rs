@@ -18,7 +18,7 @@ use ironrdp_rdpsnd::client::{Clock, DVC_CHANNEL_NAME, LOSSY_DVC_CHANNEL_NAME, Rd
 use ironrdp_rdpsnd::pdu::{AudioFormat, AudioFormatFlags, PitchPdu, QualityMode, VolumePdu};
 use ironrdp_rdpsnd_native::capture::CaptureConfig;
 use ironrdp_rdpsnd_native::cpal::{PlaybackConfig, RdpsndBackend};
-pub use ironrdp_rdpsnd_native::{AudioDeviceInfo, Direction, list_devices};
+pub use ironrdp_rdpsnd_native::{AudioDeviceInfo, Direction, PlaybackControl, VolumeMode, list_devices};
 use ironrdp_rdpsnd_native::{DeviceSelector, RdpeaiCaptureBackend};
 
 use crate::rdp::{RdpInputEvent, RdpInputSender};
@@ -41,11 +41,16 @@ pub struct AudioConfig {
     pub input_device: Option<String>,
     /// Audio kept buffered ahead of the output device. `None` uses the backend default (100 ms).
     pub latency: Option<Duration>,
+    /// How server volume updates are applied to playback.
+    pub volume_mode: VolumeMode,
 }
 
 impl AudioConfig {
     pub(crate) fn playback(&self) -> PlaybackConfig {
-        let mut config = PlaybackConfig::default();
+        let mut config = PlaybackConfig {
+            volume_mode: self.volume_mode,
+            ..PlaybackConfig::default()
+        };
         if let Some(device) = &self.output_device {
             config.device = DeviceSelector::parse(device);
         }
@@ -80,13 +85,23 @@ pub(crate) struct SharedPlayback {
 }
 
 impl SharedPlayback {
-    pub(crate) fn new(config: &AudioConfig) -> Self {
-        let backend = RdpsndBackend::with_config(config.playback());
+    pub(crate) fn new(config: &AudioConfig, control: PlaybackControl) -> Self {
+        let backend = RdpsndBackend::with_config(config.playback()).with_control(control);
         let formats = backend.get_formats().into();
         Self {
             backend: Arc::new(Mutex::new(backend)),
             formats,
         }
+    }
+
+    #[cfg(feature = "__test")]
+    pub(crate) fn volume_mode(&self) -> VolumeMode {
+        self.with_backend(|backend| backend.volume_mode())
+    }
+
+    #[cfg(feature = "__test")]
+    pub(crate) fn control(&self) -> PlaybackControl {
+        self.with_backend(|backend| backend.control().clone())
     }
 
     fn with_backend<T>(&self, f: impl FnOnce(&mut RdpsndBackend) -> T) -> T {

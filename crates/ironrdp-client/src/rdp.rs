@@ -966,6 +966,8 @@ pub struct RdpInputSender {
     graceful_close_sender: watch::Sender<bool>,
     #[cfg(feature = "rdpdr")]
     rdpdr_drive_hotplug_available: Arc<AtomicBool>,
+    #[cfg(feature = "sound")]
+    audio_control: crate::audio::PlaybackControl,
     session_status: Arc<SessionStatus>,
 }
 
@@ -1001,6 +1003,8 @@ impl RdpInputSender {
                 graceful_close_sender,
                 #[cfg(feature = "rdpdr")]
                 rdpdr_drive_hotplug_available: Arc::new(AtomicBool::new(false)),
+                #[cfg(feature = "sound")]
+                audio_control: crate::audio::PlaybackControl::new(),
                 session_status: Arc::default(),
             },
             input_receiver,
@@ -1188,6 +1192,44 @@ impl RdpInputSender {
     #[cfg(feature = "rdpdr")]
     fn set_rdpdr_drive_hotplug_available(&self, available: bool) {
         self.rdpdr_drive_hotplug_available.store(available, Ordering::Release);
+    }
+
+    /// Mutes or unmutes local audio playback for this session without blocking the input queue.
+    ///
+    /// May be called before [`RdpClient::run`] starts; the state persists across reconnections.
+    #[cfg(feature = "sound")]
+    pub fn set_audio_muted(&self, muted: bool) {
+        self.audio_control.set_muted(muted);
+    }
+
+    /// Returns whether local audio playback is currently muted for this session.
+    #[cfg(feature = "sound")]
+    #[must_use]
+    pub fn is_audio_muted(&self) -> bool {
+        self.audio_control.is_muted()
+    }
+
+    /// Sets the local playback gain multiplier (`0.0` to `1.0`) for this session.
+    ///
+    /// Composes multiplicatively with the remote server's volume updates and persists across
+    /// reconnections.
+    #[cfg(feature = "sound")]
+    pub fn set_audio_gain(&self, gain: f32) {
+        self.audio_control.set_gain(gain);
+    }
+
+    /// Returns the local playback gain multiplier (`0.0` to `1.0`) for this session.
+    #[cfg(feature = "sound")]
+    #[must_use]
+    pub fn audio_gain(&self) -> f32 {
+        self.audio_control.gain()
+    }
+
+    /// Returns the lock-free playback control handle shared with this session's audio backends.
+    #[cfg(feature = "sound")]
+    #[must_use]
+    pub fn audio_control(&self) -> &crate::audio::PlaybackControl {
+        &self.audio_control
     }
 
     /// Returns whether the client holds a Server Auto-Reconnect Cookie for the current session.
@@ -3707,7 +3749,8 @@ fn build_connector(
     // Audio output: one backend for the static RDPSND channel and the AUDIO_PLAYBACK_DVC channels.
     // INVARIANT: `playback` is `Some` exactly when `audio_playback` holds.
     #[cfg(feature = "sound")]
-    let playback = audio_playback.then(|| crate::audio::SharedPlayback::new(&config.channels.audio));
+    let playback = audio_playback
+        .then(|| crate::audio::SharedPlayback::new(&config.channels.audio, input_sender.audio_control().clone()));
     #[cfg(feature = "sound")]
     if let Some(playback) = &playback {
         drdynvc = crate::audio::attach_playback(drdynvc, playback, config.audio_quality_mode.into_rdpsnd());

@@ -71,9 +71,12 @@ pub(crate) fn attach(
     if playback {
         let output = redirection.clone();
         let playback_config = audio.playback();
+        let control = input_sender.audio_control().clone();
         drdynvc = drdynvc.with_dynamic_channel_factory(ironrdp_rdpaudio::output::CHANNEL_NAME, move || {
             output
-                .output_data_channel(Box::new(RdpsndBackend::with_config(playback_config.clone())))
+                .output_data_channel(Box::new(
+                    RdpsndBackend::with_config(playback_config.clone()).with_control(control.clone()),
+                ))
                 .with_quality_mode(quality_mode)
                 .with_clock(crate::audio::clock())
         });

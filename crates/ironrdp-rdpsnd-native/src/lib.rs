@@ -19,6 +19,7 @@ mod session_volume;
 
 #[cfg(feature = "capture")]
 pub use capture::{CaptureStopSignal, RdpeaiCaptureBackend, is_pcm_capture_format, take_capture_packets};
+pub use cpal::{PlaybackControl, VolumeMode};
 pub use device::{AudioDeviceInfo, DeviceSelector, Direction, list_devices};
 pub use error::{RdpsndNativeError, RdpsndNativeErrorKind, RdpsndNativeResult};
 #[cfg(feature = "__test")]
