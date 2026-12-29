@@ -6575,7 +6575,8 @@ async fn closing_the_session_stops_the_udp_setup() {
     with_udp_setup_session(|mut session| async move {
         session.pass_request.send_replace(true);
         session.connected().await;
-        let client_address = session.udp_attempt().await;
+        // The client binds all addresses, and Windows only refuses the port to a socket that does the same.
+        let client_address = (Ipv4Addr::UNSPECIFIED, session.udp_attempt().await.port());
         let held = std::net::UdpSocket::bind(client_address).expect_err("the setup holds its socket");
         assert_eq!(held.kind(), std::io::ErrorKind::AddrInUse);
 
