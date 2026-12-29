@@ -14,6 +14,18 @@ const IRONRDP_WEB_PACKAGE_JS_PATH: &str = "./crates/ironrdp-web/pkg/ironrdp_web.
 const IRONRDP_WEB_REPLAY_PATH: &str = "./crates/ironrdp-web-replay";
 const IRONRDP_WEB_REPLAY_PACKAGE_JS_PATH: &str = "./crates/ironrdp-web-replay/pkg/ironrdp_web_replay.js";
 
+/// Builds the web client for size, except for `ironrdp-graphics` and `ironrdp-egfx` with their loops over pixels.
+///
+/// These settings are not in `RUSTFLAGS`, because an `opt-level` there overrides the profile of every crate.
+const IRONRDP_WEB_RELEASE_CONFIG: &[&str] = &[
+    "--config",
+    r#"profile.release.opt-level="s""#,
+    "--config",
+    "profile.release.package.ironrdp-graphics.opt-level=3",
+    "--config",
+    "profile.release.package.ironrdp-egfx.opt-level=3",
+];
+
 /// Patch wasm-pack's generated JS to use a Vite-compatible import for the `.wasm` file.
 ///
 /// wasm-pack emits `new URL('<name>_bg.wasm', import.meta.url)`.
@@ -32,12 +44,18 @@ fn patch_vite_wasm_url(js_path: &std::path::Path, wasm_filename: &str) -> anyhow
     Ok(())
 }
 
-fn build_wasm_pack(sh: &Shell, crate_path: &str, wasm_pack_dev: bool, release_rustflags: &str) -> anyhow::Result<()> {
+fn build_wasm_pack(
+    sh: &Shell,
+    crate_path: &str,
+    wasm_pack_dev: bool,
+    release_rustflags: &str,
+    release_config: &[&str],
+) -> anyhow::Result<()> {
     if wasm_pack_dev {
         run_cmd_in!(sh, crate_path, "wasm-pack build --dev --target web")?;
     } else {
         let _env_guard = sh.push_env("RUSTFLAGS", release_rustflags);
-        run_cmd_in!(sh, crate_path, "wasm-pack build --target web")?;
+        run_cmd_in!(sh, crate_path, "wasm-pack build --target web -- {release_config...}")?;
     }
 
     Ok(())
@@ -95,11 +113,16 @@ pub fn run(sh: &Shell) -> anyhow::Result<()> {
 }
 
 pub fn build(sh: &Shell, wasm_pack_dev: bool) -> anyhow::Result<()> {
+    // UNTESTED: The flags hold no `opt-level`, which would override `IRONRDP_WEB_RELEASE_CONFIG` without an error.
+    // No check in a pull request makes this release build.
+    // When changing the flags or the settings, look for `opt-level=3` on both crates in the output of
+    // `CARGO_TERM_VERBOSE=true cargo xtask web build`.
     build_wasm_pack(
         sh,
         IRONRDP_WEB_PATH,
         wasm_pack_dev,
-        "-Ctarget-feature=+simd128,+bulk-memory --cfg getrandom_backend=\"wasm_js\" -Copt-level=s -Ccodegen-units=1 -Cllvm-args=-enable-dfa-jump-thread",
+        "-Ctarget-feature=+simd128,+bulk-memory --cfg getrandom_backend=\"wasm_js\" -Ccodegen-units=1 -Cllvm-args=-enable-dfa-jump-thread",
+        IRONRDP_WEB_RELEASE_CONFIG,
     )?;
 
     let ironrdp_web_js_file_path = sh.current_dir().join(IRONRDP_WEB_PACKAGE_JS_PATH);
@@ -118,6 +141,7 @@ pub fn build_replay(sh: &Shell, wasm_pack_dev: bool) -> anyhow::Result<()> {
         IRONRDP_WEB_REPLAY_PATH,
         wasm_pack_dev,
         "-Ctarget-feature=+simd128,+bulk-memory --cfg getrandom_backend=\"wasm_js\"",
+        &[],
     )?;
 
     let js_path = sh.current_dir().join(IRONRDP_WEB_REPLAY_PACKAGE_JS_PATH);
