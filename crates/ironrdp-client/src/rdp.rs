@@ -1422,6 +1422,13 @@ impl ResizeQueue {
         });
     }
 
+    /// Gives the server the full time to answer from now on.
+    fn restart_deadline(&mut self) {
+        if let Some(sent) = &mut self.in_flight {
+            sent.deadline = tokio::time::Instant::now() + DISPLAY_CONTROL_READY_TIMEOUT;
+        }
+    }
+
     fn completed(&mut self, desktop_size: (u16, u16)) {
         self.confirmed_layout.take_if(|last| !last.matches_size(desktop_size));
         let Some(sent) = self.in_flight.take() else {
@@ -6147,6 +6154,8 @@ async fn active_session(
 ) -> SessionResult<RdpControlFlow> {
     let (mut reader, writer) = split_tokio_framed(framed);
     // Standard RDP security can encrypt frames with a stream cipher.
+    // UNTESTED: that these frames keep their order, without which the server cannot decrypt them.
+    // When changing this, send a large clipboard message and input in a session with standard RDP security.
     let mut writer = SessionWriter::new(writer, !connection_result.selected_protocol.is_standard_rdp_security());
     let desktop_size = connection_result.desktop_size;
     let multitransport_soft_sync = connection_result.multitransport_soft_sync();
@@ -6170,10 +6179,11 @@ async fn active_session(
     #[cfg(feature = "rdsext")]
     let mut pending_layout = crate::rdsext::PendingLayout::default();
 
-    #[cfg(feature = "udp")]
-    let mut channel_before_tunnel = connection_result
+    let dynamic_channels_id = connection_result
         .static_channels
         .get_channel_id_by_type::<ironrdp_dvc::DrdynvcClient>();
+    #[cfg(feature = "udp")]
+    let mut channel_before_tunnel = dynamic_channels_id;
 
     // We retain the factory to drive the Deactivation-Reactivation Sequence locally.
     let activation_factory = connection_result.activation_factory;
@@ -6273,6 +6283,12 @@ async fn active_session(
     let disconnect_reason = 'outer: loop {
         let shutting_down = graceful_shutdown_sent && initial_outputs.is_none();
         let framebuffer_size = (image.width(), image.height());
+        // UNTESTED: that a resize request waiting behind other data of its channel does not time out, which would
+        // reconnect a healthy session.
+        // When changing this, resize during an upload over a dynamic channel that takes longer than the timeout.
+        if dynamic_channels_id.is_some_and(|id| writer.is_queued(id)) {
+            resize_queue.restart_deadline();
+        }
         let resize_deadline = resize_queue.deadline();
         let input_batch_deadline = input_batcher.deadline();
         #[cfg(feature = "video")]
@@ -7348,7 +7364,7 @@ async fn active_session(
 
         let mut desktop_damage_regions = active_stage.take_damage_regions();
         let mut desktop_damage_delivered = false;
-        for out in iteration.outputs {
+        for (index, out) in iteration.outputs.into_iter().enumerate() {
             match out {
                 ActiveStageOutput::AutoReconnectCookie(cookie) => {
                     *auto_reconnect_cookie = Some(cookie);
@@ -7362,7 +7378,19 @@ async fn active_session(
                     return Ok(RdpControlFlow::ServerRedirection(redirection));
                 }
                 ActiveStageOutput::ResponseFrame(frame) => {
-                    let Some(result) = cancelable_operation(writer.send(frame), close_receiver).await else {
+                    let send = async {
+                        // The dynamic channel frames come first, and what follows them can depend on them.
+                        // UNTESTED: that a RAIL update does not overtake the resize it belongs to.
+                        // When changing this, resize a RemoteApp session during an upload over a dynamic channel.
+                        if 0 < dvc_frames
+                            && dvc_frames <= index
+                            && let Some(id) = dynamic_channels_id
+                        {
+                            writer.finish_channel(id).await?;
+                        }
+                        writer.send(frame).await
+                    };
+                    let Some(result) = cancelable_operation(send, close_receiver).await else {
                         return Ok(RdpControlFlow::TerminatedGracefully(
                             GracefulDisconnectReason::UserInitiated,
                         ));

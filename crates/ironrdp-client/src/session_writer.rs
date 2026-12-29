@@ -97,11 +97,16 @@ where
         Ok(())
     }
 
+    /// Whether something is queued for the channel `id`.
+    pub(crate) fn is_queued(&self, id: u16) -> bool {
+        self.bulk.iter().any(|channel| channel.id == id)
+    }
+
     /// Sends everything queued for the channel `id`. Other channels keep taking turns meanwhile.
     ///
     /// This method is cancellation safe, as [`Self::send_bulk`] is.
     pub(crate) async fn finish_channel(&mut self, id: u16) -> io::Result<()> {
-        while self.bulk.iter().any(|channel| channel.id == id) {
+        while self.is_queued(id) {
             self.send_bulk().await?;
         }
         self.framed.get_inner_mut().0.flush().await

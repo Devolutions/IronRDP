@@ -426,8 +426,7 @@ async fn closing_the_window_abandons_a_message_between_pdus() {
     assert!(matches!(ended, Some(Ok(true))), "{ended:?}");
 }
 
-// oracle: contract of the session loop. Losing the connection is a transport failure, which the client reconnects
-// after, and neither a user's close nor an error that ends the session.
+// oracle: mutant that reports a lost connection as closed by the user, or as an error that ends the session
 #[tokio::test]
 async fn losing_the_connection_in_the_middle_of_a_message_is_a_transport_failure() {
     let ended = with_session(connection(), async |mut peer, sender| {
