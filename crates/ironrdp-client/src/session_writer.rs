@@ -149,6 +149,8 @@ where
     ///
     /// This method is cancellation safe, as [`AsyncWriteExt::write`] either writes or reports nothing.
     /// It offers the same bytes again after a cancellation, which TLS backends that already encrypted them rely on.
+    // UNTESTED: that the bytes are the same, without which such a backend fails or corrupts the stream.
+    // When changing this, interrupt a large clipboard message with input over TLS.
     async fn write_turn(&mut self) -> io::Result<()> {
         let Some(channel) = self.bulk.front_mut() else {
             return Ok(());

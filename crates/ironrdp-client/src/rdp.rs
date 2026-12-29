@@ -1357,6 +1357,8 @@ struct TimedResizeRequest {
 struct InFlightResize {
     request: ResizeRequest,
     deadline: tokio::time::Instant,
+    /// Whether the request can still wait behind other data of its channel.
+    unsent: bool,
     /// Desktop size when the request was sent.
     from_size: (u16, u16),
 }
@@ -1418,13 +1420,15 @@ impl ResizeQueue {
         self.in_flight = Some(InFlightResize {
             request,
             deadline: tokio::time::Instant::now() + DISPLAY_CONTROL_READY_TIMEOUT,
+            unsent: true,
             from_size: desktop_size,
         });
     }
 
-    /// Gives the server the full time to answer from now on.
-    fn restart_deadline(&mut self) {
-        if let Some(sent) = &mut self.in_flight {
+    /// Gives the server the full time to answer once the request no longer waits behind other data.
+    fn track_sending(&mut self, channel_is_queued: bool) {
+        if let Some(sent) = self.in_flight.as_mut().filter(|sent| sent.unsent) {
+            sent.unsent = channel_is_queued;
             sent.deadline = tokio::time::Instant::now() + DISPLAY_CONTROL_READY_TIMEOUT;
         }
     }
@@ -6286,9 +6290,7 @@ async fn active_session(
         // UNTESTED: that a resize request waiting behind other data of its channel does not time out, which would
         // reconnect a healthy session.
         // When changing this, resize during an upload over a dynamic channel that takes longer than the timeout.
-        if dynamic_channels_id.is_some_and(|id| writer.is_queued(id)) {
-            resize_queue.restart_deadline();
-        }
+        resize_queue.track_sending(dynamic_channels_id.is_some_and(|id| writer.is_queued(id)));
         let resize_deadline = resize_queue.deadline();
         let input_batch_deadline = input_batcher.deadline();
         #[cfg(feature = "video")]
