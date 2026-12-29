@@ -605,7 +605,7 @@ mod tests {
     }
 
     // oracle: spec MS-RDPEAI §3.2.5.3.1 (a format change is always confirmed, and data in the new format follows)
-    // oracle: mutant the change rejected, which ends the session, or the capture not resumed
+    // oracle: intent crates/ironrdp-web/INTENT.md §microphone-format
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_format_that_does_not_fit_the_packets_stops_the_capture_until_one_does() {
@@ -769,7 +769,7 @@ mod tests {
         }
     }
 
-    // oracle: mutant a channel's close ending the capture another channel opened since
+    // oracle: intent crates/ironrdp-web/INTENT.md §microphone
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn closing_an_older_channel_leaves_the_newer_capture() {
@@ -784,7 +784,7 @@ mod tests {
         assert_eq!(next_message(&mut overlap.rx), Some(AudioInputMessage::Close));
     }
 
-    // oracle: mutant a channel's format change reaching the capture another channel opened since
+    // oracle: intent crates/ironrdp-web/INTENT.md §microphone
     // oracle: spec MS-RDPEAI §3.2.5.3.1 (a format change is always confirmed)
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]

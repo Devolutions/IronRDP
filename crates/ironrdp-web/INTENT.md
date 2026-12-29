@@ -6,6 +6,25 @@ When the page asks for it and the host offers a usable format, the reply lists t
 When the host offers none, the session plays PCM: the page asked for fewer bytes, not for silence.
 The page receives PCM either way, so a player needs no change to use it.
 
+<a id="microphone"></a>
+## Microphone redirection
+
+Without an audio input callback, the session does not advertise audio capture, so the host offers no remote microphone.
+Nothing would capture for it, and a remote application would record silence.
+
+When the host opens the microphone again before it has closed an earlier opening, only the newest opening gets audio, because the page captures in one format at a time.
+The earlier opening stays silent even once the newest has closed, because by then the page has been told to stop.
+
+<a id="microphone-format"></a>
+## Microphone data before the page has the format
+
+Audio the page pushes before its callback has taken the latest format, the first one included, is dropped, not sent.
+The client has confirmed that format to the host by then, so the host would play audio in any other at the wrong speed.
+A callback that throws has not taken the format, so audio stays dropped until it takes a later one.
+
+When the host changes to a format whose frames do not divide its packets evenly, the client confirms the change as it does any other, and only the capture stops, until the host changes to a format that fits.
+Refusing the change would end the whole session.
+
 <a id="drive-callback"></a>
 ## Drive request callback
 
@@ -58,16 +77,3 @@ When a running session changes the size of the canvas, it calls the function giv
 When the host sets the desktop up again at the size it already has, the session does not call it.
 The session calls it whether the host or the page asked for the new size, because a resize the page asked for changes the canvas only once the host has applied it, at a size the host decides.
 When the callback throws, the session logs the error and goes on, because only the layout on the page is stale, not the picture.
-
-<a id="microphone"></a>
-## Microphone redirection
-
-Without an audio input callback, the session does not advertise audio capture, so the host offers no remote microphone.
-Nothing would capture for it, and a remote application would record silence.
-
-<a id="microphone-format"></a>
-## Microphone data before the page has the format
-
-Audio the page pushes before its callback has taken the latest format, the first one included, is dropped, not sent.
-The client has confirmed that format to the host by then, so the host would play audio in any other at the wrong speed.
-A callback that throws has not taken the format, so audio stays dropped until it takes a later one.
