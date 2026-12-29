@@ -6,16 +6,18 @@
 //! Most tests use a multithreaded runtime.
 //! A dedicated test also covers the current-thread runtime used by ActiveX workers.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::net::SocketAddr;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
+use std::io;
 use std::sync::Arc;
 
 use ironrdp_rdpemt::{SubHeaderType, TunnelConfig, TunnelSubHeader};
 use ironrdp_rdpeudp::pdu::UdpVersion;
 use ironrdp_rdpeudp::{ConnectionConfig, MonotonicInstant, RdpeudpConnection};
 use ironrdp_rdpeudp_tokio::{
-    MultitransportBootstrap, TunnelMessage, UdpAcceptConfig, UdpTlsConfig, UdpTransport, UdpTransportConfig,
-    accept_udp, connect_udp,
+    DatagramIo, MultitransportBootstrap, TunnelMessage, UdpAcceptConfig, UdpTlsConfig, UdpTransport,
+    UdpTransportConfig, accept_udp, connect_udp, connect_udp_with_datagram_io,
 };
 use ironrdp_tls::{CertificateValidation, CertificateValidationCallback};
 use tokio::net::UdpSocket;
@@ -684,7 +686,7 @@ async fn failed_reconnect_clears_the_transport_from_an_earlier_success() {
     server_handle.await.expect("server join").expect("server accept_udp");
 
     // Reconnect against a closed loopback port nothing is listening on.
-    let unreachable_addr: core::net::SocketAddr = "127.0.0.1:1".parse().expect("valid loopback address");
+    let unreachable_addr: SocketAddr = "127.0.0.1:1".parse().expect("valid loopback address");
     let result = bootstrap
         .connect(
             unreachable_addr,
@@ -702,5 +704,138 @@ async fn failed_reconnect_clears_the_transport_from_an_earlier_success() {
     assert!(
         bootstrap.take_transport().is_none(),
         "take_transport() must not hand back the stale transport"
+    );
+}
+
+/// The route from the client's computer to the server, which can be lost, as when Wi-Fi goes down.
+struct Route {
+    /// How many datagrams can still leave.
+    sends_left: AtomicUsize,
+    /// How many datagrams did not leave.
+    lost: AtomicUsize,
+    /// Whether the next read reports the loss.
+    /// A socket does so once.
+    read_fails: AtomicBool,
+}
+
+impl Route {
+    fn new(sends_left: usize) -> Arc<Self> {
+        Arc::new(Self {
+            sends_left: AtomicUsize::new(sends_left),
+            lost: AtomicUsize::new(0),
+            read_fails: AtomicBool::new(false),
+        })
+    }
+}
+
+struct RoutedSocket {
+    socket: UdpSocket,
+    route: Arc<Route>,
+}
+
+impl DatagramIo for RoutedSocket {
+    fn local_addr(&self) -> Option<SocketAddr> {
+        self.socket.local_addr().ok()
+    }
+
+    fn peer_addr(&self) -> Option<SocketAddr> {
+        self.socket.peer_addr().ok()
+    }
+
+    async fn send(&self, buf: &[u8]) -> io::Result<usize> {
+        let taken = self
+            .route
+            .sends_left
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1));
+        if taken.is_err() {
+            self.route.lost.fetch_add(1, Ordering::SeqCst);
+            return Err(io::ErrorKind::NetworkUnreachable.into());
+        }
+        self.socket.send(buf).await
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.route.read_fails.swap(false, Ordering::SeqCst) {
+            return Err(io::ErrorKind::HostUnreachable.into());
+        }
+        self.socket.recv(buf).await
+    }
+}
+
+/// Connects a client that sends and receives through `link` to a new server on `server_socket`.
+async fn connect_through(
+    server_socket: UdpSocket,
+    link: impl DatagramIo,
+) -> (
+    Result<UdpTransport, ironrdp_rdpeudp_tokio::UdpTransportError>,
+    tokio::task::JoinHandle<Result<UdpTransport, ironrdp_rdpeudp_tokio::UdpTransportError>>,
+) {
+    let server_addr = server_socket.local_addr().unwrap();
+    let server = tokio::spawn(accept_udp(
+        server_socket,
+        UdpAcceptConfig {
+            tls_config: test_tls_server_config(),
+            tunnel_config: test_tunnel_config(),
+            connection_config: ConnectionConfig::default(),
+            accept_timeout: Duration::from_secs(10),
+        },
+    ));
+    let config = UdpTransportConfig::new(server_addr, "localhost".into(), test_tunnel_config());
+    (connect_udp_with_datagram_io(config, link).await, server)
+}
+
+async fn connect_over(
+    route: &Arc<Route>,
+) -> (
+    Result<UdpTransport, ironrdp_rdpeudp_tokio::UdpTransportError>,
+    tokio::task::JoinHandle<Result<UdpTransport, ironrdp_rdpeudp_tokio::UdpTransportError>>,
+) {
+    let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.connect(server_socket.local_addr().unwrap()).await.unwrap();
+    let route = Arc::clone(route);
+    connect_through(server_socket, RoutedSocket { socket, route }).await
+}
+
+// oracle: spec RFC 1122 §4.2.3.9 (an unreachable network or host must not end an established connection)
+#[tokio::test]
+async fn losing_the_local_network_only_loses_datagrams() {
+    let route = Route::new(usize::MAX);
+    let (client, server) = connect_over(&route).await;
+    let (client, mut server) = (client.unwrap(), server.await.unwrap().unwrap());
+
+    route.sends_left.store(0, Ordering::SeqCst);
+    route.read_fails.store(true, Ordering::SeqCst);
+    client.send(b"sent during the outage".to_vec()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while route.lost.load(Ordering::SeqCst) < 3 || route.read_fails.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the client keeps retransmitting");
+
+    route.sends_left.store(usize::MAX, Ordering::SeqCst);
+    let received = tokio::time::timeout(Duration::from_secs(20), server.recv())
+        .await
+        .expect("the data is sent again");
+    assert_eq!(received.as_deref(), Some(b"sent during the outage".as_slice()));
+    assert!(client.is_alive());
+}
+
+// oracle: mutant that also waits for a route during the handshake, which delays the fallback to TCP
+#[rstest::rstest]
+#[case::syn(0)]
+#[case::final_ack(1)]
+#[tokio::test]
+async fn a_handshake_without_a_route_fails_at_once(#[case] sends: usize) {
+    let (client, server) = tokio::time::timeout(Duration::from_secs(5), connect_over(&Route::new(sends)))
+        .await
+        .expect("well before the handshake and TLS timeouts");
+    server.abort();
+    let error = client.err().expect("the connection cannot be set up");
+    assert!(
+        matches!(error.kind(), ironrdp_rdpeudp_tokio::UdpTransportErrorKind::Handshake(_)),
+        "{error}"
     );
 }

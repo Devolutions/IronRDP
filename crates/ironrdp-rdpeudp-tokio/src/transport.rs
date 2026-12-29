@@ -634,6 +634,7 @@ pub async fn connect_udp_with_socket(
     connect_udp_with_datagram_io(config, socket).await
 }
 
+#[cfg_attr(feature = "__test", visibility::make(pub))]
 pub(crate) async fn connect_udp_with_datagram_io<S: DatagramIo>(
     config: UdpTransportConfig,
     socket: S,

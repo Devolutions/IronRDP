@@ -26,6 +26,7 @@ use tracing::{debug, info, trace};
 use crate::error::{DriverError, DriverErrorExt as _, DriverErrorKind};
 use crate::stream::SharedIo;
 
+#[cfg_attr(feature = "__test", visibility::make(pub))]
 pub(crate) trait DatagramIo: Send + Sync + 'static {
     fn local_addr(&self) -> Option<SocketAddr>;
     fn peer_addr(&self) -> Option<SocketAddr>;
@@ -312,10 +313,12 @@ impl<S: DatagramIo> Driver<S> {
     /// These errors are transient ([RFC 1122] section 4.2.3.9, "ICMP Messages") and say nothing about the peer, so an
     /// established connection treats the datagram as lost.
     /// Its retransmission timer sends the data again, and its idle timeout ends a path that stays down.
+    /// An ICE connection only reports the text of such an error, so there it still ends the connection.
     ///
     /// [RFC 1122]: https://www.rfc-editor.org/rfc/rfc1122#section-4.2.3.9
     fn lost_on_the_path(&self, error: &io::Error) -> bool {
-        let lost = self.conn.is_established()
+        // The acknowledgment that ends the handshake still belongs to it: until it is sent, falling back must not wait.
+        let lost = self.connected_signaled
             && matches!(
                 error.kind(),
                 io::ErrorKind::NetworkUnreachable
@@ -635,72 +638,6 @@ mod tests {
     use ironrdp_rdpeudp::RdpeudpErrorExt as _;
 
     use super::*;
-
-    /// A link without a route for its first three sends, whose pending socket error the first read reports.
-    #[derive(Default)]
-    struct NoRoute {
-        writes: core::sync::atomic::AtomicUsize,
-        reads: core::sync::atomic::AtomicUsize,
-        sent: Notify,
-    }
-
-    impl DatagramIo for Arc<NoRoute> {
-        fn local_addr(&self) -> Option<SocketAddr> {
-            None
-        }
-
-        fn peer_addr(&self) -> Option<SocketAddr> {
-            None
-        }
-
-        async fn send(&self, buf: &[u8]) -> io::Result<usize> {
-            if self.writes.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 3 {
-                return Err(io::ErrorKind::NetworkUnreachable.into());
-            }
-            self.sent.notify_one();
-            Ok(buf.len())
-        }
-
-        async fn recv(&self, _: &mut [u8]) -> io::Result<usize> {
-            match self.reads.fetch_add(1, core::sync::atomic::Ordering::Relaxed) {
-                0 => Err(io::ErrorKind::HostUnreachable.into()),
-                _ => core::future::pending().await,
-            }
-        }
-    }
-
-    // oracle: spec RFC 1122 section 4.2.3.9 (an unreachable network or host must not end an established connection)
-    #[tokio::test]
-    async fn an_outage_of_the_local_network_only_loses_datagrams() {
-        let make_driver = |link, conn| {
-            Driver::new(
-                link,
-                conn,
-                Arc::new(Mutex::new(SharedIo::new())),
-                Arc::new(Notify::new()),
-            )
-        };
-
-        // Falling back to TCP must not wait for a handshake that cannot leave this computer.
-        let syn = RdpeudpConnection::connect(test_connection_config(), Clock::new().now()).unwrap();
-        make_driver(Arc::new(NoRoute::default()), syn)
-            .drain_transmits()
-            .await
-            .expect_err("fail fast on the SYN");
-
-        let link = Arc::new(NoRoute::default());
-        let mut established = make_driver(Arc::clone(&link), established_client_connection());
-        established.queue_write(vec![7; 128]).unwrap();
-        // The retransmission timer sends the data again until it leaves this computer.
-        tokio::time::timeout(Duration::from_secs(20), async {
-            tokio::select! {
-                result = established.run_to_completion() => panic!("the outage ended the connection: {result:?}"),
-                () = link.sent.notified() => {}
-            }
-        })
-        .await
-        .expect("the data was sent again");
-    }
 
     #[tokio::test]
     async fn driver_sends_initial_syn() {
