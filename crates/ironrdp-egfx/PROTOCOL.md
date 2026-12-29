@@ -136,7 +136,7 @@ Its `bitmapData` payload (`RDPGFX_HEVC_BITMAP_STREAM`) has the following layout:
 - `CapabilitySet::V11_1`, `V11_2`, `V11_3`, and `V11_5` carry `CapabilitiesV11Flags`, retaining any unknown flag bits on decode.
 - `CapabilitySet::V12_1` and `CapabilitySet::V12_2` carry the two contexts as `Guid`s.
   Version 11.4 and version 12.3 decode as `RawCapabilitySet` only.
-- `Codec1Type::Hevc420` (`0x0010`) and `Codec1Type::Hevc444` (`0x0012`), `split_annex_b_nal_sizes`, `encode_hevc_bitmap_stream`, and `GraphicsPipelineServer::try_send_hevc420_frame` / `send_hevc420_frame` encode and queue HEVC 4:2:0 frames when a handler opts into version 11.2 or later with `HEVC_ENABLE`.
+- `Codec1Type::Hevc420` (`0x0010`) and `Codec1Type::Hevc444` (`0x0012`), `split_annex_b_nal_sizes`, `encode_hevc_bitmap_stream`, `GraphicsPipelineServer::try_send_hevc420_frame` / `send_hevc420_frame`, and `GraphicsPipelineServer::try_send_hevc444_frame` / `send_hevc444_frame` encode and queue HEVC 4:2:0 and HEVC 4:4:4 frames when a handler opts into version 11.2+ with `HEVC_ENABLE` (and version 11.5 with `HEVC_ENABLE | HEVC_I444` for 4:4:4).
 - `GraphicsPipelineClient::with_extended_capabilities` adds extended sets, filtered like the counted ones; none are sent by default.
   A confirmed 12.1 or 12.2 turns AVC420 and AVC444 on and keeps the regular cache size.
   The client forwards incoming `Hevc420` and `Hevc444` `WireToSurface1` PDUs to `GfxHandler::on_unhandled_pdu`.

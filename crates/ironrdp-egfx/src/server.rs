@@ -957,6 +957,8 @@ pub enum FrameSubmissionError {
     Avc444Unsupported,
     /// The negotiated client capability does not include HEVC420.
     Hevc420Unsupported,
+    /// The negotiated client capability does not include HEVC444.
+    Hevc444Unsupported,
     /// The acknowledgement window is full.
     Backpressured {
         frames_in_flight: u32,
@@ -977,6 +979,7 @@ impl core::fmt::Display for FrameSubmissionError {
             Self::Avc420Unsupported => f.write_str("AVC420 is not supported by the client"),
             Self::Avc444Unsupported => f.write_str("AVC444 is not supported by the client"),
             Self::Hevc420Unsupported => f.write_str("HEVC420 is not supported by the client"),
+            Self::Hevc444Unsupported => f.write_str("HEVC444 is not supported by the client"),
             Self::Backpressured {
                 frames_in_flight,
                 max_frames_in_flight,
@@ -1053,7 +1056,6 @@ pub struct CodecCapabilities {
     /// HEVC420 (H.265 4:2:0) is available (`V11_2` and later with [`CapabilitiesV11Flags::HEVC_ENABLE`]).
     pub hevc420: bool,
     /// HEVC444 (H.265 4:4:4) is available (`V11_5` with `HEVC_ENABLE | HEVC_I444`).
-    // UNTESTED: No live client or wire test exercises HEVC 4:4:4 frames; only the capability flag bit is modeled.
     pub hevc444: bool,
     /// Whether `RDPGFX_HEVC_BITMAP_STREAM` includes the 1-byte `frameAttributes` field (`V11_3` and `V11_5`).
     pub hevc_frame_attributes: bool,
@@ -2523,6 +2525,18 @@ impl GraphicsPipelineServer {
         .map(|_| ())
     }
 
+    /// Inspect HEVC444 readiness without queueing a frame.
+    pub fn hevc444_submission_state(&self, surface_id: u16) -> Result<(), FrameSubmissionError> {
+        self.surface_for_submission(surface_id, |server| {
+            if server.supports_hevc444() {
+                Ok(())
+            } else {
+                Err(FrameSubmissionError::Hevc444Unsupported)
+            }
+        })
+        .map(|_| ())
+    }
+
     /// Queue an HEVC (H.265 4:2:0) frame for transmission (`Codec1Type::Hevc420`) with a typed rejection.
     ///
     /// Wraps `hevc_annex_b` with `RDPGFX_H264_METABLOCK`, the per-NAL size table, and (for `V11_3` and `V11_5`) the 1-byte `frameAttributes` flag (`0x01` on keyframes).
@@ -2535,14 +2549,91 @@ impl GraphicsPipelineServer {
         is_keyframe: bool,
         timestamp_ms: u32,
     ) -> Result<u32, FrameSubmissionError> {
+        self.try_send_hevc_frame(
+            Codec1Type::Hevc420,
+            surface_id,
+            hevc_annex_b,
+            regions,
+            is_keyframe,
+            timestamp_ms,
+        )
+    }
+
+    /// Compatibility wrapper returning `None` for any HEVC420 submission rejection.
+    pub fn send_hevc420_frame(
+        &mut self,
+        surface_id: u16,
+        hevc_annex_b: &[u8],
+        regions: &[Avc420Region],
+        is_keyframe: bool,
+        timestamp_ms: u32,
+    ) -> Option<u32> {
+        self.try_send_hevc420_frame(surface_id, hevc_annex_b, regions, is_keyframe, timestamp_ms)
+            .ok()
+    }
+
+    /// Queue an HEVC (H.265 4:4:4) frame for transmission (`Codec1Type::Hevc444`) with a typed rejection.
+    ///
+    /// Requires negotiated `V11_5` with both `HEVC_ENABLE` and `HEVC_I444`.
+    /// Wraps `hevc_annex_b` with `RDPGFX_H264_METABLOCK`, the per-NAL size table, and the 1-byte `frameAttributes` flag (`0x01` on keyframes).
+    /// Rejects invalid or out-of-bounds regions, out-of-range QP/quality values, and invalid Annex B bitstreams before queueing any PDUs.
+    pub fn try_send_hevc444_frame(
+        &mut self,
+        surface_id: u16,
+        hevc_annex_b: &[u8],
+        regions: &[Avc420Region],
+        is_keyframe: bool,
+        timestamp_ms: u32,
+    ) -> Result<u32, FrameSubmissionError> {
+        self.try_send_hevc_frame(
+            Codec1Type::Hevc444,
+            surface_id,
+            hevc_annex_b,
+            regions,
+            is_keyframe,
+            timestamp_ms,
+        )
+    }
+
+    /// Compatibility wrapper returning `None` for any HEVC444 submission rejection.
+    pub fn send_hevc444_frame(
+        &mut self,
+        surface_id: u16,
+        hevc_annex_b: &[u8],
+        regions: &[Avc420Region],
+        is_keyframe: bool,
+        timestamp_ms: u32,
+    ) -> Option<u32> {
+        self.try_send_hevc444_frame(surface_id, hevc_annex_b, regions, is_keyframe, timestamp_ms)
+            .ok()
+    }
+
+    fn try_send_hevc_frame(
+        &mut self,
+        codec_id: Codec1Type,
+        surface_id: u16,
+        hevc_annex_b: &[u8],
+        regions: &[Avc420Region],
+        is_keyframe: bool,
+        timestamp_ms: u32,
+    ) -> Result<u32, FrameSubmissionError> {
         if !Self::avc_regions_args_valid(regions) {
             return Err(FrameSubmissionError::InvalidFrame);
         }
-        let surface = self.prepare_with(surface_id, |server| {
-            if server.supports_hevc420() {
-                Ok(())
-            } else {
-                Err(FrameSubmissionError::Hevc420Unsupported)
+        let surface = self.prepare_with(surface_id, |server| match codec_id {
+            Codec1Type::Hevc444 => {
+                if server.supports_hevc444() {
+                    Ok(())
+                } else {
+                    Err(FrameSubmissionError::Hevc444Unsupported)
+                }
+            }
+            _ => {
+                if server.supports_hevc420() {
+                    Ok(())
+                } else {
+                    Err(FrameSubmissionError::Hevc420Unsupported)
+                }
             }
         })?;
         if !Self::avc_regions_fit_surface(&surface, regions) {
@@ -2565,7 +2656,7 @@ impl GraphicsPipelineServer {
             .push_back(GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id }));
         self.output_queue.push_back(GfxPdu::WireToSurface1(WireToSurface1Pdu {
             surface_id,
-            codec_id: Codec1Type::Hevc420,
+            codec_id,
             pixel_format,
             destination_rectangle: target_rect,
             bitmap_data: encoded_stream,
@@ -2573,19 +2664,6 @@ impl GraphicsPipelineServer {
         self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
 
         Ok(frame_id)
-    }
-
-    /// Compatibility wrapper returning `None` for any HEVC420 submission rejection.
-    pub fn send_hevc420_frame(
-        &mut self,
-        surface_id: u16,
-        hevc_annex_b: &[u8],
-        regions: &[Avc420Region],
-        is_keyframe: bool,
-        timestamp_ms: u32,
-    ) -> Option<u32> {
-        self.try_send_hevc420_frame(surface_id, hevc_annex_b, regions, is_keyframe, timestamp_ms)
-            .ok()
     }
 
     /// Inspect AVC444 readiness without queueing a frame.
@@ -4107,19 +4185,26 @@ impl GraphicsPipelineServer {
                 pdu.encode(&mut cursor).expect("GfxPdu encoding should not fail");
                 total_uncompressed += pdu_size;
 
-                // H.264 bitstreams are already entropy coded, so searching them
+                // H.264 and HEVC bitstreams are already entropy coded, so searching them
                 // for matches costs CPU on the caller's send path and almost never
                 // shrinks them. Send them uncompressed, but still record their
                 // bytes in the history (MS-RDPEGFX 3.1.9.1.2).
-                let is_h264 = matches!(
+                let is_compressed_video = matches!(
                     &pdu,
                     GfxPdu::WireToSurface1(wire)
-                        if matches!(wire.codec_id, Codec1Type::Avc420 | Codec1Type::Avc444 | Codec1Type::Avc444v2)
+                        if matches!(
+                            wire.codec_id,
+                            Codec1Type::Avc420
+                                | Codec1Type::Avc444
+                                | Codec1Type::Avc444v2
+                                | Codec1Type::Hevc420
+                                | Codec1Type::Hevc444
+                        )
                 );
 
                 let wrapped = match mode {
                     CompressionMode::Never => wrap_uncompressed(&pdu_bytes),
-                    CompressionMode::Auto | CompressionMode::Always if is_h264 => {
+                    CompressionMode::Auto | CompressionMode::Always if is_compressed_video => {
                         wrap_uncompressed_recorded(&pdu_bytes, &mut self.zgfx_compressor)
                     }
                     CompressionMode::Auto | CompressionMode::Always => {

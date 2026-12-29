@@ -681,23 +681,31 @@ pub fn split_annex_b_nal_sizes(annex_b: &[u8]) -> Option<Vec<u32>> {
     let mut starts: Vec<(usize, usize)> = Vec::new();
     let mut i = 0usize;
     while i + 2 < annex_b.len() {
-        if i + 3 < annex_b.len()
+        let start_code_len = if i + 3 < annex_b.len()
             && annex_b[i] == 0x00
             && annex_b[i + 1] == 0x00
             && annex_b[i + 2] == 0x00
             && annex_b[i + 3] == 0x01
         {
-            starts.push((i, 4));
-            i += 4;
+            Some(4)
         } else if annex_b[i] == 0x00 && annex_b[i + 1] == 0x00 && annex_b[i + 2] == 0x01 {
-            starts.push((i, 3));
-            i += 3;
+            Some(3)
+        } else {
+            None
+        };
+
+        if let Some(code_len) = start_code_len {
+            if starts.len() == MAX_HEVC_NAL_UNITS {
+                return None;
+            }
+            starts.push((i, code_len));
+            i += code_len;
         } else {
             i += 1;
         }
     }
 
-    if starts.first().map(|&(offset, _)| offset) != Some(0) || MAX_HEVC_NAL_UNITS < starts.len() {
+    if starts.first().map(|&(offset, _)| offset) != Some(0) {
         return None;
     }
 

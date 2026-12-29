@@ -2586,11 +2586,13 @@ fn surface_command_stats_are_kept_per_codec() {
     );
 }
 
-#[test]
-fn an_hevc420_command_is_reported_as_unhandled() {
+#[rstest]
+#[case::hevc420(Codec1Type::Hevc420)]
+#[case::hevc444(Codec1Type::Hevc444)]
+fn an_hevc_command_is_reported_as_unhandled(#[case] codec_id: Codec1Type) {
     let (mut client, events) = recording_client(None);
 
-    let pdu = wire_to_surface1(Codec1Type::Hevc420, 16, 16, vec![0u8; 8]);
+    let pdu = wire_to_surface1(codec_id, 16, 16, vec![0u8; 8]);
     client.process(0, &encode_for_process(&pdu)).expect("command");
 
     assert_eq!(
