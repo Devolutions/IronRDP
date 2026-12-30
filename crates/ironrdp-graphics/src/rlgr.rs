@@ -132,7 +132,7 @@ pub fn encode(mode: EntropyAlgorithm, input: &[i16], tile: &mut [u8]) -> Result<
     // The whole tile is walked even after an overflow.
     // So `needed` is what the tile needed rather than where the buffer ran out.
     let needed = bits.finish();
-    if needed > available {
+    if available < needed {
         return Err(RlgrError::OutputTooSmall { needed, available });
     }
 
@@ -150,7 +150,7 @@ fn code_gr(bits: &mut BitWriter<'_>, krp: &mut u32, val: u32) {
 
     let vk = val >> kr;
 
-    bits.repeat(vk, true);
+    bits.write_ones(vk);
     bits.write(1, 0);
     bits.write(kr, val & ((1 << kr) - 1));
 

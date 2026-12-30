@@ -44,22 +44,43 @@ impl<'a> BitWriter<'a> {
         self.acc = (self.acc << n) | u64::from(val);
         self.len += n;
         self.total += n as usize;
-        if self.len >= 32 {
+        if 32 <= self.len {
             self.len -= 32;
             self.push(&((self.acc >> self.len) as u32).to_be_bytes());
         }
     }
 
-    /// Writes `n` times the same bit.
+    /// Writes `n` ones.
     #[inline]
     #[cfg_attr(feature = "__test", visibility::make(pub))]
-    pub(crate) fn repeat(&mut self, mut n: u32, bit: bool) {
-        let ones = if bit { u32::MAX } else { 0 };
-        while n >= 32 {
-            self.write(32, ones);
-            n -= 32;
+    pub(crate) fn write_ones(&mut self, mut n: u32) {
+        if 32 <= n {
+            n = self.fill_ones(n);
         }
-        self.write(n, ones & ((1 << n) - 1));
+        self.write(n, (1 << n) - 1);
+    }
+
+    /// Writes as many of `n` ones as whole bytes take, and returns how many are left (`8 <= n`).
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "u32-to-usize conversion and the 32 lowest bits"
+    )]
+    fn fill_ones(&mut self, n: u32) -> u32 {
+        let up_to_a_byte = self.len.wrapping_neg() % 8;
+        self.write(up_to_a_byte, (1 << up_to_a_byte) - 1);
+        let buffered = ((self.acc << (32 - self.len)) as u32).to_be_bytes();
+        self.push(&buffered[..self.len as usize / 8]);
+        self.len = 0;
+
+        let n = n - up_to_a_byte;
+        let bytes = n as usize / 8;
+        let fitting = bytes.min(self.rest.len());
+        let (now, later) = core::mem::take(&mut self.rest).split_at_mut(fitting);
+        now.fill(0xFF);
+        self.rest = later;
+        self.total += bytes * 8;
+        n % 8
     }
 
     /// Writes what is still buffered, with zeros after the last bit, and returns the number of bytes needed for all bits.

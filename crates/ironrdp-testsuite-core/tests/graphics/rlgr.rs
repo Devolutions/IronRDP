@@ -199,6 +199,27 @@ fn encode_accepts_an_output_buffer_of_exactly_the_required_size() {
     assert_eq!(exact.as_slice(), &probe[..needed]);
 }
 
+/// The bits after the last coded one are zeros, not what the buffer held before.
+// oracle: mutant the last byte written with the bits the buffer held after the last coded one
+#[test]
+fn encode_writes_the_same_bytes_whatever_the_buffer_held() {
+    for mode in [EntropyAlgorithm::Rlgr1, EntropyAlgorithm::Rlgr3] {
+        // Each value more moves the last bit to another place in its byte.
+        for len in 1..=32 {
+            let input: Vec<i16> = (0..len).map(|i| i % 5 - 2).collect();
+
+            let [zeroed, used] = [0x00, 0xFF].map(|held| {
+                let mut output = vec![held; 64];
+                let written = encode(mode, input.as_ref(), output.as_mut_slice()).unwrap();
+                output.truncate(written);
+                output
+            });
+
+            assert_eq!(used, zeroed, "{mode:?}, {len} values");
+        }
+    }
+}
+
 const Y_DATA_ENCODED: [u8; 942] = [
     0xc0, 0x01, 0x01, 0x15, 0x48, 0x99, 0xc7, 0x41, 0xa1, 0x12, 0x68, 0x11, 0xdc, 0x22, 0x29, 0x74, 0xef, 0xfd, 0x20,
     0x92, 0xe0, 0x4e, 0xa8, 0x69, 0x3b, 0xfd, 0x41, 0x83, 0xbf, 0x28, 0x53, 0x0c, 0x1f, 0xe2, 0x54, 0x0c, 0x77, 0x7c,
