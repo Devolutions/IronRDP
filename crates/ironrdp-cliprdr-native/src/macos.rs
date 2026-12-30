@@ -319,6 +319,14 @@ impl MacClipboard {
         self.sync_policy = policy;
         if !policy.allows_local_to_remote() {
             self.pending_local_sync = false;
+            if !self.local_files.is_empty() {
+                self.local_files.clear();
+                if self.ready {
+                    // Revoke any local file list cached by `Cliprdr` so `FileGroupDescriptorW` metadata cannot still be read.
+                    self.proxy
+                        .send_clipboard_message(ClipboardMessage::SendInitiateCopy(Vec::new()));
+                }
+            }
         }
     }
 
@@ -340,7 +348,12 @@ impl MacClipboard {
     ///
     /// Does nothing when the current [`ClipboardSyncPolicy`] disallows local-to-remote synchronization or when this bridge currently owns the pasteboard.
     pub fn sync_local_clipboard(&mut self) {
-        if !self.sync_policy.allows_local_to_remote() || self.owns_os_clipboard() {
+        let owns_clipboard = self.owns_os_clipboard();
+        if !owns_clipboard {
+            // Clear stale ownership before updating `last_change_count` so an unpolled external replacement is never mistaken for our own write.
+            self.owns_pasteboard = false;
+        }
+        if !self.sync_policy.allows_local_to_remote() || owns_clipboard {
             self.pending_local_sync = false;
             return;
         }
@@ -385,10 +398,14 @@ impl MacClipboard {
         match event {
             BackendEvent::Ready => {
                 self.ready = true;
-                self.last_change_count = Some(self.pasteboard.change_count());
+                let change_count = self.pasteboard.change_count();
+                if self.last_change_count != Some(change_count) {
+                    self.owns_pasteboard = false;
+                }
+                self.last_change_count = Some(change_count);
                 if core::mem::take(&mut self.pending_local_sync)
                     && self.sync_policy.allows_local_to_remote()
-                    && !self.owns_os_clipboard()
+                    && !self.owns_pasteboard
                 {
                     self.advertise_local();
                 }

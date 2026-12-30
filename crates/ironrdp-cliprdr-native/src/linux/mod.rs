@@ -25,26 +25,8 @@ use ironrdp_cliprdr::pdu::{
 use ironrdp_core::impl_as_any;
 use tracing::{debug, warn};
 
-use self::worker::{Command, Worker};
+use self::worker::{Command, Worker, policy_from_u8, policy_to_u8};
 use crate::ClipboardSyncPolicy;
-
-const fn policy_to_u8(policy: ClipboardSyncPolicy) -> u8 {
-    match policy {
-        ClipboardSyncPolicy::Disabled => 0,
-        ClipboardSyncPolicy::LocalToRemote => 1,
-        ClipboardSyncPolicy::RemoteToLocal => 2,
-        ClipboardSyncPolicy::Bidirectional => 3,
-    }
-}
-
-const fn policy_from_u8(raw: u8) -> ClipboardSyncPolicy {
-    match raw {
-        0 => ClipboardSyncPolicy::Disabled,
-        1 => ClipboardSyncPolicy::LocalToRemote,
-        2 => ClipboardSyncPolicy::RemoteToLocal,
-        _ => ClipboardSyncPolicy::Bidirectional,
-    }
-}
 
 /// How long [`LinuxClipboard::new`] waits for the OS clipboard to open. A stale
 /// `DISPLAY` or an unresponsive compositor must not stall the session setup.
@@ -113,6 +95,7 @@ impl LinuxClipboard {
         let (commands, receiver) = mpsc::channel();
         let (ready_sender, ready) = mpsc::channel();
         let shared_policy = Arc::new(AtomicU8::new(policy_to_u8(ClipboardSyncPolicy::Bidirectional)));
+        let worker_policy = Arc::clone(&shared_policy);
         let owns_remote = Arc::new(AtomicBool::new(false));
         let worker_owns_remote = Arc::clone(&owns_remote);
 
@@ -132,6 +115,7 @@ impl LinuxClipboard {
                     return;
                 }
                 Worker::new(os, message_proxy)
+                    .with_shared_policy(worker_policy)
                     .with_owns_remote_flag(worker_owns_remote)
                     .run(&receiver);
                 debug!("Clipboard thread stopped");
@@ -158,7 +142,6 @@ impl LinuxClipboard {
     /// Disallowing remote-to-local ignores subsequent remote copies without touching the OS clipboard; selections already published remain pasteable until replaced.
     pub fn set_sync_policy(&self, policy: ClipboardSyncPolicy) {
         self.shared_policy.store(policy_to_u8(policy), Ordering::Release);
-        let _ = self.commands.send(Command::SetSyncPolicy(policy));
     }
 
     /// Returns the current synchronization direction policy for this clipboard bridge.

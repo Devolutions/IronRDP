@@ -644,7 +644,7 @@ fn x11_bounds_requests_before_queuing_clipboard_data() {
 fn disabled_policy_completes_init_without_reading_os_and_blocks_both_directions() {
     let (mut worker, os, recorder) = worker();
     os.lock().unwrap().data.insert(TEXT.into(), b"local".to_vec());
-    worker.handle(Command::SetSyncPolicy(ClipboardSyncPolicy::Disabled));
+    worker.set_sync_policy(ClipboardSyncPolicy::Disabled);
 
     worker.handle(Command::AdvertiseLocal);
     assert!(matches!(
@@ -675,7 +675,7 @@ fn disabled_policy_still_serves_already_owned_remote_paste_until_superseded() {
     remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
     assert!(worker.owns_remote());
 
-    worker.handle(Command::SetSyncPolicy(ClipboardSyncPolicy::Disabled));
+    worker.set_sync_policy(ClipboardSyncPolicy::Disabled);
     let response = paste(&mut worker, &os, TEXT);
     assert!(matches!(
         recorder.take().as_slice(),
@@ -695,14 +695,14 @@ fn disabled_policy_still_serves_already_owned_remote_paste_until_superseded() {
 fn sync_local_announces_only_when_allowed_and_not_owning_remote() {
     let (mut worker, os, recorder) = worker();
     os.lock().unwrap().data.insert(TEXT.into(), b"hello".to_vec());
-    worker.handle(Command::SetSyncPolicy(ClipboardSyncPolicy::Disabled));
+    worker.set_sync_policy(ClipboardSyncPolicy::Disabled);
     worker.handle(Command::AdvertiseLocal);
     recorder.take();
 
     worker.handle(Command::SyncLocal);
     assert!(recorder.take().is_empty());
 
-    worker.handle(Command::SetSyncPolicy(ClipboardSyncPolicy::Bidirectional));
+    worker.set_sync_policy(ClipboardSyncPolicy::Bidirectional);
     worker.handle(Command::SyncLocal);
     assert!(matches!(
         recorder.take().as_slice(),

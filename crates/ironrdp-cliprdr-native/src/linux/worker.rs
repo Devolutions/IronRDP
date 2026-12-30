@@ -1,6 +1,6 @@
 //! Serializes the CLIPRDR request/response stream and OS clipboard events.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use core::time::Duration;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -22,6 +22,24 @@ pub const PASTE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_TRANSFER_BYTES: usize = 100 * 1024 * 1024;
 const MAX_WAITERS: usize = 16;
 
+pub(crate) const fn policy_to_u8(policy: ClipboardSyncPolicy) -> u8 {
+    match policy {
+        ClipboardSyncPolicy::Disabled => 0,
+        ClipboardSyncPolicy::LocalToRemote => 1,
+        ClipboardSyncPolicy::RemoteToLocal => 2,
+        ClipboardSyncPolicy::Bidirectional => 3,
+    }
+}
+
+pub(crate) const fn policy_from_u8(raw: u8) -> ClipboardSyncPolicy {
+    match raw {
+        0 => ClipboardSyncPolicy::Disabled,
+        1 => ClipboardSyncPolicy::LocalToRemote,
+        2 => ClipboardSyncPolicy::RemoteToLocal,
+        _ => ClipboardSyncPolicy::Bidirectional,
+    }
+}
+
 #[derive(Debug)]
 pub enum Command {
     AdvertiseLocal,
@@ -30,7 +48,6 @@ pub enum Command {
     RemoteData(Option<Vec<u8>>),
     RenderLocal(ClipboardFormatId),
     Paste(Transfer),
-    SetSyncPolicy(ClipboardSyncPolicy),
     SyncLocal,
     Reset,
     Shutdown,
@@ -53,7 +70,7 @@ pub struct Worker<O, P> {
     os: O,
     proxy: P,
     ready: bool,
-    sync_policy: ClipboardSyncPolicy,
+    sync_policy: Arc<AtomicU8>,
     remote: Vec<ClipboardFormat>,
     owns_remote: bool,
     owns_remote_flag: Arc<AtomicBool>,
@@ -70,7 +87,7 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
             os,
             proxy,
             ready: false,
-            sync_policy: ClipboardSyncPolicy::Bidirectional,
+            sync_policy: Arc::new(AtomicU8::new(policy_to_u8(ClipboardSyncPolicy::Bidirectional))),
             remote: Vec::new(),
             owns_remote: false,
             owns_remote_flag: Arc::new(AtomicBool::new(false)),
@@ -83,6 +100,12 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
     }
 
     #[must_use]
+    pub(crate) fn with_shared_policy(mut self, policy: Arc<AtomicU8>) -> Self {
+        self.sync_policy = policy;
+        self
+    }
+
+    #[must_use]
     pub(crate) fn with_owns_remote_flag(mut self, flag: Arc<AtomicBool>) -> Self {
         flag.store(self.owns_remote, Ordering::Release);
         self.owns_remote_flag = flag;
@@ -90,9 +113,18 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
     }
 
     #[cfg(feature = "__test")]
+    pub fn set_sync_policy(&self, policy: ClipboardSyncPolicy) {
+        self.sync_policy.store(policy_to_u8(policy), Ordering::Release);
+    }
+
+    #[cfg(feature = "__test")]
     #[must_use]
     pub fn owns_remote(&self) -> bool {
         self.owns_remote
+    }
+
+    fn current_policy(&self) -> ClipboardSyncPolicy {
+        policy_from_u8(self.sync_policy.load(Ordering::Acquire))
     }
 
     fn set_owns_remote(&mut self, owns: bool) {
@@ -118,7 +150,7 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
             Command::AdvertiseLocal => {
                 self.ready = true;
                 if !self.owns_remote {
-                    if self.sync_policy.allows_local_to_remote() {
+                    if self.current_policy().allows_local_to_remote() {
                         self.advertise_local();
                     } else {
                         // Respond with an empty format list so `Cliprdr` finishes initialization without reading the OS clipboard.
@@ -138,7 +170,7 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
             }
             Command::RemoteCopy(formats) => {
                 self.invalidate();
-                if !self.sync_policy.allows_remote_to_local() {
+                if !self.current_policy().allows_remote_to_local() {
                     self.remote.clear();
                     return;
                 }
@@ -174,11 +206,8 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
             Command::Paste(transfer) => self.paste(transfer),
             Command::RemoteData(data) => self.remote_data(data),
             Command::RenderLocal(format) => self.render_local(format),
-            Command::SetSyncPolicy(policy) => {
-                self.sync_policy = policy;
-            }
             Command::SyncLocal => {
-                if self.ready && self.sync_policy.allows_local_to_remote() && !self.owns_remote {
+                if self.ready && self.current_policy().allows_local_to_remote() && !self.owns_remote {
                     self.advertise_local();
                 }
             }
@@ -210,7 +239,7 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
     fn revert_to_local(&mut self) {
         self.set_owns_remote(false);
         self.remote.clear();
-        if self.ready && self.sync_policy.allows_local_to_remote() {
+        if self.ready && self.current_policy().allows_local_to_remote() {
             self.advertise_local();
         }
     }
@@ -342,7 +371,7 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
     }
 
     fn render_local(&mut self, format: ClipboardFormatId) {
-        if !self.sync_policy.allows_local_to_remote() {
+        if !self.current_policy().allows_local_to_remote() {
             self.proxy
                 .send_clipboard_message(ClipboardMessage::SendFormatData(FormatDataResponse::new_error()));
             return;

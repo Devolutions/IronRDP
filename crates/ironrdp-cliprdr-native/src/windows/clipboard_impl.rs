@@ -312,7 +312,10 @@ impl WinClipboardImpl {
         &mut self,
         format: ClipboardFormatId,
     ) -> WinCliprdrResult<Option<FormatDataResponse<'static>>> {
-        if self.published_generation != Some(self.transport.shared().generation()) {
+        let Some(published_generation) = self.published_generation else {
+            return Ok(None);
+        };
+        if published_generation != self.transport.shared().generation() {
             // The delayed-render offer was cleared or superseded (including by an ignored remote copy).
             return Ok(None);
         }
@@ -330,7 +333,14 @@ impl WinClipboardImpl {
         // expects us to set clipboard data before returning from `WM_RENDERFORMAT` handler.
         //
         // Sadly, this will block the GUI thread, while data is being received
-        self.transport.fetch_format_data(remote_format)
+        let response = self.transport.fetch_format_data(remote_format)?;
+
+        // Recheck after waiting so a remote copy arriving mid-fetch while disabled cannot leak into this render.
+        if published_generation != self.transport.shared().generation() {
+            return Ok(None);
+        }
+
+        Ok(response)
     }
 
     fn on_render_format(&mut self, format: ClipboardFormatId) -> WinCliprdrResult<Option<ClipboardMessage>> {
@@ -790,6 +800,7 @@ pub(crate) struct ClipboardWindowState {
     missed_backend_events: Cell<u32>,
     missed_clipboard_update: Cell<bool>,
     missed_sync_local: Cell<bool>,
+    missed_revoke_local_files: Cell<bool>,
     missed_retry_timer: Cell<bool>,
     missed_render_formats: RefCell<Vec<ClipboardFormatId>>,
     /// The clipboard was dropped while a handler was busy: the outermost one tears it down.
@@ -814,6 +825,7 @@ impl ClipboardWindowState {
             missed_backend_events: Cell::new(0),
             missed_clipboard_update: Cell::new(false),
             missed_sync_local: Cell::new(false),
+            missed_revoke_local_files: Cell::new(false),
             missed_retry_timer: Cell::new(false),
             missed_render_formats: RefCell::new(Vec::new()),
             teardown_requested: Cell::new(false),
@@ -843,6 +855,8 @@ impl ClipboardWindowState {
                 self.on_clipboard_update(ctx);
             } else if self.missed_sync_local.replace(false) {
                 self.sync_local_clipboard_inner(ctx);
+            } else if self.missed_revoke_local_files.replace(false) {
+                self.revoke_local_files_if_disallowed(ctx);
             } else if self.missed_retry_timer.replace(false) {
                 ctx.handle_retry_timer(self.sync_policy.get());
             } else {
@@ -863,8 +877,34 @@ impl ClipboardWindowState {
         self.announce_while_active.set(announce);
     }
 
-    pub(crate) fn set_sync_policy(&self, policy: ClipboardSyncPolicy) {
-        self.sync_policy.set(policy);
+    pub(crate) fn set_sync_policy(&self, window: HWND, policy: ClipboardSyncPolicy) {
+        let previous = self.sync_policy.replace(policy);
+        if self.torn_down.get() {
+            return;
+        }
+        if previous.allows_local_to_remote() && !policy.allows_local_to_remote() {
+            if self
+                .with_impl(|ctx, state| state.revoke_local_files_if_disallowed(ctx))
+                .is_none()
+            {
+                self.missed_revoke_local_files.set(true);
+            }
+            if self.teardown_requested.get() && !self.busy.get() {
+                teardown(window, self);
+            }
+        }
+    }
+
+    fn revoke_local_files_if_disallowed(&self, ctx: &mut WinClipboardImpl) {
+        if self.sync_policy.get().allows_local_to_remote() {
+            return;
+        }
+        ctx.pending_local_sync = false;
+        if ctx.channel_ready && ctx.local_files.has_active_file_offer() && !ctx.owns_clipboard() {
+            // Revoke any local file list cached by `Cliprdr` so `FileGroupDescriptorW` metadata cannot still be read.
+            ctx.local_files.offer(None);
+            ctx.transport.send(ClipboardMessage::SendInitiateCopy(Vec::new()));
+        }
     }
 
     pub(crate) fn sync_policy(&self) -> ClipboardSyncPolicy {

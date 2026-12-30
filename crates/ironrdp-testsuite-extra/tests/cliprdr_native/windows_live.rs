@@ -2149,3 +2149,44 @@ fn sync_local_clipboard_pushes_local_text_to_active_tab_while_disabled_tab_stays
     first.assert_no_errors();
     second.assert_no_errors();
 }
+
+// oracle: mutant leaving Cliprdr's cached local_file_list readable via FileGroupDescriptorW after disabling local-to-remote.
+#[test]
+#[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
+fn disabling_local_to_remote_revokes_cached_local_file_list_through_cliprdr() {
+    if !enabled() {
+        return;
+    }
+
+    let source = TempDir::new();
+    let secret = source.path().join("secret.txt");
+    fs::write(&secret, b"confidential").unwrap();
+
+    let harness = Harness::start();
+    harness.deactivate();
+    harness.synchronize();
+    for _ in harness.events.try_iter() {}
+
+    set_clipboard_files(&[&secret]);
+    let file_list_format = harness.expect_event(|event| match event {
+        ServerEvent::RemoteCopy(formats) => formats
+            .iter()
+            .find(|format| is_file_list_format(format))
+            .map(ClipboardFormat::id),
+        _ => None,
+    });
+
+    harness.set_sync_policy(ClipboardSyncPolicy::Disabled);
+    harness.expect_event(|event| match event {
+        ServerEvent::RemoteCopy(formats) if formats.is_empty() => Some(()),
+        _ => None,
+    });
+
+    harness.command(LoopbackCommand::Paste(file_list_format));
+    let response = harness.expect_format_data_response();
+    assert!(
+        response.is_error(),
+        "disabled session leaked cached FileGroupDescriptorW metadata"
+    );
+    harness.assert_no_errors();
+}

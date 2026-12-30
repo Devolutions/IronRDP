@@ -351,8 +351,8 @@ impl WinClipboard {
     /// Disallowing local-to-remote skips `WM_CLIPBOARDUPDATE` handling before opening the OS clipboard and fails subsequent remote format or file reads.
     /// Disallowing remote-to-local ignores subsequent remote format lists without touching the OS clipboard; formats already published on the OS clipboard remain renderable while the channel stays open so local pastes do not stall.
     pub fn set_sync_policy(&self, policy: ClipboardSyncPolicy) {
-        if let Some(state) = &self.state {
-            state.set_sync_policy(policy);
+        if let Some(state) = self.state.as_ref().map(Rc::clone) {
+            state.set_sync_policy(self.window, policy);
         }
     }
 

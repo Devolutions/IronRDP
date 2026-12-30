@@ -203,6 +203,14 @@ impl LocalFiles {
         self.locked.clear();
     }
 
+    /// Returns whether the most recent local offer sent to the remote contains files.
+    pub(crate) fn has_active_file_offer(&self) -> bool {
+        match self.offered.back() {
+            Some(latest) => latest.is_some(),
+            None => self.current.is_some(),
+        }
+    }
+
     pub(crate) fn lock(&mut self, clip_data_id: u32) {
         let Some(current) = self.current.as_ref() else {
             // Locks also arrive when there are no local files, see `Cliprdr`.

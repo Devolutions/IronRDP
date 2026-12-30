@@ -6,11 +6,14 @@ use std::time::Instant;
 
 use ironrdp_cliprdr::backend::{ClipboardMessage, ClipboardMessageProxy};
 use ironrdp_cliprdr::pdu::{
-    ClipboardFormat, ClipboardFormatId, ClipboardFormatName, ClipboardGeneralCapabilityFlags, FileContentsFlags,
-    FileContentsRequest, FileDescriptor, FormatDataRequest, LockDataId,
+    Capabilities, ClipboardFormat, ClipboardFormatId, ClipboardFormatName, ClipboardGeneralCapabilityFlags,
+    ClipboardPdu, ClipboardProtocolVersion, FileContentsFlags, FileContentsRequest, FileDescriptor, FormatDataRequest,
+    LockDataId,
 };
-use ironrdp_cliprdr_native::ClipboardSyncPolicy;
+use ironrdp_cliprdr::{CliprdrClient, CliprdrState};
 use ironrdp_cliprdr_native::macos_test_support::ClipboardHarness;
+use ironrdp_cliprdr_native::{ClipboardSyncPolicy, StubClipboard};
+use ironrdp_svc::SvcProcessor as _;
 use ironrdp_viewer::app::test_clipboard_deadline;
 
 const FILE_LIMIT: usize = 1000;
@@ -713,13 +716,64 @@ fn sync_policy_gates_local_and_remote_directions_and_keeps_owned_lazy_offer_read
     clipboard.receive_contents(request.stream_id, b"done");
     assert!(read_result.try_recv().expect("lazy read result").is_ok());
 
-    // Once another app replaces the pasteboard, sync_local_clipboard pushes local files after re-enabling.
+    // Once another app replaces the pasteboard, sync_local_clipboard pushes local files after re-enabling
+    // without falsely restoring pasteboard ownership.
     clipboard.set_pasteboard_change_count(9);
     assert!(!clipboard.owns_os_clipboard());
     clipboard.set_sync_policy(ClipboardSyncPolicy::Bidirectional);
     clipboard.sync_local_clipboard();
+    assert!(!clipboard.owns_os_clipboard());
     assert!(matches!(
         messages.try_recv().expect("explicit local sync"),
         ClipboardMessage::SendInitiateFileCopy(files) if files.len() == 1 && files[0].name == "local.txt"
     ));
+}
+
+#[test]
+fn disabling_local_to_remote_revokes_cached_cliprdr_file_list() {
+    // oracle: mutant leaving Cliprdr's cached local_file_list readable via FileGroupDescriptorW after disabling local-to-remote.
+    let root = TestDir::new("revoke-file-list");
+    let staging = root.0.join("staging");
+    fs::create_dir_all(&staging).expect("create staging directory");
+    let local_file = root.0.join("secret.txt");
+    fs::write(&local_file, b"secret").expect("create local file");
+
+    let (mut clipboard, messages) = clipboard();
+    clipboard.set_download_root(&staging);
+    clipboard.set_capabilities(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED);
+    clipboard.set_pasteboard_change_count(1);
+    clipboard.set_ready();
+    clipboard.set_pasteboard_files(vec![local_file]);
+
+    assert!(clipboard.offer_files());
+    let ClipboardMessage::SendInitiateFileCopy(files) = messages.try_recv().expect("initial file offer") else {
+        panic!("expected local file offer");
+    };
+
+    let mut cliprdr = CliprdrClient::new(StubClipboard::new().backend_factory().build_cliprdr_backend());
+    *cliprdr.__test_state_mut() = CliprdrState::Ready;
+    *cliprdr.__test_capabilities_mut() = Capabilities::new(
+        ClipboardProtocolVersion::V2,
+        ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
+            | ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED,
+    );
+    let _ = cliprdr.initiate_file_copy(files).expect("cache file list in Cliprdr");
+    assert!(cliprdr.__test_local_file_list().is_some());
+
+    // Disabling local-to-remote revokes the advertised local file list through the channel.
+    clipboard.set_sync_policy(ClipboardSyncPolicy::Disabled);
+    let ClipboardMessage::SendInitiateCopy(formats) = messages.try_recv().expect("file offer revocation") else {
+        panic!("expected empty format list revoking local file offer");
+    };
+    assert!(formats.is_empty());
+    let _ = cliprdr.initiate_copy(&formats).expect("apply empty format list");
+    assert!(cliprdr.__test_local_file_list().is_none());
+
+    // A subsequent peer request for FileGroupDescriptorW (0xC0FE) must not be answered from cache.
+    let request = ClipboardPdu::FormatDataRequest(FormatDataRequest {
+        format: ClipboardFormatId::new(0xC0FE),
+    });
+    let payload = ironrdp_core::encode_vec(&request).expect("encode format data request");
+    let responses = cliprdr.process(&payload).expect("process format data request");
+    assert!(responses.is_empty());
 }
