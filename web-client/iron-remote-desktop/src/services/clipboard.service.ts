@@ -6,6 +6,19 @@ import { IronErrorKind } from '../interfaces/Error';
 
 const CLIPBOARD_MONITORING_INTERVAL_MS = 100;
 
+// A plain loop, because `every()` calls a function for each byte, which blocks the page for a large image.
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+    if (a.length !== b.length) {
+        return false;
+    }
+    for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Helper function to conveniently throw an `IronError`.
 function throwIronError(message: string): never {
     throw {
@@ -42,6 +55,11 @@ export class ClipboardService {
     private disposed: boolean = false;
     private monitoringActive: boolean = false;
     private monitorTimer?: ReturnType<typeof setTimeout>;
+    // Whether the monitoring loop has to read the clipboard: reading and comparing a large image blocks the page.
+    // Always true where the browser has no `clipboardchange` event to set it again.
+    private unreadChange: boolean = true;
+    // Aborting it removes the `clipboardchange` listener.
+    private changeListener = new AbortController();
     // Aborting it removes the listener that restarts monitoring once the `clipboard-read` permission is granted.
     private resumeOnGrant?: AbortController;
     // Only the latest remote clipboard content is written once the window has the focus again.
@@ -86,6 +104,7 @@ export class ClipboardService {
      */
     dispose(): void {
         this.disposed = true;
+        this.changeListener.abort();
         this.stopMonitoring();
     }
 
@@ -182,10 +201,17 @@ export class ClipboardService {
         this.remoteDesktopService.sessionEndedObservable.subscribe(() => this.stopMonitoring());
         this.remoteDesktopService.setOnForceClipboardUpdate(this.onForceClipboardUpdate.bind(this));
 
+        if (this.hasChangeEvent()) {
+            navigator.clipboard.addEventListener('clipboardchange', () => (this.unreadChange = true), {
+                signal: this.changeListener.signal,
+            });
+        }
+
         // Start the clipboard monitoring loop after session has been started
         this.remoteDesktopService.sessionStartedObservable.subscribe((_) => {
             if (this.monitorSession) {
                 this.monitoringActive = !this.disposed;
+                this.unreadChange = true;
                 this.scheduleOnMonitorClipboardUpdate();
             }
         });
@@ -292,6 +318,10 @@ export class ClipboardService {
         }
     }
 
+    private hasChangeEvent(): boolean {
+        return 'onclipboardchange' in navigator.clipboard;
+    }
+
     private scheduleOnMonitorClipboardUpdate() {
         clearTimeout(this.monitorTimer);
         this.monitorTimer =
@@ -318,8 +348,12 @@ export class ClipboardService {
 
     /**
      * Runs the clipboard write that waited for the window to have the focus (the component calls it on focus).
+     * The monitoring loop then reads the clipboard once.
      */
     flushFocused(): void {
+        // The browser fires no `clipboardchange` event while the page is unfocused, so another program may have copied.
+        this.unreadChange = true;
+
         const pending = this.pendingFocus;
         this.pendingFocus = null;
         if (pending) {
@@ -398,10 +432,12 @@ export class ClipboardService {
                 return;
             }
 
-            if (!document.hasFocus()) {
+            if (!document.hasFocus() || !this.unreadChange) {
                 return;
             }
 
+            // Before the read, so that a change during it is read next.
+            this.unreadChange = !this.hasChangeEvent();
             const value = await navigator.clipboard.read();
 
             // Clipboard is empty
@@ -441,7 +477,7 @@ export class ClipboardService {
                               return false;
                           }
 
-                          return a.length === b.length && a.every((v, i) => v === b[i]);
+                          return sameBytes(a, b);
                       };
 
                 const previousValue = this.lastClientClipboardItems[kind];
@@ -460,6 +496,11 @@ export class ClipboardService {
                 }
 
                 values[kind] = value;
+            }
+
+            // Monitoring was suppressed while reading the change: read it again afterwards.
+            if (!sameValue && this.monitoringSuppressed) {
+                this.unreadChange = true;
             }
 
             // Clipboard has changed, we need to acknowledge remote side about it (unless the session ended or monitoring
@@ -489,6 +530,9 @@ export class ClipboardService {
                 }
             }
         } catch (err) {
+            // The change is still unread.
+            this.unreadChange = true;
+
             // Chromium checks the focus again once the permission check completes, and rejects with
             // "Document is not focused." if it was lost meanwhile. With the page unfocused or the permission granted,
             // the failure is transient: keep monitoring and report it like any other error below.
