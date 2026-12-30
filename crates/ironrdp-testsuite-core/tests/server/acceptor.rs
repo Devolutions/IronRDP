@@ -2315,6 +2315,36 @@ fn client_info_rejects_username_with_mismatched_or_missing_domain(#[case] userna
     assert!(step_client_info_credentials("alice", Some("CORP"), username, None).is_err());
 }
 
+// oracle: issue #2934 (data after the Connection Request is an error rather than a panic or silently dropped)
+#[tokio::test]
+async fn accept_begin_rejects_data_before_the_security_upgrade() {
+    let mut acceptor = Acceptor::new(
+        SecurityProtocol::SSL,
+        DesktopSize {
+            width: 1024,
+            height: 768,
+        },
+        Vec::new(),
+        None,
+    );
+    // The client starts its TLS handshake without waiting for the Connection Confirm.
+    let mut request = encode_connection_request(SecurityProtocol::SSL);
+    request.push(0x16);
+    let framed = Framed::<HandshakeStream>::new(HandshakeStream {
+        incoming: [request].into(),
+        ..HandshakeStream::default()
+    });
+
+    let error = accept_begin(framed, &mut acceptor)
+        .await
+        .err()
+        .expect("data before the security upgrade should fail the handshake");
+    assert!(
+        matches!(error.kind(), ConnectorErrorKind::Reason(_)),
+        "expected the unexpected data to be reported, got {error}"
+    );
+}
+
 // oracle: mutant driver returning the error of sending the failing step's PDU instead of the step error
 #[tokio::test]
 async fn accept_begin_reports_the_step_error_when_sending_its_pdu_fails() {
