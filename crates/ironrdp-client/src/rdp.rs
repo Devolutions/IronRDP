@@ -1370,6 +1370,12 @@ const DISPLAY_CONTROL_READY_TIMEOUT: Duration = Duration::from_secs(8);
 // though credentials are correct. Uses a similar bounded cooldown to `confirm_auto_reconnect`.
 const RESIZE_FALLBACK_RECONNECT_COOLDOWN: Duration = Duration::from_secs(2);
 
+// Pause before an automatic reconnection attempt, counted from when the lost connection was established, or from the
+// failure when no connection was.
+// It keeps bounded retries from exhausting their budget before a transient network failure has had time to clear, and
+// a server that drops every connection from causing one logon after another.
+const AUTO_RECONNECT_DELAY: Duration = Duration::from_secs(1);
+
 /// The largest virtual desktop width or height the GCC Client Monitor Data block may describe.
 const MAX_VIRTUAL_DESKTOP_DIMENSION: u32 = 32_766;
 
@@ -1783,6 +1789,7 @@ impl RdpClient {
                                 auto_reconnect_policy,
                                 &mut reconnect_attempt,
                                 auto_reconnect_cookie.as_ref(),
+                                AUTO_RECONNECT_DELAY,
                             )
                             .await
                         {
@@ -1866,6 +1873,7 @@ impl RdpClient {
                                     auto_reconnect_policy,
                                     &mut reconnect_attempt,
                                     auto_reconnect_cookie.as_ref(),
+                                    AUTO_RECONNECT_DELAY,
                                 )
                                 .await
                             {
@@ -1904,6 +1912,7 @@ impl RdpClient {
                                 auto_reconnect_policy,
                                 &mut reconnect_attempt,
                                 auto_reconnect_cookie.as_ref(),
+                                AUTO_RECONNECT_DELAY,
                             )
                             .await
                         {
@@ -1942,6 +1951,7 @@ impl RdpClient {
                                 auto_reconnect_policy,
                                 &mut reconnect_attempt,
                                 auto_reconnect_cookie.as_ref(),
+                                AUTO_RECONNECT_DELAY,
                             )
                             .await
                         {
@@ -1980,6 +1990,7 @@ impl RdpClient {
                                 auto_reconnect_policy,
                                 &mut reconnect_attempt,
                                 auto_reconnect_cookie.as_ref(),
+                                AUTO_RECONNECT_DELAY,
                             )
                             .await
                         {
@@ -2244,6 +2255,7 @@ impl RdpClient {
                                     auto_reconnect_policy,
                                     &mut reconnect_attempt,
                                     auto_reconnect_cookie.as_ref(),
+                                    AUTO_RECONNECT_DELAY.saturating_sub(connection_established_at.elapsed()),
                                 )
                                 .await
                             {
@@ -2328,6 +2340,7 @@ impl RdpClient {
         policy: Option<AutoReconnectPolicy>,
         reconnect_attempt: &mut u32,
         cookie: Option<&ServerAutoReconnect>,
+        delay: Duration,
     ) -> bool {
         let Some(policy) = policy else {
             return false;
@@ -2337,10 +2350,11 @@ impl RdpClient {
         };
 
         *reconnect_attempt = attempt;
-        self.confirm_auto_reconnect(attempt, policy.maximum_attempts).await
+        self.confirm_auto_reconnect(attempt, policy.maximum_attempts, delay)
+            .await
     }
 
-    async fn confirm_auto_reconnect(&mut self, attempt: u32, maximum_attempts: u32) -> bool {
+    async fn confirm_auto_reconnect(&mut self, attempt: u32, maximum_attempts: u32, delay: Duration) -> bool {
         let (response, receiver) = oneshot::channel();
         if !self
             .send_output_event(RdpOutputEvent::AutoReconnecting {
@@ -2363,10 +2377,8 @@ impl RdpClient {
             return false;
         }
 
-        // Keep bounded retries from exhausting their budget before a transient
-        // network failure has had time to clear. A close during the wait is
-        // handled by the connection loop before another connection attempt starts.
-        cancelable_operation(tokio::time::sleep(Duration::from_secs(1)), &mut self.close_receiver)
+        // A close during the wait is handled by the connection loop before another connection attempt starts.
+        cancelable_operation(tokio::time::sleep(delay), &mut self.close_receiver)
             .await
             .is_some()
     }

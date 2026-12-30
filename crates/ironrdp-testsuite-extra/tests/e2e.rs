@@ -11283,6 +11283,88 @@ async fn client_requested_shutdown_does_not_auto_reconnect() {
     );
 }
 
+/// Runs a client behind a proxy that cuts the first connection `session_age` after the client reports it.
+/// Returns when the client reported that connection, when the proxy cut it, and when the next one arrived.
+async fn reconnect_after_cut(session_age: Duration) -> (Instant, Instant, Instant) {
+    use ironrdp_client::rdp::{AutoReconnectDecision, RdpClient, RdpOutputEvent};
+
+    with_auto_reconnect_server(false, async move |server_addr, _, _display_tx| {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let (cut_tx, cut_rx) = oneshot::channel::<()>();
+        let proxy_task = tokio::task::spawn_local(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut server = TcpStream::connect(server_addr).await.unwrap();
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut client, &mut server) => panic!("the session ended by itself"),
+                cut = cut_rx => cut.unwrap(),
+            }
+            let cut_at = Instant::now();
+            drop((client, server));
+            listener.accept().await.unwrap();
+            (cut_at, Instant::now())
+        });
+
+        let config = shutdown_test_client_config(proxy_addr, USERNAME, PASSWORD, false);
+        let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
+        let client = RdpClient::new(config, output_tx).with_auto_reconnect(1);
+        let input = client.input_sender();
+        let client_task = tokio::task::spawn_local(client.run());
+
+        let times = tokio::time::timeout(Duration::from_secs(20), async {
+            while !matches!(
+                output_rx.recv().await.expect("the client is running"),
+                RdpOutputEvent::Connected
+            ) {}
+            let connected_at = Instant::now();
+            while !input.auto_reconnect_cookie_available() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(session_age.saturating_sub(connected_at.elapsed())).await;
+            cut_tx.send(()).unwrap();
+            loop {
+                if let RdpOutputEvent::AutoReconnecting { response, .. } =
+                    output_rx.recv().await.expect("the client is running")
+                {
+                    assert!(response.send(AutoReconnectDecision::Continue).is_ok());
+                    break;
+                }
+            }
+            let (cut_at, reconnected_at) = proxy_task.await.unwrap();
+            (connected_at, cut_at, reconnected_at)
+        })
+        .await
+        .expect("the client reconnects");
+        input.request_close();
+        client_task.await.unwrap();
+        times
+    })
+    .await
+}
+
+// oracle: mutant fixed pause of one second before every reconnection attempt
+#[tokio::test]
+async fn established_session_reconnects_without_a_pause() {
+    let (_, cut_at, reconnected_at) = reconnect_after_cut(Duration::from_millis(1_200)).await;
+
+    let pause = reconnected_at - cut_at;
+    assert!(pause < Duration::from_secs(1), "the client waited {pause:?}");
+}
+
+// oracle: mutant without a pause after a short connection, so a server that drops every connection gets one logon after
+// another
+#[tokio::test]
+async fn session_lost_at_once_reconnects_after_a_pause() {
+    let (connected_at, _, reconnected_at) = reconnect_after_cut(Duration::ZERO).await;
+
+    // The client reports the connection shortly after it was established, so allow for a delayed report.
+    let interval = reconnected_at - connected_at;
+    assert!(
+        interval > Duration::from_millis(500),
+        "the client reconnected after {interval:?}"
+    );
+}
+
 fn shutdown_test_client_config(
     address: SocketAddr,
     username: &str,
