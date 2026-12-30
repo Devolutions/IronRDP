@@ -11,6 +11,9 @@ on:
   schedule:
     - cron: '48 3 * * 1' # 3:48 AM UTC every Monday
 
+permissions:
+  contents: read
+
 jobs:
   preflight:
     name: Preflight
@@ -45,17 +48,32 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Setup wasm-pack
+        if: matrix.library == 'iron-remote-desktop-rdp'
         run: |
-          curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          asset=wasm-pack-v0.15.0-x86_64-unknown-linux-musl
+          curl --fail --silent --show-error --location --output "$asset.tar.gz" \
+            "https://github.com/wasm-bindgen/wasm-pack/releases/download/v0.15.0/$asset.tar.gz"
+          echo "c09f971ecaed9a2efc80fdcea7a00ef6b53c7fadc8c57d1f61b53a6aa66b668a  $asset.tar.gz" | sha256sum --check
+          tar -xzf "$asset.tar.gz" "$asset/wasm-pack"
+          echo "$RUNNER_TEMP/$asset" >> "$GITHUB_PATH"
         shell: bash
 
       - name: Install dependencies
+        run: npm ci
+        working-directory: web-client/${{ matrix.library }}
+
+      # The RDP wrapper's build runs the Svelte demo build, which also builds the UI package.
+      - name: Install dependencies for the WASM build
+        if: matrix.library == 'iron-remote-desktop-rdp'
         run: |
-          Set-Location -Path "./web-client/${{matrix.library}}/"
-          npm install
-        shell: pwsh
+          npm ci --prefix web-client/iron-remote-desktop
+          npm ci --prefix web-client/iron-svelte-client
 
       - name: Build package
         run: |
