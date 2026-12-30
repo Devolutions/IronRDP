@@ -7,8 +7,9 @@ use std::time::Instant;
 use ironrdp_cliprdr::backend::{ClipboardMessage, ClipboardMessageProxy};
 use ironrdp_cliprdr::pdu::{
     ClipboardFormat, ClipboardFormatId, ClipboardFormatName, ClipboardGeneralCapabilityFlags, FileContentsFlags,
-    FileContentsRequest, FileDescriptor, LockDataId,
+    FileContentsRequest, FileDescriptor, FormatDataRequest, LockDataId,
 };
+use ironrdp_cliprdr_native::ClipboardSyncPolicy;
 use ironrdp_cliprdr_native::macos_test_support::ClipboardHarness;
 use ironrdp_viewer::app::test_clipboard_deadline;
 
@@ -549,5 +550,176 @@ fn offer_files_clears_previous_local_offer_when_pasteboard_has_no_files() {
     assert!(matches!(
         messages.try_recv().expect("locked response"),
         ClipboardMessage::SendFileContentsResponse(response) if !response.is_error() && response.data() == b"payload"
+    ));
+}
+
+#[test]
+fn lazy_reads_route_independently_across_concurrent_sessions() {
+    // oracle: mutant using a single process-wide lazy event slot so a second MacClipboard overwrites or drops the first.
+    let root = TestDir::new("multi-session-lazy");
+    let path_a = root.0.join("a.bin");
+    let path_b = root.0.join("b.bin");
+    let path_c = root.0.join("c.bin");
+    fs::write(&path_a, [0; 3]).expect("create first placeholder");
+    fs::write(&path_b, [0; 3]).expect("create second placeholder");
+    fs::write(&path_c, [0; 3]).expect("create third placeholder");
+
+    let (mut first, first_messages) = clipboard();
+    let (mut second, second_messages) = clipboard();
+    let first_id = first.session_id();
+    let second_id = second.session_id();
+    assert_ne!(first_id, second_id);
+
+    first.replace_offer(&path_a, 3);
+    second.replace_offer(&path_b, 3);
+
+    let read_a_path = path_a.clone();
+    let reader_a = std::thread::spawn(move || ClipboardHarness::dispatch_lazy_read(first_id, read_a_path));
+    let read_b_path = path_b.clone();
+    let reader_b = std::thread::spawn(move || ClipboardHarness::dispatch_lazy_read(second_id, read_b_path));
+
+    let req_a = poll_file_request(&mut first, &first_messages);
+    assert!(matches!(second_messages.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    first.receive_contents(req_a.stream_id, b"aaa");
+    assert!(reader_a.join().expect("join first reader").is_ok());
+    assert_eq!(fs::read(&path_a).expect("read first placeholder"), b"aaa");
+
+    let req_b = poll_file_request(&mut second, &second_messages);
+    second.receive_contents(req_b.stream_id, b"bbb");
+    assert!(reader_b.join().expect("join second reader").is_ok());
+    assert_eq!(fs::read(&path_b).expect("read second placeholder"), b"bbb");
+
+    // Dropping the first bridge removes only its own session registration, leaving the second intact.
+    drop(first);
+    assert!(ClipboardHarness::dispatch_lazy_read(first_id, path_a).is_err());
+
+    second.replace_offer(&path_c, 3);
+    let read_c_path = path_c.clone();
+    let reader_c = std::thread::spawn(move || ClipboardHarness::dispatch_lazy_read(second_id, read_c_path));
+    let req_c = poll_file_request(&mut second, &second_messages);
+    second.receive_contents(req_c.stream_id, b"ccc");
+    assert!(reader_c.join().expect("join third reader").is_ok());
+    assert_eq!(fs::read(&path_c).expect("read third placeholder"), b"ccc");
+
+    return;
+
+    fn poll_file_request(
+        clipboard: &mut ClipboardHarness,
+        messages: &Receiver<ClipboardMessage>,
+    ) -> FileContentsRequest {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            clipboard.poll();
+            if let Ok(ClipboardMessage::SendFileContentsRequest(request)) = messages.try_recv() {
+                return request;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for lazy file request");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+#[test]
+fn sync_policy_gates_local_and_remote_directions_and_keeps_owned_lazy_offer_readable() {
+    // oracle: mutant allowing disabled macOS clipboard sessions to overwrite the pasteboard or serve local data.
+    let root = TestDir::new("sync-policy");
+    let staging = root.0.join("staging");
+    fs::create_dir_all(&staging).expect("create staging directory");
+    let local_file = root.0.join("local.txt");
+    fs::write(&local_file, b"local").expect("create local file");
+
+    let (mut clipboard, messages) = clipboard();
+    clipboard.set_download_root(&staging);
+    clipboard.set_capabilities(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED);
+    clipboard.set_pasteboard_change_count(5);
+    assert_eq!(clipboard.sync_policy(), ClipboardSyncPolicy::Bidirectional);
+    assert!(!clipboard.owns_os_clipboard());
+
+    clipboard.set_sync_policy(ClipboardSyncPolicy::Disabled);
+    assert_eq!(clipboard.sync_policy(), ClipboardSyncPolicy::Disabled);
+
+    // Initialization completes with an empty format list without reading the pasteboard.
+    clipboard.handle_request_format_list();
+    assert!(matches!(
+        messages.try_recv().expect("empty init format list"),
+        ClipboardMessage::SendInitiateCopy(formats) if formats.is_empty()
+    ));
+
+    clipboard.set_ready();
+    clipboard.set_pasteboard_files(vec![local_file.clone()]);
+    clipboard.set_pasteboard_change_count(6);
+    clipboard.poll_pasteboard();
+    clipboard.sync_local_clipboard();
+    assert!(!clipboard.offer_files());
+    assert!(matches!(messages.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    // Remote reads are rejected promptly when local-to-remote is disabled.
+    clipboard.handle_format_data_request(FormatDataRequest {
+        format: ClipboardFormatId::CF_UNICODETEXT,
+    });
+    assert!(matches!(
+        messages.try_recv().expect("format data error"),
+        ClipboardMessage::SendFormatData(response) if response.is_error()
+    ));
+    clipboard.request_local_file(FileContentsRequest {
+        stream_id: 9,
+        index: 0,
+        flags: FileContentsFlags::RANGE,
+        position: 0,
+        requested_size: 5,
+        data_id: None,
+    });
+    assert!(matches!(
+        messages.try_recv().expect("file contents error"),
+        ClipboardMessage::SendFileContentsResponse(response) if response.is_error() && response.stream_id() == 9
+    ));
+
+    // Remote offers do not clear or overwrite the pasteboard when remote-to-local is disabled.
+    send_remote_file_list_copy(&mut clipboard);
+    assert_eq!(clipboard.pasteboard_clear_count(), 0);
+    assert_eq!(
+        clipboard.publish_files(vec![FileDescriptor::new("blocked.txt").with_file_size(4)], Some(1), 6),
+        None
+    );
+    assert!(matches!(messages.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    // A late FormatDataResponse arriving after disabling RemoteToLocal must drain pending state without writing to the pasteboard.
+    clipboard.set_sync_policy(ClipboardSyncPolicy::Bidirectional);
+    clipboard.handle_remote_copy(vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]);
+    assert!(matches!(
+        messages.try_recv().expect("remote text request"),
+        ClipboardMessage::SendInitiatePaste(ClipboardFormatId::CF_UNICODETEXT)
+    ));
+    assert!(clipboard.needs_poll());
+    clipboard.set_sync_policy(ClipboardSyncPolicy::Disabled);
+    clipboard.handle_format_data_response(vec![b'x', 0, 0, 0], false);
+    assert!(!clipboard.needs_poll());
+    assert!(!clipboard.owns_os_clipboard());
+
+    // Publish remote files while Bidirectional, then disable and verify ownership and already-published reads stay alive.
+    clipboard.set_sync_policy(ClipboardSyncPolicy::Bidirectional);
+    let published = clipboard.publish_files(vec![FileDescriptor::new("keep.txt").with_file_size(4)], Some(7), 7);
+    assert_eq!(published, Some(8));
+    assert!(clipboard.owns_os_clipboard());
+
+    let placeholder_path = clipboard.pasteboard_written_files()[0][0].clone();
+    clipboard.set_sync_policy(ClipboardSyncPolicy::Disabled);
+    assert!(clipboard.owns_os_clipboard());
+
+    let read_result = clipboard.request_read(&placeholder_path);
+    let ClipboardMessage::SendFileContentsRequest(request) = messages.try_recv().expect("lazy read request") else {
+        panic!("expected lazy read request for already-published offer");
+    };
+    clipboard.receive_contents(request.stream_id, b"done");
+    assert!(read_result.try_recv().expect("lazy read result").is_ok());
+
+    // Once another app replaces the pasteboard, sync_local_clipboard pushes local files after re-enabling.
+    clipboard.set_pasteboard_change_count(9);
+    assert!(!clipboard.owns_os_clipboard());
+    clipboard.set_sync_policy(ClipboardSyncPolicy::Bidirectional);
+    clipboard.sync_local_clipboard();
+    assert!(matches!(
+        messages.try_recv().expect("explicit local sync"),
+        ClipboardMessage::SendInitiateFileCopy(files) if files.len() == 1 && files[0].name == "local.txt"
     ));
 }

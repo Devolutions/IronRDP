@@ -59,6 +59,8 @@ use objc2_foundation::{
 };
 use tracing::{debug, info, warn};
 
+use crate::ClipboardSyncPolicy;
+
 /// How long a lazy file fetch may go without a response before it is failed.
 const LAZY_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const REMOTE_FORMAT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -84,12 +86,28 @@ const UTF16_EXTERNAL_PLAIN_TEXT: &str = "public.utf16-external-plain-text";
 
 type LazyReadReply = Sender<Result<(), String>>;
 
-/// Presenters run on an `NSOperationQueue`, which cannot receive a Rust
-/// `Sender` as an Objective-C argument. One clipboard bridge owns this
-/// process-wide endpoint; the id lets an old bridge drop without clearing a
-/// newer one during reconnect.
-static LAZY_EVENTS: Mutex<Option<(u64, Sender<BackendEvent>)>> = Mutex::new(None);
+/// Presenters run on an `NSOperationQueue`, which cannot receive a Rust `Sender` as an Objective-C argument.
+/// Each clipboard bridge registers its own endpoint under its unique session ID so multiple bridges in one process route lazy reads independently.
+static LAZY_EVENTS: OnceLock<Mutex<HashMap<u64, Sender<BackendEvent>>>> = OnceLock::new();
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn lazy_events() -> &'static Mutex<HashMap<u64, Sender<BackendEvent>>> {
+    LAZY_EVENTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn dispatch_lazy_read(session_id: u64, path: PathBuf) -> Result<(), String> {
+    let events = lazy_events()
+        .lock()
+        .map_err(|_| "lazy clipboard event registry is poisoned".to_owned())?
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "lazy clipboard event loop is unavailable".to_owned())?;
+    let (reply, wait) = mpsc::channel();
+    events
+        .send(BackendEvent::LazyRead { path, reply })
+        .map_err(|_| "lazy clipboard event loop is closed".to_owned())?;
+    wait.recv().map_err(|_| "lazy clipboard read wait failed".to_owned())?
+}
 
 #[derive(Debug)]
 pub enum MacCliprdrError {
@@ -189,6 +207,8 @@ pub struct MacClipboard {
     events: Receiver<BackendEvent>,
     events_tx: Sender<BackendEvent>,
     ready: bool,
+    sync_policy: ClipboardSyncPolicy,
+    pending_local_sync: bool,
     capabilities: ClipboardGeneralCapabilityFlags,
     last_change_count: Option<isize>,
     /// Set only while the pasteboard contains content this bridge published.
@@ -246,9 +266,11 @@ impl MacClipboard {
 
         let (events_tx, events) = mpsc::channel();
         let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-        match LAZY_EVENTS.lock() {
-            Ok(mut events_slot) => *events_slot = Some((session_id, events_tx.clone())),
-            Err(_) => warn!("the macOS clipboard event slot is poisoned"),
+        match lazy_events().lock() {
+            Ok(mut sessions) => {
+                sessions.insert(session_id, events_tx.clone());
+            }
+            Err(_) => warn!("The macOS clipboard event registry is poisoned"),
         }
         let temporary_directory = download_root.to_string_lossy().into_owned();
 
@@ -258,6 +280,8 @@ impl MacClipboard {
             events,
             events_tx,
             ready: false,
+            sync_policy: ClipboardSyncPolicy::Bidirectional,
+            pending_local_sync: false,
             capabilities: ClipboardGeneralCapabilityFlags::empty(),
             last_change_count: None,
             owns_pasteboard: false,
@@ -284,6 +308,49 @@ impl MacClipboard {
             events: self.events_tx.clone(),
             temporary_directory: self.temporary_directory.clone(),
         })
+    }
+
+    /// Sets the active synchronization direction policy for this clipboard bridge.
+    ///
+    /// Defaults to [`ClipboardSyncPolicy::Bidirectional`].
+    /// Disallowing local-to-remote suppresses local pasteboard announcements and fails subsequent remote format or file reads.
+    /// Disallowing remote-to-local ignores subsequent remote copies without touching the pasteboard; placeholders already published remain readable while their offer stays valid.
+    pub fn set_sync_policy(&mut self, policy: ClipboardSyncPolicy) {
+        self.sync_policy = policy;
+        if !policy.allows_local_to_remote() {
+            self.pending_local_sync = false;
+        }
+    }
+
+    /// Returns the current synchronization direction policy for this clipboard bridge.
+    #[must_use]
+    pub fn sync_policy(&self) -> ClipboardSyncPolicy {
+        self.sync_policy
+    }
+
+    /// Returns whether the macOS pasteboard currently holds content published by this clipboard bridge.
+    ///
+    /// Ownership is tracked per bridge instance, so multi-session embedders that avoid cross-session forwarding should keep other sessions out of local-to-remote mode while any sibling bridge owns the pasteboard.
+    #[must_use]
+    pub fn owns_os_clipboard(&self) -> bool {
+        self.owns_pasteboard && self.last_change_count == Some(self.pasteboard.change_count())
+    }
+
+    /// Announces the current local macOS pasteboard contents to the remote session immediately.
+    ///
+    /// Does nothing when the current [`ClipboardSyncPolicy`] disallows local-to-remote synchronization or when this bridge currently owns the pasteboard.
+    pub fn sync_local_clipboard(&mut self) {
+        if !self.sync_policy.allows_local_to_remote() || self.owns_os_clipboard() {
+            self.pending_local_sync = false;
+            return;
+        }
+        if !self.ready {
+            self.pending_local_sync = true;
+            return;
+        }
+        self.pending_local_sync = false;
+        self.last_change_count = Some(self.pasteboard.change_count());
+        self.advertise_local();
     }
 
     /// Returns whether active work needs frequent calls to [`Self::poll`].
@@ -319,8 +386,24 @@ impl MacClipboard {
             BackendEvent::Ready => {
                 self.ready = true;
                 self.last_change_count = Some(self.pasteboard.change_count());
+                if core::mem::take(&mut self.pending_local_sync)
+                    && self.sync_policy.allows_local_to_remote()
+                    && !self.owns_os_clipboard()
+                {
+                    self.advertise_local();
+                }
             }
-            BackendEvent::RequestFormatList => self.advertise_local(),
+            BackendEvent::RequestFormatList => {
+                if self.sync_policy.allows_local_to_remote() {
+                    self.pending_local_sync = false;
+                    self.advertise_local();
+                } else {
+                    // Respond with an empty format list so `Cliprdr` finishes initialization without reading the pasteboard.
+                    self.local_files.clear();
+                    self.proxy
+                        .send_clipboard_message(ClipboardMessage::SendInitiateCopy(Vec::new()));
+                }
+            }
             BackendEvent::NegotiatedCapabilities(capabilities) => {
                 self.capabilities = capabilities;
                 debug!(?capabilities, "macOS CLIPRDR capabilities negotiated");
@@ -339,6 +422,10 @@ impl MacClipboard {
             }
             BackendEvent::RemoteFileList { files, clip_data_id } => {
                 let expected = self.remote_file_list_expected.take();
+                if !self.sync_policy.allows_remote_to_local() {
+                    debug!("Ignoring remote file list while remote-to-local sync is disabled");
+                    return;
+                }
                 if !self.can_stream_files() {
                     warn!("remote offered files without negotiated file clipboard support");
                     return;
@@ -371,6 +458,17 @@ impl MacClipboard {
     }
 
     fn handle_remote_copy(&mut self, formats: Vec<ClipboardFormat>) {
+        if !self.sync_policy.allows_remote_to_local() {
+            self.remote_queue.clear();
+            self.remote_file_list_expected = None;
+            self.local_files.clear();
+            // Unlocked file offers cannot be served reliably once the remote clipboard changes.
+            if self.offer.as_ref().is_some_and(|offer| offer.clip_data_id.is_none()) {
+                self.clear_lazy_offer();
+            }
+            return;
+        }
+
         let file_list = formats
             .iter()
             .find(|format| is_file_list_format(format))
@@ -413,7 +511,9 @@ impl MacClipboard {
         // replaced the clipboard content. Never clear it on exit.
         self.owns_pasteboard = false;
         self.last_change_count = Some(change_count);
-        self.advertise_local();
+        if self.sync_policy.allows_local_to_remote() {
+            self.advertise_local();
+        }
     }
 
     fn advertise_local(&mut self) {
@@ -448,6 +548,10 @@ impl MacClipboard {
     /// Forward negotiated capabilities, locks, and file contents, and keep calling [`Self::poll`].
     /// Retires any active unlocked offer and returns false if there are no files to offer.
     pub fn offer_files(&mut self) -> bool {
+        if !self.sync_policy.allows_local_to_remote() {
+            self.local_files.clear();
+            return false;
+        }
         self.remote_file_list_expected = None;
         self.clear_lazy_offer();
         self.local_files.clear();
@@ -500,6 +604,13 @@ impl MacClipboard {
     }
 
     fn respond_local_format(&self, request: FormatDataRequest) {
+        if !self.sync_policy.allows_local_to_remote() {
+            self.proxy.send_clipboard_message(ClipboardMessage::SendFormatData(
+                FormatDataResponse::new_error().into_owned(),
+            ));
+            return;
+        }
+
         let data = match request.format {
             ClipboardFormatId::CF_UNICODETEXT => read_local_text().map(|text| encode_unicode_text(&text)),
             ClipboardFormatId::CF_DIB => read_local_png().and_then(|png| bitmap::png_to_cf_dib(&png).ok()),
@@ -523,6 +634,11 @@ impl MacClipboard {
             return;
         };
         self.remote_pending_since = None;
+
+        if !self.sync_policy.allows_remote_to_local() {
+            self.remote_queue.clear();
+            return;
+        }
 
         if is_error {
             warn!(?format, "remote clipboard data is no longer available");
@@ -580,6 +696,14 @@ impl MacClipboard {
     }
 
     fn respond_local_file(&self, request: FileContentsRequest) {
+        if !self.sync_policy.allows_local_to_remote() {
+            self.proxy
+                .send_clipboard_message(ClipboardMessage::SendFileContentsResponse(
+                    FileContentsResponse::new_error(request.stream_id).into_owned(),
+                ));
+            return;
+        }
+
         let index = usize::try_from(request.index).ok();
         let files = match request.data_id {
             Some(data_id) => self.local_file_snapshots.get(&data_id),
@@ -676,7 +800,7 @@ impl MacClipboard {
         expected: isize,
     ) -> Option<isize> {
         self.remote_file_list_expected = None;
-        if !self.can_stream_files() {
+        if !self.sync_policy.allows_remote_to_local() || !self.can_stream_files() {
             return None;
         }
         if self.pasteboard.change_count() != expected {
@@ -780,7 +904,7 @@ impl MacClipboard {
                 return;
             }
 
-            let presenter = match LazyFilePresenter::new(&path) {
+            let presenter = match LazyFilePresenter::new(&path, self.session_id) {
                 Some(presenter) => presenter,
                 None => {
                     warn!(path = %path.display(), "cannot create lazy clipboard file presenter");
@@ -1210,13 +1334,8 @@ impl Drop for MacClipboard {
             warn!("MacClipboard dropped off the main thread; skipping clipboard cleanup");
         }
 
-        if let Ok(mut events_slot) = LAZY_EVENTS.lock() {
-            if events_slot
-                .as_ref()
-                .is_some_and(|(session_id, _)| *session_id == self.session_id)
-            {
-                *events_slot = None;
-            }
+        if let Ok(mut sessions) = lazy_events().lock() {
+            sessions.remove(&self.session_id);
         }
     }
 }
@@ -1420,6 +1539,7 @@ struct LazyDownload {
 }
 
 struct LazyPresenterIvars {
+    session_id: u64,
     path: PathBuf,
     url: Retained<NSURL>,
     queue: Retained<NSOperationQueue>,
@@ -1441,8 +1561,12 @@ declare_class!(
     }
 
     unsafe impl LazyFilePresenter {
-        #[method_id(initWithPath:)]
-        fn init_with_path(this: Allocated<Self>, path: &NSString) -> Option<Retained<Self>> {
+        #[method_id(initWithPath:sessionId:)]
+        fn init_with_path_and_session(
+            this: Allocated<Self>,
+            path: &NSString,
+            session_id: u64,
+        ) -> Option<Retained<Self>> {
             let path_buf = PathBuf::from(path.to_string());
             // SAFETY: The path string remains valid for the duration of URL creation.
             let url = unsafe {
@@ -1457,6 +1581,7 @@ declare_class!(
                 queue.setMaxConcurrentOperationCount(1);
             }
             let this = this.set_ivars(LazyPresenterIvars {
+                session_id,
                 path: path_buf,
                 url,
                 queue,
@@ -1486,22 +1611,10 @@ declare_class!(
 
         #[method(relinquishPresentedItemToReader:)]
         fn relinquish_to_reader(&self, reader: &Block<dyn Fn(*mut Block<dyn Fn()>)>) {
+            let session_id = self.ivars().session_id;
             let path = self.ivars().path.clone();
 
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                let events = LAZY_EVENTS
-                    .lock()
-                    .map_err(|_| "lazy clipboard event slot is poisoned".to_owned())?
-                    .as_ref()
-                    .map(|(_, events)| events.clone())
-                    .ok_or_else(|| "lazy clipboard event loop is unavailable".to_owned())?;
-                let (reply, wait) = mpsc::channel();
-                events
-                    .send(BackendEvent::LazyRead { path, reply })
-                    .map_err(|_| "lazy clipboard event loop is closed".to_owned())?;
-                wait.recv()
-                    .map_err(|_| "lazy clipboard read wait failed".to_owned())?
-            }));
+            let result = catch_unwind(AssertUnwindSafe(|| dispatch_lazy_read(session_id, path)));
 
             match result {
                 Ok(Err(error)) => warn!(%error, "lazy clipboard read failed"),
@@ -1517,11 +1630,11 @@ declare_class!(
 );
 
 impl LazyFilePresenter {
-    fn new(path: &Path) -> Option<Retained<Self>> {
+    fn new(path: &Path, session_id: u64) -> Option<Retained<Self>> {
         let path = NSString::from_str(&path.to_string_lossy());
         let allocated = Self::alloc();
-        // SAFETY: `allocated` is uninitialized and `initWithPath:` accepts an `NSString`.
-        unsafe { msg_send_id![allocated, initWithPath: &*path] }
+        // SAFETY: `allocated` is uninitialized and `initWithPath:sessionId:` accepts an `NSString` and a `u64`.
+        unsafe { msg_send_id![allocated, initWithPath: &*path, sessionId: session_id] }
     }
 }
 
@@ -2209,6 +2322,10 @@ pub mod test_support {
     impl ClipboardHarness {
         pub fn new(proxy: impl ClipboardMessageProxy + 'static) -> Self {
             let (events_tx, events) = mpsc::channel();
+            let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut sessions) = lazy_events().lock() {
+                sessions.insert(session_id, events_tx.clone());
+            }
             let pasteboard = Rc::new(RefCell::new(FakePasteboardState::default()));
             Self {
                 clipboard: MacClipboard {
@@ -2217,6 +2334,8 @@ pub mod test_support {
                     events,
                     events_tx,
                     ready: false,
+                    sync_policy: ClipboardSyncPolicy::Bidirectional,
+                    pending_local_sync: false,
                     capabilities: ClipboardGeneralCapabilityFlags::empty(),
                     last_change_count: None,
                     owns_pasteboard: false,
@@ -2231,12 +2350,53 @@ pub mod test_support {
                     remote_pending: None,
                     remote_pending_since: None,
                     remote_file_list_expected: None,
-                    session_id: 0,
+                    session_id,
                     next_stream_id: Some(1),
                     _thread_marker: PhantomData,
                 },
                 pasteboard,
             }
+        }
+
+        pub fn session_id(&self) -> u64 {
+            self.clipboard.session_id
+        }
+
+        pub fn dispatch_lazy_read(session_id: u64, path: PathBuf) -> Result<(), String> {
+            dispatch_lazy_read(session_id, path)
+        }
+
+        pub fn set_sync_policy(&mut self, policy: ClipboardSyncPolicy) {
+            self.clipboard.set_sync_policy(policy);
+        }
+
+        pub fn sync_policy(&self) -> ClipboardSyncPolicy {
+            self.clipboard.sync_policy()
+        }
+
+        pub fn owns_os_clipboard(&self) -> bool {
+            self.clipboard.owns_os_clipboard()
+        }
+
+        pub fn sync_local_clipboard(&mut self) {
+            self.clipboard.sync_local_clipboard();
+        }
+
+        pub fn handle_request_format_list(&mut self) {
+            self.clipboard.handle_event(BackendEvent::RequestFormatList);
+        }
+
+        pub fn handle_format_data_request(&mut self, request: FormatDataRequest) {
+            self.clipboard.handle_event(BackendEvent::FormatDataRequest(request));
+        }
+
+        pub fn handle_format_data_response(&mut self, data: Vec<u8>, is_error: bool) {
+            self.clipboard
+                .handle_event(BackendEvent::FormatDataResponse { data, is_error });
+        }
+
+        pub fn poll(&mut self) {
+            self.clipboard.poll();
         }
 
         pub fn set_download_root(&mut self, root: &Path) {

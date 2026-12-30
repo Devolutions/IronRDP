@@ -8,8 +8,8 @@ use std::sync::{Arc, mpsc};
 
 use ironrdp_cliprdr::backend::ClipboardMessage;
 use ironrdp_cliprdr::pdu::{
-    ClipboardFormat, ClipboardFormatId, ClipboardFormatName, ClipboardGeneralCapabilityFlags, FormatDataRequest,
-    FormatDataResponse,
+    ClipboardFormat, ClipboardFormatId, ClipboardFormatName, ClipboardGeneralCapabilityFlags, FileContentsResponse,
+    FormatDataRequest, FormatDataResponse,
 };
 use tracing::{debug, error, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, S_OK, WPARAM};
@@ -25,6 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HRESULT, Interface as _};
 
+use crate::ClipboardSyncPolicy;
 use crate::windows::clipboard_data_ref::ClipboardDataRef;
 use crate::windows::data_object::{FileFormatIds, RemoteDataObject};
 use crate::windows::file_list::{
@@ -64,8 +65,12 @@ pub(crate) struct WinClipboardImpl {
     // Formats available on the remote (represented as LOCAL format ids)
     available_formats_on_remote: Vec<ClipboardFormatId>,
     remote_format_registry: RemoteClipboardFormatRegistry,
+    /// Generation of the delayed-render offer currently published on the OS clipboard.
+    published_generation: Option<u64>,
     /// `Cliprdr` reached the Ready state, which `initiate_file_copy` requires.
     channel_ready: bool,
+    /// An explicit local sync was requested before the channel reached `Ready`.
+    pending_local_sync: bool,
     local_files: LocalFiles,
     /// Data object put on the clipboard for remote files.
     remote_data_object: Option<IDataObject>,
@@ -106,7 +111,9 @@ impl WinClipboardImpl {
             retry_message: None,
             available_formats_on_remote: Vec::new(),
             remote_format_registry: Default::default(),
+            published_generation: None,
             channel_ready: false,
+            pending_local_sync: false,
             local_files: LocalFiles::default(),
             remote_data_object: None,
             mta_usage,
@@ -180,8 +187,11 @@ impl WinClipboardImpl {
         Ok(())
     }
 
-    fn on_clipboard_update(&mut self) -> WinCliprdrResult<Option<ClipboardMessage>> {
+    fn on_clipboard_update(&mut self, reply_empty_if_owned: bool) -> WinCliprdrResult<Option<ClipboardMessage>> {
         if self.owns_clipboard() {
+            if !reply_empty_if_owned {
+                return Ok(None);
+            }
             // The clipboard holds remote data (e.g. while reconnecting): it can't be offered back.
             self.local_files.offer(None);
             return Ok(Some(ClipboardMessage::SendInitiateCopy(Vec::new())));
@@ -302,6 +312,11 @@ impl WinClipboardImpl {
         &mut self,
         format: ClipboardFormatId,
     ) -> WinCliprdrResult<Option<FormatDataResponse<'static>>> {
+        if self.published_generation != Some(self.transport.shared().generation()) {
+            // The delayed-render offer was cleared or superseded (including by an ignored remote copy).
+            return Ok(None);
+        }
+
         let mapped_format = self.remote_format_registry.local_to_remote(format);
 
         let remote_format = if let Some(format) = mapped_format {
@@ -380,6 +395,7 @@ impl WinClipboardImpl {
         generation: u64,
         explicitly_empty: bool,
     ) -> WinCliprdrResult<Option<ClipboardMessage>> {
+        self.published_generation = None;
         self.available_formats_on_remote.clear();
 
         // Clear previous format mapping
@@ -419,6 +435,10 @@ impl WinClipboardImpl {
             clipboard.delay_render(format)?;
             // Store available format for `WM_RENDERALLFORMATS` processing.
             self.available_formats_on_remote.push(format);
+        }
+
+        if !self.available_formats_on_remote.is_empty() {
+            self.published_generation = Some(generation);
         }
 
         Ok(None)
@@ -462,22 +482,32 @@ impl WinClipboardImpl {
 
     fn on_session_started(&mut self) {
         self.channel_ready = false;
+        self.pending_local_sync = false;
+        self.published_generation = None;
+        self.available_formats_on_remote.clear();
+        self.remote_format_registry.clear();
         self.transport.start_session();
         self.local_files.clear();
         // Its files belong to the previous channel and can't be fetched anymore.
         self.remove_remote_data_object();
     }
 
-    fn on_ready(&mut self) -> WinCliprdrResult<Option<ClipboardMessage>> {
+    fn on_ready(&mut self, policy: ClipboardSyncPolicy) -> WinCliprdrResult<Option<ClipboardMessage>> {
         self.channel_ready = true;
+        let sync_requested = core::mem::take(&mut self.pending_local_sync);
 
-        // The format list sent while initializing could not include files: `Cliprdr` only
-        // accepts a file list once the channel is ready, so offer them now.
-        if !self.can_send_files() || self.owns_clipboard() || !self.local_clipboard_has_files() {
+        if !policy.allows_local_to_remote() || self.owns_clipboard() {
             return Ok(None);
         }
 
-        self.on_clipboard_update()
+        // The format list sent while initializing could not include files: `Cliprdr` only
+        // accepts a file list once the channel is ready, so offer them now.
+        let should_offer_files = self.can_send_files() && self.local_clipboard_has_files();
+        if !(sync_requested || should_offer_files) {
+            return Ok(None);
+        }
+
+        self.on_clipboard_update(false)
     }
 
     fn local_clipboard_has_files(&self) -> bool {
@@ -530,11 +560,15 @@ impl WinClipboardImpl {
         }
     }
 
-    fn handle_event(&mut self, event: BackendEvent) {
+    fn handle_event(&mut self, event: BackendEvent, policy: ClipboardSyncPolicy) {
         let result = match &event {
             BackendEvent::FormatDataRequest(request) => {
                 self.fail_deferred_format_request();
-                self.on_format_data_request(request)
+                if policy.allows_local_to_remote() {
+                    self.on_format_data_request(request)
+                } else {
+                    Ok(Some(ClipboardMessage::SendFormatData(FormatDataResponse::new_error())))
+                }
             }
             BackendEvent::FormatDataResponse(_) | BackendEvent::RemoteFileList { .. } => {
                 // The answer to a paste whose wait gave up.
@@ -545,9 +579,46 @@ impl WinClipboardImpl {
                 formats,
                 generation,
                 explicitly_empty,
-            } => self.on_remote_format_list(formats, *generation, *explicitly_empty),
+            } => {
+                if policy.allows_remote_to_local() {
+                    self.on_remote_format_list(formats, *generation, *explicitly_empty)
+                } else {
+                    // Clear previous offer state so a delayed render for an earlier offer cannot fetch this ignored one.
+                    self.published_generation = None;
+                    self.available_formats_on_remote.clear();
+                    self.remote_format_registry.clear();
+                    if matches!(self.retry_message, Some(BackendEvent::RemoteFormatList { .. })) {
+                        self.retry_message = None;
+                        self.attempt = 0;
+                    }
+                    Ok(None)
+                }
+            }
 
-            BackendEvent::ClipboardUpdated | BackendEvent::RemoteRequestsFormatList => self.on_clipboard_update(),
+            BackendEvent::ClipboardUpdated => {
+                if policy.allows_local_to_remote() {
+                    let result = self.on_clipboard_update(false);
+                    if result.is_ok() {
+                        self.pending_local_sync = false;
+                    }
+                    result
+                } else {
+                    Ok(None)
+                }
+            }
+            BackendEvent::RemoteRequestsFormatList => {
+                if policy.allows_local_to_remote() {
+                    let result = self.on_clipboard_update(true);
+                    if result.is_ok() {
+                        self.pending_local_sync = false;
+                    }
+                    result
+                } else {
+                    // Respond with an empty format list so `Cliprdr` finishes initialization without opening the OS clipboard.
+                    self.local_files.offer(None);
+                    Ok(Some(ClipboardMessage::SendInitiateCopy(Vec::new())))
+                }
+            }
             BackendEvent::RenderFormat(format) => self.on_render_format(*format),
             BackendEvent::RenderAllFormats => self.on_render_all_formats(),
 
@@ -559,11 +630,16 @@ impl WinClipboardImpl {
                 debug!(?flags, "Clipboard capabilities negotiated");
                 Ok(None)
             }
-            BackendEvent::Ready => self.on_ready(),
+            BackendEvent::Ready => self.on_ready(policy),
 
-            BackendEvent::FileContentsRequest(request) => Ok(Some(ClipboardMessage::SendFileContentsResponse(
-                self.local_files.file_contents(request),
-            ))),
+            BackendEvent::FileContentsRequest(request) => {
+                let response = if policy.allows_local_to_remote() {
+                    self.local_files.file_contents(request)
+                } else {
+                    FileContentsResponse::new_error(request.stream_id)
+                };
+                Ok(Some(ClipboardMessage::SendFileContentsResponse(response)))
+            }
             BackendEvent::FormatListResponse(accepted) => {
                 self.local_files.acknowledge(*accepted);
                 Ok(None)
@@ -637,14 +713,14 @@ impl WinClipboardImpl {
         }
     }
 
-    fn handle_backend_event(&mut self) {
+    fn handle_backend_event(&mut self, policy: ClipboardSyncPolicy) {
         if let Some(event) = self.transport.next_event() {
-            self.handle_event(event);
+            self.handle_event(event, policy);
         }
         // Otherwise no message has been received, spurious event
     }
 
-    fn handle_retry_timer(&mut self) {
+    fn handle_retry_timer(&mut self, policy: ClipboardSyncPolicy) {
         // Timer is one-shot, we need to stop it immediately
 
         // SAFETY: `KillTimer` is always safe to call when `hwnd` is a valid window handle.
@@ -653,7 +729,7 @@ impl WinClipboardImpl {
         }
 
         if let Some(event) = self.retry_message.take() {
-            self.handle_event(event);
+            self.handle_event(event, policy);
         }
     }
 }
@@ -709,8 +785,11 @@ pub(crate) struct ClipboardWindowState {
     window_is_active: Cell<bool>,
     /// Local clipboard changes are announced even while this process is active.
     announce_while_active: Cell<bool>,
+    /// Controls which synchronization directions are currently permitted.
+    sync_policy: Cell<ClipboardSyncPolicy>,
     missed_backend_events: Cell<u32>,
     missed_clipboard_update: Cell<bool>,
+    missed_sync_local: Cell<bool>,
     missed_retry_timer: Cell<bool>,
     missed_render_formats: RefCell<Vec<ClipboardFormatId>>,
     /// The clipboard was dropped while a handler was busy: the outermost one tears it down.
@@ -731,8 +810,10 @@ impl ClipboardWindowState {
             busy: Cell::new(false),
             window_is_active: Cell::new(foreground_process == std::process::id()),
             announce_while_active: Cell::new(false),
+            sync_policy: Cell::new(ClipboardSyncPolicy::Bidirectional),
             missed_backend_events: Cell::new(0),
             missed_clipboard_update: Cell::new(false),
+            missed_sync_local: Cell::new(false),
             missed_retry_timer: Cell::new(false),
             missed_render_formats: RefCell::new(Vec::new()),
             teardown_requested: Cell::new(false),
@@ -757,11 +838,13 @@ impl ClipboardWindowState {
         loop {
             if self.missed_backend_events.get() != 0 {
                 self.missed_backend_events.set(self.missed_backend_events.get() - 1);
-                ctx.handle_backend_event();
+                ctx.handle_backend_event(self.sync_policy.get());
             } else if self.missed_clipboard_update.replace(false) {
                 self.on_clipboard_update(ctx);
+            } else if self.missed_sync_local.replace(false) {
+                self.sync_local_clipboard_inner(ctx);
             } else if self.missed_retry_timer.replace(false) {
-                ctx.handle_retry_timer();
+                ctx.handle_retry_timer(self.sync_policy.get());
             } else {
                 let Some(format) = self.missed_render_formats.borrow_mut().pop() else {
                     break;
@@ -780,10 +863,69 @@ impl ClipboardWindowState {
         self.announce_while_active.set(announce);
     }
 
+    pub(crate) fn set_sync_policy(&self, policy: ClipboardSyncPolicy) {
+        self.sync_policy.set(policy);
+    }
+
+    pub(crate) fn sync_policy(&self) -> ClipboardSyncPolicy {
+        self.sync_policy.get()
+    }
+
+    pub(crate) fn owns_os_clipboard(&self, window: HWND) -> bool {
+        if self.torn_down.get() {
+            return false;
+        }
+        let owned = if let Some(owned) = self.with_impl(|ctx, _| ctx.owns_clipboard()) {
+            owned
+        } else {
+            // Re-entrant fallback while a handler is running: check Win32 window ownership without borrowing `inner`.
+            // SAFETY: `GetClipboardOwner` is always safe to call.
+            let owner = unsafe { GetClipboardOwner() };
+            owner == Ok(window)
+        };
+        if self.teardown_requested.get() && !self.busy.get() {
+            teardown(window, self);
+        }
+        owned
+    }
+
+    pub(crate) fn sync_local_clipboard(&self, window: HWND) {
+        if self.torn_down.get() {
+            return;
+        }
+        if self
+            .with_impl(|ctx, state| state.sync_local_clipboard_inner(ctx))
+            .is_none()
+        {
+            self.missed_sync_local.set(true);
+        }
+        if self.teardown_requested.get() && !self.busy.get() {
+            teardown(window, self);
+        }
+    }
+
+    fn sync_local_clipboard_inner(&self, ctx: &mut WinClipboardImpl) {
+        let policy = self.sync_policy.get();
+        if !policy.allows_local_to_remote() || ctx.owns_clipboard() {
+            ctx.pending_local_sync = false;
+            return;
+        }
+        if !ctx.channel_ready {
+            ctx.pending_local_sync = true;
+            return;
+        }
+        ctx.pending_local_sync = false;
+        ctx.handle_event(BackendEvent::ClipboardUpdated, policy);
+    }
+
     fn on_clipboard_update(&self, ctx: &mut WinClipboardImpl) {
+        let policy = self.sync_policy.get();
+        if !policy.allows_local_to_remote() {
+            return;
+        }
         let suppressed_by_focus = self.window_is_active.get() && !self.announce_while_active.get();
         if !(suppressed_by_focus || ctx.owns_clipboard()) {
-            ctx.handle_event(BackendEvent::ClipboardUpdated);
+            ctx.handle_event(BackendEvent::ClipboardUpdated, policy);
         }
     }
 }
@@ -899,7 +1041,7 @@ pub(crate) unsafe extern "system" fn clipboard_subproc(
         WM_RENDERFORMAT => {
             let format = ClipboardFormatId::new(u32::try_from(wparam.0).expect("should never truncate in practice"));
             if state
-                .with_impl(|ctx, _| ctx.handle_event(BackendEvent::RenderFormat(format)))
+                .with_impl(|ctx, state| ctx.handle_event(BackendEvent::RenderFormat(format), state.sync_policy.get()))
                 .is_none()
             {
                 // The data has to be set before returning, and it can't be fetched right now: this
@@ -912,7 +1054,7 @@ pub(crate) unsafe extern "system" fn clipboard_subproc(
         // Sent by the OS when all delay-rendered data is requested for rendering.
         WM_RENDERALLFORMATS => {
             if state
-                .with_impl(|ctx, _| ctx.handle_event(BackendEvent::RenderAllFormats))
+                .with_impl(|ctx, state| ctx.handle_event(BackendEvent::RenderAllFormats, state.sync_policy.get()))
                 .is_none()
             {
                 warn!("All clipboard data requested while busy; not rendered");
@@ -921,7 +1063,10 @@ pub(crate) unsafe extern "system" fn clipboard_subproc(
         }
         // User event, a message was sent by the `Cliprdr` backend shim
         WM_CLIPRDR_BACKEND_EVENT => {
-            if state.with_impl(|ctx, _| ctx.handle_backend_event()).is_none() {
+            if state
+                .with_impl(|ctx, state| ctx.handle_backend_event(state.sync_policy.get()))
+                .is_none()
+            {
                 state
                     .missed_backend_events
                     .set(state.missed_backend_events.get().saturating_add(1));
@@ -939,7 +1084,10 @@ pub(crate) unsafe extern "system" fn clipboard_subproc(
         // Retry timer. Some operations clipboard operations such as `OpenClipboard` are
         // fallible. We need to retry them a few times before giving up.
         WM_TIMER if wparam.0 == IDT_CLIPBOARD_RETRY => {
-            if state.with_impl(|ctx, _| ctx.handle_retry_timer()).is_none() {
+            if state
+                .with_impl(|ctx, state| ctx.handle_retry_timer(state.sync_policy.get()))
+                .is_none()
+            {
                 state.missed_retry_timer.set(true);
             }
             LRESULT(0)

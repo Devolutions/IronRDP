@@ -31,8 +31,8 @@ use ironrdp_cliprdr::pdu::{
     FormatDataResponse, LockDataId, OwnedFormatDataResponse, PackedFileList,
 };
 use ironrdp_cliprdr::{CliprdrClient, CliprdrServer};
-use ironrdp_cliprdr_native::WinClipboard;
 use ironrdp_cliprdr_native::windows_file_list::{is_directory, is_file_list_format};
+use ironrdp_cliprdr_native::{ClipboardSyncPolicy, WinClipboard};
 use ironrdp_core::{IntoOwned as _, impl_as_any};
 use ironrdp_svc::{SvcMessage, SvcProcessor as _};
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HGLOBAL, HWND, LPARAM, SetLastError, WIN32_ERROR, WPARAM};
@@ -48,7 +48,8 @@ use windows::Win32::System::Ole::{OleGetClipboard, OleInitialize, OleUninitializ
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, EnumThreadWindows, GetClassNameA, GetMessageW, GetWindowThreadProcessId, IsWindow,
-    IsWindowVisible, MSG, PostMessageW, PostThreadMessageW, TranslateMessage, WM_ACTIVATEAPP, WM_APP, WM_QUIT,
+    IsWindowVisible, MSG, PostMessageW, PostThreadMessageW, SendMessageW, TranslateMessage, WM_ACTIVATEAPP, WM_APP,
+    WM_CLIPBOARDUPDATE, WM_QUIT, WM_RENDERFORMAT,
 };
 use windows::core::{BOOL, w};
 
@@ -328,9 +329,16 @@ impl Loopback {
     }
 }
 
+enum GuiCommand {
+    SetSyncPolicy(ClipboardSyncPolicy, mpsc::Sender<()>),
+    OwnsOsClipboard(mpsc::Sender<bool>),
+    SyncLocalClipboard(mpsc::Sender<()>),
+}
+
 /// [`WinClipboard`] on its own STA thread with a message loop, wired to an in-memory server.
 struct Harness {
     gui_thread_id: u32,
+    gui_commands: mpsc::Sender<GuiCommand>,
     gui_synchronized: mpsc::Receiver<()>,
     gui: Option<thread::JoinHandle<()>>,
     commands: Option<mpsc::Sender<LoopbackCommand>>,
@@ -349,6 +357,14 @@ impl Harness {
     }
 
     fn launch(last_error: Option<WIN32_ERROR>, announce_while_active: bool) -> Self {
+        Self::launch_with_policy(last_error, announce_while_active, ClipboardSyncPolicy::Bidirectional)
+    }
+
+    fn launch_with_policy(
+        last_error: Option<WIN32_ERROR>,
+        announce_while_active: bool,
+        initial_policy: ClipboardSyncPolicy,
+    ) -> Self {
         // `RUST_LOG=ironrdp_cliprdr_native=trace` shows what the backend does.
         let _ = tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -357,6 +373,7 @@ impl Harness {
 
         let (client_tx, client_rx) = mpsc::channel();
         let (gui_tx, gui_rx) = mpsc::channel();
+        let (gui_cmd_tx, gui_cmd_rx) = mpsc::channel::<GuiCommand>();
         let (synchronized_tx, gui_synchronized) = mpsc::channel();
 
         let gui = thread::spawn(move || {
@@ -367,6 +384,7 @@ impl Harness {
             if announce_while_active {
                 clipboard.set_announce_while_active(true);
             }
+            clipboard.set_sync_policy(initial_policy);
             // SAFETY: Always safe to call.
             let thread_id = unsafe { GetCurrentThreadId() };
             gui_tx.send((thread_id, clipboard.backend_factory())).unwrap();
@@ -376,6 +394,24 @@ impl Harness {
             while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
                 if message.hwnd.0.is_null() && message.message == WM_APP {
                     synchronized_tx.send(()).unwrap();
+                    continue;
+                }
+                if message.hwnd.0.is_null() && message.message == WM_APP + 1 {
+                    while let Ok(command) = gui_cmd_rx.try_recv() {
+                        match command {
+                            GuiCommand::SetSyncPolicy(policy, done) => {
+                                clipboard.set_sync_policy(policy);
+                                let _ = done.send(());
+                            }
+                            GuiCommand::OwnsOsClipboard(reply) => {
+                                let _ = reply.send(clipboard.owns_os_clipboard());
+                            }
+                            GuiCommand::SyncLocalClipboard(done) => {
+                                clipboard.sync_local_clipboard();
+                                let _ = done.send(());
+                            }
+                        }
+                    }
                     continue;
                 }
                 // SAFETY: `message` came from `GetMessageW`.
@@ -404,6 +440,7 @@ impl Harness {
 
         let harness = Self {
             gui_thread_id,
+            gui_commands: gui_cmd_tx,
             gui_synchronized,
             gui: Some(gui),
             commands: Some(command_tx),
@@ -416,6 +453,32 @@ impl Harness {
         harness.expect_event(|event| matches!(event, ServerEvent::RemoteCopy(_)).then_some(()));
 
         harness
+    }
+
+    fn set_sync_policy(&self, policy: ClipboardSyncPolicy) {
+        let (done_tx, done_rx) = mpsc::channel();
+        self.gui_commands
+            .send(GuiCommand::SetSyncPolicy(policy, done_tx))
+            .unwrap();
+        // SAFETY: The harness owns this GUI thread.
+        unsafe { PostThreadMessageW(self.gui_thread_id, WM_APP + 1, WPARAM(0), LPARAM(0)) }.unwrap();
+        done_rx.recv_timeout(TIMEOUT).unwrap();
+    }
+
+    fn owns_os_clipboard(&self) -> bool {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.gui_commands.send(GuiCommand::OwnsOsClipboard(reply_tx)).unwrap();
+        // SAFETY: The harness owns this GUI thread.
+        unsafe { PostThreadMessageW(self.gui_thread_id, WM_APP + 1, WPARAM(0), LPARAM(0)) }.unwrap();
+        reply_rx.recv_timeout(TIMEOUT).unwrap()
+    }
+
+    fn sync_local_clipboard(&self) {
+        let (done_tx, done_rx) = mpsc::channel();
+        self.gui_commands.send(GuiCommand::SyncLocalClipboard(done_tx)).unwrap();
+        // SAFETY: The harness owns this GUI thread.
+        unsafe { PostThreadMessageW(self.gui_thread_id, WM_APP + 1, WPARAM(0), LPARAM(0)) }.unwrap();
+        done_rx.recv_timeout(TIMEOUT).unwrap();
     }
 
     fn command(&self, command: LoopbackCommand) {
@@ -1816,4 +1879,273 @@ fn dropping_clipboard_from_its_own_callback_destroys_its_monitor_window_afterwar
         "clipboard monitor was destroyed while its handler was running"
     );
     drop(backend);
+}
+
+/// Dispatches all currently queued private messages for `window` without reading or writing the clipboard.
+fn pump_monitor_messages(window: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW, WM_USER};
+
+    let mut message = MSG::default();
+    // SAFETY: The window belongs to this thread and the message buffer is writable.
+    while unsafe { PeekMessageW(&mut message, Some(window), WM_USER, WM_APP - 1, PM_REMOVE) }.as_bool() {
+        // SAFETY: The message came from this thread's queue.
+        unsafe { DispatchMessageW(&message) };
+    }
+}
+
+// oracle: mutant changing default WinClipboard sync policy or losing policy updates.
+#[test]
+fn win_clipboard_sync_policy_defaults_to_bidirectional_and_updates() {
+    let (sender, _receiver) = mpsc::channel();
+    let (clipboard, _monitor) = new_monitor(Proxy(sender));
+
+    assert_eq!(clipboard.sync_policy(), ClipboardSyncPolicy::Bidirectional);
+    assert!(!clipboard.owns_os_clipboard());
+
+    for policy in [
+        ClipboardSyncPolicy::Disabled,
+        ClipboardSyncPolicy::LocalToRemote,
+        ClipboardSyncPolicy::RemoteToLocal,
+        ClipboardSyncPolicy::Bidirectional,
+    ] {
+        clipboard.set_sync_policy(policy);
+        assert_eq!(clipboard.sync_policy(), policy);
+    }
+}
+
+// oracle: mutant touching the OS clipboard or serving local data when local-to-remote sync is disabled.
+#[test]
+fn win_clipboard_disabled_policy_blocks_both_directions_without_touching_os_clipboard() {
+    let (sender, receiver) = mpsc::channel();
+    let (clipboard, monitor) = new_monitor(Proxy(sender));
+    clipboard.set_sync_policy(ClipboardSyncPolicy::Disabled);
+
+    let mut backend = clipboard.backend_factory().build_cliprdr_backend();
+    // Initialization still completes with an empty format list so `Cliprdr` transitions to `Ready`.
+    backend.on_request_format_list();
+    pump_monitor_messages(monitor.0);
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(ClipboardMessage::SendInitiateCopy(formats)) if formats.is_empty()
+    ));
+
+    backend.on_ready();
+    pump_monitor_messages(monitor.0);
+    assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    // Local clipboard updates and explicit sync calls are suppressed without opening the OS clipboard.
+    // SAFETY: The monitor belongs to this thread and handles `WM_CLIPBOARDUPDATE` synchronously.
+    let _ = unsafe { SendMessageW(monitor.0, WM_CLIPBOARDUPDATE, None, None) };
+    clipboard.sync_local_clipboard();
+    assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    // Remote reads receive error responses promptly without opening the OS clipboard.
+    backend.on_format_data_request(FormatDataRequest {
+        format: ClipboardFormatId::CF_UNICODETEXT,
+    });
+    backend.on_file_contents_request(FileContentsRequest {
+        stream_id: 42,
+        index: 0,
+        flags: FileContentsFlags::SIZE,
+        position: 0,
+        requested_size: 8,
+        data_id: None,
+    });
+    pump_monitor_messages(monitor.0);
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(ClipboardMessage::SendFormatData(response)) if response.is_error()
+    ));
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(ClipboardMessage::SendFileContentsResponse(response)) if response.is_error() && response.stream_id() == 42
+    ));
+
+    // Remote offers are ignored without taking OS clipboard ownership.
+    backend.on_remote_copy(&[ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]);
+    backend.on_remote_empty_copy();
+    pump_monitor_messages(monitor.0);
+    assert!(!clipboard.owns_os_clipboard());
+    assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    // A delayed render for a standard format (such as CF_UNICODETEXT) must not fetch after an ignored remote offer.
+    // SAFETY: The monitor belongs to this thread and handles `WM_RENDERFORMAT` synchronously.
+    let _ = unsafe {
+        SendMessageW(
+            monitor.0,
+            WM_RENDERFORMAT,
+            Some(WPARAM(
+                usize::try_from(ClipboardFormatId::CF_UNICODETEXT.value()).unwrap(),
+            )),
+            None,
+        )
+    };
+    assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+}
+
+// oracle: mutant allowing remote offers to overwrite the OS clipboard under LocalToRemote policy.
+#[test]
+fn win_clipboard_local_to_remote_ignores_remote_offers_without_taking_ownership() {
+    let (sender, receiver) = mpsc::channel();
+    let (clipboard, monitor) = new_monitor(Proxy(sender));
+    clipboard.set_sync_policy(ClipboardSyncPolicy::LocalToRemote);
+
+    let mut backend = clipboard.backend_factory().build_cliprdr_backend();
+    backend.on_remote_copy(&[ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]);
+    backend.on_remote_empty_copy();
+    pump_monitor_messages(monitor.0);
+
+    assert!(!clipboard.owns_os_clipboard());
+    assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+}
+
+// oracle: mutant leaking local clipboard data or announcements under RemoteToLocal policy.
+#[test]
+fn win_clipboard_remote_to_local_blocks_local_announcements_and_reads() {
+    let (sender, receiver) = mpsc::channel();
+    let (clipboard, monitor) = new_monitor(Proxy(sender));
+    clipboard.set_sync_policy(ClipboardSyncPolicy::RemoteToLocal);
+
+    let mut backend = clipboard.backend_factory().build_cliprdr_backend();
+    backend.on_request_format_list();
+    pump_monitor_messages(monitor.0);
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(ClipboardMessage::SendInitiateCopy(formats)) if formats.is_empty()
+    ));
+
+    // SAFETY: The monitor belongs to this thread and handles `WM_CLIPBOARDUPDATE` synchronously.
+    let _ = unsafe { SendMessageW(monitor.0, WM_CLIPBOARDUPDATE, None, None) };
+    clipboard.sync_local_clipboard();
+    assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    backend.on_format_data_request(FormatDataRequest {
+        format: ClipboardFormatId::CF_UNICODETEXT,
+    });
+    pump_monitor_messages(monitor.0);
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(ClipboardMessage::SendFormatData(response)) if response.is_error()
+    ));
+}
+
+// oracle: mutant hanging local paste or leaking post-disable remote updates when a disabled session already owns the clipboard.
+#[test]
+#[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
+fn disabled_session_still_renders_owned_text_and_ignores_new_remote_offers() {
+    if !enabled() {
+        return;
+    }
+
+    let harness = Harness::start();
+    harness.command(LoopbackCommand::CopyFormats(
+        vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)],
+        "owned-before-disable".to_owned(),
+    ));
+    wait_until("the session owns the local clipboard", || harness.owns_os_clipboard());
+
+    harness.set_sync_policy(ClipboardSyncPolicy::Disabled);
+    assert!(harness.owns_os_clipboard());
+
+    // Local paste of already-offered delay-rendered text completes cleanly without hanging.
+    assert_eq!(read_clipboard_text().as_deref(), Some("owned-before-disable"));
+
+    // Re-arm a fresh delay-rendered offer while Bidirectional, then disable and supersede remotely before pasting.
+    harness.set_sync_policy(ClipboardSyncPolicy::Bidirectional);
+    harness.command(LoopbackCommand::CopyFormats(
+        vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)],
+        "unrendered-before-disable".to_owned(),
+    ));
+    harness.synchronize();
+    assert!(harness.owns_os_clipboard());
+
+    harness.set_sync_policy(ClipboardSyncPolicy::Disabled);
+    harness.command(LoopbackCommand::CopyFormats(
+        vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)],
+        "secret-after-disable".to_owned(),
+    ));
+    harness.synchronize();
+
+    // The ignored remote update cleared stale delayed-render mappings so local paste returns promptly without leaking it.
+    assert_eq!(read_clipboard_text(), None);
+    harness.assert_no_errors();
+}
+
+// oracle: mutant stalling OLE file pastes from a session whose sync policy was switched to Disabled after offering files.
+#[test]
+#[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
+fn disabled_session_still_serves_owned_ole_files_for_local_paste() {
+    if !enabled() {
+        return;
+    }
+
+    let harness = Harness::start();
+    let file = ServedFile::file(None, "keep.bin", 4096, 9);
+    harness.command(LoopbackCommand::CopyFiles(vec![file.clone()]));
+    wait_until("the session owns the OLE clipboard", || harness.owns_os_clipboard());
+
+    harness.set_sync_policy(ClipboardSyncPolicy::Disabled);
+    assert!(harness.owns_os_clipboard());
+
+    let read = read_through_ole(0, 0, 4096);
+    assert_eq!(read.files.len(), 1);
+    assert_eq!(read.files[0].name, "keep.bin");
+    assert_eq!(read.stream_size, 4096);
+    assert_eq!(read.data, file.bytes(0, 4096));
+    harness.assert_no_errors();
+}
+
+// oracle: mutant suppressing explicit sync_local_clipboard while active or leaking clipboard updates to disabled sessions.
+#[test]
+#[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
+fn sync_local_clipboard_pushes_local_text_to_active_tab_while_disabled_tab_stays_silent() {
+    const SETTLE: Duration = Duration::from_millis(500);
+
+    if !enabled() {
+        return;
+    }
+
+    let first = Harness::start();
+    let second = Harness::launch_with_policy(None, false, ClipboardSyncPolicy::Disabled);
+    first.activate();
+    second.activate();
+    first.synchronize();
+    second.synchronize();
+    for _ in first.events.try_iter() {}
+    for _ in second.events.try_iter() {}
+
+    set_clipboard_text_win32().expect("set clipboard text using Win32");
+
+    first.set_sync_policy(ClipboardSyncPolicy::Disabled);
+    second.set_sync_policy(ClipboardSyncPolicy::Bidirectional);
+    assert!(!first.owns_os_clipboard());
+    assert!(!second.owns_os_clipboard());
+
+    second.sync_local_clipboard();
+    second.expect_text_remote_copy();
+    second.command(LoopbackCommand::Paste(ClipboardFormatId::CF_UNICODETEXT));
+    let response = second.expect_format_data_response();
+    assert_eq!(
+        response.to_unicode_string().unwrap(),
+        "IRONRDP-\u{e9}\u{3a9}\u{6f22}\u{1f600}\r\nline two"
+    );
+
+    if let Ok(event) = first.events.recv_timeout(SETTLE) {
+        panic!("disabled session unexpectedly forwarded a clipboard event: {event:?}");
+    }
+
+    // Calling sync_local_clipboard while already owning the OS clipboard must not clear the remote clipboard.
+    second.command(LoopbackCommand::CopyFormats(
+        vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)],
+        "remote-owned-by-second".to_owned(),
+    ));
+    wait_until("second session owns the OS clipboard", || second.owns_os_clipboard());
+    for _ in second.events.try_iter() {}
+    second.sync_local_clipboard();
+    if let Ok(event) = second.events.recv_timeout(SETTLE) {
+        panic!("sync_local_clipboard unexpectedly emitted an event while owning the OS clipboard: {event:?}");
+    }
+
+    first.assert_no_errors();
+    second.assert_no_errors();
 }

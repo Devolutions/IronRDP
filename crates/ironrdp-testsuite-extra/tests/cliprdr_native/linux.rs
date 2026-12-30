@@ -5,6 +5,7 @@ use std::time::Instant;
 use ironrdp_cliprdr::backend::{ClipboardMessage, ClipboardMessageProxy};
 use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, FormatDataResponse};
 use ironrdp_cliprdr_format::bitmap;
+use ironrdp_cliprdr_native::ClipboardSyncPolicy;
 use ironrdp_cliprdr_native::linux::os::{OsClipboard, PNG, TEXT, Transfer};
 use ironrdp_cliprdr_native::linux::worker::{Command, PASTE_TIMEOUT, Worker};
 
@@ -636,4 +637,81 @@ fn x11_bounds_requests_before_queuing_clipboard_data() {
     for reader in readers {
         reader.join().unwrap();
     }
+}
+
+// oracle: mutant reading or writing the OS clipboard when Linux sync policy is Disabled.
+#[test]
+fn disabled_policy_completes_init_without_reading_os_and_blocks_both_directions() {
+    let (mut worker, os, recorder) = worker();
+    os.lock().unwrap().data.insert(TEXT.into(), b"local".to_vec());
+    worker.handle(Command::SetSyncPolicy(ClipboardSyncPolicy::Disabled));
+
+    worker.handle(Command::AdvertiseLocal);
+    assert!(matches!(
+        recorder.take().as_slice(),
+        [ClipboardMessage::SendInitiateCopy(formats)] if formats.is_empty()
+    ));
+
+    worker.handle(Command::LocalChanged);
+    worker.handle(Command::SyncLocal);
+    assert!(recorder.take().is_empty());
+
+    worker.handle(Command::RenderLocal(ClipboardFormatId::CF_UNICODETEXT));
+    assert!(matches!(
+        recorder.take().as_slice(),
+        [ClipboardMessage::SendFormatData(response)] if response.is_error()
+    ));
+    assert_eq!(os.lock().unwrap().reads, 0);
+
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    assert!(os.lock().unwrap().offers.is_empty());
+    assert!(!worker.owns_remote());
+}
+
+// oracle: mutant stalling local paste of an already-owned remote selection or leaking newer remote offers while Disabled.
+#[test]
+fn disabled_policy_still_serves_already_owned_remote_paste_until_superseded() {
+    let (mut worker, os, recorder) = worker();
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    assert!(worker.owns_remote());
+
+    worker.handle(Command::SetSyncPolicy(ClipboardSyncPolicy::Disabled));
+    let response = paste(&mut worker, &os, TEXT);
+    assert!(matches!(
+        recorder.take().as_slice(),
+        [ClipboardMessage::SendInitiatePaste(ClipboardFormatId::CF_UNICODETEXT)]
+    ));
+    text_response(&mut worker, "still available");
+    assert_eq!(response.recv().unwrap(), Some(b"still available".to_vec()));
+
+    // A newer remote offer while Disabled does not touch the OS clipboard and invalidates stale pastes.
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    assert_eq!(os.lock().unwrap().offers.len(), 1);
+    assert_eq!(paste(&mut worker, &os, TEXT).recv().unwrap(), None);
+}
+
+// oracle: mutant skipping explicit SyncLocal when re-enabled or clearing remote ownership when already owner.
+#[test]
+fn sync_local_announces_only_when_allowed_and_not_owning_remote() {
+    let (mut worker, os, recorder) = worker();
+    os.lock().unwrap().data.insert(TEXT.into(), b"hello".to_vec());
+    worker.handle(Command::SetSyncPolicy(ClipboardSyncPolicy::Disabled));
+    worker.handle(Command::AdvertiseLocal);
+    recorder.take();
+
+    worker.handle(Command::SyncLocal);
+    assert!(recorder.take().is_empty());
+
+    worker.handle(Command::SetSyncPolicy(ClipboardSyncPolicy::Bidirectional));
+    worker.handle(Command::SyncLocal);
+    assert!(matches!(
+        recorder.take().as_slice(),
+        [ClipboardMessage::SendInitiateCopy(formats)] if formats.len() == 1 && formats[0].id() == ClipboardFormatId::CF_UNICODETEXT
+    ));
+
+    // When this bridge owns the OS clipboard for the remote, explicit SyncLocal is a no-op.
+    remote(&mut worker, &[ClipboardFormatId::CF_UNICODETEXT]);
+    assert!(worker.owns_remote());
+    worker.handle(Command::SyncLocal);
+    assert!(recorder.take().is_empty());
 }

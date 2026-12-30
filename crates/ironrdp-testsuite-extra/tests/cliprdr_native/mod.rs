@@ -34,3 +34,22 @@ impl Drop for TempDir {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+// oracle: mutant inverting or miswiring ClipboardSyncPolicy default or direction predicates.
+#[test]
+fn sync_policy_default_and_direction_predicates() {
+    use ironrdp_cliprdr_native::ClipboardSyncPolicy;
+
+    assert_eq!(ClipboardSyncPolicy::default(), ClipboardSyncPolicy::Bidirectional);
+
+    let cases = [
+        (ClipboardSyncPolicy::Disabled, false, false),
+        (ClipboardSyncPolicy::LocalToRemote, true, false),
+        (ClipboardSyncPolicy::RemoteToLocal, false, true),
+        (ClipboardSyncPolicy::Bidirectional, true, true),
+    ];
+    for (policy, local_to_remote, remote_to_local) in cases {
+        assert_eq!(policy.allows_local_to_remote(), local_to_remote, "{policy:?}");
+        assert_eq!(policy.allows_remote_to_local(), remote_to_local, "{policy:?}");
+    }
+}
