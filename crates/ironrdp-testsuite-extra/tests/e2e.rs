@@ -11830,6 +11830,74 @@ async fn strict_validation_rejects_an_unreported_target_certificate() {
     assert!(!follows_redirection_under_strict_validation(false).await);
 }
 
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-client/PROTOCOL.md §Overall connection timeout (SingleConnectionTimeout of 60 seconds covers the gateway setup)
+// oracle: mutant without a limit, which waits for a silent gateway forever
+#[rstest::rstest]
+#[case::http(false)]
+#[case::rpch(true)]
+#[tokio::test]
+async fn a_silent_gateway_fails_after_a_minute(#[case] rpch: bool) {
+    use ironrdp_client::config::{ConfigBuilder, Destination, TransportKind};
+    use ironrdp_client::rdp::{ConnectionTimeout, RdpClient, RdpOutputEvent};
+
+    let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = gateway.local_addr().unwrap().to_string();
+    let prefer_direct = false;
+    let config = ConfigBuilder::new()
+        .with_destination(Destination::from_parts("server.example", 3389))
+        .with_username(USERNAME)
+        .with_password(PASSWORD)
+        .with_transport(if rpch {
+            TransportKind::GatewayRpch {
+                endpoint,
+                prefer_direct,
+            }
+        } else {
+            TransportKind::Gateway {
+                endpoint,
+                prefer_direct,
+            }
+        })
+        .with_gateway_username(USERNAME)
+        .with_gateway_password(PASSWORD)
+        .with_client_build(1)
+        .with_client_dir("C:\\")
+        .with_platform(MajorPlatformType::WINDOWS)
+        .with_client_name("client")
+        .with_clipboard(ironrdp_client::config::ClipboardType::Disable)
+        .build()
+        .expect("client configuration");
+    let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
+    let client = RdpClient::new(config, output_tx);
+
+    let local = tokio::task::LocalSet::new();
+    Box::pin(local.run_until(async move {
+        let client_task = tokio::task::spawn_local(client.run());
+        let (_silent, _) = gateway.accept().await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::time::resume();
+        let error = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match output_rx.recv().await.expect("the client is running") {
+                    RdpOutputEvent::ConnectionFailure(error) => break error,
+                    RdpOutputEvent::Connected => panic!("the client connected to a silent gateway"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the client gives up");
+        client_task.await.unwrap();
+
+        let timeout = core::error::Error::source(&error)
+            .and_then(|source| source.downcast_ref::<ConnectionTimeout>())
+            .unwrap_or_else(|| panic!("not a timeout: {error:?}"));
+        assert_eq!(timeout.timeout(), Duration::from_secs(60));
+    }))
+    .await;
+}
+
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-client/PROTOCOL.md §Overall connection timeout (each connection, including a redirection target, gets the full duration again)
 // oracle: mutant redirection target bounded by the deadline of the client's first connection
 #[tokio::test]

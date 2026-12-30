@@ -2489,7 +2489,15 @@ async fn cancelable_operation<T>(
 /// Disconnect reason Windows App reports when its overall connection timer fires.
 pub const CONNECTION_TIMEOUT_DISCONNECT_REASON: u32 = 264;
 
-/// A connection did not complete within the connection timeout of its transport connecting.
+/// How long the client waits for an RD Gateway to set up the tunnel to the server.
+///
+/// It covers name resolution, the connection to the gateway and its handshake, like `SingleConnectionTimeout` of Windows
+/// App.
+#[cfg(feature = "gateway")]
+const GATEWAY_SETUP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A connection did not complete within the connection timeout of its transport connecting, or an RD Gateway did not set
+/// up the transport in time.
 ///
 /// Windows App disconnects with [`CONNECTION_TIMEOUT_DISCONNECT_REASON`]; the client fails the connection with a
 /// `connection timeout` error whose source is this error.
@@ -2526,11 +2534,13 @@ impl core::fmt::Display for ConnectionTimeout {
 
 impl core::error::Error for ConnectionTimeout {}
 
-/// A step of the connection sequence that runs after the transport is connected.
+/// A step of the connection sequence that a timeout bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConnectStep {
     #[cfg(feature = "dsgfx")]
     DirectStreamGraphics,
+    #[cfg(feature = "gateway")]
+    GatewaySetup,
     Negotiation,
     #[cfg(feature = "vmconnect")]
     Preconnection,
@@ -2546,6 +2556,8 @@ impl core::fmt::Display for ConnectStep {
         f.write_str(match self {
             #[cfg(feature = "dsgfx")]
             Self::DirectStreamGraphics => "the DirectStream graphics setup",
+            #[cfg(feature = "gateway")]
+            Self::GatewaySetup => "the gateway setup",
             Self::Negotiation => "the X.224 negotiation",
             #[cfg(feature = "vmconnect")]
             Self::Preconnection => "the preconnection blob",
@@ -4547,15 +4559,16 @@ async fn connect_gateway(
 
     let gw_target = gateway_connect_target(config, gw);
 
-    let (mut gw_stream, client_addr) = ironrdp_mstsgu::GwClient::connect_with_port_and_certificate_validation(
+    let gw_connect = ironrdp_mstsgu::GwClient::connect_with_port_and_certificate_validation(
         &gw_target,
         &config.connector.client_name,
         config.destination.port(),
         config.certificate_validation(),
         config.certificate_validation_callback().cloned(),
-    )
-    .await
-    .map_err(|e| ironrdp_connector::custom_err!("GW connect", e))?;
+    );
+    let (mut gw_stream, client_addr) = bound_gateway_setup(Box::pin(gw_connect))
+        .await?
+        .map_err(|e| ironrdp_connector::custom_err!("GW connect", e))?;
 
     if let Some(mut service_messages) = gw_stream.take_service_messages() {
         let output_sender = output_event_sender.clone();
@@ -4601,15 +4614,16 @@ async fn connect_gateway_rpch(
     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
 ) -> ConnectorResult<ConnectOutput> {
     let gw_target = gateway_connect_target(config, gw);
-    let (gw_stream, client_addr) = ironrdp_mstsgu::RpchStream::connect_with_port_and_certificate_validation(
+    let gw_connect = ironrdp_mstsgu::RpchStream::connect_with_port_and_certificate_validation(
         &gw_target,
         &config.connector.client_name,
         config.destination.port(),
         config.certificate_validation(),
         config.certificate_validation_callback().cloned(),
-    )
-    .await
-    .map_err(|e| ironrdp_connector::custom_err!("RPCH gateway connect", e))?;
+    );
+    let (gw_stream, client_addr) = bound_gateway_setup(Box::pin(gw_connect))
+        .await?
+        .map_err(|e| ironrdp_connector::custom_err!("RPCH gateway connect", e))?;
     let redirection_flags = gw_stream.redirection_flags();
     let gw_stream = SyncGatewayStream(std::sync::Mutex::new(gw_stream));
     finish_gateway_connection(
@@ -4627,6 +4641,21 @@ async fn connect_gateway_rpch(
         auto_reconnect_cookie,
     )
     .await
+}
+
+/// Fails the setup of an RD Gateway tunnel once [`GATEWAY_SETUP_TIMEOUT`] has elapsed.
+#[cfg(feature = "gateway")]
+async fn bound_gateway_setup<T>(setup: impl Future<Output = T>) -> ConnectorResult<T> {
+    tokio::time::timeout(GATEWAY_SETUP_TIMEOUT, setup).await.map_err(|_| {
+        ironrdp_connector::reason_err!(
+            "connection timeout",
+            "the gateway did not set up the connection within {GATEWAY_SETUP_TIMEOUT:?}"
+        )
+        .with_source(ConnectionTimeout {
+            timeout: GATEWAY_SETUP_TIMEOUT,
+            step: ConnectStep::GatewaySetup,
+        })
+    })
 }
 
 #[cfg(feature = "gateway")]
