@@ -107,13 +107,16 @@ pub fn encode(mode: EntropyAlgorithm, input: &[i16], tile: &mut [u8]) -> Result<
                     }
                     EntropyAlgorithm::Rlgr3 => {
                         let two_ms1 = get_2magsign(input_first);
-                        let two_ms2 = input.split_first().map_or(0, |(&n, rest)| {
+                        let two_ms2 = if let Some((&n, rest)) = input.split_first() {
                             input = rest;
                             get_2magsign(n)
-                        });
+                        } else {
+                            0
+                        };
                         let sum2ms = two_ms1 + two_ms2;
                         code_gr(&mut bits, &mut krp, sum2ms);
 
+                        // `two_ms1` fits because it is at most `sum2ms`, and both are zero when the width is.
                         bits.write(32 - sum2ms.leading_zeros(), two_ms1);
 
                         if two_ms1 != 0 && two_ms2 != 0 {

@@ -61,17 +61,12 @@ impl<'a> BitWriter<'a> {
     }
 
     /// Writes as many of `n` ones as whole bytes take, and returns how many are left (`8 <= n`).
-    #[expect(
-        clippy::as_conversions,
-        clippy::cast_possible_truncation,
-        reason = "u32-to-usize conversion and the 32 lowest bits"
-    )]
+    #[expect(clippy::as_conversions, reason = "u32-to-usize conversion")]
     fn fill_ones(&mut self, n: u32) -> u32 {
+        // The number of ones that bring the buffered bits to a byte boundary.
         let up_to_a_byte = self.len.wrapping_neg() % 8;
         self.write(up_to_a_byte, (1 << up_to_a_byte) - 1);
-        let buffered = ((self.acc << (32 - self.len)) as u32).to_be_bytes();
-        self.push(&buffered[..self.len as usize / 8]);
-        self.len = 0;
+        self.flush();
 
         let n = n - up_to_a_byte;
         let bytes = n as usize / 8;
@@ -85,16 +80,23 @@ impl<'a> BitWriter<'a> {
 
     /// Writes what is still buffered, with zeros after the last bit, and returns the number of bytes needed for all bits.
     /// The output is cut off if that is more than the buffer has room for.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
+    pub(crate) fn finish(mut self) -> usize {
+        self.flush();
+        self.total.div_ceil(8)
+    }
+
+    /// Writes the buffered bits, with zeros up to the next byte boundary.
+    #[inline]
     #[expect(
         clippy::as_conversions,
         clippy::cast_possible_truncation,
         reason = "u32-to-usize conversion and the 32 lowest bits"
     )]
-    #[cfg_attr(feature = "__test", visibility::make(pub))]
-    pub(crate) fn finish(mut self) -> usize {
-        let last = ((self.acc << (32 - self.len)) as u32).to_be_bytes();
-        self.push(&last[..self.len.div_ceil(8) as usize]);
-        self.total.div_ceil(8)
+    fn flush(&mut self) {
+        let buffered = ((self.acc << (32 - self.len)) as u32).to_be_bytes();
+        self.push(&buffered[..self.len.div_ceil(8) as usize]);
+        self.len = 0;
     }
 
     #[inline]
