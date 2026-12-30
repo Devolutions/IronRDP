@@ -15,8 +15,12 @@ Nothing would capture for it, and a remote application would record silence.
 When the host opens the microphone again before it has closed an earlier opening, only the newest opening gets audio, because the page captures in one format at a time.
 The earlier opening stays silent even once the newest has closed, because by then the page has been told to stop.
 
+The client refuses an opening in a format whose frames do not divide its packets evenly, because the Open Reply can say so and the session goes on.
+A refused opening leaves a capture that another channel opened running.
+On its own channel, the capture before it has already ended, because opening again closes it first.
+
 <a id="microphone-format"></a>
-## Microphone data before the page has the format
+## Microphone formats
 
 Audio the page pushes before its callback has taken the latest format, the first one included, is dropped, not sent.
 The client has confirmed that format to the host by then, so the host would play audio in any other at the wrong speed.

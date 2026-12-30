@@ -934,7 +934,7 @@ mod tests {
         assert_eq!(next_message(&mut rx), None);
     }
 
-    // oracle: mutant a refused opening ending the capture of another channel
+    // oracle: intent crates/ironrdp-web/INTENT.md §microphone
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_refused_opening_leaves_the_capture_of_another_channel() {
@@ -954,7 +954,7 @@ mod tests {
         assert_eq!(*packets.lock().expect("lock"), [vec![1; 882]]);
     }
 
-    // oracle: mutant the page not told that a refused opening ended the capture before it
+    // oracle: intent crates/ironrdp-web/INTENT.md §microphone
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_refused_opening_ends_the_capture_of_its_own_channel() {
@@ -992,6 +992,7 @@ mod tests {
         assert_eq!(next_message(&mut rx), None);
     }
 
+    // oracle: intent crates/ironrdp-web/INTENT.md §microphone
     // oracle: mutant success reported for a format JS cannot capture in
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
