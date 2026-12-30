@@ -1540,6 +1540,23 @@ pub enum MixedTilePayload {
     /// Identical on the wire to [`MixedTilePayload::Avc444`] except for how
     /// the client combines the two views, so it takes the same [`Avc444Tile`].
     Avc444v2(Avc444Tile),
+    /// A copy from a surface to the one the tile is for (`RDPGFX_SURFACE_TO_SURFACE_PDU`, MS-RDPEGFX 2.2.2.5).
+    ///
+    /// It has no codec, so it never makes a frame a mix of codecs.
+    /// `source_rectangle` and `destination_points` follow the rules of
+    /// [`GraphicsPipelineServer::try_send_surface_to_surface()`].
+    SurfaceCopy {
+        source_surface_id: u16,
+        source_rectangle: ExclusiveRectangle,
+        destination_points: Vec<Point>,
+    },
+}
+
+/// The tiles for one surface in a frame that draws on several, see
+/// [`GraphicsPipelineServer::send_mixed_frame_on_surfaces()`].
+pub struct SurfaceTiles {
+    pub surface_id: u16,
+    pub tiles: Vec<MixedTilePayload>,
 }
 
 /// One H.264 sub-stream of an [`Avc444Tile`]: the regions it covers and its
@@ -3020,13 +3037,7 @@ impl GraphicsPipelineServer {
     ) -> Result<u32, FrameSubmissionError> {
         // The checks that need only the arguments come first, as in the region senders, so the rejection doesn't vary
         // with readiness or backpressure and isn't counted as backpressure.
-        if destination_points.is_empty()
-            || u16::try_from(destination_points.len()).is_err()
-            || destination_points
-                .iter()
-                .any(|point| i16::try_from(point.x).is_err() || i16::try_from(point.y).is_err())
-            || !(source_rectangle.left < source_rectangle.right && source_rectangle.top < source_rectangle.bottom)
-        {
+        if !Self::surface_copy_args_valid(&source_rectangle, &destination_points) {
             return Err(FrameSubmissionError::InvalidFrame);
         }
         // INVARIANT: destination_points.len() <= u16::MAX, the most the 16-bit destPtsCount can count.
@@ -3039,11 +3050,7 @@ impl GraphicsPipelineServer {
                 surface_id: destination_surface_id,
             })?;
         // Whether the rectangle and the copies lie inside their surfaces needs the surfaces, so it follows the lookups.
-        if !Self::rect_fits_surface(&source, &source_rectangle)
-            || !destination_points
-                .iter()
-                .all(|point| Self::copy_fits(destination, &source_rectangle, point))
-        {
+        if !Self::surface_copy_fits(&source, &source_rectangle, destination, &destination_points) {
             return Err(FrameSubmissionError::InvalidFrame);
         }
 
@@ -3061,6 +3068,31 @@ impl GraphicsPipelineServer {
         self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
 
         Ok(frame_id)
+    }
+
+    /// What can be said of a copy without its surfaces: The rectangle isn't empty, and `RDPGFX_POINT16` and the 16-bit
+    /// `destPtsCount` can carry the points.
+    fn surface_copy_args_valid(source_rectangle: &ExclusiveRectangle, destination_points: &[Point]) -> bool {
+        !destination_points.is_empty()
+            && u16::try_from(destination_points.len()).is_ok()
+            && destination_points
+                .iter()
+                .all(|point| i16::try_from(point.x).is_ok() && i16::try_from(point.y).is_ok())
+            && source_rectangle.left < source_rectangle.right
+            && source_rectangle.top < source_rectangle.bottom
+    }
+
+    /// Whether the rectangle and all of its copies lie inside their surfaces.
+    fn surface_copy_fits(
+        source: &Surface,
+        source_rectangle: &ExclusiveRectangle,
+        destination: &Surface,
+        destination_points: &[Point],
+    ) -> bool {
+        Self::rect_fits_surface(source, source_rectangle)
+            && destination_points
+                .iter()
+                .all(|point| Self::copy_fits(destination, source_rectangle, point))
     }
 
     // INVARIANT: callers verify positive source extents and i16-representable destination coordinates.
@@ -3686,6 +3718,27 @@ impl GraphicsPipelineServer {
         tiles: Vec<MixedTilePayload>,
         timestamp_ms: u32,
     ) -> Option<u32> {
+        self.send_mixed_frame_on_surfaces(vec![SurfaceTiles { surface_id, tiles }], timestamp_ms)
+    }
+
+    /// Queue one mixed-codec frame that draws on several surfaces.
+    ///
+    /// At the end of a frame the client copies every updated surface that is mapped to the output there, and then
+    /// acknowledges the frame once (MS-RDPEGFX 3.3.5.12), whatever surfaces its updates are for.
+    /// So a video can be decoded on a small surface of its own, which isn't shown as long as it isn't mapped, and be
+    /// copied to its place on the desktop's surface with [`MixedTilePayload::SurfaceCopy`], beside the desktop's own
+    /// tiles.
+    /// The server then encodes the video's pixels and not the whole desktop's.
+    ///
+    /// The parts and their tiles are sent in the order given, so a copy shows what earlier tiles drew on its source.
+    /// MS-RDPEGFX doesn't say whether a client decodes the AVC streams of two surfaces separately.
+    /// One that has a single decoder for all of them breaks when two surfaces are sent AVC.
+    ///
+    /// Every tile is checked as [`Self::send_mixed_frame()`] says, against its own surface, before anything is queued.
+    /// What that says about mixing codecs is about the whole frame.
+    ///
+    /// Returns `None` as [`Self::send_mixed_frame()`] does, and also if a part has no tiles.
+    pub fn send_mixed_frame_on_surfaces(&mut self, parts: Vec<SurfaceTiles>, timestamp_ms: u32) -> Option<u32> {
         if !self.is_ready() {
             return None;
         }
@@ -3693,57 +3746,80 @@ impl GraphicsPipelineServer {
             self.qoe.record_backpressure();
             return None;
         }
-        if tiles.is_empty() {
+        if parts.is_empty() || parts.iter().any(|part| part.tiles.is_empty()) {
             return None;
         }
 
-        let is_progressive = |tile: &MixedTilePayload| matches!(tile, MixedTilePayload::RemoteFxProgressive { .. });
-        if tiles.iter().any(is_progressive) && !self.supports_remotefx_progressive() {
-            trace!(
-                reason = "RemoteFX Progressive is not available to a client that set THINCLIENT",
-                "Mixed frame refused"
-            );
+        if let Some(reason) = self.mixed_frame_refusal(&parts) {
+            trace!(reason, "Mixed frame refused");
             return None;
+        }
+
+        let mut updates = Vec::new();
+        for SurfaceTiles { surface_id, tiles } in parts {
+            let surface = self.surfaces.get(surface_id)?;
+            updates.extend(tiles.into_iter().map(|tile| Self::mixed_tile_pdu(surface, tile)));
+        }
+
+        let timestamp = Self::make_timestamp(timestamp_ms);
+        let frame_id = self.frames.begin_frame(timestamp);
+        self.output_queue
+            .push_back(GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id }));
+        self.output_queue.extend(updates);
+        self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
+
+        Some(frame_id)
+    }
+
+    /// Why the parts of a mixed frame can't be sent, if they can't.
+    fn mixed_frame_refusal(&self, parts: &[SurfaceTiles]) -> Option<&'static str> {
+        let tiles = || parts.iter().flat_map(|part| &part.tiles);
+
+        let is_progressive = |tile: &MixedTilePayload| matches!(tile, MixedTilePayload::RemoteFxProgressive { .. });
+        if tiles().any(is_progressive) && !self.supports_remotefx_progressive() {
+            return Some("RemoteFX Progressive is not available to a client that set THINCLIENT");
         }
 
         let is_avc420 = |tile: &MixedTilePayload| matches!(tile, MixedTilePayload::Avc420 { .. });
-        if tiles.iter().any(is_avc420) && !self.supports_avc420() {
-            trace!(
-                reason = "AVC420 is not supported by the negotiated capabilities",
-                "Mixed frame refused"
-            );
-            return None;
+        if tiles().any(is_avc420) && !self.supports_avc420() {
+            return Some("AVC420 is not supported by the negotiated capabilities");
         }
 
         // Tiles of one codec family are never a mix; an AVC tile beside a tile of
         // another family needs the 10.4 floor (AVC444 and AVC444v2 count as one family).
-        let family = |tile: &MixedTilePayload| match tile {
-            MixedTilePayload::ClearCodec { .. } => 0,
-            MixedTilePayload::RemoteFxProgressive { .. } => 1,
-            MixedTilePayload::Avc420 { .. } => 2,
-            MixedTilePayload::Avc444(_) | MixedTilePayload::Avc444v2(_) => 3,
+        let families = || {
+            tiles().filter_map(|tile| match tile {
+                MixedTilePayload::ClearCodec { .. } => Some(0),
+                MixedTilePayload::RemoteFxProgressive { .. } => Some(1),
+                MixedTilePayload::Avc420 { .. } => Some(2),
+                MixedTilePayload::Avc444(_) | MixedTilePayload::Avc444v2(_) => Some(3),
+                MixedTilePayload::SurfaceCopy { .. } => None,
+            })
         };
-        let has_avc = tiles.iter().any(|tile| 2 <= family(tile));
-        let mixes_codecs = tiles.iter().any(|tile| family(tile) != family(&tiles[0]));
+        let has_avc = families().any(|family| 2 <= family);
+        let mixes_codecs = families().any(|family| Some(family) != families().next());
         if has_avc && mixes_codecs && !self.codec_caps.avc420_in_mixed_frames {
-            trace!(
-                reason = "AVC beside another codec is not promised by the negotiated capabilities",
-                "Mixed frame refused"
-            );
-            return None;
+            return Some("AVC beside another codec is not promised by the negotiated capabilities");
         }
 
-        let supports_avc444 = self.supports_avc444();
-        let surface = self.surfaces.get(surface_id)?;
-        let pixel_format = surface.pixel_format;
+        parts.iter().find_map(|part| match self.surfaces.get(part.surface_id) {
+            Some(surface) => part
+                .tiles
+                .iter()
+                .find_map(|tile| self.mixed_tile_refusal(surface, tile)),
+            None => Some("the surface doesn't exist"),
+        })
+    }
 
-        let refusal = tiles.iter().find_map(|tile| match tile {
+    /// Why a tile can't be sent for `surface`, if it can't.
+    fn mixed_tile_refusal(&self, surface: &Surface, tile: &MixedTilePayload) -> Option<&'static str> {
+        match tile {
             MixedTilePayload::ClearCodec { destination, .. } => (!Self::rect_fits_surface(surface, destination))
                 .then_some("ClearCodec destination is empty or outside the surface"),
             MixedTilePayload::RemoteFxProgressive { .. } => None,
             MixedTilePayload::Avc420 { regions, .. } => Self::avc_regions_refusal(surface, regions),
             MixedTilePayload::Avc444(tile) | MixedTilePayload::Avc444v2(tile) => {
-                if !supports_avc444 {
+                if !self.supports_avc444() {
                     return Some("AVC444 is not supported by the negotiated capabilities");
                 }
                 if !Self::avc444_stream_shape_is_valid(tile.encoding, tile.stream2.is_some()) {
@@ -3756,78 +3832,70 @@ impl GraphicsPipelineServer {
                         .and_then(|stream2| Self::avc_regions_refusal(surface, &stream2.regions))
                 })
             }
-        });
-        if let Some(reason) = refusal {
-            trace!(reason, "Mixed frame refused");
-            return None;
-        }
-
-        let timestamp = Self::make_timestamp(timestamp_ms);
-        let frame_id = self.frames.begin_frame(timestamp);
-
-        self.output_queue
-            .push_back(GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id }));
-
-        for tile in tiles {
-            match tile {
-                MixedTilePayload::ClearCodec {
-                    destination,
-                    bitmap_data,
-                } => {
-                    self.output_queue.push_back(GfxPdu::WireToSurface1(WireToSurface1Pdu {
-                        surface_id,
-                        codec_id: Codec1Type::ClearCodec,
-                        pixel_format,
-                        destination_rectangle: destination,
-                        bitmap_data,
-                    }));
-                }
-                MixedTilePayload::RemoteFxProgressive {
-                    codec_context_id,
-                    progressive_data,
-                } => {
-                    self.output_queue.push_back(GfxPdu::WireToSurface2(WireToSurface2Pdu {
-                        surface_id,
-                        codec_id: Codec2Type::RemoteFxProgressive,
-                        codec_context_id,
-                        pixel_format,
-                        bitmap_data: progressive_data,
-                    }));
-                }
-                MixedTilePayload::Avc420 { regions, h264_data } => {
-                    let encoded_stream = encode_avc420_bitmap_stream(&regions, &h264_data);
-                    let target_rect = Self::compute_dest_rect(&regions, surface.width, surface.height);
-
-                    self.output_queue.push_back(GfxPdu::WireToSurface1(WireToSurface1Pdu {
-                        surface_id,
-                        codec_id: Codec1Type::Avc420,
-                        pixel_format,
-                        destination_rectangle: target_rect,
-                        bitmap_data: encoded_stream,
-                    }));
-                }
-                MixedTilePayload::Avc444(tile) => {
-                    self.output_queue
-                        .push_back(GfxPdu::WireToSurface1(Self::avc444_tile_pdu(
-                            Codec1Type::Avc444,
-                            surface,
-                            &tile,
-                        )));
-                }
-                MixedTilePayload::Avc444v2(tile) => {
-                    self.output_queue
-                        .push_back(GfxPdu::WireToSurface1(Self::avc444_tile_pdu(
-                            Codec1Type::Avc444v2,
-                            surface,
-                            &tile,
-                        )));
-                }
+            MixedTilePayload::SurfaceCopy {
+                source_surface_id,
+                source_rectangle,
+                destination_points,
+            } => {
+                let Some(source) = self.surfaces.get(*source_surface_id) else {
+                    return Some("the surface to copy from doesn't exist");
+                };
+                (!Self::surface_copy_args_valid(source_rectangle, destination_points)
+                    || !Self::surface_copy_fits(source, source_rectangle, surface, destination_points))
+                .then_some("the copy is empty or outside a surface")
             }
         }
+    }
 
-        self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
-
-        Some(frame_id)
+    /// The PDU for a tile that [`Self::mixed_tile_refusal`] has nothing against.
+    fn mixed_tile_pdu(surface: &Surface, tile: MixedTilePayload) -> GfxPdu {
+        let surface_id = surface.id;
+        let pixel_format = surface.pixel_format;
+        match tile {
+            MixedTilePayload::ClearCodec {
+                destination,
+                bitmap_data,
+            } => GfxPdu::WireToSurface1(WireToSurface1Pdu {
+                surface_id,
+                codec_id: Codec1Type::ClearCodec,
+                pixel_format,
+                destination_rectangle: destination,
+                bitmap_data,
+            }),
+            MixedTilePayload::RemoteFxProgressive {
+                codec_context_id,
+                progressive_data,
+            } => GfxPdu::WireToSurface2(WireToSurface2Pdu {
+                surface_id,
+                codec_id: Codec2Type::RemoteFxProgressive,
+                codec_context_id,
+                pixel_format,
+                bitmap_data: progressive_data,
+            }),
+            MixedTilePayload::Avc420 { regions, h264_data } => GfxPdu::WireToSurface1(WireToSurface1Pdu {
+                surface_id,
+                codec_id: Codec1Type::Avc420,
+                pixel_format,
+                destination_rectangle: Self::compute_dest_rect(&regions, surface.width, surface.height),
+                bitmap_data: encode_avc420_bitmap_stream(&regions, &h264_data),
+            }),
+            MixedTilePayload::Avc444(tile) => {
+                GfxPdu::WireToSurface1(Self::avc444_tile_pdu(Codec1Type::Avc444, surface, &tile))
+            }
+            MixedTilePayload::Avc444v2(tile) => {
+                GfxPdu::WireToSurface1(Self::avc444_tile_pdu(Codec1Type::Avc444v2, surface, &tile))
+            }
+            MixedTilePayload::SurfaceCopy {
+                source_surface_id,
+                source_rectangle,
+                destination_points,
+            } => GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
+                source_surface_id,
+                destination_surface_id: surface_id,
+                source_rectangle,
+                destination_points,
+            }),
+        }
     }
 
     // ========================================================================
