@@ -4159,7 +4159,7 @@ version = "0.1.0"
 dependencies = [
  "ironrdp-connector",
  "num-traits",
- "sha1 0.10.7",
+ "sha1 0.11.0",
  "sspi",
  "tracing",
  "windows",
