@@ -60,15 +60,15 @@ mod windows_time_zone {
         (
             TimezoneInfo {
                 bias: 300,
-                standard_name: "Eastern Standard Time".to_owned(),
+                standard_name: "Eastern Standard Time".into(),
                 standard_date: transition(Month::November, DayOfWeekOccurrence::First),
                 standard_bias: 0,
-                daylight_name: "Eastern Daylight Time".to_owned(),
+                daylight_name: "Eastern Daylight Time".into(),
                 daylight_date: transition(Month::March, DayOfWeekOccurrence::Second),
                 daylight_bias: -60,
             },
             Some(DynamicTimeZone {
-                key_name: "Eastern Standard Time".to_owned(),
+                key_name: "Eastern Standard Time".into(),
                 daylight_time_disabled: false,
             }),
         )
@@ -191,10 +191,10 @@ mod unix_time_zone {
         };
         TimezoneInfo {
             bias: 300,
-            standard_name: standard_name.to_owned(),
+            standard_name: standard_name.into(),
             standard_date: transition(Month::November, DayOfWeekOccurrence::First),
             standard_bias: 0,
-            daylight_name: daylight_name.to_owned(),
+            daylight_name: daylight_name.into(),
             daylight_date: transition(Month::March, DayOfWeekOccurrence::Second),
             daylight_bias: -60,
         }
@@ -202,7 +202,7 @@ mod unix_time_zone {
 
     fn eastern_key_name() -> Option<DynamicTimeZone> {
         Some(DynamicTimeZone {
-            key_name: "Eastern Standard Time".to_owned(),
+            key_name: "Eastern Standard Time".into(),
             daylight_time_disabled: false,
         })
     }
@@ -269,12 +269,12 @@ mod unix_time_zone {
             Some((
                 TimezoneInfo {
                     bias: 0,
-                    standard_name: "Coordinated Universal Time".to_owned(),
-                    daylight_name: "Coordinated Universal Time".to_owned(),
+                    standard_name: "Coordinated Universal Time".into(),
+                    daylight_name: "Coordinated Universal Time".into(),
                     ..TimezoneInfo::default()
                 },
                 Some(DynamicTimeZone {
-                    key_name: "UTC".to_owned(),
+                    key_name: "UTC".into(),
                     daylight_time_disabled: false,
                 }),
             ))
@@ -295,7 +295,7 @@ mod unix_time_zone {
             Some((
                 TimezoneInfo {
                     bias: -210,
-                    standard_name: "Client Local Time".to_owned(),
+                    standard_name: "Client Local Time".into(),
                     ..TimezoneInfo::default()
                 },
                 None,

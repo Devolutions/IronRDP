@@ -91,7 +91,6 @@ impl From<StringTooLong> for FixedStringBytesError {
 /// | Type alias                           | `WCHAR_COUNT` | Wire bytes | Spec field |
 /// |--------------------------------------|---------------|------------|------------|
 /// | `FixedString<16>`         | 16            | 32         | `clientName` ([MS-RDPBCGR] §2.2.1.3.2) |
-/// | `FixedString<32>`         | 32            | 64         | `StandardName`, `DaylightName` ([MS-RDPBCGR] §2.2.1.11.1.1.1) |
 /// | `FixedString<260>`        | 260           | 520        | `fileName`, `applicationId` |
 ///
 /// [`to_native`]: FixedString::to_native

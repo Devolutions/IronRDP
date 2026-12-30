@@ -283,8 +283,8 @@ enum YearRules {
 impl YearRules {
     fn timezone_info(self, names: ZoneNames) -> Option<TimezoneInfo> {
         let timezone_info = TimezoneInfo {
-            standard_name: names.standard,
-            daylight_name: names.daylight,
+            standard_name: names.standard.into(),
+            daylight_name: names.daylight.into(),
             ..TimezoneInfo::default()
         };
 
@@ -553,8 +553,8 @@ impl PosixTz {
     fn timezone_info(&self, names: ZoneNames, unix_time: i64) -> Option<TimezoneInfo> {
         let mut timezone_info = TimezoneInfo {
             bias: minutes(self.standard_offset)?,
-            standard_name: names.standard,
-            daylight_name: names.daylight,
+            standard_name: names.standard.into(),
+            daylight_name: names.daylight.into(),
             ..TimezoneInfo::default()
         };
 
