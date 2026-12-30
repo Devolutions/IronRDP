@@ -14,7 +14,7 @@ const IRONRDP_WEB_PACKAGE_JS_PATH: &str = "./crates/ironrdp-web/pkg/ironrdp_web.
 const IRONRDP_WEB_REPLAY_PATH: &str = "./crates/ironrdp-web-replay";
 const IRONRDP_WEB_REPLAY_PACKAGE_JS_PATH: &str = "./crates/ironrdp-web-replay/pkg/ironrdp_web_replay.js";
 
-/// Builds the web client for size, except for `ironrdp-graphics` and `ironrdp-egfx` with their loops over pixels.
+/// Builds the web client for size, except for the crates below with their loops over pixels.
 ///
 /// These settings are not in `RUSTFLAGS`, because an `opt-level` there overrides the profile of every crate.
 const IRONRDP_WEB_RELEASE_CONFIG: &[&str] = &[
@@ -24,6 +24,8 @@ const IRONRDP_WEB_RELEASE_CONFIG: &[&str] = &[
     "profile.release.package.ironrdp-graphics.opt-level=3",
     "--config",
     "profile.release.package.ironrdp-egfx.opt-level=3",
+    "--config",
+    "profile.release.package.yuv.opt-level=3",
 ];
 
 /// Patch wasm-pack's generated JS to use a Vite-compatible import for the `.wasm` file.
@@ -115,7 +117,7 @@ pub fn run(sh: &Shell) -> anyhow::Result<()> {
 pub fn build(sh: &Shell, wasm_pack_dev: bool) -> anyhow::Result<()> {
     // UNTESTED: The flags hold no `opt-level`, which would override `IRONRDP_WEB_RELEASE_CONFIG` without an error.
     // No check in a pull request makes this release build.
-    // When changing the flags or the settings, look for `opt-level=3` on both crates in the output of
+    // When changing the flags or the settings, look for `opt-level=3` on these crates in the output of
     // `CARGO_TERM_VERBOSE=true cargo xtask web build`.
     build_wasm_pack(
         sh,
