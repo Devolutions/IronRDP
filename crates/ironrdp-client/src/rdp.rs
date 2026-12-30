@@ -3249,6 +3249,39 @@ fn build_connector(
     enable_udp: bool,
     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
 ) -> ConnectorResult<ironrdp_connector::ClientConnector> {
+    build_connector_inner(
+        config,
+        client_addr,
+        event_senders,
+        cliprdr_factory,
+        rdpdr_factory,
+        rdpdr_policy,
+        pnp_allowed,
+        enable_udp,
+        auto_reconnect_cookie,
+        #[cfg(all(feature = "__test", feature = "sound"))]
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the connector combines independent channel factories, carrier capabilities, and reconnect state"
+)]
+fn build_connector_inner(
+    config: &Config,
+    client_addr: SocketAddr,
+    event_senders: (&RdpInputSender, &crate::output_channel::OutputEventSender),
+    cliprdr_factory: CliprdrFactoryRef<'_>,
+    rdpdr_factory: RdpdrFactoryRef<'_>,
+    rdpdr_policy: RdpdrDevicePolicy,
+    pnp_allowed: bool,
+    enable_udp: bool,
+    auto_reconnect_cookie: Option<&ServerAutoReconnect>,
+    #[cfg(all(feature = "__test", feature = "sound"))] captured_playback: Option<
+        &mut Option<crate::audio::SharedPlayback>,
+    >,
+) -> ConnectorResult<ironrdp_connector::ClientConnector> {
     let (input_sender, output_event_sender) = event_senders;
 
     // `input_sender` is only consumed by the optional DVC wirings below, and `cliprdr_factory`
@@ -3967,6 +4000,10 @@ fn build_connector(
     if matches!(rdpsnd_kind, Some(RdpsndBackendKind::Playback)) {
         // `playback` is `Some` exactly when `audio_playback` holds, so the static channel and the dynamic channels drive the same backend.
         let playback = playback.expect("the shared playback backend exists when audio playback is enabled");
+        #[cfg(feature = "__test")]
+        if let Some(captured) = captured_playback {
+            *captured = Some(playback.clone());
+        }
         connector = connector.with_static_channel(
             ironrdp_rdpsnd::client::Rdpsnd::new(Box::new(playback))
                 .with_quality_mode(config.audio_quality_mode.into_rdpsnd())
@@ -8327,6 +8364,32 @@ fn test_build_connector(
         false,
         auto_reconnect_cookie,
     )
+}
+
+#[cfg(all(feature = "__test", feature = "sound"))]
+pub(crate) fn __test_build_connector_playback(
+    config: &Config,
+    input_sender: &RdpInputSender,
+) -> ConnectorResult<(
+    ironrdp_connector::ClientConnector,
+    Option<(crate::audio::VolumeMode, crate::audio::PlaybackControl)>,
+)> {
+    let (output_sender, _output_receiver) = crate::output_channel::output_channel(1);
+    let mut captured = None;
+    let connector = build_connector_inner(
+        config,
+        SocketAddr::from(([192, 0, 2, 1], 3389)),
+        (input_sender, &output_sender),
+        no_cliprdr_factory(),
+        no_rdpdr_factory(),
+        RdpdrDevicePolicy::ALLOW_ALL,
+        true,
+        false,
+        None,
+        Some(&mut captured),
+    )?;
+    let playback = captured.map(|playback| (playback.volume_mode(), playback.control()));
+    Ok((connector, playback))
 }
 
 #[cfg(feature = "__test")]
