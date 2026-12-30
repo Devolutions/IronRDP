@@ -49,17 +49,6 @@ public static class DialogKeyboard {
         }, IntPtr.Zero);
         return found;
     }
-    public static string DialogMessage(IntPtr dialog) {
-        var parts = new System.Collections.Generic.List<string>();
-        EnumChildWindows(dialog, (h, p) => {
-            if (ClassOf(h) == "Static") {
-                var text = TextOf(h);
-                if (!string.IsNullOrWhiteSpace(text)) parts.Add(text);
-            }
-            return true;
-        }, IntPtr.Zero);
-        return string.Join(" ", parts);
-    }
     public static IntPtr FindButtonByName(IntPtr dialog, string label) {
         IntPtr found = IntPtr.Zero;
         EnumChildWindows(dialog, (h, p) => {
@@ -163,18 +152,6 @@ $client = [Diagnostics.Process]::Start($start)
 try {
     if (-not $client.WaitForInputIdle(15000)) { throw 'The test window did not become ready' }
     Start-Sleep -Milliseconds 750
-    # Dismiss only the expected startup notice caused by unsupported keys in the host's Documents\Default.rdp.
-    $startupDialog = [DialogKeyboard]::Dialog($client.Id)
-    if ($startupDialog -ne [IntPtr]::Zero) {
-        $startupMessage = [DialogKeyboard]::DialogMessage($startupDialog)
-        if ($startupMessage -notlike '*This client does not support these settings from the file:*') {
-            throw "Unexpected startup dialog: $startupMessage"
-        }
-        $ok = [DialogKeyboard]::FindButtonByName($startupDialog, 'OK')
-        if ($ok -eq [IntPtr]::Zero) { throw 'The startup notice dialog has no OK button' }
-        [void][DialogKeyboard]::PostMessage($ok, 0xF5, [IntPtr]0, [IntPtr]0)
-        Start-Sleep -Milliseconds 300
-    }
     $client.Refresh()
     $window = $client.MainWindowHandle
     if ($window -eq [IntPtr]::Zero) { throw 'The test window did not open' }

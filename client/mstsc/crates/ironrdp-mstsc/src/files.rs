@@ -176,20 +176,13 @@ fn load(shell: &Rc<Shell>, path: &Path) {
     }
 }
 
-/// What the user should hear about a file that was read: lines that were skipped and settings that are not available here.
+/// What the user should hear about a file that was read: lines that could not be understood and were skipped.
 pub(crate) fn notes(loaded: &store::Loaded) -> Vec<String> {
     let mut notes = Vec::new();
     if loaded.skipped_lines > 0 {
         notes.push(format!(
             "{} lines could not be understood and were skipped.",
             loaded.skipped_lines
-        ));
-    }
-    let ignored = loaded.profile.unsupported_requests();
-    if !ignored.is_empty() {
-        notes.push(format!(
-            "This client does not support these settings from the file: {}.",
-            ignored.join(", ")
         ));
     }
     notes
