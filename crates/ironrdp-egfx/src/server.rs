@@ -1540,11 +1540,13 @@ pub enum MixedTilePayload {
     /// Identical on the wire to [`MixedTilePayload::Avc444`] except for how
     /// the client combines the two views, so it takes the same [`Avc444Tile`].
     Avc444v2(Avc444Tile),
-    /// A copy from a surface to the one the tile is for (`RDPGFX_SURFACE_TO_SURFACE_PDU`, MS-RDPEGFX 2.2.2.5).
+    /// A copy from a surface to the one the tile is for (`RDPGFX_SURFACE_TO_SURFACE_PDU`, MS-RDPEGFX [2.2.2.5]).
     ///
     /// It has no codec, so it never makes a frame a mix of codecs.
     /// `source_rectangle` and `destination_points` follow the rules of
     /// [`GraphicsPipelineServer::try_send_surface_to_surface()`].
+    ///
+    /// [2.2.2.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/0b19d058-fff0-43e5-8671-8c4186d60529
     SurfaceCopy {
         source_surface_id: u16,
         source_rectangle: ExclusiveRectangle,
@@ -3724,21 +3726,30 @@ impl GraphicsPipelineServer {
     /// Queue one mixed-codec frame that draws on several surfaces.
     ///
     /// At the end of a frame the client copies every updated surface that is mapped to the output there, and then
-    /// acknowledges the frame once (MS-RDPEGFX 3.3.5.12), whatever surfaces its updates are for.
+    /// acknowledges the frame once (MS-RDPEGFX [3.3.5.12]), whatever surfaces its updates are for.
     /// So a video can be decoded on a small surface of its own, which isn't shown as long as it isn't mapped, and be
     /// copied to its place on the desktop's surface with [`MixedTilePayload::SurfaceCopy`], beside the desktop's own
     /// tiles.
     /// The server then encodes the video's pixels and not the whole desktop's.
     ///
-    /// The parts and their tiles are sent in the order given, so a copy shows what earlier tiles drew on its source.
+    /// The parts and their tiles are sent in the order given, so a copy shows what earlier tiles drew on its source:
+    /// The client has to have copied a decoded tile to its surface ([3.3.5.1]).
+    /// A RemoteFX Progressive tile is the exception.
+    /// [3.3.5.2] only says that its bitmap should be copied once enough of it is decoded, so a copy may miss it.
     /// MS-RDPEGFX doesn't say whether a client decodes the AVC streams of two surfaces separately.
     /// One that has a single decoder for all of them breaks when two surfaces are sent AVC.
     ///
     /// Every tile is checked as [`Self::send_mixed_frame()`] says, against its own surface, before anything is queued.
     /// What that says about mixing codecs is about the whole frame.
     ///
-    /// Returns `None` as [`Self::send_mixed_frame()`] does, and also if a part has no tiles.
-    pub fn send_mixed_frame_on_surfaces(&mut self, parts: Vec<SurfaceTiles>, timestamp_ms: u32) -> Option<u32> {
+    /// A part without tiles is skipped.
+    ///
+    /// Returns `None` as [`Self::send_mixed_frame()`] does, and also if there are no tiles at all.
+    ///
+    /// [3.3.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/3fdfcd8d-ec4f-4b7a-8e0d-0385a840ec81
+    /// [3.3.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/9791fc34-7644-4279-844f-7728ae9959c2
+    /// [3.3.5.12]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/b140c496-b743-4548-84d9-f3c0b151f374
+    pub fn send_mixed_frame_on_surfaces(&mut self, mut parts: Vec<SurfaceTiles>, timestamp_ms: u32) -> Option<u32> {
         if !self.is_ready() {
             return None;
         }
@@ -3746,7 +3757,9 @@ impl GraphicsPipelineServer {
             self.qoe.record_backpressure();
             return None;
         }
-        if parts.is_empty() || parts.iter().any(|part| part.tiles.is_empty()) {
+        parts.retain(|part| !part.tiles.is_empty());
+        if parts.is_empty() {
+            trace!("Mixed frame without tiles not sent");
             return None;
         }
 
@@ -3796,8 +3809,9 @@ impl GraphicsPipelineServer {
                 MixedTilePayload::SurfaceCopy { .. } => None,
             })
         };
+        let first = families().next();
         let has_avc = families().any(|family| 2 <= family);
-        let mixes_codecs = families().any(|family| Some(family) != families().next());
+        let mixes_codecs = families().any(|family| Some(family) != first);
         if has_avc && mixes_codecs && !self.codec_caps.avc420_in_mixed_frames {
             return Some("AVC beside another codec is not promised by the negotiated capabilities");
         }

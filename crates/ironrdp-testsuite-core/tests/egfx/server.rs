@@ -1170,7 +1170,7 @@ fn surface_copy(source_surface_id: u16, right: u16, x: u16) -> MixedTilePayload 
 }
 
 /// Catches a tile sent to another part's surface, and parts sent as frames of their own.
-// oracle: spec MS-RDPEGFX §3.3.5.12 (one RDPGFX_END_FRAME_PDU for every updated surface)
+// oracle: spec MS-RDPEGFX §3.3.5.12 (one RDPGFX_END_FRAME_PDU composites every updated mapped surface and is acknowledged once)
 // oracle: spec MS-RDPEGFX §2.2.2.5 (the fields of the copy)
 #[test]
 fn mixed_frame_on_two_surfaces_decodes_on_one_and_copies_to_the_other() {
@@ -1214,18 +1214,22 @@ fn mixed_frame_on_two_surfaces_decodes_on_one_and_copies_to_the_other() {
     assert_eq!(server.frames_in_flight(), 1);
 }
 
-// oracle: mutant one check of a part left out, or made after the part before it is queued
 #[rstest]
+// oracle: spec MS-RDPEGFX §3.2.5.1 (the target surface of an RDPGFX_WIRE_TO_SURFACE_PDU_1 MUST exist on the client)
 #[case::a_surface_that_does_not_exist(|_: u16| vec![SurfaceTiles { surface_id: 999, tiles: vec![clearcodec_tile(0, 0, 16, 16)] }])]
-#[case::a_part_without_tiles(|desktop: u16| vec![SurfaceTiles { surface_id: desktop, tiles: Vec::new() }])]
+// oracle: spec MS-RDPEGFX §3.2.5.5 (the source surface of an RDPGFX_SURFACE_TO_SURFACE_PDU MUST exist on the client)
 #[case::a_copy_from_a_surface_that_does_not_exist(|desktop: u16| vec![SurfaceTiles { surface_id: desktop, tiles: vec![surface_copy(999, 16, 0)] }])]
+// oracle: mutant accepting an empty source rectangle, so a copy of no pixels is sent
 #[case::a_copy_of_nothing(|desktop: u16| vec![SurfaceTiles { surface_id: desktop, tiles: vec![surface_copy(desktop, 0, 0)] }])]
+// oracle: mutant accepting an empty list of points, so a copy to nowhere is sent
 #[case::a_copy_to_no_points(|desktop: u16| vec![SurfaceTiles { surface_id: desktop, tiles: vec![MixedTilePayload::SurfaceCopy {
     source_surface_id: desktop,
     source_rectangle: ExclusiveRectangle { left: 0, top: 0, right: 16, bottom: 16 },
     destination_points: Vec::new(),
 }] }])]
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/gdi/gfx.c (gdi_SurfaceToSurface fails the command when is_rect_valid fails rectSrc, which isn't within the source surface)
 #[case::a_copy_past_the_source(|desktop: u16| vec![SurfaceTiles { surface_id: desktop, tiles: vec![surface_copy(desktop, 65, 0)] }])]
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/gdi/gfx.c (gdi_SurfaceToSurface fails the command when the copy at a destination point isn't within the destination surface)
 #[case::a_copy_past_the_destination(|desktop: u16| vec![SurfaceTiles { surface_id: desktop, tiles: vec![surface_copy(desktop, 32, 33)] }])]
 fn mixed_frame_on_surfaces_rejects_a_bad_part_without_queueing(#[case] bad_part: fn(u16) -> Vec<SurfaceTiles>) {
     let (mut server, desktop) = mixed_frame_server(CapabilitySet::V10_4 {
@@ -1240,6 +1244,50 @@ fn mixed_frame_on_surfaces_rejects_a_bad_part_without_queueing(#[case] bad_part:
     assert!(server.send_mixed_frame_on_surfaces(parts, 42).is_none());
     assert!(!server.has_pending_output());
     assert_eq!(server.frames_in_flight(), 0);
+}
+
+/// Catches an empty part whose surface is looked up all the same.
+// oracle: mutant refusing the whole frame because one of its parts has no tiles
+#[test]
+fn a_part_without_tiles_is_left_out_of_a_mixed_frame() {
+    let (mut server, desktop) = mixed_frame_server(CapabilitySet::V10_4 {
+        flags: CapabilitiesV104Flags::SMALL_CACHE,
+    });
+    let empty = |surface_id| SurfaceTiles {
+        surface_id,
+        tiles: Vec::new(),
+    };
+    let drawn = SurfaceTiles {
+        surface_id: desktop,
+        tiles: vec![clearcodec_tile(0, 0, 16, 16)],
+    };
+
+    let sent = server.send_mixed_frame_on_surfaces(vec![empty(999), drawn, empty(desktop)], 42);
+
+    assert!(sent.is_some());
+    let pdus = decode_drained_pdus(&mut server);
+    let [GfxPdu::StartFrame(_), GfxPdu::WireToSurface1(tile), GfxPdu::EndFrame(_)] = pdus.as_slice() else {
+        panic!("unexpected frame: {pdus:?}");
+    };
+    assert_eq!(tile.surface_id, desktop);
+}
+
+// oracle: mutant queueing a frame that draws nothing
+#[test]
+fn a_mixed_frame_without_any_tiles_is_not_sent() {
+    let (mut server, desktop) = mixed_frame_server(CapabilitySet::V10_4 {
+        flags: CapabilitiesV104Flags::SMALL_CACHE,
+    });
+    let empty = SurfaceTiles {
+        surface_id: desktop,
+        tiles: Vec::new(),
+    };
+
+    for parts in [Vec::new(), vec![empty]] {
+        assert!(server.send_mixed_frame_on_surfaces(parts, 42).is_none());
+        assert!(!server.has_pending_output());
+        assert_eq!(server.frames_in_flight(), 0);
+    }
 }
 
 // oracle: spec MS-RDPEGFX §2.2.3.7 (the restriction is on codecs, and an RDPGFX_SURFACE_TO_SURFACE_PDU has none)
