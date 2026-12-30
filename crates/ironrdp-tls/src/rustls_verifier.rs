@@ -118,7 +118,7 @@ fn server_cert_verifier(
 }
 
 fn platform_root_certificates() -> io::Result<rustls::RootCertStore> {
-    let native_certificates = rustls_native_certs::load_native_certs();
+    let native_certificates = load_platform_certificates();
     let mut roots = rustls::RootCertStore::empty();
     let (added, _) = roots.add_parsable_certificates(native_certificates.certs);
     if added == 0 {
@@ -128,6 +128,33 @@ fn platform_root_certificates() -> io::Result<rustls::RootCertStore> {
     }
 
     Ok(roots)
+}
+
+#[cfg(not(target_os = "android"))]
+fn load_platform_certificates() -> rustls_native_certs::CertificateResult {
+    rustls_native_certs::load_native_certs()
+}
+
+/// `rustls-native-certs` looks for the certificates of Termux on Android, but not for those of the system.
+///
+/// The system's directories hold the authorities Android ships with.
+/// They do not reflect authorities the user added or turned off in the settings, or the app's network security
+/// configuration.
+// UNTESTED: strict validation finds roots on Android, which needs a device or an emulator.
+// When changing the directories, check on Android that `rustls_client_config` with strict validation succeeds.
+#[cfg(target_os = "android")]
+fn load_platform_certificates() -> rustls_native_certs::CertificateResult {
+    // Since Android 14, the authorities come from an updatable module, and the older directory may lag behind.
+    const SYSTEM_DIRECTORIES: [&str; 2] = ["/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"];
+
+    let mut certificates = rustls_native_certs::load_native_certs();
+    for directory in SYSTEM_DIRECTORIES {
+        if !certificates.certs.is_empty() {
+            break;
+        }
+        certificates = rustls_native_certs::load_certs_from_paths(None, Some(std::path::Path::new(directory)));
+    }
+    certificates
 }
 
 struct CallbackVerifier {
