@@ -18,9 +18,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetNextDlgTabItem, GetWindowLongPtrW, IsChild, IsDialogMessageW, IsWindow, IsWindowVisible, MSG, PostMessageW,
     PostQuitMessage, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
-    WM_DRAWITEM, WM_ERASEBKGND, WM_HSCROLL, WM_KEYDOWN, WM_KEYUP, WM_NOTIFY, WM_SIZE, WNDCLASS_STYLES, WS_CAPTION,
-    WS_CLIPCHILDREN, WS_DISABLED, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_HSCROLL, WM_KEYDOWN, WM_KEYUP, WM_NOTIFY, WM_SIZE, WNDCLASS_STYLES,
+    WS_CAPTION, WS_CLIPCHILDREN, WS_DISABLED, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
+    WS_VISIBLE,
 };
 use windows_core::{HSTRING, PCWSTR, Result, w};
 
@@ -779,6 +780,9 @@ impl Shell {
                 let (w, h) = self.dialog_window_size(dialog::COLLAPSED_HEIGHT);
                 // SAFETY: sizes the window to fit the connecting panel.
                 let _ = unsafe { SetWindowPos(parent, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) };
+                if let Some(connecting) = self.connecting.borrow().as_ref() {
+                    connecting.focus_cancel();
+                }
             }
             Err(error) => dialogs::message(
                 self,
@@ -1052,6 +1056,26 @@ impl Shell {
         }
     }
 
+    fn refit_fullscreen(&self, hwnd: HWND) {
+        let multimon = self.session.borrow().as_ref().is_some_and(|session| session.multimon);
+        if multimon {
+            let _ = win::span_monitors(hwnd);
+        } else if let Ok(monitor) = win::monitor_bounds(hwnd) {
+            // SAFETY: refits the borderless fullscreen window to physical monitor bounds.
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    monitor.left,
+                    monitor.top,
+                    monitor.right - monitor.left,
+                    monitor.bottom - monitor.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+        }
+    }
+
     fn on_dpi_changed(&self, new_dpi: u32, suggested: Option<RECT>) {
         let dpi = new_dpi.max(96);
         self.dpi.set(dpi);
@@ -1080,23 +1104,7 @@ impl Shell {
                 // SAFETY: repositions and resizes our own window for the new DPI.
                 let _ = unsafe { SetWindowPos(hwnd, None, x, y, w, h, flags) };
             } else if self.mode.get() == Mode::Session && self.full_screen.get() {
-                let multimon = self.session.borrow().as_ref().is_some_and(|session| session.multimon);
-                if multimon {
-                    let _ = win::span_monitors(hwnd);
-                } else if let Ok(monitor) = win::monitor_bounds(hwnd) {
-                    // SAFETY: refits the borderless fullscreen window to physical monitor bounds after a DPI change.
-                    let _ = unsafe {
-                        SetWindowPos(
-                            hwnd,
-                            None,
-                            monitor.left,
-                            monitor.top,
-                            monitor.right - monitor.left,
-                            monitor.bottom - monitor.top,
-                            SWP_NOZORDER | SWP_NOACTIVATE,
-                        )
-                    };
-                }
+                self.refit_fullscreen(hwnd);
             } else if let Some(rect) = suggested {
                 // SAFETY: applies Windows' suggested DPI rect for windowed sessions and the connecting panel.
                 let _ = unsafe {
@@ -1655,6 +1663,10 @@ impl Shell {
             Message::Activated => {
                 if self.mode.get() == Mode::Session {
                     self.focus_control();
+                } else if self.mode.get() == Mode::Connecting {
+                    if let Some(connecting) = self.connecting.borrow().as_ref() {
+                        connecting.focus_cancel();
+                    }
                 } else if self.mode.get() == Mode::Dialog
                     && let Some(hwnd) = self.window_handle()
                 {
@@ -2018,6 +2030,12 @@ unsafe extern "system" fn main_proc(window: HWND, message: u32, wparam: WPARAM, 
                 shell.on_dpi_changed(new_dpi, suggested);
                 return LRESULT(0);
             }
+            WM_DISPLAYCHANGE => {
+                if shell.mode.get() == Mode::Session && shell.full_screen.get() {
+                    shell.refit_fullscreen(window);
+                }
+                return LRESULT(0);
+            }
             WM_CLOSE => {
                 if shell.on_close() {
                     // SAFETY: destroys our own live main window.
@@ -2150,5 +2168,45 @@ pub(crate) fn bar_native(input: win::BarInput) -> bool {
             dialogs::message(&shell, &format!("The connection bar could not be manipulated: {error}"));
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+
+    use super::*;
+
+    #[test]
+    fn apply_window_style_preserves_ws_disabled() {
+        // oracle: Win32 modal ownership disables the owner window with WS_DISABLED; replacing GWL_STYLE must not clear it.
+        let module = winui::instance().expect("module handle");
+        // SAFETY: creates a hidden top-level test window owned by this thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                SESSION_STYLE,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                Some(module),
+                None,
+            )
+        }
+        .expect("create test window");
+        // SAFETY: disables our own test window to simulate an active modal owner.
+        let _ = unsafe { EnableWindow(hwnd, false) };
+        Shell::apply_window_style(hwnd, DIALOG_STYLE);
+        // SAFETY: queries the updated style of our own live test window.
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) }.cast_unsigned();
+        let disabled = usize::try_from(WS_DISABLED.0).unwrap_or(0);
+        // SAFETY: destroys our own test window before asserting.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        assert_ne!(style & disabled, 0);
     }
 }

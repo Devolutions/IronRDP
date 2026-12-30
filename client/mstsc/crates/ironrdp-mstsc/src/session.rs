@@ -4,6 +4,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::SystemServices::SS_LEFT;
 use windows::Win32::UI::Controls::{PBM_SETMARQUEE, PBS_MARQUEE, PROGRESS_CLASSW};
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{BS_PUSHBUTTON, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_TABSTOP};
 use windows_core::{Result, w};
 
@@ -165,5 +166,10 @@ impl ConnectingView {
 
     pub(crate) fn set_status(&self, text: &str) {
         winui::set_text(self.status, text);
+    }
+
+    pub(crate) fn focus_cancel(&self) {
+        // SAFETY: `self.cancel` is a live visible child control of the main window.
+        let _ = unsafe { SetFocus(Some(self.cancel)) };
     }
 }
