@@ -4195,7 +4195,15 @@ async fn bootstrap_udp_transport(
 pub(crate) type ConnectOutput = (ConnectionOutcome, UpgradedFramed, UdpTunnel);
 
 /// Opens a TCP connection, abandoning each resolved address after `attempt_timeout`.
+///
+/// Nagle's algorithm is disabled because it holds back small PDUs until the peer acknowledges the previous one.
 async fn connect_tcp(dest: &str, attempt_timeout: Option<Duration>) -> io::Result<TcpStream> {
+    let stream = open_tcp(dest, attempt_timeout).await?;
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}
+
+async fn open_tcp(dest: &str, attempt_timeout: Option<Duration>) -> io::Result<TcpStream> {
     let Some(attempt_timeout) = attempt_timeout else {
         return TcpStream::connect(dest).await;
     };
@@ -9213,6 +9221,26 @@ mod tests {
                 target_peer
             );
             assert_eq!(config.destination().name(), "127.0.0.3");
+        });
+    }
+
+    #[test]
+    fn direct_tcp_sockets_disable_nagle() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind a loopback listener");
+            let address = listener.local_addr().expect("listener address").to_string();
+
+            // oracle: mutant leaving Nagle's algorithm enabled on direct TCP sockets.
+            for attempt_timeout in [None, Some(Duration::from_secs(5))] {
+                let stream = connect_tcp(&address, attempt_timeout).await.expect("connect");
+                assert!(stream.nodelay().expect("read TCP_NODELAY"));
+            }
         });
     }
 
