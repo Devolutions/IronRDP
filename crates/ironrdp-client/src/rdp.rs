@@ -796,6 +796,15 @@ pub enum RdpInputEvent {
     DismissHoveringTouchContact {
         contact_id: u8,
     },
+    /// Stops the server's display updates (`true`), as when the window is minimized, or resumes them (`false`) and has
+    /// the server draw the whole desktop again.
+    ///
+    /// The session stays connected meanwhile.
+    /// It has no effect when the server does not support the Suppress Output PDU ([MS-RDPBCGR] 2.2.11.3.1).
+    /// Every connection starts with display updates, so send it again after a reconnection.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/0be71491-0b01-402c-947d-080706ccf91b
+    SuppressOutput(bool),
     Close,
     #[cfg(feature = "clipboard")]
     Clipboard(ClipboardMessage),
@@ -6279,6 +6288,9 @@ async fn active_session(
     let mut rail_queue_release_deadline = None;
     let mut graceful_shutdown_sent = false;
     let mut post_logon_redraw_requested = false;
+    // A redraw request resumes display updates, so none is sent while they are suppressed.
+    // Resuming them draws the whole desktop anyway.
+    let mut output_suppressed = false;
     let mut pending_udp_payload: Option<Vec<u8>> = None;
     let mut initial_outputs = if *graceful_close_receiver.borrow_and_update() {
         graceful_shutdown_sent = true;
@@ -6532,7 +6544,7 @@ async fn active_session(
                         }
                         *reconnect_attempt = 0;
                     }
-                    if active_stage.take_bitmap_recovery_request() {
+                    if active_stage.take_bitmap_recovery_request() && !output_suppressed {
                         let redraw_frames = active_stage.request_full_redraw(
                             image.width(),
                             image.height(),
@@ -6734,6 +6746,16 @@ async fn active_session(
                             }
                             None => ActiveSessionIteration::outputs(Vec::new()),
                         }
+                    }
+                    RdpInputEvent::SuppressOutput(suppress) => {
+                        let outputs = if suppress_output_support && !graceful_shutdown_sent {
+                            output_suppressed = suppress;
+                            let resume = (!suppress).then_some((image.width(), image.height()));
+                            vec![ActiveStageOutput::ResponseFrame(active_stage.encode_suppress_output(resume)?)]
+                        } else {
+                            Vec::new()
+                        };
+                        ActiveSessionIteration::outputs(outputs)
                     }
                     RdpInputEvent::Close => {
                         let outputs = if !graceful_shutdown_sent {
@@ -7587,7 +7609,7 @@ async fn active_session(
                     }
                 }
                 ActiveStageOutput::SaveSessionInfo { logon_complete: true } => {
-                    if !post_logon_redraw_requested && !graceful_shutdown_sent {
+                    if !post_logon_redraw_requested && !output_suppressed && !graceful_shutdown_sent {
                         post_logon_redraw_requested = true;
                         let redraw_frames = active_stage.request_full_redraw(
                             image.width(),
