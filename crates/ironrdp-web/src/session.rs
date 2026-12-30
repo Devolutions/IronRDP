@@ -1765,14 +1765,10 @@ impl iron_remote_desktop::Session for Session {
                             }
                             Vec::new()
                         }
-                        RdpInputEvent::AudioInputUplink(uplink) => {
-                            // UNTESTED: this queue must not hold messages for long.
-                            // What is still queued when the server closes the channel goes out after the Close Response,
-                            // and a server that reuses the channel ID would take it for the new channel's.
-                            // When changing this loop, stop a recording on a server and check that nothing follows the
-                            // Close Response.
-                            vec![ActiveStageOutput::ResponseFrame(active_stage.encode_dvc_messages(uplink.into_messages())?)]
-                        }
+                        RdpInputEvent::AudioInputUplink(uplink) => match uplink.into_messages() {
+                            Some(messages) => vec![ActiveStageOutput::ResponseFrame(active_stage.encode_dvc_messages(messages)?)],
+                            None => Vec::new(),
+                        },
                         RdpInputEvent::CameraUplink(uplink) => {
                             vec![ActiveStageOutput::ResponseFrame(active_stage.encode_dvc_messages(uplink.into_messages())?)]
                         }

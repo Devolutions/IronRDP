@@ -19,6 +19,8 @@ use super::*;
 
 const DRDYNVC_CHANNEL_ID: u16 = 1004;
 const AUDIO_INPUT_CHANNEL_ID: u8 = 7;
+/// DYNVC_CLOSE ([MS-RDPEDYC] 2.2.4), the same in both directions.
+const CLOSE: [u8; 2] = [0x40, AUDIO_INPUT_CHANNEL_ID];
 
 /// A DRDYNVC PDU from the server, behind the Channel PDU Header ([MS-RDPBCGR] 2.2.6.1.1) of a single chunk.
 fn dvc_frame(pdu: &[u8]) -> Vec<u8> {
@@ -33,19 +35,27 @@ fn audio_input_frame(pdu: &RdpeaiPdu) -> Vec<u8> {
     dvc_frame(&[&[0x30, AUDIO_INPUT_CHANNEL_ID], payload.as_slice()].concat())
 }
 
-/// The `AUDIO_INPUT` PDUs in a frame the client wrote.
-fn sent_audio_input_pdus(frame: &[u8]) -> Vec<RdpeaiPdu> {
+/// The DRDYNVC PDUs in a frame the client wrote.
+fn sent_dvc_pdus(frame: &[u8]) -> Vec<Vec<u8>> {
     let mut pdus = Vec::new();
     let mut cursor = ironrdp_core::ReadCursor::new(frame);
     while !cursor.is_empty() {
         let X224(request) =
             ironrdp_core::decode_cursor::<X224<SendDataRequest<'_>>>(&mut cursor).expect("decode a client frame");
-        let pdu = request.user_data.get(8..).expect("a channel PDU header");
-        if let Some(payload) = pdu.strip_prefix(&[0x30, AUDIO_INPUT_CHANNEL_ID]) {
-            pdus.push(ironrdp_core::decode(payload).expect("decode an AUDIO_INPUT PDU"));
+        if request.channel_id == DRDYNVC_CHANNEL_ID {
+            pdus.push(request.user_data.get(8..).expect("a channel PDU header").to_vec());
         }
     }
     pdus
+}
+
+/// The `AUDIO_INPUT` PDUs in a frame the client wrote.
+fn sent_audio_input_pdus(frame: &[u8]) -> Vec<RdpeaiPdu> {
+    sent_dvc_pdus(frame)
+        .iter()
+        .filter_map(|pdu| pdu.strip_prefix(&[0x30, AUDIO_INPUT_CHANNEL_ID]))
+        .map(|payload| ironrdp_core::decode(payload).expect("decode an AUDIO_INPUT PDU"))
+        .collect()
 }
 
 fn push(session: &Session, samples: &[u8]) -> Option<bool> {
@@ -56,31 +66,33 @@ fn push(session: &Session, samples: &[u8]) -> Option<bool> {
         .as_bool()
 }
 
-// oracle: spec MS-RDPEAI §3.2.5.1 and §3.2.5.2 (the client's messages and their order)
-// oracle: reference web-client/iron-remote-desktop-rdp/src/main.ts (the name `audio_input_data`)
-// oracle: mutant the callback not called, or called without its message, or audio taken once no capture is open
-#[wasm_bindgen_test]
-async fn audio_goes_from_the_page_to_a_server_that_opens_the_microphone() {
-    let fixture = BrowserFixture::new();
+/// A session that redirects the microphone, what it writes, and what it tells the page.
+fn microphone_session(
+    fixture: &BrowserFixture,
+) -> (
+    Session,
+    mpsc::UnboundedReceiver<Vec<u8>>,
+    mpsc::UnboundedReceiver<String>,
+) {
     let desktop_size = DesktopSize {
         width: 800,
         height: 600,
     };
-    let (mut session, mut writer_rx) = test_session(
-        &fixture,
+    let (mut session, writer_rx) = test_session(
+        fixture,
         None,
         test_connection_result(desktop_size, None, None, None),
         &[],
     );
 
-    let (told_tx, mut told) = mpsc::unbounded();
+    let (told_tx, told) = mpsc::unbounded();
     let callback = Closure::<dyn FnMut(JsValue)>::new(move |message: JsValue| {
         let json = js_sys::JSON::stringify(&message).expect("stringify");
         told_tx.unbounded_send(String::from(json)).expect("the test listens");
     });
     let sink = crate::audio_input::AudioInputSink::default();
     session.audio_input = Some(sink.clone());
-    session.audio_input_callback = Some(callback.as_ref().unchecked_ref::<js_sys::Function>().clone());
+    session.audio_input_callback = Some(callback.into_js_value().unchecked_into());
 
     let mut channels = ironrdp_svc::StaticChannelSet::new();
     channels.insert(
@@ -97,9 +109,15 @@ async fn audio_goes_from_the_page_to_a_server_that_opens_the_microphone() {
         .expect("a connection result")
         .static_channels = channels;
 
-    let mono = pcm_format(1, 48_000, 16);
-    // DYNVC_CAPS_VERSION1 and DYNVC_CREATE_REQ ([MS-RDPEDYC] 2.2.1.1.1 and 2.2.2.1).
+    // DYNVC_CAPS_VERSION1 ([MS-RDPEDYC] 2.2.1.1.1).
     fixture.deliver(&dvc_frame(&[0x50, 0, 1, 0]));
+    (session, writer_rx, told)
+}
+
+/// The server creates the channel and opens the microphone in 48 kHz mono, 10 frames a packet.
+fn open_microphone(fixture: &BrowserFixture) {
+    let mono = pcm_format(1, 48_000, 16);
+    // DYNVC_CREATE_REQ ([MS-RDPEDYC] 2.2.2.1).
     fixture.deliver(&dvc_frame(
         &[&[0x10, AUDIO_INPUT_CHANNEL_ID], b"AUDIO_INPUT\0".as_slice()].concat(),
     ));
@@ -109,11 +127,21 @@ async fn audio_goes_from_the_page_to_a_server_that_opens_the_microphone() {
         RdpeaiPdu::Open(OpenPdu {
             frames_per_packet: 10,
             initial_format: 0,
-            capture_format: mono.clone(),
+            capture_format: mono,
         }),
     ] {
         fixture.deliver(&audio_input_frame(&pdu));
     }
+}
+
+// oracle: spec MS-RDPEAI §3.2.5.1 and §3.2.5.2 (the client's messages and their order)
+// oracle: reference web-client/iron-remote-desktop-rdp/src/main.ts (the name `audio_input_data`)
+// oracle: mutant the callback not called, or called without its message, or audio taken once no capture is open
+#[wasm_bindgen_test]
+async fn audio_goes_from_the_page_to_a_server_that_opens_the_microphone() {
+    let fixture = BrowserFixture::new();
+    let (session, mut writer_rx, mut told) = microphone_session(&fixture);
+    open_microphone(&fixture);
 
     let page = async {
         assert_eq!(
@@ -131,7 +159,7 @@ async fn audio_goes_from_the_page_to_a_server_that_opens_the_microphone() {
             [
                 RdpeaiPdu::Version(VersionPdu::new(Version::V2)),
                 RdpeaiPdu::DataIncoming,
-                RdpeaiPdu::Formats(FormatsPdu::client(vec![mono])),
+                RdpeaiPdu::Formats(FormatsPdu::client(vec![pcm_format(1, 48_000, 16)])),
                 RdpeaiPdu::FormatChange(FormatChangePdu::new(0)),
                 RdpeaiPdu::OpenReply(OpenReplyPdu::ok()),
                 RdpeaiPdu::DataIncoming,
@@ -139,11 +167,43 @@ async fn audio_goes_from_the_page_to_a_server_that_opens_the_microphone() {
             ]
         );
 
-        // DYNVC_CLOSE ([MS-RDPEDYC] 2.2.4).
-        fixture.deliver(&dvc_frame(&[0x40, AUDIO_INPUT_CHANNEL_ID]));
+        fixture.deliver(&dvc_frame(&CLOSE));
         assert_eq!(told.next().await.as_deref(), Some(r#"{"type":"close"}"#));
         assert_eq!(push(&session, &[1; 20]), Some(false));
         fixture.deliver(&disconnect_frame());
     };
     join(run_to_end(&session), page).await;
+}
+
+// oracle: spec MS-RDPEDYC §3.1.1 (a channel ID is valid until either side closes the channel)
+#[wasm_bindgen_test]
+async fn nothing_follows_the_answer_to_a_close() {
+    let fixture = BrowserFixture::new();
+    let (session, mut writer_rx, mut told) = microphone_session(&fixture);
+
+    let page = async {
+        // The loop picks at random between a server frame and its own queue, so one round proves little.
+        for _ in 0..16 {
+            open_microphone(&fixture);
+            assert!(told.next().await.is_some_and(|message| message.contains("open")));
+            assert_eq!(push(&session, &[1; 20]), Some(true));
+            fixture.deliver(&dvc_frame(&CLOSE));
+            assert_eq!(told.next().await.as_deref(), Some(r#"{"type":"close"}"#));
+        }
+        fixture.deliver(&disconnect_frame());
+    };
+    join(run_to_end(&session), page).await;
+
+    let (mut closed, mut rounds) = (false, 0);
+    while let Ok(frame) = writer_rx.try_recv() {
+        for pdu in sent_dvc_pdus(&frame) {
+            match pdu.as_slice() {
+                pdu if pdu == CLOSE => (closed, rounds) = (true, rounds + 1),
+                // DYNVC_CREATE_RSP ([MS-RDPEDYC] 2.2.2.2).
+                [0x10, AUDIO_INPUT_CHANNEL_ID, ..] => closed = false,
+                pdu => assert!(!closed, "after close {rounds}: {pdu:?}"),
+            }
+        }
+    }
+    assert_eq!(rounds, 16);
 }
