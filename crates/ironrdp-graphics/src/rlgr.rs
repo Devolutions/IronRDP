@@ -2,8 +2,7 @@ use core::cmp::min;
 use std::io;
 
 use crate::bit_reader::BitReader;
-use bitvec::field::BitField as _;
-use bitvec::prelude::*;
+use crate::bit_writer::BitWriter;
 use ironrdp_pdu::codecs::rfx::EntropyAlgorithm;
 use yuv::YuvError;
 
@@ -25,68 +24,11 @@ macro_rules! write_byte {
     };
 }
 
-struct BitStream<'a> {
-    bits: &'a mut BitSlice<u8, Msb0>,
-    idx: usize,
-    /// Set once a write has been asked for that does not fit in `bits`.
-    ///
-    /// RLGR does not guarantee compression. A high-entropy tile paired with a
-    /// light quantization table can need more output than the caller reserved,
-    /// and callers size that buffer on an assumed ratio rather than a bound.
-    /// Indexing a `BitSlice` past its end panics, so the writers drop such a
-    /// write and record it here instead, and [`encode`] reports it as an error
-    /// once the tile is finished.
-    overflowed: bool,
-}
-
-impl<'a> BitStream<'a> {
-    fn new(slice: &'a mut [u8]) -> Self {
-        let bits = slice.view_bits_mut::<Msb0>();
-        Self {
-            bits,
-            idx: 0,
-            overflowed: false,
-        }
-    }
-
-    /// Reserves `count` bits, returning where to write them if they fit.
-    ///
-    /// `idx` advances whether or not the bits fit, so that after an overflow it
-    /// still counts what the tile would have needed and the error can say so.
-    fn reserve(&mut self, count: usize) -> Option<core::ops::Range<usize>> {
-        let start = self.idx;
-        let end = start.saturating_add(count);
-        self.idx = end;
-
-        if end <= self.bits.len() {
-            Some(start..end)
-        } else {
-            self.overflowed = true;
-            None
-        }
-    }
-
-    fn output_bit(&mut self, count: usize, val: bool) {
-        if let Some(range) = self.reserve(count) {
-            self.bits[range].fill(val);
-        }
-    }
-
-    fn output_bits(&mut self, num_bits: usize, val: u32) {
-        if let Some(range) = self.reserve(num_bits) {
-            self.bits[range].store_be(val);
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.idx.div_ceil(8)
-    }
-}
-
 pub fn encode(mode: EntropyAlgorithm, input: &[i16], tile: &mut [u8]) -> Result<usize, RlgrError> {
     #![expect(
         clippy::as_conversions,
-        reason = "u32-to-usize and usize-to-u32 conversions, mostly fine, and hot loop"
+        clippy::cast_possible_truncation,
+        reason = "usize-to-u32 conversion of a run of zeros, which is no longer than a tile"
     )]
     #![expect(clippy::missing_panics_doc, reason = "unreachable panics (prior checks)")]
 
@@ -100,57 +42,46 @@ pub fn encode(mode: EntropyAlgorithm, input: &[i16], tile: &mut [u8]) -> Result<
     let kr: u32 = 1;
     let mut kp: u32 = k << LS_GR;
     let mut krp: u32 = kr << LS_GR;
-    let mut bits = BitStream::new(tile);
+    let mut bits = BitWriter::new(tile);
 
-    let mut input = input.iter().peekable();
+    let mut input = input;
 
-    while input.peek().is_some() {
+    while !input.is_empty() {
         match CompressionMode::from(k) {
             CompressionMode::RunLength => {
-                // Read the first value (guaranteed Some by the while condition).
-                // This mirrors FreeRDP's GetNextInput before the zero-counting loop.
-                let mut val = *input
-                    .next()
-                    .expect("value is guaranteed to be `Some` due to the prior check");
-                let mut nz: u32 = 0;
-
-                // Count zeros: while the current value is zero, count it as a
-                // run zero and read the next value.
-                //
-                // A run that reaches the end of the input has no value after
-                // it, and `run_to_end` records that. The trailing zeros are the
-                // run and nothing follows them, because RL mode codes the
-                // following value's magnitude minus one and so cannot express a
-                // magnitude of zero: coding one there decodes as a magnitude of
-                // one, which appends a coefficient the input never had.
-                let mut run_to_end = false;
-                while val == 0 {
-                    nz += 1;
-                    match input.next() {
-                        Some(&next) => val = next,
-                        None => {
-                            run_to_end = true;
-                            break;
-                        }
-                    }
-                }
+                // A run that reaches the end of the input has no value after it, and nothing is coded there.
+                // RL mode codes the following value's magnitude minus one and so cannot express a magnitude of zero.
+                // Coding one decodes as a magnitude of one, which appends a coefficient the input never had.
+                let zeros = {
+                    // Most of a quantized tile is zeros, so whole blocks of them are skipped first.
+                    // Without an early exit, as `all` has, the compiler checks a block in one vector comparison.
+                    let blocks = input
+                        .chunks_exact(16)
+                        .take_while(|block| block.iter().fold(0, |acc, &val| acc | val) == 0)
+                        .count()
+                        * 16;
+                    blocks + input[blocks..].iter().take_while(|&&val| val == 0).count()
+                };
+                let mut nz = zeros as u32;
+                input = &input[zeros..];
 
                 let mut runmax: u32 = 1 << k;
                 while nz >= runmax {
-                    bits.output_bit(1, false);
+                    bits.write(1, 0);
                     nz -= runmax;
                     kp = min(kp + UP_GR, KP_MAX);
                     k = kp >> LS_GR;
                     runmax = 1 << k;
                 }
-                bits.output_bit(1, true);
-                bits.output_bits(k as usize, nz);
+                bits.write(1, 1);
+                bits.write(k, nz);
 
                 // Encode the value that ended the run. A run that consumed the
                 // rest of the input has no such value.
-                if !run_to_end {
+                if let Some((&val, rest)) = input.split_first() {
+                    input = rest;
                     let mag = u32::from(val.unsigned_abs());
-                    bits.output_bit(1, val < 0);
+                    bits.write(1, u32::from(val < 0));
                     code_gr(&mut bits, &mut krp, mag - 1);
                 }
 
@@ -158,9 +89,10 @@ pub fn encode(mode: EntropyAlgorithm, input: &[i16], tile: &mut [u8]) -> Result<
                 k = kp >> LS_GR;
             }
             CompressionMode::GolombRice => {
-                let input_first = *input
-                    .next()
+                let (&input_first, rest) = input
+                    .split_first()
                     .expect("value is guaranteed to be `Some` due to the prior check");
+                input = rest;
 
                 match mode {
                     EntropyAlgorithm::Rlgr1 => {
@@ -175,14 +107,17 @@ pub fn encode(mode: EntropyAlgorithm, input: &[i16], tile: &mut [u8]) -> Result<
                     }
                     EntropyAlgorithm::Rlgr3 => {
                         let two_ms1 = get_2magsign(input_first);
-                        let two_ms2 = input.next().map(|&n| get_2magsign(n)).unwrap_or(0);
+                        let two_ms2 = if let Some((&n, rest)) = input.split_first() {
+                            input = rest;
+                            get_2magsign(n)
+                        } else {
+                            0
+                        };
                         let sum2ms = two_ms1 + two_ms2;
                         code_gr(&mut bits, &mut krp, sum2ms);
 
-                        let m = 32 - sum2ms.leading_zeros() as usize;
-                        if m != 0 {
-                            bits.output_bits(m, two_ms1);
-                        }
+                        // `two_ms1` fits because it is at most `sum2ms`, and both are zero when the width is.
+                        bits.write(32 - sum2ms.leading_zeros(), two_ms1);
 
                         if two_ms1 != 0 && two_ms2 != 0 {
                             kp = kp.saturating_sub(2 * DQ_GR);
@@ -197,16 +132,14 @@ pub fn encode(mode: EntropyAlgorithm, input: &[i16], tile: &mut [u8]) -> Result<
         }
     }
 
-    // The whole tile is walked even after an overflow, so `len` here is what the
-    // tile actually needed rather than where the buffer ran out.
-    if bits.overflowed {
-        return Err(RlgrError::OutputTooSmall {
-            needed: bits.len(),
-            available,
-        });
+    // The whole tile is walked even after an overflow.
+    // So `needed` is what the tile needed rather than where the buffer ran out.
+    let needed = bits.finish();
+    if available < needed {
+        return Err(RlgrError::OutputTooSmall { needed, available });
     }
 
-    Ok(bits.len())
+    Ok(needed)
 }
 
 fn get_2magsign(val: i16) -> u32 {
@@ -215,24 +148,14 @@ fn get_2magsign(val: i16) -> u32 {
     (u32::from(val.unsigned_abs())) * 2 - sign
 }
 
-fn code_gr(bits: &mut BitStream<'_>, krp: &mut u32, val: u32) {
-    #![expect(
-        clippy::as_conversions,
-        reason = "u32-to-usize and usize-to-u32 conversions, mostly fine, and hot loop"
-    )]
-
-    let kr = (*krp >> LS_GR) as usize;
+fn code_gr(bits: &mut BitWriter<'_>, krp: &mut u32, val: u32) {
+    let kr = *krp >> LS_GR;
 
     let vk = val >> kr;
-    let vk_usize = vk as usize;
 
-    bits.output_bit(vk_usize, true);
-    bits.output_bit(1, false);
-
-    if kr != 0 {
-        let remainder = val & ((1 << kr) - 1);
-        bits.output_bits(kr, remainder);
-    }
+    bits.write_ones(vk);
+    bits.write(1, 0);
+    bits.write(kr, val & ((1 << kr) - 1));
 
     if vk == 0 {
         *krp = krp.saturating_sub(2);

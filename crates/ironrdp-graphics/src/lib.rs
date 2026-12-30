@@ -23,9 +23,12 @@ pub mod subband_reconstruction;
 pub mod zgfx;
 
 mod bit_reader;
+mod bit_writer;
 
 #[cfg(feature = "__test")]
 pub use bit_reader::BitReader;
+#[cfg(feature = "__test")]
+pub use bit_writer::BitWriter;
 
 /// # Panics
 ///
