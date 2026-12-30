@@ -26,6 +26,7 @@ fn pack(ops: &[Op]) -> Vec<u8> {
             Op::Repeat { n, bit } => bits.extend(core::iter::repeat_n(bit, usize::try_from(n).unwrap())),
         }
     }
+    // Always eight shifts, so that a short last byte is padded with zeros on the right.
     bits.chunks(8)
         .map(|byte| (0..8).fold(0, |acc, i| (acc << 1) | u8::from(byte.get(i) == Some(&true))))
         .collect()

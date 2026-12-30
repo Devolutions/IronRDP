@@ -54,6 +54,7 @@ pub fn encode(mode: EntropyAlgorithm, input: &[i16], tile: &mut [u8]) -> Result<
                 // Coding one decodes as a magnitude of one, which appends a coefficient the input never had.
                 let zeros = {
                     // Most of a quantized tile is zeros, so whole blocks of them are skipped first.
+                    // Without an early exit, as `all` has, the compiler checks a block in one vector comparison.
                     let blocks = input
                         .chunks_exact(16)
                         .take_while(|block| block.iter().fold(0, |acc, &val| acc | val) == 0)
@@ -62,7 +63,7 @@ pub fn encode(mode: EntropyAlgorithm, input: &[i16], tile: &mut [u8]) -> Result<
                     blocks + input[blocks..].iter().take_while(|&&val| val == 0).count()
                 };
                 let mut nz = zeros as u32;
-                let after_run = input[zeros..].split_first();
+                input = &input[zeros..];
 
                 let mut runmax: u32 = 1 << k;
                 while nz >= runmax {
@@ -77,13 +78,11 @@ pub fn encode(mode: EntropyAlgorithm, input: &[i16], tile: &mut [u8]) -> Result<
 
                 // Encode the value that ended the run. A run that consumed the
                 // rest of the input has no such value.
-                if let Some((&val, rest)) = after_run {
+                if let Some((&val, rest)) = input.split_first() {
                     input = rest;
                     let mag = u32::from(val.unsigned_abs());
                     bits.write(1, u32::from(val < 0));
                     code_gr(&mut bits, &mut krp, mag - 1);
-                } else {
-                    input = &[];
                 }
 
                 kp = kp.saturating_sub(DN_GR);
@@ -130,8 +129,8 @@ pub fn encode(mode: EntropyAlgorithm, input: &[i16], tile: &mut [u8]) -> Result<
         }
     }
 
-    // The whole tile is walked even after an overflow, so `needed` here is what the
-    // tile actually needed rather than where the buffer ran out.
+    // The whole tile is walked even after an overflow.
+    // So `needed` is what the tile needed rather than where the buffer ran out.
     let needed = bits.finish();
     if needed > available {
         return Err(RlgrError::OutputTooSmall { needed, available });

@@ -739,15 +739,16 @@ fn round_trip_preserves_a_run_that_reaches_the_end_of_the_input() {
     }
 }
 
-/// RLGR1 adapts `k` identically in the encoder and the decoder.
+/// Both modes adapt `k` identically in the encoder and the decoder.
 ///
 /// Adaptation is implicit, so both sides must update `k` from the coded
-/// symbols alone. A zero coded in Golomb-Rice mode must raise `kp` by `UQ_GR`,
-/// as in the decoder; raising it by `UP_GR` makes the two sides diverge and
-/// the rest of the bitstream is misinterpreted. Before that fix, 1877 of these
-/// 2000 inputs failed to round-trip.
+/// symbols alone. In RLGR1, a zero coded in Golomb-Rice mode must raise `kp`
+/// by `UQ_GR`, as in the decoder; raising it by `UP_GR` makes the two sides
+/// diverge and the rest of the bitstream is misinterpreted. Before that fix,
+/// 1877 of these 2000 inputs failed to round-trip in RLGR1.
+// oracle: property round-trip
 #[test]
-fn rlgr1_round_trip_randomized() {
+fn round_trip_randomized() {
     // Deterministic LCG so failures are reproducible.
     let mut seed: u64 = 0x1234_5678;
     let mut next = move || {
@@ -771,13 +772,15 @@ fn rlgr1_round_trip_randomized() {
             }
         }
 
-        let mut encoded = vec![0; 4096];
-        let len = encode(EntropyAlgorithm::Rlgr1, &input, encoded.as_mut_slice()).expect("encode");
+        for mode in [EntropyAlgorithm::Rlgr1, EntropyAlgorithm::Rlgr3] {
+            let mut encoded = vec![0; 4096];
+            let len = encode(mode, &input, encoded.as_mut_slice()).expect("encode");
 
-        let mut decoded = vec![0i16; input.len()];
-        decode(EntropyAlgorithm::Rlgr1, &encoded[..len], decoded.as_mut_slice()).expect("decode");
+            let mut decoded = vec![0i16; input.len()];
+            decode(mode, &encoded[..len], decoded.as_mut_slice()).expect("decode");
 
-        assert_eq!(decoded, input, "RLGR1 round trip of {input:?}");
+            assert_eq!(decoded, input, "{mode:?} round trip of {input:?}");
+        }
     }
 }
 

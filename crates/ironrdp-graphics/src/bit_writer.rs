@@ -8,7 +8,8 @@ pub(crate) struct BitWriter<'a> {
     /// Bytes not yet written.
     rest: &'a mut [u8],
     /// Buffered bits, the next one to be written highest.
-    /// Bits above the `len` lowest are stale.
+    ///
+    /// INVARIANT: The buffered bits are the `len` lowest; the bits above them are stale.
     acc: u64,
     /// Number of valid bits in `acc`.
     ///
