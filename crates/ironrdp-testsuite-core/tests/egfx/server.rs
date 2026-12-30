@@ -10,7 +10,7 @@ use ironrdp_egfx::pdu::{
 };
 use ironrdp_egfx::server::{
     Avc444SubStream, Avc444Tile, FrameSubmissionError, GraphicsPipelineHandler, GraphicsPipelineServer,
-    MixedTilePayload, PlanarRegion, QoeMetrics, Surface,
+    MixedTilePayload, PlanarRegion, QoeMetrics, Surface, SurfaceTiles,
 };
 use ironrdp_graphics::alpha::AlphaRun;
 use ironrdp_graphics::zgfx::{CompressionMode, Decompressor};
@@ -1154,6 +1154,181 @@ fn mixed_frame_rejects_invalid_tiles_without_queueing(#[case] bad_tile: MixedTil
     assert!(server.send_mixed_frame(surface_id, tiles, 42).is_none());
     assert!(!server.has_pending_output());
     assert_eq!(server.frames_in_flight(), 0);
+}
+
+fn surface_copy(source_surface_id: u16, right: u16, x: u16) -> MixedTilePayload {
+    MixedTilePayload::SurfaceCopy {
+        source_surface_id,
+        source_rectangle: ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right,
+            bottom: 16,
+        },
+        destination_points: vec![Point { x, y: 8 }],
+    }
+}
+
+/// Catches a tile sent to another part's surface, and parts sent as frames of their own.
+// oracle: spec MS-RDPEGFX §3.3.5.12 (one RDPGFX_END_FRAME_PDU composites every updated mapped surface and is acknowledged once)
+// oracle: spec MS-RDPEGFX §2.2.2.5 (the fields of the copy)
+#[test]
+fn mixed_frame_on_two_surfaces_decodes_on_one_and_copies_to_the_other() {
+    let (mut server, desktop) = mixed_frame_server(CapabilitySet::V10_4 {
+        flags: CapabilitiesV104Flags::SMALL_CACHE,
+    });
+    let video = server.create_surface(32, 16).expect("create surface");
+    server.drain_output();
+
+    let parts = vec![
+        SurfaceTiles {
+            surface_id: video,
+            tiles: vec![avc420_tile(Avc420Region::new(0, 0, 32, 16, 22, 78))],
+        },
+        SurfaceTiles {
+            surface_id: desktop,
+            tiles: vec![surface_copy(video, 32, 20), clearcodec_tile(0, 0, 16, 16)],
+        },
+    ];
+    let frame_id = server
+        .send_mixed_frame_on_surfaces(parts, 42)
+        .expect("queue mixed frame");
+
+    let pdus = decode_drained_pdus(&mut server);
+    let [
+        GfxPdu::StartFrame(start),
+        GfxPdu::WireToSurface1(picture),
+        GfxPdu::SurfaceToSurface(copy),
+        GfxPdu::WireToSurface1(tile),
+        GfxPdu::EndFrame(end),
+    ] = pdus.as_slice()
+    else {
+        panic!("unexpected frame: {pdus:?}");
+    };
+    assert_eq!((start.frame_id, end.frame_id), (frame_id, frame_id));
+    assert_eq!((picture.surface_id, picture.codec_id), (video, Codec1Type::Avc420));
+    assert_eq!((copy.source_surface_id, copy.destination_surface_id), (video, desktop));
+    assert_eq!(copy.source_rectangle.right, 32);
+    assert_eq!(copy.destination_points, [Point { x: 20, y: 8 }]);
+    assert_eq!((tile.surface_id, tile.codec_id), (desktop, Codec1Type::ClearCodec));
+    assert_eq!(server.frames_in_flight(), 1);
+}
+
+#[rstest]
+// oracle: spec MS-RDPEGFX §3.2.5.1 (the target surface of an RDPGFX_WIRE_TO_SURFACE_PDU_1 MUST exist on the client)
+#[case::a_surface_that_does_not_exist(|_: u16| vec![SurfaceTiles { surface_id: 999, tiles: vec![clearcodec_tile(0, 0, 16, 16)] }])]
+// oracle: spec MS-RDPEGFX §3.2.5.5 (the source surface of an RDPGFX_SURFACE_TO_SURFACE_PDU MUST exist on the client)
+#[case::a_copy_from_a_surface_that_does_not_exist(|desktop: u16| vec![SurfaceTiles { surface_id: desktop, tiles: vec![surface_copy(999, 16, 0)] }])]
+// oracle: mutant accepting an empty source rectangle, so a copy of no pixels is sent
+#[case::a_copy_of_nothing(|desktop: u16| vec![SurfaceTiles { surface_id: desktop, tiles: vec![surface_copy(desktop, 0, 0)] }])]
+// oracle: mutant accepting an empty list of points, so a copy to nowhere is sent
+#[case::a_copy_to_no_points(|desktop: u16| vec![SurfaceTiles { surface_id: desktop, tiles: vec![MixedTilePayload::SurfaceCopy {
+    source_surface_id: desktop,
+    source_rectangle: ExclusiveRectangle { left: 0, top: 0, right: 16, bottom: 16 },
+    destination_points: Vec::new(),
+}] }])]
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/gdi/gfx.c (gdi_SurfaceToSurface fails the command when is_rect_valid fails rectSrc, which isn't within the source surface)
+#[case::a_copy_past_the_source(|desktop: u16| vec![SurfaceTiles { surface_id: desktop, tiles: vec![surface_copy(desktop, 65, 0)] }])]
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/gdi/gfx.c (gdi_SurfaceToSurface fails the command when the copy at a destination point isn't within the destination surface)
+#[case::a_copy_past_the_destination(|desktop: u16| vec![SurfaceTiles { surface_id: desktop, tiles: vec![surface_copy(desktop, 32, 33)] }])]
+fn mixed_frame_on_surfaces_rejects_a_bad_part_without_queueing(#[case] bad_part: fn(u16) -> Vec<SurfaceTiles>) {
+    let (mut server, desktop) = mixed_frame_server(CapabilitySet::V10_4 {
+        flags: CapabilitiesV104Flags::SMALL_CACHE,
+    });
+    let mut parts = vec![SurfaceTiles {
+        surface_id: desktop,
+        tiles: vec![clearcodec_tile(0, 0, 16, 16)],
+    }];
+    parts.extend(bad_part(desktop));
+
+    assert!(server.send_mixed_frame_on_surfaces(parts, 42).is_none());
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+/// Catches an empty part whose surface is looked up all the same.
+// oracle: mutant refusing the whole frame because one of its parts has no tiles
+#[test]
+fn a_part_without_tiles_is_left_out_of_a_mixed_frame() {
+    let (mut server, desktop) = mixed_frame_server(CapabilitySet::V10_4 {
+        flags: CapabilitiesV104Flags::SMALL_CACHE,
+    });
+    let empty = |surface_id| SurfaceTiles {
+        surface_id,
+        tiles: Vec::new(),
+    };
+    let drawn = SurfaceTiles {
+        surface_id: desktop,
+        tiles: vec![clearcodec_tile(0, 0, 16, 16)],
+    };
+
+    let sent = server.send_mixed_frame_on_surfaces(vec![empty(999), drawn, empty(desktop)], 42);
+
+    assert!(sent.is_some());
+    let pdus = decode_drained_pdus(&mut server);
+    let [GfxPdu::StartFrame(_), GfxPdu::WireToSurface1(tile), GfxPdu::EndFrame(_)] = pdus.as_slice() else {
+        panic!("unexpected frame: {pdus:?}");
+    };
+    assert_eq!(tile.surface_id, desktop);
+}
+
+// oracle: mutant queueing a frame that draws nothing
+#[test]
+fn a_mixed_frame_without_any_tiles_is_not_sent() {
+    let (mut server, desktop) = mixed_frame_server(CapabilitySet::V10_4 {
+        flags: CapabilitiesV104Flags::SMALL_CACHE,
+    });
+    let empty = SurfaceTiles {
+        surface_id: desktop,
+        tiles: Vec::new(),
+    };
+
+    for parts in [Vec::new(), vec![empty]] {
+        assert!(server.send_mixed_frame_on_surfaces(parts, 42).is_none());
+        assert!(!server.has_pending_output());
+        assert_eq!(server.frames_in_flight(), 0);
+    }
+}
+
+// oracle: spec MS-RDPEGFX §2.2.3.7 (the restriction is on codecs, and an RDPGFX_SURFACE_TO_SURFACE_PDU has none)
+#[test]
+fn a_surface_copy_beside_avc420_is_no_codec_mix() {
+    let (mut server, desktop) = mixed_frame_server(CapabilitySet::V8_1 {
+        flags: CapabilitiesV81Flags::AVC420_ENABLED,
+    });
+    let tiles = vec![
+        avc420_tile(Avc420Region::new(0, 0, 32, 16, 22, 78)),
+        surface_copy(desktop, 16, 40),
+    ];
+
+    assert!(server.send_mixed_frame(desktop, tiles, 42).is_some());
+}
+
+/// Catches the codecs being compared within each part only.
+// oracle: spec MS-RDPEGFX §2.2.3.7 (a client has to take AVC420 and another codec in one frame from version 10.4)
+#[test]
+fn mixed_frame_on_surfaces_rejects_avc420_on_one_and_another_codec_on_the_other_below_10_4() {
+    let (mut server, desktop) = mixed_frame_server(CapabilitySet::V8_1 {
+        flags: CapabilitiesV81Flags::AVC420_ENABLED,
+    });
+    let video = server.create_surface(32, 16).expect("create surface");
+    server.drain_output();
+    let video_part = || SurfaceTiles {
+        surface_id: video,
+        tiles: vec![avc420_tile(Avc420Region::new(0, 0, 32, 16, 22, 78))],
+    };
+    let desktop_part = || SurfaceTiles {
+        surface_id: desktop,
+        tiles: vec![clearcodec_tile(0, 0, 16, 16)],
+    };
+
+    for parts in [vec![video_part(), desktop_part()], vec![desktop_part(), video_part()]] {
+        assert!(server.send_mixed_frame_on_surfaces(parts, 42).is_none());
+        assert!(!server.has_pending_output());
+        assert_eq!(server.frames_in_flight(), 0);
+    }
+    // Each part alone is one codec.
+    assert!(server.send_mixed_frame_on_surfaces(vec![video_part()], 42).is_some());
 }
 
 #[test]
