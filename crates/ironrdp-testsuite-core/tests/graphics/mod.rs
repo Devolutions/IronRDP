@@ -1,5 +1,6 @@
 mod alpha;
 mod bit_reader;
+mod bit_writer;
 mod clearcodec;
 mod color_conversion;
 mod dwt;
