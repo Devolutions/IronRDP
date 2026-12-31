@@ -1145,6 +1145,12 @@ fn mixed_frame_sends_each_tile_in_order_inside_one_frame() {
 #[case::avc420_qp_above_51(avc420_tile(Avc420Region::new(0, 0, 32, 32, 52, 78)))]
 #[case::avc420_qp_too_large_for_the_field(avc420_tile(Avc420Region::new(0, 0, 32, 32, 64, 78)))]
 #[case::avc420_quality_above_100(avc420_tile(Avc420Region::new(0, 0, 32, 32, 22, 101)))]
+// oracle: mutant accepting an empty list, so a fill that draws nothing is sent
+#[case::a_fill_of_no_rectangles(fill_tile(&[]))]
+// oracle: mutant checking only the first rectangle of a fill, so an empty one after it is sent
+#[case::a_fill_with_an_empty_rectangle(fill_tile(&[(0, 0, 16, 16), (8, 8, 8, 16)]))]
+// oracle: mutant checking only the first rectangle of a fill, so one past the surface after it is sent
+#[case::a_fill_past_the_surface(fill_tile(&[(0, 0, 16, 16), (0, 0, 65, 16)]))]
 fn mixed_frame_rejects_invalid_tiles_without_queueing(#[case] bad_tile: MixedTilePayload) {
     let (mut server, surface_id) = mixed_frame_server(CapabilitySet::V10_4 {
         flags: CapabilitiesV104Flags::SMALL_CACHE,
@@ -1154,6 +1160,22 @@ fn mixed_frame_rejects_invalid_tiles_without_queueing(#[case] bad_tile: MixedTil
     assert!(server.send_mixed_frame(surface_id, tiles, 42).is_none());
     assert!(!server.has_pending_output());
     assert_eq!(server.frames_in_flight(), 0);
+}
+
+/// A fill of `rectangles`, each given as left, top, right and bottom.
+fn fill_tile(rectangles: &[(u16, u16, u16, u16)]) -> MixedTilePayload {
+    MixedTilePayload::SolidFill {
+        fill_pixel: FILL_COLOR,
+        rectangles: rectangles
+            .iter()
+            .map(|&(left, top, right, bottom)| ExclusiveRectangle {
+                left,
+                top,
+                right,
+                bottom,
+            })
+            .collect(),
+    }
 }
 
 fn surface_copy(source_surface_id: u16, right: u16, x: u16) -> MixedTilePayload {
@@ -1302,6 +1324,44 @@ fn a_surface_copy_beside_avc420_is_no_codec_mix() {
     ];
 
     assert!(server.send_mixed_frame(desktop, tiles, 42).is_some());
+}
+
+/// Catches a fill counted as a codec of its own, and one sent out of its place among the tiles.
+// oracle: spec MS-RDPEGFX §2.2.3.7 (the restriction is on codecs, and an RDPGFX_SOLIDFILL_PDU has none)
+// oracle: spec MS-RDPEGFX §2.2.2.4 (the fields of the fill)
+#[test]
+fn a_solid_fill_beside_avc420_is_no_codec_mix_and_keeps_its_place() {
+    let (mut server, desktop) = mixed_frame_server(CapabilitySet::V8_1 {
+        flags: CapabilitiesV81Flags::AVC420_ENABLED,
+    });
+    let tiles = vec![
+        avc420_tile(Avc420Region::new(0, 0, 32, 16, 22, 78)),
+        fill_tile(&[(0, 16, 64, 32), (32, 0, 64, 16)]),
+        surface_copy(desktop, 16, 40),
+    ];
+
+    let frame_id = server.send_mixed_frame(desktop, tiles, 42).expect("queue mixed frame");
+
+    let pdus = decode_drained_pdus(&mut server);
+    let [
+        GfxPdu::StartFrame(start),
+        GfxPdu::WireToSurface1(_),
+        GfxPdu::SolidFill(fill),
+        GfxPdu::SurfaceToSurface(_),
+        GfxPdu::EndFrame(end),
+    ] = pdus.as_slice()
+    else {
+        panic!("unexpected frame: {pdus:?}");
+    };
+    assert_eq!((start.frame_id, end.frame_id), (frame_id, frame_id));
+    assert_eq!((fill.surface_id, &fill.fill_pixel), (desktop, &FILL_COLOR));
+    let bounds: Vec<_> = fill
+        .rectangles
+        .iter()
+        .map(|rect| (rect.left, rect.top, rect.right, rect.bottom))
+        .collect();
+    assert_eq!(bounds, [(0, 16, 64, 32), (32, 0, 64, 16)]);
+    assert_eq!(server.frames_in_flight(), 1);
 }
 
 /// Catches the codecs being compared within each part only.

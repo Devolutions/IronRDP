@@ -1552,6 +1552,16 @@ pub enum MixedTilePayload {
         source_rectangle: ExclusiveRectangle,
         destination_points: Vec<Point>,
     },
+    /// Rectangles of one color (`RDPGFX_SOLIDFILL_PDU`, MS-RDPEGFX [2.2.2.4]).
+    ///
+    /// Like a copy it has no codec, so it never makes a frame a mix of codecs.
+    /// `fill_pixel` and `rectangles` follow the rules of [`GraphicsPipelineServer::try_send_solid_fill()`].
+    ///
+    /// [2.2.2.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/d696ab07-fd47-42f6-a601-c8b6fae26577
+    SolidFill {
+        fill_pixel: Color,
+        rectangles: Vec<ExclusiveRectangle>,
+    },
 }
 
 /// The tiles for one surface in a frame that draws on several, see
@@ -3404,16 +3414,9 @@ impl GraphicsPipelineServer {
     ) -> Result<u32, FrameSubmissionError> {
         // The checks that need only the arguments come first, as in the region senders, so the rejection doesn't vary
         // with readiness or backpressure and isn't counted as backpressure.
-        if rectangles.is_empty()
-            || u16::try_from(rectangles.len()).is_err()
-            || rectangles
-                .iter()
-                .any(|rect| !(rect.left < rect.right && rect.top < rect.bottom))
-        {
+        if !Self::solid_fill_args_valid(&rectangles) {
             return Err(FrameSubmissionError::InvalidFrame);
         }
-        // INVARIANT: rectangles.len() <= u16::MAX, the most the 16-bit fillRectCount can count.
-        // A longer list would fail to encode, and drain_output() treats an encoding failure as a bug.
         let surface = self.prepare_with(surface_id, |_| Ok(()))?;
         // Whether a rectangle lies inside the surface needs the surface, so it follows the lookup.
         if !rectangles.iter().all(|rect| Self::rect_fits_surface(&surface, rect)) {
@@ -3432,6 +3435,16 @@ impl GraphicsPipelineServer {
         self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
 
         Ok(frame_id)
+    }
+
+    /// Whether a fill has rectangles, none of them empty, and no more than the 16-bit `fillRectCount` can count.
+    /// A longer list would fail to encode, and [`Self::drain_output()`] treats an encoding failure as a bug.
+    fn solid_fill_args_valid(rectangles: &[ExclusiveRectangle]) -> bool {
+        !rectangles.is_empty()
+            && u16::try_from(rectangles.len()).is_ok()
+            && rectangles
+                .iter()
+                .all(|rect| rect.left < rect.right && rect.top < rect.bottom)
     }
 
     // ========================================================================
@@ -3701,8 +3714,8 @@ impl GraphicsPipelineServer {
     /// region, and so does the second sub-stream of an AVC444 tile, unlike
     /// [`Self::send_avc420_frame()`], which reads an empty list as the whole
     /// surface: a whole-surface tile would cover the tiles sent before it. Each
-    /// AVC region and ClearCodec destination must be non-empty and inside the
-    /// surface. AVC regions also need a QP of at most 51 (for 8-bit video) and
+    /// AVC region, ClearCodec destination and rectangle of a fill must be
+    /// non-empty and inside the surface. AVC regions also need a QP of at most 51 (for 8-bit video) and
     /// a quality of at most 100 (MS-RDPEGFX [2.2.4.4.2]). If any check fails
     /// nothing is queued and no frame is tracked.
     ///
@@ -3806,7 +3819,7 @@ impl GraphicsPipelineServer {
                 MixedTilePayload::RemoteFxProgressive { .. } => Some(1),
                 MixedTilePayload::Avc420 { .. } => Some(2),
                 MixedTilePayload::Avc444(_) | MixedTilePayload::Avc444v2(_) => Some(3),
-                MixedTilePayload::SurfaceCopy { .. } => None,
+                MixedTilePayload::SurfaceCopy { .. } | MixedTilePayload::SolidFill { .. } => None,
             })
         };
         let first = families().next();
@@ -3858,6 +3871,9 @@ impl GraphicsPipelineServer {
                     || !Self::surface_copy_fits(source, source_rectangle, surface, destination_points))
                 .then_some("the copy is empty or outside a surface")
             }
+            MixedTilePayload::SolidFill { rectangles, .. } => (!Self::solid_fill_args_valid(rectangles)
+                || !rectangles.iter().all(|rect| Self::rect_fits_surface(surface, rect)))
+            .then_some("the fill is empty or outside the surface"),
         }
     }
 
@@ -3908,6 +3924,11 @@ impl GraphicsPipelineServer {
                 destination_surface_id: surface_id,
                 source_rectangle,
                 destination_points,
+            }),
+            MixedTilePayload::SolidFill { fill_pixel, rectangles } => GfxPdu::SolidFill(SolidFillPdu {
+                surface_id,
+                fill_pixel,
+                rectangles,
             }),
         }
     }
