@@ -661,9 +661,11 @@ fn a_wave_can_name_another_accepted_format_than_the_chosen_one() {
     let mut sent = Vec::new();
     for messages in [
         dvc.wave(vec![1; 8], 0),
-        dvc.wave_in_format(other, vec![2; 8], 20),
+        dvc.wave_in_format(other, vec![2; 8], 20)
+            .map(|sent| sent.expect("this client accepted the format")),
         dvc.wave(vec![3; 8], 40),
-        dvc.wave_in_format(chosen, vec![4; 8], 60),
+        dvc.wave_in_format(chosen, vec![4; 8], 60)
+            .map(|sent| sent.expect("this client accepted the format")),
     ] {
         for message in messages.expect("wave in an accepted format") {
             let bytes = decode_dvc(&message);
@@ -679,7 +681,7 @@ fn a_wave_can_name_another_accepted_format_than_the_chosen_one() {
 
 // oracle: mutant sending the wFormatNo of an earlier client's list, which is another format or none in this one
 #[test]
-fn a_format_the_client_did_not_accept_is_refused_and_uses_no_block_number() {
+fn a_format_the_client_did_not_accept_is_dropped_and_uses_no_block_number() {
     let opus = fmt(WaveFormat::OPUS, 48000);
     let pcm = fmt(WaveFormat::PCM, 44100);
     let earlier = negotiate_formats(&[opus.clone(), pcm.clone()], &[pcm, opus.clone()]);
@@ -687,22 +689,25 @@ fn a_format_the_client_did_not_accept_is_refused_and_uses_no_block_number() {
     let rec = Arc::new(Mutex::new(Recording::default()));
     let (_rdpsnd, mut dvc) = dynamic_server(&rec);
     negotiate_on_dvc(&mut dvc);
-    // Opus was at 1 in the earlier list, past the end of this one; at 0 this client has PCM as well.
-    assert!(!dvc.accepts(&earlier[0]));
-    assert!(dvc.wave_in_format(&earlier[0], vec![0; 8], 0).is_err());
-    assert!(dvc.accepts(&earlier[1]));
+    // Opus was at 1 in the earlier list, past the end of this one.
+    let dropped = dvc.wave_in_format(&earlier[0], vec![0; 8], 0);
+    assert!(dropped.expect("a format that is not accepted is no error").is_none());
 
     // Opus at 0, where this client has PCM.
     let swapped = negotiate_formats(core::slice::from_ref(&opus), core::slice::from_ref(&opus));
-    assert!(!dvc.accepts(&swapped[0]));
-    assert!(dvc.wave_in_format(&swapped[0], vec![0; 8], 0).is_err());
+    let dropped = dvc.wave_in_format(&swapped[0], vec![0; 8], 0);
+    assert!(dropped.expect("a format that is not accepted is no error").is_none());
 
-    let messages = dvc.wave(vec![0; 8], 0).expect("wave in the chosen format");
+    // PCM was at 0 in the earlier list, and this client has it there as well.
+    let messages = dvc
+        .wave_in_format(&earlier[1], vec![0; 8], 0)
+        .expect("wave in an accepted format")
+        .expect("this client accepted the format");
     let bytes = decode_dvc(&messages[0]);
     let ServerAudioOutputPdu::Wave2(wave) = decode::<ServerAudioOutputPdu<'_>>(&bytes).expect("decode") else {
         panic!("expected a Wave2 PDU");
     };
-    assert_eq!(wave.block_no, 0);
+    assert_eq!((wave.block_no, wave.format_no), (0, 0));
 }
 
 // oracle: spec MS-RDPEA §2.2.3.3 (the WaveInfo PDU, the only way to send audio below version 8, MUST be sent using

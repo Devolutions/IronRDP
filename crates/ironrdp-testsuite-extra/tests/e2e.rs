@@ -38,6 +38,7 @@ use ironrdp::rdpsnd::client::{NoopRdpsndBackend, Rdpsnd, RdpsndClientHandler, Rd
 use ironrdp::rdpsnd::pdu::{AudioFormat, PitchPdu, VolumePdu, WaveFormat};
 use ironrdp::rdpsnd::server::{
     NegotiatedFormat, RdpsndError, RdpsndServer, RdpsndServerHandler, RdpsndServerMessage, RdpsndTransport,
+    negotiate_formats,
 };
 use ironrdp::server::{
     self, Acceptor, DesktopSize, DisplayContext, DisplayUpdate, KeyboardEvent, MouseEvent, PixelFormat, RdpServer,
@@ -3807,6 +3808,9 @@ impl RdpsndServerHandler for RdpsndProbe {
 /// The audio sample the test server streams once a format is negotiated.
 const AUDIO_SAMPLE: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
+/// The plain wave that [`AudioWaves::FormatsOfTheirOwn`] streams last.
+const SECOND_AUDIO_SAMPLE: [u8; 8] = [8, 7, 6, 5, 4, 3, 2, 1];
+
 /// The one format both the test server and the test client offer.
 const AUDIO_FORMAT: AudioFormat = AudioFormat {
     format: WaveFormat::PCM,
@@ -3828,6 +3832,26 @@ struct AudioProbe {
     confirmed_blocks: Vec<u8>,
 }
 
+/// What [`AudioSource`] streams once the stream starts.
+#[derive(Debug, Clone, Copy)]
+enum AudioWaves {
+    /// Streams [`AUDIO_SAMPLE`] in the chosen format.
+    Sample,
+    /// Streams [`AUDIO_SAMPLE`] with the chosen format named by the wave itself, then a wave in a format this client
+    /// didn't accept, then [`SECOND_AUDIO_SAMPLE`] in the chosen format.
+    FormatsOfTheirOwn,
+}
+
+impl AudioWaves {
+    /// Returns how many of the waves the client plays and confirms.
+    fn played(self) -> usize {
+        match self {
+            Self::Sample => 1,
+            Self::FormatsOfTheirOwn => 2,
+        }
+    }
+}
+
 /// A client that joins `RDPSND`, joins `DRDYNVC` only when `drdynvc` holds, and listens on `AUDIO_PLAYBACK_DVC` only when `audio_dvc` holds.
 #[derive(Debug, Clone, Copy)]
 struct AudioClient {
@@ -3837,6 +3861,11 @@ struct AudioClient {
 
 /// Connects `client` to a server streaming one audio sample over `transport`, and serves the session until the server sees the sample confirmed or five seconds pass.
 async fn run_audio_probe(transport: RdpsndTransport, client: AudioClient) -> AudioProbe {
+    run_audio_probe_streaming(transport, client, AudioWaves::Sample).await
+}
+
+/// Like [`run_audio_probe`], with the server streaming `waves` and the session served until all it plays are confirmed.
+async fn run_audio_probe_streaming(transport: RdpsndTransport, client: AudioClient, waves: AudioWaves) -> AudioProbe {
     let probe = Arc::new(StdMutex::new(AudioProbe::default()));
     let connector_probe = Arc::clone(&probe);
     let session_probe = Arc::clone(&probe);
@@ -3855,6 +3884,7 @@ async fn run_audio_probe(transport: RdpsndTransport, client: AudioClient) -> Aud
         TestServerOptions {
             sound_factory: Some(Box::new(AudioSourceFactory {
                 transport,
+                waves,
                 sender: Arc::new(StdMutex::new(None)),
                 probe: Arc::clone(&probe),
             })),
@@ -3884,7 +3914,7 @@ async fn run_audio_probe(transport: RdpsndTransport, client: AudioClient) -> Aud
             let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
 
             let deadline = Instant::now() + Duration::from_secs(5);
-            while session_probe.lock().unwrap().confirmed_blocks.is_empty() && Instant::now() < deadline {
+            while session_probe.lock().unwrap().confirmed_blocks.len() < waves.played() && Instant::now() < deadline {
                 serve_one_pdu(&mut stage, &mut framed, &mut image).await;
             }
 
@@ -3917,6 +3947,25 @@ async fn the_dynamic_transport_streams_audio_over_audio_playback_dvc() {
     assert_eq!(probe.dvc_waves, [AUDIO_SAMPLE.to_vec()]);
     assert!(probe.static_waves.is_empty());
     assert_eq!(probe.confirmed_blocks, [0]);
+}
+
+// oracle: mutant the AUDIO_PLAYBACK_DVC dispatch not sending a wave that names its own format
+// oracle: mutant a wave in a format this client didn't accept ending the session, or using a block number
+#[tokio::test]
+async fn the_dynamic_transport_streams_waves_that_name_their_own_format() {
+    let probe = run_audio_probe_streaming(
+        RdpsndTransport::Dynamic,
+        AudioClient {
+            drdynvc: true,
+            audio_dvc: true,
+        },
+        AudioWaves::FormatsOfTheirOwn,
+    )
+    .await;
+
+    assert_eq!(probe.dvc_waves, [AUDIO_SAMPLE.to_vec(), SECOND_AUDIO_SAMPLE.to_vec()]);
+    assert!(probe.static_waves.is_empty());
+    assert_eq!(probe.confirmed_blocks, [0, 1]);
 }
 
 // oracle: spec MS-RDPEA §3.1.3 (if creating the dynamic channel fails, Windows tries the static channel)
@@ -3969,6 +4018,7 @@ async fn the_default_transport_streams_audio_over_rdpsnd() {
 
 struct AudioSourceFactory {
     transport: RdpsndTransport,
+    waves: AudioWaves,
     sender: Arc<StdMutex<Option<UnboundedSender<ServerEvent>>>>,
     probe: Arc<StdMutex<AudioProbe>>,
 }
@@ -3983,6 +4033,7 @@ impl SoundServerFactory for AudioSourceFactory {
     fn build_backend(&self) -> Box<dyn RdpsndServerHandler> {
         Box::new(AudioSource {
             formats: vec![AUDIO_FORMAT],
+            waves: self.waves,
             sender: Arc::clone(&self.sender),
             probe: Arc::clone(&self.probe),
         })
@@ -3993,10 +4044,11 @@ impl SoundServerFactory for AudioSourceFactory {
     }
 }
 
-/// Streams [`AUDIO_SAMPLE`] once the stream starts, and records the confirmed blocks.
+/// Streams its [`AudioWaves`] once the stream starts, and records the confirmed blocks.
 #[derive(Debug)]
 struct AudioSource {
     formats: Vec<AudioFormat>,
+    waves: AudioWaves,
     sender: Arc<StdMutex<Option<UnboundedSender<ServerEvent>>>>,
     probe: Arc<StdMutex<AudioProbe>>,
 }
@@ -4010,12 +4062,39 @@ impl RdpsndServerHandler for AudioSource {
         common.first()
     }
 
-    fn start(&mut self, _format: &NegotiatedFormat) -> Result<(), Box<dyn RdpsndError>> {
+    fn start(&mut self, format: &NegotiatedFormat) -> Result<(), Box<dyn RdpsndError>> {
         let sender = self.sender.lock().unwrap();
         let sender = sender.as_ref().expect("the server hands its sender to the factory");
-        sender
-            .send(ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(AUDIO_SAMPLE.to_vec(), 0)))
-            .expect("the server receives its events");
+        let messages = match self.waves {
+            AudioWaves::Sample => vec![RdpsndServerMessage::Wave(AUDIO_SAMPLE.to_vec(), 0)],
+            AudioWaves::FormatsOfTheirOwn => {
+                // As a handler keeps one from an earlier connection: 48 kHz, where this client listed 44.1 kHz.
+                let other = AudioFormat {
+                    n_samples_per_sec: 48_000,
+                    n_avg_bytes_per_sec: 192_000,
+                    ..AUDIO_FORMAT
+                };
+                let earlier = negotiate_formats(core::slice::from_ref(&other), core::slice::from_ref(&other)).remove(0);
+                vec![
+                    RdpsndServerMessage::WaveInFormat {
+                        format: format.clone(),
+                        data: AUDIO_SAMPLE.to_vec(),
+                        ts: 0,
+                    },
+                    RdpsndServerMessage::WaveInFormat {
+                        format: earlier,
+                        data: vec![0; 8],
+                        ts: 20,
+                    },
+                    RdpsndServerMessage::Wave(SECOND_AUDIO_SAMPLE.to_vec(), 40),
+                ]
+            }
+        };
+        for message in messages {
+            sender
+                .send(ServerEvent::Rdpsnd(message))
+                .expect("the server receives its events");
+        }
         Ok(())
     }
 
@@ -5669,6 +5748,7 @@ async fn audio_moves_onto_the_udp_tunnel_with_egfx() {
         Some(TestGfxFactory { caps_tx }),
         Some(Box::new(AudioSourceFactory {
             transport: RdpsndTransport::Dynamic,
+            waves: AudioWaves::Sample,
             sender: Arc::new(StdMutex::new(None)),
             probe: Arc::clone(&probe),
         })),

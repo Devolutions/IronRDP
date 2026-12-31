@@ -4976,6 +4976,11 @@ impl RdpServer {
         message: RdpsndServerMessage,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> ServerResult<Option<TunnelWrite>> {
+        // The caller sets this for a wave only, in either of its two forms.
+        if drop_stale_wave {
+            debug!("Dropping stale wave");
+            return Ok(None);
+        }
         // Once negotiated on AUDIO_PLAYBACK_DVC, the stream stays there.
         if stage.get_channel_id_by_type::<dvc::DrdynvcServer>().is_some()
             && let Some(drdynvc) = stage.get_svc_processor_mut::<dvc::DrdynvcServer>()
@@ -4985,23 +4990,13 @@ impl RdpServer {
         {
             let rdpsnd = rdpsnd.processor_mut();
             let msgs = match message {
-                RdpsndServerMessage::Wave(data, ts) => {
-                    if drop_stale_wave {
-                        debug!("Dropping stale wave");
-                        return Ok(None);
-                    }
-                    rdpsnd.wave(data, ts)
-                }
+                RdpsndServerMessage::Wave(data, ts) => rdpsnd.wave(data, ts),
                 RdpsndServerMessage::WaveInFormat { format, data, ts } => {
-                    if drop_stale_wave {
-                        debug!("Dropping stale wave");
-                        return Ok(None);
-                    }
-                    if !rdpsnd.accepts(&format) {
+                    let Some(sent) = rdpsnd.wave_in_format(&format, data, ts).transpose() else {
                         debug!("Dropping wave: the client did not accept its format");
                         return Ok(None);
-                    }
-                    rdpsnd.wave_in_format(&format, data, ts)
+                    };
+                    sent
                 }
                 RdpsndServerMessage::SetVolume { left, right } => rdpsnd.set_volume(left, right),
                 RdpsndServerMessage::Close => rdpsnd.close_pdu(),
@@ -5025,36 +5020,24 @@ impl RdpServer {
             warn!("No rdpsnd channel, dropping event");
             return Ok(None);
         };
+        // The event channel outlives a single connection.
+        // So a wave queued by the previous client's sound handler can be the first event a new connection dispatches,
+        // before its own rdpsnd channel has negotiated a format.
+        // There is no channel to carry it yet, and failing the whole connection over it would turn every audio-enabled
+        // disconnect into a failed next connect.
+        if message.is_wave() && !rdpsnd.is_ready() {
+            debug!("Dropping wave: rdpsnd channel not negotiated yet");
+            return Ok(None);
+        }
         let msgs = match message {
-            RdpsndServerMessage::Wave(data, ts) => {
-                if drop_stale_wave {
-                    debug!("Dropping stale wave");
-                    return Ok(None);
-                }
-                // The event channel outlives a single connection, so a
-                // wave queued by the previous client's sound handler can
-                // be the first event a new connection dispatches, before
-                // its own rdpsnd channel has negotiated a format. There is
-                // no channel to carry it yet; failing the whole connection
-                // over it would turn every audio-enabled disconnect into a
-                // failed next connect.
-                if !rdpsnd.is_ready() {
-                    debug!("Dropping wave: rdpsnd channel not negotiated yet");
-                    return Ok(None);
-                }
-                rdpsnd.wave(data, ts)
-            }
+            RdpsndServerMessage::Wave(data, ts) => rdpsnd.wave(data, ts),
             RdpsndServerMessage::WaveInFormat { format, data, ts } => {
-                if drop_stale_wave {
-                    debug!("Dropping stale wave");
-                    return Ok(None);
-                }
                 // The wave may also have the format of a client that is gone, which this one need not accept.
-                if !(rdpsnd.is_ready() && rdpsnd.accepts(&format)) {
+                let Some(sent) = rdpsnd.wave_in_format(&format, data, ts).transpose() else {
                     debug!("Dropping wave: the client did not accept its format");
                     return Ok(None);
-                }
-                rdpsnd.wave_in_format(&format, data, ts)
+                };
+                sent
             }
             RdpsndServerMessage::SetVolume { left, right } => {
                 // Same stale-event case as a wave: set_volume needs the
