@@ -2286,9 +2286,10 @@ pub mod test_support {
     use std::rc::Rc;
 
     use super::{
-        BackendEvent, ClipboardFormat, ClipboardGeneralCapabilityFlags, ClipboardMessageProxy, FileContentsRequest,
-        FileDescriptor, HashMap, LazyFile, LazyFileState, LazyOffer, LockDataId, MacClipboard, Pasteboard, Path,
-        PathBuf, PhantomData, Receiver, VecDeque, mpsc, remove_presenters,
+        BackendEvent, ClipboardFormat, ClipboardGeneralCapabilityFlags, ClipboardMessageProxy, ClipboardSyncPolicy,
+        FileContentsRequest, FileDescriptor, FormatDataRequest, HashMap, LazyFile, LazyFileState, LazyOffer,
+        LockDataId, MacClipboard, NEXT_SESSION_ID, Ordering, Pasteboard, Path, PathBuf, PhantomData, Receiver,
+        VecDeque, dispatch_lazy_read, lazy_events, mpsc, remove_presenters,
     };
 
     #[derive(Default)]

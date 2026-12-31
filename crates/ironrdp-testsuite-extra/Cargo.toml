@@ -153,7 +153,7 @@ ironrdp-cliprdr-native = { path = "../ironrdp-cliprdr-native", features = ["__te
 png = "0.18"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-ironrdp-cliprdr.path = "../ironrdp-cliprdr"
+ironrdp-cliprdr = { path = "../ironrdp-cliprdr", features = ["__test"] }
 ironrdp-cliprdr-native = { path = "../ironrdp-cliprdr-native", features = ["__test"] }
 
 [target.'cfg(windows)'.dev-dependencies]

@@ -56,6 +56,18 @@ fn send_remote_file_list_copy(clipboard: &mut ClipboardHarness) {
     clipboard.handle_remote_copy(vec![file_list_format]);
 }
 
+fn poll_file_request(clipboard: &mut ClipboardHarness, messages: &Receiver<ClipboardMessage>) -> FileContentsRequest {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        clipboard.poll();
+        if let Ok(ClipboardMessage::SendFileContentsRequest(request)) = messages.try_recv() {
+            return request;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for lazy file request");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 #[test]
 fn idle_clipboard_keeps_a_slow_poll_and_active_work_uses_a_short_poll() {
     // oracle: mutant stopping idle clipboard polls.
@@ -560,12 +572,12 @@ fn offer_files_clears_previous_local_offer_when_pasteboard_has_no_files() {
 fn lazy_reads_route_independently_across_concurrent_sessions() {
     // oracle: mutant using a single process-wide lazy event slot so a second MacClipboard overwrites or drops the first.
     let root = TestDir::new("multi-session-lazy");
-    let path_a = root.0.join("a.bin");
-    let path_b = root.0.join("b.bin");
-    let path_c = root.0.join("c.bin");
-    fs::write(&path_a, [0; 3]).expect("create first placeholder");
-    fs::write(&path_b, [0; 3]).expect("create second placeholder");
-    fs::write(&path_c, [0; 3]).expect("create third placeholder");
+    let first_path = root.0.join("a.bin");
+    let second_path = root.0.join("b.bin");
+    let third_path = root.0.join("c.bin");
+    fs::write(&first_path, [0; 3]).expect("create first placeholder");
+    fs::write(&second_path, [0; 3]).expect("create second placeholder");
+    fs::write(&third_path, [0; 3]).expect("create third placeholder");
 
     let (mut first, first_messages) = clipboard();
     let (mut second, second_messages) = clipboard();
@@ -573,53 +585,42 @@ fn lazy_reads_route_independently_across_concurrent_sessions() {
     let second_id = second.session_id();
     assert_ne!(first_id, second_id);
 
-    first.replace_offer(&path_a, 3);
-    second.replace_offer(&path_b, 3);
+    first.replace_offer(&first_path, 3);
+    second.replace_offer(&second_path, 3);
 
-    let read_a_path = path_a.clone();
-    let reader_a = std::thread::spawn(move || ClipboardHarness::dispatch_lazy_read(first_id, read_a_path));
-    let read_b_path = path_b.clone();
-    let reader_b = std::thread::spawn(move || ClipboardHarness::dispatch_lazy_read(second_id, read_b_path));
+    let first_reader = {
+        let path = first_path.clone();
+        std::thread::spawn(move || ClipboardHarness::dispatch_lazy_read(first_id, path))
+    };
+    let second_reader = {
+        let path = second_path.clone();
+        std::thread::spawn(move || ClipboardHarness::dispatch_lazy_read(second_id, path))
+    };
 
-    let req_a = poll_file_request(&mut first, &first_messages);
+    let first_request = poll_file_request(&mut first, &first_messages);
     assert!(matches!(second_messages.try_recv(), Err(mpsc::TryRecvError::Empty)));
-    first.receive_contents(req_a.stream_id, b"aaa");
-    assert!(reader_a.join().expect("join first reader").is_ok());
-    assert_eq!(fs::read(&path_a).expect("read first placeholder"), b"aaa");
+    first.receive_contents(first_request.stream_id, b"aaa");
+    assert!(first_reader.join().expect("join first reader").is_ok());
+    assert_eq!(fs::read(&first_path).expect("read first placeholder"), b"aaa");
 
-    let req_b = poll_file_request(&mut second, &second_messages);
-    second.receive_contents(req_b.stream_id, b"bbb");
-    assert!(reader_b.join().expect("join second reader").is_ok());
-    assert_eq!(fs::read(&path_b).expect("read second placeholder"), b"bbb");
+    let second_request = poll_file_request(&mut second, &second_messages);
+    second.receive_contents(second_request.stream_id, b"bbb");
+    assert!(second_reader.join().expect("join second reader").is_ok());
+    assert_eq!(fs::read(&second_path).expect("read second placeholder"), b"bbb");
 
     // Dropping the first bridge removes only its own session registration, leaving the second intact.
     drop(first);
-    assert!(ClipboardHarness::dispatch_lazy_read(first_id, path_a).is_err());
+    assert!(ClipboardHarness::dispatch_lazy_read(first_id, first_path).is_err());
 
-    second.replace_offer(&path_c, 3);
-    let read_c_path = path_c.clone();
-    let reader_c = std::thread::spawn(move || ClipboardHarness::dispatch_lazy_read(second_id, read_c_path));
-    let req_c = poll_file_request(&mut second, &second_messages);
-    second.receive_contents(req_c.stream_id, b"ccc");
-    assert!(reader_c.join().expect("join third reader").is_ok());
-    assert_eq!(fs::read(&path_c).expect("read third placeholder"), b"ccc");
-
-    return;
-
-    fn poll_file_request(
-        clipboard: &mut ClipboardHarness,
-        messages: &Receiver<ClipboardMessage>,
-    ) -> FileContentsRequest {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            clipboard.poll();
-            if let Ok(ClipboardMessage::SendFileContentsRequest(request)) = messages.try_recv() {
-                return request;
-            }
-            assert!(Instant::now() < deadline, "timed out waiting for lazy file request");
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
+    second.replace_offer(&third_path, 3);
+    let third_reader = {
+        let path = third_path.clone();
+        std::thread::spawn(move || ClipboardHarness::dispatch_lazy_read(second_id, path))
+    };
+    let third_request = poll_file_request(&mut second, &second_messages);
+    second.receive_contents(third_request.stream_id, b"ccc");
+    assert!(third_reader.join().expect("join third reader").is_ok());
+    assert_eq!(fs::read(&third_path).expect("read third placeholder"), b"ccc");
 }
 
 #[test]
@@ -649,7 +650,7 @@ fn sync_policy_gates_local_and_remote_directions_and_keeps_owned_lazy_offer_read
     ));
 
     clipboard.set_ready();
-    clipboard.set_pasteboard_files(vec![local_file.clone()]);
+    clipboard.set_pasteboard_files(vec![local_file]);
     clipboard.set_pasteboard_change_count(6);
     clipboard.poll_pasteboard();
     clipboard.sync_local_clipboard();
