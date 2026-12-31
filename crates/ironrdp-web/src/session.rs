@@ -725,7 +725,9 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         let enable_server_pointer = self.0.borrow().enable_server_pointer;
         config.enable_server_pointer = enable_server_pointer;
         config.keyboard_layout = self.0.borrow().keyboard_layout;
-        config.timezone_info = crate::timezone::browser_timezone_info();
+        let (timezone_info, dynamic_time_zone) = crate::timezone::browser_timezone();
+        config.timezone_info = timezone_info;
+        config.dynamic_time_zone = dynamic_time_zone;
 
         if let Some(performance_flags) = self.0.borrow().performance_flags {
             config.performance_flags = performance_flags;
