@@ -18,20 +18,46 @@ crate-type = ["cdylib", "rlib"]
 doctest = false
 
 [features]
+default = ["full"]
+# Full MSTSCLib, AVD, and RPC surface used by ironrdpax.dll.
+full = ["entra-auth", "rpc", "extra-channels"]
+entra-auth = ["ironrdp-client/entra-auth"]
+rpc = ["dep:anyhow", "dep:ironrdp-daemon", "dep:ironrdp-rpc", "ironrdp-client/dvc-pipe-proxy"]
+extra-channels = [
+    "ironrdp-client/audio-endpoints",
+    "ironrdp-client/camera",
+    "ironrdp-client/core-input",
+    "ironrdp-client/dvc-com-plugin",
+    "ironrdp-client/location",
+    "ironrdp-client/mmr",
+    "ironrdp-client/rail-dvc",
+    "ironrdp-client/rdsext",
+    "ironrdp-client/rdsredir",
+    "ironrdp-client/remote-guard",
+    "ironrdp-client/telemetry",
+    "ironrdp-client/text-input",
+    "ironrdp-client/tsmf",
+    "ironrdp-client/usb",
+    "ironrdp-client/video",
+    "ironrdp-client/vmconnect",
+    "ironrdp-client/webauthn",
+    "ironrdp-client/wslg",
+    "dep:ironrdp-rdpeusb-native",
+]
 # Authenticate CredSSP and the gateway with the Windows SSPI instead of the sspi crate.
 native-sspi = ["ironrdp-client/native-sspi"]
 
 [target.'cfg(windows)'.dependencies]
-anyhow = "1"
+anyhow = { version = "1", optional = true }
 base64 = "0.22"
-ironrdp-client = { path = "../ironrdp-client", version = "0.3", features = ["audio-endpoints", "camera", "clipboard", "core-input", "dvc-com-plugin", "easy-print", "entra-auth", "gateway", "location", "mmr", "parallel-graphics", "rail-dvc", "rdpdr", "rdsext", "rdsredir", "remote-guard", "rustls", "smartcard", "sound", "telemetry", "text-input", "tsmf", "udp", "usb", "video", "vmconnect", "webauthn", "wslg"] }
+ironrdp-client = { path = "../ironrdp-client", version = "0.3", features = ["clipboard", "easy-print", "gateway", "parallel-graphics", "rdpdr", "rustls", "smartcard", "sound", "udp"] }
 ironrdp-cliprdr = { path = "../ironrdp-cliprdr", version = "0.10" }
 ironrdp-cliprdr-format = { path = "../ironrdp-cliprdr-format", version = "0.3.1" }
 ironrdp-cliprdr-native = { path = "../ironrdp-cliprdr-native", version = "0.10" }
 ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.5" }
 ironrdp-connector = { path = "../ironrdp-connector", version = "0.14" }
 ironrdp-core = { path = "../ironrdp-core", version = "0.3" }
-ironrdp-daemon = { path = "../ironrdp-daemon", version = "0.2" }
+ironrdp-daemon = { path = "../ironrdp-daemon", version = "0.2", optional = true }
 ironrdp-displaycontrol = { path = "../ironrdp-displaycontrol", version = "0.12" }
 ironrdp-egfx = { path = "../ironrdp-egfx", version = "0.6" }
 ironrdp-error = { path = "../ironrdp-error", version = "0.2" }
@@ -40,12 +66,12 @@ ironrdp-input = { path = "../ironrdp-input", version = "0.10" }
 ironrdp-mstsgu = { path = "../ironrdp-mstsgu", version = "0.1" }
 ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.12" }
 ironrdp-rdpei = { path = "../ironrdp-rdpei", version = "0.4" }
-ironrdp-rdpeusb-native = { path = "../ironrdp-rdpeusb-native", version = "0.2" }
+ironrdp-rdpeusb-native = { path = "../ironrdp-rdpeusb-native", version = "0.2", optional = true }
 ironrdp-rdpfile = { path = "../ironrdp-rdpfile", version = "0.1.1" }
 ironrdp-propertyset = { path = "../ironrdp-propertyset", version = "0.1" }
 ironrdp-rail = { path = "../ironrdp-rail", version = "0.4" }
 ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.10" }
-ironrdp-rpc = { path = "../ironrdp-rpc", version = "0.4" }
+ironrdp-rpc = { path = "../ironrdp-rpc", version = "0.4", optional = true }
 ironrdp-session = { path = "../ironrdp-session", version = "0.15" }
 ironrdp-svc = { path = "../ironrdp-svc", version = "0.11" }
 ironrdp-tls = { path = "../ironrdp-tls", version = "0.3" }
@@ -71,6 +97,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Ole",
     "Win32_System_Performance",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Variant",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",

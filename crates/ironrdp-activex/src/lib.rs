@@ -47,7 +47,7 @@ mod rail_windows;
 mod rdp_signature;
 #[cfg(windows)]
 mod registration;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "rpc"))]
 mod rpc;
 #[cfg(windows)]
 mod stock_state;

@@ -441,33 +441,6 @@ impl Profile {
         properties
     }
 
-    /// The `.rdp` keys the control cannot honour, with what the file asks for, so the shell can say what it ignores.
-    pub(crate) fn unsupported_requests(&self) -> Vec<&'static str> {
-        let wants = |key: &str| {
-            self.unmodeled.get::<i32>(key).is_some_and(|value| value != 0)
-                || self
-                    .unmodeled
-                    .get::<&str>(key)
-                    .is_some_and(|value| !value.trim().is_empty())
-        };
-        let mut found = Vec::new();
-        for (key, label) in UNSUPPORTED_FLAGS {
-            if wants(key) {
-                found.push(*label);
-            }
-        }
-        if !self.redirect_drives && wants("drivestoredirect") {
-            found.push("sharing only some local drives");
-        }
-        if self.audio_playback == AudioPlayback::Remote {
-            found.push("playing audio on the remote computer");
-        }
-        if matches!(self.gateway_usage, GatewayUsage::Never(2 | 3)) {
-            found.push("automatic or default RD Gateway selection");
-        }
-        found
-    }
-
     /// Applies what public mode overrides, whatever a file or the dialog asked for.
     pub(crate) fn restrict_for_public_mode(&mut self) {
         self.persistent_cache = false;
@@ -547,19 +520,6 @@ pub(crate) fn split_server_address(name: &str) -> (String, Option<u16>) {
         _ => (name.to_owned(), None),
     }
 }
-
-/// `.rdp` features that are neither modelled nor available through the control.
-const UNSUPPORTED_FLAGS: &[(&str, &str)] = &[
-    ("remoteapplicationmode", "RemoteApp launching"),
-    ("restrictedadmin", "restricted administration mode"),
-    ("remoteguard", "Remote Credential Guard"),
-    ("redirectposdevices", "point-of-service device redirection"),
-    ("devicestoredirect", "plug-and-play device redirection"),
-    ("usbdevicestoredirect", "USB device redirection"),
-    ("use redirection server name", "redirection server names"),
-    ("enablerdsaadauth", "Microsoft Entra authentication"),
-    ("negotiate security layer", "standard RDP security"),
-];
 
 /// The `.rdp` keys the profile reads and writes.
 const MODELED_KEYS: &[&str] = &[
@@ -752,66 +712,16 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_requests_name_what_the_file_asks_for() {
-        let mut properties = PropertySet::new();
-        properties.insert("restrictedadmin", 1);
-        properties.insert("remoteguard", 0);
-        properties.insert("audiomode", 1);
-        let profile = Profile::from_properties(&properties);
-        assert_eq!(
-            profile.unsupported_requests(),
-            ["restricted administration mode", "playing audio on the remote computer"]
-        );
-    }
-
-    #[test]
     fn a_drive_selection_other_than_all_drives_shares_none_and_is_saved_unchanged() {
         // oracle: Microsoft's RDP file reference: `drivestoredirect` "*" shares all drives, while "C:\;" names only C:.
         let mut properties = PropertySet::new();
         properties.insert("drivestoredirect", "C:\\;");
         let profile = Profile::from_properties(&properties);
         assert!(!profile.redirect_drives);
-        assert!(
-            profile
-                .unsupported_requests()
-                .contains(&"sharing only some local drives")
-        );
         assert_eq!(profile.to_properties().get::<&str>("drivestoredirect"), Some("C:\\;"));
 
         properties.insert("drivestoredirect", "*");
         assert!(Profile::from_properties(&properties).redirect_drives);
-    }
-
-    #[test]
-    fn string_valued_device_requests_are_reported_as_unsupported() {
-        // oracle: Microsoft's RDP file reference: `devicestoredirect` and `usbdevicestoredirect` take "*" or device IDs.
-        let mut properties = PropertySet::new();
-        properties.insert("devicestoredirect", "*");
-        properties.insert("usbdevicestoredirect", "");
-        assert_eq!(
-            Profile::from_properties(&properties).unsupported_requests(),
-            ["plug-and-play device redirection"]
-        );
-    }
-
-    #[test]
-    fn unsupported_gateway_modes_are_reported_when_loading_a_profile() {
-        // oracle: gatewayusagemethod 2 detects a gateway and 3 uses system defaults; neither is direct-only.
-        let mut properties = PropertySet::new();
-        for mode in [2, 3] {
-            properties.insert("gatewayusagemethod", mode);
-            assert!(
-                Profile::from_properties(&properties)
-                    .unsupported_requests()
-                    .contains(&"automatic or default RD Gateway selection")
-            );
-        }
-        properties.insert("gatewayusagemethod", 4);
-        assert!(
-            !Profile::from_properties(&properties)
-                .unsupported_requests()
-                .contains(&"automatic or default RD Gateway selection")
-        );
     }
 
     #[test]

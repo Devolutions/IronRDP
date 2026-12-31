@@ -149,5 +149,20 @@ print_stdout = "warn"
 dbg_macro = "warn"
 todo = "warn"
 
+[profile.dev.package.libopus_sys]
+opt-level = 3
+
 [profile.release]
 debug = "line-tables-only"
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+
+[profile.release.package.ironrdp-graphics]
+opt-level = 3
+
+[profile.release.package.ironrdp-egfx]
+opt-level = 3
+
+[profile.release.package.libopus_sys]
+opt-level = 3

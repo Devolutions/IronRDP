@@ -1354,16 +1354,20 @@ mod tests {
         assert!(!control.compatibility.borrow().enable_auto_reconnect);
         assert!(!auto_reconnect_enabled(&control));
         put(&control, "DisableCredentialsDelegation", variant_bool_value(true)).expect("disable delegation");
-        let config = control
+        let builder = control
             .compatibility
             .borrow()
             .extended
             .apply_authentication(authentication_builder(), None, "client.example.test", None, false)
-            .expect("apply Remote Credential Guard")
-            .build()
-            .expect("valid Remote Credential Guard configuration");
-        assert_eq!(config.remote_guard_mode(), RemoteGuardMode::Negotiate);
-        assert!(!config.restricted_admin());
+            .expect("apply Remote Credential Guard");
+        #[cfg(feature = "extra-channels")]
+        {
+            let config = builder.build().expect("valid Remote Credential Guard configuration");
+            assert_eq!(config.remote_guard_mode(), RemoteGuardMode::Negotiate);
+            assert!(!config.restricted_admin());
+        }
+        #[cfg(not(feature = "extra-channels"))]
+        assert!(builder.build().is_err());
         assert!(get_bool(&control, "DisableCredentialsDelegation"));
     }
 
