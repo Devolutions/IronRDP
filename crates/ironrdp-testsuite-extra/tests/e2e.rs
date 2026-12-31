@@ -11894,6 +11894,7 @@ async fn a_silent_gateway_fails_after_a_minute(#[case] rpch: bool) {
             .and_then(|source| source.downcast_ref::<ConnectionTimeout>())
             .unwrap_or_else(|| panic!("not a timeout: {error:?}"));
         assert_eq!(timeout.timeout(), Duration::from_secs(60));
+        assert!(timeout.to_string().contains("the gateway setup"), "{timeout}");
     }))
     .await;
 }

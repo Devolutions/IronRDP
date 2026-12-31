@@ -47,11 +47,12 @@ If the timer cannot be armed, the arming function disconnects with reason 1544 (
 - The timeout starts once the transport is connected: the TCP connection, the RD Gateway tunnel, the AVD DirectStream data channel, the Nano bridge or the RDCleanPath WebSocket.
 - What comes before is not bounded the same way.
   Windows App bounds name resolution, the TCP connect attempts and the gateway setup with `SingleConnectionTimeout`, 60 seconds.
-  IronRDP bounds only each direct TCP connect attempt, and only when `ConfigBuilder::with_tcp_connect_attempt_timeout` sets a limit; by default, name resolution, TCP connects and the RDCleanPath WebSocket handshake have none.
-  The setup of an RD Gateway tunnel gets the same 60 seconds as in Windows App.
+  IronRDP bounds only each direct TCP connect attempt, and only when `ConfigBuilder::with_tcp_connect_attempt_timeout` sets a limit; by default, name resolution, TCP connects, the setup of an AVD gateway connection and the RDCleanPath WebSocket handshake have none.
+  The setup of an RD Gateway tunnel over HTTP or RPC over HTTP gets the same 60 seconds as in Windows App.
 - It ends when the connection sequence completes, which in IronRDP is after the server's Font Map PDU, slightly later than Windows App's cancellation.
 - Each transport's connection sequence runs under a timer of its own, so a connection that times out on one transport fails like any other failure there.
   Where the client falls back to another transport, such as the Nano bridge falling back to TCP or a direct attempt falling back to the gateway, the next transport gets the full timeout again once it connects.
-- When it elapses, the connection fails with a `connection timeout` error that names the step still running: the AVD DirectStream graphics setup, the X.224 negotiation, the TLS upgrade, Microsoft Entra authentication, the RDCleanPath handshake, or CredSSP and the connection finalization, which IronRDP runs as one step.
-  Its source is an `rdp::ConnectionTimeout` whose `disconnect_reason` is 264, the reason Windows App reports.
+- When it elapses, the connection fails with a `connection timeout` error that names the step still running: the RD Gateway setup, the AVD DirectStream graphics setup, the X.224 negotiation, the TLS upgrade, Microsoft Entra authentication, the RDCleanPath handshake, or CredSSP and the connection finalization, which IronRDP runs as one step.
+  Its source is an `rdp::ConnectionTimeout` whose `disconnect_reason` is 264, the reason Windows App reports when its overall connection timer fires.
+  The RD Gateway setup reports 264 as well, as the ActiveX reason for a connection that timed out; which reason Windows App reports when `SingleConnectionTimeout` runs out was not traced.
   Only an embedder that reads the error's source gets that reason: `ironrdp-activex` reports a connection error of this kind with reason 0, and reports 264 only when its own overall connection timer fires.
