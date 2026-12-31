@@ -4992,6 +4992,17 @@ impl RdpServer {
                     }
                     rdpsnd.wave(data, ts)
                 }
+                RdpsndServerMessage::WaveInFormat { format, data, ts } => {
+                    if drop_stale_wave {
+                        debug!("Dropping stale wave");
+                        return Ok(None);
+                    }
+                    if !rdpsnd.accepts(&format) {
+                        debug!("Dropping wave: the client did not accept its format");
+                        return Ok(None);
+                    }
+                    rdpsnd.wave_in_format(&format, data, ts)
+                }
                 RdpsndServerMessage::SetVolume { left, right } => rdpsnd.set_volume(left, right),
                 RdpsndServerMessage::Close => rdpsnd.close_pdu(),
                 RdpsndServerMessage::Error(error) => {
@@ -5032,6 +5043,18 @@ impl RdpServer {
                     return Ok(None);
                 }
                 rdpsnd.wave(data, ts)
+            }
+            RdpsndServerMessage::WaveInFormat { format, data, ts } => {
+                if drop_stale_wave {
+                    debug!("Dropping stale wave");
+                    return Ok(None);
+                }
+                // The wave may also have the format of a client that is gone, which this one need not accept.
+                if !(rdpsnd.is_ready() && rdpsnd.accepts(&format)) {
+                    debug!("Dropping wave: the client did not accept its format");
+                    return Ok(None);
+                }
+                rdpsnd.wave_in_format(&format, data, ts)
             }
             RdpsndServerMessage::SetVolume { left, right } => {
                 // Same stale-event case as a wave: set_volume needs the
@@ -5282,18 +5305,16 @@ impl RdpServer {
             pending
                 .iter()
                 .filter(|e| match e {
-                    ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(..)) => true,
+                    ServerEvent::Rdpsnd(message) => message.is_wave(),
                     ServerEvent::RdpsndWithValidity {
-                        message: RdpsndServerMessage::Wave(..),
-                        is_current,
-                        ..
-                    } => is_current(),
+                        message, is_current, ..
+                    } => message.is_wave() && is_current(),
                     _ => false,
                 })
                 .count()
         };
         let is_stale_wave = |message: &RdpsndServerMessage, pending: &[ServerEvent]| {
-            matches!(message, RdpsndServerMessage::Wave(..)) && WAVE_KEEP <= remaining_current_waves(pending)
+            message.is_wave() && WAVE_KEEP <= remaining_current_waves(pending)
         };
         // Latched before dispatching, since an event that fails drops the rest of the batch.
         if events.iter().any(|event| matches!(event, ServerEvent::Shutdown(_))) {

@@ -579,10 +579,14 @@ fn the_static_channel_stays_silent_once_the_dynamic_one_opens() {
 }
 
 fn client_formats(version: Version) -> ClientAudioOutputPdu {
+    client_formats_of(version, vec![fmt(WaveFormat::PCM, 44100)])
+}
+
+fn client_formats_of(version: Version, formats: Vec<AudioFormat>) -> ClientAudioOutputPdu {
     ClientAudioOutputPdu::AudioFormat(ClientAudioFormatPdu {
         version,
         flags: AudioFormatFlags::ALIVE | AudioFormatFlags::VOLUME,
-        formats: vec![fmt(WaveFormat::PCM, 44100)],
+        formats,
         volume_left: 0,
         volume_right: 0,
         pitch: 0,
@@ -592,10 +596,14 @@ fn client_formats(version: Version) -> ClientAudioOutputPdu {
 
 /// Negotiates on the dynamic channel with a version 8 client that supports volume changes.
 fn negotiate_on_dvc(dvc: &mut RdpsndDvcServer) {
+    negotiate_formats_on_dvc(dvc, vec![fmt(WaveFormat::PCM, 44100)]);
+}
+
+fn negotiate_formats_on_dvc(dvc: &mut RdpsndDvcServer, formats: Vec<AudioFormat>) {
     dvc.start(7).expect("dvc start");
     dvc.process(
         7,
-        &encode_vec(&client_formats(Version::V8)).expect("encode client formats"),
+        &encode_vec(&client_formats_of(Version::V8, formats)).expect("encode client formats"),
     )
     .expect("process client formats");
     let quality = ClientAudioOutputPdu::QualityMode(QualityModePdu {
@@ -628,6 +636,70 @@ fn the_channel_without_the_stream_cannot_send() {
     };
     let ServerAudioOutputPdu::Wave2(wave) = decode::<ServerAudioOutputPdu<'_>>(&decode_dvc(message)).expect("decode")
     else {
+        panic!("expected a Wave2 PDU");
+    };
+    assert_eq!(wave.block_no, 0);
+}
+
+// oracle: spec MS-RDPEA §2.2.3.10 (each Wave2 PDU gives the index of its own data's format in the client's list)
+#[test]
+fn a_wave_can_name_another_accepted_format_than_the_chosen_one() {
+    let opus = fmt(WaveFormat::OPUS, 48000);
+    let pcm = fmt(WaveFormat::PCM, 44100);
+    let (_rdpsnd, mut dvc) = RdpsndServer::new_dynamic(Box::new(FakeHandler {
+        formats: vec![opus.clone(), pcm.clone()],
+        rec: Arc::new(Mutex::new(Recording::default())),
+        start_ok: true,
+    }));
+    let client = [pcm.clone(), opus.clone()];
+    negotiate_formats_on_dvc(&mut dvc, client.to_vec());
+    let common = negotiate_formats(&[opus, pcm], &client);
+    let [chosen, other] = common.as_slice() else {
+        panic!("expected two common formats, got {}", common.len());
+    };
+
+    let mut sent = Vec::new();
+    for messages in [
+        dvc.wave(vec![1; 8], 0),
+        dvc.wave_in_format(other, vec![2; 8], 20),
+        dvc.wave(vec![3; 8], 40),
+        dvc.wave_in_format(chosen, vec![4; 8], 60),
+    ] {
+        for message in messages.expect("wave in an accepted format") {
+            let bytes = decode_dvc(&message);
+            let ServerAudioOutputPdu::Wave2(wave) = decode::<ServerAudioOutputPdu<'_>>(&bytes).expect("decode") else {
+                panic!("expected a Wave2 PDU");
+            };
+            sent.push((wave.block_no, wave.format_no, wave.data[0]));
+        }
+    }
+    // The client listed PCM at 0 and Opus, which the handler chose, at 1.
+    assert_eq!(sent, vec![(0, 1, 1), (1, 0, 2), (2, 1, 3), (3, 1, 4)]);
+}
+
+// oracle: mutant sending the wFormatNo of an earlier client's list, which is another format or none in this one
+#[test]
+fn a_format_the_client_did_not_accept_is_refused_and_uses_no_block_number() {
+    let opus = fmt(WaveFormat::OPUS, 48000);
+    let pcm = fmt(WaveFormat::PCM, 44100);
+    let earlier = negotiate_formats(&[opus.clone(), pcm.clone()], &[pcm, opus.clone()]);
+
+    let rec = Arc::new(Mutex::new(Recording::default()));
+    let (_rdpsnd, mut dvc) = dynamic_server(&rec);
+    negotiate_on_dvc(&mut dvc);
+    // Opus was at 1 in the earlier list, past the end of this one; at 0 this client has PCM as well.
+    assert!(!dvc.accepts(&earlier[0]));
+    assert!(dvc.wave_in_format(&earlier[0], vec![0; 8], 0).is_err());
+    assert!(dvc.accepts(&earlier[1]));
+
+    // Opus at 0, where this client has PCM.
+    let swapped = negotiate_formats(core::slice::from_ref(&opus), core::slice::from_ref(&opus));
+    assert!(!dvc.accepts(&swapped[0]));
+    assert!(dvc.wave_in_format(&swapped[0], vec![0; 8], 0).is_err());
+
+    let messages = dvc.wave(vec![0; 8], 0).expect("wave in the chosen format");
+    let bytes = decode_dvc(&messages[0]);
+    let ServerAudioOutputPdu::Wave2(wave) = decode::<ServerAudioOutputPdu<'_>>(&bytes).expect("decode") else {
         panic!("expected a Wave2 PDU");
     };
     assert_eq!(wave.block_no, 0);

@@ -22,8 +22,20 @@ impl<T> RdpsndError for T where T: core::error::Error + Send + Sync + 'static {}
 /// Message sent by the event loop.
 #[derive(Debug)]
 pub enum RdpsndServerMessage {
-    /// Wave data, with timestamp
+    /// Wave data in the format [`RdpsndServerHandler::choose_format`] returned, with timestamp
     Wave(Vec<u8>, u32),
+    /// Wave data in another format from the `common` list of [`RdpsndServerHandler::choose_format`].
+    ///
+    /// The WaveInfo PDU (MS-RDPEA [2.2.3.3]) and the Wave2 PDU ([2.2.3.10]) each name the format of their own data.
+    /// So a handler can change it between two waves, for example to send less on a slow link.
+    ///
+    /// [2.2.3.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/c53cd81c-0d7f-4e68-8b95-1c1da68dbaac
+    /// [2.2.3.10]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/25cebccb-d679-4302-8dd0-df7fb9a4f9b5
+    WaveInFormat {
+        format: NegotiatedFormat,
+        data: Vec<u8>,
+        ts: u32,
+    },
     SetVolume {
         left: u16,
         right: u16,
@@ -33,6 +45,13 @@ pub enum RdpsndServerMessage {
     ///
     /// Implementation should log/display this error.
     Error(Box<dyn RdpsndError>),
+}
+
+impl RdpsndServerMessage {
+    /// Whether this message carries wave data, in whichever format.
+    pub fn is_wave(&self) -> bool {
+        matches!(self, Self::Wave(..) | Self::WaveInFormat { .. })
+    }
 }
 
 /// A server-offered audio format that the client also advertised support for,
@@ -251,6 +270,8 @@ pub trait RdpsndServerHandler: Send + fmt::Debug {
     /// pick a format the client did not accept or to produce an invalid
     /// `wFormatNo`. This is a pure selection step: any encoder/producer setup
     /// belongs in [`start`], which the crate calls next with the chosen format.
+    ///
+    /// To change the format later, keep clones of entries of `common` for [`RdpsndServerMessage::WaveInFormat`].
     ///
     /// [`get_formats`]: RdpsndServerHandler::get_formats
     /// [`start`]: RdpsndServerHandler::start
@@ -502,12 +523,34 @@ impl AudioOutputServer {
         vec![ServerOutput::Pdu(pdu::ServerAudioOutputPdu::Training(pdu))]
     }
 
-    fn wave(&mut self, carrier: Carrier, data: Vec<u8>, ts: u32) -> PduResult<Vec<ServerOutput>> {
+    /// Whether the client of this negotiation listed `format` where its `wFormatNo` points.
+    ///
+    /// A [`NegotiatedFormat`] kept from an earlier connection can point elsewhere in this client's list.
+    fn accepts(&self, format: &NegotiatedFormat) -> bool {
+        self.client_format
+            .as_ref()
+            .and_then(|client| client.formats.get(usize::from(format.wformat_no)))
+            .is_some_and(|listed| listed.matches_for_negotiation(&format.format))
+    }
+
+    /// Sends `data` in `format`, or in the format chosen at the start when that is `None`.
+    fn wave(
+        &mut self,
+        carrier: Carrier,
+        format: Option<&NegotiatedFormat>,
+        data: Vec<u8>,
+        ts: u32,
+    ) -> PduResult<Vec<ServerOutput>> {
         self.ensure_carrier(carrier)?;
         let version = self.version()?;
-        let format_no = self
+        let chosen = self
             .format_no
             .ok_or_else(|| pdu_other_err!("invalid state - no format"))?;
+        let format_no = match format {
+            None => chosen,
+            Some(format) if self.accepts(format) => format.wformat_no,
+            Some(_) => return Err(pdu_other_err!("the client did not accept this wave format")),
+        };
 
         // The client answers wTimeStamp in the Wave Confirm PDU, offset by how
         // long it held the data, so sending zero leaves that measurement no
@@ -860,7 +903,27 @@ impl RdpsndServer {
     }
 
     pub fn wave(&mut self, data: Vec<u8>, ts: u32) -> PduResult<RdpsndSvcMessages> {
-        Ok(svc_messages(self.lock().wave(Carrier::Static, data, ts)?))
+        Ok(svc_messages(self.lock().wave(Carrier::Static, None, data, ts)?))
+    }
+
+    /// Whether the connected client accepted `format`, so [`wave_in_format`](Self::wave_in_format) can send it.
+    pub fn accepts(&self, format: &NegotiatedFormat) -> bool {
+        self.lock().accepts(format)
+    }
+
+    /// Sends a wave in `format` instead of the one [`RdpsndServerHandler::choose_format`] returned.
+    pub fn wave_in_format(
+        &mut self,
+        format: &NegotiatedFormat,
+        data: Vec<u8>,
+        ts: u32,
+    ) -> PduResult<RdpsndSvcMessages> {
+        Ok(svc_messages(self.lock().wave(
+            Carrier::Static,
+            Some(format),
+            data,
+            ts,
+        )?))
     }
 
     pub fn set_volume(&mut self, volume_left: u16, volume_right: u16) -> PduResult<RdpsndSvcMessages> {
@@ -979,7 +1042,22 @@ impl RdpsndDvcServer {
     }
 
     pub fn wave(&mut self, data: Vec<u8>, ts: u32) -> PduResult<Vec<DvcMessage>> {
-        Ok(dvc_messages(self.lock().wave(Carrier::Dynamic, data, ts)?))
+        Ok(dvc_messages(self.lock().wave(Carrier::Dynamic, None, data, ts)?))
+    }
+
+    /// Whether the connected client accepted `format`, so [`wave_in_format`](Self::wave_in_format) can send it.
+    pub fn accepts(&self, format: &NegotiatedFormat) -> bool {
+        self.lock().accepts(format)
+    }
+
+    /// Sends a wave in `format` instead of the one [`RdpsndServerHandler::choose_format`] returned.
+    pub fn wave_in_format(&mut self, format: &NegotiatedFormat, data: Vec<u8>, ts: u32) -> PduResult<Vec<DvcMessage>> {
+        Ok(dvc_messages(self.lock().wave(
+            Carrier::Dynamic,
+            Some(format),
+            data,
+            ts,
+        )?))
     }
 
     pub fn set_volume(&mut self, volume_left: u16, volume_right: u16) -> PduResult<Vec<DvcMessage>> {
