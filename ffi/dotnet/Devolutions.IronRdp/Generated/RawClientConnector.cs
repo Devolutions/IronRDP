@@ -27,6 +27,12 @@ internal partial struct ClientConnector
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "ClientConnector_with_dynamic_channel_display_control", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern DiplomatResultVoidIronRdpError WithDynamicChannelDisplayControl(ClientConnector* handle);
 
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "ClientConnector_with_dynamic_channel_egfx", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern DiplomatResultVoidIronRdpError WithDynamicChannelEgfx(ClientConnector* handle);
+
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "ClientConnector_with_dynamic_channel_echo", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern DiplomatResultVoidIronRdpError WithDynamicChannelEcho(ClientConnector* handle);
+
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "ClientConnector_with_dynamic_channel_rdpei", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern DiplomatResultVoidIronRdpError WithDynamicChannelRdpei(ClientConnector* handle, ushort maxTouchContacts, [MarshalAs(UnmanagedType.U1)] bool showTouchVisuals);
 
@@ -47,6 +53,9 @@ internal partial struct ClientConnector
 
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "ClientConnector_mark_credssp_as_done", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern DiplomatResultVoidIronRdpError MarkCredsspAsDone(ClientConnector* handle);
+
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "ClientConnector_mark_credssp_as_done_with_kerberos", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern DiplomatResultVoidIronRdpError MarkCredsspAsDoneWithKerberos(ClientConnector* handle, [MarshalAs(UnmanagedType.U1)] bool kerberosAuthenticated);
 
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "ClientConnector_initiate_with_security_protocol", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern DiplomatResultWrittenIronRdpError InitiateWithSecurityProtocol(ClientConnector* handle, uint securityProtocol, WriteBuf* writeBuf);

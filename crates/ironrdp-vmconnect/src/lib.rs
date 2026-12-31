@@ -33,6 +33,8 @@ mod framebuffer;
 pub use framebuffer::{FRAME_BUFFER_CHANNEL_NAME, FrameBufferClient};
 #[cfg(windows)]
 mod native_credssp;
+#[cfg(windows)]
+pub use native_credssp::NativeCredsspSequence;
 
 #[cfg(all(windows, feature = "__test"))]
 #[doc(hidden)]

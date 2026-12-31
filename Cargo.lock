@@ -1934,6 +1934,8 @@ dependencies = [
  "ironrdp-cliprdr-native",
  "ironrdp-core 0.3.1",
  "ironrdp-dvc-pipe-proxy",
+ "ironrdp-echo",
+ "ironrdp-egfx",
  "ironrdp-rdcleanpath",
  "ironrdp-rdpdr-native",
  "ironrdp-rdpeai",

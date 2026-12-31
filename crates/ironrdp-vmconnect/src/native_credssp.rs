@@ -49,11 +49,53 @@ pub(super) async fn perform<S>(
 where
     S: FramedRead + FramedWrite,
 {
-    let mut sequence = NativeCredssp::new(server_name, server_public_key)?;
-    let mut incoming = None;
+    let mut sequence = NativeCredsspSequence::new(server_name, server_public_key)?;
+    let mut incoming: Option<Vec<u8>> = None;
 
     loop {
-        let outgoing = sequence.process(incoming.take())?;
+        let encoded = sequence.step(incoming.as_deref())?;
+        trace!(length = encoded.len(), "Send native CredSSP request");
+        framed
+            .write_all(&encoded)
+            .await
+            .map_err(|error| custom_err!("write native CredSSP request", error))?;
+
+        if sequence.is_finished() {
+            return Ok(sequence.kerberos_authenticated());
+        }
+
+        let response = framed
+            .read_by_hint(NativeCredsspSequence::pdu_hint())
+            .await
+            .map_err(|error| custom_err!("read native CredSSP response", error))?;
+        trace!(length = response.len(), "Received native CredSSP response");
+        incoming = Some(response.to_vec());
+    }
+}
+
+/// Transport-agnostic Windows SSPI current-user CredSSP sequence for VMConnect.
+pub struct NativeCredsspSequence(NativeCredssp);
+
+impl NativeCredsspSequence {
+    /// Starts a native Windows CredSSP handshake targeting `Microsoft Virtual Console Service/{server_name}`.
+    pub fn new(server_name: ServerName, server_public_key: &[u8]) -> ConnectorResult<Self> {
+        Ok(Self(NativeCredssp::new(server_name, server_public_key)?))
+    }
+
+    /// Returns the PDU framing hint for incoming CredSSP `TSRequest` messages.
+    pub fn pdu_hint() -> &'static dyn PduHint {
+        &CREDSSP_TS_REQUEST_HINT
+    }
+
+    /// Advances the handshake with the optional DER-encoded server `TSRequest` and returns the next client `TSRequest`.
+    pub fn step(&mut self, incoming: Option<&[u8]>) -> ConnectorResult<Vec<u8>> {
+        let decoded = incoming
+            .map(|bytes| {
+                TsRequest::from_buffer(bytes)
+                    .map_err(|error| custom_err!("decode native CredSSP response", error))
+            })
+            .transpose()?;
+        let outgoing = self.0.process(decoded)?;
         let mut encoded = Vec::with_capacity(usize::from(
             outgoing
                 .buffer_len()
@@ -62,24 +104,17 @@ where
         outgoing
             .encode_ts_request(&mut encoded)
             .map_err(|error| custom_err!("encode native CredSSP request", error))?;
-        trace!(length = encoded.len(), "Send native CredSSP request");
-        framed
-            .write_all(&encoded)
-            .await
-            .map_err(|error| custom_err!("write native CredSSP request", error))?;
+        Ok(encoded)
+    }
 
-        if sequence.is_finished() {
-            return Ok(sequence.security.kerberos);
-        }
+    /// Returns whether the final `TSRequest` has been produced and host authentication is complete.
+    pub fn is_finished(&self) -> bool {
+        self.0.is_finished()
+    }
 
-        let response = framed
-            .read_by_hint(&CREDSSP_TS_REQUEST_HINT)
-            .await
-            .map_err(|error| custom_err!("read native CredSSP response", error))?;
-        trace!(length = response.len(), "Received native CredSSP response");
-        incoming = Some(
-            TsRequest::from_buffer(&response).map_err(|error| custom_err!("decode native CredSSP response", error))?,
-        );
+    /// Returns whether the Negotiate exchange authenticated with Kerberos.
+    pub fn kerberos_authenticated(&self) -> bool {
+        self.0.security.kerberos
     }
 }
 

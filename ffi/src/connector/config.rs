@@ -130,6 +130,9 @@ pub mod ffi {
         pub autologon: Option<bool>,
         pub audio_playback_mode: Option<AudioPlaybackMode>,
         pub pointer_software_rendering: Option<bool>,
+        pub support_dyn_vc_gfx_protocol: Option<bool>,
+        pub enable_compression: Option<bool>,
+        pub desktop_scale_factor: Option<u32>,
         pub performance_flags: Option<ironrdp::pdu::rdp::client_info::PerformanceFlags>,
         pub timezone_info: Option<ironrdp::pdu::rdp::client_info::TimezoneInfo>,
         pub dvc_pipe_proxy: Option<DvcPipeProxyConfig>,
@@ -294,6 +297,21 @@ pub mod ffi {
             self.pointer_software_rendering = Some(pointer_software_rendering);
         }
 
+        #[diplomat::attr(auto, setter = "support_dyn_vc_gfx_protocol")]
+        pub fn set_support_dyn_vc_gfx_protocol(&mut self, support_dyn_vc_gfx_protocol: bool) {
+            self.support_dyn_vc_gfx_protocol = Some(support_dyn_vc_gfx_protocol);
+        }
+
+        #[diplomat::attr(auto, setter = "enable_compression")]
+        pub fn set_enable_compression(&mut self, enable_compression: bool) {
+            self.enable_compression = Some(enable_compression);
+        }
+
+        #[diplomat::attr(auto, setter = "desktop_scale_factor")]
+        pub fn set_desktop_scale_factor(&mut self, desktop_scale_factor: u32) {
+            self.desktop_scale_factor = Some(desktop_scale_factor);
+        }
+
         #[diplomat::attr(auto, setter = "dvc_pipe_proxy")]
         pub fn set_dvc_pipe_proxy(&mut self, dvc_pipe_proxy: &DvcPipeProxyConfig) {
             self.dvc_pipe_proxy = Some(dvc_pipe_proxy.clone());
@@ -431,16 +449,20 @@ pub mod ffi {
                 enable_audio_capture: false,
                 redirect_multiple_audio_devices: false,
                 request_data: None,
-                compression_type: None,
+                compression_type: if self.enable_compression.unwrap_or(false) {
+                    Some(ironrdp::pdu::rdp::client_info::CompressionType::K64)
+                } else {
+                    None
+                },
                 pointer_software_rendering: self.pointer_software_rendering.unwrap_or(false),
                 multitransport_flags: None,
-                support_dyn_vc_gfx_protocol: false,
+                support_dyn_vc_gfx_protocol: self.support_dyn_vc_gfx_protocol.unwrap_or(false),
                 rdp_version: ironrdp::pdu::gcc::RdpVersion::V5_PLUS,
                 performance_flags: self.performance_flags.ok_or("performance flag is missing")?,
-                desktop_scale_factor: 0,
+                desktop_scale_factor: self.desktop_scale_factor.unwrap_or(0),
                 desktop_physical_size: None,
                 desktop_orientation: None,
-                device_scale_factor: None,
+                device_scale_factor: self.desktop_scale_factor.filter(|&s| (100..=500).contains(&s)),
                 monitor_extended_layout: None,
                 relative_mouse_input: false,
                 hardware_id: None,

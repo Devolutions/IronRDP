@@ -41,6 +41,7 @@ pub mod ffi {
         ClipboardFormatId, ClipboardFormatIterator, ClipboardMessage, FormatDataResponse,
     };
     use crate::connector::activation::ffi::ConnectionActivationSequence;
+    use crate::connector::config::ffi::DesktopSize;
     use crate::connector::result::ffi::ConnectionResult;
     use crate::dvc::direct_channel::{DirectDvcChannelProcessor, DirectDvcMessage};
     use crate::dvc::dvc_pipe_proxy_message_queue::ffi::DvcPipeProxyMessage;
@@ -576,6 +577,41 @@ pub mod ffi {
                     })
                 })
                 .transpose()?)
+        }
+
+        /// Encodes a resize request for the Display Control Virtual Channel with an explicit DPI scale factor
+        /// (`100..=500`; values outside that range are ignored).
+        ///
+        /// Returns `None` while `display_control_state` is not `Ready`.
+        pub fn encoded_resize_with_scale(
+            &mut self,
+            width: u32,
+            height: u32,
+            scale_factor: u32,
+        ) -> Result<Option<Box<ActiveStageOutputIterator>>, Box<IronRdpError>> {
+            let (width, height) = ironrdp::displaycontrol::pdu::MonitorLayoutEntry::adjust_display_size(width, height);
+            let scale = (100..=500).contains(&scale_factor).then_some(scale_factor);
+            Ok(self
+                .0
+                .encode_resize(width, height, scale, None)
+                .map(|outputs| {
+                    outputs.map(|outputs| {
+                        Box::new(ActiveStageOutputIterator(
+                            vec![ironrdp::session::ActiveStageOutput::ResponseFrame(outputs)].into(),
+                        ))
+                    })
+                })
+                .transpose()?)
+        }
+
+        /// Takes the latest accepted EGFX graphics-output reset size, if any.
+        ///
+        /// When the Graphics Pipeline (MS-RDPEGFX) is active, Display Control resizes complete via a
+        /// graphics output reset rather than a deactivation-reactivation sequence.
+        pub fn take_graphics_output_reset(&mut self) -> Option<Box<DesktopSize>> {
+            self.0
+                .take_graphics_output_reset()
+                .map(|(width, height)| Box::new(DesktopSize(ironrdp::connector::DesktopSize { width, height })))
         }
 
         pub fn set_fastpath_processor(

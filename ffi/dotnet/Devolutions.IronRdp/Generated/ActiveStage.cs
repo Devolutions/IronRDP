@@ -718,6 +718,53 @@ public partial class ActiveStage: IDisposable
         }
     }
 
+    /// <exception cref="IronRdpException"></exception>
+    /// <returns>
+    /// A <c>ActiveStageOutputIterator</c> allocated on Rust side.
+    /// </returns>
+    public ActiveStageOutputIterator? EncodedResizeWithScale(uint width, uint height, uint scaleFactor)
+    {
+        unsafe
+        {
+            BorrowLease<Raw.ActiveStage>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                var result = Raw.ActiveStage.EncodedResizeWithScale(selfLease!.Ptr, width, height, scaleFactor);
+                if (!result.IsOk)
+                {
+                    throw new IronRdpException(new IronRdpError(result.Err));
+                }
+                return result.Ok == null ? null : new ActiveStageOutputIterator(result.Ok);
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    /// <returns>
+    /// A <c>DesktopSize</c> allocated on Rust side.
+    /// </returns>
+    public DesktopSize? TakeGraphicsOutputReset()
+    {
+        unsafe
+        {
+            BorrowLease<Raw.ActiveStage>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                Raw.DesktopSize* result = Raw.ActiveStage.TakeGraphicsOutputReset(selfLease!.Ptr);
+                return result == null ? null : new DesktopSize(result);
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
     public void SetFastpathProcessor(ushort ioChannelId, ushort userChannelId, uint shareId, bool enableServerPointer, bool pointerSoftwareRendering)
     {
         unsafe

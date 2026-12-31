@@ -147,6 +147,26 @@ public partial class ConfigBuilder
         }
     }
 
+    public uint DesktopScaleFactor
+    {
+        set
+        {
+            unsafe
+            {
+                BorrowLease<Raw.ConfigBuilder>? selfLease = null;
+                try
+                {
+                    selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                    Raw.ConfigBuilder.SetDesktopScaleFactor(selfLease!.Ptr, value);
+                }
+                finally
+                {
+                    selfLease?.Release();
+                }
+            }
+        }
+    }
+
     public string DigProductId
     {
         set
@@ -240,6 +260,26 @@ public partial class ConfigBuilder
                 {
                     selfLease?.Release();
                     valueLease?.Release();
+                }
+            }
+        }
+    }
+
+    public bool EnableCompression
+    {
+        set
+        {
+            unsafe
+            {
+                BorrowLease<Raw.ConfigBuilder>? selfLease = null;
+                try
+                {
+                    selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                    Raw.ConfigBuilder.SetEnableCompression(selfLease!.Ptr, value);
+                }
+                finally
+                {
+                    selfLease?.Release();
                 }
             }
         }
@@ -445,6 +485,26 @@ public partial class ConfigBuilder
                 {
                     selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
                     Raw.ConfigBuilder.SetPointerSoftwareRendering(selfLease!.Ptr, value);
+                }
+                finally
+                {
+                    selfLease?.Release();
+                }
+            }
+        }
+    }
+
+    public bool SupportDynVcGfxProtocol
+    {
+        set
+        {
+            unsafe
+            {
+                BorrowLease<Raw.ConfigBuilder>? selfLease = null;
+                try
+                {
+                    selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                    Raw.ConfigBuilder.SetSupportDynVcGfxProtocol(selfLease!.Ptr, value);
                 }
                 finally
                 {

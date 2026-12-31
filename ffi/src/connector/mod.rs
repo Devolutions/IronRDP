@@ -156,7 +156,12 @@ pub mod ffi {
     use ironrdp::rdpei::RdpeiClient;
     use ironrdp::rdpei::pdu::{CsReadyFlags, RdpInputProtocolVersion};
     use ironrdp_dvc_pipe_proxy::DvcNamedPipeProxy;
+    use ironrdp_echo::client::EchoClient;
+    use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
     use tracing::info;
+
+    struct FfiEgfxHandler;
+    impl GraphicsPipelineHandler for FfiEgfxHandler {}
 
     use super::config::ffi::Config;
     use super::result::ffi::Written;
@@ -396,6 +401,22 @@ pub mod ffi {
             }))
         }
 
+        /// Attaches the MS-RDPEGFX dynamic graphics pipeline channel and advertises EGFX capability.
+        /// Call before connecting.
+        pub fn with_dynamic_channel_egfx(&mut self) -> Result<(), Box<IronRdpError>> {
+            self.with_dvc(GraphicsPipelineClient::new(Box::new(FfiEgfxHandler), None))?;
+            if let Some(connector) = self.0.as_mut() {
+                connector.config.support_dyn_vc_gfx_protocol = true;
+            }
+            Ok(())
+        }
+
+        /// Attaches the MS-RDPEECO dynamic echo channel.
+        /// Call before connecting.
+        pub fn with_dynamic_channel_echo(&mut self) -> Result<(), Box<IronRdpError>> {
+            self.with_dvc(EchoClient::new())
+        }
+
         /// Attaches the MS-RDPEI dynamic channel so the client can send touch frames.
         ///
         /// `max_touch_contacts` is the `maxTouchContacts` advertised in `RDPINPUT_CS_READY_PDU`
@@ -556,6 +577,17 @@ pub mod ffi {
                 return Err(ValueConsumedError::for_item("connector").into());
             };
             connector.mark_credssp_as_done();
+            Ok(())
+        }
+
+        pub fn mark_credssp_as_done_with_kerberos(
+            &mut self,
+            kerberos_authenticated: bool,
+        ) -> Result<(), Box<IronRdpError>> {
+            let Some(connector) = self.0.as_mut() else {
+                return Err(ValueConsumedError::for_item("connector").into());
+            };
+            connector.mark_credssp_as_done_with_kerberos(kerberos_authenticated);
             Ok(())
         }
 

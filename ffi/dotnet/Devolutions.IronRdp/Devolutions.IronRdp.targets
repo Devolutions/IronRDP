@@ -8,7 +8,7 @@
 
   <ItemGroup>
     <!-- Windows or PowerShell -->
-    <Content Condition="$([MSBuild]::IsOSPlatform('Windows')) OR '$(IsPowerShell)' == 'true'" Include="$(MSBuildThisFileDirectory)\..\runtimes\win-x64\native\DevolutionsIronRdp.dll">
+    <Content Condition="($([MSBuild]::IsOSPlatform('Windows')) OR '$(IsPowerShell)' == 'true') AND Exists('$(MSBuildThisFileDirectory)\..\runtimes\win-x64\native\DevolutionsIronRdp.dll')" Include="$(MSBuildThisFileDirectory)\..\runtimes\win-x64\native\DevolutionsIronRdp.dll">
       <Link>runtimes\win-x64\native\DevolutionsIronRdp.dll</Link>
       <PublishState>Included</PublishState>
       <Visible>False</Visible>
@@ -16,7 +16,7 @@
       <IncludeInVsix>true</IncludeInVsix>
       <Pack>false</Pack>
     </Content>
-    <Content Condition="$([MSBuild]::IsOSPlatform('Windows')) OR '$(IsPowerShell)' == 'true'" Include="$(MSBuildThisFileDirectory)\..\runtimes\win-arm64\native\DevolutionsIronRdp.dll">
+    <Content Condition="($([MSBuild]::IsOSPlatform('Windows')) OR '$(IsPowerShell)' == 'true') AND Exists('$(MSBuildThisFileDirectory)\..\runtimes\win-arm64\native\DevolutionsIronRdp.dll')" Include="$(MSBuildThisFileDirectory)\..\runtimes\win-arm64\native\DevolutionsIronRdp.dll">
       <Link>runtimes\win-arm64\native\DevolutionsIronRdp.dll</Link>
       <PublishState>Included</PublishState>
       <Visible>False</Visible>
@@ -26,7 +26,7 @@
     </Content>
 
     <!-- Linux or PowerShell -->
-    <Content Condition="$([MSBuild]::IsOSPlatform('Linux')) OR '$(IsPowerShell)' == 'true'" Include="$(MSBuildThisFileDirectory)\..\runtimes\linux-x64\native\libDevolutionsIronRdp.so">
+    <Content Condition="($([MSBuild]::IsOSPlatform('Linux')) OR '$(IsPowerShell)' == 'true') AND Exists('$(MSBuildThisFileDirectory)\..\runtimes\linux-x64\native\libDevolutionsIronRdp.so')" Include="$(MSBuildThisFileDirectory)\..\runtimes\linux-x64\native\libDevolutionsIronRdp.so">
       <Link>runtimes\linux-x64\native\libDevolutionsIronRdp.so</Link>
       <PublishState>Included</PublishState>
       <Visible>False</Visible>
@@ -34,7 +34,7 @@
       <IncludeInVsix>true</IncludeInVsix>
       <Pack>false</Pack>
     </Content>
-    <Content Condition="$([MSBuild]::IsOSPlatform('Linux')) OR '$(IsPowerShell)' == 'true'" Include="$(MSBuildThisFileDirectory)\..\runtimes\linux-arm64\native\libDevolutionsIronRdp.so">
+    <Content Condition="($([MSBuild]::IsOSPlatform('Linux')) OR '$(IsPowerShell)' == 'true') AND Exists('$(MSBuildThisFileDirectory)\..\runtimes\linux-arm64\native\libDevolutionsIronRdp.so')" Include="$(MSBuildThisFileDirectory)\..\runtimes\linux-arm64\native\libDevolutionsIronRdp.so">
       <Link>runtimes\linux-arm64\native\libDevolutionsIronRdp.so</Link>
       <PublishState>Included</PublishState>
       <Visible>False</Visible>
@@ -44,7 +44,7 @@
     </Content>
 
     <!-- PowerShell -->
-    <Content Condition="'$(IsPowerShell)' == 'true'" Include="$(MSBuildThisFileDirectory)\..\runtimes\osx-x64\native\libDevolutionsIronRdp.dylib">
+    <Content Condition="'$(IsPowerShell)' == 'true' AND Exists('$(MSBuildThisFileDirectory)\..\runtimes\osx-x64\native\libDevolutionsIronRdp.dylib')" Include="$(MSBuildThisFileDirectory)\..\runtimes\osx-x64\native\libDevolutionsIronRdp.dylib">
       <Link>runtimes\osx-x64\native\libDevolutionsIronRdp.dylib</Link>
       <PublishState>Included</PublishState>
       <Visible>False</Visible>
@@ -52,7 +52,7 @@
       <IncludeInVsix>true</IncludeInVsix>
       <Pack>false</Pack>
     </Content>
-    <Content Condition="'$(IsPowerShell)' == 'true'" Include="$(MSBuildThisFileDirectory)\..\runtimes\osx-arm64\native\libDevolutionsIronRdp.dylib">
+    <Content Condition="'$(IsPowerShell)' == 'true' AND Exists('$(MSBuildThisFileDirectory)\..\runtimes\osx-arm64\native\libDevolutionsIronRdp.dylib')" Include="$(MSBuildThisFileDirectory)\..\runtimes\osx-arm64\native\libDevolutionsIronRdp.dylib">
       <Link>runtimes\osx-arm64\native\libDevolutionsIronRdp.dylib</Link>
       <PublishState>Included</PublishState>
       <Visible>False</Visible>

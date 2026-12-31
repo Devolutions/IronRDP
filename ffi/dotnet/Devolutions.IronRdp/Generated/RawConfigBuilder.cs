@@ -72,6 +72,15 @@ internal partial struct ConfigBuilder
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "ConfigBuilder_set_pointer_software_rendering", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern void SetPointerSoftwareRendering(ConfigBuilder* handle, [MarshalAs(UnmanagedType.U1)] bool pointerSoftwareRendering);
 
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "ConfigBuilder_set_support_dyn_vc_gfx_protocol", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern void SetSupportDynVcGfxProtocol(ConfigBuilder* handle, [MarshalAs(UnmanagedType.U1)] bool supportDynVcGfxProtocol);
+
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "ConfigBuilder_set_enable_compression", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern void SetEnableCompression(ConfigBuilder* handle, [MarshalAs(UnmanagedType.U1)] bool enableCompression);
+
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "ConfigBuilder_set_desktop_scale_factor", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern void SetDesktopScaleFactor(ConfigBuilder* handle, uint desktopScaleFactor);
+
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "ConfigBuilder_set_dvc_pipe_proxy", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern void SetDvcPipeProxy(ConfigBuilder* handle, DvcPipeProxyConfig* dvcPipeProxy);
 

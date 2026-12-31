@@ -17,3 +17,4 @@ pub mod rdcleanpath;
 pub mod session;
 pub mod svc;
 pub mod utils;
+pub mod vmconnect;
