@@ -1502,15 +1502,13 @@ pub struct GraphicsPipelineServer {
     compression_budget: Option<usize>,
 }
 
-/// Payload for a single tile within a mixed-codec frame.
+/// Payload for a single tile within a mixed frame.
 ///
-/// Each variant corresponds to a different EGFX codec. Used with
-/// [`GraphicsPipelineServer::send_mixed_frame()`] to pack multiple codec
-/// types into a single `StartFrame`/`EndFrame` pair.
+/// Each variant is one surface command, which is a tile in one EGFX codec, a copy from a surface, or a fill.
+/// Used with [`GraphicsPipelineServer::send_mixed_frame()`] to pack them into a single `StartFrame`/`EndFrame` pair.
 ///
-/// Marked `#[non_exhaustive]` so future EGFX codec additions can land
-/// without a SemVer break for downstream consumers that pattern-match on
-/// this enum.
+/// Marked `#[non_exhaustive]` so future additions can land without a SemVer break for downstream consumers that
+/// pattern-match on this enum.
 #[non_exhaustive]
 pub enum MixedTilePayload {
     /// Lossless ClearCodec tile (text, UI elements, icons).
@@ -3438,6 +3436,8 @@ impl GraphicsPipelineServer {
     }
 
     /// Whether a fill has rectangles, none of them empty, and no more than the 16-bit `fillRectCount` can count.
+    ///
+    /// INVARIANT: for a list this accepts, `rectangles.len() <= u16::MAX`.
     /// A longer list would fail to encode, and [`Self::drain_output()`] treats an encoding failure as a bug.
     fn solid_fill_args_valid(rectangles: &[ExclusiveRectangle]) -> bool {
         !rectangles.is_empty()
