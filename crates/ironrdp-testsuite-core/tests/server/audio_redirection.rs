@@ -296,3 +296,65 @@ async fn waves_with_a_format_of_their_own_go_stale_like_the_others() {
     // Of the four newest one has the earlier connection's format.
     assert_eq!(*unconfirmed.lock().unwrap(), vec![1, 2, 3]);
 }
+
+// oracle: mutant taking only `RdpsndServerMessage::Wave` for a wave before RDPSND has negotiated, so one that names its
+// format fails the dispatch, and with it the connection
+#[tokio::test]
+async fn a_wave_with_a_format_of_its_own_before_negotiation_sends_nothing() {
+    let earlier = negotiate_formats(&[pcm(48_000)], &[pcm(48_000)]).remove(0);
+    let queue = OutboundQueue::default();
+    let mut writer = QueuedWriter::new(&queue);
+    let mut events = vec![ServerEvent::Rdpsnd(RdpsndServerMessage::WaveInFormat {
+        format: earlier,
+        data: vec![0; 8],
+        ts: 0,
+    })];
+    dispatch_static_channel_events(
+        &mut server(),
+        stage(unnegotiated_rdpsnd(Some(1005))),
+        &mut events,
+        &mut writer,
+    )
+    .await
+    .unwrap();
+    // oracle: spec MS-RDPEA §3.3.5.1.1.1 (the server's first message is the Server Audio Formats and Version PDU)
+    assert_eq!(queue.queued_bytes(), (0, 0));
+}
+
+// oracle: mutant counting only `RdpsndServerMessage::Wave` among the current waves an `RdpsndWithValidity` event
+// carries, so a wave older than the four newest is sent too
+#[tokio::test]
+async fn validity_guarded_waves_with_a_format_of_their_own_count_among_the_newest() {
+    let (channels, unconfirmed) = ready_rdpsnd();
+    let accepted = negotiate_formats(&[pcm(44_100)], &[pcm(44_100)]).remove(0);
+    let guarded = |ts| ServerEvent::RdpsndWithValidity {
+        message: RdpsndServerMessage::WaveInFormat {
+            format: accepted.clone(),
+            data: vec![0; 8],
+            ts,
+        },
+        permit: None,
+        is_current: Box::new(|| true),
+    };
+    let mut events = vec![
+        ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(vec![0; 8], 0)),
+        guarded(20),
+        guarded(40),
+        guarded(60),
+        guarded(80),
+    ];
+
+    // Large enough that no write waits for the peer.
+    let (stream, _peer) = tokio::io::duplex(64 * 1024);
+    drive_static_channel_events(
+        &mut server(),
+        stage(channels),
+        &mut events,
+        &mut TokioFramed::new(stream),
+    )
+    .await
+    .unwrap();
+
+    // The first wave has four newer ones behind it.
+    assert_eq!(*unconfirmed.lock().unwrap(), vec![1, 2, 3, 4]);
+}

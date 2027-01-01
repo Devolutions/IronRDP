@@ -3963,9 +3963,16 @@ async fn the_dynamic_transport_streams_waves_that_name_their_own_format() {
     )
     .await;
 
+    // oracle: spec MS-RDPEA §2.2.3.10 (a Wave2 PDU transmits the audio data), with samples the test chose
     assert_eq!(probe.dvc_waves, [AUDIO_SAMPLE.to_vec(), SECOND_AUDIO_SAMPLE.to_vec()]);
+    // oracle: spec MS-RDPEA §3.1.3 (Windows tries the dynamic channel first and the static one only if that fails)
     assert!(probe.static_waves.is_empty());
-    assert_eq!(probe.confirmed_blocks, [0, 1]);
+    // oracle: spec MS-RDPEA §3.3.5.2.1.8 (cBlockNo is one more than that of the last audio sample sent) and
+    // §2.2.3.10 (the Wave Confirm PDU contains the cBlockNo of the Wave2 PDU it confirms)
+    let [first, second] = probe.confirmed_blocks[..] else {
+        panic!("expected two confirmed blocks, got {}", probe.confirmed_blocks.len());
+    };
+    assert_eq!(second.wrapping_sub(first), 1);
 }
 
 // oracle: spec MS-RDPEA §3.1.3 (if creating the dynamic channel fails, Windows tries the static channel)

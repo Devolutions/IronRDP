@@ -641,7 +641,6 @@ fn the_channel_without_the_stream_cannot_send() {
     assert_eq!(wave.block_no, 0);
 }
 
-// oracle: spec MS-RDPEA §2.2.3.10 (each Wave2 PDU gives the index of its own data's format in the client's list)
 #[test]
 fn a_wave_can_name_another_accepted_format_than_the_chosen_one() {
     let opus = fmt(WaveFormat::OPUS, 48000);
@@ -658,7 +657,9 @@ fn a_wave_can_name_another_accepted_format_than_the_chosen_one() {
         panic!("expected two common formats, got {}", common.len());
     };
 
-    let mut sent = Vec::new();
+    let mut block_numbers = Vec::new();
+    let mut format_numbers = Vec::new();
+    let mut first_bytes = Vec::new();
     for messages in [
         dvc.wave(vec![1; 8], 0),
         dvc.wave_in_format(other, vec![2; 8], 20)
@@ -672,11 +673,52 @@ fn a_wave_can_name_another_accepted_format_than_the_chosen_one() {
             let ServerAudioOutputPdu::Wave2(wave) = decode::<ServerAudioOutputPdu<'_>>(&bytes).expect("decode") else {
                 panic!("expected a Wave2 PDU");
             };
-            sent.push((wave.block_no, wave.format_no, wave.data[0]));
+            block_numbers.push(wave.block_no);
+            format_numbers.push(wave.format_no);
+            first_bytes.push(wave.data[0]);
         }
     }
+    // oracle: spec MS-RDPEA §3.3.5.2.1.8 (wFormatNo is the index of the data's format in the client's list)
     // The client listed PCM at 0 and Opus, which the handler chose, at 1.
-    assert_eq!(sent, vec![(0, 1, 1), (1, 0, 2), (2, 1, 3), (3, 1, 4)]);
+    assert_eq!(format_numbers, [1, 0, 1, 1]);
+    // oracle: spec MS-RDPEA §3.3.5.2.1.8 (cBlockNo is one more than that of the last audio sample sent)
+    let steps: Vec<u8> = block_numbers
+        .windows(2)
+        .map(|pair| pair[1].wrapping_sub(pair[0]))
+        .collect();
+    assert_eq!(steps, [1, 1, 1]);
+    // oracle: spec MS-RDPEA §2.2.3.10 (a Wave2 PDU transmits the audio data), with a first byte the test chose per wave
+    assert_eq!(first_bytes, [1, 2, 3, 4]);
+}
+
+// oracle: spec MS-RDPEA §3.3.5.2.1.1 (a WaveInfo PDU's wFormatNo is the index of its format in the client's list)
+#[test]
+fn a_wave_below_version_8_names_its_own_format_in_the_wave_info_pdu() {
+    let opus = fmt(WaveFormat::OPUS, 48000);
+    let pcm = fmt(WaveFormat::PCM, 44100);
+    let mut server = RdpsndServer::new(Box::new(FakeHandler {
+        formats: vec![opus.clone(), pcm.clone()],
+        rec: Arc::new(Mutex::new(Recording::default())),
+        start_ok: true,
+    }));
+    let client = [pcm.clone(), opus.clone()];
+    drive_to_ready(&mut server, client.to_vec());
+    let common = negotiate_formats(&[opus, pcm], &client);
+    let [_chosen, other] = common.as_slice() else {
+        panic!("expected two common formats, got {}", common.len());
+    };
+
+    let messages: Vec<SvcMessage> = server
+        .wave_in_format(other, vec![0; 8], 0)
+        .expect("wave in an accepted format")
+        .expect("this client accepted the format")
+        .into();
+    let encoded = messages[0].encode_unframed_pdu().expect("encode");
+    let ServerAudioOutputPdu::Wave(info) = decode::<ServerAudioOutputPdu<'_>>(&encoded).expect("decode") else {
+        panic!("expected a WaveInfo PDU");
+    };
+    // The client listed PCM at 0 and Opus, which the handler chose, at 1.
+    assert_eq!(info.format_no, 0);
 }
 
 // oracle: mutant sending the wFormatNo of an earlier client's list, which is another format or none in this one

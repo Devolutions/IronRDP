@@ -420,6 +420,8 @@ struct AudioOutputServer {
     static_deferred: bool,
     /// The handler was told the stream ended.
     stopped: bool,
+    /// A wave was dropped for its format since the negotiation began, and the warning about it was logged.
+    unaccepted_format_reported: bool,
 }
 
 impl AudioOutputServer {
@@ -437,6 +439,7 @@ impl AudioOutputServer {
             dvc,
             static_deferred: false,
             stopped: false,
+            unaccepted_format_reported: false,
         }
     }
 
@@ -494,6 +497,7 @@ impl AudioOutputServer {
 
         self.carrier = Some(carrier);
         self.stopped = false;
+        self.unaccepted_format_reported = false;
         self.client_format = None;
         self.quality_mode = None;
         self.format_no = None;
@@ -560,6 +564,19 @@ impl AudioOutputServer {
             return Err(pdu_other_err!("invalid state - no format"));
         }
         if !self.accepts(format) {
+            // A source sends many waves a second, so only the first one dropped in a negotiation is reported.
+            // UNTESTED: The warning is logged once per negotiation, which no test checks because none reads the log.
+            // Logged per wave it would flood the log.
+            // Without the reset in `begin`, a later negotiation would drop its waves unreported.
+            // When changing this, read the log of two negotiations that each drop several waves.
+            if !self.unaccepted_format_reported {
+                self.unaccepted_format_reported = true;
+                warn!(
+                    format = ?format.format,
+                    format_no = format.wformat_no,
+                    "Dropping waves in a format the client did not accept"
+                );
+            }
             return Ok(None);
         }
         self.send_wave(version, format.wformat_no, data, ts).map(Some)
