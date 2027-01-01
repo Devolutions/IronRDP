@@ -294,11 +294,15 @@ fn is_ready_only_once_a_format_is_committed() {
         }))
     };
 
+    let pcm = fmt(WaveFormat::PCM, 44100);
+    let format = negotiate_formats(core::slice::from_ref(&pcm), core::slice::from_ref(&pcm)).remove(0);
+
     let mut negotiated = server_with(true);
     assert!(!negotiated.is_ready(), "not ready before the handshake");
     // The failure the server's dispatch guard exists to avoid: before
-    // negotiation, both calls it protects error out.
+    // negotiation, the calls it protects error out.
     assert!(negotiated.wave(vec![0; 16], 0).is_err());
+    assert!(negotiated.wave_in_format(&format, vec![0; 16], 0).is_err());
     assert!(negotiated.set_volume(0xFFFF, 0xFFFF).is_err());
     drive_to_ready(&mut negotiated, vec![fmt(WaveFormat::PCM, 44100)]);
     assert!(negotiated.is_ready());
@@ -308,6 +312,8 @@ fn is_ready_only_once_a_format_is_committed() {
     let mut nothing_in_common = server_with(true);
     drive_to_ready(&mut nothing_in_common, vec![fmt(WaveFormat::AAC_MS, 44100)]);
     assert!(!nothing_in_common.is_ready());
+    // oracle: mutant taking a wave before any format is negotiated for one the client did not accept, and dropping it
+    assert!(nothing_in_common.wave_in_format(&format, vec![0; 16], 0).is_err());
 
     let mut start_failed = server_with(false);
     drive_to_ready(&mut start_failed, vec![fmt(WaveFormat::PCM, 44100)]);
@@ -721,7 +727,6 @@ fn a_wave_below_version_8_names_its_own_format_in_the_wave_info_pdu() {
     assert_eq!(info.format_no, 0);
 }
 
-// oracle: mutant sending the wFormatNo of an earlier client's list, which is another format or none in this one
 #[test]
 fn a_format_the_client_did_not_accept_is_dropped_and_uses_no_block_number() {
     let opus = fmt(WaveFormat::OPUS, 48000);
@@ -731,8 +736,23 @@ fn a_format_the_client_did_not_accept_is_dropped_and_uses_no_block_number() {
     let rec = Arc::new(Mutex::new(Recording::default()));
     let (_rdpsnd, mut dvc) = dynamic_server(&rec);
     negotiate_on_dvc(&mut dvc);
+    // PCM was at 0 in the earlier list, and this client has it there as well.
+    let send_accepted = |dvc: &mut RdpsndDvcServer| {
+        let messages = dvc
+            .wave_in_format(&earlier[1], vec![0; 8], 0)
+            .expect("wave in an accepted format")
+            .expect("this client accepted the format");
+        let bytes = decode_dvc(&messages[0]);
+        let ServerAudioOutputPdu::Wave2(wave) = decode::<ServerAudioOutputPdu<'_>>(&bytes).expect("decode") else {
+            panic!("expected a Wave2 PDU");
+        };
+        (wave.block_no, wave.format_no)
+    };
+    let (block_no_before, _) = send_accepted(&mut dvc);
+
     // Opus was at 1 in the earlier list, past the end of this one.
     let dropped = dvc.wave_in_format(&earlier[0], vec![0; 8], 0);
+    // oracle: mutant sending a wave in a format this client did not accept, or taking it for an error, here and below
     assert!(dropped.expect("a format that is not accepted is no error").is_none());
 
     // Opus at 0, where this client has PCM.
@@ -740,16 +760,11 @@ fn a_format_the_client_did_not_accept_is_dropped_and_uses_no_block_number() {
     let dropped = dvc.wave_in_format(&swapped[0], vec![0; 8], 0);
     assert!(dropped.expect("a format that is not accepted is no error").is_none());
 
-    // PCM was at 0 in the earlier list, and this client has it there as well.
-    let messages = dvc
-        .wave_in_format(&earlier[1], vec![0; 8], 0)
-        .expect("wave in an accepted format")
-        .expect("this client accepted the format");
-    let bytes = decode_dvc(&messages[0]);
-    let ServerAudioOutputPdu::Wave2(wave) = decode::<ServerAudioOutputPdu<'_>>(&bytes).expect("decode") else {
-        panic!("expected a Wave2 PDU");
-    };
-    assert_eq!((wave.block_no, wave.format_no), (0, 0));
+    let (block_no, format_no) = send_accepted(&mut dvc);
+    // oracle: spec MS-RDPEA §3.3.5.2.1.8 (cBlockNo is one more than that of the last audio sample sent)
+    assert_eq!(block_no.wrapping_sub(block_no_before), 1);
+    // oracle: mutant sending the wFormatNo of an earlier client's list, which is another format or none in this one
+    assert_eq!(format_no, 0);
 }
 
 // oracle: spec MS-RDPEA §2.2.3.3 (the WaveInfo PDU, the only way to send audio below version 8, MUST be sent using

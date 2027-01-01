@@ -4072,8 +4072,13 @@ impl RdpsndServerHandler for AudioSource {
     fn start(&mut self, format: &NegotiatedFormat) -> Result<(), Box<dyn RdpsndError>> {
         let sender = self.sender.lock().unwrap();
         let sender = sender.as_ref().expect("the server hands its sender to the factory");
-        let messages = match self.waves {
-            AudioWaves::Sample => vec![RdpsndServerMessage::Wave(AUDIO_SAMPLE.to_vec(), 0)],
+        let send = |message| {
+            sender
+                .send(ServerEvent::Rdpsnd(message))
+                .expect("the server receives its events");
+        };
+        match self.waves {
+            AudioWaves::Sample => send(RdpsndServerMessage::Wave(AUDIO_SAMPLE.to_vec(), 0)),
             AudioWaves::FormatsOfTheirOwn => {
                 // As a handler keeps one from an earlier connection: 48 kHz, where this client listed 44.1 kHz.
                 let other = AudioFormat {
@@ -4082,25 +4087,18 @@ impl RdpsndServerHandler for AudioSource {
                     ..AUDIO_FORMAT
                 };
                 let earlier = negotiate_formats(core::slice::from_ref(&other), core::slice::from_ref(&other)).remove(0);
-                vec![
-                    RdpsndServerMessage::WaveInFormat {
-                        format: format.clone(),
-                        data: AUDIO_SAMPLE.to_vec(),
-                        ts: 0,
-                    },
-                    RdpsndServerMessage::WaveInFormat {
-                        format: earlier,
-                        data: vec![0; 8],
-                        ts: 20,
-                    },
-                    RdpsndServerMessage::Wave(SECOND_AUDIO_SAMPLE.to_vec(), 40),
-                ]
+                send(RdpsndServerMessage::WaveInFormat {
+                    format: format.clone(),
+                    data: AUDIO_SAMPLE.to_vec(),
+                    ts: 0,
+                });
+                send(RdpsndServerMessage::WaveInFormat {
+                    format: earlier,
+                    data: vec![0; 8],
+                    ts: 20,
+                });
+                send(RdpsndServerMessage::Wave(SECOND_AUDIO_SAMPLE.to_vec(), 40));
             }
-        };
-        for message in messages {
-            sender
-                .send(ServerEvent::Rdpsnd(message))
-                .expect("the server receives its events");
         }
         Ok(())
     }

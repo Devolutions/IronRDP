@@ -33,6 +33,7 @@ mod rdpeudp_tokio;
 mod rdpnano_bridge;
 mod rdpnano_side_tunnel;
 mod rdpnano_udp_srtp;
+mod rdpsnd_server;
 mod rdptwain_native;
 mod rdsext_native;
 #[cfg(windows)]
