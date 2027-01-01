@@ -34,6 +34,11 @@
     <InternalsVisibleTo Include="Devolutions.IronRdp.Tests" />
   </ItemGroup>
 
+  <!-- With GeneratePackageOnBuild, NuGet's Pack target does not build, so `dotnet pack` would package stale output. -->
+  <Target Name="BuildBeforeStandalonePack" BeforeTargets="GenerateNuspec" Condition="'$(_IsPacking)' == 'true' And '$(NoBuild)' != 'true'">
+    <MSBuild Projects="$(MSBuildProjectFullPath)" Targets="Build" Properties="GeneratePackageOnBuild=false" />
+  </Target>
+
   <Import Condition="!$(PackageId.EndsWith('iOS'))" Project="Devolutions.IronRdp.Build.props"/>
   <Import Project="Devolutions.IronRdp.Build.iOS.props"/>
 </Project>
