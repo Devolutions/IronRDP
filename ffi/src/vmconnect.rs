@@ -102,7 +102,9 @@ pub mod ffi {
         pub fn is_finished(&self) -> bool {
             #[cfg(windows)]
             {
-                self.inner.as_ref().is_some_and(ironrdp_vmconnect::NativeCredsspSequence::is_finished)
+                self.inner
+                    .as_ref()
+                    .is_some_and(ironrdp_vmconnect::NativeCredsspSequence::is_finished)
             }
             #[cfg(not(windows))]
             {

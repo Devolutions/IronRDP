@@ -835,6 +835,8 @@ const SERVER_CHANNEL_ID: u16 = 0x03ea;
 #[case::draw_gdiplus_error(ShareDataPdu::DrawGdiPusErrorPdu(vec![0x01, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID, 0x31)]
 // oracle: spec MS-RDPBCGR §2.2.4.1.1 (pduSource and arcStatus MUST be zero)
 #[case::arc_status(ShareDataPdu::ArcStatusPdu(vec![0x00, 0x00, 0x00, 0x00]), 0, 0x32)]
+// oracle: capture of a Windows 11 Hyper-V console
+#[case::input_mode_change(ShareDataPdu::InputModeChange(vec![0x00, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID, 0x35)]
 // oracle: spec MS-RDPBCGR §2.2.5.2 (pduSource MUST be zero)
 #[case::status_info(ShareDataPdu::StatusInfoPdu(vec![0x01, 0x04, 0x00, 0x00]), 0, 0x36)]
 fn raw_buffer_share_data_pdus_round_trip(#[case] pdu: ShareDataPdu, #[case] pdu_source: u16, #[case] pdu_type2: u8) {

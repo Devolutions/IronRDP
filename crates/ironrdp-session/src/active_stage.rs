@@ -21,7 +21,9 @@ use ironrdp_pdu::rdp::headers::ShareDataPdu;
 use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, MultitransportResponsePdu};
 use ironrdp_pdu::rdp::refresh_rectangle::RefreshRectanglePdu;
 use ironrdp_pdu::rdp::server_error_info::ErrorInfo;
-use ironrdp_pdu::rdp::server_notifications::{KeyboardIndicators, PlaySoundPdu, SetKeyboardImeStatusPdu, StatusCode};
+use ironrdp_pdu::rdp::server_notifications::{
+    InputMode, KeyboardIndicators, PlaySoundPdu, SetKeyboardImeStatusPdu, StatusCode,
+};
 use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
 use ironrdp_pdu::rdp::session_info::{LogonErrorsInfo, ServerAutoReconnect};
 use ironrdp_pdu::rdp::suppress_output::SuppressOutputPdu;
@@ -1255,6 +1257,11 @@ pub enum ActiveStageOutput {
     ///
     /// [\[MS-RDPBCGR\] 2.2.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/21cda270-0923-4302-898a-1b89f4c4904d
     ServerStatus(StatusCode),
+    /// How the server wants the mouse input from now on, from an Input Mode Change PDU
+    /// ([`InputModeChangePdu`](ironrdp_pdu::rdp::server_notifications::InputModeChangePdu)).
+    ///
+    /// Only a client that announced relative mouse input gets it.
+    InputModeChange(InputMode),
 }
 
 impl TryFrom<x224::ProcessorOutput> for ActiveStageOutput {
@@ -1289,6 +1296,7 @@ impl TryFrom<x224::ProcessorOutput> for ActiveStageOutput {
             x224::ProcessorOutput::KeyboardImeStatus(status) => Ok(Self::KeyboardImeStatus(status)),
             x224::ProcessorOutput::PlaySound(sound) => Ok(Self::PlaySound(sound)),
             x224::ProcessorOutput::ServerStatus(status) => Ok(Self::ServerStatus(status)),
+            x224::ProcessorOutput::InputModeChange(mode) => Ok(Self::InputModeChange(mode)),
             // GraphicsUpdate and PointerUpdate are consumed in ActiveStage::process()
             // before reaching this conversion.
             x224::ProcessorOutput::GraphicsUpdate(_) | x224::ProcessorOutput::PointerUpdate(_) => Err(

@@ -196,6 +196,61 @@ impl StatusCode {
     }
 }
 
+bitflags! {
+    /// `inputMode` of the Input Mode Change PDU.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+    pub struct InputMode: u32 {
+        /// The server takes the movements of the mouse; without it, its positions.
+        const RELATIVE_MOUSE = 0x0000_0001;
+
+        const _ = !0;
+    }
+}
+
+/// Input Mode Change PDU Data (`TS_INPUT_MODE_CHANGE_PDU`)
+///
+/// Tells a client that sends relative mouse input ([2.2.1.3.2]) whether to do so. MS-RDPBCGR does not document it: the
+/// Hyper-V console sends it, with the mode of the mouse that the guest uses, after the connection and when it changes.
+///
+/// [2.2.1.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/00f1da4a-ee9c-421a-852f-c19f92343d73
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub struct InputModeChangePdu {
+    pub input_mode: InputMode,
+}
+
+impl InputModeChangePdu {
+    const NAME: &'static str = "InputModeChangePdu";
+
+    const FIXED_PART_SIZE: usize = 4 /* inputMode */;
+}
+
+impl Encode for InputModeChangePdu {
+    fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
+        ensure_fixed_part_size!(in: dst);
+        dst.write_u32(self.input_mode.bits());
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+
+    fn size(&self) -> usize {
+        Self::FIXED_PART_SIZE
+    }
+}
+
+impl<'de> Decode<'de> for InputModeChangePdu {
+    fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
+        ensure_fixed_part_size!(in: src);
+        Ok(Self {
+            input_mode: InputMode::from_bits_retain(src.read_u32()),
+        })
+    }
+}
+
 /// [2.2.5.2] Status Info PDU Data (TS_STATUS_INFO_PDU)
 ///
 /// Reports progress while a Remote Desktop broker prepares the session.

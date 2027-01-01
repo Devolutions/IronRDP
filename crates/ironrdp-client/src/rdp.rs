@@ -40,7 +40,9 @@ use ironrdp_pdu::input::mouse_rel::{MouseRelPdu, PointerRelFlags};
 use ironrdp_pdu::rdp::autodetect::AutoDetectRequest;
 use ironrdp_pdu::rdp::capability_sets::InputFlags;
 use ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu;
-use ironrdp_pdu::rdp::server_notifications::{KeyboardIndicators, PlaySoundPdu, SetKeyboardImeStatusPdu, StatusCode};
+use ironrdp_pdu::rdp::server_notifications::{
+    InputMode, KeyboardIndicators, PlaySoundPdu, SetKeyboardImeStatusPdu, StatusCode,
+};
 use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
 use ironrdp_pdu::rdp::session_info::{LogonErrorsInfo, ServerAutoReconnect};
 #[cfg(feature = "rdpdr")]
@@ -304,6 +306,11 @@ pub enum RdpOutputEvent {
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/21cda270-0923-4302-898a-1b89f4c4904d
     ServerStatus(StatusCode),
+    /// How the server wants the mouse input from now on.
+    ///
+    /// The Hyper-V console sends it when [`relative mouse input`](crate::config::ConfigBuilder::with_relative_mouse_input)
+    /// is on: a guest without the integration services only takes movements.
+    InputModeChange(InputMode),
     /// The server reported the network characteristics it measured for the active session.
     ///
     /// See [MS-RDPBCGR] 2.2.14.1.5 "Network Characteristics Result (RDP_NETCHAR_RESULT)".
@@ -7759,6 +7766,19 @@ async fn active_session(
                     if !send_active_output_event(
                         output_event_sender,
                         RdpOutputEvent::ServerStatus(status),
+                        close_receiver,
+                    )
+                    .await?
+                    {
+                        return Ok(RdpControlFlow::TerminatedGracefully(
+                            GracefulDisconnectReason::UserInitiated,
+                        ));
+                    }
+                }
+                ActiveStageOutput::InputModeChange(mode) => {
+                    if !send_active_output_event(
+                        output_event_sender,
+                        RdpOutputEvent::InputModeChange(mode),
                         close_receiver,
                     )
                     .await?

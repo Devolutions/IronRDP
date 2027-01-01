@@ -277,6 +277,32 @@ public partial class ActiveStageOutput: IDisposable
     }
 
     /// <exception cref="IronRdpException"></exception>
+    public bool RelativeMouseMode
+    {
+        get
+        {
+            unsafe
+            {
+                BorrowLease<Raw.ActiveStageOutput>? selfLease = null;
+                try
+                {
+                    selfLease = _diplomatHandle.Lease(BorrowKind.Shared);
+                    var result = Raw.ActiveStageOutput.GetRelativeMouseMode(selfLease!.Ptr);
+                    if (!result.IsOk)
+                    {
+                        throw new IronRdpException(new IronRdpError(result.Err));
+                    }
+                    return result.Ok;
+                }
+                finally
+                {
+                    selfLease?.Release();
+                }
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
     /// <returns>
     /// A <c>VecU8</c> allocated on Rust side.
     /// </returns>

@@ -5,7 +5,8 @@ use ironrdp_pdu::rdp::headers::{
     CompressionFlags, ShareControlHeader, ShareControlPdu, ShareDataHeader, ShareDataPdu, StreamPriority,
 };
 use ironrdp_pdu::rdp::server_notifications::{
-    KeyboardIndicators, PlaySoundPdu, SetKeyboardImeStatusPdu, SetKeyboardIndicatorsPdu, StatusCode, StatusInfoPdu,
+    InputMode, InputModeChangePdu, KeyboardIndicators, PlaySoundPdu, SetKeyboardImeStatusPdu, SetKeyboardIndicatorsPdu,
+    StatusCode, StatusInfoPdu,
 };
 use ironrdp_pdu::x224::X224;
 use ironrdp_session::ActiveStageOutput;
@@ -93,6 +94,16 @@ fn status_info_is_surfaced() {
     assert!(matches!(output, ActiveStageOutput::ServerStatus(code) if code == StatusCode::VM_STARTING));
 }
 
+// oracle: reference mstscax.dll (bit 0 of TS_INPUT_MODE_CHANGE_PDU is the relative mode, the other bits are ignored)
+#[test]
+fn input_mode_change_is_surfaced() {
+    let pdu = InputModeChangePdu {
+        input_mode: InputMode::RELATIVE_MOUSE,
+    };
+    let output = single_output(ShareDataPdu::InputModeChange(encode_vec(&pdu).unwrap()));
+    assert!(matches!(output, ActiveStageOutput::InputModeChange(mode) if mode == InputMode::RELATIVE_MOUSE));
+}
+
 /// These are client-to-server PDUs that a server has no reason to send; one that arrives anyway is
 /// logged and the session goes on.
 // oracle: spec MS-RDPEGDI §2.2.2.3 (the cache error PDUs are sent by the client)
@@ -118,6 +129,7 @@ fn cache_error_notifications_do_not_end_the_session(#[case] pdu: ShareDataPdu) {
 #[case::keyboard_ime_status(ShareDataPdu::SetKeyboardImeStatus(vec![0; 9]))]
 #[case::play_sound(ShareDataPdu::PlaySound(vec![0; 7]))]
 #[case::status_info(ShareDataPdu::StatusInfoPdu(vec![0; 3]))]
+#[case::input_mode_change(ShareDataPdu::InputModeChange(vec![0; 3]))]
 fn truncated_notifications_are_skipped(#[case] pdu: ShareDataPdu) {
     let outputs = process(pdu).expect("a malformed notification does not end the session");
     assert!(outputs.is_empty(), "{outputs:?}");

@@ -25,4 +25,5 @@ public enum ActiveStageOutputType : int
     KeyboardImeStatus = 20,
     PlaySound = 21,
     ServerStatus = 22,
+    InputModeChange = 23,
 }

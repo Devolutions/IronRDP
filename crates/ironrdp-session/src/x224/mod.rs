@@ -13,7 +13,8 @@ use ironrdp_pdu::rdp::heartbeat::HeartbeatPdu;
 use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, MultitransportResponsePdu};
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode, ServerSetErrorInfoPdu};
 use ironrdp_pdu::rdp::server_notifications::{
-    KeyboardIndicators, PlaySoundPdu, SetKeyboardImeStatusPdu, SetKeyboardIndicatorsPdu, StatusCode, StatusInfoPdu,
+    InputMode, InputModeChangePdu, KeyboardIndicators, PlaySoundPdu, SetKeyboardImeStatusPdu, SetKeyboardIndicatorsPdu,
+    StatusCode, StatusInfoPdu,
 };
 use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
 use ironrdp_pdu::rdp::session_info::{
@@ -158,6 +159,8 @@ pub enum ProcessorOutput {
     ///
     /// [\[MS-RDPBCGR\] 2.2.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/21cda270-0923-4302-898a-1b89f4c4904d
     ServerStatus(StatusCode),
+    /// Input Mode Change PDU ([`InputModeChangePdu`]): how the server wants the mouse input.
+    InputModeChange(InputMode),
 }
 
 #[derive(Debug, Clone)]
@@ -549,6 +552,11 @@ impl Processor {
             ShareDataPdu::PlaySound(data) => {
                 Ok(decode_notification(&data, "Play Sound PDU", ProcessorOutput::PlaySound))
             }
+            ShareDataPdu::InputModeChange(data) => Ok(decode_notification(
+                &data,
+                "Input Mode Change PDU",
+                |pdu: InputModeChangePdu| ProcessorOutput::InputModeChange(pdu.input_mode),
+            )),
             ShareDataPdu::StatusInfoPdu(data) => {
                 Ok(decode_notification(&data, "Status Info PDU", |pdu: StatusInfoPdu| {
                     ProcessorOutput::ServerStatus(pdu.status_code)

@@ -769,6 +769,9 @@ pub mod ffi {
         /// Progress of a broker preparing the session.
         /// Use `get_server_status_code()` to retrieve the status code.
         ServerStatus = 22,
+        /// How the server wants the mouse input from now on.
+        /// Use `get_relative_mouse_mode()` to retrieve it.
+        InputModeChange = 23,
     }
 
     impl ActiveStageOutput {
@@ -804,6 +807,7 @@ pub mod ffi {
                 ironrdp::session::ActiveStageOutput::KeyboardImeStatus(_) => ActiveStageOutputType::KeyboardImeStatus,
                 ironrdp::session::ActiveStageOutput::PlaySound(_) => ActiveStageOutputType::PlaySound,
                 ironrdp::session::ActiveStageOutput::ServerStatus(_) => ActiveStageOutputType::ServerStatus,
+                ironrdp::session::ActiveStageOutput::InputModeChange(_) => ActiveStageOutputType::InputModeChange,
             }
         }
 
@@ -949,6 +953,19 @@ pub mod ffi {
             match &self.0 {
                 ironrdp::session::ActiveStageOutput::ServerStatus(status) => Ok(status.0),
                 _ => Err(IncorrectEnumTypeError::on_variant("ServerStatus")
+                    .of_enum("ActiveStageOutput")
+                    .into()),
+            }
+        }
+
+        /// Whether the server takes the movements of the mouse instead of its positions, from an Input Mode Change PDU.
+        #[diplomat::attr(auto, getter = "relative_mouse_mode")]
+        pub fn get_relative_mouse_mode(&self) -> Result<bool, Box<IronRdpError>> {
+            match &self.0 {
+                ironrdp::session::ActiveStageOutput::InputModeChange(mode) => {
+                    Ok(mode.contains(ironrdp::pdu::rdp::server_notifications::InputMode::RELATIVE_MOUSE))
+                }
+                _ => Err(IncorrectEnumTypeError::on_variant("InputModeChange")
                     .of_enum("ActiveStageOutput")
                     .into()),
             }

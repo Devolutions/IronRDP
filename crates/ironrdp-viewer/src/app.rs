@@ -1080,6 +1080,7 @@ impl RpcApp {
                     "Server requested a beep"
                 );
             }
+            RdpOutputEvent::InputModeChange(mode) => debug!(?mode, "Server input mode"),
             RdpOutputEvent::ServerStatus(status) => {
                 debug!(
                     code = status.0,

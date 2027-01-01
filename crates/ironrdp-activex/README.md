@@ -1023,7 +1023,7 @@ Settings without an IronRDP effect accept only the value that matches IronRDP's 
 - `DoubleClickDetect` reads false: the Client Info PDU never sets `INFO_DOUBLECLICKDETECT`.
 - `SasSequence` reads `0xAA03` (`RNS_US_SAS_DEL_ALT_CTRL`), the sequence the Ctrl+Alt+End hotkey sends.
 - `RelativeMouseMode` reads false. In mstscax it accepts a server-requested switch through an
-  undocumented input-mode PDU that IronRDP does not decode; use `AllowRelativeMouseMode` instead.
+  undocumented Input Mode Change PDU that this control does not act on; use `AllowRelativeMouseMode` instead.
 
 `EnableSuperPan` enables edge panning of an oversized fullscreen desktop without smart sizing.
 Outward raw mouse motion at a renderer edge scrolls that axis by the motion delta times `SuperPanAccelerationFactor`; motion that would cross the desktop boundary is ignored.

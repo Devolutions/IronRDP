@@ -173,6 +173,7 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<server_notifications::SetKeyboardImeStatusPdu>(data);
     let _ = decode::<server_notifications::PlaySoundPdu>(data);
     let _ = decode::<server_notifications::StatusInfoPdu>(data);
+    let _ = decode::<server_notifications::InputModeChangePdu>(data);
     let _ = decode::<server_redirection::ServerRedirectionPdu>(data);
     let _ = decode::<server_redirection::StandardSecurityServerRedirection>(data);
     let _ = decode::<rdstls::RdstlsCapabilities>(data);
@@ -427,6 +428,7 @@ pub fn pdu_round_trip(data: &[u8]) {
     pdu_round_trip_one!(data, rdp::server_notifications::SetKeyboardImeStatusPdu);
     pdu_round_trip_one!(data, rdp::server_notifications::PlaySoundPdu);
     pdu_round_trip_one!(data, rdp::server_notifications::StatusInfoPdu);
+    pdu_round_trip_one!(data, rdp::server_notifications::InputModeChangePdu);
     pdu_round_trip_one!(data, server_redirection::ServerRedirectionPdu);
     pdu_round_trip_one!(data, server_redirection::StandardSecurityServerRedirection);
     pdu_round_trip_one!(data, rdstls::RdstlsCapabilities);

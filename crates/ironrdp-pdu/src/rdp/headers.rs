@@ -666,6 +666,10 @@ pub enum ShareDataPdu {
     ///
     /// [2.2.4.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/f96bf29c-bdcc-4ff1-9a37-b1d225a32c7a
     ArcStatusPdu(Vec<u8>),
+    /// Input Mode Change PDU ([`InputModeChangePdu`](super::server_notifications::InputModeChangePdu)).
+    ///
+    /// MS-RDPBCGR does not document it.
+    InputModeChange(Vec<u8>),
     /// [2.2.5.2] Server Status Info PDU
     ///
     /// The Share Control Header carrying it MUST have a zero `pduSource`, so `ShareControlHeader`
@@ -709,6 +713,7 @@ impl ShareDataPdu {
             ShareDataPdu::DrawNineGridErrorPdu(_) => "Draw Nine Grid Error PDU",
             ShareDataPdu::DrawGdiPusErrorPdu(_) => "Draw GDI PUS Error PDU",
             ShareDataPdu::ArcStatusPdu(_) => "Arc Status PDU",
+            ShareDataPdu::InputModeChange(_) => "Input Mode Change PDU",
             ShareDataPdu::StatusInfoPdu(_) => "Status Info PDU",
             ShareDataPdu::Compressed { .. } => "Compressed Share Data PDU",
         }
@@ -740,6 +745,7 @@ impl ShareDataPdu {
             ShareDataPdu::DrawNineGridErrorPdu(_) => ShareDataPduType::DrawNineGridErrorPdu,
             ShareDataPdu::DrawGdiPusErrorPdu(_) => ShareDataPduType::DrawGdiPusErrorPdu,
             ShareDataPdu::ArcStatusPdu(_) => ShareDataPduType::ArcStatusPdu,
+            ShareDataPdu::InputModeChange(_) => ShareDataPduType::InputModeChange,
             ShareDataPdu::StatusInfoPdu(_) => ShareDataPduType::StatusInfoPdu,
             ShareDataPdu::Compressed { pdu_type, .. } => *pdu_type,
         }
@@ -795,6 +801,7 @@ impl ShareDataPdu {
             ShareDataPduType::DrawNineGridErrorPdu => Ok(ShareDataPdu::DrawNineGridErrorPdu(src.remaining().to_vec())),
             ShareDataPduType::DrawGdiPusErrorPdu => Ok(ShareDataPdu::DrawGdiPusErrorPdu(src.remaining().to_vec())),
             ShareDataPduType::ArcStatusPdu => Ok(ShareDataPdu::ArcStatusPdu(src.remaining().to_vec())),
+            ShareDataPduType::InputModeChange => Ok(ShareDataPdu::InputModeChange(src.remaining().to_vec())),
             ShareDataPduType::StatusInfoPdu => Ok(ShareDataPdu::StatusInfoPdu(src.remaining().to_vec())),
         }
     }
@@ -825,6 +832,7 @@ impl Encode for ShareDataPdu {
             | ShareDataPdu::DrawNineGridErrorPdu(buffer)
             | ShareDataPdu::DrawGdiPusErrorPdu(buffer)
             | ShareDataPdu::ArcStatusPdu(buffer)
+            | ShareDataPdu::InputModeChange(buffer)
             | ShareDataPdu::StatusInfoPdu(buffer) => {
                 ensure_size!(in: dst, size: buffer.len());
                 dst.write_slice(buffer);
@@ -862,6 +870,7 @@ impl Encode for ShareDataPdu {
             | ShareDataPdu::DrawNineGridErrorPdu(buffer)
             | ShareDataPdu::DrawGdiPusErrorPdu(buffer)
             | ShareDataPdu::ArcStatusPdu(buffer)
+            | ShareDataPdu::InputModeChange(buffer)
             | ShareDataPdu::StatusInfoPdu(buffer)
             | ShareDataPdu::Compressed { data: buffer, .. } => buffer.len(),
         }
@@ -960,6 +969,8 @@ pub enum ShareDataPduType {
     DrawNineGridErrorPdu = 0x30,
     DrawGdiPusErrorPdu = 0x31,
     ArcStatusPdu = 0x32,
+    /// Not in MS-RDPBCGR: see [`ShareDataPdu::InputModeChange`].
+    InputModeChange = 0x35,
     StatusInfoPdu = 0x36,
     MonitorLayoutPdu = 0x37,
     FrameAcknowledgePdu = 0x38,

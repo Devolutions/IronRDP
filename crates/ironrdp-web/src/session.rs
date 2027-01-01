@@ -1986,6 +1986,9 @@ impl iron_remote_desktop::Session for Session {
                     ActiveStageOutput::ServerStatus(status) => {
                         debug!(code = status.0, description = status.description(), "Server status");
                     }
+                    ActiveStageOutput::InputModeChange(mode) => {
+                        debug!(?mode, "Server input mode");
+                    }
                     ActiveStageOutput::Terminate(reason) => break 'outer reason,
                 }
             }

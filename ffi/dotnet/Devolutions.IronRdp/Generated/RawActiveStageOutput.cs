@@ -51,6 +51,9 @@ internal partial struct ActiveStageOutput
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "ActiveStageOutput_get_server_status_code", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern DiplomatResultUIntIronRdpError GetServerStatusCode(ActiveStageOutput* handle);
 
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "ActiveStageOutput_get_relative_mouse_mode", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern DiplomatResultBoolIronRdpError GetRelativeMouseMode(ActiveStageOutput* handle);
+
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "ActiveStageOutput_get_server_redirection", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern DiplomatResultServerRedirectionIronRdpError GetServerRedirection(ActiveStageOutput* handle);
 
