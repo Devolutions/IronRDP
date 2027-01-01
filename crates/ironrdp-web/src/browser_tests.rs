@@ -2,8 +2,12 @@
 
 //! Node, where these tests run, has no `window`, like a worker.
 
-use wasm_bindgen::JsValue;
+use futures_channel::mpsc;
+use ironrdp::cliprdr::backend::CliprdrBackend as _;
+use wasm_bindgen::{JsCast as _, JsValue};
 use wasm_bindgen_test::wasm_bindgen_test;
+
+use crate::clipboard::{JsClipboardCallbacks, WasmClipboard, WasmClipboardBackend, WasmClipboardMessageProxy};
 
 fn assert_no_window() {
     let window = js_sys::Reflect::has(&js_sys::global(), &JsValue::from_str("window"));
@@ -21,9 +25,67 @@ async fn the_h264_clock_runs_without_a_window() {
     assert!(10 <= waited.as_millis(), "{waited:?}");
 }
 
+fn clipboard_backend() -> WasmClipboardBackend {
+    let (sender, _) = mpsc::unbounded();
+    let callbacks = JsClipboardCallbacks {
+        on_remote_clipboard_changed: js_sys::Function::new_no_args(""),
+        on_force_clipboard_update: None,
+        on_files_available: None,
+        on_file_contents_request: None,
+        on_file_contents_response: None,
+        on_lock: None,
+        on_unlock: None,
+        on_locks_expired: None,
+        on_format_list_response: None,
+    };
+    WasmClipboard::new(WasmClipboardMessageProxy::new(sender), callbacks).backend()
+}
+
+// oracle: regression #2960, a clock read through `window`: a worker then gets the time of day, which can jump.
+#[wasm_bindgen_test]
+async fn the_clipboard_clock_is_monotonic_without_a_window() {
+    assert_no_window();
+    let backend = clipboard_backend();
+    let before = backend.now_ms();
+    // `Performance.now()` counts from the start of the process, and `Date.now()` passed this value in 2001.
+    assert!(before < 1_000_000_000_000, "{before} ms is the time of day");
+    gloo_timers::future::TimeoutFuture::new(20).await;
+    let waited = backend.elapsed_ms(before);
+    assert!(10 <= waited, "{waited} ms");
+}
+
+/// Puts back the scope's own `navigator`, if it has one.
+struct RestoreNavigator(js_sys::Function);
+
+impl Drop for RestoreNavigator {
+    fn drop(&mut self) {
+        self.0.call0(&JsValue::NULL).expect("restore navigator");
+    }
+}
+
+/// Gives the scope a `navigator` with this user agent, because not every version of Node has one.
+fn define_user_agent(name: &str) -> RestoreNavigator {
+    let restore = js_sys::Function::new_with_args(
+        "userAgent",
+        r#"
+        const previous = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+        Object.defineProperty(globalThis, "navigator", { value: { userAgent }, configurable: true });
+        return () => {
+            delete globalThis.navigator;
+            if (previous) Object.defineProperty(globalThis, "navigator", previous);
+        };
+        "#,
+    )
+    .call1(&JsValue::NULL, &JsValue::from_str(name))
+    .expect("define navigator");
+    RestoreNavigator(restore.unchecked_into())
+}
+
+// The scope's `navigator` is read once and kept, so no other test may read the user agent before this one.
 // oracle: regression #2960, a user agent read through `window`, which finds none in a worker.
 #[wasm_bindgen_test]
 fn the_user_agent_is_known_without_a_window() {
     assert_no_window();
-    assert!(crate::browser::user_agent().is_some_and(|name| !name.is_empty()));
+    let _restore = define_user_agent("a worker's browser");
+    assert_eq!(crate::browser::user_agent().as_deref(), Some("a worker's browser"));
 }

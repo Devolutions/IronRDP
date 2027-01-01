@@ -41,14 +41,27 @@ fn the_offscreen_canvas_is_used_in_either_order() {
     let builder = SessionBuilder::create()
         .extension(extension)
         .render_canvas(canvas_element());
-    assert!(matches!(builder.0.borrow().canvas(), Ok(RenderCanvas::Offscreen(_))));
+    assert!(
+        matches!(builder.0.borrow().canvas(), Ok(RenderCanvas::Offscreen(_))),
+        "the extension is set before renderCanvas"
+    );
 
     let (extension, _restore) = offscreen_canvas();
     let builder = SessionBuilder::create()
         .render_canvas(canvas_element())
         .extension(extension);
-    assert!(matches!(builder.0.borrow().canvas(), Ok(RenderCanvas::Offscreen(_))));
+    assert!(
+        matches!(builder.0.borrow().canvas(), Ok(RenderCanvas::Offscreen(_))),
+        "the extension is set after renderCanvas"
+    );
+}
 
+// oracle: mutant that draws only on an offscreen canvas, so that a session on the page finds none.
+#[wasm_bindgen_test]
+fn the_element_is_used_without_the_extension() {
     let builder = SessionBuilder::create().render_canvas(canvas_element());
-    assert!(matches!(builder.0.borrow().canvas(), Ok(RenderCanvas::Element(_))));
+    assert!(
+        matches!(builder.0.borrow().canvas(), Ok(RenderCanvas::Element(_))),
+        "only renderCanvas is called"
+    );
 }
