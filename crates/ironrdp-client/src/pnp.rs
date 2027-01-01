@@ -18,14 +18,29 @@ use crate::rdp::RdpInputSender;
 /// Creates the backend of one connection.
 pub type PnpBackendFactory = Arc<dyn Fn() -> Box<dyn PnpBackend> + Send + Sync>;
 
+pub use ironrdp_rdpepnp_native::{LocalPnpDevice, local_devices};
+
 /// Plug and Play devices to redirect and the backend that performs their I/O.
 ///
-/// IronRDP has no native PnP device backend: the embedder describes the devices and implements
-/// [`PnpBackend`]. The factory runs once per connection.
+/// [`PnpConfig::native`] redirects MTP and PTP devices of this computer on Windows; otherwise the embedder describes
+/// the devices and implements [`PnpBackend`]. The factory runs once per connection.
 #[derive(Clone)]
 pub struct PnpConfig {
     pub devices: Vec<DeviceDescription>,
     pub backend: PnpBackendFactory,
+}
+
+impl PnpConfig {
+    /// The redirection of the devices of this computer whose instance IDs (from [`local_devices`]) are in
+    /// `instance_ids`, through the native backend.
+    ///
+    /// Returns `None` when none of them is present, and on systems other than Windows.
+    pub fn native<S: AsRef<str>>(instance_ids: &[S]) -> Option<Self> {
+        ironrdp_rdpepnp_native::NativePnpDevices::new(instance_ids).map(|native| Self {
+            devices: native.devices,
+            backend: native.backend,
+        })
+    }
 }
 
 impl fmt::Debug for PnpConfig {

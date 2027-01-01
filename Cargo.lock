@@ -3070,6 +3070,7 @@ dependencies = [
  "ironrdp-rdpel",
  "ironrdp-rdpemsc",
  "ironrdp-rdpepnp",
+ "ironrdp-rdpepnp-native",
  "ironrdp-rdpet",
  "ironrdp-rdpetxt",
  "ironrdp-rdpeudp",
@@ -3765,6 +3766,15 @@ dependencies = [
  "ironrdp-svc",
  "spin",
  "tracing",
+]
+
+[[package]]
+name = "ironrdp-rdpepnp-native"
+version = "0.1.0"
+dependencies = [
+ "ironrdp-rdpepnp",
+ "tracing",
+ "windows",
 ]
 
 [[package]]

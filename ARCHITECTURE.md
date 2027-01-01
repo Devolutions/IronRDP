@@ -127,7 +127,7 @@ The crate performs no USB I/O; host device access belongs to a backend.
 #### [`crates/ironrdp-rdpepnp`](./crates/ironrdp-rdpepnp)
 
 PNPDR and FileRedirectorChannel dynamic channel clients and PDU codecs implemented as described in MS-RDPEPNP.
-The crate performs no device I/O; an embedder supplies the device descriptions and a backend that opens and drives file handles.
+The crate performs no device I/O; an embedder supplies the device descriptions and a backend that opens and drives file handles, such as the Windows one of [`crates/ironrdp-rdpepnp-native`](./crates/ironrdp-rdpepnp-native).
 
 #### [`crates/ironrdp-rdpecam`](./crates/ironrdp-rdpecam)
 
@@ -430,6 +430,11 @@ Media and ICE traffic leave the endpoint directly; only signaling crosses the se
 
 nusb backend for the MS-RDPEUSB client, handling device selection, discovery, and USB I/O outside the session loop.
 [`crates/ironrdp-client`](./crates/ironrdp-client) integrates it through its optional `usb` feature.
+
+#### [`crates/ironrdp-rdpepnp-native`](./crates/ironrdp-rdpepnp-native)
+
+Windows backend for the MS-RDPEPNP client: lists the MTP and PTP devices of the computer and runs the server's reads, writes and I/O controls as overlapped I/O on their device interfaces.
+[`crates/ironrdp-client`](./crates/ironrdp-client) integrates it through its optional `pnp` feature.
 
 #### [`crates/ironrdp-rdsext-native`](./crates/ironrdp-rdsext-native)
 

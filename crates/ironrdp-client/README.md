@@ -133,7 +133,8 @@ On Windows, only devices bound to the WinUSB driver can be redirected; see that 
 Through an RD Gateway, USB redirection follows the gateway's Plug and Play device-redirection policy.
 
 The optional `pnp` feature redirects Plug and Play devices over MS-RDPEPNP with [`ironrdp-rdpepnp`](../ironrdp-rdpepnp).
-No native backend exists: the embedder passes the device descriptions and a `PnpBackend` factory to `ConfigBuilder::with_pnp_redirection`.
+On Windows, `PnpConfig::native` redirects media players, phones (MTP) and cameras (PTP) of this computer, listed by `pnp::local_devices`, through [`ironrdp-rdpepnp-native`](../ironrdp-rdpepnp-native).
+Otherwise the embedder passes the device descriptions and a `PnpBackend` factory to `ConfigBuilder::with_pnp_redirection`.
 
 The optional `audio-endpoints` feature registers the audio endpoint redirection channels (`RDPAUDIO_DEVICE_ENUMERATOR`, `RDPAUDIO_OUTPUT_DATA` and `RDPAUDIO_INPUT_DATA`) from [`ironrdp-rdpaudio`](../ironrdp-rdpaudio), through which the server plays and records on several local devices at once.
 It is off by default; `ConfigBuilder::with_audio_endpoint_redirection` or the `ironrdp_redirectmultipleaudiodevices:i:1` `.rdp` property enables it, and `with_sync_server_default_audio_device` or `ironrdp_syncserverdefaultaudiodevice:i:1` remembers the default device the server picks.
