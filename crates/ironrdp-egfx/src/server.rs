@@ -1553,6 +1553,9 @@ pub enum MixedTilePayload {
     /// Rectangles of one color (`RDPGFX_SOLIDFILL_PDU`, MS-RDPEGFX [2.2.2.4]).
     ///
     /// Like a copy it has no codec, so it never makes a frame a mix of codecs.
+    /// What MS-RDPEGFX 2.2.3.7 promises from capability version 10.4 on is AVC420 in an `RDPGFX_WIRE_TO_SURFACE_PDU_1`
+    /// in the same frame as other codecs.
+    /// A fill is a message of its own that names no codec, so a frame of AVC420 tiles and fills doesn't depend on it.
     /// `fill_pixel` and `rectangles` follow the rules of [`GraphicsPipelineServer::try_send_solid_fill()`].
     ///
     /// [2.2.2.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/d696ab07-fd47-42f6-a601-c8b6fae26577
@@ -3700,6 +3703,9 @@ impl GraphicsPipelineServer {
     /// AVC420 in the same frame as other codecs; earlier capability versions
     /// make no such promise. [`CodecCapabilities::avc420_in_mixed_frames`]
     /// reports whether the negotiated set makes it.
+    /// Copies and fills don't count as a codec there.
+    /// A copy is an `RDPGFX_SURFACE_TO_SURFACE_PDU` (2.2.2.5) and a fill an `RDPGFX_SOLIDFILL_PDU` (2.2.2.4).
+    /// Neither message names a codec.
     ///
     /// Every tile is checked before the frame is queued.
     /// Progressive tiles need [`CodecCapabilities::remotefx_progressive`].
