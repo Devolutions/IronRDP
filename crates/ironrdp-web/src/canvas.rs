@@ -93,19 +93,37 @@ impl Canvas {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+std::thread_local! {
+    /// The 2D context of each offscreen canvas that a session has drawn on, for the next session on the same canvas.
+    ///
+    /// Firefox 153 throws on a second `getContext` on a canvas that came from a page.
+    /// A page can hand a canvas over only once.
+    static OFFSCREEN_CONTEXTS: js_sys::WeakMap = js_sys::WeakMap::new();
+}
+
 /// Acquires the canvas 2D context (wasm only; panics on other targets).
 fn context_2d(canvas: &RenderCanvas) -> anyhow::Result<Context2d> {
     #[cfg(target_arch = "wasm32")]
     {
         match canvas {
             RenderCanvas::Element(canvas) => canvas.get_context("2d"),
-            RenderCanvas::Offscreen(canvas) => canvas.get_context("2d"),
+            RenderCanvas::Offscreen(canvas) => {
+                let known = OFFSCREEN_CONTEXTS.with(|contexts| contexts.get(canvas));
+                if !known.is_undefined() {
+                    return Ok(known.unchecked_into());
+                }
+                canvas.get_context("2d")
+            }
         }
         .map_err(|err| anyhow!("get_context(\"2d\") failed: {err:?}"))?
         .ok_or_else(|| anyhow!("canvas has no 2D context"))
         .and_then(|context| {
             let draw = js_sys::Reflect::get(&context, &JsValue::from_str("putImageData"));
             if draw.is_ok_and(|draw| draw.is_function()) {
+                if let RenderCanvas::Offscreen(canvas) = canvas {
+                    OFFSCREEN_CONTEXTS.with(|contexts| contexts.set(canvas, &context));
+                }
                 Ok(context.unchecked_into())
             } else {
                 Err(anyhow!("2D context cannot draw image data"))

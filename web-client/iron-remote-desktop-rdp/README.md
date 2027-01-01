@@ -59,6 +59,23 @@ Which credentials the session needs depends on the security protocols it offers:
 
 The requirement depends on what the session offers, not on what the server picks: to let the user sign in on the Windows logon screen of a server without Network Level Authentication, call `enableCredssp(false)`.
 
+## Offscreen canvas
+
+`renderCanvas` takes a canvas element, which a session in a worker cannot have.
+Pass `offscreenCanvas(canvas)` to the session builder there instead.
+The page gets the `OffscreenCanvas` from its canvas element with `transferControlToOffscreen()` and posts it to the worker.
+
+```ts
+// On the page
+const canvas = element.transferControlToOffscreen();
+worker.postMessage({ canvas }, [canvas]);
+
+// In the worker, with the canvas from the message
+builder.extension(offscreenCanvas(canvas));
+```
+
+When both are set, the offscreen canvas is used, in whichever order they were set.
+
 ## Standard RDP Security
 
 `enableStandardRdpSecurity(true)` opts into `PROTOCOL_RDP` with
