@@ -71,13 +71,13 @@ pub mod ffi {
 use ironrdp_cliprdr_native::MacClipboard;
 
 #[cfg(target_os = "macos")]
-fn on_main_thread() -> bool {
+pub(crate) fn on_main_thread() -> bool {
     objc2_foundation::MainThreadMarker::new().is_some()
 }
 
 // On other systems creation fails whatever the thread.
 #[cfg(not(target_os = "macos"))]
-fn on_main_thread() -> bool {
+pub(crate) fn on_main_thread() -> bool {
     true
 }
 

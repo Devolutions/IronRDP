@@ -1267,6 +1267,88 @@ internal static class SmokeTests
             });
         }
 
+        // oracle: rustdoc of RdpClientSession::new (the configuration must be valid)
+        yield return ("client session needs a destination", () =>
+        {
+            using var config = ClientConfig.New();
+            Throws<IronRdpException>(() => RdpClientSession.New(config));
+        });
+
+        // oracle: rustdoc of RdpClientSession::next_event (the last event is Ended, then there are no more)
+        yield return ("client session to a closed port ends without connecting", () =>
+        {
+            using var config = ClosedPortClientConfig();
+            using var session = RdpClientSession.New(config);
+            Equal<ClientEvent?>(null, session.NextEvent(TimeSpan.Zero), "event before start");
+            session.Start();
+            Throws<IronRdpException>(session.Start);
+
+            var last = ReadUntilEnded(session);
+            Equal(ClientSessionEnd.NotConnected, last.End, "end");
+            True(last.Message().Length > 0, "the end has a message");
+            True(session.IsEnded, "the session is ended");
+            Equal<ClientEvent?>(null, session.NextEvent(0), "event after the end");
+        });
+
+        // oracle: rustdoc of RdpClientSession (input can be sent at any time, also before start)
+        yield return ("client session input is tracked before start", () =>
+        {
+            using var config = ClosedPortClientConfig();
+            using var session = RdpClientSession.New(config);
+            const ushort LeftShift = 0x2A;
+            session.Key(LeftShift, true);
+            True(session.IsKeyPressed(LeftShift), "the key is pressed");
+            session.ReleaseAll();
+            True(!session.IsKeyPressed(LeftShift), "the key is released");
+            session.MouseMove(10, 20);
+            session.MouseWheel(0.5, 0);
+            session.Resize(1025, 768, 100);
+            Throws<IronRdpException>(() => session.UnicodeKey(0xD800, true));
+            session.Close();
+        });
+
+        // oracle: rustdoc of RdpClientSession::attach_native_clipboard (only with the clipboard enabled)
+        yield return ("client session refuses a clipboard when it is disabled", () =>
+        {
+            using var config = ClosedPortClientConfig();
+            using var session = RdpClientSession.New(config);
+            Throws<IronRdpException>(() => session.AttachNativeClipboard());
+        });
+
+        if (OperatingSystem.IsWindows())
+        {
+            // oracle: rustdoc of RdpClientSession::attach_native_clipboard (before start, once)
+            yield return ("client session attaches the Windows clipboard before start", () =>
+            {
+                using var config = ClosedPortClientConfig();
+                config.SetClipboard(true);
+                using var session = RdpClientSession.New(config);
+                using var clipboard = session.AttachNativeClipboard();
+                Throws<IronRdpException>(() => session.AttachNativeClipboard());
+                session.Start();
+                Throws<IronRdpException>(() => session.AttachNativeClipboard());
+                Equal(ClientSessionEnd.NotConnected, ReadUntilEnded(session).End, "end");
+            });
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            // oracle: rustdoc of LocalDeviceList::pnp_devices (Windows only)
+            yield return ("pnp devices are only listed on Windows", () =>
+                Equal(0, LocalDeviceList.ListPnpDevices().Count, "devices"));
+        }
+        else
+        {
+            // oracle: rustdoc of LocalDeviceList (every device has an instance ID for ClientConfig)
+            yield return ("pnp devices have an instance ID", () =>
+            {
+                foreach (var device in LocalDeviceList.ListPnpDevices())
+                {
+                    True(device.InstanceId.Length > 0, "instance ID");
+                }
+            });
+        }
+
         // oracle: spec MS-RDPEI §3.2.5.1 (the client sends CS_READY only after SC_READY) and the rustdoc of
         // ActiveStage::encode_rdpei_touch (a refused encode leaves the frames pending)
         yield return ("rdpei touch is refused before the channel is ready", () =>
@@ -2192,6 +2274,37 @@ internal static class SmokeTests
             thread.Start();
             thread.Join();
         }
+    }
+
+    private static ClientConfig ClosedPortClientConfig()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = (ushort)((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+
+        var config = ClientConfig.New();
+        config.SetDestination("127.0.0.1", port);
+        config.SetUsername("user");
+        config.SetPassword("password");
+        config.SetClipboard(false);
+        config.SetAudioMode(ClientAudioMode.Disabled);
+        config.SetConnectionTimeoutMs(10_000);
+        return config;
+    }
+
+    private static ClientEvent ReadUntilEnded(RdpClientSession session)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        ClientEvent? last = null;
+        foreach (var clientEvent in session.ReadEvents(timeout.Token))
+        {
+            last?.Dispose();
+            last = clientEvent;
+        }
+
+        True(last is not null && last.Kind == ClientEventKind.Ended, "the session ended");
+        return last!;
     }
 
     private static T Throws<T>(System.Action action) where T : Exception

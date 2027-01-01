@@ -1931,6 +1931,8 @@ dependencies = [
  "diplomat-runtime",
  "embed-resource",
  "ironrdp",
+ "ironrdp-cfg",
+ "ironrdp-client",
  "ironrdp-cliprdr-native",
  "ironrdp-core 0.3.1",
  "ironrdp-dvc-pipe-proxy",
@@ -1945,6 +1947,7 @@ dependencies = [
  "objc2-foundation 0.2.2",
  "sspi",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]

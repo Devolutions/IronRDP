@@ -197,6 +197,32 @@ Disposed on another thread or left to its finalizer, it leaves the content it pu
 `Dispose()` waits up to five minutes for Finder to finish copying a pasted file.
 Keep one `MacCliprdr` alive at a time: Finder's file reads reach only the one created last, so files pasted from an earlier one are incomplete.
 
+## High-level client (`RdpClientSession`)
+
+`RdpClientSession` runs the whole `ironrdp-client` engine (connection, auto-reconnect, graphics, audio, clipboard, drives,
+printers, smart cards, WebAuthn, USB and Plug and Play redirection) on a Tokio runtime of its own, on Windows, Linux and
+macOS; `New()` throws `WrongOs` elsewhere.
+
+1. Fill a `ClientConfig`: `SetDestination` or `SetVmconnect`, the credentials (or `SetVmconnectCurrentUser` on Windows),
+   the desktop size and monitors, and the redirections (`SetAudioMode`, `AddDriveLetter`/`SetLaterDrives` on Windows,
+   `SetSharedFolder` elsewhere, `SetPrinters`, `SetSmartcard`, `SetWebauthn`, `AddUsbDevice`, `AddPnpDevice`, ...).
+2. `RdpClientSession.New(config)`, then `Start()`. Input methods (`Key`, `UnicodeKey`, `MouseMove`, `MouseButton`,
+   `MouseWheel`, `MouseMoveRelative`, `Resize`, ...) are thread-safe and can be called at any time.
+3. Drain the events on a thread of your own with `NextEvent(timeout)` or `ReadEvents(token)` (never from inside a Tokio
+   runtime). Dispose each `ClientEvent`. A `Frame` event gives the desktop size and the changed region: copy it with
+   `CopyFrameToDesktop` straight into your bitmap (opaque BGRA) or `CopyFrameRegion`. `PointerBitmap` gives RGBA with
+   premultiplied alpha through `CopyPointer`. `Ended`, with `End` and `CloseReason`, is always the last event.
+4. `Close()` (or `CloseGracefully()`) and dispose the session.
+
+The native clipboard must live on the UI thread: on Windows or macOS, call `AttachNativeClipboard()` on that thread
+(the main thread on macOS) before `Start()`, keep the returned `NativeClipboard` until the session ends and dispose it
+on that thread; on macOS, call its `Poll()` every few tens of milliseconds. Without it, the clipboard is a stub on
+Windows and macOS, and the Linux clipboard is created by the engine. With `SetLaterDrives(true)`, drives plugged in
+during the session are redirected as they appear.
+
+`LocalDeviceList.ListUsbDevices()` and `ListPnpDevices()` (Windows MTP and PTP devices) list the instance IDs to pass
+to `AddUsbDevice` and `AddPnpDevice`.
+
 ## Touch and pen input (MS-RDPEI)
 
 - Attach the channel before connecting: `connector.WithDynamicChannelRdpei(maxTouchContacts, showTouchVisuals)`.

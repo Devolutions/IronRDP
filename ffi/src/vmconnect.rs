@@ -2,6 +2,7 @@
 
 #[diplomat::bridge]
 pub mod ffi {
+    #[cfg(windows)]
     use core::fmt::Write as _;
 
     use diplomat_runtime::DiplomatWrite;

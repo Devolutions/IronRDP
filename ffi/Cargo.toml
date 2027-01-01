@@ -38,6 +38,10 @@ ironrdp-rdpsnd-native = { path = "../crates/ironrdp-rdpsnd-native", features = [
 
 [target.'cfg(any(windows, target_os = "linux", target_os = "macos"))'.dependencies]
 ironrdp-rdpdr-native.path = "../crates/ironrdp-rdpdr-native"
+# The engine of `client::ffi::RdpClientSession`, with what the Hyper-V Manager console uses.
+ironrdp-client = { path = "../crates/ironrdp-client", default-features = false, features = ["rustls", "sound", "clipboard", "rdpdr", "smartcard", "easy-print", "vmconnect", "webauthn", "usb", "pnp"] }
+ironrdp-cfg.path = "../crates/ironrdp-cfg"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-foundation = { version = "0.2", features = ["NSThread"] }
