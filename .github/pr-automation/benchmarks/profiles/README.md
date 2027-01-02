@@ -57,14 +57,13 @@ The optional `exampleTag` is a local display preference for the report and has n
 The excluded DeepSeek Pro model has no executable profile.
 The public endpoint prices are per token except `request`, which is per call.
 The ordinary-rate check excludes promotional discounts and opt-in flex, batch, and spot routes and checks advertised pricing overrides.
-The runner freezes the qualifying route tags for each model and sends them in `provider.only` during preflight and evaluation.
-A tag is excluded if it would also match a disqualified variant in the catalog.
-When refreshing the catalog, update the matching lists in the production agent configurations and repeat account preflight.
-Account restrictions still apply, and the static snapshot cannot detect later changes to discounts or tiers.
-The trial applies the ceiling of $1.20 per million input tokens, $4.00 per million output tokens and $0 per request in flat fees using the enforced OpenRouter routing parameters. [OpenRouter routing documentation](https://openrouter.ai/docs/guides/routing/provider-selection)
+The runner freezes the configured route lists for each model and sends them in `provider.only` during preflight and evaluation.
+The account policy controls access.
+Use the ordinary rates in the catalog and the GLM 5.4 reference when comparing models.
+The runner requires strict parameter support without applying a runtime price ceiling.
 
 An endpoint appearing in the capture does not establish account access, a particular effort mapping, or correct structured output after tool calls.
-Refresh and archive metadata and verify the actual model, requested effort, tool continuation, structured output and required price constraints through eligible account routes before primary execution.
+Refresh and archive metadata and verify the actual model, requested effort, tool continuation, structured output and strict parameter support through eligible account routes before primary execution.
 Both user-reported HTTP 404 exclusions remain in force for model requests across the whole experiment.
 Keep uncertainty about resolved endpoint identity explicit when provider metadata is unavailable.
 

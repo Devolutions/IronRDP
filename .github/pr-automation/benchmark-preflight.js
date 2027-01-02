@@ -20,7 +20,7 @@ function planProbes() {
   const pairs = profilePairs(manifest);
   const providers = {};
   for (const { model } of pairs) {
-    providers[model] ??= qualifiedProvider(catalog[model], model, manifest.priceCap);
+    providers[model] ??= qualifiedProvider(catalog[model], model);
   }
   return { runtime: fingerprint(), catalog: digest(catalog), manifest, pairs, providers };
 }

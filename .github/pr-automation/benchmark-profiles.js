@@ -9,7 +9,6 @@ const ROLES = Object.freeze([
 ]);
 const EFFORTS = new Set(["low", "high", "max"]);
 const EXCLUDED_MODELS = ["deepseek/deepseek-v4.1-flash-1214", "meta/muse-ember-1.1", "z-ai/glm-5.4", "deepseek/deepseek-v4-pro-0813"];
-const CEILING = Object.freeze({ prompt: 1.2, completion: 4, request: 0 });
 const PROFILE_IDS = new Set(["R0", "R1", "R2", "R3", "R4"]);
 const MODEL_ID = /^[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9.-]*$/;
 const REQUIRED_PARAMETERS = ["reasoning_effort", "tools", "tool_choice", "response_format",
@@ -24,13 +23,9 @@ function hasKeys(value, keys) {
     keys.every((key) => Object.hasOwn(value, key));
 }
 
-function validatePriceCap(cap) {
-  const keys = Object.keys(CEILING);
-  if (!hasKeys(cap, keys) || keys.some((key) =>
-    !Number.isFinite(cap[key]) || cap[key] < 0 || cap[key] > CEILING[key])) {
-    throw new Error("benchmark prices exceed the GLM 5.4 ceiling or omit a price component");
-  }
-  return cap;
+function validRates(rates) {
+  const keys = ["prompt", "completion", "request"];
+  return hasKeys(rates, keys) && keys.every((key) => Number.isFinite(rates[key]) && rates[key] >= 0);
 }
 
 function validateAssignment(settings, excludedModels) {
@@ -51,7 +46,11 @@ function validateProfiles(manifest) {
       !/^[a-f0-9]{40}$/.test(manifest.baselineCommit)) {
     throw new Error("benchmark profiles require a version and frozen baseline commit");
   }
-  validatePriceCap(manifest.priceCap);
+  // The archived comparison stored its reference rates as a request cap.
+  if (manifest.priceReference?.model !== "z-ai/glm-5.4" ||
+      !validRates(manifest.priceReference.rates ?? manifest.priceCap)) {
+    throw new Error("benchmark profiles require the GLM 5.4 price reference");
+  }
   if (!Array.isArray(manifest.excludedModels) ||
       EXCLUDED_MODELS.some((model) => !manifest.excludedModels.includes(model))) {
     throw new Error("benchmark profiles must keep the account exclusions");
@@ -94,7 +93,9 @@ function readProfileData(filename) {
 }
 
 function loadProfiles() {
-  return validateProfiles(readProfileData("rosters-v2.json"));
+  const manifest = readProfileData("rosters-v2.json");
+  if (Object.hasOwn(manifest, "priceCap")) throw new Error("runtime price caps are unsupported");
+  return validateProfiles(manifest);
 }
 
 function catalogRate(value) {
@@ -110,18 +111,18 @@ const OVERRIDE_KEYS = new Set([
   ...PRICING_KEYS, "utc_start", "utc_end", "utc_days", "min_prompt_tokens", "max_prompt_tokens",
 ]);
 
-function capMatches(pricing, cap) {
+function hasOrdinaryRates(pricing, archivedCap) {
   const prompt = catalogRate(pricing.prompt);
   const completion = catalogRate(pricing.completion);
   // A catalog endpoint omits the optional request price when it has token pricing alone.
   const request = Object.hasOwn(pricing, "request") ? catalogRate(pricing.request) : 0;
   return prompt !== null && completion !== null && request !== null &&
-    prompt <= cap.prompt / 1_000_000 && completion <= cap.completion / 1_000_000 &&
-    request <= cap.request;
+    (!archivedCap || (prompt <= archivedCap.prompt / 1_000_000 &&
+      completion <= archivedCap.completion / 1_000_000 && request <= archivedCap.request));
 }
 
-function qualifyPublicEndpoints(catalogEntry, model, cap = CEILING) {
-  validatePriceCap(cap);
+// Public prices describe the report only. An older manifest may carry its original filter.
+function qualifyPublicEndpoints(catalogEntry, model, archivedCap) {
   if (catalogEntry?.id !== model || !Array.isArray(catalogEntry.endpoints)) {
     throw new Error(`public endpoint data is unavailable for exact model ${model}`);
   }
@@ -129,7 +130,7 @@ function qualifyPublicEndpoints(catalogEntry, model, cap = CEILING) {
     const pricing = endpoint?.pricing;
     if (!isRecord(pricing) || typeof endpoint.tag !== "string" ||
         Object.keys(pricing).some((key) => !PRICING_KEYS.has(key)) ||
-        isDiscounted(endpoint, pricing) || !capMatches(pricing, cap) ||
+        isDiscounted(endpoint, pricing) || !hasOrdinaryRates(pricing, archivedCap) ||
         endpoint.supports_tool_choice?.auto === false ||
         !Array.isArray(endpoint.supported_parameters) ||
         !REQUIRED_PARAMETERS.every((parameter) => endpoint.supported_parameters.includes(parameter))) {
@@ -140,20 +141,28 @@ function qualifyPublicEndpoints(catalogEntry, model, cap = CEILING) {
     return pricing.overrides === undefined ||
       (Array.isArray(pricing.overrides) && pricing.overrides.every((override) =>
         isRecord(override) && Object.keys(override).every((key) => OVERRIDE_KEYS.has(key)) &&
-        !isDiscounted(endpoint, override) && capMatches({ ...pricing, ...override }, cap)));
+        !isDiscounted(endpoint, override) && hasOrdinaryRates({ ...pricing, ...override }, archivedCap)));
   });
 }
 
-function qualifiedProvider(catalog, model, cap = CEILING) {
-  const eligible = qualifyPublicEndpoints(catalog, model, cap);
+function qualifiedProvider(catalog, model) {
+  // Reuse the production allowlist for this model even when a roster assigns it to another role.
+  const settings = ROLES.map((role) => JSON.parse(readFileSync(join(__dirname, "agents", role + ".json"), "utf8")))
+    .filter((agent) => agent.model === model).map((agent) => agent.provider);
+  const permitted = settings[0]?.only;
+  if (!Array.isArray(permitted) || !permitted.length ||
+      !settings.every((value) => value?.require_parameters === true &&
+        JSON.stringify(value.only) === JSON.stringify(permitted))) {
+    throw new Error("Missing or inconsistent provider restrictions for " + model);
+  }
+  const eligible = qualifyPublicEndpoints(catalog, model);
   const rejected = catalog.endpoints.filter((endpoint) => !eligible.includes(endpoint));
   // OpenRouter matches slug prefixes. A provider or variant may also select a
-  // more specific route with an ineligible rate, even under the price cap.
+  // more specific route that lacks a required capability.
   const tags = eligible.map(({ tag }) => tag).filter((tag) =>
     !rejected.some((endpoint) => endpoint.tag === tag || endpoint.tag?.startsWith(tag + "/")));
-  const only = [...new Set(tags)].sort();
-  if (!only.length) throw new Error("No unambiguous qualifying endpoints for " + model);
-  return { max_price: cap, require_parameters: true, only };
+  if (!permitted.every((tag) => tags.includes(tag))) throw new Error("Unsupported provider route for " + model);
+  return { require_parameters: true, only: permitted };
 }
 
 function isDiscounted(endpoint, pricing) {
@@ -179,5 +188,5 @@ function loadModelEvidence() {
 
 module.exports = {
   ROLES, loadModelEvidence, loadProfiles, loadPublicCatalog, profilePairs, qualifiedProvider, qualifyPublicEndpoints,
-  validatePriceCap, validateProfiles,
+  validateProfiles,
 };

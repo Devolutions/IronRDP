@@ -19,6 +19,8 @@ function observedSeconds(metric) {
 }
 
 const yesNo = (value) => value === true ? "yes" : value === false ? "no" : null;
+const priceRates = ({ prompt, completion, request }) =>
+  `$${prompt} per million prompt tokens, $${completion} per million completion tokens, and $${request} per request`;
 
 function renderBenchmarkReport(report) {
   const hasPartialCharges = Number.isFinite(report.accounting.total.partialObservedUsd);
@@ -60,7 +62,8 @@ function renderBenchmarkReport(report) {
     "",
     `Recorded HTTP attempts with missing request settings ${report.observedPolicy.missingOnWireSettings}. ` +
       `Primary model or effort mismatches ${report.observedPolicy.modelEffortMismatches}. ` +
-      `Price cap mismatches ${report.observedPolicy.priceCapMismatches}. ` +
+      (report.observedPolicy.priceCapMismatches === undefined ? "" :
+        `Historical price cap mismatches ${report.observedPolicy.priceCapMismatches}. `) +
       `Requests to models excluded from scoring ${report.observedPolicy.excludedModelAttempts}, including ${report.observedPolicy.excludedPreflights} earlier preflight attempts.`,
     "",
     `Distinct finding claims ${report.adjudication.distinctClaims}. ` +
@@ -68,18 +71,21 @@ function renderBenchmarkReport(report) {
     "",
     "## Prices and eligibility",
     "",
-    `Price ceilings are $${report.priceCap.prompt} per million prompt tokens, $${report.priceCap.completion} ` +
-      `per million completion tokens, and $${report.priceCap.request} per request in flat fees.`,
-    "",
+    ...(report.priceReference?.rates ? [
+      `Model-selection price reference (${report.priceReference.model}) is ${priceRates(report.priceReference.rates)}.`,
+      "",
+    ] : []),
+    ...(report.priceCap ? [`Historical runtime price ceiling was ${priceRates(report.priceCap)}.`, ""] : []),
     ...report.knownExclusions.map((exclusion) => typeof exclusion === "string"
       ? `- \`${exclusion}\``
       : `- \`${exclusion.model}\` HTTP ${exclusion.httpStatus}. ${exclusion.evidence?.replace(/\.$/, "") ?? "excluded"}.`),
   ];
   if (Array.isArray(report.unitPrices) && report.unitPrices.length > 0) {
     lines.push("", table(["Requested model", "Example ordinary endpoint", "Input USD/M", "Output USD/M",
-      "Flat USD", "Publicly qualifying routes"], report.unitPrices.map((row) => [
-      row.model, row.endpoint, row.prompt, row.completion, row.request, row.qualifyingEndpointCount,
-    ])), "", "Catalog evidence describes public routes. Account and runtime eligibility require preflight.");
+      "Flat USD", "Ordinary catalog examples"], report.unitPrices.map((row) => [
+      row.model, row.endpoint, row.prompt, row.completion, row.request,
+      row.ordinaryEndpointCount ?? row.qualifyingEndpointCount,
+    ])), "", "Catalog examples show published prices. Account access and runtime compatibility require preflight.");
   }
   for (const roster of report.rosters) {
     const { classification, quality, reliability, statusCounts } = roster;

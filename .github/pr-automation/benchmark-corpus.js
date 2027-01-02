@@ -118,13 +118,9 @@ function loadCorpus(directory = DIRECTORY) {
   assert(selection.pool.sha256 === hashJson(pool) && selection.pool.count === pool.length,
     "corpus candidate pool did not match its frozen hash and count");
   assert(selection.casesSha256 === hashJson(cases), "corpus manifest did not match its frozen hash");
-  for (const [filename, expected] of Object.entries({
-    "heads.bundle": selection.bundleSha256,
-
-  })) {
-    assert(SHA256.test(expected) && sha256(fs.readFileSync(path.join(directory, filename))) === expected,
-      "corpus artifact did not match its frozen hash: " + filename);
-  }
+  assert(SHA256.test(selection.bundleSha256) &&
+    sha256(fs.readFileSync(path.join(directory, "heads.bundle"))) === selection.bundleSha256,
+    "corpus artifact did not match its frozen hash: heads.bundle");
   assert(selection.defectsSha256 === hashJson(readJson(directory, "evaluator/defects.json")),
     "corpus defect inventory did not match its frozen hash");
   assert(selection.evidenceAttributesSha256 === sha256(fs.readFileSync(ATTRIBUTES_PATH, "utf8").replace(/\r\n/g, "\n")),

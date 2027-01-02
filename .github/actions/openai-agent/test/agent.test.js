@@ -165,13 +165,12 @@ test("runtime executes only declared tools and returns schema-validated canonica
   ]);
 });
 
-// oracle: intent .github/actions/openai-agent/INTENT.md §Provider price constraints
+// oracle: intent .github/actions/openai-agent/INTENT.md §Provider routing
 // oracle: intent .github/actions/openai-agent/INTENT.md §Streaming and stage limits
 test("SDK requests preserve trusted controls through tools, finalization, repair, and retry", async () => {
   const requests = [];
   const metrics = new RuntimeMetrics();
   const provider = {
-    max_price: { prompt: 1.2, completion: 4, request: 0 },
     require_parameters: true,
     only: ["example/variant/us", "second"],
   };
@@ -212,14 +211,15 @@ test("SDK requests preserve trusted controls through tools, finalization, repair
   assert.equal(result.output, '{"answer":"done"}');
   assert.equal(result.toolCallCount, 2);
   assert.equal(result.outputRepairCount, 1);
-  assert.deepEqual(metrics.snapshot().providerAttempts.map(({ activity }) => activity), [
+  const { providerAttempts } = metrics.snapshot();
+  assert.deepEqual(providerAttempts.map(({ activity }) => activity), [
     "investigating", "investigating", "investigating", "finalizing", "repairing",
   ]);
   // oracle: spec OpenRouter Learn §When a request fails
-  assert.equal(metrics.snapshot().providerAttempts[1].generationId, "gen-rejected");
+  assert.equal(providerAttempts[1].generationId, "gen-rejected");
   assert.equal(requests[1].body.messages.at(-1).tool_call_id, "first");
   assert.deepEqual(requests[1].body, requests[2].body);
-  for (const { body, redirect } of requests) {
+  for (const [index, { body, redirect }] of requests.entries()) {
     assert.deepEqual(body.provider, provider);
     assert.equal(body.reasoning_effort, "low");
     assert.equal(redirect, "error");
@@ -228,26 +228,27 @@ test("SDK requests preserve trusted controls through tools, finalization, repair
     // oracle: reference .github/pr-automation/benchmarks/profiles/z-ai--glm-5.3.json
     // oracle: spec OpenRouter Provider Routing §Requiring Providers to Support All Parameters
     assert.equal(Object.hasOwn(body, "parallel_tool_calls"), false);
+    assert.equal(providerAttempts[index].requireParameters, body.provider.require_parameters);
+    assert.equal(Object.hasOwn(providerAttempts[index], "priceCap"), false);
   }
 });
 
-// oracle: intent .github/actions/openai-agent/INTENT.md §Provider price constraints
+// oracle: intent .github/actions/openai-agent/INTENT.md §Provider routing
 // oracle: intent .github/actions/openai-agent/INTENT.md §Streaming and stage limits
-test("direct callers cannot send malformed controls or route a capped request to an unsupported provider", async () => {
-  const provider = {
-    max_price: { prompt: 1.2, completion: 4, request: 0 },
-    require_parameters: true,
-  };
+test("direct callers cannot send malformed controls or require parameter support on an unsupported provider", async () => {
+  const provider = { require_parameters: true };
   for (const [settings, baseURL, reason] of [
     [{ provider, reasoning_effort: false }, "https://openrouter.ai/api/v1", /invalid reasoning effort/],
     [{ reasoning_effort: null }, "https://openrouter.ai/api/v1", /invalid reasoning effort/],
     [{ reasoning_effort: "medium" }, "https://openrouter.ai/api/v1", /invalid reasoning effort/],
     ...[[], ["bad slug"], ["ok", "ok"], ["/region"], ["a".repeat(129)], Array.from({ length: 129 }, (_, i) => "p" + i)]
-      .map((only) => [{ provider: { ...provider, only } }, "https://openrouter.ai/api/v1", /invalid provider price constraints/]),
-    [{ provider: null }, "https://openrouter.ai/api/v1", /invalid provider price constraints/],
+      .map((only) => [{ provider: { ...provider, only } }, "https://openrouter.ai/api/v1", /invalid provider routing settings/]),
+    [{ provider: null }, "https://openrouter.ai/api/v1", /invalid provider routing settings/],
+    [{ provider: { ...provider, max_price: { prompt: 1.2, completion: 4, request: 0 } } },
+      "https://openrouter.ai/api/v1", /invalid provider routing settings/],
     [{ provider: { ...provider, order: ["unapproved"] } }, "https://openrouter.ai/api/v1",
-      /invalid provider price constraints/],
-    [{ provider }, "https://openrouter.ai.example/api/v1", /cannot enforce price constraints/],
+      /invalid provider routing settings/],
+    [{ provider }, "https://openrouter.ai.example/api/v1", /cannot require parameter support/],
   ]) {
     const requests = [];
     const client = Object.assign(clientFrom([], requests), { baseURL });
@@ -260,7 +261,7 @@ test("direct callers cannot send malformed controls or route a capped request to
 
 // oracle: intent .github/actions/openai-agent/INTENT.md §Diagnostics
 // oracle: spec OpenRouter Usage Accounting §Chat Completions
-test("SDK accounting retains failed stream identities, prices and usage separately from a retry", async () => {
+test("SDK accounting retains failed stream identities, routing, and usage separately from a retry", async () => {
   const metrics = new RuntimeMetrics();
   const failed = {
     id: "gen-interrupted",
@@ -297,10 +298,7 @@ test("SDK accounting retains failed stream identities, prices and usage separate
   { headers: { "content-type": "text/event-stream" } });
   const charge = { choices: [], usage: { cost: 0.001 } };
   const responses = [sse(failed), sse(returned, usage, usage, charge)];
-  const provider = {
-    max_price: { prompt: 1.2, completion: 4, request: 0 },
-    require_parameters: true,
-  };
+  const provider = { require_parameters: true };
   const client = createProviderClient(OpenAI, {
     apiKey: "test-key",
     baseURL: "https://openrouter.ai/api/v1",
@@ -315,18 +313,18 @@ test("SDK accounting retains failed stream identities, prices and usage separate
   const diagnostics = metrics.snapshot();
   assert.equal(diagnostics.requestRetryCount, 1);
   assert.deepEqual(diagnostics.providerAttempts.map(({
-    requestedModel, resolvedModel, reasoningEffort, priceCap, provider, generationId, usage, usageComplete,
+    requestedModel, resolvedModel, reasoningEffort, requireParameters, provider, generationId, usage, usageComplete,
   }) => ({
-    requestedModel, resolvedModel, reasoningEffort, priceCap, provider, generationId, usage, usageComplete,
+    requestedModel, resolvedModel, reasoningEffort, requireParameters, provider, generationId, usage, usageComplete,
   })), [
     {
       requestedModel: "primary", resolvedModel: "vendor/resolved-v1", reasoningEffort: "max",
-      priceCap: provider.max_price, provider: "Cloud Provider", generationId: "gen-interrupted",
+      requireParameters: true, provider: "Cloud Provider", generationId: "gen-interrupted",
       usage: { inputTokens: 12 }, usageComplete: false,
     },
     {
       requestedModel: "primary", resolvedModel: "vendor/resolved-v2", reasoningEffort: "max",
-      priceCap: provider.max_price, provider: "Other Provider", generationId: "gen-completed",
+      requireParameters: true, provider: "Other Provider", generationId: "gen-completed",
       usage: {
         inputTokens: 15, outputTokens: 9, totalTokens: 24, cost: 0.001,
         cachedInputTokens: 4, cacheWriteInputTokens: 2, reasoningTokens: 5,
@@ -372,7 +370,7 @@ test("malformed accounting fields neither leak into diagnostics nor reject valid
   });
   assert.equal(result.output, '{"answer":"done"}');
   const [attempt] = metrics.snapshot().providerAttempts;
-  for (const field of ["generationId", "resolvedModel", "provider", "usage"]) {
+  for (const field of ["generationId", "resolvedModel", "provider", "requireParameters", "usage"]) {
     assert.equal(Object.hasOwn(attempt, field), false, field);
   }
   assert.equal(attempt.usageComplete, false);

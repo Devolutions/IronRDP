@@ -91,7 +91,7 @@ class RuntimeMetrics {
       toolResultBytes: this.toolResultBytes,
       requestedModel: safeTelemetryIdentity(request?.model, SAFE_MODEL_ID),
       reasoningEffort: request?.reasoning_effort,
-      priceCap: request?.provider?.max_price,
+      requireParameters: request?.provider?.require_parameters === true,
       attempts: [],
     };
     this.requests.push(details);
@@ -220,7 +220,7 @@ class RuntimeMetrics {
       durationMs: attempt.durationMs ?? Math.max(0, this.now() - attempt.startedAt),
       ...(request.requestedModel === undefined ? {} : { requestedModel: request.requestedModel }),
       ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }),
-      ...(request.priceCap === undefined ? {} : { priceCap: request.priceCap }),
+      ...(request.requireParameters ? { requireParameters: true } : {}),
       ...(attempt.resolvedModel === undefined ? {} : { resolvedModel: attempt.resolvedModel }),
       ...(attempt.provider === undefined ? {} : { provider: attempt.provider }),
       ...(attempt.generationId === undefined ? {} : { generationId: attempt.generationId }),

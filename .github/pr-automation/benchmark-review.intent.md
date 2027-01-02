@@ -22,7 +22,7 @@ Record unavailable-model exclusions separately from scored pipeline failures and
 Model assignments and explicitly configured reasoning efforts may vary between configurations and remain fixed within each configuration, including recovery.
 Keep prompts, tools, normalization, validation, other generation settings, routing rules and resource limits fixed across the comparison.
 Record model-specific effort mappings and endpoint compatibility; never silently remove or substitute a configured effort.
-Enforce the configured price ceilings on all paid model work.
+Use GLM 5.4 pricing as a model-selection reference without imposing a runtime price ceiling.
 Retain failed attempts, incomplete usage and diagnostic repeats in the evidence instead of treating them as clean reviews or zero cost.
 Distinguish measured full runs from reused-stage diagnostics and estimated costs.
 

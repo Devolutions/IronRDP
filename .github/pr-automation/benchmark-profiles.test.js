@@ -40,8 +40,8 @@ test("paid candidate assignments cannot use an excluded model or an inherited ef
   }
 });
 
-test("ordinary route eligibility checks every context tier and flat fee component", () => {
-  // oracle: intent .github/actions/openai-agent/INTENT.md §Provider price constraints
+test("ordinary price examples can exceed the GLM 5.4 reference", () => {
+  // oracle: intent .github/pr-automation/benchmark-review.intent.md §Local review benchmark
   const { qualifyPublicEndpoints } = require("./benchmark-profiles");
   const model = "z-ai/glm-5.3-flash";
   const supported_parameters = ["reasoning_effort", "tools", "tool_choice", "response_format",
@@ -55,13 +55,18 @@ test("ordinary route eligibility checks every context tier and flat fee componen
     { tag: "ordinary/flex", pricing },
     { tag: "unrecognized-tier", pricing: { ...pricing, context_tiers: [{ completion: "0.0000041" }] } },
   ].map((endpoint) => ({ ...endpoint, supported_parameters }));
-  assert.deepEqual(qualifyPublicEndpoints({ id: model, endpoints }, model).map(({ tag }) => tag), ["ordinary"]);
+  assert.deepEqual(qualifyPublicEndpoints({ id: model, endpoints }, model).map(({ tag }) => tag),
+    ["ordinary", "surcharge", "long"]);
+  const manifest = loadProfiles();
+  assert.equal(Object.hasOwn(manifest, "priceCap"), false);
+  // oracle: reference .github/pr-automation/benchmarks/profiles/z-ai--glm-5.4.json
+  assert.deepEqual(manifest.priceReference.rates, { prompt: 1.2, completion: 4, request: 0 });
 });
 
 // oracle: intent .github/workflows/review-pipeline.intent.md §Model selection
-// oracle: reference https://openrouter.ai/docs/guides/routing/provider-selection#base-slug-matching
-test("paid routes cannot select a disqualified sibling via a broad provider slug", () => {
-  const { qualifiedProvider } = require("./benchmark-profiles");
+// oracle: reference .github/pr-automation/benchmarks/results/2026-12-17/comparison.md
+test("the archived comparison keeps its original rate and tier filters", () => {
+  const { qualifyPublicEndpoints } = require("./benchmark-profiles");
   const model = "example/model";
   const endpoint = (tag, pricing = {}) => ({
     tag, pricing: { prompt: "0.000001", completion: "0.000002", ...pricing },
@@ -72,10 +77,9 @@ test("paid routes cannot select a disqualified sibling via a broad provider slug
     endpoint("tiered", { overrides: [{ min_prompt_tokens: 10000, completion: "0.00001" }] }),
   ];
   const catalog = { id: model, endpoints };
-  assert.throws(() => qualifiedProvider(catalog, model), /qualifying/);
-  endpoints.push(endpoint("shared/fp8"), endpoint("other"));
-  assert.deepEqual(qualifiedProvider(catalog, model), {
-    max_price: { prompt: 1.2, completion: 4, request: 0 }, require_parameters: true,
-    only: ["other", "shared/fp8"],
-  });
+  const archived = { prompt: 1.2, completion: 4, request: 0 };
+  assert.deepEqual(qualifyPublicEndpoints(catalog, model, archived).map(({ tag }) => tag),
+    ["shared", "shared/fp4"]);
+  assert.deepEqual(qualifyPublicEndpoints(catalog, model).map(({ tag }) => tag),
+    ["shared", "shared/fp4", "tiered"]);
 });

@@ -171,8 +171,10 @@ test("preflight exercises three tools, continuation, JSON and repair through the
   assert.equal(calls[3].response_format.type, "json_object");
   assert.ok(calls[3].messages.some((message) => message.role === "tool" && message.content.includes(token)));
   for (const call of calls) {
-    assert.deepEqual(call.provider, providers[pair.model]);
+    assert.equal(call.provider.require_parameters, true);
+    assert.deepEqual(call.provider.only, providers[pair.model].only);
     assert.ok(call.provider.only.length);
+    assert.equal(Object.hasOwn(call.provider, "max_price"), false);
     assert.equal(call.reasoning_effort, pair.reasoning_effort);
   }
 });

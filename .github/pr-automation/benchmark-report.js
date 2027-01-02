@@ -242,7 +242,7 @@ function summarizePublicPrices(manifest, catalog) {
   const models = new Set(profilePairs(manifest).map(({ model }) => model));
   return [...models].map((model) => {
     const record = catalog[model];
-    if (!record) return { model, qualifyingEndpointCount: null };
+    if (!record) return { model, ordinaryEndpointCount: null };
     const endpoints = qualifyPublicEndpoints(record, model, manifest.priceCap);
     const example = endpoints.find((entry) => entry.tag === record.exampleTag) ?? endpoints[0];
     const quote = (value) => Number((Number(value) * 1_000_000).toPrecision(12));
@@ -250,7 +250,7 @@ function summarizePublicPrices(manifest, catalog) {
       model,
       source: record.source,
       observedOn: record.observedOn,
-      qualifyingEndpointCount: endpoints.length,
+      ordinaryEndpointCount: endpoints.length,
       ...(example && {
         endpoint: example.tag,
         provider: example.provider_name,
@@ -269,18 +269,21 @@ function observedPolicy(ledger, manifest) {
     manifest.excludedModels.includes(entry.requestedModel) ||
     manifest.excludedModels.includes(entry.resolvedModel));
   const plannedPrimary = entries.filter((entry) => entry.phase === "primary" && entry.onWireSettings);
+  const { priceCap } = manifest;
+  const hasLegacyRoutingEvidence = (entry) => entry.requireParameters === undefined &&
+    entry.priceCap != null && (priceCap != null || entry.phase === "preflight");
   return {
     observedHttpAttempts: entries.length,
     missingOnWireSettings: entries.filter((entry) =>
-      !entry.onWireSettings || entry.priceCap === null).length,
+      !entry.onWireSettings || (entry.requireParameters !== true && !hasLegacyRoutingEvidence(entry))).length,
     modelEffortMismatches: plannedPrimary.filter((entry) => {
       const expected = profiles.get(entry.profileId)?.roles[entry.stage];
       return expected?.model !== entry.requestedModel || expected?.reasoning_effort !== entry.reasoningEffort;
     }).length,
     excludedModelAttempts: excluded.length,
     excludedPreflights: excluded.filter((entry) => entry.phase === "preflight").length,
-    priceCapMismatches: entries.filter((entry) => entry.priceCap !== null &&
-      Object.entries(manifest.priceCap).some(([key, value]) => entry.priceCap[key] !== value)).length,
+    ...(priceCap == null ? {} : { priceCapMismatches: entries.filter((entry) => entry.priceCap != null &&
+      Object.entries(priceCap).some(([key, value]) => entry.priceCap[key] !== value)).length }),
   };
 }
 
@@ -313,7 +316,7 @@ function buildBenchmarkReport({
       limitations }) => ({ id, number, url, head, base, mergeBase, hashes, size, verification, limitations })),
     eligibility,
     priceReference: manifest.priceReference,
-    priceCap: manifest.priceCap,
+    ...(manifest.priceCap == null ? {} : { priceCap: manifest.priceCap }),
     unitPrices: summarizePublicPrices(manifest, catalog),
     knownExclusions: manifest.exclusions ?? manifest.excludedModels,
     measuredFullRunWallMs: wallTimeMs,

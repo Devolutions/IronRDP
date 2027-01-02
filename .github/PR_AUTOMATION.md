@@ -67,17 +67,14 @@ A PR's configurations run serially in seeded order, with up to eight PRs in flig
 Only `preflight`, `run` and `resume` need `OPENROUTER_API_KEY` from a private secret source.
 Each can incur charges.
 Keep the same account policy throughout the comparison.
-The classifier, reviewers and local benchmark share the [GLM 5.4 price reference][price-reference] and [recorded ceilings][price-ceilings].
-An ordinary endpoint price above $1.20 per million input tokens, $4 per million output tokens or $0 in flat request fees disqualifies the route.
-The action sends the ceilings and eligible route tags only to `https://openrouter.ai/api/v1` and rejects other connections for capped requests.
-Tests verify the outgoing requests.
-The client relies on OpenRouter to enforce the limits on fallback routes and cannot independently verify each billed rate.
-These limits do not cap total spending.
+Use the [GLM 5.4 price reference][price-reference] when comparing models for the roster.
+The recorded ordinary rates are $1.20 per million input tokens, $4 per million output tokens and $0 per request.
+The action sends the configured provider lists and strict parameter requirement to OpenRouter.
+The account spending limit governs total spend.
 A successful account preflight exercises tools, continuation, JSON and repair for each distinct model and effort.
 It cannot establish the provider's internal reasoning budget.
 
 [price-reference]: pr-automation/benchmarks/profiles/z-ai--glm-5.4.json
-[price-ceilings]: pr-automation/benchmarks/profiles/rosters-v2.json
 
 ```sh
 node "$runner" preflight "$trial"
@@ -257,8 +254,8 @@ Pre-header failures, status failures, interrupted streams, and structurally malf
 Known transient statuses retry, while known terminal statuses stop despite provider retry hints.
 Every request streams under a per-attempt raw-body and idle-progress budget plus one monotonic stage deadline that also covers backoff, tools, validation, and repair.
 Production configurations explicitly request high reasoning effort and leave the provider token cap unset.
-All ten use strict parameter routing with the [benchmark price ceilings](#comparing-review-models-locally).
-Capped requests omit the optional parallel tool call preference because strict routing can exclude otherwise eligible endpoints.
+All ten require OpenRouter to support the requested parameters and use the configured provider lists.
+Strictly routed requests omit the optional parallel tool call preference because strict routing can exclude otherwise eligible endpoints.
 The runtime validates the entire batch against its remaining tool budget and executes each call sequentially.
 The runtime assembles reasoning, content, usage, finish reason, and indexed tool-call fragments, and no tool executes until the complete batch passes preflight.
 Strict provider JSON Schema mode is opt-in only for a configured supported endpoint; local validation always remains enforced.
