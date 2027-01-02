@@ -6,6 +6,29 @@ When the page asks for it and the host offers a usable format, the reply lists t
 When the host offers none, the session plays PCM: the page asked for fewer bytes, not for silence.
 The page receives PCM either way, so a player needs no change to use it.
 
+<a id="microphone"></a>
+## Microphone redirection
+
+Without an audio input callback, the session does not advertise audio capture, so the host offers no remote microphone.
+Nothing would capture for it, and a remote application would record silence.
+
+When the host opens the microphone again before it has closed an earlier opening, only the newest opening gets audio, because the page captures in one format at a time.
+The earlier opening stays silent even once the newest has closed, because by then the page has been told to stop.
+
+The client refuses an opening in a format whose frames do not divide its packets evenly, because the Open Reply can say so and the session goes on.
+A refused opening leaves a capture that another channel opened running.
+On its own channel, the capture before it has already ended, because opening again closes it first.
+
+<a id="microphone-format"></a>
+## Microphone formats
+
+Audio the page pushes before its callback has taken the latest format, the first one included, is dropped, not sent.
+The client has confirmed that format to the host by then, so the host would play audio in any other at the wrong speed.
+A callback that throws has not taken the format, so audio stays dropped until it takes a later one.
+
+When the host changes to a format whose frames do not divide its packets evenly, the client confirms the change as it does any other, and only the capture stops, until the host changes to a format that fits.
+Refusing the change would end the whole session.
+
 <a id="drive-callback"></a>
 ## Drive request callback
 

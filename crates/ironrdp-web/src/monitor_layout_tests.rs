@@ -231,6 +231,8 @@ pub(super) fn test_session(
         set_cursor_style_callback_context: JsValue::NULL,
         audio_playback_callback: None,
         drive_request_callback: None,
+        audio_input_callback: None,
+        audio_input: None,
         camera_callback: None,
         camera: None,
         monitor_layout_callback,

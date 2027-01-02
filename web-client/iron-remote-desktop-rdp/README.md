@@ -151,6 +151,35 @@ It does not mean the RDP session ended, and subsequent wave messages can resume 
 [MS-RDPEA §2.2.4.1 Volume PDU]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/d13a7930-00cc-4cdb-a17d-7bda00f6edb7
 [§2.2.2.2 Client Audio Formats and Version PDU]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/d58d4d57-cb36-453a-866f-86beacc6d79b
 
+## Microphone
+
+Register `audioInput(callback)` before connecting to redirect a microphone to the remote desktop ([MS-RDPEAI]).
+The embedding application owns the capture.
+
+The callback receives these message shapes.
+
+| Message                                  | Fields                                                                                                  |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `{ type: 'open', sampleRate, channels }` | Capture at this rate and channel count; a second open message without a close between them replaces it. |
+| `{ type: 'close' }`                      | The capture ended; stop capturing.                                                                      |
+
+The server opens the device when a remote application starts recording, not when the session starts.
+A close message follows when the server closes the device, and when it switches to a format that does not fit its packet size; an open message follows if it then switches to one that does.
+One also comes when the server opens the device again or renegotiates the formats; an open message follows if the new opening succeeds.
+A capture that has already stopped gets no second close message.
+No close message follows the end of the session itself; the session's end is that signal.
+
+After an open message, push interleaved 16-bit little-endian PCM, in pieces of any length, with `session.invokeExtension(audioInputData(samples))`.
+`invokeExtension` returns `false` and drops the samples when no capture is open, or when the callback has not returned from the open message for the current format yet.
+Samples it took, but that do not fill a packet yet, are dropped when the format changes or the capture ends.
+A promise the callback returns is not awaited, so an `async` callback must stop pushing audio in the old format before its first `await`.
+After the callback throws, samples are dropped until it returns from a later open message.
+
+The server is told that the device is open whatever the callback does, and the page cannot report a failure.
+If the user denies access to the microphone, the remote application gets no audio and no error.
+
+[MS-RDPEAI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/
+
 ## Camera
 
 Register `camera(callback)` before connecting to redirect one camera to the remote desktop, shown there as `Browser camera` or the name given with `cameraName(name)`.

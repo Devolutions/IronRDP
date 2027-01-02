@@ -127,6 +127,7 @@ struct SessionBuilderInner {
     rail_execute_result_callback: Option<js_sys::Function>,
     audio_playback_adpcm: bool,
     audio_playback_callback: Option<js_sys::Function>,
+    audio_input_callback: Option<js_sys::Function>,
     camera_callback: Option<js_sys::Function>,
     camera_name: Option<String>,
     camera_h264: bool,
@@ -194,6 +195,7 @@ impl Default for SessionBuilderInner {
             use_display_control: false,
             audio_playback_adpcm: false,
             audio_playback_callback: None,
+            audio_input_callback: None,
             camera_callback: None,
             camera_name: None,
             camera_h264: false,
@@ -394,6 +396,10 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             |audio_playback: JsValue| {
                 // A function receiving the audio (see audio::to_js); anything else turns playback off.
                 self.0.borrow_mut().audio_playback_callback = audio_playback.dyn_into::<js_sys::Function>().ok();
+            };
+            |audio_input: JsValue| {
+                // A function told when to capture (see audio_input::to_js); anything else turns the microphone off.
+                self.0.borrow_mut().audio_input_callback = audio_input.dyn_into::<js_sys::Function>().ok();
             };
             |camera: JsValue| {
                 // A function told when to capture (see camera::to_js); anything else turns the camera off.
@@ -867,6 +873,9 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         let use_display_control = self.0.borrow().use_display_control;
         let held_layout = HeldLayout::default();
 
+        let audio_input_callback = self.0.borrow().audio_input_callback.clone();
+        let audio_input = crate::audio_input::redirect_microphone(&mut config, audio_input_callback.as_ref());
+
         // Camera redirection (RDPECAM) when a callback takes the capture requests.
         let camera_callback = self.0.borrow().camera_callback.clone();
         let camera = camera_callback.as_ref().map(|_| crate::camera::CameraSink::default());
@@ -908,6 +917,10 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             audio_backend: audio_playback_callback
                 .is_some()
                 .then(|| crate::audio::WasmAudioBackend::new(input_events_tx.clone(), audio_playback_adpcm)),
+            audio_input_listener: audio_input.as_ref().map(|sink| crate::audio_input::AudioInputListener {
+                tx: input_events_tx.clone(),
+                sink: sink.clone(),
+            }),
             camera_channels,
             legacy_graphics,
             h264: h264.map(|codec| (codec, input_events_tx.clone())),
@@ -940,6 +953,8 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             set_cursor_style_callback,
             set_cursor_style_callback_context,
             audio_playback_callback,
+            audio_input_callback,
+            audio_input,
             camera_callback,
             camera,
             monitor_layout_callback,
@@ -1064,6 +1079,10 @@ pub(crate) enum RdpInputEvent {
     Printer(crate::printer::PrinterBackendMessage),
     /// RDPSND backend → event loop: audio for the JS callback. See [`crate::audio::AudioMessage`].
     Audio(crate::audio::AudioMessage),
+    /// Microphone backend → event loop: start or stop capturing, for the JS callback.
+    AudioInput(crate::audio_input::AudioInputMessage),
+    /// Microphone backend → event loop: replies and captured audio for the server, already encoded.
+    AudioInputUplink(crate::audio_input::AudioInputUplink),
     /// Camera backend → event loop: a capture request for the JS callback. See [`crate::camera::CameraMessage`].
     Camera(crate::camera::CameraMessage),
     /// Camera backend → event loop: device channel PDUs for the server, already encoded.
@@ -1114,6 +1133,9 @@ pub(crate) struct Session {
     set_cursor_style_callback: js_sys::Function,
     set_cursor_style_callback_context: JsValue,
     audio_playback_callback: Option<js_sys::Function>,
+    audio_input_callback: Option<js_sys::Function>,
+    /// Takes the PCM that JS captures (`audio_input_data`), when the microphone is on.
+    audio_input: Option<crate::audio_input::AudioInputSink>,
     camera_callback: Option<js_sys::Function>,
     /// Takes the frames JS pushes with `camera_sample`, when the camera is on.
     camera: Option<crate::camera::CameraSink>,
@@ -1731,6 +1753,12 @@ impl iron_remote_desktop::Session for Session {
                             }
                             Vec::new()
                         }
+                        RdpInputEvent::AudioInput(message) => {
+                            if let (Some(audio_input), Some(callback)) = (&self.audio_input, &self.audio_input_callback) {
+                                audio_input.tell_js(callback, message);
+                            }
+                            Vec::new()
+                        }
                         RdpInputEvent::Camera(message) => {
                             if let Some(callback) = &self.camera_callback {
                                 if let Err(error) = callback.call1(&JsValue::NULL, &crate::camera::to_js(message)) {
@@ -1739,6 +1767,10 @@ impl iron_remote_desktop::Session for Session {
                             }
                             Vec::new()
                         }
+                        RdpInputEvent::AudioInputUplink(uplink) => match uplink.into_messages() {
+                            Some(messages) => vec![ActiveStageOutput::ResponseFrame(active_stage.encode_dvc_messages(messages)?)],
+                            None => Vec::new(),
+                        },
                         RdpInputEvent::CameraUplink(uplink) => {
                             vec![ActiveStageOutput::ResponseFrame(active_stage.encode_dvc_messages(uplink.into_messages())?)]
                         }
@@ -2222,6 +2254,16 @@ impl iron_remote_desktop::Session for Session {
                     .map_err(IronError::from)?;
 
                 return Ok(JsValue::NULL);
+            };
+            |audio_input_data: JsValue| {
+                // Interleaved 16-bit little-endian PCM in the format of the last `open` (a Uint8Array).
+                let Some(audio_input) = &self.audio_input else {
+                    return Err(anyhow::Error::msg("audio input is not enabled").into());
+                };
+                let data = audio_input_data
+                    .dyn_into::<js_sys::Uint8Array>()
+                    .map_err(|_| anyhow::Error::msg("audio_input_data expects a Uint8Array"))?;
+                return Ok(JsValue::from_bool(audio_input.push(&data.to_vec())));
             };
             |camera_sample: JsValue| {
                 let camera = self.camera()?;
@@ -2928,6 +2970,7 @@ struct ConnectParams {
     /// The layout the Display Control channel sends when the server's capabilities arrive.
     held_layout: HeldLayout,
     audio_backend: Option<crate::audio::WasmAudioBackend>,
+    audio_input_listener: Option<crate::audio_input::AudioInputListener>,
     camera_channels: Option<crate::camera::CameraChannels>,
     legacy_graphics: bool,
     /// The WebCodecs codec string to decode H.264 with, and where to announce finished pictures.
@@ -3155,6 +3198,7 @@ async fn connect(
         use_display_control,
         held_layout,
         audio_backend,
+        audio_input_listener,
         camera_channels,
         legacy_graphics,
         h264,
@@ -3216,6 +3260,11 @@ async fn connect(
     }
     if let Some((enumeration, device)) = camera_channels {
         dynamic_channels = dynamic_channels.with_dynamic_channel(enumeration).with_listener(device);
+    }
+    // UNTESTED: no test runs `connect`, and without this listener the server's `AUDIO_INPUT` channel is refused.
+    // When changing how channels are registered, record in a remote application.
+    if let Some(listener) = audio_input_listener {
+        dynamic_channels = dynamic_channels.with_listener(listener);
     }
     connector.attach_static_channel(dynamic_channels);
 
@@ -3732,6 +3781,26 @@ mod tests {
             legacy_graphics,
             security,
         )
+    }
+
+    // oracle: intent crates/ironrdp-web/INTENT.md §microphone
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn audio_capture_is_advertised_only_with_a_callback() {
+        let mut config = connector_config(
+            false,
+            SecurityConfig {
+                enable_credssp: true,
+                enable_standard_rdp_security: false,
+            },
+        );
+
+        assert!(crate::audio_input::redirect_microphone(&mut config, None).is_none());
+        assert!(!config.enable_audio_capture);
+
+        let callback = JsValue::UNDEFINED.unchecked_into::<js_sys::Function>();
+        assert!(crate::audio_input::redirect_microphone(&mut config, Some(&callback)).is_some());
+        assert!(config.enable_audio_capture);
     }
 
     fn rdcleanpath_response(protocol: ironrdp::pdu::nego::SecurityProtocol) -> Vec<u8> {
@@ -5380,6 +5449,20 @@ mod tests {
 
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen_test::wasm_bindgen_test]
+    fn audio_input_extension_takes_a_callback() {
+        // oracle: mutant the extension not dispatched by its name, or the microphone not turned off
+        use iron_remote_desktop::SessionBuilder as _;
+
+        let callback = js_sys::Function::new_no_args("");
+        let builder = SessionBuilder::create().extension(Extension::create("audio_input".to_owned(), callback.into()));
+        assert!(builder.0.borrow().audio_input_callback.is_some());
+
+        let builder = builder.extension(Extension::create("audio_input".to_owned(), JsValue::NULL));
+        assert!(builder.0.borrow().audio_input_callback.is_none());
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test::wasm_bindgen_test]
     fn enable_compression_extension_selects_mppc_64k() {
         // oracle: reference crates/ironrdp-client/src/config.rs - MPPC 64K is its type when compression is on.
         // oracle: mutant the extension not dispatched by its name, compression on by default, or not turned off.
@@ -5406,6 +5489,10 @@ mod tests {
         assert!(builder.0.borrow().camera_h264);
     }
 }
+
+#[cfg(test)]
+#[path = "audio_input_tests.rs"]
+mod audio_input_tests;
 
 #[cfg(test)]
 #[path = "monitor_layout_tests.rs"]
