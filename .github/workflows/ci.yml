@@ -297,7 +297,7 @@ jobs:
           exit 0
 
   # Checking published crates against the lowest versions their requirements accept shows that each declared floor is real.
-  # The Linux and Windows runs cover the `cfg(windows)` and `cfg(unix)` dependencies.
+  # The Linux and Windows runs cover the `cfg(windows)` and `cfg(unix)` dependencies, and the macOS run the macOS-specific ones.
   minimal-versions:
     needs: minimal-inputs
     if: needs.minimal-inputs.outputs.changed != 'false'
@@ -311,6 +311,8 @@ jobs:
             runner: windows-latest
           - os: linux
             runner: ubuntu-latest
+          - os: macos
+            runner: macos-latest
 
     steps:
       - name: Checkout
