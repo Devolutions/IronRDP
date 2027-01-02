@@ -4511,30 +4511,6 @@ async fn each_connection_gets_its_own_display_context() {
         })
         .await;
 
-    /// Hands every context it receives to the test, and draws whatever the
-    /// test sends on `updates`.
-    struct RecordingDisplay {
-        contexts: UnboundedSender<DisplayContext>,
-        updates: DisplayUpdatesRx,
-    }
-
-    #[async_trait::async_trait]
-    impl RdpServerDisplay for RecordingDisplay {
-        async fn size(&mut self) -> DesktopSize {
-            DesktopSize {
-                width: DESKTOP_WIDTH,
-                height: DESKTOP_HEIGHT,
-            }
-        }
-
-        async fn updates(&mut self, ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
-            self.contexts.send(ctx).expect("the test is still receiving");
-            Ok(Box::new(TestDisplayUpdates {
-                rx: Arc::clone(&self.updates),
-            }))
-        }
-    }
-
     async fn disconnect(stage: ActiveStage, mut framed: Framed<TokioStream<TlsStream<TcpStream>>>) {
         for out in stage.graceful_shutdown().expect("shutdown") {
             if let ActiveStageOutput::ResponseFrame(frame) = out {
@@ -4546,6 +4522,30 @@ async fn each_connection_gets_its_own_display_context() {
 }
 
 type DisplayUpdatesRx = Arc<Mutex<UnboundedReceiver<DisplayUpdate>>>;
+
+/// Hands every context it receives to the test, and draws whatever the
+/// test sends on `updates`.
+struct RecordingDisplay {
+    contexts: UnboundedSender<DisplayContext>,
+    updates: DisplayUpdatesRx,
+}
+
+#[async_trait::async_trait]
+impl RdpServerDisplay for RecordingDisplay {
+    async fn size(&mut self) -> DesktopSize {
+        DesktopSize {
+            width: DESKTOP_WIDTH,
+            height: DESKTOP_HEIGHT,
+        }
+    }
+
+    async fn updates(&mut self, ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+        self.contexts.send(ctx).expect("the test is still receiving");
+        Ok(Box::new(TestDisplayUpdates {
+            rx: Arc::clone(&self.updates),
+        }))
+    }
+}
 
 struct TestDisplayUpdates {
     rx: DisplayUpdatesRx,
@@ -11281,6 +11281,72 @@ async fn client_requested_shutdown_does_not_auto_reconnect() {
         matches!(result, Ok(session::GracefulDisconnectReason::UserInitiated)),
         "client-requested shutdown was not reported as graceful: {result:?}"
     );
+}
+
+// oracle: spec MS-RDPBCGR §2.2.11.3.1 (allowDisplayUpdates); mutant requesting the redraw after the logon while display
+// updates are suppressed, which resumes them
+#[tokio::test]
+async fn client_suppresses_and_resumes_display_updates() {
+    use ironrdp_client::rdp::{RdpClient, RdpInputEvent, RdpOutputEvent};
+
+    let (contexts, mut context_rx) = mpsc::unbounded_channel();
+    let (_display_tx, display_rx) = mpsc::unbounded_channel();
+    let acceptor = test_tls_identity().make_acceptor().expect("build the TLS acceptor");
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_tls(acceptor)
+        .with_input_handler(TestInputHandler)
+        .with_display_handler(RecordingDisplay {
+            contexts,
+            updates: Arc::new(Mutex::new(display_rx)),
+        })
+        .with_logon_notification_on_request(true)
+        .build();
+    server.set_credentials(Some(server::Credentials {
+        username: USERNAME.into(),
+        password: PASSWORD.into(),
+        domain: None,
+    }));
+    let handle = server.handle().clone();
+
+    let local = tokio::task::LocalSet::new();
+    Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move { server.run().await });
+        let address = handle.local_addr().await.unwrap().unwrap();
+        let config = shutdown_test_client_config(address, USERNAME, PASSWORD, false);
+        let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
+        let client = RdpClient::new(config, output_tx);
+        let input = client.input_sender();
+        let client_task = tokio::task::spawn_local(client.run());
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !matches!(
+                output_rx.recv().await.expect("the client is running"),
+                RdpOutputEvent::Connected
+            ) {}
+            let suppressed = context_rx.recv().await.expect("the display context").display_suppressed;
+
+            input.try_send(RdpInputEvent::SuppressOutput(true)).unwrap();
+            assert!(poll_until(|| suppressed.load(Ordering::Relaxed)).await);
+
+            handle.logon_completed().unwrap();
+            while !matches!(
+                output_rx.recv().await.expect("the client is running"),
+                RdpOutputEvent::LoginComplete
+            ) {}
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(suppressed.load(Ordering::Relaxed), "the logon resumed display updates");
+
+            input.try_send(RdpInputEvent::SuppressOutput(false)).unwrap();
+            assert!(poll_until(|| !suppressed.load(Ordering::Relaxed)).await);
+        })
+        .await
+        .expect("the client answers in time");
+        input.request_close();
+        client_task.await.unwrap();
+        server_task.abort();
+    }))
+    .await;
 }
 
 fn shutdown_test_client_config(
