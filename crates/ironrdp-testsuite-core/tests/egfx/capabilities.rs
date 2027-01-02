@@ -12,7 +12,8 @@
 
 use ironrdp_core::{ReadCursor, decode, decode_cursor, encode_vec};
 use ironrdp_egfx::pdu::{
-    CapabilitiesAdvertisePdu, CapabilitiesV8Flags, CapabilitySet, CapabilityVersion, GfxPdu, Guid, RawCapabilitySet,
+    CapabilitiesAdvertisePdu, CapabilitiesV8Flags, CapabilitiesV11Flags, CapabilitySet, CapabilityVersion, GfxPdu,
+    Guid, RawCapabilitySet,
 };
 use proptest::{prelude::*, sample::select};
 
@@ -69,6 +70,10 @@ fn version() -> impl Strategy<Value = u32> {
             CapabilityVersion::V10_6.0,
             CapabilityVersion::V10_6_ERR.0,
             CapabilityVersion::V10_7.0,
+            CapabilityVersion::V11_1.0,
+            CapabilityVersion::V11_2.0,
+            CapabilityVersion::V11_3.0,
+            CapabilityVersion::V11_5.0,
             CapabilityVersion::V12_1.0,
             CapabilityVersion::V12_2.0,
             CapabilityVersion::V12_3.0,
@@ -201,4 +206,58 @@ fn advertise_with_extended_sets_roundtrips() {
     fn set() -> impl Strategy<Value = (u32, Vec<u8>)> {
         (version(), proptest::collection::vec(any::<u8>(), 0..40usize))
     }
+}
+
+// oracle: reference rdclientax.dll 2.0.1747.0 counted capability table at 0x1809D1F90 (11.1/11.2/11.3/11.5 carry 4-byte flags; 11.4 carries 8 bytes and stays raw)
+#[test]
+fn v11_capability_sets_roundtrip_and_retain_unknown_bits() {
+    let cases = [
+        (
+            CapabilitySet::V11_1 {
+                flags: CapabilitiesV11Flags::SMALL_CACHE | CapabilitiesV11Flags::SCP_DISABLE,
+            },
+            0x000B_0101u32,
+            0x0000_0102u32,
+        ),
+        (
+            CapabilitySet::V11_2 {
+                flags: CapabilitiesV11Flags::HEVC_ENABLE | CapabilitiesV11Flags::from_bits_retain(0x0200),
+            },
+            0x000B_0200u32,
+            0x0000_0600u32,
+        ),
+        (
+            CapabilitySet::V11_3 {
+                flags: CapabilitiesV11Flags::HEVC_ENABLE | CapabilitiesV11Flags::AVCMM_ENABLE,
+            },
+            0x000B_0300u32,
+            0x0000_0C00u32,
+        ),
+        (
+            CapabilitySet::V11_5 {
+                flags: CapabilitiesV11Flags::HEVC_ENABLE | CapabilitiesV11Flags::HEVC_I444,
+            },
+            0x000B_0500u32,
+            0x0000_2400u32,
+        ),
+    ];
+
+    for (cap, expected_version, expected_flags) in cases {
+        let mut expected_wire = Vec::with_capacity(12);
+        expected_wire.extend_from_slice(&expected_version.to_le_bytes());
+        expected_wire.extend_from_slice(&4u32.to_le_bytes());
+        expected_wire.extend_from_slice(&expected_flags.to_le_bytes());
+
+        let raw = RawCapabilitySet::from(&cap);
+        assert_eq!(encode_vec(&raw).expect("encode v11"), expected_wire);
+
+        let decoded: RawCapabilitySet = decode(&expected_wire).expect("decode v11");
+        assert_eq!(decoded.parsed().expect("parse v11"), Some(cap));
+    }
+
+    // Version 11.4 (0x000B0400, 8 bytes) remains an unparsed RawCapabilitySet.
+    let v11_4_wire = raw_advertise_one(0x000B_0400, &[0x00, 0x13, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    let pdu: CapabilitiesAdvertisePdu = decode(&v11_4_wire).expect("decode v11.4");
+    assert_eq!(pdu.0[0].parsed().expect("parse v11.4"), None);
+    assert_eq!(encode_vec(&pdu).expect("re-encode v11.4"), v11_4_wire);
 }

@@ -106,22 +106,48 @@ It drops 10.7 when DWM composition is unavailable, or for RemoteApp before Windo
 | 11.5, `0x000B0500` | 4 | `0x00002FE2` |
 
 The bits up to `0x80` are those of `RDPGFX_CAPSET_VERSION107`.
-A confirmed version from 11.3 sets `DecodeHEVCKeyFrameHeader`, and the confirmation reads HEVC properties for these versions, but which bit means what was not established.
+Higher flag bits observed in Windows App and AVD clients:
+
+| Bit | Flag | Versions |
+| --- | --- | --- |
+| `0x00000100` | `SCP_DISABLE` | 11.1 and later |
+| `0x00000400` | `HEVC_ENABLE` | 11.2 and later |
+| `0x00000800` | `AVCMM_ENABLE` | 11.3 and later |
+| `0x00002000` | `HEVC_I444` | 11.5 |
+
+A confirmed version from 11.3 sets `DecodeHEVCKeyFrameHeader` and expects the 1-byte `frameAttributes` field in HEVC bitmap streams.
+
+## HEVC bitmap stream
+
+`RDPGFX_WIRE_TO_SURFACE_PDU_1` carries HEVC frames using `codecId` `0x0010` (`Codec1Type::Hevc420`) and `0x0012` (`Codec1Type::Hevc444`).
+Its `bitmapData` payload (`RDPGFX_HEVC_BITMAP_STREAM`) has the following layout:
+
+| Field | Size | Description |
+| --- | --- | --- |
+| `metablock` | variable | `RDPGFX_H264_METABLOCK` (`nRect`, `regionRects`, `quantQualityVals`) |
+| `cbNalSizes` | 4 | Byte length of `nalSize`, `4 * nalCount` (`4..=2048`, up to 512 NAL units) |
+| `nalSize` | `cbNalSizes` | Array of little-endian `u32` NAL unit lengths, each including its Annex B start code |
+| `frameAttributes` | 0 or 1 | Present on versions 11.3 and 11.5 only; bit 0 (`0x01`) marks a keyframe |
+| `hevcBitstream` | `sum(nalSize)` | Raw HEVC Annex B byte stream |
 
 ## What IronRDP implements
 
 - `CapabilitiesAdvertisePdu` holds the counted sets in its first field and the extended sets in its second, encodes them in that order with `capsSetCount` counting the first only, and decodes the extended sets up to the end of the PDU; `GfxPdu` bounds the PDU by `pduLength`.
+- `CapabilitySet::V11_1`, `V11_2`, `V11_3`, and `V11_5` carry `CapabilitiesV11Flags`, retaining any unknown flag bits on decode.
 - `CapabilitySet::V12_1` and `CapabilitySet::V12_2` carry the two contexts as `Guid`s.
-  Version 12.3 and the version 11 sets decode as `RawCapabilitySet` only.
+  Version 11.4 and version 12.3 decode as `RawCapabilitySet` only.
+- `Codec1Type::Hevc420` (`0x0010`) and `Codec1Type::Hevc444` (`0x0012`), `split_annex_b_nal_sizes`, `encode_hevc_bitmap_stream`, `GraphicsPipelineServer::try_send_hevc420_frame` / `send_hevc420_frame`, and `GraphicsPipelineServer::try_send_hevc444_frame` / `send_hevc444_frame` encode and queue HEVC 4:2:0 and HEVC 4:4:4 frames when a handler opts into version 11.2+ with `HEVC_ENABLE` (and version 11.5 with `HEVC_ENABLE | HEVC_I444` for 4:4:4).
 - `GraphicsPipelineClient::with_extended_capabilities` adds extended sets, filtered like the counted ones; none are sent by default.
   A confirmed 12.1 or 12.2 turns AVC420 and AVC444 on and keeps the regular cache size.
+  The client forwards incoming `Hevc420` and `Hevc444` `WireToSurface1` PDUs to `GfxHandler::on_unhandled_pdu`.
 - The server never prefers a version 12 set; if it falls back to one, it assumes no AVC and the small cache.
-- `ironrdp-client` does not advertise them yet.
+  The default server `preferred_capabilities` list stops at version 10.7 so servers without an HEVC encoder opt in explicitly.
+- `ironrdp-client` does not advertise version 11 or 12 sets yet.
 
 ## Not recovered
 
 - What a server does differently for 12.1 and 12.2, and which graphics it sends on this channel after confirming one.
 - What the encoder global context selects, and what the local contexts mean beyond when the client sets them.
 - The meaning of the 12.3 field at data offset 32 beyond its value, the 16 bytes after it, and the license challenge format.
-- The flag bits above `0x80` in the version 11 sets, and the 8-byte data of 11.4.
+- Bit `0x0200` in the version 11.2+ flag mask and the 8-byte data of 11.4.
 - The bitmap cache size a server uses after confirming a version 12 set.

@@ -3019,11 +3019,23 @@ impl GraphicsPipelineHandler for H264GraphicsPipelineHandler {
 ///
 /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
 fn without_scaled_maps(capability: CapabilitySet) -> CapabilitySet {
-    use ironrdp_egfx::pdu::CapabilitiesV107Flags;
+    use ironrdp_egfx::pdu::{CapabilitiesV11Flags, CapabilitiesV107Flags};
 
     match capability {
         CapabilitySet::V10_7 { flags } => CapabilitySet::V10_7 {
             flags: flags | CapabilitiesV107Flags::SCALEDMAP_DISABLE,
+        },
+        CapabilitySet::V11_1 { flags } => CapabilitySet::V11_1 {
+            flags: flags | CapabilitiesV11Flags::SCALEDMAP_DISABLE,
+        },
+        CapabilitySet::V11_2 { flags } => CapabilitySet::V11_2 {
+            flags: flags | CapabilitiesV11Flags::SCALEDMAP_DISABLE,
+        },
+        CapabilitySet::V11_3 { flags } => CapabilitySet::V11_3 {
+            flags: flags | CapabilitiesV11Flags::SCALEDMAP_DISABLE,
+        },
+        CapabilitySet::V11_5 { flags } => CapabilitySet::V11_5 {
+            flags: flags | CapabilitiesV11Flags::SCALEDMAP_DISABLE,
         },
         other => other,
     }
@@ -3035,7 +3047,13 @@ fn without_scaled_maps(capability: CapabilitySet) -> CapabilitySet {
 /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
 fn without_avc(capability: CapabilitySet) -> Option<CapabilitySet> {
     use ironrdp_egfx::pdu::{
-        CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags,
+        CapabilitiesV10Flags, CapabilitiesV11Flags, CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags,
+        CapabilitiesV107Flags,
+    };
+
+    let disable_v11_video = |flags: CapabilitiesV11Flags| {
+        (flags | CapabilitiesV11Flags::AVC_DISABLED)
+            .difference(CapabilitiesV11Flags::HEVC_ENABLE | CapabilitiesV11Flags::HEVC_I444)
     };
 
     let capability = match capability {
@@ -3067,6 +3085,18 @@ fn without_avc(capability: CapabilitySet) -> Option<CapabilitySet> {
         },
         CapabilitySet::V10_7 { flags } => CapabilitySet::V10_7 {
             flags: flags | CapabilitiesV107Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V11_1 { flags } => CapabilitySet::V11_1 {
+            flags: disable_v11_video(flags),
+        },
+        CapabilitySet::V11_2 { flags } => CapabilitySet::V11_2 {
+            flags: disable_v11_video(flags),
+        },
+        CapabilitySet::V11_3 { flags } => CapabilitySet::V11_3 {
+            flags: disable_v11_video(flags),
+        },
+        CapabilitySet::V11_5 { flags } => CapabilitySet::V11_5 {
+            flags: disable_v11_video(flags),
         },
     };
     Some(capability)
@@ -3601,8 +3631,8 @@ mod tests {
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn without_h264_every_graphics_version_is_offered_with_avc_off() {
         use ironrdp_egfx::pdu::{
-            CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags,
-            CapabilitiesV107Flags, CapabilityVersion,
+            CapabilitiesV10Flags, CapabilitiesV11Flags, CapabilitiesV81Flags, CapabilitiesV103Flags,
+            CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilityVersion,
         };
 
         let advertised = advertised_capabilities(graphics_pipeline_without_h264());
@@ -3635,6 +3665,13 @@ mod tests {
                 | CapabilitySet::V10_6 { flags }
                 | CapabilitySet::V10_6Err { flags } => flags.contains(CapabilitiesV104Flags::AVC_DISABLED),
                 CapabilitySet::V10_7 { flags } => flags.contains(CapabilitiesV107Flags::AVC_DISABLED),
+                CapabilitySet::V11_1 { flags }
+                | CapabilitySet::V11_2 { flags }
+                | CapabilitySet::V11_3 { flags }
+                | CapabilitySet::V11_5 { flags } => {
+                    flags.contains(CapabilitiesV11Flags::AVC_DISABLED)
+                        && !flags.intersects(CapabilitiesV11Flags::HEVC_ENABLE | CapabilitiesV11Flags::HEVC_I444)
+                }
                 CapabilitySet::V10_1 | CapabilitySet::V12_1 { .. } | CapabilitySet::V12_2 { .. } => false,
             };
             assert!(avc_off, "{capability:?} leaves AVC on");

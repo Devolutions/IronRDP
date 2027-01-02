@@ -4,9 +4,9 @@ use ironrdp_core::{Decode as _, Encode, ReadCursor, WriteCursor, encode_vec};
 use ironrdp_dvc::{DvcMessage, DvcProcessor as _};
 use ironrdp_egfx::pdu::{
     Avc420Region, Avc444BitmapStream, CacheEntryMetadata, CacheImportOfferPdu, CapabilitiesAdvertisePdu,
-    CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags,
-    CapabilitiesV107Flags, CapabilitySet, Codec1Type, Codec2Type, Encoding, FrameAcknowledgePdu, GfxPdu, PixelFormat,
-    Point, QueueDepth, ResetGraphicsPdu,
+    CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV11Flags, CapabilitiesV81Flags, CapabilitiesV103Flags,
+    CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, Codec1Type, Codec2Type, Encoding, FrameAcknowledgePdu,
+    GfxPdu, PixelFormat, Point, QueueDepth, ResetGraphicsPdu,
 };
 use ironrdp_egfx::server::{
     Avc444SubStream, Avc444Tile, FrameSubmissionError, GraphicsPipelineHandler, GraphicsPipelineServer,
@@ -883,6 +883,82 @@ fn zgfx_sends_h264_uncompressed_and_keeps_history_in_step(
         codecs.push(wire.codec_id);
     }
     assert_eq!(codecs, [Codec1Type::ClearCodec, h264_codec, Codec1Type::ClearCodec]);
+}
+
+/// HEVC surface commands go out uncompressed in both compressing modes and keep the ZGFX history
+/// in step for subsequent compressed ClearCodec frames (both single-segment and multipart).
+#[rstest]
+fn zgfx_sends_hevc_uncompressed_and_keeps_history_in_step(
+    #[values(CompressionMode::Auto, CompressionMode::Always)] mode: CompressionMode,
+    #[values(Codec1Type::Hevc420, Codec1Type::Hevc444)] hevc_codec: Codec1Type,
+    #[values(8_000, 70_000)] hevc_payload_len: usize,
+) {
+    let flags = CapabilitiesV11Flags::HEVC_ENABLE | CapabilitiesV11Flags::HEVC_I444;
+    let mut server = GraphicsPipelineServer::with_compression(
+        Box::new(PreferredCapsHandler(vec![CapabilitySet::V11_5 { flags }])),
+        mode,
+    );
+    let advertise =
+        GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V11_5 { flags }]));
+    server.process(0, &encode_pdu(&advertise)).expect("negotiate V11.5");
+    let surface_id = server.create_surface(64, 64).expect("create surface");
+    let mut decompressor = Decompressor::new();
+    for message in server.drain_output() {
+        let wrapped = encode_vec(message.as_ref()).expect("encode setup message");
+        let mut decoded = Vec::new();
+        decompressor
+            .decompress(&wrapped, &mut decoded)
+            .expect("sync setup history");
+    }
+
+    let clearcodec_data = b"lossless tile bytes that repeat ".repeat(64);
+    let mut hevc_data = vec![0x00, 0x00, 0x00, 0x01, 0x26, 0x01];
+    hevc_data.extend((0..=u8::MAX).cycle().skip(5).step_by(11).take(hevc_payload_len));
+    let destination = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 16,
+        bottom: 16,
+    };
+    let regions = [Avc420Region::full_frame(64, 64, 22)];
+
+    server
+        .send_clearcodec_frame(surface_id, destination.clone(), clearcodec_data.clone(), 42)
+        .expect("queue ClearCodec frame");
+    match hevc_codec {
+        Codec1Type::Hevc420 => server
+            .try_send_hevc420_frame(surface_id, &hevc_data, &regions, true, 42)
+            .expect("queue HEVC420 frame"),
+        Codec1Type::Hevc444 => server
+            .try_send_hevc444_frame(surface_id, &hevc_data, &regions, true, 42)
+            .expect("queue HEVC444 frame"),
+        other => unreachable!("unexpected test codec {other:?}"),
+    };
+    server
+        .send_clearcodec_frame(surface_id, destination, clearcodec_data.clone(), 42)
+        .expect("queue second ClearCodec frame");
+
+    let mut codecs = Vec::new();
+    for message in server.drain_output() {
+        let wrapped = encode_vec(message.as_ref()).expect("encode DVC message");
+        let compressed = first_segment_is_compressed(&wrapped);
+        let mut decoded = Vec::new();
+        decompressor.decompress(&wrapped, &mut decoded).expect("decompress PDU");
+        let pdu = GfxPdu::decode(&mut ReadCursor::new(&decoded)).expect("decode PDU");
+        let GfxPdu::WireToSurface1(wire) = pdu else {
+            continue;
+        };
+        match wire.codec_id {
+            Codec1Type::ClearCodec => {
+                assert!(compressed, "ClearCodec PDU should be compressed");
+                assert_eq!(wire.bitmap_data, clearcodec_data);
+            }
+            codec if codec == hevc_codec => assert!(!compressed, "HEVC PDU should be sent uncompressed"),
+            other => panic!("unexpected codec {other:?}"),
+        }
+        codecs.push(wire.codec_id);
+    }
+    assert_eq!(codecs, [Codec1Type::ClearCodec, hevc_codec, Codec1Type::ClearCodec]);
 }
 
 /// Whether each ZGFX segment of a wrapped DVC message is compressed.
@@ -6420,4 +6496,201 @@ fn a_fallback_confirm_takes_the_highest_set_the_client_advertised() {
             flags: CapabilitiesV107Flags::SCALEDMAP_DISABLE,
         })
     );
+}
+
+// oracle: reference crates/ironrdp-egfx/PROTOCOL.md#counted-version-11-sets (opt-in V11.5 with HEVC_ENABLE negotiates HEVC420 and frameAttributes, while default preferred_capabilities stays on V10.7)
+#[test]
+fn v11_negotiation_enables_hevc_only_when_server_and_client_both_offer_it() {
+    let client_caps = [
+        CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::empty(),
+        },
+        CapabilitySet::V11_5 {
+            flags: CapabilitiesV11Flags::HEVC_ENABLE
+                | CapabilitiesV11Flags::HEVC_I444
+                | CapabilitiesV11Flags::SMALL_CACHE,
+        },
+    ];
+    let advertise = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&client_caps));
+
+    // Default server stops at V10_7 and does not enable HEVC.
+    let mut default_server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
+    default_server
+        .process(0, &encode_pdu(&advertise))
+        .expect("default server advertise");
+    assert_eq!(
+        default_server.negotiated_capabilities(),
+        Some(&CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::empty(),
+        })
+    );
+    assert!(!default_server.supports_hevc420());
+
+    // Opt-in server offering V11_5 with HEVC_ENABLE keeps client's SMALL_CACHE and intersects HEVC flags.
+    let hevc_handler = PreferredCapsHandler(vec![CapabilitySet::V11_5 {
+        flags: CapabilitiesV11Flags::HEVC_ENABLE,
+    }]);
+    let mut hevc_server = GraphicsPipelineServer::new(Box::new(hevc_handler));
+    let sent = hevc_server
+        .process(0, &encode_pdu(&advertise))
+        .expect("hevc server advertise");
+    let pdus = decode_pdus(&sent);
+    let [GfxPdu::CapabilitiesConfirm(confirm)] = pdus.as_slice() else {
+        panic!("expected CapabilitiesConfirm, got {pdus:?}");
+    };
+    assert_eq!(
+        confirm.0.parsed().expect("parse confirm"),
+        Some(CapabilitySet::V11_5 {
+            flags: CapabilitiesV11Flags::HEVC_ENABLE | CapabilitiesV11Flags::SMALL_CACHE,
+        })
+    );
+    assert!(hevc_server.supports_hevc420());
+    assert!(!hevc_server.supports_hevc444());
+    assert!(hevc_server.codec_capabilities().hevc_frame_attributes);
+}
+
+// oracle: reference crates/ironrdp-egfx/PROTOCOL.md#hevc-bitmap-stream (V11.2 omits frameAttributes, V11.5 includes it; try_send_hevc420_frame rejects unsupported codec and malformed streams)
+#[test]
+fn try_send_hevc420_frame_queues_wire_to_surface_and_validates_inputs() {
+    let hevc_stream = [
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, // VPS
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, // IDR
+    ];
+    let regions = [Avc420Region::full_frame(64, 64, 22)];
+
+    // Without HEVC negotiated, submission returns Hevc420Unsupported.
+    let (mut v10_server, _) = server_after_advertising(
+        Box::new(TestHandler::new()),
+        CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::empty(),
+        },
+    );
+    let surface_id = v10_server.create_surface(64, 64).expect("create surface");
+    assert_eq!(
+        v10_server.try_send_hevc420_frame(surface_id, &hevc_stream, &regions, true, 100),
+        Err(FrameSubmissionError::Hevc420Unsupported)
+    );
+
+    // With V11.5 + HEVC_ENABLE negotiated, valid frames queue StartFrame, WireToSurface1(Hevc420), EndFrame.
+    let (mut v11_server, _) = server_after_advertising(
+        Box::new(PreferredCapsHandler(vec![CapabilitySet::V11_5 {
+            flags: CapabilitiesV11Flags::HEVC_ENABLE,
+        }])),
+        CapabilitySet::V11_5 {
+            flags: CapabilitiesV11Flags::HEVC_ENABLE,
+        },
+    );
+    let surface_id = v11_server.create_surface(64, 64).expect("create surface");
+    let _ = v11_server.drain_output();
+
+    assert_eq!(
+        v11_server.try_send_hevc420_frame(surface_id, &[0x01, 0x02, 0x03, 0x04], &regions, true, 100),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(v11_server.drain_output().is_empty());
+
+    let frame_id = v11_server
+        .try_send_hevc420_frame(surface_id, &hevc_stream, &regions, true, 100)
+        .expect("queue HEVC frame");
+    let sent = v11_server.drain_output();
+    let pdus = decode_pdus(&sent);
+    assert_eq!(pdus.len(), 3);
+    assert!(matches!(pdus[0], GfxPdu::StartFrame(ref sf) if sf.frame_id == frame_id));
+    match &pdus[1] {
+        GfxPdu::WireToSurface1(wts) => {
+            assert_eq!(wts.surface_id, surface_id);
+            assert_eq!(wts.codec_id, Codec1Type::Hevc420);
+            assert!(wts.bitmap_data.ends_with(&hevc_stream));
+            // 1-byte frameAttributes right before hevc_stream must be 0x01 for a keyframe on V11.5.
+            assert_eq!(wts.bitmap_data[wts.bitmap_data.len() - hevc_stream.len() - 1], 0x01);
+        }
+        other => panic!("expected WireToSurface1, got {other:?}"),
+    }
+    assert!(matches!(pdus[2], GfxPdu::EndFrame(ref ef) if ef.frame_id == frame_id));
+}
+
+#[test]
+fn hevc444_requires_v11_5_with_both_hevc_enable_and_hevc_i444() {
+    let both = CapabilitiesV11Flags::HEVC_ENABLE | CapabilitiesV11Flags::HEVC_I444;
+
+    // V11.5 with HEVC_ENABLE | HEVC_I444 on both sides enables HEVC 4:4:4.
+    let (v11_5_both, _) = server_after_advertising(
+        Box::new(PreferredCapsHandler(vec![CapabilitySet::V11_5 { flags: both }])),
+        CapabilitySet::V11_5 { flags: both },
+    );
+    assert!(v11_5_both.supports_hevc420());
+    assert!(v11_5_both.supports_hevc444());
+
+    // HEVC_I444 without HEVC_ENABLE leaves both HEVC modes off.
+    let (v11_5_only_i444, _) = server_after_advertising(
+        Box::new(PreferredCapsHandler(vec![CapabilitySet::V11_5 { flags: both }])),
+        CapabilitySet::V11_5 {
+            flags: CapabilitiesV11Flags::HEVC_I444,
+        },
+    );
+    assert!(!v11_5_only_i444.supports_hevc420());
+    assert!(!v11_5_only_i444.supports_hevc444());
+
+    // V11.3 never enables HEVC 4:4:4 even if HEVC_I444 is set in the flags.
+    let (v11_3_both, _) = server_after_advertising(
+        Box::new(PreferredCapsHandler(vec![CapabilitySet::V11_3 { flags: both }])),
+        CapabilitySet::V11_3 { flags: both },
+    );
+    assert!(v11_3_both.supports_hevc420());
+    assert!(!v11_3_both.supports_hevc444());
+}
+
+// oracle: reference crates/ironrdp-egfx/PROTOCOL.md#hevc-bitmap-stream (V11.5 with HEVC_ENABLE | HEVC_I444 queues Codec1Type::Hevc444 with 1-byte frameAttributes)
+#[test]
+fn try_send_hevc444_frame_queues_wire_to_surface_and_rejects_without_hevc_i444() {
+    let hevc_stream = [
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, // VPS
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, // IDR
+    ];
+    let regions = [Avc420Region::full_frame(64, 64, 22)];
+    let both = CapabilitiesV11Flags::HEVC_ENABLE | CapabilitiesV11Flags::HEVC_I444;
+
+    // V11.5 with HEVC_ENABLE only (no HEVC_I444) rejects HEVC444 submission.
+    let (mut hevc420_only, _) = server_after_advertising(
+        Box::new(PreferredCapsHandler(vec![CapabilitySet::V11_5 { flags: both }])),
+        CapabilitySet::V11_5 {
+            flags: CapabilitiesV11Flags::HEVC_ENABLE,
+        },
+    );
+    let surface_id = hevc420_only.create_surface(64, 64).expect("create surface");
+    assert_eq!(
+        hevc420_only.hevc444_submission_state(surface_id),
+        Err(FrameSubmissionError::Hevc444Unsupported)
+    );
+    assert_eq!(
+        hevc420_only.try_send_hevc444_frame(surface_id, &hevc_stream, &regions, true, 100),
+        Err(FrameSubmissionError::Hevc444Unsupported)
+    );
+
+    // V11.5 with both flags queues StartFrame, WireToSurface1(Hevc444), EndFrame.
+    let (mut hevc444_server, _) = server_after_advertising(
+        Box::new(PreferredCapsHandler(vec![CapabilitySet::V11_5 { flags: both }])),
+        CapabilitySet::V11_5 { flags: both },
+    );
+    let surface_id = hevc444_server.create_surface(64, 64).expect("create surface");
+    let _ = hevc444_server.drain_output();
+    assert_eq!(hevc444_server.hevc444_submission_state(surface_id), Ok(()));
+
+    let frame_id = hevc444_server
+        .try_send_hevc444_frame(surface_id, &hevc_stream, &regions, true, 100)
+        .expect("queue HEVC444 frame");
+    let sent = hevc444_server.drain_output();
+    let pdus = decode_pdus(&sent);
+    assert_eq!(pdus.len(), 3);
+    assert!(matches!(pdus[0], GfxPdu::StartFrame(ref sf) if sf.frame_id == frame_id));
+    match &pdus[1] {
+        GfxPdu::WireToSurface1(wts) => {
+            assert_eq!(wts.surface_id, surface_id);
+            assert_eq!(wts.codec_id, Codec1Type::Hevc444);
+            assert!(wts.bitmap_data.ends_with(&hevc_stream));
+            assert_eq!(wts.bitmap_data[wts.bitmap_data.len() - hevc_stream.len() - 1], 0x01);
+        }
+        other => panic!("expected WireToSurface1, got {other:?}"),
+    }
+    assert!(matches!(pdus[2], GfxPdu::EndFrame(ref ef) if ef.frame_id == frame_id));
 }

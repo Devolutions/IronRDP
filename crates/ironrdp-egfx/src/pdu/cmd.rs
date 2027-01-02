@@ -1673,6 +1673,30 @@ impl RawCapabilitySet {
                     flags: CapabilitiesV107Flags::from_bits_retain(cur.read_u32()),
                 }
             }
+            CapabilityVersion::V11_1 => {
+                ensure_size!(in: cur, size: 4);
+                CapabilitySet::V11_1 {
+                    flags: CapabilitiesV11Flags::from_bits_retain(cur.read_u32()),
+                }
+            }
+            CapabilityVersion::V11_2 => {
+                ensure_size!(in: cur, size: 4);
+                CapabilitySet::V11_2 {
+                    flags: CapabilitiesV11Flags::from_bits_retain(cur.read_u32()),
+                }
+            }
+            CapabilityVersion::V11_3 => {
+                ensure_size!(in: cur, size: 4);
+                CapabilitySet::V11_3 {
+                    flags: CapabilitiesV11Flags::from_bits_retain(cur.read_u32()),
+                }
+            }
+            CapabilityVersion::V11_5 => {
+                ensure_size!(in: cur, size: 4);
+                CapabilitySet::V11_5 {
+                    flags: CapabilitiesV11Flags::from_bits_retain(cur.read_u32()),
+                }
+            }
             CapabilityVersion::V12_1 => {
                 let (global_context, local_context) = read_encoder_contexts(&mut cur)?;
                 CapabilitySet::V12_1 {
@@ -1783,6 +1807,41 @@ pub enum CapabilitySet {
     V10_7 {
         flags: CapabilitiesV107Flags,
     },
+    /// Version 11.1, which [MS-RDPEGFX] names only in its section 3.2.5.19 product behavior note.
+    ///
+    /// See [Counted version 11 sets] for the wire layout and flag bits.
+    ///
+    /// [MS-RDPEGFX]: <https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0>
+    /// [Counted version 11 sets]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-egfx/PROTOCOL.md#counted-version-11-sets
+    V11_1 {
+        flags: CapabilitiesV11Flags,
+    },
+    /// Version 11.2, adding HEVC 4:2:0 negotiation via [`CapabilitiesV11Flags::HEVC_ENABLE`].
+    ///
+    /// See [Counted version 11 sets].
+    ///
+    /// [Counted version 11 sets]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-egfx/PROTOCOL.md#counted-version-11-sets
+    V11_2 {
+        flags: CapabilitiesV11Flags,
+    },
+    /// Version 11.3, adding the 1-byte `frameAttributes` field to HEVC bitmap streams.
+    ///
+    /// See [Counted version 11 sets] and [HEVC bitmap stream].
+    ///
+    /// [Counted version 11 sets]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-egfx/PROTOCOL.md#counted-version-11-sets
+    /// [HEVC bitmap stream]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-egfx/PROTOCOL.md#hevc-bitmap-stream
+    V11_3 {
+        flags: CapabilitiesV11Flags,
+    },
+    /// Version 11.5, adding HEVC 4:4:4 negotiation via [`CapabilitiesV11Flags::HEVC_I444`].
+    ///
+    /// See [Counted version 11 sets] and [HEVC bitmap stream].
+    ///
+    /// [Counted version 11 sets]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-egfx/PROTOCOL.md#counted-version-11-sets
+    /// [HEVC bitmap stream]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-egfx/PROTOCOL.md#hevc-bitmap-stream
+    V11_5 {
+        flags: CapabilitiesV11Flags,
+    },
     /// Version 12.1, which [MS-RDPEGFX] does not describe.
     ///
     /// Windows App sends it as an extended capability set; see [Extended capability sets].
@@ -1824,6 +1883,10 @@ impl CapabilitySet {
             CapabilitySet::V10_6 { .. } => CapabilityVersion::V10_6,
             CapabilitySet::V10_6Err { .. } => CapabilityVersion::V10_6_ERR,
             CapabilitySet::V10_7 { .. } => CapabilityVersion::V10_7,
+            CapabilitySet::V11_1 { .. } => CapabilityVersion::V11_1,
+            CapabilitySet::V11_2 { .. } => CapabilityVersion::V11_2,
+            CapabilitySet::V11_3 { .. } => CapabilityVersion::V11_3,
+            CapabilitySet::V11_5 { .. } => CapabilityVersion::V11_5,
             CapabilitySet::V12_1 { .. } => CapabilityVersion::V12_1,
             CapabilitySet::V12_2 { .. } => CapabilityVersion::V12_2,
         }
@@ -1843,7 +1906,11 @@ impl CapabilitySet {
             | CapabilitySet::V10_5 { .. }
             | CapabilitySet::V10_6 { .. }
             | CapabilitySet::V10_6Err { .. }
-            | CapabilitySet::V10_7 { .. } => 4,
+            | CapabilitySet::V10_7 { .. }
+            | CapabilitySet::V11_1 { .. }
+            | CapabilitySet::V11_2 { .. }
+            | CapabilitySet::V11_3 { .. }
+            | CapabilitySet::V11_5 { .. } => 4,
         }
     }
 
@@ -1862,6 +1929,10 @@ impl CapabilitySet {
             CapabilitySet::V10_6 { flags } => dst.write_u32(flags.bits()),
             CapabilitySet::V10_6Err { flags } => dst.write_u32(flags.bits()),
             CapabilitySet::V10_7 { flags } => dst.write_u32(flags.bits()),
+            CapabilitySet::V11_1 { flags }
+            | CapabilitySet::V11_2 { flags }
+            | CapabilitySet::V11_3 { flags }
+            | CapabilitySet::V11_5 { flags } => dst.write_u32(flags.bits()),
             CapabilitySet::V12_1 {
                 global_context,
                 local_context,
@@ -1925,6 +1996,14 @@ impl CapabilityVersion {
     pub const V10_6: Self = Self(0xa_0600); // [MS-RDPEGFX-errata]
     pub const V10_6_ERR: Self = Self(0xa_0601); // defined similar to FreeRDP to maintain best compatibility
     pub const V10_7: Self = Self(0xa_0701);
+    /// Version 11.1, named in the [MS-RDPEGFX] section 3.2.5.19 product behavior note.
+    pub const V11_1: Self = Self(0xb_0101);
+    /// Version 11.2, adding HEVC 4:2:0 negotiation via `CapabilitiesV11Flags::HEVC_ENABLE`.
+    pub const V11_2: Self = Self(0xb_0200);
+    /// Version 11.3, adding the 1-byte `frameAttributes` field to HEVC bitmap streams.
+    pub const V11_3: Self = Self(0xb_0300);
+    /// Version 11.5, adding HEVC 4:4:4 negotiation via `CapabilitiesV11Flags::HEVC_I444`.
+    pub const V11_5: Self = Self(0xb_0500);
     /// Version 12.1, sent by Windows App as an extended capability set.
     pub const V12_1: Self = Self(0xc_0100);
     /// Version 12.2, sent by Windows App as an extended capability set.
@@ -1952,6 +2031,10 @@ impl CapabilityVersion {
                 | Self::V10_6
                 | Self::V10_6_ERR
                 | Self::V10_7
+                | Self::V11_1
+                | Self::V11_2
+                | Self::V11_3
+                | Self::V11_5
                 | Self::V12_1
                 | Self::V12_2
         )
@@ -2067,6 +2150,30 @@ bitflags! {
         const AVC_DISABLED = 0x20;
         const AVC_THIN_CLIENT = 0x40;
         const SCALEDMAP_DISABLE = 0x80;
+
+        const _ = !0;
+    }
+}
+
+bitflags! {
+    /// Capability flags carried by RDPGFX version 11.1, 11.2, 11.3, and 11.5 capability sets.
+    ///
+    /// Bits up to `0x80` match `CapabilitiesV107Flags`; higher bits are observed in Windows App.
+    /// See [Counted version 11 sets].
+    ///
+    /// [Counted version 11 sets]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-egfx/PROTOCOL.md#counted-version-11-sets
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct CapabilitiesV11Flags: u32 {
+        const THIN_CLIENT = 0x0000_0001;
+        const SMALL_CACHE = 0x0000_0002;
+        const AVC_DISABLED = 0x0000_0020;
+        const AVC_THIN_CLIENT = 0x0000_0040;
+        const SCALEDMAP_DISABLE = 0x0000_0080;
+        const SCP_DISABLE = 0x0000_0100;
+        const HEVC_ENABLE = 0x0000_0400;
+        const AVCMM_ENABLE = 0x0000_0800;
+        const HEVC_I444 = 0x0000_2000;
 
         const _ = !0;
     }
@@ -2326,6 +2433,8 @@ pub enum Codec1Type {
     Alpha = 0xc,
     Avc444 = 0xe,
     Avc444v2 = 0xf,
+    Hevc420 = 0x10,
+    Hevc444 = 0x12,
 }
 
 impl TryFrom<u16> for Codec1Type {
@@ -2341,6 +2450,8 @@ impl TryFrom<u16> for Codec1Type {
             0xc => Ok(Codec1Type::Alpha),
             0xe => Ok(Codec1Type::Avc444),
             0xf => Ok(Codec1Type::Avc444v2),
+            0x10 => Ok(Codec1Type::Hevc420),
+            0x12 => Ok(Codec1Type::Hevc444),
             _ => Err(invalid_field_err!("Codec1Type", "invalid codec type")),
         }
     }

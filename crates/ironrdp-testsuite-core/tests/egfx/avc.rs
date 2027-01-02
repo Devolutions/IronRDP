@@ -1,6 +1,7 @@
 use ironrdp_core::{Decode as _, EncodeErrorKind, ReadCursor, encode_vec};
 use ironrdp_egfx::pdu::{
-    Avc420BitmapStream, Avc420Region, QuantQuality, align_to_16, annex_b_to_avc, encode_avc420_bitmap_stream,
+    Avc420BitmapStream, Avc420Region, MAX_HEVC_NAL_UNITS, QuantQuality, align_to_16, annex_b_to_avc,
+    encode_avc420_bitmap_stream, encode_hevc_bitmap_stream, split_annex_b_nal_sizes,
 };
 use rstest::rstest;
 
@@ -121,4 +122,74 @@ fn quant_quality_encode_rejects_a_qp_that_does_not_fit_the_field(#[case] quantiz
             ..
         }
     ));
+}
+
+// oracle: reference crates/ironrdp-egfx/PROTOCOL.md#hevc-bitmap-stream (nalSize entries include Annex B start codes and sum to bitstream length)
+#[test]
+fn split_annex_b_nal_sizes_handles_3_and_4_byte_start_codes() {
+    let stream = [
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0xAA, // VPS (7 bytes)
+        0x00, 0x00, 0x01, 0x42, 0x01, // SPS with 3-byte start code (5 bytes)
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xBB, 0xCC, // IDR (8 bytes)
+    ];
+
+    let sizes = split_annex_b_nal_sizes(&stream).expect("valid Annex B HEVC stream");
+    assert_eq!(sizes, vec![7, 5, 8]);
+    assert_eq!(
+        sizes
+            .iter()
+            .map(|&n| usize::try_from(n).expect("u32 fits usize"))
+            .sum::<usize>(),
+        stream.len()
+    );
+}
+
+#[rstest]
+#[case::empty(&[])]
+#[case::no_start_code(&[0x40, 0x01, 0x02, 0x03])]
+#[case::leading_garbage(&[0xFF, 0x00, 0x00, 0x00, 0x01, 0x40, 0x01])]
+#[case::bare_start_code(&[0x00, 0x00, 0x00, 0x01])]
+#[case::consecutive_start_codes(&[0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x40, 0x01])]
+fn split_annex_b_nal_sizes_rejects_malformed_inputs(#[case] input: &[u8]) {
+    assert_eq!(split_annex_b_nal_sizes(input), None);
+}
+
+#[test]
+fn split_annex_b_nal_sizes_rejects_more_than_max_nal_units() {
+    let mut stream = Vec::with_capacity((MAX_HEVC_NAL_UNITS + 1) * 5);
+    for _ in 0..=MAX_HEVC_NAL_UNITS {
+        stream.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x40]);
+    }
+    assert_eq!(split_annex_b_nal_sizes(&stream), None);
+}
+
+// oracle: reference crates/ironrdp-egfx/PROTOCOL.md#hevc-bitmap-stream (metablock, cbNalSizes, nalSize[], optional frameAttributes, bitstream)
+#[test]
+fn encode_hevc_bitmap_stream_layout_with_and_without_frame_attributes() {
+    let regions = [Avc420Region::full_frame(1920, 1080, 20)];
+    let bitstream = [
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, // 6 bytes
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0x99, // 7 bytes
+    ];
+    let metablock = encode_avc420_bitmap_stream(&regions, &[]);
+
+    let v11_2 = encode_hevc_bitmap_stream(&regions, &bitstream, false, true).expect("v11.2 stream");
+    let mut expected_v11_2 = metablock.clone();
+    expected_v11_2.extend_from_slice(&8u32.to_le_bytes()); // cbNalSizes = 2 * 4
+    expected_v11_2.extend_from_slice(&6u32.to_le_bytes());
+    expected_v11_2.extend_from_slice(&7u32.to_le_bytes());
+    expected_v11_2.extend_from_slice(&bitstream);
+    assert_eq!(v11_2, expected_v11_2);
+
+    let v11_5_key = encode_hevc_bitmap_stream(&regions, &bitstream, true, true).expect("v11.5 keyframe");
+    let mut expected_key = metablock.clone();
+    expected_key.extend_from_slice(&8u32.to_le_bytes());
+    expected_key.extend_from_slice(&6u32.to_le_bytes());
+    expected_key.extend_from_slice(&7u32.to_le_bytes());
+    expected_key.push(0x01); // frameAttributes: keyframe
+    expected_key.extend_from_slice(&bitstream);
+    assert_eq!(v11_5_key, expected_key);
+
+    let v11_5_delta = encode_hevc_bitmap_stream(&regions, &bitstream, true, false).expect("v11.5 delta");
+    assert_eq!(v11_5_delta[metablock.len() + 12], 0x00);
 }

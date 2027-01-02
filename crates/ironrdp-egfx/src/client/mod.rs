@@ -225,6 +225,15 @@ impl CodecCapabilities {
                 small_cache: flags.contains(CapabilitiesV107Flags::SMALL_CACHE),
                 thin_client: flags.contains(CapabilitiesV107Flags::AVC_THIN_CLIENT),
             },
+            CapabilitySet::V11_1 { flags }
+            | CapabilitySet::V11_2 { flags }
+            | CapabilitySet::V11_3 { flags }
+            | CapabilitySet::V11_5 { flags } => Self {
+                avc420: !flags.contains(crate::pdu::CapabilitiesV11Flags::AVC_DISABLED),
+                avc444: !flags.contains(crate::pdu::CapabilitiesV11Flags::AVC_DISABLED),
+                small_cache: flags.contains(crate::pdu::CapabilitiesV11Flags::SMALL_CACHE),
+                thin_client: flags.contains(crate::pdu::CapabilitiesV11Flags::AVC_THIN_CLIENT),
+            },
             // Windows App enables AVC when the server confirms one of these versions, and they carry no cache flag;
             // see "Confirmation" in crates/ironrdp-egfx/PROTOCOL.md.
             // UNTESTED: that AVC444 and the full cache are what a server expects after confirming one. Windows App has
@@ -855,6 +864,10 @@ impl GraphicsPipelineClient {
                 | CapabilitySet::V10_6 { .. }
                 | CapabilitySet::V10_6Err { .. }
                 | CapabilitySet::V10_7 { .. }
+                | CapabilitySet::V11_1 { .. }
+                | CapabilitySet::V11_2 { .. }
+                | CapabilitySet::V11_3 { .. }
+                | CapabilitySet::V11_5 { .. }
         ) {
             return None;
         }
@@ -1041,6 +1054,10 @@ impl GraphicsPipelineClient {
                         | CapabilitySet::V10_6 { .. }
                         | CapabilitySet::V10_6Err { .. }
                         | CapabilitySet::V10_7 { .. }
+                        | CapabilitySet::V11_1 { .. }
+                        | CapabilitySet::V11_2 { .. }
+                        | CapabilitySet::V11_3 { .. }
+                        | CapabilitySet::V11_5 { .. }
                 )
             )
             || self.qoe_frame_id != Some(frame_id)
@@ -1847,6 +1864,12 @@ impl GraphicsPipelineClient {
             }
             Codec1Type::Uncompressed => {
                 self.handle_uncompressed(pdu);
+                return Ok(());
+            }
+            Codec1Type::Hevc420 | Codec1Type::Hevc444 => {
+                trace!(codec_id = ?pdu.codec_id, "Forwarding HEVC WireToSurface1 PDU to handler");
+                self.command_unhandled = true;
+                self.handler.on_unhandled_pdu(&GfxPdu::WireToSurface1(pdu));
                 return Ok(());
             }
         };

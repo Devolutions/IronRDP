@@ -664,3 +664,105 @@ pub fn encode_avc420_bitmap_stream(regions: &[Avc420Region], h264_data: &[u8]) -
 
     buf
 }
+
+/// Maximum number of NAL units permitted in an `RDPGFX_HEVC_BITMAP_STREAM` size table (`2048 / 4`).
+pub const MAX_HEVC_NAL_UNITS: usize = 512;
+
+/// Splits an Annex B HEVC byte stream into per-NAL-unit byte lengths for `RDPGFX_HEVC_BITMAP_STREAM`.
+///
+/// Each returned length includes its leading `00 00 00 01` or `00 00 01` start code, so the lengths sum to `annex_b.len()`.
+/// Returns `None` if `annex_b` does not start with a start code, contains a bare start code with no payload bytes, or contains more than [`MAX_HEVC_NAL_UNITS`] NAL units.
+#[must_use]
+pub fn split_annex_b_nal_sizes(annex_b: &[u8]) -> Option<Vec<u32>> {
+    if annex_b.len() < 4 {
+        return None;
+    }
+
+    let mut starts: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i + 2 < annex_b.len() {
+        let start_code_len = if i + 3 < annex_b.len()
+            && annex_b[i] == 0x00
+            && annex_b[i + 1] == 0x00
+            && annex_b[i + 2] == 0x00
+            && annex_b[i + 3] == 0x01
+        {
+            Some(4)
+        } else if annex_b[i] == 0x00 && annex_b[i + 1] == 0x00 && annex_b[i + 2] == 0x01 {
+            Some(3)
+        } else {
+            None
+        };
+
+        if let Some(code_len) = start_code_len {
+            if starts.len() == MAX_HEVC_NAL_UNITS {
+                return None;
+            }
+            starts.push((i, code_len));
+            i += code_len;
+        } else {
+            i += 1;
+        }
+    }
+
+    if starts.first().map(|&(offset, _)| offset) != Some(0) {
+        return None;
+    }
+
+    let mut sizes = Vec::with_capacity(starts.len());
+    for (idx, &(start, start_code_len)) in starts.iter().enumerate() {
+        let end = starts.get(idx + 1).map_or(annex_b.len(), |&(next, _)| next);
+        let len = end.checked_sub(start)?;
+        if len <= start_code_len {
+            return None;
+        }
+        sizes.push(u32::try_from(len).ok()?);
+    }
+
+    Some(sizes)
+}
+
+/// Encodes an `RDPGFX_HEVC_BITMAP_STREAM` payload for `Codec1Type::Hevc420` or `Codec1Type::Hevc444`.
+///
+/// See [HEVC bitmap stream] for the wire layout beyond [MS-RDPEGFX]:
+/// - `RDPGFX_H264_METABLOCK` (`nRect`, `regionRects`, `quantQualityVals`),
+/// - `cbNalSizes` (4-byte LE, `4 * nal_count`, in `4..=2048`),
+/// - `nalSize` (`[u32; nal_count]` LE, each length including its Annex B start code),
+/// - `frameAttributes` (1 byte, present on `V11_3` and `V11_5` only; bit 0 marks a keyframe),
+/// - the raw Annex B HEVC byte stream (`sum(nalSize) == hevc_annex_b.len()`).
+///
+/// Returns `None` if `hevc_annex_b` fails [`split_annex_b_nal_sizes`].
+///
+/// [MS-RDPEGFX]: <https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0>
+/// [HEVC bitmap stream]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-egfx/PROTOCOL.md#hevc-bitmap-stream
+#[must_use]
+pub fn encode_hevc_bitmap_stream(
+    regions: &[Avc420Region],
+    hevc_annex_b: &[u8],
+    include_frame_attributes: bool,
+    is_keyframe: bool,
+) -> Option<Vec<u8>> {
+    let nal_sizes = split_annex_b_nal_sizes(hevc_annex_b)?;
+    let nal_sizes_bytes = nal_sizes.len().checked_mul(4)?;
+    let cb_nal_sizes = u32::try_from(nal_sizes_bytes).ok()?;
+    let metablock = encode_avc420_bitmap_stream(regions, &[]);
+    let attr_len = usize::from(include_frame_attributes);
+    let total_len = metablock
+        .len() // RDPGFX_H264_METABLOCK
+        .checked_add(4 /* cbNalSizes */)?
+        .checked_add(nal_sizes_bytes /* nalSize */)?
+        .checked_add(attr_len /* frameAttributes */)?
+        .checked_add(hevc_annex_b.len() /* hevcBitstream */)?;
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&metablock);
+    out.extend_from_slice(&cb_nal_sizes.to_le_bytes());
+    for size in nal_sizes {
+        out.extend_from_slice(&size.to_le_bytes());
+    }
+    if include_frame_attributes {
+        out.push(u8::from(is_keyframe));
+    }
+    out.extend_from_slice(hevc_annex_b);
+    Some(out)
+}
