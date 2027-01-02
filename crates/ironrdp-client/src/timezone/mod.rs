@@ -7,12 +7,7 @@
 //! [2.2.1.11.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/05ada9e4-a468-494b-8694-eb806a0ecc89
 //! [2.2.1.11.1.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/526ed635-d7a9-4d3c-bbe1-4e3fb17585f4
 
-// Windows reads the rules from Win32, so it converts only the transitions it reports.
-#[cfg_attr(
-    all(windows, not(feature = "__test")),
-    expect(dead_code, reason = "Windows needs only the day-in-month conversion")
-)]
-pub mod rules;
+pub use ironrdp_connector::timezone as rules;
 
 use ironrdp_pdu::rdp::client_info::{DynamicTimeZone, TimezoneInfo};
 use tracing::debug;

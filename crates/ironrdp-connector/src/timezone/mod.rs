@@ -1,12 +1,14 @@
-//! Client time zone from the IANA tz database.
+//! Client time zone from the IANA tz database or UTC offset probes.
 //!
 //! A server with time zone redirection enabled applies the time zone of the Client Info PDU, [2.2.1.11.1.1.1.1] "Time
 //! Zone Information (TS_TIME_ZONE_INFORMATION)", to the session, so the remote clock shows the local time.
 //! Windows clients read that time zone from the Win32 time zone APIs.
-//! These functions build it from the IANA tz database instead, for systems that keep their time zones there.
+//! These functions build it from the IANA tz database or from UTC offset probes across the local year instead, for
+//! systems and runtimes (such as Unix and web browsers) that keep their time zones in IANA form.
 //! The Windows key name comes from the IANA name, through the Unicode CLDR mapping.
 //! The bias and daylight saving rules come from the transitions a TZif file of version 2 or later stores for the
-//! current year, or from the POSIX TZ string that ends the file, as [RFC 8536] sections 3.2 and 3.3 describe.
+//! current year, from the POSIX TZ string that ends the file, as [RFC 8536] sections 3.2 and 3.3 describe, or by
+//! sampling UTC offsets across the local calendar year.
 //!
 //! The TZif and POSIX TZ parsing is written here rather than taken from a crate such as `jiff` or `tz-rs`.
 //! Those crates read the same files, but the client would still have to turn a year of transitions into the single
@@ -30,6 +32,13 @@ use ironrdp_pdu::rdp::client_info::{
 const SECONDS_PER_MINUTE: i64 = 60;
 const SECONDS_PER_HOUR: i64 = 3_600;
 const SECONDS_PER_DAY: i64 = 86_400;
+const SAMPLE_STEP_SECONDS: i64 = 7 * SECONDS_PER_DAY;
+
+/// Largest offset from UTC any time zone has, in minutes (UTC+14:00; the westmost is UTC-12:00).
+const MAX_BIAS_MINUTES: i32 = 14 * 60;
+
+/// UTF-16 code units a fixed zone name may take: the field holds 32, with the null that ends it.
+const MAX_NAME_UNITS: usize = 31;
 
 /// Times the conversions accept, from 0001-01-01T00:00:00Z to 9999-12-31T23:59:59Z, in seconds since the Unix epoch.
 const UNIX_TIME_RANGE: core::ops::RangeInclusive<i64> = -62_135_596_800..=253_402_300_799;
@@ -89,6 +98,26 @@ pub fn windows_zone_id(iana: &str) -> Option<&'static str> {
         .iter()
         .find(|(name, _)| *name == iana)
         .map(|(_, id)| *id)
+}
+
+/// Returns the Windows standard and daylight time display names for a Windows time zone key name.
+pub fn windows_zone_names(windows_id: &str) -> (String, String) {
+    let standard = windows_zones::STANDARD_NAMES
+        .iter()
+        .find(|(key, _)| *key == windows_id)
+        .map_or(windows_id, |(_, name)| *name);
+    (standard.to_owned(), standard.replace("Standard Time", "Daylight Time"))
+}
+
+/// Truncates `name` to fit in a 32-code-unit UTF-16 field with room for a trailing null terminator.
+pub fn truncate_name(name: &str) -> String {
+    let mut units = 0;
+    name.chars()
+        .take_while(|ch| {
+            units += ch.len_utf16();
+            units <= MAX_NAME_UNITS
+        })
+        .collect()
 }
 
 /// Returns the IANA time zone name that a path into a zoneinfo directory names.
@@ -206,6 +235,159 @@ pub fn timezone_info_from_tzif(tzif: &[u8], windows_id: Option<&str>, unix_time:
     }
 }
 
+/// Builds the client time zone for local calendar `year` by probing UTC offsets across the year.
+///
+/// `current_bias` and `offset_at` use Windows' `Bias` sign (`UTC = local + bias`, in minutes).
+/// When `windows_id` is given, its Windows standard and daylight display names are used; otherwise `fallback_name` is
+/// used for both.
+/// Names are truncated to 31 UTF-16 code units so each 32-unit field keeps a trailing null terminator.
+/// A Windows time zone has at most one period of daylight saving time a year, so years with more than two transitions
+/// or offsets, or where probing fails, are returned with `current_bias` and no transition dates.
+///
+/// Returns `None` when `year` is outside 1 to 9999 or `current_bias` is more than 14 hours from UTC.
+pub fn timezone_info_from_offset_probe(
+    year: i64,
+    current_bias: i32,
+    windows_id: Option<&str>,
+    fallback_name: &str,
+    offset_at: impl Fn(i64) -> Option<i32>,
+) -> Option<TimezoneInfo> {
+    if !(1..=9999).contains(&year) || validated_bias(current_bias).is_none() {
+        return None;
+    }
+
+    let names = match windows_id {
+        Some(id) => {
+            let (standard, daylight) = windows_zone_names(id);
+            ZoneNames {
+                standard: truncate_name(&standard),
+                daylight: truncate_name(&daylight),
+            }
+        }
+        None => {
+            let fallback = truncate_name(fallback_name);
+            ZoneNames {
+                standard: fallback.clone(),
+                daylight: fallback,
+            }
+        }
+    };
+    let fixed_info = |bias: i32, zone_names: ZoneNames| {
+        YearRules::Fixed {
+            offset: -i64::from(bias) * SECONDS_PER_MINUTE,
+        }
+        .timezone_info(zone_names)
+    };
+
+    // Each end of the year is local midnight in the offset in effect there, which may differ from `current_bias`.
+    let midnight_utc = |days: i64| -> Option<i64> {
+        let local_midnight = days * SECONDS_PER_DAY;
+        let approx_utc = local_midnight + i64::from(current_bias) * SECONDS_PER_MINUTE;
+        let boundary_bias = offset_at(approx_utc).and_then(validated_bias)?;
+        Some(local_midnight + i64::from(boundary_bias) * SECONDS_PER_MINUTE)
+    };
+    let (Some(year_start), Some(year_end)) = (
+        midnight_utc(days_from_civil(year, 1, 1)),
+        midnight_utc(days_from_civil(year + 1, 1, 1)),
+    ) else {
+        return fixed_info(current_bias, names);
+    };
+
+    let mut samples = Vec::new();
+    let mut timestamp = year_start;
+    while timestamp < year_end {
+        let Some(bias) = offset_at(timestamp).and_then(validated_bias) else {
+            return fixed_info(current_bias, names);
+        };
+        samples.push((timestamp, bias));
+        timestamp += SAMPLE_STEP_SECONDS;
+    }
+    let Some(end_bias) = offset_at(year_end).and_then(validated_bias) else {
+        return fixed_info(current_bias, names);
+    };
+    samples.push((year_end, end_bias));
+
+    let (Some(standard_bias), Some(daylight_offset_minutes)) = (
+        samples.iter().map(|&(_, bias)| bias).max(),
+        samples.iter().map(|&(_, bias)| bias).min(),
+    ) else {
+        return fixed_info(current_bias, names);
+    };
+
+    if standard_bias == daylight_offset_minutes {
+        return fixed_info(standard_bias, names);
+    }
+
+    let mut daylight_bracket = None;
+    let mut standard_bracket = None;
+    for pair in samples.windows(2) {
+        let [(lo_t, lo_bias), (hi_t, hi_bias)] = *pair else {
+            continue;
+        };
+        if lo_bias == hi_bias {
+            continue;
+        }
+        if lo_bias == standard_bias && hi_bias == daylight_offset_minutes {
+            if daylight_bracket.is_some() {
+                return fixed_info(current_bias, names);
+            }
+            daylight_bracket = Some((lo_t, hi_t));
+        } else if lo_bias == daylight_offset_minutes && hi_bias == standard_bias {
+            if standard_bracket.is_some() {
+                return fixed_info(current_bias, names);
+            }
+            standard_bracket = Some((lo_t, hi_t));
+        } else {
+            return fixed_info(current_bias, names);
+        }
+    }
+
+    let (Some((spring_lo, spring_hi)), Some((fall_lo, fall_hi))) = (daylight_bracket, standard_bracket) else {
+        return fixed_info(current_bias, names);
+    };
+
+    let (Some(spring_utc), Some(fall_utc)) = (
+        find_transition(spring_lo, spring_hi, standard_bias, daylight_offset_minutes, &offset_at),
+        find_transition(fall_lo, fall_hi, daylight_offset_minutes, standard_bias, &offset_at),
+    ) else {
+        return fixed_info(current_bias, names);
+    };
+
+    YearRules::Daylight {
+        standard_offset: -i64::from(standard_bias) * SECONDS_PER_MINUTE,
+        daylight_offset: -i64::from(daylight_offset_minutes) * SECONDS_PER_MINUTE,
+        start: spring_utc,
+        end: fall_utc,
+    }
+    .timezone_info(names)
+}
+
+fn validated_bias(bias_minutes: i32) -> Option<i32> {
+    (bias_minutes.abs() <= MAX_BIAS_MINUTES).then_some(bias_minutes)
+}
+
+fn find_transition(
+    mut lo: i64,
+    mut hi: i64,
+    before_bias: i32,
+    after_bias: i32,
+    offset_at: &impl Fn(i64) -> Option<i32>,
+) -> Option<i64> {
+    while hi - lo > SECONDS_PER_MINUTE {
+        let half = ((hi - lo) / (2 * SECONDS_PER_MINUTE)) * SECONDS_PER_MINUTE;
+        let mid = lo + if half == 0 { SECONDS_PER_MINUTE } else { half };
+        let mid_bias = offset_at(mid).and_then(validated_bias)?;
+        if mid_bias == before_bias {
+            lo = mid;
+        } else if mid_bias == after_bias {
+            hi = mid;
+        } else {
+            return None;
+        }
+    }
+    Some(hi)
+}
+
 /// Converts a transition on a date into the day-in-month format of the `StandardDate` and `DaylightDate` fields of
 /// [2.2.1.11.1.1.1.1] "Time Zone Information (TS_TIME_ZONE_INFORMATION)".
 ///
@@ -219,10 +401,6 @@ pub fn timezone_info_from_tzif(tzif: &[u8], windows_id: Option<&str>, unix_time:
 /// Returns the month, the weekday and its occurrence, or `None` when the date does not exist.
 ///
 /// [2.2.1.11.1.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/526ed635-d7a9-4d3c-bbe1-4e3fb17585f4
-#[cfg_attr(
-    all(unix, not(feature = "__test")),
-    expect(dead_code, reason = "only Windows reports transitions on absolute dates")
-)]
 pub fn day_in_month_date(year: u16, month: u16, day: u16) -> Option<(Month, DayOfWeek, DayOfWeekOccurrence)> {
     let (year, month, day) = (i64::from(year), i64::from(month), i64::from(day));
     if !(1..=12).contains(&month) || !(1..=days_in_month(year, month)).contains(&day) {
@@ -249,14 +427,8 @@ impl ZoneNames {
     fn new(windows_id: Option<&str>) -> Self {
         match windows_id {
             Some(id) => {
-                let standard = windows_zones::STANDARD_NAMES
-                    .iter()
-                    .find(|(key, _)| *key == id)
-                    .map_or(id, |(_, name)| *name);
-                Self {
-                    standard: standard.to_owned(),
-                    daylight: standard.replace("Standard Time", "Daylight Time"),
-                }
+                let (standard, daylight) = windows_zone_names(id);
+                Self { standard, daylight }
             }
             None => Self {
                 standard: UNMAPPED_STANDARD_NAME.to_owned(),

@@ -1,12 +1,15 @@
 use std::borrow::Cow;
 
+use ironrdp_connector::timezone::{timezone_info_from_offset_probe, windows_zone_names};
 use ironrdp_connector::{ClientConnector, ClientConnectorState, Sequence as _};
 use ironrdp_core::{WriteBuf, decode, encode_vec};
 use ironrdp_pdu::gcc::{ClientEarlyCapabilityFlags, ConferenceCreateResponse, ServerEarlyCapabilityFlags};
 use ironrdp_pdu::mcs::{ConnectInitial, ConnectResponse, SendDataRequest};
 use ironrdp_pdu::nego::SecurityProtocol;
 use ironrdp_pdu::rdp::ClientInfoPdu;
-use ironrdp_pdu::rdp::client_info::DynamicTimeZone;
+use ironrdp_pdu::rdp::client_info::{
+    DayOfWeek, DayOfWeekOccurrence, DynamicTimeZone, Month, OptionalSystemTime, SystemTime,
+};
 use ironrdp_pdu::x224::{X224, X224Data};
 use ironrdp_testsuite_core::gcc::SERVER_GCC_WITHOUT_OPTIONAL_FIELDS;
 use ironrdp_testsuite_core::mcs::CONNECT_RESPONSE;
@@ -117,4 +120,121 @@ fn dynamic_time_zone_is_withheld_from_a_server_without_support() {
             .dynamic_time_zone()
             .is_none()
     );
+}
+
+#[test]
+fn windows_zone_names_resolves_standard_and_daylight_names() {
+    // oracle: reference Windows TimeZoneNameMap (UTC maps to Coordinated Universal Time; standard zones replace Standard Time with Daylight Time).
+    assert_eq!(
+        windows_zone_names("Pacific Standard Time"),
+        ("Pacific Standard Time".to_owned(), "Pacific Daylight Time".to_owned())
+    );
+    assert_eq!(
+        windows_zone_names("UTC"),
+        (
+            "Coordinated Universal Time".to_owned(),
+            "Coordinated Universal Time".to_owned()
+        )
+    );
+}
+
+#[test]
+fn offset_probe_rejects_out_of_range_year_or_bias() {
+    // oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1.1; year 0/10000 and offsets beyond UTC+14:00/UTC-14:00 are rejected.
+    assert_eq!(timezone_info_from_offset_probe(0, 0, None, "UTC", |_| Some(0)), None);
+    assert_eq!(
+        timezone_info_from_offset_probe(10_000, 0, None, "UTC", |_| Some(0)),
+        None
+    );
+    assert_eq!(
+        timezone_info_from_offset_probe(2026, 841, None, "Bad", |_| Some(0)),
+        None
+    );
+    assert_eq!(
+        timezone_info_from_offset_probe(2026, -841, None, "Bad", |_| Some(0)),
+        None
+    );
+}
+
+#[test]
+fn offset_probe_uses_local_midnight_boundaries_for_year() {
+    // oracle: a transition at 2025-12-31 12:00Z is 2026-01-01 01:00 local in UTC+13 (inside local year 2026),
+    // and 2026-12-31 12:00Z is 2027-01-01 01:00 local (outside local year 2026).
+    const SECONDS_PER_HOUR: i64 = 3_600;
+    const SECONDS_PER_DAY: i64 = 86_400;
+    // 2026-01-01 00:00Z is day 20_454 since 1970-01-01.
+    let jan_1_2026_utc = 20_454 * SECONDS_PER_DAY;
+    let spring_in_2026_local = jan_1_2026_utc - 12 * SECONDS_PER_HOUR;
+    let fall_in_2026_local = jan_1_2026_utc + 180 * SECONDS_PER_DAY;
+    let next_year_local_transition = jan_1_2026_utc + 365 * SECONDS_PER_DAY - 12 * SECONDS_PER_HOUR;
+
+    let info = timezone_info_from_offset_probe(2026, -780, None, "Extreme/East", |utc| {
+        let is_daylight =
+            (spring_in_2026_local..fall_in_2026_local).contains(&utc) || utc >= next_year_local_transition;
+        Some(if is_daylight { -840 } else { -780 })
+    })
+    .expect("valid probe");
+
+    assert_eq!(info.bias, -780);
+    assert_eq!(info.daylight_bias, -60);
+    assert_eq!(
+        info.daylight_date,
+        OptionalSystemTime(Some(SystemTime {
+            month: Month::January,
+            day_of_week: DayOfWeek::Thursday,
+            day: DayOfWeekOccurrence::First,
+            hour: 1,
+            minute: 0,
+            second: 0,
+            milliseconds: 0,
+        }))
+    );
+    assert_eq!(
+        info.standard_date,
+        OptionalSystemTime(Some(SystemTime {
+            month: Month::June,
+            day_of_week: DayOfWeek::Tuesday,
+            day: DayOfWeekOccurrence::Last,
+            hour: 14,
+            minute: 0,
+            second: 0,
+            milliseconds: 0,
+        }))
+    );
+}
+
+#[test]
+fn offset_probe_falls_back_on_multiple_dst_periods_or_three_offsets() {
+    // oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1.1 allows at most one DST period per year.
+    const SECONDS_PER_DAY: i64 = 86_400;
+    let jan_1_2026_utc = 20_454 * SECONDS_PER_DAY;
+    let p1_start = jan_1_2026_utc + 30 * SECONDS_PER_DAY;
+    let p1_end = jan_1_2026_utc + 60 * SECONDS_PER_DAY;
+    let p2_start = jan_1_2026_utc + 150 * SECONDS_PER_DAY;
+    let p2_end = jan_1_2026_utc + 240 * SECONDS_PER_DAY;
+
+    let multi = timezone_info_from_offset_probe(2026, -60, Some("Morocco Standard Time"), "Africa/Casablanca", |utc| {
+        let paused = (p1_start..p1_end).contains(&utc) || (p2_start..p2_end).contains(&utc);
+        Some(if paused { 0 } else { -60 })
+    })
+    .expect("valid fallback");
+    assert_eq!(multi.bias, -60);
+    assert_eq!(multi.daylight_bias, 0);
+    assert_eq!(multi.standard_date, OptionalSystemTime(None));
+    assert_eq!(multi.daylight_date, OptionalSystemTime(None));
+
+    let three = timezone_info_from_offset_probe(2026, 300, None, "Test/Three", |utc| {
+        Some(if utc < p1_start {
+            360
+        } else if utc < p2_start {
+            300
+        } else {
+            240
+        })
+    })
+    .expect("valid fallback");
+    assert_eq!(three.bias, 300);
+    assert_eq!(three.daylight_bias, 0);
+    assert_eq!(three.standard_date, OptionalSystemTime(None));
+    assert_eq!(three.daylight_date, OptionalSystemTime(None));
 }
