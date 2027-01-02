@@ -26,6 +26,7 @@ use tracing::{debug, info, trace};
 use crate::error::{DriverError, DriverErrorExt as _, DriverErrorKind};
 use crate::stream::SharedIo;
 
+#[cfg_attr(feature = "__test", visibility::make(pub))]
 pub(crate) trait DatagramIo: Send + Sync + 'static {
     fn local_addr(&self) -> Option<SocketAddr>;
     fn peer_addr(&self) -> Option<SocketAddr>;
@@ -197,7 +198,11 @@ impl<S: DatagramIo> Driver<S> {
 
                 // Branch 1: Incoming UDP datagram (highest priority)
                 result = self.socket.recv(&mut self.recv_buf), if has_room => {
-                    let n = result.map_err(|error| DriverError::socket("receive datagram", error))?;
+                    let n = match result {
+                        Ok(n) => n,
+                        Err(error) if self.lost_on_the_path(&error) => continue,
+                        Err(error) => return Err(DriverError::socket("receive datagram", error)),
+                    };
                     trace!(len = n, "Received datagram");
                     let now = self.clock.now();
 
@@ -303,6 +308,34 @@ impl<S: DatagramIo> Driver<S> {
             .map_or(true, |shared| shared.read_buf.len() < READ_BUF_HIGH_WATER)
     }
 
+    /// Whether `error` says that a datagram found no route, as while Wi-Fi is down or roaming.
+    ///
+    /// These errors are transient ([RFC 1122] section 4.2.3.9, "ICMP Messages") and say nothing about the peer, so an
+    /// established connection treats the datagram as lost.
+    /// Its retransmission timer sends the data again, and its idle timeout ends a path that stays down.
+    /// An ICE connection only reports the text of such an error, so there it still ends the connection.
+    ///
+    /// [RFC 1122]: https://www.rfc-editor.org/rfc/rfc1122#section-4.2.3.9
+    fn lost_on_the_path(&self, error: &io::Error) -> bool {
+        // The acknowledgment that ends the handshake still belongs to it: until it is sent, falling back must not wait.
+        let lost = self.connected_signaled
+            && matches!(
+                error.kind(),
+                io::ErrorKind::NetworkUnreachable
+                    | io::ErrorKind::HostUnreachable
+                    | io::ErrorKind::NetworkDown
+                    | io::ErrorKind::AddrNotAvailable
+                    // Linux reports this once the socket's own address is gone, until the interface gets it back.
+                    // UNTESTED: that a connection survives this, as the tests cannot take the address of a socket away.
+                    // When changing this list, remove the address of an interface in use and give it back.
+                    | io::ErrorKind::InvalidInput
+            );
+        if lost {
+            trace!(%error, "Datagram lost without a route");
+        }
+        lost
+    }
+
     /// Send all pending transmits to the UDP socket.
     async fn drain_transmits(&mut self) -> Result<(), DriverError> {
         let now = self.clock.now();
@@ -316,11 +349,11 @@ impl<S: DatagramIo> Driver<S> {
                 pad_handshake_datagram(transmit.contents)
             };
 
-            self.socket
-                .send(&bytes)
-                .await
-                .map_err(|error| DriverError::socket("send datagram", error))?;
-            trace!(len = bytes.len(), "Sent datagram");
+            match self.socket.send(&bytes).await {
+                Ok(_) => trace!(len = bytes.len(), "Sent datagram"),
+                Err(error) if self.lost_on_the_path(&error) => {}
+                Err(error) => return Err(DriverError::socket("send datagram", error)),
+            }
         }
         Ok(())
     }

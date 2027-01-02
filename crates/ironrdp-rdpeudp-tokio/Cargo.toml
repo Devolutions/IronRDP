@@ -23,7 +23,7 @@ required-features = ["rustls-ring"]
 
 [features]
 # Internal test fixtures for the workspace integration suites.
-__test = []
+__test = ["dep:visibility"]
 # No default: matches `ironrdp-tls`'s own stance. Consumers must select one
 # of these features or install a process-default CryptoProvider before
 # `ClientConfig::builder()` is called.
@@ -58,6 +58,7 @@ webrtc-util = { version = "0.17.1", default-features = false, features = ["conn"
 # `-Z minimal-versions` resolves 0.9.0 and `turn` does not build.
 # TODO: remove once the `turn` that `webrtc-ice` pulls in asks for `rand` 0.9.1 or later.
 rand = { version = "0.9.1", default-features = false, optional = true }
+visibility = { version = "0.1", optional = true }
 
 [dev-dependencies]
 proptest.workspace = true
