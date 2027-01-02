@@ -120,8 +120,7 @@
     function serverBridgeListeners() {
         remoteDesktopService.resizeObservable.subscribe((evt: ResizeEvent) => {
             loggingService.info(`Resize canvas to: ${evt.desktopSize.width}x${evt.desktopSize.height}`);
-            canvas.width = evt.desktopSize.width;
-            canvas.height = evt.desktopSize.height;
+            setCanvasSize(evt.desktopSize.width, evt.desktopSize.height);
             scaleSession(scale);
         });
     }
@@ -148,6 +147,18 @@
                 visibilityTimer = setTimeout(() => scaleSession(scale), 150);
             }
         });
+    }
+
+    function setCanvasSize(width: number, height: number) {
+        try {
+            canvas.width = width;
+            canvas.height = height;
+        } catch (err) {
+            // The backend handed the canvas over to a worker, which sizes it there and calls `canvasResized`.
+            if (!(err instanceof DOMException && err.name === 'InvalidStateError')) {
+                throw err;
+            }
+        }
     }
 
     function canvasResized() {

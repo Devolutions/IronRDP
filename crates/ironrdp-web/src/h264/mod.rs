@@ -98,9 +98,7 @@ const SESSION_PICTURE_BYTES: usize = 96 << 20;
 
 /// A reading of the browser's monotonic clock.
 pub(crate) fn now() -> MonotonicInstant {
-    let milliseconds = web_sys::window()
-        .and_then(|window| window.performance())
-        .map_or(0.0, |performance| performance.now());
+    let milliseconds = crate::browser::performance_now().unwrap_or(0.0);
     #[expect(
         clippy::as_conversions,
         clippy::cast_possible_truncation,

@@ -5,17 +5,23 @@ import wasm_init, {
     InputTransaction,
     SessionBuilder,
     ClipboardData,
-    Extension,
     RdpFile,
 } from '../../../crates/ironrdp-web/pkg/ironrdp_web';
+import type { Extension } from '../../../crates/ironrdp-web/pkg/ironrdp_web';
 import type { CredentialsRequirement } from '@devolutions/iron-remote-desktop';
+import { extension, wasmIsLoaded } from './extension';
 
 export async function init(log_level: string) {
     await wasm_init();
     setup(log_level);
+    wasmIsLoaded();
 }
 
 export { RdpFile };
+
+export { workerBackend } from './worker/page';
+export type { WorkerBackendOptions } from './worker/page';
+export { hostSessions } from './worker/host';
 
 export const Backend = {
     DesktopSize: DesktopSize,
@@ -28,7 +34,7 @@ export const Backend = {
 // --- Pre-connection configuration extensions ---
 
 export function preConnectionBlob(pcb: string): Extension {
-    return new Extension('pcb', pcb);
+    return extension('pcb', pcb);
 }
 
 export type VmConnectMode = 'enhanced' | 'basic';
@@ -39,11 +45,11 @@ export function vmConnect(vmId: string, mode: VmConnectMode = 'enhanced'): Exten
     }
 
     const payload = mode === 'enhanced' ? `${vmId};EnhancedMode=1` : vmId;
-    return new Extension('vmconnect', payload);
+    return extension('vmconnect', payload);
 }
 
 export function displayControl(enable: boolean): Extension {
-    return new Extension('display_control', enable);
+    return extension('display_control', enable);
 }
 
 /**
@@ -53,7 +59,7 @@ export function displayControl(enable: boolean): Extension {
  * The username and password are not needed, because the server takes the user from the access token.
  */
 export function entraAssertion(sign: (serverNonce: string) => string | Promise<string>): Extension {
-    return new Extension('entra_assertion', sign);
+    return extension('entra_assertion', sign);
 }
 
 export { entraReqCnf, generateEntraPopKey, signEntraAssertion } from './entra';
@@ -85,7 +91,7 @@ export interface Credentials {
 export function credentialsCallback(
     callback: (requirement: CredentialsRequirement) => Credentials | Promise<Credentials>,
 ): Extension {
-    return new Extension('credentials_callback', callback);
+    return extension('credentials_callback', callback);
 }
 
 /**
@@ -94,7 +100,7 @@ export function credentialsCallback(
  * The client decodes it: `audioPlayback` receives the same PCM messages either way.
  */
 export function audioPlaybackAdpcm(enable: boolean): Extension {
-    return new Extension('audio_playback_adpcm', enable);
+    return extension('audio_playback_adpcm', enable);
 }
 
 /**
@@ -104,7 +110,7 @@ export function audioPlaybackAdpcm(enable: boolean): Extension {
  * Close messages also precede initial format negotiation and renegotiation; later waves can follow.
  */
 export function audioPlayback(callback: (message: unknown) => void): Extension {
-    return new Extension('audio_playback', callback);
+    return extension('audio_playback', callback);
 }
 
 /**
@@ -113,7 +119,7 @@ export function audioPlayback(callback: (message: unknown) => void): Extension {
  * The page then pushes one frame at a time with `cameraSample`.
  */
 export function camera(callback: (message: unknown) => void): Extension {
-    return new Extension('camera', callback);
+    return extension('camera', callback);
 }
 
 /**
@@ -121,12 +127,12 @@ export function camera(callback: (message: unknown) => void): Extension {
  * The start message's `format` says which the server picked.
  */
 export function cameraH264(enable: boolean): Extension {
-    return new Extension('camera_h264', enable);
+    return extension('camera_h264', enable);
 }
 
 /** The camera's name on the remote desktop, in place of `Browser camera`. An empty name is ignored. */
 export function cameraName(name: string): Extension {
-    return new Extension('camera_name', name);
+    return extension('camera_name', name);
 }
 
 /**
@@ -139,7 +145,7 @@ export function cameraName(name: string): Extension {
  * When 30 frames are held and none is requested, the queue is dropped and the callback gets a stop and a new start.
  */
 export function cameraSample(frame: Uint8Array): Extension {
-    return new Extension('camera_sample', frame);
+    return extension('camera_sample', frame);
 }
 
 /**
@@ -147,15 +153,15 @@ export function cameraSample(frame: Uint8Array): Extension {
  * Ask before encoding an H.264 frame, because a dropped one spoils the picture until the next key frame.
  */
 export function cameraWanted(): Extension {
-    return new Extension('camera_wanted', null);
+    return extension('camera_wanted', null);
 }
 
 export function outboundMessageSizeLimit(limit: number): Extension {
-    return new Extension('outbound_message_size_limit', limit);
+    return extension('outbound_message_size_limit', limit);
 }
 
 export function enableCredssp(enable: boolean): Extension {
-    return new Extension('enable_credssp', enable);
+    return extension('enable_credssp', enable);
 }
 
 /**
@@ -166,11 +172,11 @@ export function enableCredssp(enable: boolean): Extension {
  * confidentiality and peer authentication.
  */
 export function enableStandardRdpSecurity(enable: boolean): Extension {
-    return new Extension('enable_standard_rdp_security', enable);
+    return extension('enable_standard_rdp_security', enable);
 }
 
 export function enableServerPointer(enable: boolean): Extension {
-    return new Extension('enable_server_pointer', enable);
+    return extension('enable_server_pointer', enable);
 }
 
 /**
@@ -183,11 +189,20 @@ export function enableServerPointer(enable: boolean): Extension {
  * A Windows 11 server compressed none of it in testing.
  */
 export function enableCompression(enable: boolean): Extension {
-    return new Extension('enable_compression', enable);
+    return extension('enable_compression', enable);
 }
 
 export function legacyGraphics(enable: boolean): Extension {
-    return new Extension('legacy_graphics', enable);
+    return extension('legacy_graphics', enable);
+}
+
+/**
+ * Draw on `canvas` instead of the element given to `renderCanvas`, which a session in a worker cannot have.
+ * When both are set, the offscreen canvas is used, in whichever order they were set.
+ * The page gets one with `transferControlToOffscreen()` and posts it to the worker.
+ */
+export function offscreenCanvas(canvas: OffscreenCanvas): Extension {
+    return extension('offscreen_canvas', canvas);
 }
 
 /**
@@ -196,7 +211,7 @@ export function legacyGraphics(enable: boolean): Extension {
  * `legacyGraphics`.
  */
 export function gfxH264(enable: boolean): Extension {
-    return new Extension('gfx_h264', enable);
+    return extension('gfx_h264', enable);
 }
 
 /**
@@ -205,7 +220,7 @@ export function gfxH264(enable: boolean): Extension {
  * Without it the client sends DISABLE_FULLWINDOWDRAG, DISABLE_MENUANIMATIONS and ENABLE_FONT_SMOOTHING.
  */
 export function performanceFlags(flags: number): Extension {
-    return new Extension('performance_flags', flags);
+    return extension('performance_flags', flags);
 }
 
 /**
@@ -214,7 +229,7 @@ export function performanceFlags(flags: number): Extension {
  * Pair it with a desktop size in device pixels.
  */
 export function desktopScaleFactor(percent: number): Extension {
-    return new Extension('desktop_scale_factor', percent);
+    return extension('desktop_scale_factor', percent);
 }
 
 /**
@@ -222,7 +237,7 @@ export function desktopScaleFactor(percent: number): Extension {
  * Without it the client asks for 16, or 32 with `legacyGraphics`.
  */
 export function colorDepth(bitsPerPixel: 15 | 16 | 24 | 32): Extension {
-    return new Extension('color_depth', bitsPerPixel);
+    return extension('color_depth', bitsPerPixel);
 }
 
 /** One monitor in desktop coordinates; `right` and `bottom` are inclusive. */
@@ -241,7 +256,7 @@ export interface MonitorRect {
  * Invalid layouts are logged and ignored.
  */
 export function monitorLayout(monitors: MonitorRect[]): Extension {
-    return new Extension(
+    return extension(
         'monitor_layout',
         monitors.flatMap((m) => [m.left, m.top, m.right, m.bottom, m.primary ? 1 : 0]),
     );
@@ -262,7 +277,7 @@ export function monitorLayoutCallback(callback: (monitors: MonitorRect[]) => voi
         }
         callback(monitors);
     };
-    return new Extension('monitor_layout_callback', unpack);
+    return extension('monitor_layout_callback', unpack);
 }
 
 /**
@@ -270,7 +285,7 @@ export function monitorLayoutCallback(callback: (monitors: MonitorRect[]) => voi
  * The protocol keeps the first 15 UTF-16 code units, so an emoji takes two. An empty name is ignored.
  */
 export function clientName(name: string): Extension {
-    return new Extension('client_name', name);
+    return extension('client_name', name);
 }
 
 /**
@@ -278,7 +293,7 @@ export function clientName(name: string): Extension {
  * Without it, or with 0, the server uses its default layout.
  */
 export function keyboardLayout(layoutId: number): Extension {
-    return new Extension('keyboard_layout', layoutId);
+    return extension('keyboard_layout', layoutId);
 }
 
 /** A program a RemoteApp session starts (MS-RDPERP 2.2.2.3.1 Client Execute PDU). */
@@ -299,7 +314,7 @@ export interface RemoteApp {
  * As with native clients, Windows reconnects a person to their RemoteApp session, with every program already open.
  */
 export function remoteApp(app: RemoteApp): Extension {
-    return new Extension('remote_app', { ...app });
+    return extension('remote_app', { ...app });
 }
 
 /** A RemoteApp window a taskbar would show. */
@@ -316,7 +331,7 @@ export interface RemoteAppWindow {
  * A minimized window is not drawn, and comes back only through {@link railWindowCommand}.
  */
 export function railWindowsCallback(callback: (windows: RemoteAppWindow[]) => void): Extension {
-    return new Extension('rail_windows_callback', callback);
+    return extension('rail_windows_callback', callback);
 }
 
 /** The server's answer to a RemoteApp launch (MS-RDPERP 2.2.2.3.2 Server Execute Result PDU). */
@@ -329,7 +344,7 @@ export interface RemoteAppExecuteResult {
 
 /** Reports the server's answer to each RemoteApp launch. */
 export function railExecuteResultCallback(callback: (result: RemoteAppExecuteResult) => void): Extension {
-    return new Extension('rail_execute_result_callback', callback);
+    return extension('rail_execute_result_callback', callback);
 }
 
 // --- Session extensions (pass to `Session.invokeExtension`) ---
@@ -343,7 +358,7 @@ export function railExecuteResultCallback(callback: (result: RemoteAppExecuteRes
  * The call is ignored when the server does not support the Suppress Output PDU.
  */
 export function displayUpdates(allow: boolean): Extension {
-    return new Extension('display_updates', allow);
+    return extension('display_updates', allow);
 }
 
 export type RemoteAppWindowCommand = 'activate' | 'restore' | 'minimize' | 'maximize' | 'close';
@@ -354,19 +369,19 @@ export type RemoteAppWindowCommand = 'activate' | 'restore' | 'minimize' | 'maxi
  * Ignored outside RemoteApp mode.
  */
 export function railWindowCommand(windowId: number, command: RemoteAppWindowCommand): Extension {
-    return new Extension('rail_window_command', { windowId, command });
+    return extension('rail_window_command', { windowId, command });
 }
 
 /** Starts another program in a RemoteApp session. Ignored outside RemoteApp mode. */
 export function railExecute(app: RemoteApp): Extension {
-    return new Extension('rail_execute', { ...app });
+    return extension('rail_execute', { ...app });
 }
 
 // --- Session statistics ---
 
 /** Asks the session for its figures so far, through `invokeExtension`: see README.md, Session statistics. */
 export function stats(): Extension {
-    return new Extension('stats', null);
+    return extension('stats', null);
 }
 
 // --- RDCleanPath ---

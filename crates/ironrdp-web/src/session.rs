@@ -4,7 +4,7 @@ use core::num::NonZeroU32;
 use core::time::Duration;
 use std::rc::Rc;
 
-use crate::canvas::Canvas;
+use crate::canvas::{Canvas, RenderCanvas};
 use crate::clipboard;
 use crate::clipboard::{ClipboardData, FileMetadata, WasmClipboard, WasmClipboardBackend, WasmClipboardBackendMessage};
 use crate::credentials::{Logon, describe_js_value};
@@ -56,7 +56,7 @@ use tap::prelude::*;
 use tracing::{debug, error, info, trace, warn};
 use wasm_bindgen::{JsCast as _, JsValue};
 use wasm_bindgen_futures::spawn_local;
-use web_sys::HtmlCanvasElement;
+use web_sys::{HtmlCanvasElement, OffscreenCanvas};
 
 const DEFAULT_WIDTH: u16 = 1280;
 const DEFAULT_HEIGHT: u16 = 720;
@@ -92,6 +92,9 @@ struct SessionBuilderInner {
     desktop_size: DesktopSize,
 
     render_canvas: Option<HtmlCanvasElement>,
+    /// Drawn on instead of `render_canvas`, in whichever order the two were set.
+    /// An error when the extension was given something else, so `connect()` reports the misuse.
+    offscreen_canvas: Result<Option<OffscreenCanvas>, &'static str>,
     set_cursor_style_callback: Option<js_sys::Function>,
     set_cursor_style_callback_context: Option<JsValue>,
     remote_clipboard_changed_callback: Option<js_sys::Function>,
@@ -148,6 +151,17 @@ struct SessionBuilderInner {
     keyboard_layout: u32,
 }
 
+impl SessionBuilderInner {
+    /// The canvas to draw on.
+    fn canvas(&self) -> anyhow::Result<RenderCanvas> {
+        let offscreen = self.offscreen_canvas.clone().map_err(anyhow::Error::msg)?;
+        offscreen
+            .map(RenderCanvas::Offscreen)
+            .or_else(|| self.render_canvas.clone().map(RenderCanvas::Element))
+            .context("render_canvas missing")
+    }
+}
+
 impl Default for SessionBuilderInner {
     fn default() -> Self {
         Self {
@@ -169,6 +183,7 @@ impl Default for SessionBuilderInner {
             },
 
             render_canvas: None,
+            offscreen_canvas: Ok(None),
             set_cursor_style_callback: None,
             set_cursor_style_callback_context: None,
             remote_clipboard_changed_callback: None,
@@ -357,6 +372,14 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         iron_remote_desktop::extension_match! {
             match ext;
             |pcb: String| { self.0.borrow_mut().pcb = Some(pcb) };
+            |offscreen_canvas: JsValue| {
+                // For a session in a worker, which has no canvas element.
+                let canvas = offscreen_canvas.dyn_into::<OffscreenCanvas>().map(Some).map_err(|value| {
+                    error!(value = %describe_js_value(&value), "Invalid offscreen_canvas extension");
+                    "offscreen_canvas extension must be an OffscreenCanvas"
+                });
+                self.0.borrow_mut().offscreen_canvas = canvas;
+            };
             |remote_app: JsValue| {
                 let parsed = crate::rail::parse_remote_app(&remote_app).map_err(|error| {
                     warn!(%error, "Invalid remote_app");
@@ -627,7 +650,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             client_name = inner.client_name.clone();
             desktop_size = inner.desktop_size;
 
-            render_canvas = inner.render_canvas.clone().context("render_canvas missing")?;
+            render_canvas = inner.canvas()?;
 
             set_cursor_style_callback = inner
                 .set_cursor_style_callback
@@ -1110,7 +1133,7 @@ pub(crate) struct Session {
     writer_tx: mpsc::UnboundedSender<Vec<u8>>,
     input_events_tx: mpsc::UnboundedSender<RdpInputEvent>,
 
-    render_canvas: HtmlCanvasElement,
+    render_canvas: RenderCanvas,
     set_cursor_style_callback: js_sys::Function,
     set_cursor_style_callback_context: JsValue,
     audio_playback_callback: Option<js_sys::Function>,
@@ -2950,8 +2973,7 @@ fn printer_driver_name_for_macos_major_version(macos_major_version: Option<u32>)
 
 #[cfg(target_arch = "wasm32")]
 fn browser_macos_major_version() -> Option<u32> {
-    let user_agent = web_sys::window()?.navigator().user_agent().ok()?;
-    macos_major_version_from_user_agent(&user_agent)
+    macos_major_version_from_user_agent(&crate::browser::user_agent()?)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -5406,6 +5428,10 @@ mod tests {
         assert!(builder.0.borrow().camera_h264);
     }
 }
+
+#[cfg(test)]
+#[path = "canvas_choice_tests.rs"]
+mod canvas_choice_tests;
 
 #[cfg(test)]
 #[path = "monitor_layout_tests.rs"]

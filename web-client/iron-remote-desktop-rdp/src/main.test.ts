@@ -28,6 +28,7 @@ import {
     cameraWanted,
     monitorLayout,
     monitorLayoutCallback,
+    offscreenCanvas,
     railExecute,
     railExecuteResultCallback,
     railWindowCommand,
@@ -77,6 +78,23 @@ describe('monitor layout extensions', () => {
             { left: 0, top: 0, right: 799, bottom: 599, primary: true },
             { left: -800, top: 0, right: -1, bottom: 599, primary: false },
         ]);
+    });
+});
+
+describe('canvas extension', () => {
+    beforeEach(() => {
+        captured.extensions.length = 0;
+    });
+
+    it('sends the name the session matches, with the canvas itself', () => {
+        // oracle: reference crates/ironrdp-web/src/session.rs matches `offscreen_canvas`.
+        const canvas = {} as OffscreenCanvas;
+
+        offscreenCanvas(canvas);
+
+        expect(captured.extensions).toHaveLength(1);
+        expect(captured.extensions[0].name).toBe('offscreen_canvas');
+        expect(captured.extensions[0].value).toBe(canvas);
     });
 });
 
