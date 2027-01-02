@@ -34,6 +34,8 @@ import {
     railWindowsCallback,
     remoteApp,
     removeDrive,
+    webAuthnCallback,
+    webAuthnReply,
 } from './main';
 
 describe('monitor layout extensions', () => {
@@ -154,6 +156,27 @@ describe('drive extensions', () => {
         expect(captured.extensions).toEqual([
             { name: 'add_drive', value: { deviceId: 1000, name: 'Thesis' } },
             { name: 'remove_drive', value: { deviceId: 1000 } },
+        ]);
+    });
+});
+
+describe('webauthn extensions', () => {
+    beforeEach(() => {
+        captured.extensions.length = 0;
+    });
+
+    it('send the names and shapes the session parses', () => {
+        // oracle: mutant the extension names or payloads drifting from what crates/ironrdp-web/src/session.rs parses
+        // (`webauthn_callback` with callback function, `webauthn_reply` with `{ channelId, data }`).
+        const onEvent = () => {};
+        const data = new Uint8Array([1, 2, 3]);
+
+        webAuthnCallback(onEvent);
+        webAuthnReply({ channelId: 7, data });
+
+        expect(captured.extensions).toEqual([
+            { name: 'webauthn_callback', value: onEvent },
+            { name: 'webauthn_reply', value: { channelId: 7, data } },
         ]);
     });
 });

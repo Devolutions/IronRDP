@@ -250,3 +250,25 @@ export function submitFileContents(params: { stream_id: number; is_error: boolea
 export function initiateFileCopy(files: FileInfo[]): Extension {
     return new Extension('initiate_file_copy', files as unknown);
 }
+
+/** Events emitted by the raw MS-RDPEWA (`WebAuthN_Channel`) dynamic virtual channel for native hosts. */
+export type WebAuthnEvent =
+    | { op: 'open'; channelId: number }
+    | { op: 'data'; channelId: number; data: Uint8Array }
+    | { op: 'close'; channelId: number };
+
+/** Raw MS-RDPEWA response sent from a native host back to `WebAuthN_Channel`. */
+export interface WebAuthnReply {
+    channelId: number;
+    data: Uint8Array;
+}
+
+/** Enables `WebAuthN_Channel` passthrough for native hosts. Never use in untrusted web pages. */
+export function webAuthnCallback(cb: (event: WebAuthnEvent) => void): Extension {
+    return new Extension('webauthn_callback', cb as unknown);
+}
+
+/** Sends a raw MS-RDPEWA response payload on `WebAuthN_Channel` through `Session.invokeExtension`. */
+export function webAuthnReply(reply: WebAuthnReply): Extension {
+    return new Extension('webauthn_reply', reply as unknown);
+}

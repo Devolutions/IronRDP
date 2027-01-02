@@ -37,6 +37,7 @@ mod rdpdr;
 mod session;
 mod stats;
 mod timezone;
+mod webauthn;
 
 mod wasm_bridge {
     use tracing::debug;
