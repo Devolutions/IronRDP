@@ -181,6 +181,8 @@ async fn run_remote_app_session(frames: Vec<Vec<u8>>, launch: Option<ExecutePdu>
         drive_request_callback: None,
         camera_callback: None,
         camera: None,
+        webauthn_callback: None,
+        webauthn_open_channels: None,
         monitor_layout_callback: None,
         rail_windows_callback: Some(callback),
         rail_execute_result_callback: None,

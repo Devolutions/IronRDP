@@ -233,6 +233,8 @@ pub(super) fn test_session(
         drive_request_callback: None,
         camera_callback: None,
         camera: None,
+        webauthn_callback: None,
+        webauthn_open_channels: None,
         monitor_layout_callback,
         rail_windows_callback: None,
         rail_execute_result_callback: None,

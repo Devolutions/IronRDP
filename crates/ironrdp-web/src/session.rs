@@ -130,6 +130,7 @@ struct SessionBuilderInner {
     camera_callback: Option<js_sys::Function>,
     camera_name: Option<String>,
     camera_h264: bool,
+    webauthn_callback: Option<js_sys::Function>,
     enable_credssp: bool,
     enable_standard_rdp_security: bool,
     enable_server_pointer: bool,
@@ -197,6 +198,7 @@ impl Default for SessionBuilderInner {
             camera_callback: None,
             camera_name: None,
             camera_h264: false,
+            webauthn_callback: None,
             enable_credssp: true,
             enable_standard_rdp_security: false,
             enable_server_pointer: true,
@@ -405,6 +407,9 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
                 }
             };
             |camera_h264: bool| { self.0.borrow_mut().camera_h264 = camera_h264 };
+            |webauthn_callback: JsValue| {
+                self.0.borrow_mut().webauthn_callback = webauthn_callback.dyn_into::<js_sys::Function>().ok();
+            };
             |enable_credssp: bool| { self.0.borrow_mut().enable_credssp = enable_credssp };
             |enable_standard_rdp_security: bool| {
                 self.0.borrow_mut().enable_standard_rdp_security = enable_standard_rdp_security;
@@ -882,6 +887,15 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             })
             .transpose()?;
 
+        let webauthn_callback = self.0.borrow().webauthn_callback.clone();
+        let (webauthn_listener, webauthn_open_channels) = match webauthn_callback.as_ref() {
+            Some(_) => {
+                let (listener, open_channels) = crate::webauthn::WebAuthnChannelListener::new(input_events_tx.clone());
+                (Some(listener), Some(open_channels))
+            }
+            None => (None, None),
+        };
+
         let gfx_h264 = self.0.borrow().gfx_h264;
         let h264 = if gfx_h264 && !legacy_graphics {
             crate::h264::supported_codec().await
@@ -909,6 +923,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
                 .is_some()
                 .then(|| crate::audio::WasmAudioBackend::new(input_events_tx.clone(), audio_playback_adpcm)),
             camera_channels,
+            webauthn_listener,
             legacy_graphics,
             h264: h264.map(|codec| (codec, input_events_tx.clone())),
             rail,
@@ -942,6 +957,8 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             audio_playback_callback,
             camera_callback,
             camera,
+            webauthn_callback,
+            webauthn_open_channels,
             monitor_layout_callback,
             drive_request_callback,
             rail_windows_callback,
@@ -1068,6 +1085,10 @@ pub(crate) enum RdpInputEvent {
     Camera(crate::camera::CameraMessage),
     /// Camera backend → event loop: device channel PDUs for the server, already encoded.
     CameraUplink(crate::camera::CameraUplink),
+    /// WebAuthn DVC channel event → native host callback.
+    WebAuthn(crate::webauthn::WebAuthnMessage),
+    /// Native host → WebAuthn DVC channel: raw response payload.
+    WebAuthnReply(crate::webauthn::WebAuthnReply),
     /// Drive backend → event loop: a filesystem request for the JS callback.
     DriveRequest(crate::drive::DriveRequest),
     /// JS → drive backend: the answer to a [`Self::DriveRequest`].
@@ -1115,6 +1136,8 @@ pub(crate) struct Session {
     set_cursor_style_callback_context: JsValue,
     audio_playback_callback: Option<js_sys::Function>,
     camera_callback: Option<js_sys::Function>,
+    webauthn_callback: Option<js_sys::Function>,
+    webauthn_open_channels: Option<crate::webauthn::WebAuthnOpenChannels>,
     /// Takes the frames JS pushes with `camera_sample`, when the camera is on.
     camera: Option<crate::camera::CameraSink>,
     monitor_layout_callback: Option<js_sys::Function>,
@@ -1149,6 +1172,20 @@ impl Session {
         } else {
             Err(IronError::from(anyhow::Error::msg(
                 "drive redirection requires a drive_request_callback",
+            )))
+        }
+    }
+
+    /// `webauthn_reply` is accepted only when a `webauthn_callback` registered `WebAuthN_Channel` at connect.
+    // UNTESTED: no test builds a `Session`. Without a callback `webAuthnReply` must fail, since
+    // `WebAuthN_Channel` is not registered for browser sessions.
+    // When changing this, invoke `webAuthnReply` on a session connected without the callback.
+    fn webauthn_redirection(&self) -> Result<(), IronError> {
+        if self.webauthn_callback.is_some() {
+            Ok(())
+        } else {
+            Err(IronError::from(anyhow::Error::msg(
+                "WebAuthn redirection requires a webauthn_callback",
             )))
         }
     }
@@ -1742,6 +1779,27 @@ impl iron_remote_desktop::Session for Session {
                         RdpInputEvent::CameraUplink(uplink) => {
                             vec![ActiveStageOutput::ResponseFrame(active_stage.encode_dvc_messages(uplink.into_messages())?)]
                         }
+                        RdpInputEvent::WebAuthn(message) => {
+                            if let Some(callback) = &self.webauthn_callback {
+                                if let Err(error) = callback.call1(&JsValue::NULL, &message.to_js()) {
+                                    warn!(?error, "WebAuthn callback failed");
+                                }
+                            }
+                            Vec::new()
+                        }
+                        RdpInputEvent::WebAuthnReply(reply) => {
+                            let is_open = self
+                                .webauthn_open_channels
+                                .as_ref()
+                                .is_some_and(|open| open.contains(reply.channel_id()));
+                            if !is_open {
+                                debug!(channel_id = reply.channel_id(), "WebAuthn reply dropped: channel is not open");
+                                Vec::new()
+                            } else {
+                                let messages = reply.into_messages().context("encode webauthn DVC")?;
+                                vec![ActiveStageOutput::ResponseFrame(active_stage.encode_dvc_messages(messages)?)]
+                            }
+                        }
                         RdpInputEvent::DriveRequest(request) => {
                             if let Some(callback) = &self.drive_request_callback {
                                 if let Err(error) = callback.call1(&JsValue::NULL, &request.to_js()) {
@@ -2239,6 +2297,15 @@ impl iron_remote_desktop::Session for Session {
                 self.input_events_tx
                     .unbounded_send(RdpInputEvent::DriveReply(reply))
                     .context("send drive reply")
+                    .map_err(IronError::from)?;
+                return Ok(JsValue::NULL);
+            };
+            |webauthn_reply: JsValue| {
+                self.webauthn_redirection()?;
+                let reply = crate::webauthn::WebAuthnReply::from_js(webauthn_reply).map_err(IronError::from)?;
+                self.input_events_tx
+                    .unbounded_send(RdpInputEvent::WebAuthnReply(reply))
+                    .context("send webauthn reply")
                     .map_err(IronError::from)?;
                 return Ok(JsValue::NULL);
             };
@@ -2929,6 +2996,7 @@ struct ConnectParams {
     held_layout: HeldLayout,
     audio_backend: Option<crate::audio::WasmAudioBackend>,
     camera_channels: Option<crate::camera::CameraChannels>,
+    webauthn_listener: Option<crate::webauthn::WebAuthnChannelListener>,
     legacy_graphics: bool,
     /// The WebCodecs codec string to decode H.264 with, and where to announce finished pictures.
     h264: Option<(&'static str, mpsc::UnboundedSender<RdpInputEvent>)>,
@@ -3156,6 +3224,7 @@ async fn connect(
         held_layout,
         audio_backend,
         camera_channels,
+        webauthn_listener,
         legacy_graphics,
         h264,
         rail,
@@ -3216,6 +3285,9 @@ async fn connect(
     }
     if let Some((enumeration, device)) = camera_channels {
         dynamic_channels = dynamic_channels.with_dynamic_channel(enumeration).with_listener(device);
+    }
+    if let Some(webauthn) = webauthn_listener {
+        dynamic_channels = dynamic_channels.with_listener(webauthn);
     }
     connector.attach_static_channel(dynamic_channels);
 

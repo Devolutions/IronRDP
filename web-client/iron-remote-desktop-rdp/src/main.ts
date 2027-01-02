@@ -419,6 +419,8 @@ export {
     driveReply,
     addDrive,
     removeDrive,
+    webAuthnCallback,
+    webAuthnReply,
 } from './extensions';
 export type { RedirectedDrive, DriveRequest, DriveReply, DriveFileInfo } from './extensions';
-export type { PrintJobStreamCallbacks, RedirectedPrinter } from './extensions';
+export type { PrintJobStreamCallbacks, RedirectedPrinter, WebAuthnEvent, WebAuthnReply } from './extensions';
