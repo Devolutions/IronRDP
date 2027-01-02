@@ -1794,6 +1794,7 @@ test("review skills own methodology while stage prompts own pipeline contracts",
   assert.match(specialists, /id: download-corpus\s+if: >-\s+matrix\.reviewer == 'protocol' \|\|\s+\(matrix\.reviewer == 'test' && needs\.evidence\.outputs\.openspecs-sha != ''\)/);
   assert.match(specialists, /name: Record protocol corpus coverage for test review\s+if: matrix\.reviewer == 'test'/);
   assert.match(specialists, /CORPUS_SHA: \$\{\{ steps\.download-corpus\.outcome == 'success' && needs\.evidence\.outputs\.openspecs-sha \|\| '' \}\}/);
+  assert.match(specialists, /else\s+rm -rf -- review-sources\/windows-protocols\s+mkdir -p review-sources\/windows-protocols/);
   assert.match(specialists, /Test specialist has reduced coverage: the protocol corpus is unavailable/);
 });
 
