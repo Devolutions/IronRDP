@@ -12463,6 +12463,51 @@ async fn on_authenticated_reaches_an_embedder_calling_run_connection() {
     assert!(!outcomes[0].0);
 }
 
+// oracle: mutant dropping the builder's MIC requirement on the way to the CredSSP exchange.
+#[tokio::test]
+async fn the_mic_requirement_reaches_the_credssp_exchange() {
+    let identity = test_tls_identity();
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_hybrid(identity.make_acceptor().unwrap(), identity.pub_key)
+        .with_no_input()
+        .with_no_display()
+        .with_require_ntlm_mic(true)
+        .build();
+    server.set_credentials(Some(server::Credentials {
+        username: HYBRID_USER.into(),
+        password: HYBRID_PASSWORD.into(),
+        domain: None,
+    }));
+    let (server_stream, client_stream) = tokio::io::duplex(4096);
+
+    let serve = server.run_connection_with(server_stream, server::TransportTls::AlreadyDone);
+    let log_on = async {
+        let mut connector = connector::ClientConnector::new(hybrid_client_config(), (Ipv4Addr::LOCALHOST, 0).into());
+        let mut framed = ironrdp_tokio::TokioFramed::new(client_stream);
+        ironrdp_async::connect_begin(&mut framed, &mut connector).await.unwrap();
+        // An AUTHENTICATE with empty fields has no MsvAvFlags to announce a MIC with.
+        let mut authenticate = b"NTLMSSP\0\x03\0\0\0".to_vec();
+        authenticate.resize(64, 0);
+        let request = connector::sspi::credssp::TsRequest {
+            version: 6,
+            nego_tokens: Some(authenticate),
+            ..Default::default()
+        };
+        let mut message = Vec::new();
+        request.encode_ts_request(&mut message).unwrap();
+        framed.write_all(&message).await.unwrap();
+        framed
+    };
+    let (outcome, _client) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serve, log_on) })
+        .await
+        .expect("test timed out");
+
+    // Without the requirement the message is refused as well, but as one that comes too early.
+    let error = format!("{:?}", outcome.unwrap_err());
+    assert!(error.contains("the NTLM AUTHENTICATE announces no MIC"), "{error}");
+}
+
 /// Refuses every logon as locked out, and records the peers it was asked about.
 struct LockOut(Arc<StdMutex<Vec<SocketAddr>>>);
 

@@ -74,6 +74,7 @@ pub struct BuilderDone {
     max_static_channel_message_size: Option<usize>,
     max_dynamic_channel_message_size: Option<usize>,
     negotiation_timeout: Option<Duration>,
+    require_ntlm_mic: bool,
 }
 
 pub struct RdpServerBuilder<State> {
@@ -196,6 +197,7 @@ impl RdpServerBuilder<WantsDisplay> {
                 max_static_channel_message_size: None,
                 max_dynamic_channel_message_size: None,
                 negotiation_timeout: None,
+                require_ntlm_mic: false,
             },
         }
     }
@@ -239,6 +241,7 @@ impl RdpServerBuilder<WantsDisplay> {
                 max_static_channel_message_size: None,
                 max_dynamic_channel_message_size: None,
                 negotiation_timeout: None,
+                require_ntlm_mic: false,
             },
         }
     }
@@ -603,6 +606,17 @@ impl RdpServerBuilder<BuilderDone> {
         self
     }
 
+    /// Refuses a CredSSP logon over NTLM when the client announces no MIC; see
+    /// [`Acceptor::set_require_ntlm_mic`](ironrdp_acceptor::Acceptor::set_require_ntlm_mic).
+    ///
+    /// Has no effect with `CredsspBackend::Windows`.
+    ///
+    /// `false` is the default.
+    pub fn with_require_ntlm_mic(mut self, require: bool) -> Self {
+        self.state.require_ntlm_mic = require;
+        self
+    }
+
     pub fn build(self) -> RdpServer {
         // The size of the largest DRDYNVC PDUs a client following MS-RDPEDYC sends.
         // These are 2.2.3.1 DVC Data First PDU (DYNVC_DATA_FIRST) and 2.2.3.2 DVC Data PDU (DYNVC_DATA).
@@ -634,6 +648,7 @@ impl RdpServerBuilder<BuilderDone> {
                 max_static_channel_message_size: self.state.max_static_channel_message_size,
                 max_dynamic_channel_message_size: self.state.max_dynamic_channel_message_size,
                 negotiation_timeout: self.state.negotiation_timeout,
+                require_ntlm_mic: self.state.require_ntlm_mic,
             },
             self.state.handler,
             self.state.display,

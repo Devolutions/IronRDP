@@ -184,6 +184,7 @@ pub struct Acceptor {
     pub(crate) creds: Option<Vec<AcceptedCredentials>>,
     pub(crate) credssp_backend: crate::CredsspBackend,
     pub(crate) logon_refusal: Option<NStatusCode>,
+    pub(crate) require_ntlm_mic: bool,
     received_credentials: Option<ReceivedCredentials>,
     credentials_handled: bool,
     received_auto_reconnect: Option<ClientAutoReconnect>,
@@ -696,6 +697,7 @@ impl Acceptor {
             creds: creds.map(|creds| vec![creds.into()]),
             credssp_backend: crate::CredsspBackend::default(),
             logon_refusal: None,
+            require_ntlm_mic: false,
             received_credentials: None,
             credentials_handled: false,
             received_auto_reconnect: None,
@@ -831,6 +833,16 @@ impl Acceptor {
     /// [MS-CSSP] 2.2.1: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-cssp/6aac4dea-08ef-47a6-8747-22ea7f6d8685
     pub fn refuse_logon(&mut self, status: NStatusCode) {
         self.logon_refusal = Some(status);
+    }
+
+    /// Refuses a CredSSP logon over NTLM when the client sends no MIC; see
+    /// [`CredsspSequence::set_require_ntlm_mic`](crate::credssp::CredsspSequence::set_require_ntlm_mic).
+    ///
+    /// Has no effect with `CredsspBackend::Windows`.
+    ///
+    /// `false` is the default.
+    pub fn set_require_ntlm_mic(&mut self, require: bool) {
+        self.require_ntlm_mic = require;
     }
 
     /// Allows ClientInfo credentials to be validated by an external logon provider.
@@ -1055,6 +1067,7 @@ impl Acceptor {
             creds: consumed.creds,
             credssp_backend: consumed.credssp_backend,
             logon_refusal: consumed.logon_refusal,
+            require_ntlm_mic: consumed.require_ntlm_mic,
             received_credentials: consumed.received_credentials,
             credentials_handled: consumed.credentials_handled,
             received_auto_reconnect: consumed.received_auto_reconnect,

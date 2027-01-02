@@ -1031,6 +1031,9 @@ pub struct RdpServerOptions {
     /// How long negotiation and authentication may take, or `None` for 60 s.
     /// Set with `with_negotiation_timeout` on [`RdpServer::builder`].
     pub negotiation_timeout: Option<Duration>,
+    /// Whether to refuse a CredSSP logon over NTLM when the client announces no MIC.
+    /// Set with `with_require_ntlm_mic` on [`RdpServer::builder`].
+    pub require_ntlm_mic: bool,
 }
 
 impl RdpServerOptions {
@@ -2325,6 +2328,7 @@ impl PendingConnection {
         }
         acceptor.set_honor_client_desktop_size(opts.honor_client_desktop_size);
         acceptor.set_honor_client_monitor_layout(opts.honor_client_monitor_layout);
+        acceptor.set_require_ntlm_mic(opts.require_ntlm_mic);
         // Multitransport requires Enhanced Security: `RdpServerSecurity::None`
         // has nothing to authenticate the sideband transport's TLS with, and
         // matches the reference client's own Enhanced-Security-only gate.
@@ -7778,6 +7782,7 @@ mod preempt_tests {
                 max_static_channel_message_size: None,
                 max_dynamic_channel_message_size: None,
                 negotiation_timeout: None,
+                require_ntlm_mic: false,
             },
             creds: None,
             credssp_backend: CredsspBackend::default(),
