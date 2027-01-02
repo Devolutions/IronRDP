@@ -242,7 +242,7 @@ struct PrinterJob {
 /// `ironrdp-rdpeusb`'s server side (`UrbdrcDeviceServerBackend`) and for this crate's
 /// own client-side `RdpdrBackend`. One callback per `MajorFunction` this server can
 /// complete (all fourteen except the unsupported `SetVolumeInformation`), plus device
-/// lifecycle and client-name notifications.
+/// lifecycle, client-version and client-name notifications.
 ///
 /// Completion callbacks return `PduResult<()>` (matching
 /// `UrbdrcDeviceServerBackend`'s completion callbacks) so a backend can fail the
@@ -270,6 +270,13 @@ pub trait RdpdrServerBackend: AsAny + fmt::Debug + Send {
         capabilities.add_drive();
         capabilities
     }
+
+    /// The client sent a successfully decoded `ClientAnnounceReply` with this protocol version.
+    ///
+    /// Called before processing the devices in that initialization sequence. On reinitialization, this is called
+    /// after [`Self::on_reinitialize`] succeeds, so a backend can reset its state before storing the new version.
+    /// Invalid announce replies do not trigger this callback.
+    fn on_client_announce(&mut self, _version_major: u16, _version_minor: u16) {}
 
     /// The client announced `devices` (initial announce or a later hot-plug).
     ///
@@ -597,7 +604,7 @@ impl_as_any!(RdpdrServer);
 /// [`RdpdrPdu::decode_body`] dispatch: that PacketId is shared with `ServerClientIdConfirm`
 /// (MS-RDPEFS 2.2.1.1), and only this explicit entry point tags the decoded value with
 /// the correct [`VersionAndIdPduKind::ClientAnnounceReply`] for a server receiving it.
-fn decode_client_announce_reply(src: &mut ReadCursor<'_>) -> PduResult<Vec<SvcMessage>> {
+fn decode_client_announce_reply(src: &mut ReadCursor<'_>) -> PduResult<VersionAndIdPdu> {
     let reply = VersionAndIdPdu::decode_client_announce_reply(src).map_err(|e| decode_err!(e))?;
     trace!(
         version_major = reply.version_major,
@@ -605,7 +612,7 @@ fn decode_client_announce_reply(src: &mut ReadCursor<'_>) -> PduResult<Vec<SvcMe
         client_id = reply.client_id,
         "received ClientAnnounceReply"
     );
-    Ok(Vec::new())
+    Ok(reply)
 }
 
 /// Builds a `DeviceIoRequest` header for a `drive_*` method.
@@ -1531,7 +1538,10 @@ impl SvcProcessor for RdpdrServer {
 
         match (self.state, header.packet_id) {
             (RdpdrServerState::AwaitingAnnounce, PacketId::CoreClientidConfirm) => {
-                decode_client_announce_reply(&mut src)
+                let reply = decode_client_announce_reply(&mut src)?;
+                self.backend
+                    .on_client_announce(reply.version_major, reply.version_minor);
+                Ok(Vec::new())
             }
             (RdpdrServerState::AwaitingAnnounce, PacketId::CoreClientName) => self.handle_client_name_request(&mut src),
             (RdpdrServerState::CapabilityExchange, PacketId::CoreClientCapability) => {
@@ -1545,7 +1555,7 @@ impl SvcProcessor for RdpdrServer {
             // The discarded IRPs are reported to the backend as abandoned, since no completion will reach it for them.
             (RdpdrServerState::Active, PacketId::CoreClientidConfirm) => {
                 warn!("received a duplicate RDPDR initialization sequence while active; re-initializing");
-                let response = decode_client_announce_reply(&mut src)?;
+                let reply = decode_client_announce_reply(&mut src)?;
                 let devices = self.devices.keys().copied().collect::<Vec<_>>();
                 self.backend.on_reinitialize(&devices)?;
                 self.devices.clear();
@@ -1553,7 +1563,9 @@ impl SvcProcessor for RdpdrServer {
                 let abandoned = self.pending_irps.abandon_all();
                 self.report_abandoned(&abandoned);
                 self.state = RdpdrServerState::AwaitingAnnounce;
-                Ok(response)
+                self.backend
+                    .on_client_announce(reply.version_major, reply.version_minor);
+                Ok(Vec::new())
             }
             (RdpdrServerState::CapabilityExchange, PacketId::CoreDevicelistAnnounce)
             | (RdpdrServerState::Active, PacketId::CoreDevicelistAnnounce) => {

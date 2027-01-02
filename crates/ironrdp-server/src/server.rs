@@ -1961,12 +1961,23 @@ pub enum ServerEvent {
     /// The value identifies the request until a completion carrying it is received, until the client restarts the
     /// initialization sequence, or until the connection ends, after which the next connection gives the same values to
     /// its own requests.
-    /// An event that sends nothing drops `registered` without calling it, for example one for a connection without an
-    /// RDPDR channel, one the channel refuses because it isn't active, as before the client finishes its initialization
-    /// sequence or while it restarts it, one whose request has no encoding, or one discarded between connections.
+    /// An event that sends nothing drops `registered` without calling it, for example one whose `is_current` returns
+    /// false, one for a connection without an RDPDR channel, one the channel refuses because it isn't active, as before
+    /// the client finishes its initialization sequence or while it restarts it, one whose request has no encoding, or
+    /// one discarded between connections.
     /// A request the channel refuses or can't encode doesn't end the connection.
     RdpdrWithCompletionId {
         message: RdpdrServerMessage,
+        /// A nonblocking, one-shot check of the originating request, device, and connection lifetime.
+        ///
+        /// Runs on the connection task immediately before dispatching the drive request, before registering it,
+        /// allocating its `CompletionId`, encoding it, or queuing its PDU.
+        /// Returning false drops both `message` and `registered` without calling `registered`.
+        /// Keep the predicate valid while the request is queued and invalidate it before a replacement lifetime can
+        /// reuse the originating request or device identity, including across connection replacement.
+        /// Returning true admits the request; later invalidation does not cancel an already admitted request.
+        /// The check must finish promptly without waiting for work that needs the connection task.
+        is_current: Box<dyn FnOnce() -> bool + Send>,
         registered: Box<dyn FnOnce(u32) + Send>,
     },
     Rdpeai(RdpeaiServerMessage),
@@ -5523,7 +5534,15 @@ impl RdpServer {
                 ServerEvent::Rdpdr(message) => {
                     Self::dispatch_rdpdr_event(&mut conn.stage, writer, message, Box::new(|_| {}))?;
                 }
-                ServerEvent::RdpdrWithCompletionId { message, registered } => {
+                ServerEvent::RdpdrWithCompletionId {
+                    message,
+                    is_current,
+                    registered,
+                } => {
+                    if !is_current() {
+                        trace!("Discarding stale RDPDR event");
+                        continue;
+                    }
                     Self::dispatch_rdpdr_event(&mut conn.stage, writer, message, registered)?;
                 }
                 ServerEvent::Rdpeai(msg) => {

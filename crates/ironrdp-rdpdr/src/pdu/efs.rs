@@ -4630,7 +4630,12 @@ impl ServerDriveNotifyChangeDirectoryRequest {
 #[derive(Debug, PartialEq, Clone)]
 pub struct ClientDriveQueryDirectoryResponse {
     pub device_io_reply: DeviceIoResponse,
-    pub buffer: Option<FileInformationClass>,
+    /// All records in the response, in wire order.
+    ///
+    /// Directory records must have the same information class.
+    /// Their `next_entry_offset` fields are derived when encoding, rather than trusted.
+    /// A single non-directory record is also accepted for compatibility.
+    pub entries: Vec<FileInformationClass>,
 }
 
 impl ClientDriveQueryDirectoryResponse {
@@ -4641,16 +4646,59 @@ impl ClientDriveQueryDirectoryResponse {
     }
 
     pub fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
-        ensure_size!(in: dst, size: self.size());
+        if let Some(first) = self.entries.first() {
+            if self
+                .entries
+                .iter()
+                .any(|entry| core::mem::discriminant(entry) != core::mem::discriminant(first))
+            {
+                return Err(invalid_field_err!(
+                    Self::NAME,
+                    "entries",
+                    "information classes do not match"
+                ));
+            }
+            if 1 < self.entries.len() && !Self::is_directory_entry(first) {
+                return Err(invalid_field_err!(
+                    Self::NAME,
+                    "entries",
+                    "non-directory records cannot be chained"
+                ));
+            }
+        }
+
+        let buffer_size = self.buffer_size();
+        let length = cast_length!(Self::NAME, "Length", buffer_size, in: dst)?;
+        let size = self.device_io_reply.size()
+            + 4 /* Length */
+            + if self.entries.is_empty() { 1 /* Padding */ } else { buffer_size };
+        ensure_size!(in: dst, size: size);
         self.device_io_reply.encode(dst)?;
-        dst.write_u32(cast_length!(
-            "ClientDriveQueryDirectoryResponse",
-            "length",
-            self.buffer.as_ref().map_or(0, |buf| buf.size()), in: dst)?);
-        if let Some(buffer) = &self.buffer {
-            buffer.encode(dst)?;
-        } else {
-            write_padding!(dst, 1) // Padding: https://github.com/FreeRDP/FreeRDP/blob/511444a65e7aa2f537c5e531fa68157a50c1bd4d/channels/drive/client/drive_file.c#L937
+        dst.write_u32(length);
+        for (index, entry) in self.entries.iter().enumerate() {
+            let size = entry.size();
+            let padding = if index + 1 < self.entries.len() {
+                Self::alignment_padding(size)
+            } else {
+                0
+            };
+            let next_entry_offset = if index + 1 < self.entries.len() {
+                cast_length!(Self::NAME, "NextEntryOffset", size + padding, in: dst)?
+            } else {
+                0u32
+            };
+            let start = dst.pos();
+            entry.encode(dst)?;
+            if Self::is_directory_entry(entry) {
+                // UNTESTED: Normalizing offsets must not clone records or strings, since batches can be large.
+                // Check allocations when changing this in-place update.
+                dst.inner_mut()[start..start + 4].copy_from_slice(&next_entry_offset.to_le_bytes());
+            }
+            write_padding!(dst, padding);
+        }
+        if self.entries.is_empty() {
+            // Preserve the single-byte padding used by existing clients for empty responses.
+            write_padding!(dst, 1);
         }
         Ok(())
     }
@@ -4658,6 +4706,12 @@ impl ClientDriveQueryDirectoryResponse {
     /// Decodes the response body. `file_info_class_lvl` is not carried on the wire (per
     /// MS-RDPEFS 2.2.3.4.10): the receiver must already know it from the
     /// [`ServerDriveQueryDirectoryRequest`] this completes, so it is supplied by the caller.
+    ///
+    /// The declared buffer length bounds every record, including its name and padding.
+    /// Non-final offsets must be 8-byte aligned and include the complete record.
+    /// The final record may be unpadded or padded to the next 8-byte boundary.
+    /// Alignment bytes are ignored, as required by MS-FSCC.
+    /// A single remaining byte outside the buffer is accepted as optional response padding.
     pub fn decode_for_class(
         file_info_class_lvl: FileInformationClassLevel,
         device_io_reply: DeviceIoResponse,
@@ -4665,32 +4719,123 @@ impl ClientDriveQueryDirectoryResponse {
     ) -> DecodeResult<Self> {
         ensure_size!(ctx: Self::NAME, in: src, size: 4);
         let length = cast_length!(Self::NAME, "Length", src.read_u32())?;
-        let buffer = if length == 0 {
-            // Padding, mirrors the encode-side FreeRDP interop quirk above. The field is optional per
-            // MS-RDPEFS 2.2.3.4.10, so it is only skipped when present.
-            if !src.is_empty() {
-                read_padding!(src, 1);
-            }
-            None
-        } else {
-            ensure_size!(ctx: Self::NAME, in: src, size: length);
-            Some(FileInformationClass::decode(file_info_class_lvl, length, src)?)
+        ensure_size!(ctx: Self::NAME, in: src, size: length);
+        let mut body = ReadCursor::new(src.read_slice(length));
+        let mut entries = Vec::new();
+        let layout = match file_info_class_lvl {
+            FileInformationClassLevel::FILE_DIRECTORY_INFORMATION => Some((64, 60)),
+            FileInformationClassLevel::FILE_FULL_DIRECTORY_INFORMATION => Some((68, 60)),
+            FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION => Some((93, 60)),
+            FileInformationClassLevel::FILE_NAMES_INFORMATION => Some((12, 8)),
+            _ => None,
         };
+        if let Some((fixed_size, name_length_offset)) = layout {
+            // INVARIANT: Each non-final record consumes a positive, aligned number of bounded bytes.
+            while !body.is_empty() {
+                ensure_size!(ctx: Self::NAME, in: body, size: fixed_size);
+                let next_entry_offset = cast_length!(Self::NAME, "NextEntryOffset", body.peek_u32())?;
+                let record_length = if next_entry_offset == 0 {
+                    body.len()
+                } else {
+                    if !(next_entry_offset < body.len() && next_entry_offset % 8 == 0) {
+                        return Err(invalid_field_err!(
+                            Self::NAME,
+                            "NextEntryOffset",
+                            "invalid record boundary"
+                        ));
+                    }
+                    next_entry_offset
+                };
+                let mut record = ReadCursor::new(body.read_slice(record_length));
+                ensure_size!(ctx: Self::NAME, in: record, size: fixed_size);
+                // Each class header includes the complete FileNameLength field.
+                let name_length = ReadCursor::new(&record.remaining()[name_length_offset..]).read_u32();
+                if !name_length.is_multiple_of(2) {
+                    return Err(invalid_field_err!(
+                        Self::NAME,
+                        "FileNameLength",
+                        "odd UTF-16 byte length"
+                    ));
+                }
+                if file_info_class_lvl == FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION {
+                    let short_name_length = record.remaining()[68];
+                    if !(short_name_length <= 24 && short_name_length.is_multiple_of(2)) {
+                        return Err(invalid_field_err!(
+                            Self::NAME,
+                            "ShortNameLength",
+                            "invalid UTF-16 byte length"
+                        ));
+                    }
+                }
+                let entry = FileInformationClass::decode(file_info_class_lvl.clone(), record_length, &mut record)?;
+                if next_entry_offset == 0
+                    && !(record.is_empty() || record.len() == Self::alignment_padding(record.pos()))
+                {
+                    return Err(invalid_field_err!(
+                        Self::NAME,
+                        "Padding",
+                        "invalid directory record padding length"
+                    ));
+                }
+                entries.push(entry);
+                if next_entry_offset == 0 {
+                    break;
+                }
+            }
+        } else if !body.is_empty() {
+            entries.push(FileInformationClass::decode(file_info_class_lvl, length, &mut body)?);
+            if !body.is_empty() {
+                return Err(invalid_field_err!(
+                    Self::NAME,
+                    "Length",
+                    "trailing non-directory record data"
+                ));
+            }
+        }
+        // The cursor may also contain a following message, which must not be consumed as padding.
+        if src.len() == 1 {
+            read_padding!(src, 1);
+        }
 
         Ok(Self {
             device_io_reply,
-            buffer,
+            entries,
         })
     }
 
     pub fn size(&self) -> usize {
         self.device_io_reply.size() // DeviceIoResponse
-        + 4 // Length
-        + if let Some(buffer) = &self.buffer {
-            buffer.size() // Buffer
-        } else {
-            1 // Padding: https://github.com/FreeRDP/FreeRDP/blob/511444a65e7aa2f537c5e531fa68157a50c1bd4d/channels/drive/client/drive_file.c#L937
-        }
+            + 4 /* Length */
+            + if self.entries.is_empty() { 1 /* Padding */ } else { self.buffer_size() }
+    }
+
+    fn buffer_size(&self) -> usize {
+        self.entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let size = entry.size();
+                size + if index + 1 < self.entries.len() {
+                    Self::alignment_padding(size)
+                } else {
+                    0
+                }
+            })
+            .sum()
+    }
+
+    fn alignment_padding(size: usize) -> usize {
+        (8 - size % 8) % 8
+    }
+
+    fn is_directory_entry(entry: &FileInformationClass) -> bool {
+        matches!(
+            entry,
+            FileInformationClass::Directory(_)
+                | FileInformationClass::FullDirectory(_)
+                | FileInformationClass::BothDirectory(_)
+                | FileInformationClass::Names(_)
+        )
     }
 }
 

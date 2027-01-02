@@ -1,5 +1,6 @@
 use core::any::TypeId;
 use core::net::Ipv4Addr;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ironrdp_async::FramedWrite;
@@ -150,6 +151,7 @@ fn recording_event(message: RdpdrServerMessage, reported: &Arc<Mutex<Vec<u32>>>)
     let reported = Arc::clone(reported);
     ServerEvent::RdpdrWithCompletionId {
         message,
+        is_current: Box::new(|| true),
         registered: Box::new(move |completion_id| reported.lock().unwrap().push(completion_id)),
     }
 }
@@ -175,6 +177,72 @@ async fn rdpdr_with_completion_id_reports_the_completion_id_its_request_carries(
 
     assert_eq!(written.len(), 4);
     assert_eq!(*reported.lock().unwrap(), [written[0], written[2], written[3]]);
+}
+
+// oracle: mutant admitting a queued request after its originating lifetime ends, consuming a CompletionId even when
+// its PDU is discarded, or retaining its registered callback and keeping the canceled caller's waiter alive.
+#[tokio::test]
+async fn a_stale_queued_drive_request_does_not_change_the_wire_or_completion_correlation() {
+    let baseline = dispatch_and_capture(
+        rdpdr_channel(active_rdpdr_server()),
+        vec![ServerEvent::Rdpdr(read_at(0)), ServerEvent::Rdpdr(read_at(8))],
+    )
+    .await;
+
+    let lifetime = Arc::new(AtomicUsize::new(0));
+    let (first_registered, mut first_waiter) = tokio::sync::oneshot::channel();
+    let (replacement_registered, mut replacement_waiter) = tokio::sync::oneshot::channel();
+    let (stale_registered, mut stale_waiter) = tokio::sync::oneshot::channel();
+    let events = vec![
+        {
+            let current_lifetime = Arc::clone(&lifetime);
+            let next_lifetime = Arc::clone(&lifetime);
+            ServerEvent::RdpdrWithCompletionId {
+                message: read_at(0),
+                is_current: Box::new(move || current_lifetime.load(Ordering::Acquire) == 0),
+                registered: Box::new(move |completion_id| {
+                    let _ = first_registered.send(completion_id);
+                    // The old request remains outstanding when its originating lifetime ends.
+                    next_lifetime.store(1, Ordering::Release);
+                }),
+            }
+        },
+        {
+            let lifetime = Arc::clone(&lifetime);
+            ServerEvent::RdpdrWithCompletionId {
+                message: read_at(4),
+                is_current: Box::new(move || lifetime.load(Ordering::Acquire) == 0),
+                registered: Box::new(move |completion_id| {
+                    let _ = stale_registered.send(completion_id);
+                }),
+            }
+        },
+        {
+            let lifetime = Arc::clone(&lifetime);
+            ServerEvent::RdpdrWithCompletionId {
+                message: read_at(8),
+                is_current: Box::new(move || lifetime.load(Ordering::Acquire) == 1),
+                registered: Box::new(move |completion_id| {
+                    let _ = replacement_registered.send(completion_id);
+                }),
+            }
+        },
+    ];
+
+    let written = dispatch_and_capture(rdpdr_channel(active_rdpdr_server()), events).await;
+
+    // Both live requests keep exactly the wire representation and correlation they have without the stale event.
+    assert_eq!(written, baseline);
+    let completion_ids = written_completion_ids(&written);
+    assert_eq!(completion_ids.len(), 2);
+    assert_ne!(completion_ids[0], completion_ids[1]);
+    assert_eq!(first_waiter.try_recv(), Ok(completion_ids[0]));
+    assert_eq!(replacement_waiter.try_recv(), Ok(completion_ids[1]));
+    // A canceled waiter can terminate immediately; it is neither called nor kept alive by channel registration.
+    assert_eq!(
+        stale_waiter.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    );
 }
 
 /// What a drive request's `registered` closure and the transport saw, in the order they saw it.
@@ -214,6 +282,7 @@ async fn rdpdr_with_completion_id_registers_each_request_before_its_pdu_reaches_
         let log = Arc::clone(&log);
         ServerEvent::RdpdrWithCompletionId {
             message,
+            is_current: Box::new(|| true),
             registered: Box::new(move |completion_id| log.lock().unwrap().push(Observed::Registered(completion_id))),
         }
     };

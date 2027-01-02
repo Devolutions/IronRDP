@@ -1138,7 +1138,7 @@ impl Rdpdr {
             UnsupportedDriveIoRequest::QueryDirectory(device_io_request) => SvcMessage::from(
                 RdpdrPdu::ClientDriveQueryDirectoryResponse(ClientDriveQueryDirectoryResponse {
                     device_io_reply: not_supported(device_io_request),
-                    buffer: None,
+                    entries: Vec::new(),
                 }),
             ),
             // > If the request contains MajorFunction or MinorFunction fields that are not described by this

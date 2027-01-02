@@ -158,6 +158,7 @@ pub fn pdu_decode(data: &[u8]) {
     };
     use ironrdp_pdu::x224::X224;
     use ironrdp_pdu::{bitmap, codecs, fast_path, gcc, input, pcb, surface_commands};
+    use ironrdp_rdpdr::pdu::efs;
 
     let _ = decode::<X224<ConnectionRequest>>(data);
     let _ = decode::<X224<ConnectionConfirm>>(data);
@@ -250,6 +251,23 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<ironrdp_rdpdr::pdu::epc::PrinterCacheData>(data);
     let _ = decode::<ironrdp_rdpdr::pdu::epc::PrinterUsingXps>(data);
     let _ = ironrdp_rdpdr::pdu::epc::PrinterAnnounce::decode_device_data(data);
+    // Directory completions need their request's class, which generic PDU decoding cannot recover.
+    for class in [
+        efs::FileInformationClassLevel::FILE_DIRECTORY_INFORMATION,
+        efs::FileInformationClassLevel::FILE_FULL_DIRECTORY_INFORMATION,
+        efs::FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION,
+        efs::FileInformationClassLevel::FILE_NAMES_INFORMATION,
+    ] {
+        let _ = efs::ClientDriveQueryDirectoryResponse::decode_for_class(
+            class,
+            efs::DeviceIoResponse {
+                device_id: 0,
+                completion_id: 0,
+                io_status: efs::NtStatus::SUCCESS,
+            },
+            &mut ironrdp_core::ReadCursor::new(data),
+        );
+    }
 
     let _ = decode::<ironrdp_displaycontrol::pdu::DisplayControlPdu>(data);
     let _ = decode::<ironrdp_rdpel::pdu::LocationPdu>(data);
