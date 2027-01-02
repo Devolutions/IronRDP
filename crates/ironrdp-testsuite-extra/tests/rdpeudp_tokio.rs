@@ -93,6 +93,25 @@ struct Acknowledged {
     socket: UdpSocket,
     server: RdpeudpConnection,
     ack_at: tokio::time::Instant,
+    clock_hold: ClockHold,
+}
+
+/// Keeps the paused clock still until dropped, for at most five seconds of real time.
+///
+/// Otherwise, whenever the runtime is idle, a paused clock jumps to the next timer after a single check for ready I/O.
+/// On macOS, a loopback datagram can become readable after that check, so the jump would distort the measured gap.
+/// The limit keeps a lost datagram from hanging the test.
+struct ClockHold {
+    _release: std::sync::mpsc::Sender<()>,
+}
+
+impl ClockHold {
+    fn new() -> Self {
+        let (release, held) = std::sync::mpsc::channel();
+        // Tokio does not advance a paused clock while a blocking task runs.
+        tokio::task::spawn_blocking(move || held.recv_timeout(Duration::from_secs(5)));
+        Self { _release: release }
+    }
 }
 
 async fn receive_client_ack(offer: UdpVersion, selected: UdpVersion, tls_timeout: Duration) -> Acknowledged {
@@ -130,6 +149,7 @@ async fn receive_client_ack(offer: UdpVersion, selected: UdpVersion, tls_timeout
     assert_eq!(syn_ack.syn_data_ex.unwrap().udp_ver, selected);
 
     // Freeze the runtime so a slow builder cannot create an artificial gap.
+    let clock_hold = ClockHold::new();
     time::pause();
     socket.send_to(&reply.contents, peer).await.unwrap();
     let (n, _) = time::timeout(Duration::from_secs(1), socket.recv_from(&mut buf))
@@ -147,10 +167,11 @@ async fn receive_client_ack(offer: UdpVersion, selected: UdpVersion, tls_timeout
         socket,
         server,
         ack_at,
+        clock_hold,
     }
 }
 
-async fn first_data_gap(offer: UdpVersion, selected: UdpVersion) -> Duration {
+async fn first_data_gap(peer: Acknowledged) -> Duration {
     use ironrdp_rdpeudp::Event;
     use tokio::time;
 
@@ -159,7 +180,8 @@ async fn first_data_gap(offer: UdpVersion, selected: UdpVersion) -> Duration {
         socket,
         mut server,
         ack_at,
-    } = receive_client_ack(offer, selected, Duration::from_secs(3)).await;
+        clock_hold: _clock_hold,
+    } = peer;
     let mut buf = [0u8; 2048];
     let now = MonotonicInstant::from_millis(0);
     let (n, _) = time::timeout(Duration::from_millis(200), socket.recv_from(&mut buf))
@@ -181,8 +203,24 @@ async fn first_data_gap(offer: UdpVersion, selected: UdpVersion) -> Duration {
 #[case::negotiated_down(UdpVersion::V3)]
 #[tokio::test]
 async fn v2_separates_first_data_from_the_handshake_ack(#[case] offer: UdpVersion) {
-    let gap = first_data_gap(offer, UdpVersion::V2).await;
-    assert!(gap >= Duration::from_millis(8), "first data followed ACK by {gap:?}");
+    use tokio::time;
+
+    let peer = receive_client_ack(offer, UdpVersion::V2, Duration::from_secs(3)).await;
+
+    time::advance(Duration::from_millis(7)).await;
+    // The clock is held, so give early data real time to arrive.
+    tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(50)))
+        .await
+        .unwrap();
+    let early = peer.socket.try_recv_from(&mut [0u8; 2048]);
+    assert!(
+        matches!(&early, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "first data less than 8 ms after the ACK: {early:?}"
+    );
+
+    // Tokio rounds timers up to the next millisecond.
+    time::advance(Duration::from_millis(2)).await;
+    first_data_gap(peer).await;
 }
 
 // oracle: mutant Pace every negotiated version.
@@ -191,7 +229,8 @@ async fn v2_separates_first_data_from_the_handshake_ack(#[case] offer: UdpVersio
 #[case::v3(UdpVersion::V3)]
 #[tokio::test]
 async fn other_versions_send_first_data_immediately(#[case] version: UdpVersion) {
-    let gap = first_data_gap(version, version).await;
+    let peer = receive_client_ack(version, version, Duration::from_secs(3)).await;
+    let gap = first_data_gap(peer).await;
     assert!(gap.is_zero(), "unexpected delay of {gap:?}");
 }
 
@@ -201,6 +240,7 @@ async fn v2_pacing_consumes_the_tls_timeout() {
     use ironrdp_rdpeudp_tokio::UdpTransportErrorKind;
 
     let peer = receive_client_ack(UdpVersion::V2, UdpVersion::V2, Duration::from_millis(2)).await;
+    drop(peer.clock_hold);
     // Keep the UDP peer alive and silent.
     // The 2 ms TLS budget must expire before the 8 ms pacing timer, even if the server never replies.
     let error = peer.client.await.unwrap().expect_err("TLS timeout");
