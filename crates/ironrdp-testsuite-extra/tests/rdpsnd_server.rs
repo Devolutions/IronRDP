@@ -59,7 +59,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DropWarnings {
         let mut message = Message(String::new());
         event.record(&mut message);
         if *event.metadata().level() == tracing::Level::WARN
-            && message.0 == "Dropping waves in a format the client did not accept"
+            && message.0 == "Dropping waves in a format the client did not list"
         {
             *self.0.lock().unwrap() += 1;
         }

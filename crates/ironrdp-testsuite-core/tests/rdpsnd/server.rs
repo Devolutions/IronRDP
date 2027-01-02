@@ -302,6 +302,7 @@ fn is_ready_only_once_a_format_is_committed() {
     // The failure the server's dispatch guard exists to avoid: before
     // negotiation, the calls it protects error out.
     assert!(negotiated.wave(vec![0; 16], 0).is_err());
+    // oracle: mutant dropping the wave without an error on a server whose channel never started
     assert!(negotiated.wave_in_format(&format, vec![0; 16], 0).is_err());
     assert!(negotiated.set_volume(0xFFFF, 0xFFFF).is_err());
     drive_to_ready(&mut negotiated, vec![fmt(WaveFormat::PCM, 44100)]);
@@ -736,7 +737,6 @@ fn a_format_the_client_did_not_accept_is_dropped_and_uses_no_block_number() {
     let rec = Arc::new(Mutex::new(Recording::default()));
     let (_rdpsnd, mut dvc) = dynamic_server(&rec);
     negotiate_on_dvc(&mut dvc);
-    // PCM was at 0 in the earlier list, and this client has it there as well.
     let send_accepted = |dvc: &mut RdpsndDvcServer| {
         let messages = dvc
             .wave_in_format(&earlier[1], vec![0; 8], 0)
@@ -746,25 +746,49 @@ fn a_format_the_client_did_not_accept_is_dropped_and_uses_no_block_number() {
         let ServerAudioOutputPdu::Wave2(wave) = decode::<ServerAudioOutputPdu<'_>>(&bytes).expect("decode") else {
             panic!("expected a Wave2 PDU");
         };
-        (wave.block_no, wave.format_no)
+        wave.block_no
     };
-    let (block_no_before, _) = send_accepted(&mut dvc);
+    let block_no_before = send_accepted(&mut dvc);
 
-    // Opus was at 1 in the earlier list, past the end of this one.
+    // This client did not list Opus.
     let dropped = dvc.wave_in_format(&earlier[0], vec![0; 8], 0);
-    // oracle: mutant sending a wave in a format this client did not accept, or taking it for an error, here and below
+    // oracle: mutant sending a wave in a format this client did not list, or taking it for an error, here and below
     assert!(dropped.expect("a format that is not accepted is no error").is_none());
 
-    // Opus at 0, where this client has PCM.
+    // The index kept with this one points at PCM in this client's list, and is not used.
     let swapped = negotiate_formats(core::slice::from_ref(&opus), core::slice::from_ref(&opus));
     let dropped = dvc.wave_in_format(&swapped[0], vec![0; 8], 0);
     assert!(dropped.expect("a format that is not accepted is no error").is_none());
 
-    let (block_no, format_no) = send_accepted(&mut dvc);
+    let block_no = send_accepted(&mut dvc);
     // oracle: spec MS-RDPEA §3.3.5.2.1.8 (cBlockNo is one more than that of the last audio sample sent)
     assert_eq!(block_no.wrapping_sub(block_no_before), 1);
-    // oracle: mutant sending the wFormatNo of an earlier client's list, which is another format or none in this one
-    assert_eq!(format_no, 0);
+}
+
+// oracle: spec MS-RDPEA §3.3.5.2.1.8 (wFormatNo is the index of the data's format in the client's list)
+#[test]
+fn a_format_kept_from_an_earlier_connection_goes_out_with_this_clients_index() {
+    let opus = fmt(WaveFormat::OPUS, 48000);
+    let pcm = fmt(WaveFormat::PCM, 44100);
+    let offered = [opus.clone(), pcm.clone()];
+    // The earlier client listed PCM at 0, and this one lists it at 1.
+    let earlier = negotiate_formats(&offered, &[pcm.clone(), opus.clone()]);
+    let (_rdpsnd, mut dvc) = RdpsndServer::new_dynamic(Box::new(FakeHandler {
+        formats: offered.to_vec(),
+        rec: Arc::new(Mutex::new(Recording::default())),
+        start_ok: true,
+    }));
+    negotiate_formats_on_dvc(&mut dvc, vec![opus, pcm]);
+
+    let messages = dvc
+        .wave_in_format(&earlier[1], vec![0; 8], 0)
+        .expect("wave in a listed format")
+        .expect("this client listed the format");
+    let bytes = decode_dvc(&messages[0]);
+    let ServerAudioOutputPdu::Wave2(wave) = decode::<ServerAudioOutputPdu<'_>>(&bytes).expect("decode") else {
+        panic!("expected a Wave2 PDU");
+    };
+    assert_eq!(wave.format_no, 1);
 }
 
 // oracle: spec MS-RDPEA §2.2.3.3 (the WaveInfo PDU, the only way to send audio below version 8, MUST be sent using

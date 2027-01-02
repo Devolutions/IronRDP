@@ -29,7 +29,9 @@ pub enum RdpsndServerMessage {
     /// Each wave names the format of its own data.
     /// The MS-RDPEA [2.2.3.3] WaveInfo PDU (SNDWAVINFO) and [2.2.3.10] Wave2 PDU (SNDWAVE2) each have a field for it.
     /// So a handler can change it between two waves, for example to send less on a slow link.
-    /// A wave in a format the connected client didn't accept, such as one kept from an earlier connection, is dropped.
+    /// The format may be kept from an earlier connection.
+    /// It's looked up in the connected client's list.
+    /// A wave in a format that client didn't list is dropped.
     ///
     /// [2.2.3.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/c53cd81c-0d7f-4e68-8b95-1c1da68dbaac
     /// [2.2.3.10]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/25cebccb-d679-4302-8dd0-df7fb9a4f9b5
@@ -69,6 +71,9 @@ impl RdpsndServerMessage {
 /// client's own format list. This makes it impossible to emit an out-of-range
 /// `wFormatNo` (which a compliant client rejects, silently dropping all audio
 /// — the classic footgun of the old index-returning API).
+///
+/// That position belongs to the client it was negotiated with.
+/// [`RdpsndServer::wave_in_format`] therefore looks the format up in the connected client's list.
 ///
 /// [`get_formats`]: RdpsndServerHandler::get_formats
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -529,16 +534,6 @@ impl AudioOutputServer {
         vec![ServerOutput::Pdu(pdu::ServerAudioOutputPdu::Training(pdu))]
     }
 
-    /// Whether the client of this negotiation listed `format` where its `wFormatNo` points.
-    ///
-    /// A [`NegotiatedFormat`] kept from an earlier connection can point elsewhere in this client's list.
-    fn accepts(&self, format: &NegotiatedFormat) -> bool {
-        self.client_format
-            .as_ref()
-            .and_then(|client| client.formats.get(usize::from(format.wformat_no)))
-            .is_some_and(|listed| listed.matches_for_negotiation(&format.format))
-    }
-
     /// Sends `data` in the format chosen at the start.
     fn wave(&mut self, carrier: Carrier, data: Vec<u8>, ts: u32) -> PduResult<Vec<ServerOutput>> {
         self.ensure_carrier(carrier)?;
@@ -550,7 +545,7 @@ impl AudioOutputServer {
 
     /// Sends `data` in `format`.
     ///
-    /// Returns `None`, and sends nothing, when the client of this negotiation did not accept `format`.
+    /// Returns `None`, and sends nothing, when the client of this negotiation did not list `format`.
     /// Fails before a format is negotiated, like [`Self::wave`].
     fn wave_in_format(
         &mut self,
@@ -563,19 +558,29 @@ impl AudioOutputServer {
         if self.format_no.is_none() {
             return Err(pdu_other_err!("invalid state - no format"));
         }
-        if !self.accepts(format) {
+        // A `NegotiatedFormat` kept from an earlier connection can be elsewhere in this client's list, or not in it.
+        let format_no = self
+            .client_format
+            .as_ref()
+            .and_then(|client| {
+                client
+                    .formats
+                    .iter()
+                    .position(|listed| listed.matches_for_negotiation(&format.format))
+            })
+            .and_then(|index| u16::try_from(index).ok());
+        let Some(format_no) = format_no else {
             // A source sends many waves a second, so only the first one dropped in a negotiation is reported.
             if !self.unaccepted_format_reported {
                 self.unaccepted_format_reported = true;
                 warn!(
                     format = ?format.format,
-                    format_no = format.wformat_no,
-                    "Dropping waves in a format the client did not accept"
+                    "Dropping waves in a format the client did not list"
                 );
             }
             return Ok(None);
-        }
-        self.send_wave(format.wformat_no, data, ts).map(Some)
+        };
+        self.send_wave(format_no, data, ts).map(Some)
     }
 
     fn send_wave(&mut self, format_no: u16, data: Vec<u8>, ts: u32) -> PduResult<Vec<ServerOutput>> {
@@ -936,8 +941,9 @@ impl RdpsndServer {
 
     /// Sends a wave in `format` instead of the one [`RdpsndServerHandler::choose_format`] returned.
     ///
-    /// Returns `None`, and sends nothing, when the connected client did not accept `format`.
-    /// A [`NegotiatedFormat`] kept from an earlier connection can point elsewhere in this client's list.
+    /// `format` may be kept from an earlier connection.
+    /// It's looked up in the connected client's list, and the wave carries its index there.
+    /// Returns `None`, and sends nothing, when that client did not list it.
     /// Fails before a format is negotiated, like [`Self::wave`].
     pub fn wave_in_format(
         &mut self,
@@ -1072,8 +1078,9 @@ impl RdpsndDvcServer {
 
     /// Sends a wave in `format` instead of the one [`RdpsndServerHandler::choose_format`] returned.
     ///
-    /// Returns `None`, and sends nothing, when the connected client did not accept `format`.
-    /// A [`NegotiatedFormat`] kept from an earlier connection can point elsewhere in this client's list.
+    /// `format` may be kept from an earlier connection.
+    /// It's looked up in the connected client's list, and the wave carries its index there.
+    /// Returns `None`, and sends nothing, when that client did not list it.
     /// Fails before a format is negotiated, like [`Self::wave`].
     pub fn wave_in_format(
         &mut self,
