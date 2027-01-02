@@ -5308,12 +5308,12 @@ async fn client_server_with_display<D, DF, F, Fut, C>(
 /// The server binds that socket to the configured port, so the client has to know the port before the server reports
 /// it.
 fn multitransport_server(gfx: Option<TestGfxFactory>) -> (RdpServer, SocketAddr, UnboundedSender<DisplayUpdate>) {
-    multitransport_server_with_sound(gfx, None)
+    multitransport_server_with_sound(gfx.map(|gfx| -> Box<dyn GfxServerFactory> { Box::new(gfx) }), None)
 }
 
 /// [`multitransport_server`] with a sound factory.
 fn multitransport_server_with_sound(
-    gfx: Option<TestGfxFactory>,
+    gfx: Option<Box<dyn GfxServerFactory>>,
     sound: Option<Box<dyn SoundServerFactory>>,
 ) -> (RdpServer, SocketAddr, UnboundedSender<DisplayUpdate>) {
     let udp_port = std::net::UdpSocket::bind("127.0.0.1:0")
@@ -5336,7 +5336,7 @@ fn multitransport_server_with_sound(
             rx: Arc::new(Mutex::new(display_rx)),
             offers_display_control: true,
         })
-        .with_gfx_factory(gfx.map(|gfx| -> Box<dyn GfxServerFactory> { Box::new(gfx) }))
+        .with_gfx_factory(gfx)
         .with_sound_factory(sound)
         .with_udp_transport(udp_addr)
         .build();
@@ -5666,7 +5666,7 @@ async fn audio_moves_onto_the_udp_tunnel_with_egfx() {
     let probe = Arc::new(StdMutex::new(AudioProbe::default()));
     let (caps_tx, mut caps_rx) = mpsc::unbounded_channel();
     let (mut server, udp_addr, _display_tx) = multitransport_server_with_sound(
-        Some(TestGfxFactory { caps_tx }),
+        Some(Box::new(TestGfxFactory { caps_tx })),
         Some(Box::new(AudioSourceFactory {
             transport: RdpsndTransport::Dynamic,
             sender: Arc::new(StdMutex::new(None)),
@@ -6216,6 +6216,376 @@ async fn a_failure_after_a_reactivation_stops_the_udp_accept() {
     )
     .await
     .expect("the client and server sessions ended");
+}
+
+/// An `ironrdp-client` session whose UDP path is in the hands of the test.
+///
+/// A proxy ends the client's TLS and passes its PDUs on, so the test can see the client's Initiate Multitransport
+/// Response and hold the server's request back.
+struct UdpSetupSession {
+    pipelines: Arc<StdMutex<Vec<ironrdp_server::GfxServerHandle>>>,
+    events: UnboundedSender<ServerEvent>,
+    /// Whether the server's Initiate Multitransport Request may go through to the client.
+    pass_request: tokio::sync::watch::Sender<bool>,
+    /// What the client sent on TCP that the tests care about, in order.
+    client_pdus: UnboundedReceiver<ClientPdu>,
+    /// The UDP socket at the address the client connected to. Nothing answers on it by itself.
+    udp: tokio::net::UdpSocket,
+    /// Where the server accepts the UDP transport.
+    udp_server: SocketAddr,
+    input: ironrdp_client::rdp::RdpInputSender,
+    output: ironrdp_client::output_channel::OutputEventReceiver,
+    client: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ClientPdu {
+    Input,
+    MultitransportResponse(u32),
+    SoftSyncResponse,
+}
+
+#[expect(clippy::panic, reason = "a session that ends early fails the test")]
+impl UdpSetupSession {
+    async fn connected(&mut self) {
+        use ironrdp_client::rdp::RdpOutputEvent;
+
+        loop {
+            match self.output.recv().await.expect("the client is running") {
+                RdpOutputEvent::Connected => break,
+                RdpOutputEvent::ConnectionFailure(error) => panic!("connection failed: {error:?}"),
+                _ => {}
+            }
+        }
+    }
+
+    /// Waits for the client's first datagram, and returns the address it came from.
+    async fn udp_attempt(&self) -> SocketAddr {
+        self.udp.peek_from(&mut [0; 2048]).await.expect("the client's SYN").1
+    }
+
+    fn press_key(&self) {
+        use ironrdp::pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
+
+        self.input
+            .try_send(ironrdp_client::rdp::RdpInputEvent::FastPath(
+                [FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1e)]
+                    .into_iter()
+                    .collect(),
+            ))
+            .expect("the input queue has room");
+    }
+
+    /// Resizes the server's graphics output, which the client reports as its new desktop size.
+    fn reset_graphics(&self, width: u16, height: u16) {
+        let messages = {
+            let handle = Arc::clone(&self.pipelines.lock().unwrap()[0]);
+            let mut gfx = handle.lock().unwrap();
+            gfx.resize(width, height);
+            ironrdp_dvc::encode_dvc_messages(
+                gfx.channel_id().unwrap(),
+                gfx.drain_output(),
+                ironrdp_svc::ChannelFlags::empty(),
+            )
+            .unwrap()
+        };
+        self.events
+            .send(ServerEvent::Egfx(ironrdp_server::EgfxServerMessage::SendMessages {
+                messages,
+            }))
+            .unwrap();
+    }
+
+    async fn graphics_ready(&self) {
+        while !self
+            .pipelines
+            .lock()
+            .unwrap()
+            .first()
+            .is_some_and(|pipeline| pipeline.lock().unwrap().is_ready())
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Waits until the client reports a desktop of this size.
+    async fn desktop_size(&mut self, expected: (u16, u16)) {
+        use ironrdp_client::rdp::RdpOutputEvent;
+
+        loop {
+            match self.output.recv().await.expect("the client is running") {
+                RdpOutputEvent::DesktopSize(size) if (size.width, size.height) == expected => break,
+                RdpOutputEvent::Terminated(result) => panic!("unexpected termination: {result:?}"),
+                _ => {}
+            }
+        }
+    }
+}
+
+async fn with_udp_setup_session<F, Fut>(body: F)
+where
+    F: FnOnce(UdpSetupSession) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    use ironrdp::pdu::mcs::McsMessage;
+    use ironrdp::pdu::rdp::multitransport::{MultitransportRequestPdu, MultitransportResponsePdu};
+    use ironrdp_client::config::{ClipboardType, ConfigBuilder, Destination};
+    use ironrdp_client::rdp::RdpClient;
+    use ironrdp_dvc::pdu::DrdynvcClientPdu;
+    use tokio::io::AsyncWriteExt as _;
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
+
+    let pipelines = Arc::new(StdMutex::new(Vec::new()));
+    let (mut server, udp_server, display_tx) = multitransport_server_with_sound(
+        Some(Box::new(WindowGfxFactory {
+            handles: Arc::clone(&pipelines),
+        })),
+        None,
+    );
+    let events = server.event_sender().clone();
+    let acceptor = test_tls_identity().make_acceptor().unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let udp = tokio::net::UdpSocket::bind(address).await.unwrap();
+    let (pass_request, mut request_passes) = tokio::sync::watch::channel(false);
+    let pass_request_now = pass_request.subscribe();
+    let (client_pdu_tx, client_pdus) = mpsc::unbounded_channel();
+
+    let local = tokio::task::LocalSet::new();
+    Box::pin(local.run_until(async move {
+        let _display_tx = display_tx;
+        let (server_stream, proxy_stream) = tokio::io::duplex(1024 * 1024);
+        let server_task = tokio::task::spawn_local(async move {
+            let _ = server
+                .run_connection_with(server_stream, server::TransportTls::AlreadyDone)
+                .await;
+        });
+        let proxy_task = tokio::task::spawn_local(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut client = ironrdp_tokio::TokioFramed::new(stream);
+            let mut server = ironrdp_tokio::TokioFramed::new(proxy_stream);
+            let (_, request) = client.read_pdu().await.unwrap();
+            server.write_all(&request).await.unwrap();
+            let (_, response) = server.read_pdu().await.unwrap();
+            client.write_all(&response).await.unwrap();
+
+            let client = acceptor.accept(client.into_inner_no_leftover()).await.unwrap();
+            let (client_read, mut client_write) = tokio::io::split(client);
+            let (server_read, mut server_write) = tokio::io::split(server.into_inner_no_leftover());
+            let mut client = ironrdp_tokio::TokioFramed::new(client_read);
+            let mut server = ironrdp_tokio::TokioFramed::new(server_read);
+            let mut held_request = None;
+            let mut message_channel = None;
+            loop {
+                tokio::select! {
+                    frame = client.read_pdu() => {
+                        let Ok((action, frame)) = frame else { break };
+                        if action == pdu::Action::FastPath {
+                            let _ = client_pdu_tx.send(ClientPdu::Input);
+                        } else if let Ok(X224(McsMessage::SendDataRequest(data))) = decode(&frame)
+                            && Some(data.channel_id) == message_channel
+                            && let Ok(response) = decode::<MultitransportResponsePdu>(&data.user_data)
+                        {
+                            let _ = client_pdu_tx.send(ClientPdu::MultitransportResponse(response.hr_response));
+                        } else if let Ok(X224(McsMessage::SendDataRequest(data))) = decode(&frame)
+                            && let Some(pdu) = data.user_data.get(8 /* CHANNEL_PDU_HEADER */..)
+                            && let Ok(DrdynvcClientPdu::SoftSyncResponse(_)) = decode(pdu)
+                        {
+                            let _ = client_pdu_tx.send(ClientPdu::SoftSyncResponse);
+                        }
+                        server_write.write_all(&frame).await.unwrap();
+                    }
+                    frame = server.read_pdu() => {
+                        let Ok((_, frame)) = frame else { break };
+                        if let Ok(X224(McsMessage::SendDataIndication(data))) = decode(&frame)
+                            && decode::<MultitransportRequestPdu>(&data.user_data).is_ok()
+                        {
+                            message_channel = Some(data.channel_id);
+                            if !*pass_request_now.borrow() {
+                                held_request = Some(frame);
+                                continue;
+                            }
+                        }
+                        if client_write.write_all(&frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) = request_passes.wait_for(|passes| *passes), if held_request.is_some() => {
+                        client_write.write_all(&held_request.take().unwrap()).await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let config = ConfigBuilder::new()
+            .with_destination(Destination::from_parts("127.0.0.1", address.port()))
+            .with_username(USERNAME)
+            .with_password(PASSWORD)
+            .with_credssp(false)
+            .with_client_build(1)
+            .with_client_dir("C:\\")
+            .with_client_name("client")
+            .with_platform(MajorPlatformType::WINDOWS)
+            .with_clipboard(ClipboardType::Disable)
+            .with_graphics_pipeline(true)
+            .with_udp_transport(true)
+            .with_certificate_validation(ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate)
+            .build()
+            .unwrap();
+        let (output_tx, output) = ironrdp_client::output_channel::output_channel(64);
+        let client = RdpClient::new(config, output_tx);
+        let input = client.input_sender();
+        let client = tokio::task::spawn_local(client.run());
+        tokio::time::timeout(
+            SESSION_TIMEOUT,
+            body(UdpSetupSession {
+                pipelines,
+                events,
+                pass_request,
+                client_pdus,
+                udp,
+                udp_server,
+                input: input.clone(),
+                output,
+                client,
+            }),
+        )
+        .await
+        .expect("the scenario finishes in time");
+        input.request_close();
+        server_task.abort();
+        proxy_task.abort();
+    }))
+    .await;
+}
+
+/// A network that drops UDP must not keep the user waiting for a session that is ready on TCP.
+/// The client reports the failure once it knows, and the session goes on.
+// oracle: spec MS-RDPBCGR §1.3.1.1 (the sideband connection is created out of band)
+// oracle: spec MS-RDPBCGR §3.2.5.15.1 (with Soft-Sync, the response is sent whether the setup succeeded or failed)
+#[tokio::test]
+async fn a_silent_udp_path_does_not_hold_the_session_back() {
+    with_udp_setup_session(|mut session| async move {
+        session.pass_request.send_replace(true);
+        session.connected().await;
+        session.press_key();
+        assert_eq!(session.client_pdus.recv().await, Some(ClientPdu::Input));
+        assert_eq!(
+            session.client_pdus.recv().await,
+            Some(ClientPdu::MultitransportResponse(
+                pdu::rdp::multitransport::MultitransportResponsePdu::E_ABORT
+            ))
+        );
+
+        session.graphics_ready().await;
+        session.reset_graphics(1200, 800);
+        session.desktop_size((1200, 800)).await;
+        session.press_key();
+        assert_eq!(session.client_pdus.recv().await, Some(ClientPdu::Input));
+    })
+    .await;
+}
+
+/// A server may ask for UDP while the session is in use, which must not freeze it until the setup ends.
+// oracle: mutant a session loop that waits for the UDP setup before it reads input again
+#[tokio::test]
+async fn a_multitransport_request_during_the_session_does_not_freeze_it() {
+    with_udp_setup_session(|mut session| async move {
+        session.connected().await;
+        session.graphics_ready().await;
+        session.pass_request.send_replace(true);
+        session.udp_attempt().await;
+
+        session.press_key();
+        assert_eq!(session.client_pdus.recv().await, Some(ClientPdu::Input));
+        session.reset_graphics(1200, 800);
+        session.desktop_size((1200, 800)).await;
+        assert_eq!(
+            session.client_pdus.recv().await,
+            Some(ClientPdu::MultitransportResponse(
+                pdu::rdp::multitransport::MultitransportResponsePdu::E_ABORT
+            ))
+        );
+    })
+    .await;
+}
+
+/// Graphics that started on TCP move to a tunnel that comes up during the session.
+// oracle: spec MS-RDPEDYC §3.1.5.3 (Soft-Sync follows a successful Initiate Multitransport Response)
+#[tokio::test]
+async fn graphics_move_to_a_udp_tunnel_that_comes_up_during_the_session() {
+    with_udp_setup_session(|mut session| async move {
+        session.pass_request.send_replace(true);
+        session.connected().await;
+        session.graphics_ready().await;
+        session.reset_graphics(1200, 800);
+        session.desktop_size((1200, 800)).await;
+
+        // The path opens: pass datagrams between the client and the server from now on.
+        let client_address = session.udp_attempt().await;
+        let (udp, udp_server) = (session.udp, session.udp_server);
+        let relay = tokio::task::spawn_local(async move {
+            let upstream = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            upstream.connect(udp_server).await.unwrap();
+            let (mut from_client, mut from_server) = ([0; 2048], [0; 2048]);
+            loop {
+                tokio::select! {
+                    Ok((length, _)) = udp.recv_from(&mut from_client) => {
+                        let _ = upstream.send(&from_client[..length]).await;
+                    }
+                    Ok(length) = upstream.recv(&mut from_server) => {
+                        let _ = udp.send_to(&from_server[..length], client_address).await;
+                    }
+                }
+            }
+        });
+        session.udp = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        assert_eq!(
+            session.client_pdus.recv().await,
+            Some(ClientPdu::MultitransportResponse(
+                pdu::rdp::multitransport::MultitransportResponsePdu::S_OK
+            ))
+        );
+
+        // The server takes the transport from the accept in its own time, and moves the channel with the next graphics.
+        let mut width = 1200;
+        loop {
+            width += 8;
+            session.reset_graphics(width, 800);
+            session.desktop_size((width, 800)).await;
+            if let Ok(pdu) = session.client_pdus.try_recv() {
+                assert_eq!(pdu, ClientPdu::SoftSyncResponse);
+                break;
+            }
+        }
+        session.reset_graphics(1600, 900);
+        session.desktop_size((1600, 900)).await;
+        relay.abort();
+    })
+    .await;
+}
+
+/// Closing the session while the UDP setup runs ends both at once.
+// oracle: spec MS-RDPEMT §1.3.3 (the multitransport connection ends with the main connection)
+#[tokio::test]
+async fn closing_the_session_stops_the_udp_setup() {
+    with_udp_setup_session(|mut session| async move {
+        session.pass_request.send_replace(true);
+        session.connected().await;
+        // The client binds all addresses, and Windows only refuses the port to a socket that does the same.
+        let client_address = (Ipv4Addr::UNSPECIFIED, session.udp_attempt().await.port());
+        let held = std::net::UdpSocket::bind(client_address).expect_err("the setup holds its socket");
+        assert_eq!(held.kind(), std::io::ErrorKind::AddrInUse);
+
+        session.input.request_close();
+        session.client.await.unwrap();
+        std::net::UdpSocket::bind(client_address).expect("the setup released its socket");
+        assert_eq!(session.client_pdus.recv().await, None, "the client gave no result");
+    })
+    .await;
 }
 
 /// The client's core Frame Acknowledge capability (MS-RDPRFX 2.2.1.3) is defined
