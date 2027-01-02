@@ -1,9 +1,6 @@
-use std::fs::File;
-use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 
-use rustls_pemfile::{certs, pkcs8_private_keys};
 use tokio_rustls::rustls::crypto::CryptoProvider;
 use tokio_rustls::rustls::pki_types::pem::PemObject as _;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -20,32 +17,24 @@ pub struct TlsIdentityCtx {
 impl TlsIdentityCtx {
     /// A constructor to create a `TlsIdentityCtx` from the given certificate and key paths.
     ///
-    /// The file format can be either PEM (if the file extension ends with .pem) or DER.
+    /// Both files are read as PEM ([RFC 7468]), whatever their extension.
+    /// The key may be PKCS#8 ([RFC 5208]), PKCS#1 ([RFC 8017]) or SEC1 ([RFC 5915]).
+    /// A file that cannot be read or parsed gives [`crate::ServerErrorKind::Custom`].
+    /// A certificate file without a certificate, or a certificate whose public key is not a whole number of bytes,
+    /// gives [`crate::ServerErrorKind::Reason`].
+    ///
+    /// [RFC 7468]: https://www.rfc-editor.org/rfc/rfc7468
+    /// [RFC 5208]: https://www.rfc-editor.org/rfc/rfc5208
+    /// [RFC 8017]: https://www.rfc-editor.org/rfc/rfc8017
+    /// [RFC 5915]: https://www.rfc-editor.org/rfc/rfc5915
     pub fn init_from_paths(cert_path: &Path, key_path: &Path) -> ServerResult<Self> {
-        let certs = if cert_path.extension().is_some_and(|ext| ext == "pem") {
-            CertificateDer::pem_file_iter(cert_path)
-                .map_err(|e| ServerError::custom("reading server cert", e))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| ServerError::custom("collecting server cert", e))?
-        } else {
-            certs(&mut BufReader::new(
-                File::open(cert_path).map_err(|e| ServerError::io("opening server cert", e))?,
-            ))
+        let certs = CertificateDer::pem_file_iter(cert_path)
+            .map_err(|e| ServerError::custom("reading server cert", e))?
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| ServerError::io("collecting server cert", e))?
-        };
+            .map_err(|e| ServerError::custom("collecting server cert", e))?;
 
-        let priv_key = if key_path.extension().is_some_and(|ext| ext == "pem") {
-            PrivateKeyDer::from_pem_file(key_path).map_err(|e| ServerError::custom("reading server key", e))?
-        } else {
-            pkcs8_private_keys(&mut BufReader::new(
-                File::open(key_path).map_err(|e| ServerError::io("opening server key", e))?,
-            ))
-            .next()
-            .ok_or_else(|| ServerError::reason("server key", "no private key"))?
-            .map(PrivateKeyDer::from)
-            .map_err(|e| ServerError::io("reading server key", e))?
-        };
+        let priv_key =
+            PrivateKeyDer::from_pem_file(key_path).map_err(|e| ServerError::custom("reading server key", e))?;
 
         let pub_key = {
             use x509_cert::der::Decode as _;
