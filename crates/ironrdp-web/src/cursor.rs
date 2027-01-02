@@ -113,7 +113,9 @@ struct Scaled {
     width: u16,
     /// INVARIANT: `1 <= height <= MAX_CURSOR_SIZE`
     height: u16,
+    /// INVARIANT: `hotspot_x < width`
     hotspot_x: u16,
+    /// INVARIANT: `hotspot_y < height`
     hotspot_y: u16,
 }
 
@@ -127,24 +129,32 @@ fn scaled_to_fit(pointer: &DecodedPointer) -> Option<Scaled> {
     if !(MAX_CURSOR_SIZE < longest) {
         return None;
     }
-    // INVARIANT: 0 < scale < 1.0
-    // INVARIANT: pointer.width * scale <= MAX_CURSOR_SIZE
-    // INVARIANT: pointer.height * scale <= MAX_CURSOR_SIZE
-    let scale = f64::from(MAX_CURSOR_SIZE) / f64::from(longest);
 
-    // Per invariants: Following conversions will never saturate.
     // A side is at least 1 pixel, which the resizer requires: a long, thin pointer would otherwise round to 0.
+    let width = scale_down(pointer.width, longest).max(1);
+    let height = scale_down(pointer.height, longest).max(1);
+    // A scaled hotspot can equal a short side's length, or exceed it for a hotspot outside the pointer, so it is
+    // clamped to the side's last pixel.
     Some(Scaled {
-        width: f64_to_u16_saturating_cast(f64::from(pointer.width) * scale).max(1),
-        height: f64_to_u16_saturating_cast(f64::from(pointer.height) * scale).max(1),
-        hotspot_x: f64_to_u16_saturating_cast(f64::from(pointer.hotspot_x) * scale),
-        hotspot_y: f64_to_u16_saturating_cast(f64::from(pointer.hotspot_y) * scale),
+        width,
+        height,
+        hotspot_x: scale_down(pointer.hotspot_x, longest).min(width - 1),
+        hotspot_y: scale_down(pointer.hotspot_y, longest).min(height - 1),
     })
 }
 
-#[expect(clippy::as_conversions, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-fn f64_to_u16_saturating_cast(value: f64) -> u16 {
-    value as u16
+/// `value` scaled by `MAX_CURSOR_SIZE / longest`, rounded down.
+///
+/// Requires `MAX_CURSOR_SIZE < longest`.
+/// Integer arithmetic scales `longest` itself to exactly [`MAX_CURSOR_SIZE`], which floating point can round below.
+fn scale_down(value: u16, longest: u16) -> u16 {
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "u16::MAX * MAX_CURSOR_SIZE fits in u32, and MAX_CURSOR_SIZE < longest, so longest is not 0"
+    )]
+    let scaled = u32::from(value) * u32::from(MAX_CURSOR_SIZE) / u32::from(longest);
+    // Since MAX_CURSOR_SIZE < longest, scaled <= value, so the conversion never fails.
+    u16::try_from(scaled).expect("scaled <= value")
 }
 
 #[cfg(test)]
@@ -371,6 +381,40 @@ mod tests {
         assert_eq!((s.hotspot_x, s.hotspot_y), (10, 5));
     }
 
+    // oracle: mutant computing 32 / 49 * 49 in floating point, which truncates to 31 and leaves the hotspot outside the
+    // cursor; the longest side scales to exactly MAX_CURSOR_SIZE, and the hotspot 48 to floor(48 * 32 / 49) = 31.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_scaled_pointer_fills_the_cursor_size() {
+        let s = scaled_to_fit(&pointer(49, 49, (48, 48), &[])).unwrap();
+        assert_eq!((s.width, s.height), (32, 32));
+        assert_eq!((s.hotspot_x, s.hotspot_y), (31, 31));
+    }
+
+    // oracle: mutant scaling the hotspot without keeping it inside the pointer; a 64x3 pointer scales by 1/2 to 32x1,
+    // whose only row is 0, though the hotspot row 2 scales to 1, and a 3x64 pointer likewise to 1x32 with column 0.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_hotspot_stays_inside_a_short_scaled_side() {
+        let wide = scaled_to_fit(&pointer(64, 3, (0, 2), &[])).unwrap();
+        assert_eq!((wide.width, wide.height), (32, 1));
+        assert_eq!((wide.hotspot_x, wide.hotspot_y), (0, 0));
+
+        let tall = scaled_to_fit(&pointer(3, 64, (2, 0), &[])).unwrap();
+        assert_eq!((tall.width, tall.height), (1, 32));
+        assert_eq!((tall.hotspot_x, tall.hotspot_y), (0, 0));
+    }
+
+    // oracle: mutant dropping the clamp, or clamping both coordinates when only one is outside; the 64x48 pointer
+    // scales by 1/2 to 32x24, its hotspot x 100 to 50, clamped to the last column 31, and its hotspot y 20 to 10.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_hotspot_outside_a_scaled_pointer_is_clamped_to_it() {
+        let s = scaled_to_fit(&pointer(64, 48, (100, 20), &[])).unwrap();
+        assert_eq!((s.width, s.height), (32, 24));
+        assert_eq!((s.hotspot_x, s.hotspot_y), (31, 10));
+    }
+
     // oracle: mutant a pointer that already fits scaled anyway
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
@@ -409,22 +453,35 @@ mod tests {
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
-    fn every_oversized_pointer_is_scaled_to_between_one_pixel_and_the_cursor_size() {
+    fn every_oversized_pointer_fills_the_cursor_size_with_its_hotspot_inside() {
         for (width, height) in sizes().filter(|&(width, height)| MAX_CURSOR_SIZE < width.max(height)) {
-            let pointer = DecodedPointer {
-                width,
-                height,
-                hotspot_x: 0,
-                hotspot_y: 0,
-                bitmap_data: Vec::new(),
-            };
-            // oracle: mutant an oversized pointer left unscaled, for a size the examples miss.
-            let s = scaled_to_fit(&pointer).expect("an oversized pointer is scaled");
-            let scaled = || format!("{width}x{height} scaled to {}x{}", s.width, s.height);
-            // oracle: regression #2427, a 64x1 pointer scaled to 32x0, which the resizer refuses, ending the session.
-            assert!(1 <= s.width.min(s.height), "{}", scaled());
-            // oracle: mutant a side scaled above MAX_CURSOR_SIZE, for a size the examples miss.
-            assert!(s.width.max(s.height) <= MAX_CURSOR_SIZE, "{}", scaled());
+            for (hotspot_x, hotspot_y) in [(0, 0), (width - 1, height - 1), (u16::MAX, u16::MAX)] {
+                let pointer = DecodedPointer {
+                    width,
+                    height,
+                    hotspot_x,
+                    hotspot_y,
+                    bitmap_data: Vec::new(),
+                };
+                // oracle: mutant an oversized pointer left unscaled, for a size the examples miss.
+                let s = scaled_to_fit(&pointer).expect("an oversized pointer is scaled");
+                let scaled = || {
+                    format!(
+                        "{width}x{height} at ({hotspot_x}, {hotspot_y}) scaled to {}x{} at ({}, {})",
+                        s.width, s.height, s.hotspot_x, s.hotspot_y
+                    )
+                };
+                // oracle: regression #2427, a 64x1 pointer scaled to 32x0, which the resizer refuses, ending the
+                // session.
+                assert!(1 <= s.width.min(s.height), "{}", scaled());
+                // oracle: mutant the longest side scaled to a length other than MAX_CURSOR_SIZE, or a hotspot scaled
+                // outside the cursor, for a size or hotspot the examples miss.
+                assert!(
+                    s.width.max(s.height) == MAX_CURSOR_SIZE && s.hotspot_x < s.width && s.hotspot_y < s.height,
+                    "{}",
+                    scaled()
+                );
+            }
         }
     }
 }
