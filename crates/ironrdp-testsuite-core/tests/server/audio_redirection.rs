@@ -10,7 +10,9 @@ use ironrdp_pdu::rdp::client_info::ClientInfoFlags;
 use ironrdp_rdpsnd::pdu::{
     AudioFormat, AudioFormatFlags, ClientAudioFormatPdu, ClientAudioOutputPdu, TrainingConfirmPdu, Version, WaveFormat,
 };
-use ironrdp_rdpsnd::server::{NegotiatedFormat, RdpsndError, RdpsndServer, RdpsndServerHandler, RdpsndServerMessage};
+use ironrdp_rdpsnd::server::{
+    NegotiatedFormat, RdpsndError, RdpsndServer, RdpsndServerHandler, RdpsndServerMessage, negotiate_formats,
+};
 use ironrdp_server::{
     OutboundQueue, QueuedWriter, RdpServer, ServerEvent, audio_redirection_wanted, dispatch_static_channel_events,
     drive_static_channel_events,
@@ -68,16 +70,20 @@ impl RdpsndServerHandler for WaveCounter {
     }
 }
 
-fn ready_rdpsnd() -> (StaticChannelSet, Arc<Mutex<Vec<usize>>>) {
-    let format = AudioFormat {
+fn pcm(n_samples_per_sec: u32) -> AudioFormat {
+    AudioFormat {
         format: WaveFormat::PCM,
         n_channels: 2,
-        n_samples_per_sec: 44_100,
-        n_avg_bytes_per_sec: 176_400,
+        n_samples_per_sec,
+        n_avg_bytes_per_sec: n_samples_per_sec * 4,
         n_block_align: 4,
         bits_per_sample: 16,
         data: None,
-    };
+    }
+}
+
+fn ready_rdpsnd() -> (StaticChannelSet, Arc<Mutex<Vec<usize>>>) {
+    let format = pcm(44_100);
     let unconfirmed = Arc::new(Mutex::new(Vec::new()));
     let mut rdpsnd = RdpsndServer::new(Box::new(WaveCounter {
         formats: vec![format.clone()],
@@ -247,4 +253,108 @@ async fn close_before_negotiation_sends_nothing(#[case] channel_id: Option<u16>)
     .await
     .unwrap();
     assert_eq!(queue.queued_bytes(), (0, 0));
+}
+
+/// The four newest waves of a batch are sent, whichever message carries them, and a format the client didn't accept,
+/// kept from an earlier connection, ends neither the batch nor the connection.
+// oracle: mutant counting only `RdpsndServerMessage::Wave` among the waves still to come, so older ones are sent too
+// oracle: mutant failing the dispatch, and with it the connection, on a wave in a format the client didn't accept
+#[tokio::test]
+async fn waves_with_a_format_of_their_own_go_stale_like_the_others() {
+    let (channels, unconfirmed) = ready_rdpsnd();
+    let accepted = negotiate_formats(&[pcm(44_100)], &[pcm(44_100)]).remove(0);
+    let earlier = negotiate_formats(&[pcm(48_000)], &[pcm(48_000)]).remove(0);
+    let in_format = |format: &NegotiatedFormat, ts| {
+        ServerEvent::Rdpsnd(RdpsndServerMessage::WaveInFormat {
+            format: format.clone(),
+            data: vec![0; 8],
+            ts,
+        })
+    };
+    let wave = |ts| ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(vec![0; 8], ts));
+    let mut events = vec![
+        in_format(&accepted, 0),
+        wave(20),
+        in_format(&accepted, 40),
+        wave(60),
+        in_format(&accepted, 80),
+        in_format(&earlier, 100),
+        wave(120),
+    ];
+
+    // Large enough that no write waits for the peer.
+    let (stream, _peer) = tokio::io::duplex(64 * 1024);
+    drive_static_channel_events(
+        &mut server(),
+        stage(channels),
+        &mut events,
+        &mut TokioFramed::new(stream),
+    )
+    .await
+    .unwrap();
+
+    // Of the four newest one has the earlier connection's format.
+    assert_eq!(*unconfirmed.lock().unwrap(), vec![1, 2, 3]);
+}
+
+// oracle: mutant taking only `RdpsndServerMessage::Wave` for a wave before RDPSND has negotiated, so one that names its
+// format fails the dispatch, and with it the connection
+#[tokio::test]
+async fn a_wave_with_a_format_of_its_own_before_negotiation_sends_nothing() {
+    let earlier = negotiate_formats(&[pcm(48_000)], &[pcm(48_000)]).remove(0);
+    let queue = OutboundQueue::default();
+    let mut writer = QueuedWriter::new(&queue);
+    let mut events = vec![ServerEvent::Rdpsnd(RdpsndServerMessage::WaveInFormat {
+        format: earlier,
+        data: vec![0; 8],
+        ts: 0,
+    })];
+    dispatch_static_channel_events(
+        &mut server(),
+        stage(unnegotiated_rdpsnd(Some(1005))),
+        &mut events,
+        &mut writer,
+    )
+    .await
+    .unwrap();
+    // oracle: spec MS-RDPEA §3.3.5.1.1.1 (the server's first message is the Server Audio Formats and Version PDU)
+    assert_eq!(queue.queued_bytes(), (0, 0));
+}
+
+// oracle: mutant counting only `RdpsndServerMessage::Wave` among the current waves an `RdpsndWithValidity` event
+// carries, so a wave older than the four newest is sent too
+#[tokio::test]
+async fn validity_guarded_waves_with_a_format_of_their_own_count_among_the_newest() {
+    let (channels, unconfirmed) = ready_rdpsnd();
+    let accepted = negotiate_formats(&[pcm(44_100)], &[pcm(44_100)]).remove(0);
+    let guarded = |ts| ServerEvent::RdpsndWithValidity {
+        message: RdpsndServerMessage::WaveInFormat {
+            format: accepted.clone(),
+            data: vec![0; 8],
+            ts,
+        },
+        permit: None,
+        is_current: Box::new(|| true),
+    };
+    let mut events = vec![
+        ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(vec![0; 8], 0)),
+        guarded(20),
+        guarded(40),
+        guarded(60),
+        guarded(80),
+    ];
+
+    // Large enough that no write waits for the peer.
+    let (stream, _peer) = tokio::io::duplex(64 * 1024);
+    drive_static_channel_events(
+        &mut server(),
+        stage(channels),
+        &mut events,
+        &mut TokioFramed::new(stream),
+    )
+    .await
+    .unwrap();
+
+    // The first wave has four newer ones behind it.
+    assert_eq!(*unconfirmed.lock().unwrap(), vec![1, 2, 3, 4]);
 }
