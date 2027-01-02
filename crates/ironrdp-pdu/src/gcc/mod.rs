@@ -1,7 +1,8 @@
 use ironrdp_core::{
     Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, decode, ensure_fixed_part_size,
-    ensure_size, invalid_field_err,
+    ensure_size, invalid_field_err, write_padding,
 };
+use ironrdp_str::unframed::UnframedString;
 use num_derive::FromPrimitive;
 use num_traits::FromPrimitive;
 
@@ -371,4 +372,26 @@ impl UserDataHeader {
 
         Ok((block_type, body))
     }
+}
+
+/// Writes a name from [Client Core Data] or the [Input Capability Set].
+///
+/// INVARIANT: each slot contains at least one WCHAR and reserves its last WCHAR for a terminator.
+/// Never split a surrogate pair when truncating.
+/// Preserve a lone surrogate even at the end of the name.
+///
+/// [Client Core Data]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/00f1da4a-ee9c-421a-852f-c19f92343d73
+/// [Input Capability Set]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/b3bc76ae-9ee5-454f-b197-ede845ca69cc
+pub(crate) fn write_fixed_name(dst: &mut WriteCursor<'_>, name: &UnframedString, byte_width: usize) {
+    let units = name.to_wire_units();
+    debug_assert!(byte_width >= 2 && byte_width.is_multiple_of(2));
+    let capacity = byte_width / 2;
+    let mut end = units.len().min(capacity - 1);
+    if matches!(units.get(end), Some(0xDC00..=0xDFFF)) && matches!(units[..end].last(), Some(0xD800..=0xDBFF)) {
+        end -= 1;
+    }
+    for &unit in &units[..end] {
+        dst.write_u16(unit);
+    }
+    write_padding!(dst, byte_width - end * 2);
 }

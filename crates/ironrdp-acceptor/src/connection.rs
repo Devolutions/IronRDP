@@ -1700,14 +1700,14 @@ impl Sequence for Acceptor {
                     height: gcc_blocks.core.desktop_height,
                 };
                 self.client_cluster_data.clone_from(&gcc_blocks.cluster);
-                self.client_name.clone_from(&gcc_blocks.core.client_name);
+                self.client_name = gcc_blocks.core.client_name.to_native_lossy().into_owned();
                 self.client_version = gcc_blocks.core.version;
                 self.client_build = gcc_blocks.core.client_build;
                 self.keyboard_layout = gcc_blocks.core.keyboard_layout;
                 self.keyboard_type = gcc_blocks.core.keyboard_type;
                 self.keyboard_subtype = gcc_blocks.core.keyboard_subtype;
                 self.keyboard_functional_keys_count = gcc_blocks.core.keyboard_functional_keys_count;
-                self.ime_file_name.clone_from(&gcc_blocks.core.ime_file_name);
+                self.ime_file_name = gcc_blocks.core.ime_file_name.to_native_lossy().into_owned();
                 (self.desktop_scale_factor, self.device_scale_factor) = validate_scale_factors(
                     gcc_blocks.core.optional_data.desktop_scale_factor,
                     gcc_blocks.core.optional_data.device_scale_factor,

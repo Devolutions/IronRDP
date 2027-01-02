@@ -2698,11 +2698,11 @@ fn create_gcc_blocks<'a>(
             sec_access_sequence: SecureAccessSequence::Del,
             keyboard_layout: config.keyboard_layout,
             client_build: config.client_build,
-            client_name: config.client_name.clone(),
+            client_name: config.client_name.clone().into(),
             keyboard_type: config.keyboard_type,
             keyboard_subtype: config.keyboard_subtype,
             keyboard_functional_keys_count: config.keyboard_functional_keys_count,
-            ime_file_name: config.ime_file_name.clone(),
+            ime_file_name: config.ime_file_name.clone().into(),
             optional_data: ClientCoreOptionalData {
                 post_beta2_color_depth: Some(ColorDepth::Bpp8), // ignored because we set high_color_depth
                 client_product_id: Some(1),
