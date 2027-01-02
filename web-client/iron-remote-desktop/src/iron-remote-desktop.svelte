@@ -55,7 +55,6 @@
     let clipboardService = new ClipboardService(remoteDesktopService, module);
     let publicAPI = new PublicAPI(remoteDesktopService, clipboardService);
 
-    let currentScreenScale = ScreenScale.Fit;
     let destroyed = false;
     let visibilityTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -151,7 +150,8 @@
     }
 
     function canvasResized() {
-        scaleSession(currentScreenScale);
+        // The session can resize the canvas before the delayed first scaling, so this has to use the host's setting too.
+        scaleSession(scale ?? ScreenScale.Fit);
     }
 
     function scaleSession(screenScale: ScreenScale | string) {
@@ -165,21 +165,18 @@
                 case 'fit':
                 case ScreenScale.Fit:
                     loggingService.info('Size to fit');
-                    currentScreenScale = ScreenScale.Fit;
                     scale = 'fit';
                     fitResize();
                     break;
                 case 'full':
                 case ScreenScale.Full:
                     loggingService.info('Size to full');
-                    currentScreenScale = ScreenScale.Full;
                     fullResize();
                     scale = 'full';
                     break;
                 case 'real':
                 case ScreenScale.Real:
                     loggingService.info('Size to real');
-                    currentScreenScale = ScreenScale.Real;
                     realResize();
                     scale = 'real';
                     break;
