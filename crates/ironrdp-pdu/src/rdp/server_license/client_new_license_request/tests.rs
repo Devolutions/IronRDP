@@ -5,7 +5,9 @@ use ironrdp_core::{decode, encode_vec};
 
 use super::*;
 use crate::rdp::server_license::LicensePdu;
-use crate::rdp::server_license::server_license_request::cert::{CertificateType, X509CertificateChain};
+use crate::rdp::server_license::server_license_request::cert::{
+    CertificateType, ProprietaryCertificate, RsaPublicKey, X509CertificateChain,
+};
 use crate::rdp::server_license::server_license_request::{ProductInfo, Scope, ServerCertificate};
 
 const LICENSE_HEADER_BUFFER_NO_SIZE: [u8; 6] = [
@@ -340,6 +342,31 @@ fn client_new_license_request_creates_correctly() {
         }
         _ => panic!("Invalid license pdu"),
     }
+}
+
+/// xrdp 0.9 and older declare a 512-bit key whose modulus is one bit shorter, and accept any
+/// licensing PDU in answer.
+#[test]
+fn short_modulus_of_a_placeholder_certificate_is_accepted() {
+    let mut modulus = vec![0; 72];
+    modulus[..64].fill(0xff);
+    modulus[63] = 0x7f;
+    let public_key = ServerCertificate {
+        issued_permanently: false,
+        certificate: CertificateType::Proprietary(ProprietaryCertificate {
+            public_key: RsaPublicKey {
+                public_exponent: 65537,
+                modulus,
+            },
+            signature: vec![0; 72],
+        }),
+    }
+    .get_public_key()
+    .unwrap();
+
+    // The 64 bytes of the modulus and the 8 padding bytes of every RSA blob.
+    let encrypted = encrypt_with_public_key(&PREMASTER_SECRET_BUFFER, &public_key).unwrap();
+    assert_eq!(encrypted.len(), 72);
 }
 
 #[test]
