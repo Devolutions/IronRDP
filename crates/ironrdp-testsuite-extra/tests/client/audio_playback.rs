@@ -1,6 +1,9 @@
 use ironrdp_cfg::AudioMode;
-use ironrdp_client::__test_build_connector;
+use ironrdp_client::audio::VolumeMode;
 use ironrdp_client::config::{ConfigBuilder, Destination};
+use ironrdp_client::output_channel::output_channel;
+use ironrdp_client::rdp::RdpClient;
+use ironrdp_client::{__test_build_connector, __test_build_connector_playback};
 use ironrdp_connector::{AudioPlaybackMode, ClientConnector};
 use ironrdp_pdu::gcc::ChannelName;
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
@@ -98,4 +101,64 @@ fn sound_off_keeps_server_playback() {
     let (connector, _) = connector_without_sound(complete_builder(), AudioMode::PlayOnServer);
 
     assert_eq!(connector.config.audio_playback_mode(), AudioPlaybackMode::Server);
+}
+
+// oracle: mutant dropping software volume mode or passing a disconnected PlaybackControl inside build_connector
+#[test]
+fn software_volume_mode_and_pre_run_mute_persist_across_playback_rebuilds() {
+    let default_config = complete_builder().build().expect("valid default configuration");
+    assert_eq!(default_config.channels().audio.volume_mode, VolumeMode::Session);
+
+    let config = complete_builder()
+        .with_audio_volume_mode(VolumeMode::Software)
+        .build()
+        .expect("valid software-volume configuration");
+    assert_eq!(config.channels().audio.volume_mode, VolumeMode::Software);
+
+    let (output_tx, _output_rx) = output_channel(1);
+    let client = RdpClient::new(config.clone(), output_tx);
+    let sender = client.input_sender();
+
+    // Configure mute and gain before any connection starts (e.g. a background tab).
+    sender.set_audio_muted(true);
+    sender.set_audio_gain(0.25);
+    assert!(sender.is_audio_muted());
+    assert!((sender.audio_gain() - 0.25).abs() < 0.001);
+
+    let (first_connector, first_playback) =
+        __test_build_connector_playback(&config, &sender).expect("build initial connector");
+    assert_eq!(first_connector.config.audio_playback_mode(), AudioPlaybackMode::Client);
+    assert!(
+        first_connector
+            .static_channels
+            .get_by_channel_name_key(&RDPSND)
+            .is_some()
+    );
+    let (first_mode, first_control) = first_playback.expect("attached playback backend");
+    assert_eq!(first_mode, VolumeMode::Software);
+    assert!(first_control.is_muted());
+    assert!((first_control.gain() - 0.25).abs() < 0.001);
+
+    // Live updates reach the active backend and carry over to a rebuilt connector after reconnect.
+    sender.set_audio_muted(false);
+    sender.set_audio_gain(0.75);
+    assert!(!first_control.is_muted());
+    assert!((first_control.gain() - 0.75).abs() < 0.001);
+
+    let (rebuilt_connector, rebuilt_playback) =
+        __test_build_connector_playback(&config, &sender).expect("rebuild connector");
+    assert_eq!(
+        rebuilt_connector.config.audio_playback_mode(),
+        AudioPlaybackMode::Client
+    );
+    assert!(
+        rebuilt_connector
+            .static_channels
+            .get_by_channel_name_key(&RDPSND)
+            .is_some()
+    );
+    let (rebuilt_mode, rebuilt_control) = rebuilt_playback.expect("rebuilt playback backend");
+    assert_eq!(rebuilt_mode, VolumeMode::Software);
+    assert!(!rebuilt_control.is_muted());
+    assert!((rebuilt_control.gain() - 0.75).abs() < 0.001);
 }

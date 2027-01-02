@@ -7,10 +7,10 @@ Native audio backends used by IronRDP clients, built on [CPAL].
 - **Playback (default path)**: `cpal::RdpsndBackend` implements the RDPSND client handler for the
   static and dynamic audio output channels ([MS-RDPEA]).
   It decodes PCM, G.711, IMA and Microsoft ADPCM, GSM 6.10, Opus (`opus` feature) and, on Windows, AAC through
-  Media Foundation (`aac` feature), and plays through a jitter buffer with a configurable latency
-  target. It reports the buffered and device latency for Wave Confirm timing, follows the system
-  default device unless a device is selected, and on Windows applies the server volume to the
-  application's audio session instead of scaling samples.
+  Media Foundation (`aac` feature), and plays through a jitter buffer with a configurable latency target.
+  It reports the buffered and device latency for Wave Confirm timing, and follows the system default device unless a device is selected.
+  On Windows, `VolumeMode::Session` (the default) applies server volume to the application's WASAPI audio session, while `VolumeMode::Software` scales samples per stream so concurrent sessions in one process do not affect each other's volume.
+  `PlaybackControl` provides lock-free local mute and gain control.
 - **`capture`**: `RdpeaiCaptureBackend` implements the MS-RDPEAI `RdpeaiCaptureHandler` for the
   `AUDIO_INPUT` dynamic channel. It tries the requested recording layout first, then the
   selected microphone’s native layout. The backend converts samples to the negotiated

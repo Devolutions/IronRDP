@@ -12,6 +12,10 @@ use ironrdp_propertyset::PropertySet;
 use ironrdp_rail::pdu::ExecutePdu;
 use url::Url;
 
+/// How server audio volume updates are applied to playback.
+#[cfg(feature = "sound")]
+pub use crate::audio::VolumeMode;
+
 /// Local drive selection, as configured with [`ConfigBuilder::with_drive_redirection`].
 #[cfg(feature = "rdpdr")]
 pub use ironrdp_cfg::DriveRedirection;
@@ -2577,6 +2581,18 @@ impl ConfigBuilder {
             i64::try_from(latency.as_millis()).unwrap_or(i64::MAX),
         );
         self.channels.audio.latency = Some(latency);
+        self
+    }
+
+    /// Set how server audio volume updates are applied to playback.
+    ///
+    /// Defaults to [`VolumeMode::Session`], which maps remote volume to the platform audio session on Windows.
+    /// Use [`VolumeMode::Software`] in processes hosting multiple concurrent sessions so one session's volume
+    /// updates do not affect other sessions.
+    #[cfg(feature = "sound")]
+    #[must_use]
+    pub fn with_audio_volume_mode(mut self, mode: VolumeMode) -> Self {
+        self.channels.audio.volume_mode = mode;
         self
     }
 

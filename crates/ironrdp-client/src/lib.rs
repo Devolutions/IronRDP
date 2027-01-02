@@ -307,6 +307,19 @@ pub fn __test_build_connector(
     rdp::__test_build_connector(config, auto_reconnect_cookie)
 }
 
+/// Builds the connector with `input_sender` and returns the effective volume mode and control handle attached to its playback backend.
+#[cfg(all(feature = "__test", feature = "sound"))]
+#[doc(hidden)]
+pub fn __test_build_connector_playback(
+    config: &config::Config,
+    input_sender: &rdp::RdpInputSender,
+) -> ironrdp_connector::ConnectorResult<(
+    ironrdp_connector::ClientConnector,
+    Option<(audio::VolumeMode, audio::PlaybackControl)>,
+)> {
+    rdp::__test_build_connector_playback(config, input_sender)
+}
+
 /// Builds the connector as [`__test_build_connector`] does, with `rdpdr_factory` building the RDPDR backends.
 #[cfg(all(feature = "__test", feature = "rdpdr"))]
 #[doc(hidden)]

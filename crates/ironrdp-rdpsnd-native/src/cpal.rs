@@ -47,6 +47,121 @@ const MAX_SAMPLE_RATE: u32 = 192_000;
 const RING_LATENCY_MULTIPLE: u32 = 4;
 const MIN_RING_DURATION: Duration = Duration::from_secs(2);
 
+/// Mute flag stored in the high bit of [`PlaybackControl`]'s atomic state.
+const CONTROL_MUTE_BIT: u32 = 1 << 31;
+/// Linear host gain mask stored in the low 16 bits of [`PlaybackControl`]'s atomic state.
+const CONTROL_GAIN_MASK: u32 = 0xFFFF;
+
+/// How server volume updates are applied to playback.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum VolumeMode {
+    /// Applies the server volume through the platform audio session when supported (WASAPI on Windows),
+    /// leaving per-channel balance in software.
+    #[default]
+    Session,
+    /// Applies the server volume in software on this stream's samples without modifying the process's
+    /// platform audio session.
+    Software,
+}
+
+/// Lock-free local mute and gain control for a playback stream.
+///
+/// Clones share the same atomic state, so a host can mute or adjust gain before playback starts
+/// and across stream rebuilds or reconnections without blocking the audio callback.
+#[derive(Clone)]
+pub struct PlaybackControl {
+    /// INVARIANT: bit 31 is the mute flag and bits `0..=15` hold the linear host gain in `0..=0xFFFF`.
+    state: Arc<AtomicU32>,
+}
+
+impl Default for PlaybackControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl core::fmt::Debug for PlaybackControl {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (muted, gain) = self.snapshot();
+        f.debug_struct("PlaybackControl")
+            .field("muted", &muted)
+            .field("gain", &(f32::from(gain) / f32::from(u16::MAX)))
+            .finish()
+    }
+}
+
+impl PlaybackControl {
+    /// Creates a control initialized to unmuted unity gain (`1.0`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(AtomicU32::new(u32::from(u16::MAX))),
+        }
+    }
+
+    /// Mutes or unmutes playback without altering the stored gain.
+    pub fn set_muted(&self, muted: bool) {
+        if muted {
+            self.state.fetch_or(CONTROL_MUTE_BIT, Ordering::Relaxed);
+        } else {
+            self.state.fetch_and(!CONTROL_MUTE_BIT, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns whether playback is currently muted.
+    #[must_use]
+    pub fn is_muted(&self) -> bool {
+        self.state.load(Ordering::Relaxed) & CONTROL_MUTE_BIT != 0
+    }
+
+    /// Sets the local linear gain multiplier (`0.0` for silence to `1.0` for unity).
+    ///
+    /// Out-of-range values are clamped to `0.0..=1.0`; `NaN` maps to `0.0`.
+    pub fn set_gain(&self, gain: f32) {
+        let fixed = u32::from(gain_from_f32(gain));
+        let _ = self
+            .state
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some((current & CONTROL_MUTE_BIT) | fixed)
+            });
+    }
+
+    /// Returns the local linear gain multiplier in `0.0..=1.0`.
+    #[must_use]
+    pub fn gain(&self) -> f32 {
+        let (_, fixed) = self.snapshot();
+        f32::from(fixed) / f32::from(u16::MAX)
+    }
+
+    fn snapshot(&self) -> (bool, u16) {
+        let packed = self.state.load(Ordering::Relaxed);
+        let muted = packed & CONTROL_MUTE_BIT != 0;
+        #[expect(clippy::as_conversions, reason = "mask isolates the low 16-bit gain lane")]
+        let gain = (packed & CONTROL_GAIN_MASK) as u16;
+        (muted, gain)
+    }
+}
+
+fn gain_from_f32(gain: f32) -> u16 {
+    if !gain.is_finite() {
+        return if gain.is_infinite() && gain.is_sign_positive() {
+            u16::MAX
+        } else {
+            0
+        };
+    }
+    let clamped = gain.clamp(0.0, 1.0);
+    let scaled = (clamped * f32::from(u16::MAX)).round();
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "scaled is finite and bounded to 0.0..=65535.0"
+    )]
+    let fixed = scaled as u16;
+    fixed
+}
+
 /// Playback settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaybackConfig {
@@ -54,6 +169,8 @@ pub struct PlaybackConfig {
     pub device: DeviceSelector,
     /// Audio kept buffered ahead of the device; higher values ride out more network jitter.
     pub latency: Duration,
+    /// How server volume updates are applied to playback.
+    pub volume_mode: VolumeMode,
 }
 
 impl Default for PlaybackConfig {
@@ -61,6 +178,7 @@ impl Default for PlaybackConfig {
         Self {
             device: DeviceSelector::Default,
             latency: DEFAULT_PLAYBACK_LATENCY,
+            volume_mode: VolumeMode::Session,
         }
     }
 }
@@ -116,6 +234,49 @@ pub fn split_volume(left: u16, right: u16) -> (f32, u16, u16) {
         u16::try_from(gain).expect("level is at most the master")
     };
     (f32::from(master) / f32::from(u16::MAX), balance(left), balance(right))
+}
+
+/// Multiplies two 16-bit unit gains (`0..=0xFFFF`) with half-up rounding.
+fn combine_gain(server: u16, host: u16) -> u16 {
+    // Both operands are at most 0xFFFF, so the rounded numerator fits in u32 and the quotient fits in u16.
+    let scaled = (u32::from(server) * u32::from(host) + 0x7FFF) / 0xFFFF;
+    u16::try_from(scaled).expect("product of two unit gains fits in u16")
+}
+
+/// Computes the effective per-channel software gains from server volume, session-volume state, and local control.
+#[doc(hidden)]
+pub fn effective_gain(server_volume: u32, session_volume: bool, control: &PlaybackControl) -> (u16, u16) {
+    let (muted, host_gain) = control.snapshot();
+    if muted || host_gain == 0 {
+        return (0, 0);
+    }
+
+    let (server_left, server_right) = unpack_volume(server_volume);
+    let (base_left, base_right) = if session_volume {
+        let (_, left, right) = split_volume(server_left, server_right);
+        (left, right)
+    } else {
+        (server_left, server_right)
+    };
+
+    (combine_gain(base_left, host_gain), combine_gain(base_right, host_gain))
+}
+
+/// Applies server volume and host playback control to interleaved 16-bit PCM samples.
+#[doc(hidden)]
+pub fn apply_output_gain(
+    samples: &mut [i16],
+    channels: usize,
+    server_volume: u32,
+    session_volume: bool,
+    control: &PlaybackControl,
+) {
+    let (left, right) = effective_gain(server_volume, session_volume, control);
+    if left == 0 && right == 0 {
+        samples.fill(0);
+    } else {
+        apply_gain(samples, channels, left, right);
+    }
 }
 
 /// Decoder for the wave data of the active format.
@@ -230,6 +391,9 @@ struct StreamShared {
     underruns: AtomicU64,
     /// Whether the stream's audio session applies the master volume, leaving only balance in software.
     session_volume: AtomicBool,
+    /// Policy for applying server volume updates on this stream.
+    #[cfg_attr(not(windows), expect(dead_code, reason = "only the WASAPI session volume reads it"))]
+    volume_mode: VolumeMode,
     /// Delay between the device callback and the moment its samples reach the speaker.
     device_latency_us: AtomicU64,
 }
@@ -393,6 +557,8 @@ impl core::fmt::Debug for ActiveStream {
 pub struct RdpsndBackend {
     target: PlaybackTarget,
     latency: Duration,
+    volume_mode: VolumeMode,
+    control: PlaybackControl,
     stream: Option<ActiveStream>,
     volume: Arc<AtomicU32>,
     /// Whether the server has sent a volume during this connection.
@@ -416,11 +582,32 @@ impl RdpsndBackend {
         Self {
             target: PlaybackTarget::new(config.device),
             latency: config.latency.clamp(MIN_PLAYBACK_LATENCY, MAX_PLAYBACK_LATENCY),
+            volume_mode: config.volume_mode,
+            control: PlaybackControl::new(),
             stream: None,
             volume: Arc::new(AtomicU32::new(pack_volume(0xFFFF, 0xFFFF))),
             volume_received: false,
             formats: fallback_formats(),
         }
+    }
+
+    /// Attaches a lock-free local mute and gain control to playback streams opened by this backend.
+    #[must_use]
+    pub fn with_control(mut self, control: PlaybackControl) -> Self {
+        self.control = control;
+        self
+    }
+
+    /// Returns the lock-free local mute and gain control for this backend.
+    #[must_use]
+    pub fn control(&self) -> &PlaybackControl {
+        &self.control
+    }
+
+    /// Returns how server volume updates are applied by this backend.
+    #[must_use]
+    pub fn volume_mode(&self) -> VolumeMode {
+        self.volume_mode
     }
 
     /// Plays on `device` from now on.
@@ -474,6 +661,7 @@ impl RdpsndBackend {
             skipped_frames: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
             session_volume: AtomicBool::new(false),
+            volume_mode: self.volume_mode,
             device_latency_us: AtomicU64::new(0),
         });
         let playout = Playout {
@@ -487,6 +675,7 @@ impl RdpsndBackend {
         let thread = {
             let shared = Arc::clone(&shared);
             let volume = Arc::clone(&self.volume);
+            let control = self.control.clone();
             let config = StreamConfig {
                 channels: format.n_channels,
                 sample_rate,
@@ -494,7 +683,7 @@ impl RdpsndBackend {
             };
             thread::Builder::new()
                 .name("rdpsnd-playback".to_owned())
-                .spawn(move || run_stream(&config, playout, &shared, &volume))
+                .spawn(move || run_stream(&config, playout, &shared, &volume, &control))
                 .map_err(|e| {
                     RdpsndNativeError::new("spawning the playback thread", RdpsndNativeErrorKind::StreamBuild)
                         .with_source(e)
@@ -698,7 +887,13 @@ impl RdpsndClientHandler for RdpsndBackend {
 }
 
 /// Body of the stream thread: keeps a CPAL stream open on the stream's target device until `ended`.
-fn run_stream(config: &StreamConfig, playout: Playout, shared: &Arc<StreamShared>, volume: &Arc<AtomicU32>) {
+fn run_stream(
+    config: &StreamConfig,
+    playout: Playout,
+    shared: &Arc<StreamShared>,
+    volume: &Arc<AtomicU32>,
+    control: &PlaybackControl,
+) {
     let playout = Arc::new(Mutex::new(playout));
     crate::retry::run(
         None,
@@ -713,7 +908,7 @@ fn run_stream(config: &StreamConfig, playout: Playout, shared: &Arc<StreamShared
                 let device = device::open_device(target, Direction::Output).ok_or_else(|| {
                     RdpsndNativeError::new("audio output device not found", RdpsndNativeErrorKind::AudioDevice)
                 })?;
-                let stream = build_stream(&device, config, &playout, shared, volume)?;
+                let stream = build_stream(&device, config, &playout, shared, volume, control)?;
                 opened = Some((device, stream));
                 Ok(())
             })?;
@@ -724,9 +919,14 @@ fn run_stream(config: &StreamConfig, playout: Playout, shared: &Arc<StreamShared
             let device_id = device::device_id(&device);
             info!(device = ?device_id, "Playing audio");
 
+            // UNTESTED: `VolumeMode::Software` skips opening the process-wide Windows WASAPI session volume.
+            // Processes hosting multiple sessions rely on this so one session's `VolumePdu` does not alter other sessions;
+            // verify against a live Windows host when changing session volume selection.
             #[cfg(windows)]
-            let session_volume =
-                device::endpoint_id(&device).and_then(|id| match crate::session_volume::SessionVolume::open(&id) {
+            let session_volume = (shared.volume_mode == VolumeMode::Session)
+                .then(|| device::endpoint_id(&device))
+                .flatten()
+                .and_then(|id| match crate::session_volume::SessionVolume::open(&id) {
                     Ok(session_volume) => Some(session_volume),
                     Err(error) => {
                         warn!(%error, "Audio session volume unavailable; scaling samples instead");
@@ -796,6 +996,7 @@ fn build_stream(
     playout: &Arc<Mutex<Playout>>,
     shared: &Arc<StreamShared>,
     volume: &Arc<AtomicU32>,
+    control: &PlaybackControl,
 ) -> RdpsndNativeResult<cpal::Stream> {
     let channels = usize::from(config.channels);
     let stream_thread = thread::current();
@@ -804,6 +1005,7 @@ fn build_stream(
         let playout = Arc::clone(playout);
         let shared = Arc::clone(shared);
         let volume = Arc::clone(volume);
+        let control = control.clone();
         let error_shared = Arc::clone(&shared);
         device.build_output_stream_raw(
             config,
@@ -817,16 +1019,16 @@ fn build_stream(
                     samples.fill(0);
                     return;
                 };
+                // Drain the jitter buffer even when muted so Wave Confirm pacing stays accurate.
                 playout.fill(samples);
 
-                let (left, right) = unpack_volume(volume.load(Ordering::Relaxed));
-                let (left, right) = if shared.session_volume.load(Ordering::Relaxed) {
-                    let (_, left, right) = split_volume(left, right);
-                    (left, right)
-                } else {
-                    (left, right)
-                };
-                apply_gain(samples, channels, left, right);
+                apply_output_gain(
+                    samples,
+                    channels,
+                    volume.load(Ordering::Relaxed),
+                    shared.session_volume.load(Ordering::Relaxed),
+                    &control,
+                );
 
                 let timestamp = info.timestamp();
                 if let Some(latency) = timestamp.playback.duration_since(&timestamp.callback) {
