@@ -529,6 +529,11 @@ impl DatagramIo for IceDatagramIo {
                 .map_err(io::Error::other)
         }
     }
+
+    fn try_recv(&self, _buf: &mut [u8]) -> io::Result<usize> {
+        // An ICE connection cannot tell whether a datagram is waiting, so the driver reads them one at a time.
+        Err(io::ErrorKind::WouldBlock.into())
+    }
 }
 
 pub(crate) struct IceAgentGuard {

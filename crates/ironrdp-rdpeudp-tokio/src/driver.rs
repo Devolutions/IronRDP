@@ -26,11 +26,15 @@ use tracing::{debug, info, trace};
 use crate::error::{DriverError, DriverErrorExt as _, DriverErrorKind};
 use crate::stream::SharedIo;
 
+#[cfg_attr(feature = "__test", visibility::make(pub))]
 pub(crate) trait DatagramIo: Send + Sync + 'static {
     fn local_addr(&self) -> Option<SocketAddr>;
     fn peer_addr(&self) -> Option<SocketAddr>;
     fn send<'a>(&'a self, buf: &'a [u8]) -> impl Future<Output = io::Result<usize>> + Send + 'a;
     fn recv<'a>(&'a self, buf: &'a mut [u8]) -> impl Future<Output = io::Result<usize>> + Send + 'a;
+
+    /// Receive a datagram that is already waiting, or fail with [`io::ErrorKind::WouldBlock`].
+    fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize>;
 }
 
 #[expect(
@@ -53,12 +57,23 @@ impl DatagramIo for UdpSocket {
     fn recv<'a>(&'a self, buf: &'a mut [u8]) -> impl Future<Output = io::Result<usize>> + Send + 'a {
         async move { UdpSocket::recv(self, buf).await }
     }
+
+    fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        UdpSocket::try_recv(self, buf)
+    }
 }
 
 /// Maximum UDP datagram size we'll attempt to receive.
 /// RDPEUDP2 typically negotiates 1232-byte MTU, but we budget
 /// a full Ethernet jumbo frame for safety.
 const RECV_BUF_SIZE: usize = 9000;
+
+/// How many datagrams the driver takes off the socket before it answers.
+///
+/// One acknowledgment then covers everything a burst left waiting.
+/// The limit keeps writes and timers from waiting behind a steady stream.
+/// Room in `SharedIo::read_buf` is only checked before a batch, so one can exceed [`READ_BUF_HIGH_WATER`] by its size.
+const RECV_BATCH: usize = 32;
 
 /// How many undelivered bytes may pile up in `SharedIo::read_buf` before the
 /// driver stops taking packets off the socket.
@@ -198,26 +213,8 @@ impl<S: DatagramIo> Driver<S> {
                 // Branch 1: Incoming UDP datagram (highest priority)
                 result = self.socket.recv(&mut self.recv_buf), if has_room => {
                     let n = result.map_err(|error| DriverError::socket("receive datagram", error))?;
-                    trace!(len = n, "Received datagram");
-                    let now = self.clock.now();
-
-                    // handle_datagram takes &mut [u8] for in-place prefix byte swap
-                    match self.conn.handle_datagram(&mut self.recv_buf[..n], now) {
-                        Ok(()) => {}
-                        // One datagram the state machine cannot make sense of
-                        // is not grounds for tearing down the connection. UDP
-                        // delivers whatever arrives at the socket, including
-                        // corruption and anything an off-path sender puts
-                        // there, and a peer whose retransmitted handshake
-                        // datagram lands late produces this too. Drop it and
-                        // carry on; a genuinely dead connection still closes
-                        // on the idle timeout.
-                        Err(error) if is_droppable(&error) => {
-                            debug!(%error, len = n, "Dropped unusable datagram");
-                        }
-
-                        Err(error) => return Err(DriverError::rdpeudp("handle datagram", error)),
-                    }
+                    self.handle_datagram(n)?;
+                    self.handle_waiting_datagrams()?;
 
                     self.drain_transmits().await?;
                     self.drain_events();
@@ -291,6 +288,50 @@ impl<S: DatagramIo> Driver<S> {
                 return Ok(());
             }
         }
+    }
+
+    /// Pass the first `len` bytes of `recv_buf` to the state machine.
+    fn handle_datagram(&mut self, len: usize) -> Result<(), DriverError> {
+        trace!(len, "Received datagram");
+        let now = self.clock.now();
+
+        // handle_datagram takes &mut [u8] for in-place prefix byte swap
+        match self.conn.handle_datagram(&mut self.recv_buf[..len], now) {
+            Ok(()) => {}
+            // One datagram the state machine cannot make sense of
+            // is not grounds for tearing down the connection. UDP
+            // delivers whatever arrives at the socket, including
+            // corruption and anything an off-path sender puts
+            // there, and a peer whose retransmitted handshake
+            // datagram lands late produces this too. Drop it and
+            // carry on; a genuinely dead connection still closes
+            // on the idle timeout.
+            Err(error) if is_droppable(&error) => {
+                debug!(%error, len, "Dropped unusable datagram");
+            }
+
+            Err(error) => return Err(DriverError::rdpeudp("handle datagram", error)),
+        }
+
+        Ok(())
+    }
+
+    /// Handle datagrams that arrived with the one just handled.
+    fn handle_waiting_datagrams(&mut self) -> Result<(), DriverError> {
+        // The handshake exchanges single datagrams, each of which has to be answered.
+        if !self.connected_signaled {
+            return Ok(());
+        }
+
+        for _ in 1..RECV_BATCH {
+            match self.socket.try_recv(&mut self.recv_buf) {
+                Ok(len) => self.handle_datagram(len)?,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(DriverError::socket("receive datagram", error)),
+            }
+        }
+
+        Ok(())
     }
 
     /// Whether `read_buf` is under its high-water mark.

@@ -37,5 +37,9 @@ pub use self::transport::{
     connect_udp, connect_udp_with_socket,
 };
 
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub use self::{driver::DatagramIo, transport::connect_udp_with_datagram_io};
+
 #[cfg(test)]
 use {rcgen as _, rstest as _, turn as _};

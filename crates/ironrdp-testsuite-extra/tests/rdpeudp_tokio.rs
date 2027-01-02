@@ -6,19 +6,23 @@
 //! Most tests use a multithreaded runtime.
 //! A dedicated test also covers the current-thread runtime used by ActiveX workers.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::net::SocketAddr;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::io;
+use std::sync::{Arc, Mutex};
 
 use ironrdp_rdpemt::{SubHeaderType, TunnelConfig, TunnelSubHeader};
 use ironrdp_rdpeudp::pdu::UdpVersion;
 use ironrdp_rdpeudp::{ConnectionConfig, MonotonicInstant, RdpeudpConnection};
 use ironrdp_rdpeudp_tokio::{
-    MultitransportBootstrap, TunnelMessage, UdpAcceptConfig, UdpTlsConfig, UdpTransport, UdpTransportConfig,
-    accept_udp, connect_udp,
+    DatagramIo, MultitransportBootstrap, TunnelMessage, UdpAcceptConfig, UdpTlsConfig, UdpTransport,
+    UdpTransportConfig, accept_udp, connect_udp, connect_udp_with_datagram_io,
 };
 use ironrdp_tls::{CertificateValidation, CertificateValidationCallback};
 use tokio::net::UdpSocket;
+use tokio::sync::Notify;
 
 /// Generate a self-signed TLS server config for testing.
 fn test_tls_server_config() -> Arc<tokio_rustls::rustls::ServerConfig> {
@@ -684,7 +688,7 @@ async fn failed_reconnect_clears_the_transport_from_an_earlier_success() {
     server_handle.await.expect("server join").expect("server accept_udp");
 
     // Reconnect against a closed loopback port nothing is listening on.
-    let unreachable_addr: core::net::SocketAddr = "127.0.0.1:1".parse().expect("valid loopback address");
+    let unreachable_addr: SocketAddr = "127.0.0.1:1".parse().expect("valid loopback address");
     let result = bootstrap
         .connect(
             unreachable_addr,
@@ -703,4 +707,188 @@ async fn failed_reconnect_clears_the_transport_from_an_earlier_success() {
         bootstrap.take_transport().is_none(),
         "take_transport() must not hand back the stale transport"
     );
+}
+
+/// What a client did with its datagrams, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// The driver waited for a datagram and got one.
+    Received,
+    /// The driver took another one that was already there.
+    TookWaiting,
+    Sent,
+}
+
+/// A client's socket whose datagrams can be held back, to hand them over as one burst.
+struct HeldLink {
+    socket: Arc<UdpSocket>,
+    waiting: Mutex<VecDeque<Vec<u8>>>,
+    arrived: Notify,
+    held: AtomicBool,
+    /// The error of a socket that was told about an ICMP message, reported once when nothing is waiting.
+    error: Mutex<Option<io::Error>>,
+    steps: Mutex<Vec<Step>>,
+}
+
+impl HeldLink {
+    fn hold(&self) {
+        self.held.store(true, Ordering::SeqCst);
+    }
+
+    fn release(&self) {
+        self.steps.lock().unwrap().clear();
+        self.held.store(false, Ordering::SeqCst);
+        self.arrived.notify_one();
+    }
+
+    fn take(&self, buf: &mut [u8], step: Step) -> Option<usize> {
+        if self.held.load(Ordering::SeqCst) {
+            return None;
+        }
+        let datagram = self.waiting.lock().unwrap().pop_front()?;
+        buf[..datagram.len()].copy_from_slice(&datagram);
+        self.steps.lock().unwrap().push(step);
+        Some(datagram.len())
+    }
+}
+
+struct HeldSocket(Arc<HeldLink>);
+
+impl DatagramIo for HeldSocket {
+    fn local_addr(&self) -> Option<SocketAddr> {
+        self.0.socket.local_addr().ok()
+    }
+
+    fn peer_addr(&self) -> Option<SocketAddr> {
+        self.0.socket.peer_addr().ok()
+    }
+
+    async fn send(&self, buf: &[u8]) -> io::Result<usize> {
+        self.0.steps.lock().unwrap().push(Step::Sent);
+        self.0.socket.send(buf).await
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if let Some(length) = self.0.take(buf, Step::Received) {
+                return Ok(length);
+            }
+            self.0.arrived.notified().await;
+        }
+    }
+
+    fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(length) = self.0.take(buf, Step::TookWaiting) {
+            return Ok(length);
+        }
+        let error = self.0.error.lock().unwrap().take();
+        Err(error.unwrap_or_else(|| io::ErrorKind::WouldBlock.into()))
+    }
+}
+
+/// Connects a client that sends and receives through `link` to a new server on `server_socket`.
+async fn connect_through(
+    server_socket: UdpSocket,
+    link: impl DatagramIo,
+) -> (
+    Result<UdpTransport, ironrdp_rdpeudp_tokio::UdpTransportError>,
+    tokio::task::JoinHandle<Result<UdpTransport, ironrdp_rdpeudp_tokio::UdpTransportError>>,
+) {
+    let server_addr = server_socket.local_addr().unwrap();
+    let server = tokio::spawn(accept_udp(
+        server_socket,
+        UdpAcceptConfig {
+            tls_config: test_tls_server_config(),
+            tunnel_config: test_tunnel_config(),
+            connection_config: ConnectionConfig::default(),
+            accept_timeout: Duration::from_secs(10),
+        },
+    ));
+    let config = UdpTransportConfig::new(server_addr, "localhost".into(), test_tunnel_config());
+    (connect_udp_with_datagram_io(config, link).await, server)
+}
+
+/// A client with more than `datagrams` datagrams of `messages` held back on its link.
+async fn client_with_burst(messages: &[Vec<u8>], datagrams: usize) -> (UdpTransport, UdpTransport, Arc<HeldLink>) {
+    let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.connect(server_socket.local_addr().unwrap()).await.unwrap();
+    let link = Arc::new(HeldLink {
+        socket: Arc::new(socket),
+        waiting: Mutex::default(),
+        arrived: Notify::new(),
+        held: AtomicBool::new(false),
+        error: Mutex::default(),
+        steps: Mutex::default(),
+    });
+    let reader = Arc::downgrade(&link);
+    let socket = Arc::clone(&link.socket);
+    tokio::spawn(async move {
+        let mut buf = [0; 2048];
+        while let Ok(length) = socket.recv(&mut buf).await
+            && let Some(link) = reader.upgrade()
+        {
+            link.waiting.lock().unwrap().push_back(buf[..length].to_vec());
+            link.arrived.notify_one();
+        }
+    });
+    let (client, server) = connect_through(server_socket, HeldSocket(Arc::clone(&link))).await;
+    let (mut client, server) = (client.unwrap(), server.await.unwrap().unwrap());
+
+    // The server's congestion window has to grow before it sends this much without an acknowledgment.
+    for _ in 0..50 {
+        server.send(vec![0; 10_000]).await.unwrap();
+        client.recv().await.expect("the connection is in use");
+    }
+    link.hold();
+    for message in messages {
+        server.send(message.clone()).await.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while link.waiting.lock().unwrap().len() <= datagrams {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the server sends the burst");
+    (client, server, link)
+}
+
+// oracle: mutant that acknowledges each datagram of a burst, or that takes a burst of any size before it does anything
+// else, so that writes and timers wait
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_burst_is_taken_in_batches_with_one_acknowledgment_each() {
+    let messages: Vec<Vec<u8>> = (0..60).map(|id| vec![id; 1_000]).collect();
+    let (mut client, _server, link) = client_with_burst(&messages, 32).await;
+    link.release();
+    for message in &messages {
+        assert_eq!(client.recv().await.as_ref(), Some(message));
+    }
+
+    let steps = link.steps.lock().unwrap().clone();
+    let batches: Vec<&[Step]> = steps.split(|step| *step == Step::Received).skip(1).collect();
+    let taken = |batch: &[Step]| 1 + batch.iter().filter(|step| **step == Step::TookWaiting).count();
+    assert_eq!(taken(batches[0]), 32, "{steps:?}");
+    for batch in batches {
+        assert!(taken(batch) <= 32, "{steps:?}");
+        assert!(
+            batch.iter().filter(|step| **step == Step::Sent).count() <= 1,
+            "{steps:?}"
+        );
+    }
+}
+
+// oracle: mutant that ignores the error of a read that takes waiting datagrams.
+// A socket reports an ICMP message to one read only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_error_after_a_burst_ends_the_connection() {
+    let (mut client, _server, link) = client_with_burst(&[vec![1; 5_000]], 1).await;
+    *link.error.lock().unwrap() = Some(io::ErrorKind::ConnectionRefused.into());
+    link.release();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while client.recv().await.is_some() {}
+    })
+    .await
+    .expect("the connection ends");
+    assert!(!client.is_alive());
 }
