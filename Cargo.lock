@@ -3375,10 +3375,12 @@ name = "ironrdp-fuzzing"
 version = "0.0.0"
 dependencies = [
  "arbitrary",
+ "ironrdp-acceptor",
  "ironrdp-assistance",
  "ironrdp-bulk",
  "ironrdp-cliprdr",
  "ironrdp-cliprdr-format",
+ "ironrdp-connector",
  "ironrdp-core 0.3.1",
  "ironrdp-directstream",
  "ironrdp-displaycontrol",

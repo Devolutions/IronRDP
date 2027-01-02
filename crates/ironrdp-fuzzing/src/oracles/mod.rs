@@ -10,6 +10,12 @@
 //! When an oracle finds a bug, it should report it to the fuzzing engine by
 //! panicking.
 
+mod acceptor;
+
+pub use self::acceptor::{
+    AcceptorConfig, AcceptorFrameMode, AcceptorOutcome, AcceptorPduKind, AcceptorSeed, Takeover,
+    acceptor_state_machine, acceptor_state_machine_seeds,
+};
 use crate::generators::BitmapInput;
 
 // Bulk decompression oracles. Each target is algorithm-pinned so libFuzzer
