@@ -6,7 +6,9 @@ use ironrdp_cliprdr::backend::{ClipboardMessage, ClipboardMessageProxy};
 use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, FormatDataResponse};
 use ironrdp_cliprdr_format::bitmap;
 use ironrdp_cliprdr_native::linux::os::{OsClipboard, PNG, TEXT, Transfer};
-use ironrdp_cliprdr_native::linux::worker::{Command, PASTE_TIMEOUT, Worker};
+use ironrdp_cliprdr_native::linux::worker::{
+    Command, FORMAT_LIST_RETRY_DELAY, MAX_FORMAT_LIST_ATTEMPTS, PASTE_TIMEOUT, Worker,
+};
 
 #[derive(Default)]
 struct FakeOs {
@@ -128,6 +130,76 @@ fn a_new_local_copy_with_the_same_formats_is_announced() {
     worker.handle(Command::LocalChanged);
     worker.handle(Command::LocalChanged);
     assert_eq!(recorder.take().len(), 2);
+}
+
+#[test]
+fn a_rejected_format_list_is_sent_again_until_accepted() {
+    let (mut worker, os, recorder) = worker();
+    os.lock().unwrap().data.insert(PNG.into(), png());
+    worker.handle(Command::AdvertiseLocal);
+    assert_eq!(recorder.take().len(), 1);
+
+    worker.handle(Command::FormatListResponse(false));
+    assert!(recorder.take().is_empty(), "the retry waits for its delay");
+    worker.expire(Instant::now() + FORMAT_LIST_RETRY_DELAY);
+    assert!(
+        matches!(recorder.take().as_slice(), [ClipboardMessage::SendInitiateCopy(formats)] if formats.iter().any(|format| format.id() == ClipboardFormatId::CF_DIBV5)),
+        "the rejected format list is sent again"
+    );
+
+    worker.handle(Command::FormatListResponse(true));
+    worker.expire(Instant::now() + FORMAT_LIST_RETRY_DELAY * 2);
+    assert!(recorder.take().is_empty(), "an accepted format list is not sent again");
+}
+
+#[test]
+fn a_rejected_format_list_from_an_older_copy_is_not_sent_again() {
+    let (mut worker, os, recorder) = worker();
+    os.lock().unwrap().data.insert(PNG.into(), png());
+    worker.handle(Command::AdvertiseLocal);
+    worker.handle(Command::LocalChanged);
+    assert_eq!(recorder.take().len(), 2);
+
+    worker.handle(Command::FormatListResponse(false));
+    worker.expire(Instant::now() + FORMAT_LIST_RETRY_DELAY * 2);
+    assert!(
+        recorder.take().is_empty(),
+        "the rejection of an older copy does not send the current one again"
+    );
+
+    worker.handle(Command::FormatListResponse(false));
+    worker.expire(Instant::now() + FORMAT_LIST_RETRY_DELAY);
+    assert_eq!(
+        recorder.take().len(),
+        1,
+        "the rejection of the current copy sends it again"
+    );
+}
+
+#[test]
+fn rejected_format_lists_are_retried_a_bounded_number_of_times() {
+    let (mut worker, _, recorder) = worker();
+    worker.handle(Command::AdvertiseLocal);
+    let mut sent = recorder.take().len();
+    for _ in 0..MAX_FORMAT_LIST_ATTEMPTS + 2 {
+        worker.handle(Command::FormatListResponse(false));
+        worker.expire(Instant::now() + FORMAT_LIST_RETRY_DELAY);
+        sent += recorder.take().len();
+    }
+    assert_eq!(sent, 1 + usize::try_from(MAX_FORMAT_LIST_ATTEMPTS).unwrap());
+}
+
+#[test]
+fn a_channel_reset_forgets_unanswered_format_lists() {
+    let (mut worker, _, recorder) = worker();
+    worker.handle(Command::AdvertiseLocal);
+    worker.handle(Command::Reset);
+    recorder.take();
+    worker.handle(Command::AdvertiseLocal);
+    assert_eq!(recorder.take().len(), 1);
+    worker.handle(Command::FormatListResponse(false));
+    worker.expire(Instant::now() + FORMAT_LIST_RETRY_DELAY);
+    assert_eq!(recorder.take().len(), 1, "the new channel's format list is retried");
 }
 
 #[test]

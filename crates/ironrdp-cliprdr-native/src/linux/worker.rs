@@ -17,7 +17,13 @@ use crate::data_control::find_mime_match;
 
 pub const PASTE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_TRANSFER_BYTES: usize = 100 * 1024 * 1024;
+/// How long to wait before sending a rejected format list again.
+pub const FORMAT_LIST_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// How many times a rejected format list is sent again before giving up.
+pub const MAX_FORMAT_LIST_ATTEMPTS: u32 = 10;
 const MAX_WAITERS: usize = 16;
+/// How many unanswered format lists are remembered to pair responses with them.
+const MAX_ADVERTISED: usize = 32;
 
 #[derive(Debug)]
 pub enum Command {
@@ -26,6 +32,7 @@ pub enum Command {
     RemoteCopy(Vec<ClipboardFormat>),
     RemoteData(Option<Vec<u8>>),
     RenderLocal(ClipboardFormatId),
+    FormatListResponse(bool),
     Paste(Transfer),
     Reset,
     Shutdown,
@@ -55,6 +62,17 @@ pub struct Worker<O, P> {
     queue: VecDeque<Queued>,
     cache: HashMap<ClipboardFormatId, Vec<u8>>,
     loops: LoopDetector,
+    /// Generations of the format lists sent whose response is still due, oldest
+    /// first. A Format List Response answers the oldest unanswered format list.
+    advertised: VecDeque<u64>,
+    /// Format lists dropped from the front of the queue when it was full, whose
+    /// responses are still due and must be skipped.
+    dropped_advertisements: usize,
+    /// How many times the current generation's format list was sent again after
+    /// a rejection.
+    advertisement_attempts: u32,
+    /// When the rejected format list of the current generation is due again.
+    advertisement_retry_at: Option<Instant>,
 }
 
 impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
@@ -70,6 +88,10 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
             queue: VecDeque::new(),
             cache: HashMap::new(),
             loops: LoopDetector::new(),
+            advertised: VecDeque::new(),
+            dropped_advertisements: 0,
+            advertisement_attempts: 0,
+            advertisement_retry_at: None,
         }
     }
 
@@ -102,6 +124,7 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
                 self.invalidate();
                 self.revert_to_local();
             }
+            Command::FormatListResponse(accepted) => self.format_list_response(accepted),
             Command::RemoteCopy(formats) => {
                 self.invalidate();
                 let mut mimes = Vec::new();
@@ -138,6 +161,8 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
             Command::RenderLocal(format) => self.render_local(format),
             Command::Reset => {
                 self.invalidate();
+                self.advertised.clear();
+                self.dropped_advertisements = 0;
                 self.pending = None;
                 self.ready = false;
                 self.remote.clear();
@@ -155,6 +180,8 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
         self.generation = self.generation.wrapping_add(1);
         self.queue.clear();
         self.cache.clear();
+        self.advertisement_attempts = 0;
+        self.advertisement_retry_at = None;
         if let Some(pending) = &mut self.pending {
             pending.waiters.clear();
         }
@@ -169,7 +196,7 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
         }
     }
 
-    fn advertise_local(&self) {
+    fn advertise_local(&mut self) {
         let local_mimes = self.os.mime_types();
         let mut formats = Vec::new();
         if find_mime_match(TEXT, &local_mimes).is_some() {
@@ -181,8 +208,77 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
                 ClipboardFormat::new(ClipboardFormatId::CF_DIBV5),
             ]);
         }
+        if MAX_ADVERTISED <= self.advertised.len() {
+            self.advertised.pop_front();
+            self.dropped_advertisements += 1;
+        }
+        self.advertised.push_back(self.generation);
+        self.advertisement_retry_at = None;
         self.proxy
             .send_clipboard_message(ClipboardMessage::SendInitiateCopy(formats));
+    }
+
+    /// Handle the remote's answer to the oldest unanswered format list.
+    ///
+    /// A rejection is commonly transient: the remote clipboard can be busy for
+    /// a moment. Sending the same format list again recovers the copy without
+    /// waiting for another local clipboard change.
+    fn format_list_response(&mut self, accepted: bool) {
+        let Some(generation) = self.take_advertisement() else {
+            return;
+        };
+        if generation != self.generation {
+            // The answer belongs to a local clipboard this one already replaced.
+            return;
+        }
+        if accepted {
+            self.advertisement_attempts = 0;
+            self.advertisement_retry_at = None;
+            return;
+        }
+        if self.owns_remote || !self.ready {
+            return;
+        }
+        if MAX_FORMAT_LIST_ATTEMPTS <= self.advertisement_attempts {
+            warn!(
+                generation,
+                attempts = self.advertisement_attempts,
+                "Remote kept rejecting our format list, no longer sending it again"
+            );
+            self.advertisement_retry_at = None;
+            return;
+        }
+        self.advertisement_attempts += 1;
+        self.advertisement_retry_at = Some(Instant::now() + FORMAT_LIST_RETRY_DELAY);
+        debug!(
+            generation,
+            attempt = self.advertisement_attempts,
+            "Remote rejected our format list, sending it again shortly"
+        );
+    }
+
+    /// Take the generation of the format list the next response answers.
+    fn take_advertisement(&mut self) -> Option<u64> {
+        if self.dropped_advertisements != 0 {
+            self.dropped_advertisements -= 1;
+            return None;
+        }
+        self.advertised.pop_front()
+    }
+
+    /// Send the current local format list again once its retry is due.
+    fn retry_format_list(&mut self, now: Instant) {
+        let Some(deadline) = self.advertisement_retry_at else {
+            return;
+        };
+        if now < deadline {
+            return;
+        }
+        self.advertisement_retry_at = None;
+        if self.owns_remote || !self.ready {
+            return;
+        }
+        self.advertise_local();
     }
 
     fn paste(&mut self, transfer: Transfer) {
@@ -236,6 +332,7 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
     /// Expire OS waiters, but keep the outstanding wire request until its reply arrives.
     /// [MS-RDPECLIP 2.2.5.2] has no response identifier, so starting another request
     /// after a timeout would misinterpret the late reply as the new clipboard content.
+    /// Also re-sends a rejected local format list once its retry is due.
     ///
     /// [MS-RDPECLIP 2.2.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeclip/28c193b8-4cec-413e-a07b-9235e5e15f6b
     pub fn expire(&mut self, now: Instant) {
@@ -246,6 +343,7 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
             }
         }
         self.queue.retain(|queued| now < queued.deadline);
+        self.retry_format_list(now);
     }
 
     fn remote_data(&mut self, data: Option<Vec<u8>>) {

@@ -88,11 +88,42 @@ async fn establish_loopback_pair_on(bind_addr: &str) -> (UdpTransport, UdpTransp
     (client_transport, server_transport)
 }
 
+/// Keeps the paused Tokio clock from auto-advancing while real loopback I/O is pending.
+///
+/// Tokio auto-advances a paused clock after one zero-timeout poll of the I/O driver finds no runnable work.
+/// macOS kqueue can report loopback UDP readiness later than that poll, which can advance the clock past the ACK.
+/// The clock must not run ahead while the test is still waiting for the handshake ACK.
+struct AutoAdvanceGuard {
+    release: Option<std::sync::mpsc::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl AutoAdvanceGuard {
+    fn new() -> Self {
+        let (release, wait_for_release) = std::sync::mpsc::channel::<()>();
+        let task = tokio::task::spawn_blocking(move || {
+            let _ = wait_for_release.recv_timeout(Duration::from_secs(5));
+        });
+        Self {
+            release: Some(release),
+            task: Some(task),
+        }
+    }
+
+    async fn release(&mut self) {
+        drop(self.release.take());
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
 struct Acknowledged {
     client: tokio::task::JoinHandle<Result<UdpTransport, ironrdp_rdpeudp_tokio::UdpTransportError>>,
     socket: UdpSocket,
     server: RdpeudpConnection,
     ack_at: tokio::time::Instant,
+    auto_advance_guard: AutoAdvanceGuard,
 }
 
 async fn receive_client_ack(offer: UdpVersion, selected: UdpVersion, tls_timeout: Duration) -> Acknowledged {
@@ -131,6 +162,7 @@ async fn receive_client_ack(offer: UdpVersion, selected: UdpVersion, tls_timeout
 
     // Freeze the runtime so a slow builder cannot create an artificial gap.
     time::pause();
+    let auto_advance_guard = AutoAdvanceGuard::new();
     socket.send_to(&reply.contents, peer).await.unwrap();
     let (n, _) = time::timeout(Duration::from_secs(1), socket.recv_from(&mut buf))
         .await
@@ -147,10 +179,11 @@ async fn receive_client_ack(offer: UdpVersion, selected: UdpVersion, tls_timeout
         socket,
         server,
         ack_at,
+        auto_advance_guard,
     }
 }
 
-async fn first_data_gap(offer: UdpVersion, selected: UdpVersion) -> Duration {
+async fn first_data_gap(peer: Acknowledged) -> Duration {
     use ironrdp_rdpeudp::Event;
     use tokio::time;
 
@@ -159,7 +192,8 @@ async fn first_data_gap(offer: UdpVersion, selected: UdpVersion) -> Duration {
         socket,
         mut server,
         ack_at,
-    } = receive_client_ack(offer, selected, Duration::from_secs(3)).await;
+        auto_advance_guard: _auto_advance_guard,
+    } = peer;
     let mut buf = [0u8; 2048];
     let now = MonotonicInstant::from_millis(0);
     let (n, _) = time::timeout(Duration::from_millis(200), socket.recv_from(&mut buf))
@@ -181,7 +215,10 @@ async fn first_data_gap(offer: UdpVersion, selected: UdpVersion) -> Duration {
 #[case::negotiated_down(UdpVersion::V3)]
 #[tokio::test]
 async fn v2_separates_first_data_from_the_handshake_ack(#[case] offer: UdpVersion) {
-    let gap = first_data_gap(offer, UdpVersion::V2).await;
+    let mut peer = receive_client_ack(offer, UdpVersion::V2, Duration::from_secs(3)).await;
+    // Let the pacing timer advance the paused clock now that the ACK is observed.
+    peer.auto_advance_guard.release().await;
+    let gap = first_data_gap(peer).await;
     assert!(gap >= Duration::from_millis(8), "first data followed ACK by {gap:?}");
 }
 
@@ -191,7 +228,9 @@ async fn v2_separates_first_data_from_the_handshake_ack(#[case] offer: UdpVersio
 #[case::v3(UdpVersion::V3)]
 #[tokio::test]
 async fn other_versions_send_first_data_immediately(#[case] version: UdpVersion) {
-    let gap = first_data_gap(version, version).await;
+    // Keep the paused clock frozen while waiting for data sent immediately after the ACK.
+    let peer = receive_client_ack(version, version, Duration::from_secs(3)).await;
+    let gap = first_data_gap(peer).await;
     assert!(gap.is_zero(), "unexpected delay of {gap:?}");
 }
 
@@ -200,7 +239,9 @@ async fn other_versions_send_first_data_immediately(#[case] version: UdpVersion)
 async fn v2_pacing_consumes_the_tls_timeout() {
     use ironrdp_rdpeudp_tokio::UdpTransportErrorKind;
 
-    let peer = receive_client_ack(UdpVersion::V2, UdpVersion::V2, Duration::from_millis(2)).await;
+    let mut peer = receive_client_ack(UdpVersion::V2, UdpVersion::V2, Duration::from_millis(2)).await;
+    // Let the pacing timer and the TLS timeout race on the paused clock.
+    peer.auto_advance_guard.release().await;
     // Keep the UDP peer alive and silent.
     // The 2 ms TLS budget must expire before the 8 ms pacing timer, even if the server never replies.
     let error = peer.client.await.unwrap().expect_err("TLS timeout");
