@@ -26,6 +26,7 @@ import {
     cameraH264,
     cameraSample,
     cameraWanted,
+    emptyClientInfoPassword,
     monitorLayout,
     monitorLayoutCallback,
     railExecute,
@@ -155,5 +156,18 @@ describe('drive extensions', () => {
             { name: 'add_drive', value: { deviceId: 1000, name: 'Thesis' } },
             { name: 'remove_drive', value: { deviceId: 1000 } },
         ]);
+    });
+});
+
+describe('client info password extension', () => {
+    beforeEach(() => {
+        captured.extensions.length = 0;
+    });
+
+    it('sends the name the session matches', () => {
+        // oracle: reference crates/ironrdp-web/src/session.rs matches `empty_client_info_password`.
+        emptyClientInfoPassword(true);
+
+        expect(captured.extensions).toEqual([{ name: 'empty_client_info_password', value: true }]);
     });
 });

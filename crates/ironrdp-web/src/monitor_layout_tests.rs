@@ -181,6 +181,7 @@ pub(super) fn test_connection_result(
         SecurityConfig {
             enable_credssp: true,
             enable_standard_rdp_security: false,
+            empty_client_info_password: false,
         },
     );
     connector::ConnectionResult {
