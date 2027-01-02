@@ -260,6 +260,26 @@ fn reset_graphics_preserves_software_pointer_state() {
     assert_eq!(&image.data()[20..23], &[0xFF, 0, 0]);
 }
 
+// oracle: mutant that allocates for each step of a window dragged smaller, or that keeps the memory of a large desktop
+#[test]
+fn reset_graphics_releases_memory_only_when_most_of_it_is_unused() {
+    let mut image = DecodedImage::new(PixelFormat::RgbA32, 100, 100);
+    let allocation = image.data().as_ptr();
+    for (width, height) in [(90, 90), (80, 80), (100, 50)] {
+        image
+            .reset_preserving_pointer(width, height)
+            .expect("make the desktop smaller");
+        assert_eq!(image.data().as_ptr(), allocation, "{width}x{height}");
+        assert_eq!(image.data(), vec![0; usize::from(width) * usize::from(height) * 4]);
+    }
+
+    image
+        .reset_preserving_pointer(70, 70)
+        .expect("make the desktop less than half as large");
+    assert_eq!(image.allocated_bytes(), 70 * 70 * 4);
+    assert_eq!(image.data(), [0; 70 * 70 * 4]);
+}
+
 #[test]
 fn reset_graphics_clips_a_hotspot_cursor_to_one_pixel() {
     let mut image = DecodedImage::new(PixelFormat::RgbA32, 2, 2);

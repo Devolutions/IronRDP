@@ -202,12 +202,27 @@ impl DecodedImage {
         self.height
     }
 
+    #[cfg(feature = "__test")]
+    pub fn allocated_bytes(&self) -> usize {
+        self.data.capacity()
+    }
+
     #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn reset_preserving_pointer(&mut self, width: u16, height: u16) -> SessionResult<()> {
         let len = usize::from(width)
             .checked_mul(usize::from(height))
             .and_then(|pixels| pixels.checked_mul(usize::from(self.pixel_format.bytes_per_pixel())))
             .ok_or_else(|| SessionError::general("reset graphics framebuffer dimensions overflow"))?;
+        // Keep the allocation while a window is dragged smaller, but not a 4K one for a small window.
+        if len < self.data.capacity() / 2 {
+            let mut smaller = Vec::new();
+            // The large allocation still serves if there is no memory for a smaller one.
+            // UNTESTED: that the reset then succeeds, which matters because the client is short of memory already.
+            // When changing this, check that a failed reservation neither returns an error nor aborts.
+            if smaller.try_reserve_exact(len).is_ok() {
+                self.data = smaller;
+            }
+        }
         let additional = len.saturating_sub(self.data.len());
         self.data
             .try_reserve_exact(additional)
