@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 use ironrdp_cliprdr::backend::{ClipboardMessage, ClipboardMessageProxy};
-use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, FormatDataResponse};
+use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, ClipboardFormatName, FormatDataResponse};
 use ironrdp_cliprdr_format::bitmap;
 use ironrdp_cliprdr_native::linux::os::{OsClipboard, PNG, TEXT, Transfer};
 use ironrdp_cliprdr_native::linux::worker::{Command, PASTE_TIMEOUT, Worker};
@@ -306,6 +306,122 @@ fn pending_os_pastes_are_bounded() {
     for waiter in waiters {
         assert_eq!(waiter.recv().unwrap(), Some(b"bounded".to_vec()));
     }
+}
+
+/// The identifier the peer registered its `PNG` format under.
+const REMOTE_PNG: ClipboardFormatId = ClipboardFormatId(0xC123);
+
+fn remote_png(worker: &mut TestWorker, bitmaps: &[ClipboardFormatId]) {
+    let png = ClipboardFormat::new(REMOTE_PNG).with_name(ClipboardFormatName::new_static("PNG"));
+    let bitmaps = bitmaps.iter().copied().map(ClipboardFormat::new);
+    worker.handle(Command::RemoteCopy(bitmaps.chain([png]).collect()));
+}
+
+fn requested(recorder: &Recorder) -> Vec<ClipboardFormatId> {
+    let messages = recorder.take();
+    let formats: Vec<_> = messages
+        .iter()
+        .filter_map(|message| match message {
+            ClipboardMessage::SendInitiatePaste(format) => Some(*format),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(formats.len(), messages.len(), "not only paste requests: {messages:?}");
+    formats
+}
+
+// oracle: mutant that prefers a bitmap to the PNG, or converts the PNG
+#[test]
+fn a_remote_png_reaches_the_application_unchanged() {
+    let (mut worker, os, recorder) = worker();
+    remote_png(&mut worker, &[ClipboardFormatId::CF_DIB, ClipboardFormatId::CF_DIBV5]);
+    assert_eq!(os.lock().unwrap().offers[0].0, [PNG]);
+    let response = paste(&mut worker, &os, PNG);
+    assert_eq!(requested(&recorder), [REMOTE_PNG]);
+    worker.handle(Command::RemoteData(Some(png())));
+    assert_eq!(response.recv().unwrap(), Some(png()));
+
+    // A peer may have nothing but the PNG.
+    remote_png(&mut worker, &[]);
+    assert_eq!(os.lock().unwrap().offers[1].0, [PNG]);
+}
+
+// oracle: mutant that delivers a damaged PNG, or gives up on a picture that a bitmap can still provide
+#[rstest::rstest]
+#[case::refused(None)]
+#[case::not_a_png(Some(b"not a picture".to_vec()))]
+#[case::truncated(Some(png()[..png().len() - 20].to_vec()))]
+fn an_unusable_remote_png_falls_back_to_the_bitmaps(#[case] unusable: Option<Vec<u8>>) {
+    let (mut worker, os, recorder) = worker();
+    remote_png(&mut worker, &[ClipboardFormatId::CF_DIB, ClipboardFormatId::CF_DIBV5]);
+    let response = paste(&mut worker, &os, PNG);
+    worker.handle(Command::RemoteData(unusable));
+    assert_eq!(requested(&recorder), [REMOTE_PNG, ClipboardFormatId::CF_DIBV5]);
+    worker.handle(Command::RemoteData(None));
+    assert_eq!(requested(&recorder), [ClipboardFormatId::CF_DIB]);
+    let dib = bitmap::png_to_cf_dib(&png()).unwrap();
+    worker.handle(Command::RemoteData(Some(dib.clone())));
+    let pasted = response.recv().unwrap().unwrap();
+    assert_eq!(bitmap::png_to_cf_dib(&pasted).unwrap(), dib);
+}
+
+// oracle: mutant that delivers a broken picture when there is no bitmap to fall back to
+#[test]
+fn an_unusable_remote_png_without_bitmaps_fails_the_paste() {
+    let (mut worker, os, recorder) = worker();
+    remote_png(&mut worker, &[]);
+    let response = paste(&mut worker, &os, PNG);
+    worker.handle(Command::RemoteData(Some(b"not a picture".to_vec())));
+    assert_eq!(response.recv().unwrap(), None);
+    assert_eq!(requested(&recorder), [REMOTE_PNG]);
+}
+
+// oracle: reference RegisterClipboardFormatW (names are compared without case, and identifiers are in 0xC000 to 0xFFFF)
+#[rstest::rstest]
+#[case::lower_case_name(REMOTE_PNG, "png", REMOTE_PNG)]
+#[case::standard_format(ClipboardFormatId::CF_UNICODETEXT, "PNG", ClipboardFormatId::CF_DIB)]
+fn only_a_registered_format_named_png_is_one(
+    #[case] id: ClipboardFormatId,
+    #[case] name: &'static str,
+    #[case] expected: ClipboardFormatId,
+) {
+    let (mut worker, os, recorder) = worker();
+    worker.handle(Command::RemoteCopy(vec![
+        ClipboardFormat::new(id).with_name(ClipboardFormatName::new_static(name)),
+        ClipboardFormat::new(ClipboardFormatId::CF_DIB),
+    ]));
+    let _response = paste(&mut worker, &os, PNG);
+    assert_eq!(requested(&recorder), [expected]);
+    // This ends the paste, which needs the receiver.
+    drop(worker);
+}
+
+// oracle: mutant that offers a peer without PNG support nothing, or converts the PNG
+#[test]
+fn a_local_picture_is_offered_as_png_and_as_bitmaps() {
+    let (mut worker, os, recorder) = worker();
+    os.lock().unwrap().data.insert(PNG.into(), png());
+    worker.handle(Command::AdvertiseLocal);
+    let messages = recorder.take();
+    let [ClipboardMessage::SendInitiateCopy(formats)] = messages.as_slice() else {
+        panic!("expected a format list, got {messages:?}");
+    };
+    // [MS-RDPECLIP] 1.3.1.2: registered formats are matched by name, and the standard ones by identifier.
+    let offered = |id| {
+        formats
+            .iter()
+            .any(|format| format.id() == id && format.name().is_none())
+    };
+    assert!(offered(ClipboardFormatId::CF_DIB) && offered(ClipboardFormatId::CF_DIBV5));
+    let named = formats
+        .iter()
+        .find(|format| format.name().is_some_and(|name| name.value() == "PNG"))
+        .expect("a PNG format");
+    assert!((0xC000..=0xFFFF).contains(&named.id().value()));
+    worker.handle(Command::RenderLocal(named.id()));
+    assert!(
+        matches!(recorder.take().as_slice(), [ClipboardMessage::SendFormatData(response)] if response.data() == png())
+    );
 }
 
 #[test]
