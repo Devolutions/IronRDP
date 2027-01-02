@@ -195,13 +195,7 @@ fn create(backend: &mut NixRdpdrBackend, request: DeviceCreateRequest) -> PduRes
             backend.open_files.insert(file_id, file);
             make_create_drive_resp(request.device_io_request, request.create_disposition, file_id)
         }
-        Err(status) => Ok(vec![SvcMessage::from(RdpdrPdu::DeviceCreateResponse(
-            DeviceCreateResponse {
-                device_io_reply: DeviceIoResponse::new(request.device_io_request, status),
-                file_id,
-                information: Information::empty(),
-            },
-        ))]),
+        Err(status) => make_failed_create_resp(request.device_io_request, status),
     }
 }
 

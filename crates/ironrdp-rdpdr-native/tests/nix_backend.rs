@@ -1552,6 +1552,20 @@ fn create_reports_the_failure_status(
     );
 
     assert_eq!(response_status(&response), status);
+    // oracle: reference crates/ironrdp-rdpdr-native/src/windows/file.rs (create)
+    assert_eq!(response_file_id(&response), 0);
+}
+
+/// xrdp takes a FileId of zero for a failed open and never closes it, which would leave a deleted file in place.
+// oracle: reference neutrinolabs/xrdp@0b583081c0d88deef7eb2fac16e3f38c2d2b41fc:sesman/chansrv/devredir.c (lookup_done, setattr_done)
+#[test]
+fn the_first_open_file_has_a_nonzero_id() {
+    let fixture = Fixture::new();
+    let mut backend = fixture.backend();
+
+    let file_id = create(&mut backend, r"\", CreateDisposition::FILE_OPEN);
+
+    assert_ne!(file_id, 0);
 }
 
 /// Each operation that resolves a server-supplied path works on paths inside a subdirectory of the share.
