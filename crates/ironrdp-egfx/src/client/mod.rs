@@ -460,6 +460,15 @@ pub trait GraphicsPipelineHandler: Send {
     /// surface ID, destination rectangle, and RGBA pixel data.
     fn on_bitmap_updated(&mut self, _update: &BitmapUpdate) {}
 
+    /// Whether [`Self::on_bitmap_updated`] has to be called for every update.
+    ///
+    /// A handler that only draws the client's output can return `false`.
+    /// An update may then be decoded straight into its surface, without the bitmap that such a handler ignores.
+    /// [`Self::on_bitmap_updated`] is still called for the updates that are not.
+    fn needs_bitmap_updates(&self) -> bool {
+        true
+    }
+
     /// Called when a logical frame is complete
     ///
     /// All bitmap updates between the corresponding `StartFrame`
@@ -2496,9 +2505,19 @@ impl GraphicsPipelineClient {
         let dest_width = dest_rect.right - dest_rect.left;
         let dest_height = dest_rect.bottom - dest_rect.top;
 
-        let bgra = self
-            .clearcodec_decoder
-            .get_or_insert_with(ClearCodecDecoder::new)
+        let decoder = self.clearcodec_decoder.get_or_insert_with(ClearCodecDecoder::new);
+        if !self.handler.needs_bitmap_updates()
+            && self.compositor.can_paint_in_place(surface_id, dest_rect)
+            && decoder
+                .decode_in_place(bitmap_data, dest_width, dest_height, || {
+                    self.compositor.paint_in_place(surface_id, dest_rect)
+                })
+                .map_err(|e| pdu_other_err!("ClearCodec decode", source: e))?
+        {
+            return Ok(());
+        }
+
+        let bgra = decoder
             .decode(bitmap_data, dest_width, dest_height)
             .map_err(|e| pdu_other_err!("ClearCodec decode", source: e))?;
 

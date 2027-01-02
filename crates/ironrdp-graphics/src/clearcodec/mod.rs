@@ -18,12 +18,22 @@ use std::collections::hash_map::RandomState;
 
 use ironrdp_core::{DecodeResult, ReadCursor, invalid_field_err};
 use ironrdp_pdu::codecs::clearcodec::{
-    ClearCodecBitmapStream, CompositePayload, FLAG_GLYPH_INDEX, MAX_BAND_HEIGHT, RgbRunSegment, SubcodecId, VBar,
-    decode_bands_layer, decode_residual_layer, decode_subcodec_layer,
+    Band, ClearCodecBitmapStream, CompositePayload, FLAG_GLYPH_INDEX, MAX_BAND_HEIGHT, RgbRunSegment, RlexData,
+    SHORT_VBAR_CACHE_SIZE, Subcodec, SubcodecId, VBar, decode_bands_layer, decode_rlex, decode_subcodec_layer,
+    visit_residual_layer,
 };
 
 const BGR_BYTES: usize = 3;
 const BGRA_BYTES: usize = 4;
+
+// Cap allocation to prevent OOM from adversarial dimensions.
+// MS-RDPEGFX caps surfaces at 32767x32767; the spec does not mandate a separate tile cap.
+// We cap each tile dimension at 8192 (supports 8K displays at 7680x4320 plus headroom).
+// The per-dimension form rather than a per-pixel-count form is important because the original pixel-count cap
+// (8192*8192 = 67M) accepted degenerate aspect ratios like 63961x771 (49M pixels, under cap) that allocate ~197MB from
+// a few attacker-controlled bytes.
+// Capping each axis directly rejects implausible tile shapes regardless of total area.
+const MAX_DECODE_DIM: u16 = 8192;
 
 /// ClearCodec decoder maintaining persistent cache state across frames.
 pub struct ClearCodecDecoder {
@@ -104,17 +114,6 @@ impl ClearCodecDecoder {
             return Ok(entry.pixels.clone());
         }
 
-        // Cap allocation to prevent OOM from adversarial dimensions.
-        // MS-RDPEGFX caps surfaces at 32767x32767; the spec does not
-        // mandate a separate tile cap. We cap each tile dimension at
-        // 8192 (supports 8K displays at 7680x4320 plus headroom). The
-        // per-dimension form rather than a per-pixel-count form is
-        // important because the original pixel-count cap (8192*8192
-        // = 67M) accepted degenerate aspect ratios like 63961x771
-        // (49M pixels, under cap) that allocate ~197MB from a few
-        // attacker-controlled bytes. Capping each axis directly
-        // rejects implausible tile shapes regardless of total area.
-        const MAX_DECODE_DIM: u16 = 8192;
         if width > MAX_DECODE_DIM || height > MAX_DECODE_DIM {
             // Same caller-supplied-dimension reasoning as the overflow check above:
             // width/height are decode() parameters, not read from src.
@@ -150,6 +149,103 @@ impl ClearCodecDecoder {
         Ok(output)
     }
 
+    /// Decodes a [`CLEARCODEC_BITMAP_STREAM`] straight into the RGBA pixels it lands on, without a bitmap of its own.
+    ///
+    /// `target` gives the pixels from the bitmap's top left corner on, and how many pixels apart its rows start.
+    /// It is only called once the whole stream is known to be valid, so an update that fails leaves them alone.
+    ///
+    /// Returns `false`, having changed nothing, for a stream that [`Self::decode`] has to handle: one that is
+    /// invalid or uses the glyph cache, or for which `target` returns `None`.
+    ///
+    /// [`CLEARCODEC_BITMAP_STREAM`]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/f6c8a114-eaba-489f-9626-f41ad27a19b1
+    pub fn decode_in_place<'t>(
+        &mut self,
+        data: &[u8],
+        width: u16,
+        height: u16,
+        target: impl FnOnce() -> Option<(&'t mut [u8], usize)>,
+    ) -> DecodeResult<bool> {
+        let mut target = Some(target);
+        self.decode_in_place_impl(data, width, height, &mut || target.take()?())
+    }
+
+    fn decode_in_place_impl<'t>(
+        &mut self,
+        data: &[u8],
+        width: u16,
+        height: u16,
+        target: &mut dyn FnMut() -> Option<(&'t mut [u8], usize)>,
+    ) -> DecodeResult<bool> {
+        if !(1..=MAX_DECODE_DIM).contains(&width) || !(1..=MAX_DECODE_DIM).contains(&height) {
+            return Ok(false);
+        }
+        let Ok(stream) = ClearCodecBitmapStream::decode(&mut ReadCursor::new(data)) else {
+            return Ok(false);
+        };
+        let Some(composite) = &stream.composite else {
+            return Ok(false);
+        };
+        if stream.glyph_index.is_some() || visit_residual_layer(composite.residual_data, |_| {}).is_err() {
+            return Ok(false);
+        }
+        let Ok(bands) = decode_bands_layer(composite.bands_data) else {
+            return Ok(false);
+        };
+        if !self.columns_fit(&bands, stream.is_cache_reset()) {
+            return Ok(false);
+        }
+        let Some(regions) = Region::decode_all(composite.subcodec_data, width, height) else {
+            return Ok(false);
+        };
+        let Some((pixels, stride)) = target() else {
+            return Ok(false);
+        };
+
+        if stream.is_cache_reset() {
+            self.vbar_cache.reset();
+        }
+        let pixels = pixels_mut(pixels);
+        paint_residual::<true>(composite.residual_data, pixels, stride, (width, height))?;
+        self.paint_bands::<true>(&bands, pixels, stride, (width, height))?;
+        for region in regions {
+            region.paint::<true>(pixels, stride);
+        }
+        Ok(true)
+    }
+
+    /// Whether every reference to a cached short column fits its band, as [`Self::resolve_vbar`] requires.
+    ///
+    /// The lengths of columns that `bands` themselves store are looked up there, as they are not cached yet.
+    fn columns_fit(&self, bands: &[Band<'_>], cache_reset: bool) -> bool {
+        let cursor = if cache_reset {
+            0
+        } else {
+            usize::from(self.vbar_cache.short_cursor())
+        };
+        let mut stored = Vec::new();
+        for band in bands {
+            let band_height = band.y_end - band.y_start + 1;
+            for vbar in &band.vbars {
+                match vbar {
+                    VBar::CacheHit { .. } => {}
+                    VBar::ShortCacheMiss(miss) => stored.push(miss.y_off_delta),
+                    VBar::ShortCacheHit { index, y_on } => {
+                        let slot = (usize::from(*index) + SHORT_VBAR_CACHE_SIZE - cursor) % SHORT_VBAR_CACHE_SIZE;
+                        let len = stored.get(slot).copied().or_else(|| {
+                            let bar = self.vbar_cache.get_short_vbar(*index)?;
+                            Some(bar.pixel_count)
+                        });
+                        if !short_column_fits(band_height, *y_on, len.unwrap_or(0)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        // Beyond this the lookup above can find a column that was replaced again.
+        stored.len() <= SHORT_VBAR_CACHE_SIZE
+    }
+
     fn decode_composite(
         &mut self,
         composite: &CompositePayload<'_>,
@@ -157,39 +253,33 @@ impl ClearCodecDecoder {
         width: u16,
         height: u16,
     ) -> DecodeResult<()> {
-        let w = usize::from(width);
+        let stride = usize::from(width);
+        let pixels = pixels_mut(output);
+        paint_residual::<false>(composite.residual_data, pixels, stride, (width, height))?;
 
-        // Layer 1: Residual (BGR RLE) - fills the entire output.
-        // Cap pixel writes to the output buffer size to prevent CPU-spin DoS
-        // from adversarial run_length values (FreeRDP CVE GHSA-32q9-m5qr-9j2v).
-        if !composite.residual_data.is_empty() {
-            let segments = decode_residual_layer(composite.residual_data)?;
-            let max_offset = output.len();
-            let mut offset = 0;
-            for seg in &segments {
-                // Trim each segment's run_length to the bytes remaining in the
-                // output buffer. When a segment's declared run would exceed
-                // the buffer, the excess is intentionally dropped (not a
-                // parse error) so a single malformed segment cannot CPU-spin
-                // the decoder. Subsequent segments are also skipped via the
-                // `break` below once the buffer is full.
-                let pixels_remaining = (max_offset.saturating_sub(offset)) / 4;
-                let effective_run = u32::try_from(pixels_remaining).unwrap_or(u32::MAX).min(seg.run_length);
-                for _ in 0..effective_run {
-                    output[offset] = seg.blue;
-                    output[offset + 1] = seg.green;
-                    output[offset + 2] = seg.red;
-                    output[offset + 3] = 0xFF; // Alpha
-                    offset += 4;
-                }
-                if offset >= max_offset {
-                    break;
-                }
+        // Layer 2: Bands (V-bar cached columns) - composite on top.
+        let bands = decode_bands_layer(composite.bands_data)?;
+        self.paint_bands::<false>(&bands, pixels, stride, (width, height))?;
+
+        // Layer 3: Subcodecs - composite on top
+        if !composite.subcodec_data.is_empty() {
+            let subcodecs = decode_subcodec_layer(composite.subcodec_data)?;
+            for sub in &subcodecs {
+                Region::decode(sub, width, height)?.paint::<false>(pixels, stride);
             }
         }
 
-        // Layer 2: Bands (V-bar cached columns) - composite on top.
-        for band in decode_bands_layer(composite.bands_data)? {
+        Ok(())
+    }
+
+    fn paint_bands<const RGBA: bool>(
+        &mut self,
+        bands: &[Band<'_>],
+        pixels: &mut [[u8; 4]],
+        stride: usize,
+        (width, height): (u16, u16),
+    ) -> DecodeResult<()> {
+        for band in bands {
             let band_height = band.y_end - band.y_start + 1;
             let background = [band.blue_bkg, band.green_bkg, band.red_bkg];
             let rows = usize::from(band_height.min(height.saturating_sub(band.y_start)));
@@ -197,30 +287,21 @@ impl ClearCodecDecoder {
                 // Cache cursors track the wire sequence, including clipped columns.
                 let column = self.resolve_vbar(vbar, band_height, background)?;
                 let x = usize::from(band.x_start) + col_offset;
-                if w <= x || rows == 0 {
+                if usize::from(width) <= x || rows == 0 {
                     continue;
                 }
 
-                let first = usize::from(band.y_start) * w + x;
-                for (dst, bgr) in output[first * BGRA_BYTES..]
-                    .chunks_exact_mut(BGRA_BYTES)
-                    .step_by(w)
+                let first = usize::from(band.y_start) * stride + x;
+                for (dst, bgr) in pixels[first..]
+                    .iter_mut()
+                    .step_by(stride)
                     .take(rows)
                     .zip(column.chunks_exact(BGR_BYTES))
                 {
-                    dst.copy_from_slice(&[bgr[0], bgr[1], bgr[2], 0xFF]);
+                    *dst = opaque::<RGBA>(bgr[0], bgr[1], bgr[2]);
                 }
             }
         }
-
-        // Layer 3: Subcodecs - composite on top
-        if !composite.subcodec_data.is_empty() {
-            let subcodecs = decode_subcodec_layer(composite.subcodec_data)?;
-            for sub in &subcodecs {
-                Self::decode_subcodec_region(sub, output, width)?;
-            }
-        }
-
         Ok(())
     }
 
@@ -243,7 +324,7 @@ impl ClearCodecDecoder {
         // An empty short slot is a background-only column. The reference
         // supplies a fresh yOn, independent of the position used on insertion.
         let len = self.vbar_cache.get_short_vbar(index).map_or(0, |bar| bar.pixel_count);
-        if band_height < u16::from(y_on) + u16::from(len) {
+        if !short_column_fits(band_height, y_on, len) {
             return Err(invalid_field_err!(
                 "shortVBarYOn",
                 "y_on + pixel_count exceeds band height"
@@ -253,120 +334,219 @@ impl ClearCodecDecoder {
             .vbar_cache
             .expand_short_column(index, y_on, band_height, background))
     }
+}
 
-    fn decode_subcodec_region(
-        sub: &ironrdp_pdu::codecs::clearcodec::Subcodec<'_>,
-        output: &mut [u8],
-        surface_width: u16,
-    ) -> DecodeResult<()> {
-        let sw = usize::from(surface_width);
-        let sh = output.len() / (sw * 4).max(1);
+/// Whether a short column of `len` pixels that starts at `y_on` ends inside its band.
+fn short_column_fits(band_height: u16, y_on: u8, len: u8) -> bool {
+    u16::from(y_on) + u16::from(len) <= band_height
+}
 
+/// A subcodec region that is valid and fits its bitmap, ready to be painted.
+struct Region<'a> {
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+    content: RegionContent<'a>,
+}
+
+enum RegionContent<'a> {
+    /// BGR
+    Raw(&'a [u8]),
+    Rlex(RlexData),
+    /// BGRA
+    NsCodec(Vec<u8>),
+}
+
+impl<'a> Region<'a> {
+    fn decode(sub: &Subcodec<'a>, bitmap_width: u16, bitmap_height: u16) -> DecodeResult<Self> {
         let x_end = usize::from(sub.x_start) + usize::from(sub.width);
         let y_end = usize::from(sub.y_start) + usize::from(sub.height);
-        if x_end > sw || y_end > sh {
+        if x_end > usize::from(bitmap_width) || y_end > usize::from(bitmap_height) {
             return Err(invalid_field_err!("subcodec", "region exceeds surface bounds"));
         }
-        let max_bitmap_data_len = usize::from(sub.width)
+        let raw_len = usize::from(sub.width)
             .checked_mul(usize::from(sub.height))
-            .and_then(|len| len.checked_mul(3))
+            .and_then(|len| len.checked_mul(BGR_BYTES))
             .ok_or_else(|| invalid_field_err!("bitmapDataByteCount", "subcodec dimensions overflow"))?;
-        if sub.bitmap_data.len() > max_bitmap_data_len {
+        if sub.bitmap_data.len() > raw_len {
             return Err(invalid_field_err!(
                 "bitmapDataByteCount",
                 "subcodec data exceeds region limit"
             ));
         }
 
-        match sub.codec_id {
+        let content = match sub.codec_id {
             SubcodecId::Raw => {
-                let w = usize::from(sub.width);
-                let h = usize::from(sub.height);
-                let expected = w
-                    .checked_mul(h)
-                    .and_then(|v| v.checked_mul(3))
-                    .ok_or_else(|| invalid_field_err!("bitmapData", "raw subcodec dimensions overflow"))?;
-                if sub.bitmap_data.len() < expected {
+                if sub.bitmap_data.len() < raw_len {
                     return Err(invalid_field_err!("bitmapData", "raw subcodec data too short"));
                 }
-                for row in 0..h {
-                    for col in 0..w {
-                        let x = usize::from(sub.x_start) + col;
-                        let y = usize::from(sub.y_start) + row;
-                        let src_idx = (row * w + col) * 3;
-                        let dst_idx = (y * sw + x) * 4;
-                        output[dst_idx] = sub.bitmap_data[src_idx];
-                        output[dst_idx + 1] = sub.bitmap_data[src_idx + 1];
-                        output[dst_idx + 2] = sub.bitmap_data[src_idx + 2];
-                        output[dst_idx + 3] = 0xFF;
-                    }
-                }
+                RegionContent::Raw(sub.bitmap_data)
             }
-            SubcodecId::Rlex => {
-                let rlex = ironrdp_pdu::codecs::clearcodec::decode_rlex(sub.bitmap_data)?;
-                let w = usize::from(sub.width);
-                let h = usize::from(sub.height);
-                let pixel_budget = w * h;
-                let mut px = 0usize;
-
-                for seg in &rlex.segments {
-                    // Run: repeat start_index color for run_length pixels
-                    if let Some(color) = rlex.palette.get(usize::from(seg.start_index)) {
-                        for _ in 0..seg.run_length {
-                            if px >= pixel_budget {
-                                break;
-                            }
-                            let col = px % w;
-                            let row = px / w;
-                            let x = usize::from(sub.x_start) + col;
-                            let y = usize::from(sub.y_start) + row;
-                            let dst_idx = (y * sw + x) * 4;
-                            if dst_idx + 3 < output.len() {
-                                output[dst_idx] = color[0]; // B
-                                output[dst_idx + 1] = color[1]; // G
-                                output[dst_idx + 2] = color[2]; // R
-                                output[dst_idx + 3] = 0xFF;
-                            }
-                            px += 1;
-                        }
-                    }
-
-                    // Suite: sequential palette walk from start_index to stop_index
-                    for palette_idx in seg.start_index..=seg.stop_index {
-                        if px >= pixel_budget {
-                            break;
-                        }
-                        if let Some(color) = rlex.palette.get(usize::from(palette_idx)) {
-                            let col = px % w;
-                            let row = px / w;
-                            let x = usize::from(sub.x_start) + col;
-                            let y = usize::from(sub.y_start) + row;
-                            let dst_idx = (y * sw + x) * 4;
-                            if dst_idx + 3 < output.len() {
-                                output[dst_idx] = color[0];
-                                output[dst_idx + 1] = color[1];
-                                output[dst_idx + 2] = color[2];
-                                output[dst_idx + 3] = 0xFF;
-                            }
-                            px += 1;
-                        }
-                    }
-                }
-            }
+            SubcodecId::Rlex => RegionContent::Rlex(decode_rlex(sub.bitmap_data)?),
             SubcodecId::NsCodec => {
-                let pixels = crate::nscodec::decode(sub.bitmap_data, sub.width, sub.height)?;
-                let w = usize::from(sub.width);
-                let h = usize::from(sub.height);
+                RegionContent::NsCodec(crate::nscodec::decode(sub.bitmap_data, sub.width, sub.height)?)
+            }
+        };
+        Ok(Self {
+            x: sub.x_start,
+            y: sub.y_start,
+            width: sub.width,
+            height: sub.height,
+            content,
+        })
+    }
 
-                for row in 0..h {
-                    let src_start = row * w * 4;
-                    let dst_start = ((usize::from(sub.y_start) + row) * sw + usize::from(sub.x_start)) * 4;
-                    output[dst_start..dst_start + w * 4].copy_from_slice(&pixels[src_start..src_start + w * 4]);
+    /// Decodes every region of a layer before any is painted.
+    ///
+    /// Returns `None` when one is invalid, or when overlapping regions would together need more memory than the
+    /// bitmap they are part of. [`ClearCodecDecoder::decode`] holds one at a time.
+    fn decode_all(data: &'a [u8], bitmap_width: u16, bitmap_height: u16) -> Option<Vec<Self>> {
+        let subcodecs = decode_subcodec_layer(data).ok()?;
+        subcodecs
+            .iter()
+            .map(|sub| usize::from(sub.width) * usize::from(sub.height))
+            .try_fold(
+                usize::from(bitmap_width) * usize::from(bitmap_height),
+                usize::checked_sub,
+            )?;
+        subcodecs
+            .iter()
+            .map(|sub| Self::decode(sub, bitmap_width, bitmap_height).ok())
+            .collect()
+    }
+
+    /// Paints the region into the bitmap that starts at `pixels`, with rows `stride` pixels apart.
+    fn paint<const RGBA: bool>(&self, pixels: &mut [[u8; 4]], stride: usize) {
+        let first = usize::from(self.y) * stride + usize::from(self.x);
+        let mut rows = Rows::new(&mut pixels[first..], stride, (self.width, self.height));
+        let width = usize::from(self.width);
+        match &self.content {
+            RegionContent::Raw(bgr) => {
+                for (row, source) in rows.zip(bgr.chunks_exact(width * BGR_BYTES)) {
+                    for (dst, bgr) in row.iter_mut().zip(source.chunks_exact(BGR_BYTES)) {
+                        *dst = opaque::<RGBA>(bgr[0], bgr[1], bgr[2]);
+                    }
+                }
+            }
+            RegionContent::Rlex(rlex) => {
+                let color = |index: u8| {
+                    let [blue, green, red] = *rlex.palette.get(usize::from(index))?;
+                    Some(opaque::<RGBA>(blue, green, red))
+                };
+                for segment in &rlex.segments {
+                    if rows.is_full() {
+                        break;
+                    }
+                    // Run: repeat start_index color for run_length pixels
+                    if let Some(color) = color(segment.start_index) {
+                        rows.fill(segment.run_length, color);
+                    }
+                    // Suite: sequential palette walk from start_index to stop_index
+                    for color in (segment.start_index..=segment.stop_index).filter_map(color) {
+                        rows.fill(1, color);
+                    }
+                }
+            }
+            RegionContent::NsCodec(bgra) => {
+                for (row, source) in rows.zip(bgra.chunks_exact(width * 4)) {
+                    for (dst, bgra) in row.iter_mut().zip(source.chunks_exact(4)) {
+                        *dst = if RGBA {
+                            [bgra[2], bgra[1], bgra[0], bgra[3]]
+                        } else {
+                            [bgra[0], bgra[1], bgra[2], bgra[3]]
+                        };
+                    }
                 }
             }
         }
+    }
+}
 
-        Ok(())
+/// The rows of a rectangle inside a larger bitmap, painted from left to right and top to bottom.
+struct Rows<'a> {
+    rows: core::iter::Take<core::slice::ChunksMut<'a, [u8; 4]>>,
+    width: usize,
+    /// What [`Self::fill`] has not reached of the row it is on.
+    rest: &'a mut [[u8; 4]],
+}
+
+impl<'a> Rows<'a> {
+    /// `pixels` start at the top left corner, and rows `stride` pixels apart.
+    fn new(pixels: &'a mut [[u8; 4]], stride: usize, (width, height): (u16, u16)) -> Self {
+        Self {
+            rows: pixels.chunks_mut(stride.max(1)).take(usize::from(height)),
+            width: usize::from(width),
+            rest: &mut [],
+        }
+    }
+
+    /// Whether nothing is left to paint.
+    fn is_full(&self) -> bool {
+        self.rest.is_empty() && self.rows.len() == 0
+    }
+
+    /// Paints the next `count` pixels, or as many as are left.
+    fn fill(&mut self, count: u32, color: [u8; 4]) {
+        let mut count = usize::try_from(count).unwrap_or(usize::MAX);
+        while 0 < count {
+            if self.rest.is_empty() {
+                let Some(row) = self.next() else {
+                    return;
+                };
+                self.rest = row;
+            }
+            let painted = count.min(self.rest.len());
+            let (run, rest) = core::mem::take(&mut self.rest).split_at_mut(painted);
+            run.fill(color);
+            count -= painted;
+            self.rest = rest;
+        }
+    }
+}
+
+impl<'a> Iterator for Rows<'a> {
+    type Item = &'a mut [[u8; 4]];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.rows.next().map(|row| &mut row[..self.width])
+    }
+}
+
+/// Expands the residual layer over a bitmap, and clears what it leaves out.
+///
+/// Encoded factors past the last pixel are still validated.
+fn paint_residual<const RGBA: bool>(
+    data: &[u8],
+    pixels: &mut [[u8; 4]],
+    stride: usize,
+    size: (u16, u16),
+) -> DecodeResult<()> {
+    let mut rows = Rows::new(pixels, stride, size);
+    visit_residual_layer(data, |segment| {
+        rows.fill(
+            segment.run_length,
+            opaque::<RGBA>(segment.blue, segment.green, segment.red),
+        );
+    })?;
+    core::mem::take(&mut rows.rest).fill([0; 4]);
+    rows.for_each(|row| row.fill([0; 4]));
+    Ok(())
+}
+
+#[expect(
+    clippy::incompatible_msrv,
+    reason = "slice::as_chunks_mut is available in the pinned Rust 1.94 toolchain"
+)]
+fn pixels_mut(data: &mut [u8]) -> &mut [[u8; BGRA_BYTES]] {
+    data.as_chunks_mut().0
+}
+
+fn opaque<const RGBA: bool>(blue: u8, green: u8, red: u8) -> [u8; 4] {
+    if RGBA {
+        [red, green, blue, 0xFF]
+    } else {
+        [blue, green, red, 0xFF]
     }
 }
 
@@ -585,7 +765,7 @@ fn color(bgra: &[u8; BGRA_BYTES]) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use ironrdp_pdu::codecs::clearcodec::{FLAG_CACHE_RESET, FLAG_GLYPH_HIT};
+    use ironrdp_pdu::codecs::clearcodec::{FLAG_CACHE_RESET, FLAG_GLYPH_HIT, decode_residual_layer};
 
     use super::*;
 

@@ -682,6 +682,37 @@ impl Compositor {
         self.record_dirty(surface_id, x, y, w, h);
     }
 
+    /// Whether [`Self::paint_in_place`] can give out this surface sub-rectangle.
+    ///
+    /// It cannot for an update that has to leave the surface's alpha alone or that does not fit the surface.
+    pub(crate) fn can_paint_in_place(&self, surface_id: u16, dest: &ExclusiveRectangle) -> bool {
+        self.surfaces.get(&surface_id).is_some_and(|surface| {
+            !(surface.has_alpha && surface.window.is_some())
+                && dest.left < dest.right
+                && dest.top < dest.bottom
+                && dest.right <= surface.width
+                && dest.bottom <= surface.height
+        })
+    }
+
+    /// Give out the pixels of a surface sub-rectangle for a decoder to replace all of, instead of a bitmap for
+    /// [`Self::apply_bitmap`]: those from its top left corner on, and how many pixels apart its rows start.
+    ///
+    /// Returns `None`, having changed nothing, unless [`Self::can_paint_in_place`].
+    pub(crate) fn paint_in_place(&mut self, surface_id: u16, dest: &ExclusiveRectangle) -> Option<(&mut [u8], usize)> {
+        if !self.can_paint_in_place(surface_id, dest) {
+            return None;
+        }
+        self.snapshot_committed();
+        let (x, y, w, h) = (dest.left, dest.top, dest.right - dest.left, dest.bottom - dest.top);
+        self.record_dirty(surface_id, x, y, w, h);
+        let surface = self.surfaces.get_mut(&surface_id)?;
+        let stride = usize::from(surface.width);
+        let first = (usize::from(y) * stride + usize::from(x)) * BYTES_PER_PIXEL;
+        let end = usize::from(dest.bottom) * stride * BYTES_PER_PIXEL;
+        Some((&mut surface.data[first..end], stride))
+    }
+
     /// Replace the alpha channel of a surface sub-rectangle with an `ALPHACODEC_BITMAP_STREAM`
     /// (an `RDPGFX_CODECID_ALPHA` `WireToSurface1`), leaving its color channels untouched
     /// (MS-RDPEGFX 3.3.5.1).

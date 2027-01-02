@@ -283,6 +283,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "clearcodec_decode"
+path = "fuzz_targets/clearcodec_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "nscodec_decode"
 path = "fuzz_targets/nscodec_decode.rs"
 test = false
