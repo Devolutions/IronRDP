@@ -64,28 +64,48 @@ impl Drop for RestoreNavigator {
 }
 
 /// Gives the scope a `navigator` with this user agent, because not every version of Node has one.
-fn define_user_agent(name: &str) -> RestoreNavigator {
+/// Without a user agent, the scope has no `navigator`.
+fn define_user_agent(name: Option<&str>) -> RestoreNavigator {
     let restore = js_sys::Function::new_with_args(
         "userAgent",
         r#"
         const previous = Object.getOwnPropertyDescriptor(globalThis, "navigator");
-        Object.defineProperty(globalThis, "navigator", { value: { userAgent }, configurable: true });
+        Object.defineProperty(globalThis, "navigator", {
+            value: userAgent === undefined ? undefined : { userAgent },
+            configurable: true,
+        });
         return () => {
             delete globalThis.navigator;
             if (previous) Object.defineProperty(globalThis, "navigator", previous);
         };
         "#,
     )
-    .call1(&JsValue::NULL, &JsValue::from_str(name))
+    .call1(&JsValue::NULL, &name.map_or(JsValue::UNDEFINED, JsValue::from_str))
     .expect("define navigator");
     RestoreNavigator(restore.unchecked_into())
 }
 
-// The scope's `navigator` is read once and kept, so no other test may read the user agent before this one.
 // oracle: regression #2960, a user agent read through `window`, which finds none in a worker.
 #[wasm_bindgen_test]
 fn the_user_agent_is_known_without_a_window() {
     assert_no_window();
-    let _restore = define_user_agent("a worker's browser");
+    let _restore = define_user_agent(Some("a worker's browser"));
     assert_eq!(crate::browser::user_agent().as_deref(), Some("a worker's browser"));
+}
+
+// A kept value would make the other tests depend on their order, which differs between builds.
+// oracle: mutant keeping the `navigator` of the first call.
+#[wasm_bindgen_test]
+fn the_user_agent_is_read_on_each_call() {
+    for name in ["one browser", "another browser"] {
+        let _restore = define_user_agent(Some(name));
+        assert_eq!(crate::browser::user_agent().as_deref(), Some(name));
+    }
+}
+
+// oracle: mutant expecting a `navigator`, which ends the session where there is none.
+#[wasm_bindgen_test]
+fn a_scope_without_a_navigator_has_no_user_agent() {
+    let _restore = define_user_agent(None);
+    assert_eq!(crate::browser::user_agent(), None);
 }
