@@ -43,6 +43,7 @@ use windows::core::{Error, s};
 use self::clipboard_impl::{ClipboardWindowState, WinClipboardImpl, clipboard_subproc, release};
 use self::cliprdr_backend::WinCliprdrBackend;
 use self::shared::ClipboardShared;
+use crate::ClipboardSyncPolicy;
 
 const BACKEND_CHANNEL_SIZE: usize = 8;
 const WM_CLIPRDR_BACKEND_EVENT: u32 = WM_USER;
@@ -341,6 +342,46 @@ impl WinClipboard {
     pub fn set_announce_while_active(&self, announce: bool) {
         if let Some(state) = &self.state {
             state.set_announce_while_active(announce);
+        }
+    }
+
+    /// Sets the active synchronization direction policy for this clipboard bridge.
+    ///
+    /// Defaults to [`ClipboardSyncPolicy::Bidirectional`].
+    /// Disallowing local-to-remote skips `WM_CLIPBOARDUPDATE` handling before opening the OS clipboard and fails subsequent remote format or file reads.
+    /// Disallowing remote-to-local ignores subsequent remote format lists without touching the OS clipboard; formats already published on the OS clipboard remain renderable while the channel stays open so local pastes do not stall.
+    pub fn set_sync_policy(&self, policy: ClipboardSyncPolicy) {
+        if let Some(state) = self.state.as_ref().map(Rc::clone) {
+            state.set_sync_policy(self.window, policy);
+        }
+    }
+
+    /// Returns the current synchronization direction policy for this clipboard bridge.
+    #[must_use]
+    pub fn sync_policy(&self) -> ClipboardSyncPolicy {
+        self.state
+            .as_ref()
+            .map_or(ClipboardSyncPolicy::Disabled, |state| state.sync_policy())
+    }
+
+    /// Returns whether the local OS clipboard currently holds data or an OLE data object owned by this clipboard bridge.
+    ///
+    /// Ownership is tracked per bridge instance, so multi-session embedders that avoid cross-session forwarding should keep other sessions out of local-to-remote mode while any sibling bridge owns the OS clipboard.
+    #[must_use]
+    pub fn owns_os_clipboard(&self) -> bool {
+        self.state
+            .as_ref()
+            .map(Rc::clone)
+            .is_some_and(|state| state.owns_os_clipboard(self.window))
+    }
+
+    /// Announces the current local OS clipboard contents to the remote session immediately.
+    ///
+    /// Does nothing when the current [`ClipboardSyncPolicy`] disallows local-to-remote synchronization or when this bridge currently owns the local OS clipboard.
+    /// Unlike `WM_CLIPBOARDUPDATE`, an explicit sync is not suppressed while a window of this process is active, allowing multi-session hosts to push local clipboard data on tab activation.
+    pub fn sync_local_clipboard(&self) {
+        if let Some(state) = self.state.as_ref().map(Rc::clone) {
+            state.sync_local_clipboard(self.window);
         }
     }
 

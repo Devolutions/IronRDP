@@ -1,7 +1,9 @@
 //! Serializes the CLIPRDR request/response stream and OS clipboard events.
 
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use core::time::Duration;
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Instant;
 
@@ -13,11 +15,30 @@ use ironrdp_core::IntoOwned as _;
 use tracing::{debug, warn};
 
 use super::os::{OsClipboard, PNG, TEXT, Transfer};
+use crate::ClipboardSyncPolicy;
 use crate::data_control::find_mime_match;
 
 pub const PASTE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_TRANSFER_BYTES: usize = 100 * 1024 * 1024;
 const MAX_WAITERS: usize = 16;
+
+pub(crate) const fn policy_to_u8(policy: ClipboardSyncPolicy) -> u8 {
+    match policy {
+        ClipboardSyncPolicy::Disabled => 0,
+        ClipboardSyncPolicy::LocalToRemote => 1,
+        ClipboardSyncPolicy::RemoteToLocal => 2,
+        ClipboardSyncPolicy::Bidirectional => 3,
+    }
+}
+
+pub(crate) const fn policy_from_u8(raw: u8) -> ClipboardSyncPolicy {
+    match raw {
+        0 => ClipboardSyncPolicy::Disabled,
+        1 => ClipboardSyncPolicy::LocalToRemote,
+        2 => ClipboardSyncPolicy::RemoteToLocal,
+        _ => ClipboardSyncPolicy::Bidirectional,
+    }
+}
 
 #[derive(Debug)]
 pub enum Command {
@@ -27,6 +48,7 @@ pub enum Command {
     RemoteData(Option<Vec<u8>>),
     RenderLocal(ClipboardFormatId),
     Paste(Transfer),
+    SyncLocal,
     Reset,
     Shutdown,
 }
@@ -48,8 +70,10 @@ pub struct Worker<O, P> {
     os: O,
     proxy: P,
     ready: bool,
+    sync_policy: Arc<AtomicU8>,
     remote: Vec<ClipboardFormat>,
     owns_remote: bool,
+    owns_remote_flag: Arc<AtomicBool>,
     generation: u64,
     pending: Option<Pending>,
     queue: VecDeque<Queued>,
@@ -63,14 +87,49 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
             os,
             proxy,
             ready: false,
+            sync_policy: Arc::new(AtomicU8::new(policy_to_u8(ClipboardSyncPolicy::Bidirectional))),
             remote: Vec::new(),
             owns_remote: false,
+            owns_remote_flag: Arc::new(AtomicBool::new(false)),
             generation: 0,
             pending: None,
             queue: VecDeque::new(),
             cache: HashMap::new(),
             loops: LoopDetector::new(),
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_shared_policy(mut self, policy: Arc<AtomicU8>) -> Self {
+        self.sync_policy = policy;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_owns_remote_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        flag.store(self.owns_remote, Ordering::Release);
+        self.owns_remote_flag = flag;
+        self
+    }
+
+    #[cfg(feature = "__test")]
+    pub fn set_sync_policy(&self, policy: ClipboardSyncPolicy) {
+        self.sync_policy.store(policy_to_u8(policy), Ordering::Release);
+    }
+
+    #[cfg(feature = "__test")]
+    #[must_use]
+    pub fn owns_remote(&self) -> bool {
+        self.owns_remote
+    }
+
+    fn current_policy(&self) -> ClipboardSyncPolicy {
+        policy_from_u8(self.sync_policy.load(Ordering::Acquire))
+    }
+
+    fn set_owns_remote(&mut self, owns: bool) {
+        self.owns_remote = owns;
+        self.owns_remote_flag.store(owns, Ordering::Release);
     }
 
     pub fn run(mut self, receiver: &Receiver<Command>) {
@@ -83,6 +142,7 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
             self.expire(Instant::now());
         }
         let _ = self.os.clear();
+        self.set_owns_remote(false);
     }
 
     pub fn handle(&mut self, command: Command) {
@@ -90,7 +150,13 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
             Command::AdvertiseLocal => {
                 self.ready = true;
                 if !self.owns_remote {
-                    self.advertise_local();
+                    if self.current_policy().allows_local_to_remote() {
+                        self.advertise_local();
+                    } else {
+                        // Respond with an empty format list so `Cliprdr` finishes initialization without reading the OS clipboard.
+                        self.proxy
+                            .send_clipboard_message(ClipboardMessage::SendInitiateCopy(Vec::new()));
+                    }
                 }
             }
             Command::LocalChanged => {
@@ -104,6 +170,10 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
             }
             Command::RemoteCopy(formats) => {
                 self.invalidate();
+                if !self.current_policy().allows_remote_to_local() {
+                    self.remote.clear();
+                    return;
+                }
                 let mut mimes = Vec::new();
                 if formats.iter().any(|f| f.id() == ClipboardFormatId::CF_UNICODETEXT) {
                     mimes.extend([TEXT.to_owned(), "text/plain".to_owned()]);
@@ -123,7 +193,7 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
                     return;
                 }
                 self.remote = formats;
-                self.owns_remote = true;
+                self.set_owns_remote(true);
                 if let Err(error) = self.os.offer(&mimes, self.generation) {
                     warn!(%error, "Could not advertise the remote clipboard");
                     let _ = self.os.clear();
@@ -136,6 +206,11 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
             Command::Paste(transfer) => self.paste(transfer),
             Command::RemoteData(data) => self.remote_data(data),
             Command::RenderLocal(format) => self.render_local(format),
+            Command::SyncLocal => {
+                if self.ready && self.current_policy().allows_local_to_remote() && !self.owns_remote {
+                    self.advertise_local();
+                }
+            }
             Command::Reset => {
                 self.invalidate();
                 self.pending = None;
@@ -144,7 +219,7 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
                 if self.owns_remote {
                     let _ = self.os.clear();
                 }
-                self.owns_remote = false;
+                self.set_owns_remote(false);
                 self.loops.clear();
             }
             Command::Shutdown => {}
@@ -162,9 +237,9 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
 
     /// Drop the remote formats and announce what the local clipboard holds.
     fn revert_to_local(&mut self) {
-        self.owns_remote = false;
+        self.set_owns_remote(false);
         self.remote.clear();
-        if self.ready {
+        if self.ready && self.current_policy().allows_local_to_remote() {
             self.advertise_local();
         }
     }
@@ -296,6 +371,11 @@ impl<O: OsClipboard, P: ClipboardMessageProxy> Worker<O, P> {
     }
 
     fn render_local(&mut self, format: ClipboardFormatId) {
+        if !self.current_policy().allows_local_to_remote() {
+            self.proxy
+                .send_clipboard_message(ClipboardMessage::SendFormatData(FormatDataResponse::new_error()));
+            return;
+        }
         let result = (|| -> Result<Vec<u8>, String> {
             if self.owns_remote {
                 return Err("local clipboard selection was replaced".into());

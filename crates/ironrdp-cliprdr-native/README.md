@@ -2,6 +2,8 @@
 
 Native CLIPRDR backend implementations: Windows (`WinClipboard`), Linux desktops over X11 and Wayland (`LinuxClipboard`, text and images), and macOS (`MacClipboard`, text, images, and files in both directions).
 
+All three native bridges support `ClipboardSyncPolicy` (`Disabled`, `LocalToRemote`, `RemoteToLocal`, or the default `Bidirectional`), `owns_os_clipboard`, and `sync_local_clipboard` so multi-session embedders can keep only one active session synchronized with the OS clipboard.
+
 This crate is part of the [IronRDP] project.
 
 [IronRDP]: https://github.com/Devolutions/IronRDP

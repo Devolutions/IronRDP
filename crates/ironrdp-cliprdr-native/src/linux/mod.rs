@@ -11,7 +11,9 @@ pub mod worker;
 pub mod x11;
 
 use core::fmt;
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use core::time::Duration;
+use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 
@@ -23,7 +25,8 @@ use ironrdp_cliprdr::pdu::{
 use ironrdp_core::impl_as_any;
 use tracing::{debug, warn};
 
-use self::worker::{Command, Worker};
+use self::worker::{Command, Worker, policy_from_u8, policy_to_u8};
+use crate::ClipboardSyncPolicy;
 
 /// How long [`LinuxClipboard::new`] waits for the OS clipboard to open. A stale
 /// `DISPLAY` or an unresponsive compositor must not stall the session setup.
@@ -68,6 +71,8 @@ impl core::error::Error for LinuxCliprdrError {
 /// [`backend_factory`](Self::backend_factory).
 pub struct LinuxClipboard {
     commands: Sender<Command>,
+    shared_policy: Arc<AtomicU8>,
+    owns_remote: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -89,6 +94,10 @@ impl LinuxClipboard {
     pub fn new(message_proxy: impl ClipboardMessageProxy + 'static) -> Result<Self, LinuxCliprdrError> {
         let (commands, receiver) = mpsc::channel();
         let (ready_sender, ready) = mpsc::channel();
+        let shared_policy = Arc::new(AtomicU8::new(policy_to_u8(ClipboardSyncPolicy::Bidirectional)));
+        let worker_policy = Arc::clone(&shared_policy);
+        let owns_remote = Arc::new(AtomicBool::new(false));
+        let worker_owns_remote = Arc::clone(&owns_remote);
 
         let events = commands.clone();
         let thread = std::thread::Builder::new()
@@ -105,7 +114,10 @@ impl LinuxClipboard {
                     // `new` timed out and nobody holds the bridge.
                     return;
                 }
-                Worker::new(os, message_proxy).run(&receiver);
+                Worker::new(os, message_proxy)
+                    .with_shared_policy(worker_policy)
+                    .with_owns_remote_flag(worker_owns_remote)
+                    .run(&receiver);
                 debug!("Clipboard thread stopped");
             })
             .map_err(LinuxCliprdrError::Spawn)?;
@@ -113,12 +125,44 @@ impl LinuxClipboard {
         match ready.recv_timeout(STARTUP_TIMEOUT) {
             Ok(Ok(())) => Ok(Self {
                 commands,
+                shared_policy,
+                owns_remote,
                 thread: Some(thread),
             }),
             Ok(Err(error)) => Err(LinuxCliprdrError::Clipboard(error)),
             Err(RecvTimeoutError::Timeout) => Err(LinuxCliprdrError::TimedOut),
             Err(RecvTimeoutError::Disconnected) => Err(LinuxCliprdrError::WorkerStopped),
         }
+    }
+
+    /// Sets the active synchronization direction policy for this clipboard bridge.
+    ///
+    /// Defaults to [`ClipboardSyncPolicy::Bidirectional`].
+    /// Disallowing local-to-remote suppresses local selection announcements and fails subsequent remote reads.
+    /// Disallowing remote-to-local ignores subsequent remote copies without touching the OS clipboard; selections already published remain pasteable until replaced.
+    pub fn set_sync_policy(&self, policy: ClipboardSyncPolicy) {
+        self.shared_policy.store(policy_to_u8(policy), Ordering::Release);
+    }
+
+    /// Returns the current synchronization direction policy for this clipboard bridge.
+    #[must_use]
+    pub fn sync_policy(&self) -> ClipboardSyncPolicy {
+        policy_from_u8(self.shared_policy.load(Ordering::Acquire))
+    }
+
+    /// Returns whether the local OS clipboard currently holds a remote selection owned by this clipboard bridge.
+    ///
+    /// Ownership is tracked per bridge instance, so multi-session embedders that avoid cross-session forwarding should keep other sessions out of local-to-remote mode while any sibling bridge owns the OS clipboard.
+    #[must_use]
+    pub fn owns_os_clipboard(&self) -> bool {
+        self.owns_remote.load(Ordering::Acquire)
+    }
+
+    /// Announces the current local OS clipboard contents to the remote session immediately.
+    ///
+    /// Does nothing when the current [`ClipboardSyncPolicy`] disallows local-to-remote synchronization or when this bridge currently owns the local OS clipboard.
+    pub fn sync_local_clipboard(&self) {
+        let _ = self.commands.send(Command::SyncLocal);
     }
 
     pub fn backend_factory(&self) -> Box<dyn CliprdrBackendFactory + Send> {

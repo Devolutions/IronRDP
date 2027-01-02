@@ -43,6 +43,37 @@ use std::time::Instant;
 
 pub use crate::stub::{StubClipboard, StubCliprdrBackend};
 
+/// Controls which directions a native clipboard bridge synchronizes with the local OS clipboard.
+///
+/// The default is [`ClipboardSyncPolicy::Bidirectional`], which preserves single-session behavior.
+/// Multi-session embedders can switch inactive sessions to [`ClipboardSyncPolicy::Disabled`] so only the active session interacts with the OS clipboard.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ClipboardSyncPolicy {
+    /// Neither local-to-remote nor remote-to-local clipboard synchronization is permitted.
+    Disabled,
+    /// Local OS clipboard changes and data requests may be sent to the remote session, while incoming remote clipboard updates are ignored.
+    LocalToRemote,
+    /// Incoming remote clipboard updates may be published to the local OS clipboard, while local clipboard changes and remote reads are blocked.
+    RemoteToLocal,
+    /// Clipboard data flows in both directions.
+    #[default]
+    Bidirectional,
+}
+
+impl ClipboardSyncPolicy {
+    /// Returns `true` when local OS clipboard contents may be advertised and served to the remote session.
+    #[must_use]
+    pub const fn allows_local_to_remote(self) -> bool {
+        matches!(self, Self::LocalToRemote | Self::Bidirectional)
+    }
+
+    /// Returns `true` when remote clipboard offers may be published to the local OS clipboard.
+    #[must_use]
+    pub const fn allows_remote_to_local(self) -> bool {
+        matches!(self, Self::RemoteToLocal | Self::Bidirectional)
+    }
+}
+
 /// Process-wide monotonic clock epoch for `CliprdrBackend::now_ms()` on native platforms.
 ///
 /// Uses a lazily-initialized `Instant` so that all backends in the same process
