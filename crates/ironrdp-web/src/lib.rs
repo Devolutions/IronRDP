@@ -16,6 +16,7 @@ extern crate getrandom4 as _;
 extern crate time as _;
 
 mod audio;
+mod browser;
 mod camera;
 mod canvas;
 mod clipboard;

@@ -90,7 +90,7 @@ pub fn check(sh: &Shell) -> anyhow::Result<()> {
     )?;
     cmd!(
         sh,
-        "node --test crates/ironrdp-web/tests/websocket_protocols.cjs crates/ironrdp-web/tests/display_config.cjs crates/ironrdp-web/tests/credentials.cjs"
+        "node --test crates/ironrdp-web/tests/websocket_protocols.cjs crates/ironrdp-web/tests/display_config.cjs crates/ironrdp-web/tests/credentials.cjs crates/ironrdp-web/tests/offscreen_canvas.cjs"
     )
     .run()?;
 

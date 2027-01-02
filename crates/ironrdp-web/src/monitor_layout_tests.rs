@@ -226,7 +226,7 @@ pub(super) fn test_session(
         input_database: RefCell::new(ironrdp::input::Database::new()),
         writer_tx,
         input_events_tx,
-        render_canvas: fixture.canvas.clone(),
+        render_canvas: RenderCanvas::Element(fixture.canvas.clone()),
         set_cursor_style_callback: js_sys::Function::new_no_args(""),
         set_cursor_style_callback_context: JsValue::NULL,
         audio_playback_callback: None,
